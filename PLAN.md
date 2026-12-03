@@ -1,5 +1,11 @@
 # Streamerz plan
 
+## Version 1.10.2: bug fixes
+
+- [x] Preserve the UI process exit status and final diagnostic messages when its pipe closes.
+
+The original Windows UI shutdown remains undiagnosed. Investigate if it recurs with an exit status or a panic report.
+
 ## Moderation workspace
 
 See `docs/MODERATION-FEASIBILITY.md` for platform capabilities and verification gaps. Show the source and completeness of each list; never present observed history as a complete platform list. Keep platform operations in the core and expose them through MCP. The shared Show selector displays one moderation section at a time, keeping review queues, protection settings and linked accounts reachable without scrolling through every list.
