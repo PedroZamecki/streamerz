@@ -837,3 +837,19 @@ release link of `zstd-sys` hit SIGKILL); native Windows runtime and `Streamerz-V
 GPG / SignPath signing and store uploads (Chrome Web Store, Edge Add-ons, Mozilla AMO); GitHub
 Actions artifact reuse, Pages deploy and Release creation; and the connected Twitch + OBS hidden
 RSS/CPU measurement.
+
+### CI caching speedup and decoupled extension publishing (2026-12-04)
+
+Local verification on `ci/cache-speedup-and-decouple-extensions` (no Rust/runtime changes; no version bump):
+
+| Check | Result |
+| --- | --- |
+| `git diff --check`, YAML parse of all `.github/workflows/*.yml` | Passed. |
+| `cargo fmt --check` (root and `voice/`) and `cargo clippy --all-targets --locked -- -D warnings` | Passed, zero warnings. |
+| `python3 -P -m unittest discover -s dev -p 'test_*.py'` | **47 passed, 0 failed** (covers per-store publish tracking, `--stores`, partial retry skipping, AMO-submitted retry, manual-only workflow check, separated `rust-cache` keys, `Streamerz-Voice` binary caching, and paginated cache cleanup). |
+| `python3 -P dev/package-extensions.py` and `dev/scan_secrets.py` (staged) | Passed. |
+| `GITHUB_OUTPUT=/dev/stdout bash dev/release-version.sh push` | Empty output (confirms `ci:`/`test:`/`docs:` commits do not trigger a release on `main`). |
+
+Unavailable / not run locally: `actionlint` (not installed locally), live GitHub Actions runner cache
+hit timings (verified on the PR run), and live Chrome Web Store, Microsoft Edge Add-ons and Mozilla
+AMO uploads.
