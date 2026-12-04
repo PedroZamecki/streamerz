@@ -212,7 +212,8 @@ def publish_edge(zip_path: Path):
             print("  ℹ Microsoft Edge returned 404 (Resource not found):")
             print("     NOTE: Microsoft Edge Add-ons API only supports UPDATES to already-submitted extensions.")
             print("     The initial draft must be manually published on Partner Center once.")
-            return True
+            err.close()
+            return False
         print(f"      Microsoft Edge Add-ons API error ({format_http_error(step, err, (api_key,))})")
         return False
     except Exception as err:
@@ -447,13 +448,24 @@ def main():
     current_hash, file_hashes = compute_hash()
     cache = load_cache()
     cached_hash = cache.get("combined_hash")
+    cached_version = cache.get("version")
+    _, version = firefox_version()
+
+    if cached_hash and cached_hash != current_hash and cached_version == version:
+        print(f"Extension files changed without a version bump (still {version}).")
+        return 1
 
     if not args.force and cached_hash == current_hash:
         print("[CACHE HIT] assets/tiktok-extension/ has not changed since last publish.")
         print(f"  Current SHA-256: {current_hash[:16]}...")
         print("  Skipping upload. Everything is up to date!")
         # A signed Firefox file that never made it to its release (AMO was slow) is attached now.
-        return 0 if release_firefox() else 1
+        if not release_firefox():
+            return 1
+        if cached_version is None:
+            cache["version"] = version
+            save_cache(cache)
+        return 0
 
     print("[CHANGES DETECTED] Extension files have been updated!")
     print(f"  Old SHA-256: {str(cached_hash)[:16]}...")
@@ -477,6 +489,7 @@ def main():
     # Update cache
     cache["combined_hash"] = current_hash
     cache["file_hashes"] = file_hashes
+    cache["version"] = version
     save_cache(cache)
     print("\n[+] Cache updated at .cache/tiktok-extension-cache.json")
     return 0

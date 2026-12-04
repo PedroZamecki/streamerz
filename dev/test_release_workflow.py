@@ -36,6 +36,7 @@ class ReleaseVersion(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.stdout = result.stdout
         return dict(line.split("=", 1) for line in self.output.read_text().splitlines()) if self.output.exists() else {}
 
     def version(self, event="push"):
@@ -132,7 +133,88 @@ case $3 in
 esac
 """)
         gh.chmod(0o755)
-        self.assertEqual(self.run_script("release-reuse.sh", key, TEST_HEAD=head,
-                                         GH_REPO="owner/streamerz",
-                                         PATH=f"{self.repo}{os.pathsep}{os.environ['PATH']}"),
-                         {"run": "5"})
+        reuse = dict(TEST_HEAD=head, GH_REPO="owner/streamerz",
+                     PATH=f"{self.repo}{os.pathsep}{os.environ['PATH']}")
+        self.assertEqual(self.run_script("release-reuse.sh", key, **reuse), {"run": "5"})
+        self.assertNotIn("::warning::", self.stdout)
+        # Once the artifacts expire the release still happens, built again, and the run says so.
+        (self.repo / "artifacts-5.json").write_text(json.dumps({
+            "artifacts": [{"name": name, "expired": True} for name in (windows, linux)],
+        }))
+        self.assertEqual(self.run_script("release-reuse.sh", key, **reuse), {})
+        self.assertIn("::warning::Building this release again", self.stdout)
+        self.assertIn(key, self.stdout)
+
+    def test_reuse_warns_when_the_commit_is_not_a_merge(self):
+        self.commit("fix: pushed directly")
+        self.assertEqual(self.run_script("release-reuse.sh", "v0.0.1-tree", GH_REPO="owner/streamerz"), {})
+        self.assertIn("::warning::Building this release again", self.stdout)
+
+    def publish(self, tag, tip):
+        """The release job's guard followed by a stand-in for the deploy; says whether the deploy ran."""
+        (self.repo / "ref.json").write_text(json.dumps({"object": {"sha": tip}}))
+        gh = self.repo / "gh"
+        gh.write_text(r"""#!/usr/bin/env bash
+set -eu
+[[ $1 == api && $2 == repos/owner/streamerz/git/ref/heads/main && $3 == --jq ]]
+[[ -s ref.json ]] || exit 1
+exec jq -r "$4" ref.json
+""")
+        gh.chmod(0o755)
+        deployed = self.repo / "deployed"
+        deployed.unlink(missing_ok=True)
+        if not tip:
+            (self.repo / "ref.json").write_text("")
+        result = subprocess.run(
+            ["bash", "-ec", 'bash "$1" publish "$2"; touch deployed', "release",
+             str(ROOT / "dev" / "release-version.sh"), tag],
+            cwd=self.repo, capture_output=True, text=True,
+            env=dict(os.environ, GITHUB_OUTPUT=str(self.output), GH_REPO="owner/streamerz",
+                     PATH=f"{self.repo}{os.pathsep}{os.environ['PATH']}"),
+        )
+        self.assertEqual(result.returncode == 0, deployed.exists(), result.stdout + result.stderr)
+        return deployed.exists()
+
+    def test_rerun_of_an_older_release_never_deploys(self):
+        self.commit("docs: baseline")
+        self.git("tag", "v1.0.0")
+        self.commit("fix: merge A, whose release failed")
+        older = self.git("rev-parse", "HEAD")
+        self.commit("fix: merge B")
+        newer = self.git("rev-parse", "HEAD")
+        self.git("tag", "v1.0.1")
+        self.git("checkout", "-q", older)
+        # The rerun can't see B's tag from its history, so it picks the same version.
+        self.assertEqual(self.version()["tag"], "v1.0.1")
+        self.assertFalse(self.publish("v1.0.1", newer))
+        # Nor when B deployed its repositories and failed before tagging, or B has a higher version.
+        self.git("tag", "-d", "v1.0.1")
+        self.assertFalse(self.publish("v1.0.1", newer))
+        self.git("tag", "v1.1.0", newer)
+        self.assertFalse(self.publish("v1.0.1", newer))
+
+    def test_newest_commit_of_main_publishes_unless_its_tag_is_taken(self):
+        self.commit("docs: baseline")
+        older = self.git("rev-parse", "HEAD")
+        self.commit("fix: newest merge")
+        head = self.git("rev-parse", "HEAD")
+        self.assertTrue(self.publish("v1.0.1", head))
+        # A rerun after the tag was made for this same commit isn't someone else's release.
+        self.git("tag", "v1.0.1")
+        self.assertTrue(self.publish("v1.0.1", head))
+        self.git("tag", "-f", "v1.0.1", older)
+        self.assertFalse(self.publish("v1.0.1", head))
+        # No answer about main means no publishing.
+        self.assertFalse(self.publish("v1.0.2", ""))
+
+    def test_workflow_checks_right_before_the_first_publishing_step(self):
+        workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text()
+        release = workflow[workflow.index("\n  release:\n"):]
+        steps = release.split("\n      - ")
+        guard, = (i for i, step in enumerate(steps) if 'release-version.sh publish "$TAG"' in step)
+        deploy, = (i for i, step in enumerate(steps) if "actions/deploy-pages@" in step)
+        create, = (i for i, step in enumerate(steps) if "gh release create" in step)
+        self.assertEqual(deploy, guard + 1)
+        self.assertLess(deploy, create)
+        self.assertNotIn("continue-on-error", release)
+        self.assertNotIn("if:", steps[guard] + steps[deploy])

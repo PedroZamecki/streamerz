@@ -45,10 +45,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           echo "Scanning workflow artifacts..."
-          # Delete any temporary workflow artifact older than 7 days
+          # Delete any temporary workflow artifact older than 7 days. A pull request's binaries
+          # (streamerz-windows-*, streamerz-linux-*) stay: the merge publishes those same files, and
+          # they expire on their own (build.yml keeps them 30 days).
           seven_days_ago=$(date -d "7 days ago" +%s 2>/dev/null || date -v-7d +%s)
           gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" --paginate --jq '.artifacts[] | @json' | while read -r line; do
             id=$(echo "$line" | jq -r '.id')
+            case "$(echo "$line" | jq -r '.name')" in
+              streamerz-windows-*|streamerz-linux-*) continue ;;
+            esac
             created=$(echo "$line" | jq -r '.created_at')
             created_epoch=$(date -d "$created" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%SZ" "$created" +%s)
             if [ "$created_epoch" -lt "$seven_days_ago" ]; then
