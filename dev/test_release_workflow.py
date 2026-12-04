@@ -218,3 +218,19 @@ exec jq -r "$4" ref.json
         self.assertLess(deploy, create)
         self.assertNotIn("continue-on-error", release)
         self.assertNotIn("if:", steps[guard] + steps[deploy])
+
+    def test_ci_workflows_use_separate_rust_caches_without_sccache_and_paginate_cleanup(self):
+        lint = (ROOT / ".github" / "workflows" / "lint.yml").read_text()
+        build = (ROOT / ".github" / "workflows" / "build.yml").read_text()
+        cleanup = (ROOT / ".github" / "workflows" / "cleanup.yml").read_text()
+        for name, text in (("lint.yml", lint), ("build.yml", build)):
+            self.assertNotIn("sccache", text, f"{name} must not use sccache on GHA cache")
+            self.assertNotIn("SCCACHE_GHA_ENABLED", text)
+        self.assertIn('shared-key: "linux-lint"', lint)
+        self.assertIn("voice -> voice/target", lint)
+        self.assertIn('shared-key: "linux-release"', build)
+        self.assertIn('shared-key: "windows-release"', build)
+        self.assertIn("Cache Streamerz-Voice (Linux)", build)
+        self.assertIn("Cache Streamerz-Voice (Windows)", build)
+        self.assertIn("actions/caches?per_page=100", cleanup)
+        self.assertIn("--paginate", cleanup)
