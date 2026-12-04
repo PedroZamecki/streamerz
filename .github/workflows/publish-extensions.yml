@@ -1,14 +1,20 @@
 name: publish-extensions
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "assets/tiktok-extension/**"
-      - "dev/package-extensions.py"
-      - "dev/publish-extensions.py"
   workflow_dispatch:
+    inputs:
+      stores:
+        description: "Stores to publish (all, chrome, edge, firefox, or comma-separated)"
+        required: false
+        default: "all"
+        type: string
+      force:
+        description: "Re-upload selected stores even if cached as published"
+        required: false
+        default: false
+        type: boolean
 
+# Manual only so external store APIs never fail main merges.
 # The signed Firefox add-on goes on a release of its own (dev/publish-extensions.py).
 permissions:
   contents: write
@@ -24,15 +30,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore extension build cache
-        uses: actions/cache@v4
+      - name: Restore extension publish state
+        uses: actions/cache/restore@v4
         with:
           path: .cache/tiktok-extension-cache.json
-          key: tiktok-extension-${{ hashFiles('assets/tiktok-extension/**') }}
+          key: tiktok-extension-state-${{ hashFiles('assets/tiktok-extension/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            tiktok-extension-state-${{ hashFiles('assets/tiktok-extension/**') }}-
+            tiktok-extension-state-
             tiktok-extension-
 
-      - name: Check changes, package, and auto-publish
+      - name: Package and publish selected stores
         env:
           CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
           CHROME_CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
@@ -45,14 +53,36 @@ jobs:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
           GH_TOKEN: ${{ github.token }}
+          INPUT_STORES: ${{ inputs.stores || 'all' }}
+          INPUT_FORCE: ${{ inputs.force }}
         run: |
-          python3 dev/publish-extensions.py
+          args=(--stores "$INPUT_STORES")
+          if [ "$INPUT_FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 dev/publish-extensions.py "${args[@]}"
+
+      - name: Check saved state
+        id: state
+        if: always()
+        run: |
+          if [ -f .cache/tiktok-extension-cache.json ]; then
+            echo "cache_exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save extension publish state
+        if: always() && steps.state.outputs.cache_exists == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/tiktok-extension-cache.json
+          key: tiktok-extension-state-${{ hashFiles('assets/tiktok-extension/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload extension artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: streamerz-tiktok-extensions
+          if-no-files-found: ignore
           path: |
             dist/*.zip
             dist/*.xpi

@@ -33,8 +33,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTC_WRAPPER: "sccache"
-  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   version:
@@ -84,26 +82,26 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Set up sccache
-        if: needs.version.outputs.reuse == ''
-        uses: mozilla-actions/sccache-action@v0.0.9
-        with:
-          version: "v0.10.0"
       - if: needs.version.outputs.reuse == ''
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "streamerz-windows-deps"
+          shared-key: "windows-release"
           cache-all-crates: true
       - if: needs.version.outputs.reuse == ''
-        run: |
-          cargo fetch --locked
+        name: Cache Streamerz-Voice (Windows)
+        uses: actions/cache@v4
+        with:
+          path: dist/Streamerz-Voice-windows-x86_64.exe
+          key: voice-bin-v1-${{ runner.os }}-${{ hashFiles('voice/Cargo.toml', 'voice/Cargo.lock', 'voice/src/**') }}
       - if: needs.version.outputs.reuse == ''
         name: Build Streamerz-Voice (Windows)
         id: voice_win
         run: |
-          cargo build --release --locked --manifest-path voice/Cargo.toml
           mkdir -p dist
-          cp voice/target/release/Streamerz-Voice.exe dist/Streamerz-Voice-windows-x86_64.exe
+          if [ ! -s dist/Streamerz-Voice-windows-x86_64.exe ]; then
+            cargo build --release --locked --manifest-path voice/Cargo.toml
+            cp voice/target/release/Streamerz-Voice.exe dist/Streamerz-Voice-windows-x86_64.exe
+          fi
           test -s dist/Streamerz-Voice-windows-x86_64.exe
           sha=$(sha256sum dist/Streamerz-Voice-windows-x86_64.exe | awk '{print $1}')
           size=$(stat -c%s dist/Streamerz-Voice-windows-x86_64.exe 2>/dev/null || wc -c < dist/Streamerz-Voice-windows-x86_64.exe)
@@ -207,25 +205,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Set up sccache
-        if: needs.version.outputs.reuse == ''
-        uses: mozilla-actions/sccache-action@v0.0.9
-        with:
-          version: "v0.10.0"
       - if: needs.version.outputs.reuse == ''
         name: Cache apt packages
         uses: actions/cache@v4
         with:
           path: ~/.apt-cache
-          key: apt-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/*.yml') }}
-          restore-keys: |
-            apt-deps-${{ runner.os }}-
+          key: apt-deps-build-v1-${{ runner.os }}
       - if: needs.version.outputs.reuse == ''
-        name: Cache linuxdeploy
+        name: Cache packaging tools
         uses: actions/cache@v4
         with:
           path: /tmp/appimage-tools
-          key: linuxdeploy-alpha-20251107-1
+          key: packaging-tools-linuxdeploy-20251107-nfpm-2.48.0
       - if: needs.version.outputs.reuse == ''
         name: Install dependencies
         run: |
@@ -236,20 +227,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libfontconfig-dev libfreetype-dev libssl-dev \
-            libfuse2 mold flatpak appstream appstream-compose
+            libfuse2 mold flatpak appstream appstream-compose rpm
           cp -n /var/cache/apt/archives/*.deb ~/.apt-cache/ 2>/dev/null || true
       - if: needs.version.outputs.reuse == ''
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "streamerz-deps"
+          shared-key: "linux-release"
           cache-all-crates: true
+      - if: needs.version.outputs.reuse == ''
+        name: Cache Streamerz-Voice (Linux)
+        uses: actions/cache@v4
+        with:
+          path: dist/Streamerz-Voice-linux-x86_64
+          key: voice-bin-v1-${{ runner.os }}-${{ hashFiles('voice/Cargo.toml', 'voice/Cargo.lock', 'voice/src/**') }}
       - if: needs.version.outputs.reuse == ''
         name: Build Streamerz-Voice (Linux)
         id: voice_linux
         run: |
-          cargo build --release --locked --manifest-path voice/Cargo.toml
           mkdir -p dist
-          cp voice/target/release/Streamerz-Voice dist/Streamerz-Voice-linux-x86_64
+          if [ ! -s dist/Streamerz-Voice-linux-x86_64 ]; then
+            cargo build --release --locked --manifest-path voice/Cargo.toml
+            cp voice/target/release/Streamerz-Voice dist/Streamerz-Voice-linux-x86_64
+          fi
+          test -s dist/Streamerz-Voice-linux-x86_64
           sha=$(sha256sum dist/Streamerz-Voice-linux-x86_64 | awk '{print $1}')
           size=$(stat -c%s dist/Streamerz-Voice-linux-x86_64)
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
@@ -279,7 +279,6 @@ jobs:
         name: Check the Linux packages
         shell: bash
         run: |
-          sudo apt-get install -y --no-install-recommends rpm > /dev/null
           bash dev/check-packages.sh
           test -s dist/Streamerz-Voice-linux-x86_64
       - name: Prune transient build artifacts before caching

@@ -440,58 +440,173 @@ def publish_firefox(zip_path: Path):
         return False
 
 
+ALL_STORES = ("chrome", "edge", "firefox")
+
+
+def parse_stores(raw: str) -> list[str]:
+    text = (raw or "all").strip().lower()
+    if not text or text == "all":
+        return list(ALL_STORES)
+    selected = []
+    for part in text.split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if name == "all":
+            return list(ALL_STORES)
+        if name not in ALL_STORES:
+            raise ValueError(f"Unknown store {name!r}; expected one of: all, {', '.join(ALL_STORES)}")
+        if name not in selected:
+            selected.append(name)
+    if not selected:
+        return list(ALL_STORES)
+    return selected
+
+
+def load_store_state(cache: dict) -> dict[str, dict]:
+    raw_stores = cache.get("stores")
+    if isinstance(raw_stores, dict):
+        return {
+            store: dict(entry)
+            for store, entry in raw_stores.items()
+            if store in ALL_STORES and isinstance(entry, dict)
+        }
+    combined = cache.get("combined_hash")
+    if combined:
+        version = cache.get("version")
+        return {
+            store: {"hash": combined, "version": version}
+            for store in ALL_STORES
+        }
+    return {}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check for extension changes and publish updates.")
-    parser.add_argument("--force", action="store_true", help="Force rebuild and publish ignoring cache")
+    parser.add_argument("--force", action="store_true", help="Force rebuild and publish selected stores ignoring cache")
+    parser.add_argument(
+        "--stores",
+        default="all",
+        help="Stores to publish: all, or comma-separated subset of chrome,edge,firefox",
+    )
     args = parser.parse_args()
+
+    try:
+        selected = parse_stores(args.stores)
+    except ValueError as err:
+        print(f"Invalid --stores value: {err}")
+        return 1
 
     current_hash, file_hashes = compute_hash()
     cache = load_cache()
-    cached_hash = cache.get("combined_hash")
-    cached_version = cache.get("version")
+    stores = load_store_state(cache)
     _, version = firefox_version()
 
-    if cached_hash and cached_hash != current_hash and cached_version == version:
-        print(f"Extension files changed without a version bump (still {version}).")
-        return 1
-
-    if not args.force and cached_hash == current_hash:
-        print("[CACHE HIT] assets/tiktok-extension/ has not changed since last publish.")
-        print(f"  Current SHA-256: {current_hash[:16]}...")
-        print("  Skipping upload. Everything is up to date!")
-        # A signed Firefox file that never made it to its release (AMO was slow) is attached now.
-        if not release_firefox():
+    # Reject changed extension files when the manifest version was not bumped.
+    checks = [("cache", cache.get("combined_hash"), cache.get("version"))]
+    checks.extend((store, entry.get("hash"), entry.get("version")) for store, entry in stores.items())
+    for label, prev_hash, prev_version in checks:
+        if prev_hash and prev_hash != current_hash and prev_version == version:
+            print(f"Extension files changed without a version bump (still {version}; {label} already published).")
             return 1
-        if cached_version is None:
-            cache["version"] = version
-            save_cache(cache)
-        return 0
 
-    print("[CHANGES DETECTED] Extension files have been updated!")
-    print(f"  Old SHA-256: {str(cached_hash)[:16]}...")
-    print(f"  New SHA-256: {current_hash[:16]}...")
+    needs_upload = {
+        store: args.force or stores.get(store, {}).get("hash") != current_hash
+        for store in selected
+    }
+    any_upload = any(needs_upload.values())
 
-    # Package clean zip distributions
-    import subprocess
-    subprocess.run([sys.executable, str(REPO_ROOT / "dev" / "package-extensions.py")], check=True)
+    if any_upload:
+        print("[CHANGES DETECTED] Publishing TikTok extension", version)
+        print(f"  Selected stores: {', '.join(selected)}")
+        print(f"  New SHA-256: {current_hash[:16]}...")
+        import subprocess
+        subprocess.run([sys.executable, str(REPO_ROOT / "dev" / "package-extensions.py")], check=True)
+    else:
+        print("[CACHE HIT] Selected stores are already published for this content.")
+        print(f"  Selected stores: {', '.join(selected)}")
+        print(f"  Current SHA-256: {current_hash[:16]}...")
 
     chrome_zip = DIST_DIR / "streamerz-tiktok-chrome.zip"
     edge_zip = DIST_DIR / "streamerz-tiktok-edge.zip"
     firefox_zip = DIST_DIR / "streamerz-tiktok-firefox.zip"
 
     print("\n[PUBLISHING STATUS]")
-    results = [publish_chrome(chrome_zip), publish_edge(edge_zip), publish_firefox(firefox_zip)]
-    results.append(results[2] and release_firefox())
-    if not all(results):
-        print("Publishing incomplete. Cache unchanged so the next run can retry.")
-        return 1
+    dirty = False
+    store_ok = {}
 
-    # Update cache
-    cache["combined_hash"] = current_hash
-    cache["file_hashes"] = file_hashes
-    cache["version"] = version
-    save_cache(cache)
-    print("\n[+] Cache updated at .cache/tiktok-extension-cache.json")
+    for store in selected:
+        entry = dict(stores.get(store) or {})
+        if store == "chrome":
+            if not needs_upload["chrome"]:
+                print(f"  [=] Chrome Web Store: already published for {version}, skipping.")
+                ok = True
+                if entry.get("version") is None:
+                    entry["version"] = version
+                    stores["chrome"] = entry
+                    dirty = True
+            else:
+                ok = publish_chrome(chrome_zip)
+                if ok:
+                    stores["chrome"] = {"hash": current_hash, "version": version}
+                    dirty = True
+        elif store == "edge":
+            if not needs_upload["edge"]:
+                print(f"  [=] Microsoft Edge: already published for {version}, skipping.")
+                ok = True
+                if entry.get("version") is None:
+                    entry["version"] = version
+                    stores["edge"] = entry
+                    dirty = True
+            else:
+                ok = publish_edge(edge_zip)
+                if ok:
+                    stores["edge"] = {"hash": current_hash, "version": version}
+                    dirty = True
+        elif store == "firefox":
+            if not needs_upload["firefox"]:
+                print(f"  [=] Mozilla AMO: already submitted for {version}, skipping upload.")
+                submitted = True
+                if entry.get("version") is None:
+                    entry["version"] = version
+                    dirty = True
+            else:
+                submitted = publish_firefox(firefox_zip)
+                if submitted:
+                    entry = {"hash": current_hash, "version": version, "released": False}
+                    dirty = True
+            if submitted:
+                # A signed Firefox file that never made it to its release (AMO was slow) is attached now.
+                if release_firefox():
+                    if not entry.get("released"):
+                        entry["released"] = True
+                        dirty = True
+                    ok = True
+                else:
+                    ok = False
+                stores["firefox"] = entry
+            else:
+                ok = False
+        store_ok[store] = ok
+
+    all_published = (
+        all(stores.get(s, {}).get("hash") == current_hash for s in ALL_STORES)
+        and bool(stores.get("firefox", {}).get("released"))
+    )
+    if dirty or (all_published and (cache.get("combined_hash") != current_hash or cache.get("version") != version)):
+        cache["stores"] = stores
+        if any_upload or "file_hashes" not in cache:
+            cache["file_hashes"] = file_hashes
+        if all_published:
+            cache["combined_hash"] = current_hash
+            cache["version"] = version
+        save_cache(cache)
+        print("\n[+] Cache updated at .cache/tiktok-extension-cache.json")
+
+    failed = [s for s, ok in store_ok.items() if not ok]
+    if failed:
+        print(f"Publishing incomplete ({', '.join(failed)} failed). Successful stores were recorded so the next run skips them.")
+        return 1
     return 0
 
 

@@ -12,24 +12,128 @@ with patch("sys.path", list(sys.path)):
 
 
 class PublishCache(unittest.TestCase):
-    def test_only_successful_publishing_updates_the_cache(self):
-        for results in [(True, True, True), (False, True, True), (True, False, True), (True, True, False)]:
-            with self.subTest(results=results), patch("sys.argv", ["publish-extensions.py"]), \
-                    patch.object(publisher, "compute_hash", return_value=("new", {"bridge.js": "digest"})), \
-                    patch.object(publisher, "load_cache", return_value={}), \
-                    patch.object(publisher, "save_cache") as save, \
-                    patch("subprocess.run"), \
-                    patch.object(publisher, "publish_chrome", return_value=results[0]), \
-                    patch.object(publisher, "publish_edge", return_value=results[1]), \
-                    patch.object(publisher, "publish_firefox", return_value=results[2]), \
-                    patch.object(publisher, "release_firefox", return_value=True):
-                self.assertEqual(publisher.main(), 0 if all(results) else 1)
-                self.assertEqual(save.call_count, int(all(results)))
+    def test_partial_success_records_only_succeeded_stores_and_retry_skips_them(self):
+        version = publisher.firefox_version()[1]
+        saved = {}
+
+        def record(data):
+            saved.clear()
+            saved.update(data)
+
+        # First run: Edge succeeds, Chrome and Firefox fail.
+        with patch("sys.argv", ["publish-extensions.py"]), \
+                patch.object(publisher, "compute_hash", return_value=("new", {"bridge.js": "digest"})), \
+                patch.object(publisher, "load_cache", return_value={}), \
+                patch.object(publisher, "save_cache", side_effect=record) as save, \
+                patch("subprocess.run"), \
+                patch.object(publisher, "publish_chrome", return_value=False), \
+                patch.object(publisher, "publish_edge", return_value=True), \
+                patch.object(publisher, "publish_firefox", return_value=False), \
+                patch.object(publisher, "release_firefox", return_value=True):
+            self.assertEqual(publisher.main(), 1)
+            self.assertEqual(save.call_count, 1)
+            self.assertEqual(saved["stores"], {"edge": {"hash": "new", "version": version}})
+            self.assertNotIn("combined_hash", saved)
+
+        # Retry with the saved state: Edge is skipped; Chrome and Firefox complete the release.
+        with patch("sys.argv", ["publish-extensions.py"]), \
+                patch.object(publisher, "compute_hash", return_value=("new", {"bridge.js": "digest"})), \
+                patch.object(publisher, "load_cache", return_value=dict(saved)), \
+                patch.object(publisher, "save_cache", side_effect=record) as save, \
+                patch("subprocess.run") as package, \
+                patch.object(publisher, "publish_chrome", return_value=True) as chrome, \
+                patch.object(publisher, "publish_edge", return_value=True) as edge, \
+                patch.object(publisher, "publish_firefox", return_value=True) as firefox, \
+                patch.object(publisher, "release_firefox", return_value=True) as release:
+            self.assertEqual(publisher.main(), 0)
+            package.assert_called_once()
+            chrome.assert_called_once()
+            edge.assert_not_called()
+            firefox.assert_called_once()
+            release.assert_called_once()
+            self.assertEqual(save.call_count, 1)
+            self.assertEqual(saved["combined_hash"], "new")
+            self.assertEqual(saved["version"], version)
+            self.assertTrue(saved["stores"]["firefox"]["released"])
+
+    def test_all_stores_failing_leaves_cache_untouched(self):
+        with patch("sys.argv", ["publish-extensions.py"]), \
+                patch.object(publisher, "compute_hash", return_value=("new", {"bridge.js": "digest"})), \
+                patch.object(publisher, "load_cache", return_value={}), \
+                patch.object(publisher, "save_cache") as save, \
+                patch("subprocess.run"), \
+                patch.object(publisher, "publish_chrome", return_value=False), \
+                patch.object(publisher, "publish_edge", return_value=False), \
+                patch.object(publisher, "publish_firefox", return_value=False), \
+                patch.object(publisher, "release_firefox", return_value=False):
+            self.assertEqual(publisher.main(), 1)
+            save.assert_not_called()
+
+    def test_stores_flag_runs_only_selected_stores_and_rejects_unknown(self):
+        version = publisher.firefox_version()[1]
+        saved = {}
+        with patch("sys.argv", ["publish-extensions.py", "--stores", "firefox"]), \
+                patch.object(publisher, "compute_hash", return_value=("new", {})), \
+                patch.object(publisher, "load_cache", return_value={}), \
+                patch.object(publisher, "save_cache", side_effect=saved.update), \
+                patch("subprocess.run") as package, \
+                patch.object(publisher, "publish_chrome") as chrome, \
+                patch.object(publisher, "publish_edge") as edge, \
+                patch.object(publisher, "publish_firefox", return_value=True) as firefox, \
+                patch.object(publisher, "release_firefox", return_value=True) as release:
+            self.assertEqual(publisher.main(), 0)
+            package.assert_called_once()
+            chrome.assert_not_called()
+            edge.assert_not_called()
+            firefox.assert_called_once()
+            release.assert_called_once()
+            self.assertEqual(saved["stores"], {"firefox": {"hash": "new", "version": version, "released": True}})
+            self.assertNotIn("combined_hash", saved)
+
+        with patch("sys.argv", ["publish-extensions.py", "--stores", "safari"]), \
+                patch("subprocess.run") as package:
+            self.assertEqual(publisher.main(), 1)
+            package.assert_not_called()
+
+    def test_firefox_amo_upload_is_not_repeated_when_only_release_attachment_failed(self):
+        version = publisher.firefox_version()[1]
+        saved = {}
+        with patch("sys.argv", ["publish-extensions.py", "--stores", "firefox"]), \
+                patch.object(publisher, "compute_hash", return_value=("new", {})), \
+                patch.object(publisher, "load_cache", return_value={}), \
+                patch.object(publisher, "save_cache", side_effect=saved.update), \
+                patch("subprocess.run"), \
+                patch.object(publisher, "publish_firefox", return_value=True), \
+                patch.object(publisher, "release_firefox", return_value=False):
+            self.assertEqual(publisher.main(), 1)
+            self.assertEqual(saved["stores"]["firefox"], {"hash": "new", "version": version, "released": False})
+
+        with patch("sys.argv", ["publish-extensions.py", "--stores", "firefox"]), \
+                patch.object(publisher, "compute_hash", return_value=("new", {})), \
+                patch.object(publisher, "load_cache", return_value=dict(saved)), \
+                patch.object(publisher, "save_cache", side_effect=saved.update), \
+                patch("subprocess.run") as package, \
+                patch.object(publisher, "publish_firefox") as firefox, \
+                patch.object(publisher, "release_firefox", return_value=True) as release:
+            self.assertEqual(publisher.main(), 0)
+            package.assert_not_called()
+            firefox.assert_not_called()
+            release.assert_called_once()
+            self.assertTrue(saved["stores"]["firefox"]["released"])
 
     def test_unchanged_successful_content_does_not_package_or_publish(self):
+        version = publisher.firefox_version()[1]
         with patch("sys.argv", ["publish-extensions.py"]), \
                 patch.object(publisher, "compute_hash", return_value=("same", {})), \
-                patch.object(publisher, "load_cache", return_value={"combined_hash": "same", "version": publisher.firefox_version()[1]}), \
+                patch.object(publisher, "load_cache", return_value={
+                    "combined_hash": "same",
+                    "version": version,
+                    "stores": {
+                        "chrome": {"hash": "same", "version": version},
+                        "edge": {"hash": "same", "version": version},
+                        "firefox": {"hash": "same", "version": version, "released": True},
+                    },
+                }), \
                 patch("subprocess.run") as package, patch.object(publisher, "publish_chrome") as publish, \
                 patch.object(publisher, "release_firefox", return_value=True) as release:
             self.assertEqual(publisher.main(), 0)
@@ -38,30 +142,38 @@ class PublishCache(unittest.TestCase):
             # A signed Firefox file missing from its release is still attached.
             release.assert_called_once()
 
-
     def test_changed_bytes_require_a_new_version_even_with_force(self):
-        cache = {"combined_hash": "old", "version": publisher.firefox_version()[1]}
-        with patch("sys.argv", ["publish-extensions.py", "--force"]), \
-                patch.object(publisher, "compute_hash", return_value=("new", {})), \
-                patch.object(publisher, "load_cache", return_value=cache), \
-                patch.object(publisher, "save_cache") as save, \
-                patch("subprocess.run") as package, \
-                patch.object(publisher, "publish_chrome") as publish:
-            self.assertEqual(publisher.main(), 1)
-            save.assert_not_called()
-            package.assert_not_called()
-            publish.assert_not_called()
+        version = publisher.firefox_version()[1]
+        for cache in [
+            {"combined_hash": "old", "version": version},
+            {"stores": {"edge": {"hash": "old", "version": version}}},
+        ]:
+            with self.subTest(cache=cache), \
+                    patch("sys.argv", ["publish-extensions.py", "--force"]), \
+                    patch.object(publisher, "compute_hash", return_value=("new", {})), \
+                    patch.object(publisher, "load_cache", return_value=cache), \
+                    patch.object(publisher, "save_cache") as save, \
+                    patch("subprocess.run") as package, \
+                    patch.object(publisher, "publish_chrome") as publish:
+                self.assertEqual(publisher.main(), 1)
+                save.assert_not_called()
+                package.assert_not_called()
+                publish.assert_not_called()
 
     def test_unchanged_legacy_cache_records_its_version_after_release(self):
         cache = {"combined_hash": "same"}
         version = publisher.firefox_version()[1]
+        saved = {}
         with patch("sys.argv", ["publish-extensions.py"]), \
                 patch.object(publisher, "compute_hash", return_value=("same", {})), \
                 patch.object(publisher, "load_cache", return_value=cache), \
-                patch.object(publisher, "save_cache") as save, \
+                patch.object(publisher, "save_cache", side_effect=saved.update) as save, \
                 patch.object(publisher, "release_firefox", return_value=True):
             self.assertEqual(publisher.main(), 0)
-            save.assert_called_once_with({"combined_hash": "same", "version": version})
+            save.assert_called_once()
+            self.assertEqual(saved["combined_hash"], "same")
+            self.assertEqual(saved["version"], version)
+            self.assertTrue(saved["stores"]["firefox"]["released"])
 
     def test_edge_initial_submission_is_not_success(self):
         import tempfile
@@ -156,3 +268,12 @@ class ChromeErrorReportingAndVersionSync(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual(chrome, firefox)
         self.assertEqual(chrome, match.group(1))
+
+    def test_publish_extensions_workflow_is_manual_only_with_split_cache_save(self):
+        root = Path(__file__).resolve().parent.parent
+        wf = (root / ".github/workflows/publish-extensions.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", wf)
+        self.assertNotIn("\n  push:", wf)
+        self.assertIn("actions/cache/restore@v4", wf)
+        self.assertIn("actions/cache/save@v4", wf)
+        self.assertIn("if: always()", wf)

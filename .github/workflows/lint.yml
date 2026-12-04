@@ -21,8 +21,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTC_WRAPPER: "sccache"
-  SCCACHE_GHA_ENABLED: "true"
   RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
 
 jobs:
@@ -35,9 +33,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.apt-cache
-          key: apt-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/*.yml') }}
-          restore-keys: |
-            apt-deps-${{ runner.os }}-
+          key: apt-deps-lint-v1-${{ runner.os }}
       # GPUI (the window) builds against these; the tray and the Secret Service use D-Bus without a library.
       # The TikTok test drives the runner's own Chrome.
       - run: |
@@ -49,13 +45,12 @@ jobs:
             libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libfontconfig-dev libfreetype-dev libssl-dev mold
           cp -n /var/cache/apt/archives/*.deb ~/.apt-cache/ 2>/dev/null || true
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-        with:
-          version: "v0.10.0"
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "streamerz-deps"
+          workspaces: |
+            . -> target
+            voice -> voice/target
+          shared-key: "linux-lint"
           cache-all-crates: true
       - run: cargo test --profile ci-test --locked
       - run: cargo test --profile ci-test -p streamerz-frontend --features test-support --locked
@@ -64,8 +59,9 @@ jobs:
       - run: cargo clippy --manifest-path voice/Cargo.toml --all-targets --locked -- -D warnings
       - name: Prune transient build artifacts before caching
         run: |
-          rm -rf target/release/incremental target/ci-test/incremental target/debug/incremental 2>/dev/null || true
-          find target -type f -name "*.d" -delete 2>/dev/null || true
+          rm -rf target/release/incremental target/ci-test/incremental target/debug/incremental \
+            voice/target/release/incremental voice/target/debug/incremental 2>/dev/null || true
+          find target voice/target -type f -name "*.d" -delete 2>/dev/null || true
       - name: Test extension lifecycle, platform checks and overlays
         run: >
           node --test dev/tiktok-extension.test.mjs dev/stream-check.test.mjs
