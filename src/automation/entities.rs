@@ -236,6 +236,42 @@ pub fn describe(kind: &str) -> Result<Value, String> {
     )
 }
 
+pub fn secret_keys<'a>(kind: &str, fields: &'a [F]) -> impl Iterator<Item = &'static str> + 'a {
+    let shared = crate::core::settings::shared_secret_keys(kind);
+    shared.iter().copied().chain(
+        fields
+            .iter()
+            .filter_map(|(key, _, widget)| (matches!(widget, Secret) && !shared.contains(key)).then_some(*key)),
+    )
+}
+
+pub fn redact_secrets(item: &mut crate::model::Obj, keys: impl Iterator<Item = &'static str>) {
+    for key in keys {
+        if let Some(value) = item
+            .get_mut(key)
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
+        {
+            *value = super::edits::SECRET_MASK.into();
+        }
+    }
+}
+
+pub fn redact_form(kind: &str, form: &mut Value) {
+    for name in ["item", "new"] {
+        if let Some(item) = form.get_mut(name).and_then(Value::as_object_mut) {
+            let fields = fields(kind).or_else(|| crate::core::accounts::external_fields(kind));
+            redact_secrets(item, secret_keys(kind, fields.unwrap_or_default()));
+        }
+    }
+    if let Some(fields) = form["fields"].as_array_mut() {
+        for field in fields.iter_mut().filter(|field| field["widget"]["kind"] == "secret") {
+            let set = field["value"].as_str().is_some_and(|text| !text.is_empty());
+            field["value"] = if set { super::edits::SECRET_MASK } else { "" }.into();
+            field["set"] = set.into();
+        }
+    }
+}
+
 /// Prepare an unsaved draft or a JSON replacement using the same validation as ordinary editing.
 pub fn draft(config: &crate::Config, kind: &str, item_id: &str, request: &Value) -> Result<crate::model::Obj, String> {
     draft_of(form(config, kind, item_id)?, kind, request)

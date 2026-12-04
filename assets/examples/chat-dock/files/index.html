@@ -61,19 +61,24 @@
 // It reads the chat and writes in it, so its group has the permissions "Read the chat", "See follows,
 // subscriptions..." and "Send chat messages as you".
 let settings = streamerz.settings;
-streamerz.onSettings(s => {
-  settings = s;
-  document.body.style.fontSize = (Number(s.size) || 14) + "px";
-});
+const EVENT_KINDS = new Set(["sub", "resub", "giftsub", "giftbomb", "member", "gift", "raid"]);
+const entries = [];
 
-function add(line) {
-  // Still at the bottom: the list follows the new line. Scrolled up to read: it stays put.
-  const follow = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+function allowedEvent(line) {
+  if (!EVENT_KINDS.has(line.kind)) return false;
+  if (line.kind === "gift" && line.args && line.args.giftType === 1 && !line.args.repeatEnd) return false;
+  if (line.kind === "giftsub" && line.args && line.args.fromGiftBomb) return false;
+  return true;
+}
+
+function render(entry) {
+  const { line } = entry;
   const el = streamerz.line(line, {
     time: settings.showTime !== false,
     badges: settings.showBadges !== false,
     avatar: settings.showAvatars === true,
   });
+  if (entry.deleted) el.classList.add("deleted");
   // A click on a name starts an answer to them.
   const name = el.querySelector(".sz-name");
   if (name) name.onclick = () => {
@@ -81,23 +86,68 @@ function add(line) {
     if (line.platform) where.value = line.platform;
     text.focus();
   };
-  chat.append(el);
-  while (chat.children.length > 500) chat.firstChild.remove();
+  entry.el = el;
+  return el;
+}
+
+function redraw() {
+  const follow = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+  const shown = [];
+  for (const entry of entries) {
+    if (entry.isEvent && settings.showEvents === false) {
+      entry.el = null;
+      continue;
+    }
+    shown.push(render(entry));
+  }
+  chat.replaceChildren(...shown);
   if (follow) chat.scrollTop = chat.scrollHeight;
 }
 
-streamerz.chat(add, {
+streamerz.onSettings(s => {
+  settings = s;
+  document.body.style.fontSize = (Number(s.size) || 14) + "px";
+  if (entries.length) redraw();
+});
+
+function add(line, isEvent = false) {
+  if (!line) return;
+  if (isEvent && !allowedEvent(line)) return;
+  // Still at the bottom: the list follows the new line. Scrolled up to read: it stays put.
+  const follow = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+  const entry = { line, isEvent, deleted: !!line.deleted, el: null };
+  entries.push(entry);
+  while (entries.length > 500) {
+    const old = entries.shift();
+    if (old.el) old.el.remove();
+  }
+  if (isEvent && settings.showEvents === false) return;
+  chat.append(render(entry));
+  if (follow) chat.scrollTop = chat.scrollHeight;
+}
+
+// What a removal takes: one message (msgId), all of a user's (userId), or with neither the whole chat
+// of its platform (a moderator's /clear).
+function removes(r, platform, msg, user) {
+  if (r.platform && platform !== r.platform) return false;
+  if (r.msgId) return msg === r.msgId;
+  if (r.userId) return user === r.userId;
+  return !!r.platform;
+}
+
+streamerz.chat(line => add(line, false), {
   history: Number(settings.history) || 50,
   removed: r => {
-    for (const el of chat.children) {
-      const samePlatform = !r.platform || (el.dataset.user || "").startsWith(r.platform + ":");
-      if (r.msgId ? (el.dataset.msg === r.msgId && samePlatform) : (r.userId && el.dataset.user === r.platform + ":" + r.userId)) el.classList.add("deleted");
+    for (const entry of entries) {
+      const { platform, msgId, userId } = entry.line;
+      if (removes(r, platform || "", msgId || "", userId || "")) {
+        entry.deleted = true;
+        if (entry.el) entry.el.classList.add("deleted");
+      }
     }
   },
 });
-streamerz.alerts(line => {
-  if (settings.showEvents !== false) add(line);
-});
+streamerz.alerts(line => add(line, true));
 
 bar.onsubmit = async e => {
   e.preventDefault();

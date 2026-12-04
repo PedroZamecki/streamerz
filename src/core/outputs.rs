@@ -88,6 +88,18 @@ pub struct Output {
     pub key: String,
 }
 
+impl Output {
+    fn preference<'a>(&self, connection: &str, prefs: &'a [ObsOutputPref]) -> Option<&'a ObsOutputPref> {
+        prefs
+            .iter()
+            .find(|p| p.connection_id == connection && p.source == self.source && p.key == self.key)
+    }
+
+    pub(super) fn required_by(&self, connection: &str, prefs: &[ObsOutputPref]) -> bool {
+        self.preference(connection, prefs).is_none_or(|pref| pref.required)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Inventory {
@@ -132,10 +144,7 @@ pub fn platform_from_server(value: &str) -> Option<String> {
 pub fn apply_prefs(inventory: &mut Inventory, prefs: &[ObsOutputPref]) {
     let conn = &inventory.connection_id;
     for o in &mut inventory.outputs {
-        if let Some(pref) = prefs
-            .iter()
-            .find(|p| p.connection_id == *conn && p.source == o.source && p.key == o.key)
-        {
+        if let Some(pref) = o.preference(conn, prefs) {
             o.required = pref.required;
             if let Some(plat) = pref.platform.as_deref() {
                 if plat.is_empty() {
@@ -420,12 +429,13 @@ async fn control(port: &dyn ObsPort, conn: &str, o: &Output, start: bool) -> Res
 
 /// Validate the complete selection before mutating anything. A failure in one destination does not
 /// discard the result for another. Never implicitly start an unselected main stream.
-pub async fn change(
+async fn change(
     engine: &Engine,
     port: &dyn ObsPort,
     inventory: &Inventory,
     ids: &[String],
     start: bool,
+    required_only: bool,
 ) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("Select at least one output".into());
@@ -443,6 +453,9 @@ pub async fn change(
     let mut results = Vec::new();
     let mut main_failed = false;
     for o in selected {
+        if required_only && !o.required_by(&inventory.connection_id, &engine.config().obs_output_prefs) {
+            continue;
+        }
         if main_failed {
             results.push(json!({"id": o.id, "state": "error", "error": "Main stream did not start; additional outputs were not started"}));
             continue;
@@ -492,7 +505,7 @@ impl<'a> OutputEvents<'a> {
         let mut subs = crate::engine::events::Subs::new();
         crate::engine::events::update(
             &mut subs,
-            &json!({"ObsStudio": ["StreamingStarted", "StreamingStopped", "Disconnected", "Event"]}),
+            &json!({"Obs": ["StreamingStarted", "StreamingStopped", "Disconnected", "Event"]}),
             true,
         );
         engine.listen(id, &subs, &tx);
@@ -547,6 +560,17 @@ impl Drop for OutputEvents<'_> {
     }
 }
 
+pub(super) async fn change_required(
+    engine: &Engine,
+    connection: &str,
+    ids: &[String],
+    start: bool,
+) -> Result<Value, String> {
+    let port = engine.obs().ok_or("OBS is not connected")?;
+    let inventory = discover(port.as_ref(), connection).await?;
+    change(engine, port.as_ref(), &inventory, ids, start, true).await
+}
+
 pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let port = engine.obs().ok_or("OBS is not connected")?;
     let connection = text(req, "connectionId");
@@ -581,7 +605,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         .iter()
         .map(|id| id.as_str().map(str::to_owned).ok_or("Each output ID must be a string"))
         .collect::<Result<Vec<_>, _>>()?;
-    change(engine, port.as_ref(), &inventory, &ids, op == "start").await
+    change(engine, port.as_ref(), &inventory, &ids, op == "start", false).await
 }
 
 #[cfg(test)]
@@ -714,15 +738,22 @@ mod tests {
             assert!(!inventory.outputs.iter().any(|o| o.source == VERTICAL));
             obs.calls.borrow_mut().clear();
             let e = engine();
-            assert!(change(&e, &obs, &inventory, &[inventory.outputs[1].id.clone()], true)
-                .await
-                .is_err());
             assert!(
-                change(&e, &obs, &inventory, &[output("b", "obs", "main", "Main").id], true)
+                change(&e, &obs, &inventory, &[inventory.outputs[1].id.clone()], true, false)
                     .await
                     .is_err()
             );
-            assert!(change(&e, &obs, &inventory, &[], true).await.is_err());
+            assert!(change(
+                &e,
+                &obs,
+                &inventory,
+                &[output("b", "obs", "main", "Main").id],
+                true,
+                false
+            )
+            .await
+            .is_err());
+            assert!(change(&e, &obs, &inventory, &[], true, false).await.is_err());
             assert!(obs.calls.borrow().is_empty());
         });
     }
@@ -750,7 +781,7 @@ mod tests {
             obs.reply("aitum-multistream/start_output", json!({"success": true}));
             obs.reply("sorayuki.multi_rtmp/start_target", json!({"status": "start_requested"}));
             let ids: Vec<_> = inventory.outputs[1..].iter().map(|o| o.id.clone()).collect();
-            let result = change(&e, &obs, &inventory, &ids, true).await.unwrap();
+            let result = change(&e, &obs, &inventory, &ids, true, false).await.unwrap();
             assert_eq!(result["results"][0]["state"], "error");
             assert_eq!(result["results"][1]["state"], "requested");
             assert_eq!(result["results"][2]["state"], "requested");
@@ -777,18 +808,18 @@ mod tests {
             obs.reply("StartStream", json!({}));
             obs.reply("GetStreamStatus", json!({"outputActive": true}));
             obs.reply("aitum-multistream/start_output", json!({"success": true}));
-            let result = change(&e, &obs, &inventory, &ids, true).await.unwrap();
+            let result = change(&e, &obs, &inventory, &ids, true, false).await.unwrap();
             assert_eq!(result["results"][0]["state"], "confirmed");
             assert_eq!(obs.calls.borrow()[0].0, "StartStream");
             assert_eq!(obs.calls.borrow()[1].0, "GetStreamStatus");
             obs.calls.borrow_mut().clear();
             obs.reply("StopStream", json!({}));
             obs.reply("aitum-multistream/stop_output", json!({"success": true}));
-            change(&e, &obs, &inventory, &ids, false).await.unwrap();
+            change(&e, &obs, &inventory, &ids, false, false).await.unwrap();
             assert_eq!(obs.calls.borrow()[1].0, "StopStream");
             obs.calls.borrow_mut().clear();
             obs.reply("StartStream", json!({"testError": "No service configured"}));
-            let result = change(&e, &obs, &inventory, &ids, true).await.unwrap();
+            let result = change(&e, &obs, &inventory, &ids, true, false).await.unwrap();
             assert_eq!(result["results"][0]["state"], "error");
             assert_eq!(result["results"][1]["state"], "error");
             assert_eq!(obs.calls.borrow().len(), 1);
@@ -828,12 +859,12 @@ mod tests {
             obs.reply("GetStreamStatus", json!({"outputActive": false}));
             let e = engine();
             let mut events = OutputEvents::new(&e);
-            assert!(e.listening("ObsStudio", "StreamingStarted"));
-            e.emit("ObsStudio", "StreamingStopped", || json!({"connectionId": "other"}));
-            e.emit("ObsStudio", "StreamingStarted", || json!({"connectionId": "a"}));
+            assert!(e.listening("Obs", "StreamingStarted"));
+            e.emit("Obs", "StreamingStopped", || json!({"connectionId": "other"}));
+            e.emit("Obs", "StreamingStarted", || json!({"connectionId": "a"}));
             events.main_started(&obs, "a").await.unwrap();
             drop(events);
-            assert!(!e.listening("ObsStudio", "StreamingStarted"));
+            assert!(!e.listening("Obs", "StreamingStarted"));
         });
     }
 
@@ -925,12 +956,14 @@ mod tests {
                     "GetStreamStatus",
                     json!({"outputActive":true,"outputReconnecting":false}),
                 );
-                engine_clone.emit("ObsStudio","Event",||json!({"connectionId":"a","eventType":"StreamStateChanged","outputState":"OBS_WEBSOCKET_OUTPUT_RECONNECTED"}));
+                engine_clone.emit("Obs","Event",||json!({"connectionId":"a","eventType":"StreamStateChanged","outputState":"OBS_WEBSOCKET_OUTPUT_RECONNECTED"}));
             });
-            let result = change(&e, obs.as_ref(), &inventory, &[main.id], true).await.unwrap();
+            let result = change(&e, obs.as_ref(), &inventory, &[main.id], true, false)
+                .await
+                .unwrap();
             assert_eq!(result["results"][0]["state"], "confirmed");
             assert!(obs.calls.borrow().iter().all(|(kind, _)| kind == "GetStreamStatus"));
-            assert!(!e.listening("ObsStudio", "Event"));
+            assert!(!e.listening("Obs", "Event"));
             obs.reply("StopStream", json!({}));
             let mut main = output("a", "obs", "main", "Main");
             main.active = Some(false);
@@ -1044,7 +1077,7 @@ mod tests {
             let e = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let mut subs = crate::engine::events::Subs::new();
-            crate::engine::events::update(&mut subs, &json!({"ObsStudio": ["Connected"]}), true);
+            crate::engine::events::update(&mut subs, &json!({"Obs": ["Connected"]}), true);
             e.listen(123, &subs, &tx);
             e.obs_start();
             tokio::time::timeout(Duration::from_secs(15), rx.recv())

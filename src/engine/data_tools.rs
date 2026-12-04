@@ -307,33 +307,58 @@ async fn clipboard_write(text: &str) -> Result<(), String> {
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Ole::CF_UNICODETEXT,
         },
+        UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE},
     };
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    // SAFETY: the memory is sized for `wide`; the clipboard owns it once SetClipboardData takes it.
+    // SAFETY: the message-only window lives on this thread. The clipboard owns the allocation
+    // once SetClipboardData succeeds.
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("the clipboard is in use by another program".into());
-        }
-        EmptyClipboard();
         let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
-        let mut done = false;
-        if !memory.is_null() {
-            let to = GlobalLock(memory) as *mut u16;
-            if !to.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), to, wide.len());
-                GlobalUnlock(memory);
-                done = !SetClipboardData(u32::from(CF_UNICODETEXT), memory).is_null();
-            }
-            if !done {
-                GlobalFree(memory);
-            }
+        if memory.is_null() {
+            return Err("the clipboard text could not be allocated".into());
         }
-        CloseClipboard();
-        if done {
-            Ok(())
-        } else {
-            Err("the clipboard could not be set".into())
+        let result = (|| {
+            let to = GlobalLock(memory).cast::<u16>();
+            if to.is_null() {
+                return Err("the clipboard text could not be locked".into());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), to, wide.len());
+            GlobalUnlock(memory);
+            let owner = CreateWindowExW(
+                0,
+                windows::core::w!("STATIC").as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if owner.is_null() {
+                return Err("the clipboard window could not be created".into());
+            }
+            let result = if OpenClipboard(owner) == 0 {
+                Err("the clipboard is in use by another program".into())
+            } else {
+                let done = EmptyClipboard() != 0 && !SetClipboardData(u32::from(CF_UNICODETEXT), memory).is_null();
+                CloseClipboard();
+                if done {
+                    Ok(())
+                } else {
+                    Err("the clipboard could not be set".into())
+                }
+            };
+            DestroyWindow(owner);
+            result
+        })();
+        if result.is_err() {
+            GlobalFree(memory);
         }
+        result
     }
 }
 

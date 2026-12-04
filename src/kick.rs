@@ -116,6 +116,8 @@ pub fn clean_kick_channel(input: &str) -> String {
 pub struct KickConfig {
     pub channel: String,
     pub channel_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_user_id: Option<u64>,
     pub chatroom_id: Option<u64>,
     /// Not connected at start (it is by default, once there is a channel).
     pub manual_connect: bool,
@@ -1030,16 +1032,17 @@ pub async fn run_pusher_loop_url(
     }
     engine.set_chat_modes("kick", None);
     cache_sub_badges(&Value::Null);
+    ACTIVE.with_borrow_mut(std::collections::HashMap::clear);
     let is_live_pusher = pusher_url == KICK_PUSHER_URL && !run_once;
     let mut recent = RecentPusherEvents::default();
     let mut failures = 0u32;
     loop {
-        let cached_ids = {
+        let (cached_ids, cached_user_id) = {
             let c = cfg.borrow();
             if !c.kick.channel.trim().eq_ignore_ascii_case(&channel) {
                 return;
             }
-            (c.kick.channel_id, c.kick.chatroom_id)
+            ((c.kick.channel_id, c.kick.chatroom_id), c.kick.channel_user_id)
         };
         let details = if is_live_pusher {
             engine.set_chat_modes("kick", None);
@@ -1068,16 +1071,23 @@ pub async fn run_pusher_loop_url(
         if !cfg.borrow().kick.channel.trim().eq_ignore_ascii_case(&channel) {
             return;
         }
+        let u_id = details
+            .as_ref()
+            .and_then(|v| v["user_id"].as_u64())
+            .filter(|id| *id != 0)
+            .or(cached_user_id);
         if let Some(v) = &details {
             cache_sub_badges(&v["subscriber_badges"]);
             engine.set_chat_modes("kick", kick_chat_modes(&v["chatroom"]));
         }
-        if cached_ids != (Some(c_id), Some(cr_id)) {
+        if cached_ids != (Some(c_id), Some(cr_id)) || cached_user_id != u_id {
             engine.change(|c| {
                 c.kick.channel_id = Some(c_id);
+                c.kick.channel_user_id = u_id;
                 c.kick.chatroom_id = Some(cr_id);
             });
         }
+        crate::emotes::load_local(&cfg.borrow());
         let handshake = tokio::time::timeout(Duration::from_secs(15), async {
             let (mut ws, _) = crate::http::ws_connect(pusher_url).await.map_err(|e| e.to_string())?;
             loop {
@@ -1185,7 +1195,16 @@ pub async fn run_pusher_loop_url(
                     );
                 }
 
-                let uid = cfg.borrow().kick.broadcaster.as_ref().map(|b| b.user_id);
+                let uid = u_id.or_else(|| {
+                    let c = cfg.borrow();
+                    c.kick.channel_user_id.or_else(|| {
+                        c.kick
+                            .broadcaster
+                            .as_ref()
+                            .filter(|b| b.username.eq_ignore_ascii_case(&channel))
+                            .map(|b| b.user_id)
+                    })
+                });
                 let _extras = is_live_pusher.then(|| {
                     crate::emote_events::Abort(tokio::task::spawn_local(kick_extras(
                         engine.clone(),
@@ -1261,7 +1280,6 @@ pub async fn run_pusher_loop_url(
                             }
                         }
                         Message::Close(_) => {
-                            crate::core::status::record_failure("kick", crate::core::status::Failure::Closed);
                             crate::warn("Kick: connection closed by server".into());
                             break;
                         }
@@ -1274,18 +1292,8 @@ pub async fn run_pusher_loop_url(
                 } else {
                     failures.saturating_add(1)
                 };
-                connected.store(false, Ordering::Relaxed);
-                crate::host::changed();
-                let args = Obj::new();
-                engine.fire(
-                    T_KICK_DISCONNECTED,
-                    "KickBroadcasterChatDisconnected",
-                    "Kick",
-                    "kick",
-                    &args,
-                    |_| true,
-                );
-                engine.emit("Kick", "BroadcasterChatDisconnected", || json!(args));
+                crate::core::status::record_failure("kick", crate::core::status::Failure::Closed);
+                disconnect_pusher(&engine, &connected);
             }
             error => {
                 if failures == 0 {
@@ -1825,6 +1833,12 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 args.insert("isReply".into(), false.into());
             }
             ACTIVE.with_borrow_mut(|m| {
+                if m.len() >= 512 {
+                    m.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+                    if m.len() >= 2048 {
+                        m.clear();
+                    }
+                }
                 let who = json!({"userId": user_id, "userName": args["userName"], "user": username});
                 m.insert(user_id.to_string(), (who, std::time::Instant::now()));
             });
@@ -2613,14 +2627,18 @@ mod tests {
     #[test]
     fn test_mock_pusher_protocol() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::engine::tests::run(mock_pusher_protocol());
+        crate::engine::tests::run(async {
+            for graceful in [true, false] {
+                mock_pusher_protocol(graceful).await;
+            }
+        });
     }
 
-    async fn mock_pusher_protocol() {
+    async fn mock_pusher_protocol(graceful: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
@@ -2676,8 +2694,14 @@ mod tests {
             });
             ws.send(Message::Text(follow_evt.to_string().into())).await.unwrap();
 
-            // Close connection
-            let _ = ws.send(Message::Close(None)).await;
+            let pin_evt = json!({
+                "event": "App\\Events\\PinnedMessageCreatedEvent",
+                "data": {"message": {"id": "chat-999", "content": "Pinned Kick message"}}
+            });
+            ws.send(Message::Text(pin_evt.to_string().into())).await.unwrap();
+            if graceful {
+                ws.send(Message::Close(None)).await.unwrap();
+            }
         });
 
         let mut config = Config::default();
@@ -2689,30 +2713,46 @@ mod tests {
             username: "KickTester".into(),
             token: KickToken::default(),
         });
-        // Connected, Authenticated and Disconnected fire as the socket opens and closes.
+        // The pin event must arrive before cleanup, and Disconnected must run once.
         let on = |id: &str, code: u32| {
             let mut a = crate::engine::tests::action(id, id, json!([]));
             a["triggers"] = json!([{"id": "t", "type": code, "enabled": true}]);
             a
         };
         config.actions = serde_json::from_value(json!({"actions": [
-            on("authed", T_KICK_AUTHENTICATED), on("up", T_KICK_CONNECTED), on("down", T_KICK_DISCONNECTED)]}))
+            on("authed", T_KICK_AUTHENTICATED), on("up", T_KICK_CONNECTED), on("down", T_KICK_DISCONNECTED),
+            on("pin", T_KICK_MESSAGE_PINNED)]}))
         .unwrap();
 
         let (tx, _rx) = watch::channel(config);
         let cfg_sender = Arc::new(tx);
         let engine = Engine::new(cfg_sender.clone(), |_| {});
         let connected = Arc::new(AtomicBool::new(false));
+        let other_pin = crate::engine::chatlog::Pin {
+            platform: "twitch".into(),
+            msg_id: "twitch-pin".into(),
+            ..Default::default()
+        };
+        engine.chat_pinned(other_pin.clone());
 
         let ws_url = format!("ws://{addr}");
-        run_pusher_loop_url(engine.clone(), cfg_sender.clone(), connected.clone(), &ws_url, true).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_pusher_loop_url(engine.clone(), cfg_sender, connected.clone(), &ws_url, true),
+        )
+        .await
+        .expect("mock Pusher session finished");
+        server.await.unwrap();
 
         assert!(!engine.first_words("kick", "1234"));
         assert!(!connected.load(Ordering::Relaxed));
+        assert_eq!(engine.chat_pins(), [other_pin]);
+        let failure = crate::core::status::failure("kick").unwrap();
+        assert_eq!(failure["reason"], crate::i18n::tr("conns.failure.closed"));
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut ran: Vec<String> = engine.history().iter().map(|r| r.name.clone()).collect();
         ran.sort();
-        assert_eq!(ran, ["authed", "down", "up"]);
+        assert_eq!(ran, ["authed", "down", "pin", "up"]);
     }
 
     /// A socket that goes quiet (no close, no pong) is dropped and opened again: chat didn't just stop.

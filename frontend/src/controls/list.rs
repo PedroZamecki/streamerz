@@ -2,6 +2,7 @@
 use super::{
     card::Card,
     form::Form,
+    page::{foldable, label_width},
     rows::{Action, Rows},
     sections::Sections,
     slot::Slot,
@@ -63,6 +64,8 @@ pub struct List {
     page_single: bool,
     /// The first list of the page: with no heading of its own, the page's header stands for it.
     page_lead: bool,
+    /// The width `set_fit` was last given.
+    fit_width: f32,
     selected_id: String,
     form: Option<Entity<Form>>,
     error: Option<crate::error::StreamerzError>,
@@ -83,13 +86,19 @@ pub struct List {
 const TABLE_HEAD: f32 = 24.;
 const FEWEST_ROWS: usize = 3;
 const MOST_ROWS: usize = 8;
+/// The table's width when its detail is beside it.
+const DETAIL_SIDE_TABLE_WIDTH: f32 = 260.;
+/// Whether a list `width` wide shows its detail beside the table rather than under it.
+fn detail_beside(detail_side: bool, width: f32) -> bool {
+    detail_side && width >= 600.
+}
+/// The width a list has in its dialog: the body of one `preferred` wide, inside its border.
+fn dialog_list_width(preferred: f32, window: &Window) -> f32 {
+    super::dialog::fit_width(preferred, window) - 2. * crate::theme::SPACE_LG - 2.
+}
 /// The height of a table sized to its `shown` rows: at least a few rows, `most` at most (it scrolls then).
 fn table_height(shown: usize, most: usize) -> f32 {
     TABLE_HEAD + CONTROL_HEIGHT * shown.clamp(FEWEST_ROWS, most.max(FEWEST_ROWS)) as f32 + 1.
-}
-/// About how wide a button with `label` is (icon, padding and text at the small size).
-fn label_width(label: &str) -> f32 {
-    52. + 7. * label.chars().count() as f32
 }
 /// A small rounded tag of a row (a lock, a retry time, the default star): an optional icon and a short text.
 fn pill(id: impl Into<ElementId>, icon: Option<&str>, text: Option<String>, cx: &App) -> Stateful<Div> {
@@ -248,6 +257,7 @@ impl List {
             page_title: String::new(),
             page_single: false,
             page_lead: false,
+            fit_width: 0.,
             selected_id: String::new(),
             form: None,
             error: None,
@@ -541,16 +551,22 @@ impl List {
         }
     }
     /// Sizes the table's columns to `width` before layout so the first frame and resizes match it.
+    /// The window gives it on every frame: the same width again does nothing, so a table then
+    /// measured a little narrower is not laid out back and forth.
     pub fn set_fit(&mut self, width: f32, cx: &mut Context<Self>) {
+        if width <= 1. || width == self.fit_width {
+            return;
+        }
+        self.fit_width = width;
         let Some(table) = &self.table else {
             return;
         };
-        let target = if self.model["detailSide"] == true && width >= 600. {
-            260.
+        let target = if detail_beside(self.model["detailSide"] == true, width) {
+            DETAIL_SIDE_TABLE_WIDTH
         } else {
             width
         };
-        if target > 1. && (target - table.read(cx).delegate().fit).abs() > 1. {
+        if (target - table.read(cx).delegate().fit).abs() > 1. {
             table.update(cx, |table, cx| {
                 table.delegate_mut().fit = target;
                 table.delegate_mut().layout();
@@ -909,8 +925,7 @@ impl List {
                 let width = model["dialogWidth"].as_f64().unwrap_or(560.) as f32;
                 let nested = cx.new(|cx| {
                     let mut list = List::new(model, format!("{}:dlist", self.route), window, cx);
-                    let fit = crate::controls::dialog::fit_width(width, window) - 2. * crate::theme::SPACE_LG - 2.;
-                    list.set_fit(fit, cx);
+                    list.set_fit(dialog_list_width(width, window), cx);
                     list
                 });
                 self.dialog_list_sub = Some(cx.subscribe_in(
@@ -1033,8 +1048,35 @@ impl List {
     }
 }
 impl List {
+    /// The core downloaded pictures: an open card or form asks again for the ones it still misses.
+    pub fn images_arrived(&mut self, cx: &mut Context<Self>) {
+        if let Some(card) = &self.card {
+            card.update(cx, |card, _| {
+                card.images_arrived();
+            });
+        }
+        if let Some(form) = &self.form {
+            form.update(cx, |form, cx| form.images_arrived(cx));
+        }
+        if let Some(nested) = &self.dialog_list {
+            nested.update(cx, |list, cx| list.images_arrived(cx));
+        }
+        if let Some(inline) = &self.inline {
+            inline.update(cx, |inline, cx| inline.images_arrived(cx));
+        }
+    }
+    /// The width of the whole list: its dialog's, else what the window gave `set_fit`.
+    fn list_width(&self, window: &Window) -> f32 {
+        self.model["dialogWidth"]
+            .as_f64()
+            .map_or(self.fit_width, |preferred| dialog_list_width(preferred as f32, window))
+    }
     /// Width available for this list's table, toolbar and button rows.
     fn available_width(&self, window: &Window, cx: &App) -> f32 {
+        // With its detail beside it, the table is only a part of the list.
+        if self.model["detailSide"] == true {
+            return self.list_width(window);
+        }
         let fit = self.table.as_ref().map_or(0., |table| table.read(cx).delegate().fit);
         if fit > 0. {
             fit
@@ -1090,17 +1132,11 @@ impl List {
                         && self.model["addTop"] == true
                         && self.model["addPrimary"] != false);
                 let tip = action.tip(&self.model);
-                Button::new(SharedString::from(format!("top-{}", action.id(&self.model))))
+                let button = Button::new(SharedString::from(format!("top-{}", action.id(&self.model))))
                     .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .flex_shrink_0()
-                    .when(words, |button| button.label(label.clone()))
-                    .when(!words, |button| {
-                        button.w(px(34.)).tooltip(tip.clone().unwrap_or_else(|| label.clone()))
-                    })
-                    .when(words, |button| button.when_some(tip, |button, tip| button.tooltip(tip)))
+                    .h(px(CONTROL_HEIGHT));
+                foldable(button, label, tip, words)
                     .when(primary, |button| button.primary())
-                    .accessibility_label(label)
                     .icon(action.icon(&self.model))
                     .disabled(!action.enabled(&self.model, None))
                     .on_click(cx.listener(move |list, _, window, cx| list.action(action, None, window, cx)))
@@ -1256,15 +1292,7 @@ impl List {
             return (!visible.is_empty()).then_some(buttons.child(line));
         }
         // Buttons fold to their icons when a label no longer fits (docs/UI.md): all of them together.
-        let room = if self.model["detailSide"] == true {
-            if let Some(dw) = self.model["dialogWidth"].as_f64() {
-                super::dialog::fit_width(dw as f32, window) - 2. * crate::theme::SPACE_LG
-            } else {
-                f32::from(window.viewport_size().width) - 200.
-            }
-        } else {
-            self.available_width(window, cx)
-        };
+        let room = self.available_width(window, cx);
         let fold = actions.chunks(per_row).any(|chunk| {
             let wanted: f32 = chunk.iter().map(|action| label_width(&action.label(&self.model))).sum();
             wanted + 8. * chunk.len() as f32 > room
@@ -1341,6 +1369,19 @@ impl Render for List {
             .flex_col()
             .gap(px(SPACE_SM))
             .on_key_down(cx.listener(|list, event: &KeyDownEvent, window, cx| {
+                // The Menu key and Shift+F10 open the selected row's menu, as a right-click does.
+                if super::rows::KeyMenu::wanted(&event.keystroke) && !window.has_active_dialog(cx) {
+                    let typing = list
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.read(cx).focus_handle(cx).contains_focused(window, cx));
+                    if let Some(table) = list.table.clone().filter(|_| !typing) {
+                        if Rows::open_key_menu(&table, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }
+                    return;
+                }
                 if event.keystroke.key != "f2"
                     || event.keystroke.modifiers.control
                     || event.keystroke.modifiers.alt
@@ -2369,12 +2410,7 @@ impl Render for List {
             // A table sized to its rows (a few at least, `tableRows` at most) when it shares the page
             // with other sections or with a detail; the only one on its page takes what is left.
             let shown = table.read(cx).delegate().model["rows"].as_array().map_or(0, Vec::len);
-            let available_w = if let Some(dw) = self.model["dialogWidth"].as_f64() {
-                super::dialog::fit_width(dw as f32, window) - 2. * crate::theme::SPACE_LG
-            } else {
-                f32::from(window.viewport_size().width) - 220.
-            };
-            let side_by_side = detail_side && available_w >= 600.;
+            let side_by_side = detail_beside(detail_side, self.list_width(window));
             let size_to_rows = hugs || self.model["tableRows"].is_u64();
             let most = self.model["tableRows"]
                 .as_u64()
@@ -2389,7 +2425,9 @@ impl Render for List {
             let table_box = div()
                 .relative()
                 .when(!side_by_side, |wrap| wrap.w_full())
-                .when(side_by_side, |wrap| wrap.w(px(260.)).h_full().flex_shrink_0())
+                .when(side_by_side, |wrap| {
+                    wrap.w(px(DETAIL_SIDE_TABLE_WIDTH)).h_full().flex_shrink_0()
+                })
                 .min_w_0()
                 .when_some(height, |wrap, height| wrap.h(px(height)).flex_shrink_0())
                 .when(!side_by_side && height.is_none(), |wrap| wrap.flex_1().min_h_0())
@@ -3324,6 +3362,102 @@ mod tests {
                 list.update(cx, |list, cx| list.update_model(empty, window, cx));
                 window.render_frame(cx);
                 assert!(list.read(cx).selected_id.is_empty());
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn a_detail_beside_the_table_follows_one_rule_and_settles_at_every_width(cx: &mut TestAppContext) {
+            let (window, host, list) = open_list(600., None, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                let mut model = commands_model();
+                model["detailSide"] = json!(true);
+                list.update(cx, |list, cx| list.update_model(model, window, cx));
+            })
+            .unwrap();
+            let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+            let _watching = cx.update(|cx| {
+                let table = list.read(cx).table.clone().expect("table");
+                let notified = notified.clone();
+                cx.observe(&table, move |_, _| notified.set(notified.get() + 1))
+            });
+            let fit = |cx: &gpui_kit::App| list.read(cx).table.as_ref().expect("table").read(cx).delegate().fit;
+            for folded in [false, true] {
+                for viewport in 600..=900 {
+                    let viewport = viewport as f32;
+                    // The sidebar folds by itself under 700 px.
+                    let sidebar = if folded || viewport < 700. {
+                        crate::theme::SIDEBAR_FOLDED_WIDTH
+                    } else {
+                        crate::theme::SIDEBAR_WIDTH
+                    };
+                    let width = viewport - sidebar - 2. * crate::theme::PAGE_PAD_X;
+                    let table_width = if width >= 600. {
+                        super::super::DETAIL_SIDE_TABLE_WIDTH
+                    } else {
+                        width
+                    };
+                    let at = format!("viewport={viewport} folded={folded}");
+                    cx.simulate_window_resize(window.into(), size(px(viewport), px(700.)));
+                    cx.update_window(window.into(), |_, window, cx| {
+                        assert_eq!(f32::from(window.viewport_size().width), viewport);
+                        host.update(cx, |host, _| host.width = width);
+                        list.update(cx, |list, cx| list.set_fit(width, cx));
+                        assert!((fit(cx) - table_width).abs() <= 1., "set_fit, {at}");
+                        window.render_frame(cx);
+                        let span = header_span(window);
+                        assert!((span - table_width).abs() <= 2., "drawn {span} wide, {at}");
+                    })
+                    .unwrap();
+                    cx.run_until_parked();
+                    notified.set(0);
+                    // The next frames give the same width: nothing is laid out again.
+                    for _ in 0..2 {
+                        cx.update_window(window.into(), |_, window, cx| {
+                            list.update(cx, |list, cx| list.set_fit(width, cx));
+                            window.render_frame(cx);
+                        })
+                        .unwrap();
+                        cx.run_until_parked();
+                    }
+                    assert_eq!(notified.get(), 0, "laid out again, {at}");
+                    cx.update(|cx| assert!((fit(cx) - table_width).abs() <= 1., "measured, {at}"));
+                }
+            }
+        }
+
+        #[gpui_kit::test]
+        fn a_width_measured_narrower_than_the_one_given_stays(cx: &mut TestAppContext) {
+            let (window, _host, list) = open_list(700., Some(800.), cx);
+            let fit = |cx: &gpui_kit::App| list.read(cx).table.as_ref().expect("table").read(cx).delegate().fit;
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, _, cx| {
+                assert!((fit(cx) - 700.).abs() <= 1., "measured");
+                list.update(cx, |list, cx| list.set_fit(800., cx));
+                assert!(
+                    (fit(cx) - 700.).abs() <= 1.,
+                    "the same width given again changes nothing"
+                );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn downloaded_pictures_reach_the_card_open_over_a_list(cx: &mut TestAppContext) {
+            let (window, _host, list) = open_list(800., Some(800.), cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                list.update(cx, |list, cx| {
+                    list.apply("dialog-view", json!({"card": {"id": "twitch|1"}}), window, cx);
+                    let found = json!({"card": {"picture": "https://cdn.example/avatar.png"}});
+                    list.apply("card-lookup", found, window, cx);
+                    list.apply("card-images", json!({"files": {}}), window, cx);
+                });
+                let card = list.read(cx).card.clone().expect("card opened");
+                assert!(card.read(cx).images_request().is_some(), "still missing");
+                list.update(cx, |list, cx| list.images_arrived(cx));
+                assert!(card.read(cx).images_request().is_none(), "asked again");
             })
             .unwrap();
         }

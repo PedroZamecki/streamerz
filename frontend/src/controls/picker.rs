@@ -28,6 +28,8 @@ pub struct Picker {
     pane: Entity<TreePane>,
     chosen: Option<Node>,
     form: Option<Entity<Form>>,
+    /// Why the pick's form didn't come (shown where the form would be).
+    error: Option<crate::error::StreamerzError>,
     authoring: bool,
     /// What the panel says while nothing is picked.
     hint: String,
@@ -48,6 +50,7 @@ impl Picker {
                     closed: true,
                     compact: true,
                     fold_buttons,
+                    in_dialog: true,
                     ..Options::default()
                 },
                 window,
@@ -58,6 +61,7 @@ impl Picker {
             PaneEvent::Selected(node) => {
                 picker.chosen = node.clone().filter(|node| node.kind == "item");
                 picker.form = None;
+                picker.error = None;
                 if picker.authoring {
                     cx.emit(Chosen(
                         picker.chosen.as_ref().map(|node| node.id.clone()).unwrap_or_default(),
@@ -77,11 +81,18 @@ impl Picker {
             pane,
             chosen: None,
             form: None,
+            error: None,
             authoring,
             hint,
             buttons_view: Slot::new(Self::buttons, cx),
             _subscription: subscription,
         }
+    }
+
+    /// Selects a row as a click would (another page's tests).
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn select_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.pane.update(cx, |pane, cx| pane.select(id, cx));
     }
 
     /// The width the dialog takes in this window.
@@ -96,6 +107,14 @@ impl Picker {
 
     pub fn set_form(&mut self, form: Entity<Form>, cx: &mut Context<Self>) {
         self.form = Some(form);
+        self.error = None;
+        cx.notify();
+    }
+
+    /// The pick's form couldn't be loaded: say why in the picker, where the form would be.
+    pub fn set_error(&mut self, error: crate::error::StreamerzError, cx: &mut Context<Self>) {
+        self.form = None;
+        self.error = Some(error);
         cx.notify();
     }
 
@@ -171,6 +190,9 @@ impl Picker {
                     .into_any_element(),
             });
         let path = text("path");
+        // An attached form says the description and the values itself (it is the one an action's own
+        // trigger or sub-action shows): said here too, the panel would repeat them.
+        let own_text = self.form.is_none();
         div()
             .id("picker-description")
             .size_full()
@@ -202,19 +224,26 @@ impl Picker {
                         }),
                 ),
             )
-            .child(
-                div()
-                    .text_size(px(FONT_BODY))
-                    .line_height(px(LINE_BODY))
-                    .text_color(theme.foreground)
-                    .child(super::markdown::inline("picker-text", text("text"))),
-            )
-            .when_some(detail["values"].as_str(), |panel, values| {
+            .when(own_text, |panel| {
+                panel.child(
+                    div()
+                        .id("picker-about")
+                        .test_support()
+                        .text_size(px(FONT_BODY))
+                        .line_height(px(LINE_BODY))
+                        .text_color(theme.foreground)
+                        .child(super::markdown::inline("picker-text", text("text"))),
+                )
+            })
+            .when_some(detail["values"].as_str().filter(|_| own_text), |panel, values| {
                 panel.child(super::notice::info(values, cx))
             })
             // Why it can't run yet (not logged in, more permissions needed) and what to do.
-            .when_some(detail["unready"].as_str(), |panel, why| {
+            .when_some(detail["unready"].as_str().filter(|_| own_text), |panel, why| {
                 panel.child(super::notice::info(why, cx))
+            })
+            .when_some(self.error.as_ref(), |panel, err| {
+                panel.child(super::notice::error(err, cx))
             })
             .when_some(self.form.clone(), |panel, form| panel.child(form))
             .into_any_element()
@@ -236,8 +265,14 @@ impl Render for Picker {
                 .flex_col()
                 .gap(px(SPACE_SM))
                 .h(px(height))
-                .child(div().h(px(150.)).flex_shrink_0().child(self.pane.clone()))
-                .child(panel.flex_1().min_h_0())
+                // The tree shares the height with the description, and has it all but the hint's room
+                // while nothing is picked.
+                .child(div().flex_1().min_h(px(150.)).child(self.pane.clone()))
+                .child(if self.chosen.is_some() {
+                    panel.flex_1().min_h_0()
+                } else {
+                    panel.flex_shrink_0()
+                })
         } else {
             div()
                 .flex()
@@ -401,6 +436,33 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_description_is_said_once_by_the_picker_or_by_its_form(cx: &mut TestAppContext) {
+        let (window, picker) = open_picker(sample_model("trigger"), 900., cx);
+        cx.update_window(window.into(), |_, _, cx| {
+            let pane = picker.read(cx).pane.clone();
+            pane.update(cx, |pane, cx| pane.select("101", cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("picker-about").is_some(),
+                "no form yet: the picker says it"
+            );
+            let form = follow_form(window, cx);
+            picker.update(cx, |picker, cx| picker.set_form(form, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("picker-about").is_none(), "the form says it");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn non_authoring_picker_emits_picked_and_renders_narrow_layout(cx: &mut TestAppContext) {
         let (window, picker) = open_picker(sample_model("sound"), 540., cx);
         let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
@@ -424,5 +486,134 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(*picked.borrow(), vec!["101"]);
+    }
+
+    fn follow_form(window: &mut Window, cx: &mut gpui_kit::App) -> Entity<Form> {
+        cx.new(|cx| {
+            Form::new(
+                json!({"title": "Follow", "fields": []}),
+                "actions:1:save".into(),
+                window,
+                cx,
+            )
+        })
+    }
+
+    #[gpui_kit::test]
+    fn collapse_all_or_a_search_keeps_the_pick_and_its_form(cx: &mut TestAppContext) {
+        let (window, picker) = open_picker(sample_model("trigger"), 900., cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let pane = picker.read(cx).pane.clone();
+            pane.update(cx, |pane, cx| pane.select("101", cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            let form = follow_form(window, cx);
+            picker.update(cx, |picker, cx| picker.set_form(form, cx));
+            let pane = picker.read(cx).pane.clone();
+            pane.update(cx, |pane, cx| pane.open_all(false, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(picker.read(cx).chosen.as_ref().map(|n| n.id.as_str()), Some("101"));
+            assert!(
+                picker.read(cx).form.is_some(),
+                "Collapse all keeps the half-filled form"
+            );
+            let pane = picker.read(cx).pane.clone();
+            let search = crate::controls::tree::tests::search_input(pane.read(cx)).expect("search");
+            search.update(cx, |search, cx| search.focus(window, cx));
+            window.input("zzz", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(picker.read(cx).chosen.as_ref().map(|n| n.id.as_str()), Some("101"));
+            assert!(
+                picker.read(cx).form.is_some(),
+                "a search that hides the pick keeps its form"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_form_that_failed_to_load_is_explained_inside_the_picker(cx: &mut TestAppContext) {
+        let (window, picker) = open_picker(sample_model("trigger"), 900., cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let pane = picker.read(cx).pane.clone();
+            pane.update(cx, |pane, cx| pane.select("101", cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            picker.update(cx, |picker, cx| picker.set_error("Twitch is not connected".into(), cx));
+            window.render_frame(cx);
+            let (inside, error) = (window.find("picker").bounds(), window.find("validation-error").bounds());
+            assert!(
+                inside.contains(&error.origin) && inside.contains(&error.bottom_right()),
+                "{error:?} inside {inside:?}"
+            );
+            // Picking again starts over.
+            let form = follow_form(window, cx);
+            picker.update(cx, |picker, cx| picker.set_form(form, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("validation-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_picks_the_selected_item(cx: &mut TestAppContext) {
+        let (window, picker) = open_picker(sample_model("sound"), 900., cx);
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let picked_cb = picked.clone();
+        cx.update_window(window.into(), |_, window, cx| {
+            cx.subscribe(&picker, move |_, event: &Picked, _| {
+                picked_cb.borrow_mut().push(event.0.clone());
+            })
+            .detach();
+            window.render_frame(cx);
+            let pane = picker.read(cx).pane.clone();
+            pane.update(cx, |pane, cx| pane.select("101", cx));
+            window.render_frame(cx);
+            crate::controls::tree::tests::focus_rows(&pane, window, cx);
+            crate::controls::tree::tests::press("enter", window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*picked.borrow(), vec!["101"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_while_authoring_submits_the_form(cx: &mut TestAppContext) {
+        let (window, picker) = open_picker(sample_model("trigger"), 900., cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let pane = picker.read(cx).pane.clone();
+            pane.update(cx, |pane, cx| pane.select("101", cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let form = cx
+            .update_window(window.into(), |_, window, cx| {
+                let form = follow_form(window, cx);
+                picker.update(cx, |picker, cx| picker.set_form(form.clone(), cx));
+                window.render_frame(cx);
+                assert!(!form.read(cx).pending);
+                let pane = picker.read(cx).pane.clone();
+                crate::controls::tree::tests::focus_rows(&pane, window, cx);
+                crate::controls::tree::tests::press("enter", window, cx);
+                form
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(form.read(cx).pending, "Enter submits the attached form"));
     }
 }

@@ -92,7 +92,7 @@ fn value_me(model: &Value) -> Vec<String> {
 
 /// What is listed above a send box while a command or a name is being typed.
 struct Suggest {
-    pane: usize,
+    draft: Draft,
     /// Typing a name (an `@`), not a command.
     mention: bool,
     header: String,
@@ -101,6 +101,23 @@ struct Suggest {
     rows: Vec<Value>,
     at: usize,
 }
+
+/// A suggestion is only valid for the exact text and caret position the core saw.
+#[derive(PartialEq, Eq)]
+struct Draft {
+    pane: usize,
+    text: String,
+    cursor: usize,
+}
+
+impl Draft {
+    fn matches(&self, input: &InputState) -> bool {
+        input.cursor_position().character as usize == self.cursor && input.value().as_ref() == self.text.as_str()
+    }
+}
+
+// Requests can outlive the Chat page. A new page must not reuse a previous page's id.
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// The line whose name the pointer rests on (0: none).
 static HOVERED: AtomicU64 = AtomicU64::new(0);
@@ -128,8 +145,6 @@ struct Pane {
     seqs: Vec<u64>,
     at: Vec<usize>,
     input: Entity<InputState>,
-    /// The text last asked about: an answer for other text is out of date.
-    typed: String,
 }
 
 /// Draft held across a `"send"` round trip so a validation error restores what the user typed.
@@ -156,13 +171,14 @@ pub struct ChatView {
     read_again: bool,
     error: Option<crate::error::StreamerzError>,
     notice: Option<String>,
-    pending_send: Option<PendingSend>,
+    pending_sends: HashMap<u64, PendingSend>,
     /// A header or account picture is on its way: the page is read again when pictures land.
     wants_pictures: bool,
     /// The names of our own accounts (lower case): a tag of one is a mention of us.
     me: Vec<String>,
     /// The list open above a send box: what the core suggested for what is typed.
     suggest: Option<Suggest>,
+    suggest_request: Option<(u64, Draft)>,
     /// When each line that came while the page was open appeared, for its fade in (lines are dropped
     /// from here once they are fully in).
     born: HashMap<u64, std::time::Instant>,
@@ -209,7 +225,6 @@ impl ChatView {
                 seqs: Vec::new(),
                 at: Vec::new(),
                 input,
-                typed: String::new(),
             });
         }
         let all_input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -234,10 +249,11 @@ impl ChatView {
             read_again: false,
             error: None,
             notice: None,
-            pending_send: None,
+            pending_sends: HashMap::new(),
             wants_pictures: false,
             me: Vec::new(),
             suggest: None,
+            suggest_request: None,
             born: HashMap::new(),
             fading: false,
             view_ids: Vec::new(),
@@ -330,16 +346,23 @@ impl ChatView {
         for_each_line_url(line, |url| self.images.want(url));
     }
 
-    pub fn update_model(&mut self, value: Value, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn update_model(&mut self, mut value: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let fresh = match value
+            .get_mut("chat")
+            .and_then(|chat| chat.get_mut("lines"))
+            .map(Value::take)
+        {
+            Some(Value::Array(lines)) => lines,
+            _ => Vec::new(),
+        };
         let chat = &value["chat"];
-        let fresh: Vec<Value> = chat["lines"].as_array().cloned().unwrap_or_default();
         let fresh_empty = fresh.is_empty();
         let replaced = chat["reset"] == true;
         if replaced {
             self.lines.clear();
             self.born.clear();
         }
-        let fade = value["chat"]["fadeIn"].as_u64().unwrap_or(0);
+        let fade = chat["fadeIn"].as_u64().unwrap_or(0);
         let now = std::time::Instant::now();
         for line in &fresh {
             self.want(line);
@@ -373,11 +396,15 @@ impl ChatView {
             }
         }
         self.images.ask();
+        self.finish_read();
+        cx.notify();
+    }
+
+    fn finish_read(&mut self) {
         self.reading = false;
         if std::mem::take(&mut self.read_again) {
             self.refresh();
         }
-        cx.notify();
     }
 
     /// Redraw about 30 times a second while lines are fading in, and not at all when none is.
@@ -469,6 +496,9 @@ impl ChatView {
     }
 
     fn submit(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_sends.values().any(|pending| pending.pane == Some(pane)) {
+            return;
+        }
         let Some(shown) = self.panes.get(pane) else { return };
         let text = shown.input.read(cx).value().trim().to_owned();
         if text.is_empty() {
@@ -476,43 +506,80 @@ impl ChatView {
         }
         let platform = shown.platform.unwrap_or("all");
         let input = shown.input.clone();
-        let mut request =
-            json!({"request": "StreamerzChat", "op": "send", "platform": platform, "text": text, "id": "chat:send"});
+        let request = json!({"request": "StreamerzChat", "op": "send", "platform": platform, "text": text});
+        self.send_message(Some(pane), text, request);
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.close_suggest(pane);
+        cx.notify();
+    }
+
+    fn send_message(&mut self, pane: Option<usize>, text: String, mut request: Value) {
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        request["id"] = format!("chat:send:{id}").into();
         if let Some((seq, _, _)) = &self.reply {
             request["replySeq"] = (*seq).into();
         }
+        self.pending_sends.insert(
+            id,
+            PendingSend {
+                pane,
+                text,
+                reply: self.reply.take(),
+            },
+        );
         send(request);
-        self.pending_send = Some(PendingSend {
-            pane: Some(pane),
-            text,
-            reply: self.reply.clone(),
-        });
-        input.update(cx, |input, cx| input.set_value("", window, cx));
-        self.reply = None;
-        self.suggest = None;
-        cx.notify();
     }
 
     /// Ask the core what fits what is typed: Twitch's and Kick's commands after a `/`, names after an `@`.
     fn ask_suggest(&mut self, pane: usize, cx: &mut Context<Self>) {
-        let Some(shown) = self.panes.get_mut(pane) else {
+        let Some(shown) = self.panes.get(pane) else {
             return;
         };
         let platform = shown.platform.unwrap_or("all");
         let input = shown.input.read(cx);
-        let text = input.value().to_string();
-        let cursor = input.cursor_position().character as usize;
-        shown.typed.clone_from(&text);
-        if text.is_empty() {
-            if self.suggest.take().is_some() {
+        let draft = Draft {
+            pane,
+            text: input.text().to_string(),
+            cursor: input.cursor_position().character as usize,
+        };
+        if draft.text.is_empty() {
+            if self.close_suggest(pane) {
                 cx.notify();
             }
             return;
         }
+        if self
+            .suggest_request
+            .as_ref()
+            .is_some_and(|(_, pending)| pending == &draft)
+            || self.suggest.as_ref().is_some_and(|open| open.draft == draft)
+        {
+            return;
+        }
+        if self.suggest.take().is_some() {
+            cx.notify();
+        }
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         send(
-            json!({"request": "StreamerzChat", "op": "suggest", "platform": platform, "text": text,
-            "cursor": cursor, "id": format!("chat:suggest:{pane}")}),
+            json!({"request": "StreamerzChat", "op": "suggest", "platform": platform, "text": draft.text,
+            "cursor": draft.cursor, "id": format!("chat:suggest:{id}")}),
         );
+        self.suggest_request = Some((id, draft));
+    }
+
+    fn close_suggest(&mut self, pane: usize) -> bool {
+        let pending = self
+            .suggest_request
+            .as_ref()
+            .is_some_and(|(_, draft)| draft.pane == pane);
+        if pending {
+            self.suggest_request = None;
+        }
+        let open = self.suggest.as_ref().is_some_and(|open| open.draft.pane == pane);
+        if open {
+            self.suggest = None;
+        }
+        pending || open
     }
 
     /// Draw the emotes the core found in what is typed as pictures inside the box: each one is an inline
@@ -524,9 +591,6 @@ impl ChatView {
         let input = shown.input.clone();
         let state = input.read(cx);
         let text = state.value().to_string();
-        if text != shown.typed {
-            return;
-        }
         let selection = state.selected_range();
         let old: Vec<(Range<usize>, String)> = state
             .tokens()
@@ -564,15 +628,18 @@ impl ChatView {
     fn complete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.suggest.take() else { return };
         let Some(row) = open.rows.get(open.at) else { return };
-        let Some(shown) = self.panes.get(open.pane) else {
+        let Some(shown) = self.panes.get(open.draft.pane) else {
             return;
         };
+        if !open.draft.matches(shown.input.read(cx)) {
+            cx.notify();
+            return;
+        }
         let fill = row["fill"].as_str().unwrap_or_default().to_owned();
         let more = row["more"] == true;
         let input = shown.input.clone();
-        let text = input.read(cx).value().to_string();
-        let cursor = input.read(cx).cursor_position().character as usize;
-        let chars: Vec<char> = text.chars().collect();
+        let cursor = open.draft.cursor;
+        let chars: Vec<char> = open.draft.text.chars().collect();
         let cursor = cursor.min(chars.len());
         let (new, at) = if open.mention {
             let before: String = chars[..open.start.min(cursor)].iter().collect();
@@ -595,31 +662,39 @@ impl ChatView {
                 cx,
             );
         });
-        self.ask_suggest(open.pane, cx);
+        self.ask_suggest(open.draft.pane, cx);
         cx.notify();
     }
 
     /// Keys while the list is up: the arrows pick, Tab finishes, Escape closes, and Enter finishes a
     /// command that is not typed in full (a finished one is sent).
     fn suggest_key(&mut self, pane: usize, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(open) = self.suggest.as_mut().filter(|open| open.pane == pane) else {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if self.close_suggest(pane) {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        let Some(open) = self.suggest.as_mut().filter(|open| open.draft.pane == pane) else {
             return;
         };
+        if !open.draft.matches(self.panes[pane].input.read(cx)) {
+            self.suggest = None;
+            cx.notify();
+            return;
+        }
         let count = open.rows.len().max(1);
-        match event.keystroke.key.as_str() {
+        match key {
             "down" => open.at = (open.at + 1) % count,
             "up" => open.at = (open.at + count - 1) % count,
             "tab" => self.complete(window, cx),
-            "escape" => self.suggest = None,
             "enter" => {
-                let Some(shown) = self.panes.get(pane) else {
-                    return;
-                };
-                let typed = shown.input.read(cx).value().to_string();
                 let sendable = open
                     .rows
                     .get(open.at)
-                    .is_some_and(|row| row["fill"] == typed.as_str() && row["more"] != true);
+                    .is_some_and(|row| row["fill"] == open.draft.text.as_str() && row["more"] != true);
                 if sendable {
                     self.suggest = None;
                     return;
@@ -634,12 +709,18 @@ impl ChatView {
 
     /// "Message all" (or a reply when all the chats show together): one box that sends to every chat.
     fn submit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_sends.values().any(|pending| pending.pane.is_none()) {
+            return;
+        }
         let text = self.all_input.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
         }
-        let targets: Vec<String> = self.all_targets.iter().cloned().collect();
-        let mut request = json!({
+        let targets: Vec<&str> = self.selected_message_targets().collect();
+        if targets.is_empty() {
+            return;
+        }
+        let request = json!({
             "request": "StreamerzChat",
             "op": "send",
             "platform": "all",
@@ -647,21 +728,26 @@ impl ChatView {
             "targets": targets,
             "use_bot": self.all_bot,
             "fallback": self.all_fallback,
-            "id": "chat:send"
         });
-        if let Some((seq, _, _)) = &self.reply {
-            request["replySeq"] = (*seq).into();
-        }
-        send(request);
-        self.pending_send = Some(PendingSend {
-            pane: None,
-            text,
-            reply: self.reply.clone(),
-        });
+        self.send_message(None, text, request);
         self.all_input.update(cx, |input, cx| input.set_value("", window, cx));
-        self.reply = None;
         window.close_dialog(cx);
         cx.notify();
+    }
+
+    fn message_platforms(&self) -> impl Iterator<Item = &Value> {
+        let chat = &self.model["chat"];
+        chat["platforms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(move |platform| chat["historyDisabled"] != true && platform["send"] == true)
+    }
+
+    fn selected_message_targets(&self) -> impl Iterator<Item = &str> {
+        self.message_platforms()
+            .filter_map(|platform| platform["id"].as_str())
+            .filter(|id| self.all_targets.contains(*id))
     }
 
     /// The Message all box in a dialog, for a reply or for every chat at once.
@@ -671,17 +757,22 @@ impl ChatView {
         let reply = self.reply.clone();
         let input = self.all_input.clone();
         let owner = cx.entity().downgrade();
-        let platforms = self.model["chat"]["platforms"].as_array().cloned().unwrap_or_default();
         input.update(cx, |input, cx| input.focus(window, cx));
         window.open_dialog(cx, move |dialog, window, cx| {
             let owner = owner.clone();
             let theme = cx.theme().clone();
-            let texts = owner.upgrade().map(|o| o.read(cx).texts().clone()).unwrap_or_default();
-            let (all_targets, all_bot, all_fallback) = owner
+            let (texts, platforms, all_targets, all_bot, all_fallback, can_send) = owner
                 .upgrade()
                 .map(|o| {
                     let v = o.read(cx);
-                    (v.all_targets.clone(), v.all_bot, v.all_fallback)
+                    (
+                        v.texts().clone(),
+                        v.model["chat"]["platforms"].as_array().cloned().unwrap_or_default(),
+                        v.all_targets.clone(),
+                        v.all_bot,
+                        v.all_fallback,
+                        v.selected_message_targets().next().is_some(),
+                    )
                 })
                 .unwrap_or_default();
             let plat_checks = platforms.iter().map(|p| {
@@ -710,12 +801,13 @@ impl ChatView {
                         .on_click(move |checked, _, cx| {
                             let target_id = target_id.clone();
                             let is_checked = *checked;
-                            let _ = owner.update(cx, |view, _| {
+                            let _ = owner.update(cx, |view, cx| {
                                 if is_checked {
                                     view.all_targets.insert(target_id);
                                 } else {
                                     view.all_targets.remove(&target_id);
                                 }
+                                cx.notify();
                             });
                         }),
                 )
@@ -734,6 +826,7 @@ impl ChatView {
                 .child(
                     Button::new("message-all-send")
                         .primary()
+                        .disabled(!can_send)
                         .icon(Icon::empty().path("icons/send.svg"))
                         .label(send_label.clone())
                         .on_click(move |_, window, cx| {
@@ -791,7 +884,10 @@ impl ChatView {
                                         .checked(all_bot)
                                         .on_click(move |checked, _, cx| {
                                             let is_checked = *checked;
-                                            let _ = owner_role.update(cx, |view, _| view.all_bot = is_checked);
+                                            let _ = owner_role.update(cx, |view, cx| {
+                                                view.all_bot = is_checked;
+                                                cx.notify();
+                                            });
                                         }),
                                 )
                                 .child(
@@ -801,7 +897,10 @@ impl ChatView {
                                         .checked(all_fallback)
                                         .on_click(move |checked, _, cx| {
                                             let is_checked = *checked;
-                                            let _ = owner_fb.update(cx, |view, _| view.all_fallback = is_checked);
+                                            let _ = owner_fb.update(cx, |view, cx| {
+                                                view.all_fallback = is_checked;
+                                                cx.notify();
+                                            });
                                         }),
                                 ),
                         )
@@ -817,8 +916,8 @@ impl ChatView {
         match operation {
             "read" => {
                 if failed {
-                    self.reading = false;
                     self.error = err;
+                    self.finish_read();
                     cx.notify();
                 } else {
                     self.error = None;
@@ -911,7 +1010,15 @@ impl ChatView {
                 }
             }
             _ if operation.starts_with("suggest:") => {
-                let pane = operation["suggest:".len()..].parse::<usize>().unwrap_or(0);
+                let Ok(id) = operation["suggest:".len()..].parse::<u64>() else {
+                    return;
+                };
+                let Some((_, draft)) = self.suggest_request.take_if(|(pending, _)| *pending == id) else {
+                    return;
+                };
+                if failed || !draft.matches(self.panes[draft.pane].input.read(cx)) {
+                    return;
+                }
                 // The words typed, with their emotes drawn as pictures in the box (their pictures asked for).
                 let parts = value["preview"].as_array().cloned().unwrap_or_default();
                 for part in &parts {
@@ -920,21 +1027,15 @@ impl ChatView {
                     }
                 }
                 self.images.ask();
-                if !failed && pane < self.panes.len() {
-                    self.inline_emotes(pane, &parts, window, cx);
-                }
+                self.inline_emotes(draft.pane, &parts, window, cx);
                 let found = &value["suggest"];
                 let rows = found["rows"].as_array().cloned().unwrap_or_default();
-                self.suggest = (!failed && !rows.is_empty() && pane < self.panes.len()).then(|| Suggest {
-                    pane,
+                self.suggest = (!rows.is_empty()).then(|| Suggest {
+                    draft,
                     mention: found["mention"] == true,
                     header: found["header"].as_str().unwrap_or_default().to_owned(),
                     start: found["start"].as_u64().unwrap_or(0) as usize,
-                    at: self
-                        .suggest
-                        .as_ref()
-                        .filter(|old| old.pane == pane)
-                        .map_or(0, |old| old.at.min(rows.len() - 1)),
+                    at: 0,
                     rows,
                 });
                 cx.notify();
@@ -953,27 +1054,26 @@ impl ChatView {
                 self.refresh();
                 cx.notify();
             }
-            "send" => {
+            _ if operation.starts_with("send:") => {
+                let Some(pending) = operation["send:".len()..]
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|id| self.pending_sends.remove(&id))
+                else {
+                    return;
+                };
                 if failed {
                     self.error = err;
                     self.notice = None;
-                    if let Some(pending) = self.pending_send.take() {
-                        let target = match pending.pane {
-                            Some(index) => self.panes.get(index).map(|p| p.input.clone()),
-                            None => Some(self.all_input.clone()),
-                        };
-                        if let Some(input) = target {
-                            if input.read(cx).value().is_empty() {
-                                input.update(cx, |input, cx| input.set_value(pending.text, window, cx));
-                            }
-                        }
-                        if self.reply.is_none() {
-                            self.reply = pending.reply;
-                        }
+                    let input = pending.pane.map_or(&self.all_input, |index| &self.panes[index].input);
+                    if input.read(cx).value().is_empty() {
+                        input.update(cx, |input, cx| input.set_value(pending.text, window, cx));
+                    }
+                    if self.reply.is_none() {
+                        self.reply = pending.reply;
                     }
                 } else {
                     self.error = None;
-                    self.pending_send = None;
                     self.notice = value["notice"]
                         .as_str()
                         .filter(|text| !text.is_empty())
@@ -1374,13 +1474,33 @@ pub(super) fn card_body(
                 .gap(px(SPACE_MD))
                 .px(px(SPACE_LG))
                 .child(match face {
-                    Some(file) => img(file.clone())
-                        .id("card-picture")
-                        .size(px(66.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element(),
+                    Some(file) => {
+                        let fallback = move || {
+                            div()
+                                .size(px(66.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(0x000000).opacity(0.35))
+                                .child(
+                                    Icon::empty()
+                                        .path("icons/circle-user-round.svg")
+                                        .size(px(40.))
+                                        .text_color(on_banner),
+                                )
+                                .into_any_element()
+                        };
+                        img(file.clone())
+                            .id("card-picture")
+                            .size(px(66.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Cover)
+                            .with_fallback(fallback)
+                            .into_any_element()
+                    }
                     None => div()
                         .size(px(66.))
                         .flex_shrink_0()
@@ -1969,10 +2089,20 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                         height: 112.,
                     };
                     let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
+                    let fallback_name = emote.to_owned();
                     div()
                         .id(("emote-tip", emote_uid))
                         .flex_shrink_0()
-                        .child(picture(Some(file), size, ("emote", emote_uid)))
+                        .child(
+                            img(file.clone())
+                                .id(("emote", emote_uid))
+                                .h(px(size))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain)
+                                .with_fallback(move || {
+                                    div().text_color(muted).child(fallback_name.clone()).into_any_element()
+                                }),
+                        )
                         .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
                         .into_any_element()
                 }
@@ -2271,7 +2401,13 @@ impl ChatView {
             .small()
             .ghost()
             .when_some(face.clone(), |button, file| {
-                button.child(img(file).size(px(22.)).rounded_full().object_fit(ObjectFit::Cover))
+                button.child(
+                    img(file)
+                        .size(px(22.))
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(|| Icon::empty().path("icons/circle-user-round.svg").into_any_element()),
+                )
             })
             .when(face.is_none(), |button| {
                 button.icon(Icon::empty().path("icons/circle-user-round.svg"))
@@ -2408,13 +2544,23 @@ impl ChatView {
                     .flex_shrink_0(),
             )
             .child(match face {
-                Some(file) => img(file)
-                    .id(SharedString::from(format!("head-face-{id}")))
-                    .size(px(HEADER_ROW_HEIGHT))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element(),
+                Some(file) => {
+                    let muted = cx.theme().muted_foreground;
+                    img(file)
+                        .id(SharedString::from(format!("head-face-{id}")))
+                        .size(px(HEADER_ROW_HEIGHT))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(move || {
+                            Icon::empty()
+                                .path("icons/circle-user-round.svg")
+                                .size_4()
+                                .text_color(muted)
+                                .into_any_element()
+                        })
+                        .into_any_element()
+                }
                 None => Icon::empty()
                     .path("icons/circle-user-round.svg")
                     .size_4()
@@ -2437,11 +2583,380 @@ impl ChatView {
             )
     }
 
-    /// One column: its header, its lines and its send box. `platform` is `None` for the chats together,
-    /// which have neither a header nor a send box (Message all answers there).
-    fn column(&mut self, pane: usize, platform: Option<Value>, cx: &mut Context<Self>) -> Div {
-        let chat = self.model["chat"].clone();
-        let texts = chat["texts"].clone();
+    /// Active polls, pinned messages, and AutoMod held messages scoped to one column (`Some(platform)`)
+    /// or across all visible platforms (`None` in the combined view), along with the top inset in pixels
+    /// needed so the very first message stays readable below the floating overlay.
+    fn column_banners(&self, pane: usize, filter: Option<&str>, cx: &App) -> (Vec<AnyElement>, f32) {
+        let chat = &self.model["chat"];
+        let texts = &chat["texts"];
+        let text = |key: &str| texts[key].as_str().unwrap_or_default().to_owned();
+        let theme = cx.theme().clone();
+        let mut out = Vec::new();
+        let mut clearance = 0.0_f32;
+        for (poll_idx, poll) in chat["polls"].as_array().into_iter().flatten().enumerate() {
+            let platform = poll["platform"].as_str().unwrap_or("twitch");
+            if filter.is_some_and(|want| want != platform) {
+                continue;
+            }
+            let is_prediction = poll["prediction"] == true;
+            let kind = if is_prediction {
+                text("prediction")
+            } else {
+                text("poll")
+            };
+            let title = poll["title"].as_str().unwrap_or_default().to_owned();
+            let when = poll["when"].as_str().unwrap_or_default().to_owned();
+            let icon_path = if is_prediction {
+                "icons/trending-up.svg"
+            } else {
+                "icons/vote.svg"
+            };
+            let mut choices_col = div().flex().flex_col().gap(px(SPACE_XS));
+            let choices_len = poll["choices"].as_array().map_or(0, Vec::len);
+            for choice in poll["choices"].as_array().into_iter().flatten() {
+                let label = choice["label"].as_str().unwrap_or_default().to_owned();
+                let (is_best, stat) = poll_choice_stat(choice, is_prediction);
+                choices_col = choices_col.child(
+                    div()
+                        .relative()
+                        .h(px(HEADER_ROW_HEIGHT))
+                        .rounded(theme.radius)
+                        .bg(theme.muted.opacity(0.5))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_SM))
+                                .px(px(SPACE_SM))
+                                .size_full()
+                                .caption()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .when(is_best, |t| t.font_weight(FontWeight::BOLD))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .when(is_best, |t| t.font_weight(FontWeight::BOLD))
+                                        .child(stat),
+                                ),
+                        ),
+                );
+            }
+            clearance += 62. + (choices_len as f32) * (HEADER_ROW_HEIGHT + SPACE_XS);
+            out.push(
+                div()
+                    .id(SharedString::from(format!("poll-card-{pane}-{poll_idx}")))
+                    .test_support()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(SPACE_SM))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        div()
+                            .w(px(SPACE_XS))
+                            .rounded(px(2.))
+                            .bg(brand_color(platform))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_SM))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_SM))
+                                    .caption()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(Icon::empty().path(icon_path).size_3p5().flex_shrink_0())
+                                            .child(
+                                                div().min_w_0().truncate().font_weight(FontWeight::BOLD).child(kind),
+                                            ),
+                                    )
+                                    .when(!when.is_empty(), |header| {
+                                        header.child(div().flex_shrink_0().child(when))
+                                    }),
+                            )
+                            .child(div().min_w_0().font_weight(FontWeight::BOLD).body().child(title))
+                            .child(choices_col),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (pin_idx, pin) in chat["pins"].as_array().into_iter().flatten().enumerate() {
+            let platform = pin["platform"].as_str().unwrap_or("twitch");
+            if filter.is_some_and(|want| want != platform) {
+                continue;
+            }
+            let user = pin["user"].as_str().unwrap_or_default().to_owned();
+            let text_val = pin["text"].as_str().unwrap_or_default().to_owned();
+            let text_tip = text_val.clone();
+            let by = pin["by"].as_str().unwrap_or_default().to_owned();
+            let when = pin["when"].as_str().unwrap_or_default().to_owned();
+            let can_unpin = pin["canUnpin"] == true;
+            let msg_id = pin["msgId"].as_str().unwrap_or_default().to_owned();
+            let plat_id = platform.to_owned();
+            clearance += 56.;
+            out.push(
+                div()
+                    .id(SharedString::from(format!("pin-card-{pane}-{pin_idx}")))
+                    .test_support()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(SPACE_SM))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        div()
+                            .w(px(SPACE_XS))
+                            .rounded(px(2.))
+                            .bg(brand_color(platform))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_SM))
+                                    .caption()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(Icon::empty().path("icons/pin.svg").size_3().flex_shrink_0())
+                                            .child(div().min_w_0().truncate().child(by)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .flex_shrink_0()
+                                            .when(!when.is_empty(), |header| header.child(div().child(when)))
+                                            .when(can_unpin && !msg_id.is_empty(), |header| {
+                                                header.child(
+                                                    Button::new(SharedString::from(format!("unpin-{pane}-{pin_idx}")))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(Icon::empty().path("icons/pin-off.svg"))
+                                                        .tooltip(text("unpin"))
+                                                        .accessibility_label(text("unpin"))
+                                                        .on_click(move |_, _, _| {
+                                                            send(json!({
+                                                                "request": "StreamerzChat",
+                                                                "op": "act",
+                                                                "platform": plat_id,
+                                                                "msgId": msg_id,
+                                                                "act": "unpin",
+                                                                "id": "chat:act"
+                                                            }));
+                                                        }),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(SPACE_XS))
+                                    .caption()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!("{user}:")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("pin-text-{pane}-{pin_idx}")))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(text_val)
+                                            .when(!text_tip.is_empty(), |el| {
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(text_tip.clone()).build(window, cx)
+                                                })
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // What AutoMod holds: Twitch only, shown on top of the Twitch chat (or the combined view).
+        if filter.is_none_or(|want| want == "twitch") {
+            for (held_idx, held) in chat["held"].as_array().into_iter().flatten().enumerate() {
+                let get = |k: &str| held[k].as_str().unwrap_or_default().to_owned();
+                let (id, user, said, title) = (get("msgId"), get("user"), get("text"), get("title"));
+                let said_tip = said.clone();
+                let decide = |allow: bool, label: String, icon: &str, id: String| {
+                    Button::new(SharedString::from(format!(
+                        "held-{}-{pane}-{held_idx}",
+                        if allow { "allow" } else { "deny" }
+                    )))
+                    .xsmall()
+                    .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                    .label(label)
+                    .on_click(move |_, _, _| {
+                        send(json!({"request": "StreamerzChat", "op": "held", "msgId": id, "allow": allow, "id": "chat:held"}));
+                    })
+                };
+                clearance += 60.;
+                out.push(
+                    div()
+                        .id(SharedString::from(format!("held-card-{pane}-{held_idx}")))
+                        .test_support()
+                        .flex()
+                        .flex_shrink_0()
+                        .gap(px(SPACE_SM))
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_SM))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .w(px(SPACE_XS))
+                                .rounded(px(2.))
+                                .bg(brand_color("twitch"))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_XS))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(SPACE_SM))
+                                        .caption()
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_XS))
+                                                .min_w_0()
+                                                .child(Icon::empty().path("icons/shield.svg").size_3().flex_shrink_0())
+                                                .child(div().min_w_0().truncate().child(title)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(SPACE_XS))
+                                                .flex_shrink_0()
+                                                .child(decide(true, get("allow"), "check", id.clone()))
+                                                .child(decide(false, get("deny"), "x", id.clone())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(SPACE_XS))
+                                        .caption()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(format!("{user}:")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("held-text-{pane}-{held_idx}")))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(said)
+                                                .when(!said_tip.is_empty(), |el| {
+                                                    el.tooltip(move |window, cx| {
+                                                        Tooltip::new(said_tip.clone()).build(window, cx)
+                                                    })
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if !out.is_empty() {
+            clearance += SPACE_SM;
+        }
+        (out, clearance)
+    }
+
+    /// Quiet status strip shown at the bottom of a chat column, directly above its composer.
+    fn mode_strip(id: SharedString, icon: &str, label: String, theme: &gpui_kit::component::Theme) -> AnyElement {
+        let tip = label.clone();
+        div()
+            .id(id)
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .px(px(SPACE_SM))
+            .flex_shrink_0()
+            .caption()
+            .text_color(theme.muted_foreground)
+            .child(Icon::empty().path(format!("icons/{icon}.svg")).size_3().flex_shrink_0())
+            .child(div().min_w_0().truncate().child(label))
+            .when(!tip.is_empty(), |el| {
+                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .into_any_element()
+    }
+
+    /// One column: its header, its banners, its lines, its active restrictions, and its send box.
+    /// `platform` is `None` for the chats together, which have neither a header nor a send box
+    /// (Message all answers there).
+    fn column(&self, pane: usize, platform: Option<&Value>, cx: &mut Context<Self>) -> Div {
+        let chat = &self.model["chat"];
+        let texts = &chat["texts"];
         let text = |key: &str| texts[key].as_str().unwrap_or_default().to_owned();
         let theme = cx.theme().clone();
         let this = cx.entity();
@@ -2460,15 +2975,35 @@ impl ChatView {
             .flex_1()
             .min_w_0()
             .min_h_0();
-        if let Some(platform) = &platform {
+        if let Some(platform) = platform {
             column = column.child(self.head(platform, cx));
         }
-        let empty = match &platform {
+        let (banners, banner_clearance) = self.column_banners(pane, platform.and_then(|p| p["id"].as_str()), cx);
+        let overlay = (!banners.is_empty()).then(|| {
+            div()
+                .id(SharedString::from(format!("chat-banners-{pane}")))
+                .test_support()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .shadow_sm()
+                .occlude()
+                .children(banners)
+                .into_any_element()
+        });
+        let empty = match platform {
             None => chat["connected"] == false && self.lines.is_empty(),
             Some(platform) => platform["connected"] == false && self.panes[pane].seqs.is_empty(),
         };
         let list = if chat["history"] == false || empty {
             let mut state = framed(div())
+                .id(SharedString::from(format!("chat-list-{pane}")))
+                .test_support()
+                .relative()
+                .overflow_hidden()
                 .flex_1()
                 .flex()
                 .flex_col()
@@ -2507,26 +3042,59 @@ impl ChatView {
                     );
                 }
             }
-            state.into_any_element()
+            state
+                .when_some(overlay, |el, overlay| el.child(overlay))
+                .into_any_element()
         } else {
             let rows = this.clone();
             let scroller = self.panes[pane].scroller.clone();
+            let mut scroller_el = MessageScroller::new(
+                SharedString::from(format!("chat-lines-{pane}")),
+                scroller,
+                move |at, _, cx| rows.read(cx).row(pane, at, &rows, cx),
+            )
+            .with_row_style(StyleRefinement::default().pb_0().px_0())
+            .with_jump_button_label(text("live"));
+            if banner_clearance > 0. {
+                scroller_el = scroller_el.with_list_style(StyleRefinement::default().pt(px(banner_clearance)));
+            }
             framed(div())
+                .id(SharedString::from(format!("chat-list-{pane}")))
+                .test_support()
+                .relative()
+                .overflow_hidden()
                 .flex_1()
                 .min_h_0()
-                .child(
-                    MessageScroller::new(
-                        SharedString::from(format!("chat-lines-{pane}")),
-                        scroller,
-                        move |at, _, cx| rows.read(cx).row(pane, at, &rows, cx),
-                    )
-                    .with_row_style(StyleRefinement::default().pb_0().px_0())
-                    .with_jump_button_label(text("live")),
-                )
+                .child(scroller_el)
+                .when_some(overlay, |el, overlay| el.child(overlay))
                 .into_any_element()
         };
         column = column.child(list);
         let Some(platform) = platform else {
+            // Combined view has no inline send box: show active restrictions at the bottom, named by platform.
+            let platforms = chat["platforms"].as_array();
+            for (idx, line) in chat["modes"].as_array().into_iter().flatten().enumerate() {
+                let Some(label) = line.as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let icon = platforms
+                    .into_iter()
+                    .flatten()
+                    .find(|p| {
+                        p["name"]
+                            .as_str()
+                            .is_some_and(|n| label.starts_with(n) && label[n.len()..].starts_with(':'))
+                    })
+                    .and_then(|p| p["modeIcon"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("info");
+                column = column.child(Self::mode_strip(
+                    SharedString::from(format!("chat-mode-all-{idx}")),
+                    icon,
+                    label.to_owned(),
+                    &theme,
+                ));
+            }
             return column;
         };
         let id = platform["id"].as_str().unwrap_or_default().to_owned();
@@ -2565,6 +3133,19 @@ impl ChatView {
                             }),
                     ),
             );
+        }
+        // Active chat restrictions sit directly above this chat's send box.
+        if let Some(modes) = platform["modes"].as_str().filter(|s| !s.is_empty()) {
+            let icon = platform["modeIcon"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("info");
+            column = column.child(Self::mode_strip(
+                SharedString::from(format!("chat-mode-{pane}")),
+                icon,
+                modes.to_owned(),
+                &theme,
+            ));
         }
         // The send box: who sends, what, the emotes and Send.
         if let Some((seq, who, said)) = self.reply.clone().filter(|(seq, _, _)| {
@@ -2627,7 +3208,7 @@ impl ChatView {
             .items_center()
             .gap(px(SPACE_SM))
             .flex_shrink_0()
-            .child(self.sender_button(&platform, &texts, cx))
+            .child(self.sender_button(platform, texts, cx))
             .child(
                 div()
                     .flex_1()
@@ -2718,7 +3299,7 @@ impl ChatView {
                     .on_click(cx.listener(move |view, _, window, cx| view.submit(pane, window, cx))),
             );
         // The commands or names that fit what is typed, over the list above the box.
-        if let Some(open) = self.suggest.as_ref().filter(|open| open.pane == pane) {
+        if let Some(open) = self.suggest.as_ref().filter(|open| open.draft.pane == pane) {
             let mut popup = div()
                 .absolute()
                 .left_0()
@@ -2776,10 +3357,10 @@ impl ChatView {
                                 .child(row["about"].as_str().unwrap_or_default().to_owned()),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if let Some(open) = view.suggest.as_mut() {
+                            if let Some(open) = view.suggest.as_mut().filter(|open| open.draft.pane == pane) {
                                 open.at = index;
+                                view.complete(window, cx);
                             }
-                            view.complete(window, cx);
                         })),
                 );
             }
@@ -2792,17 +3373,16 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = f32::from(window.viewport_size().width) < 760.;
-        let chat = self.model["chat"].clone();
-        let texts = chat["texts"].clone();
+        let chat = &self.model["chat"];
+        let texts = &chat["texts"];
         let text = |key: &str| texts[key].as_str().unwrap_or_default().to_owned();
         let theme = cx.theme().clone();
-        let platforms = chat["platforms"].as_array().cloned().unwrap_or_default();
-        let present: Vec<Value> = platforms
-            .iter()
+        let present: Vec<&Value> = chat["platforms"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter(|platform| platform["present"] == true)
-            .cloned()
             .collect();
-        let idle = chat["connected"] == false && self.lines.is_empty();
         let history_off = chat["historyDisabled"] == true;
         // The top bar: what the chat shows, then the page's actions.
         let mut shows = div()
@@ -2886,7 +3466,7 @@ impl Render for ChatView {
             })
             .child(
                 action("message-all", text("messageAll"), "megaphone")
-                    .disabled(idle || history_off)
+                    .disabled(self.message_platforms().next().is_none())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.reply = None;
                         view.message_all(window, cx);
@@ -2938,285 +3518,6 @@ impl Render for ChatView {
                     .child(div().child(text("off"))),
             );
         }
-        for (poll_idx, poll) in chat["polls"].as_array().into_iter().flatten().enumerate() {
-            let platform = poll["platform"].as_str().unwrap_or("twitch");
-            let is_prediction = poll["prediction"] == true;
-            let kind = if is_prediction {
-                text("prediction")
-            } else {
-                text("poll")
-            };
-            let title = poll["title"].as_str().unwrap_or_default().to_owned();
-            let when = poll["when"].as_str().unwrap_or_default().to_owned();
-            let icon_path = if is_prediction {
-                "icons/trending-up.svg"
-            } else {
-                "icons/vote.svg"
-            };
-            let mut choices_col = div().flex().flex_col().gap(px(SPACE_XS));
-            for choice in poll["choices"].as_array().into_iter().flatten() {
-                let label = choice["label"].as_str().unwrap_or_default().to_owned();
-                let (is_best, stat) = poll_choice_stat(choice, is_prediction);
-                choices_col = choices_col.child(
-                    div()
-                        .relative()
-                        .h(px(HEADER_ROW_HEIGHT))
-                        .rounded(theme.radius)
-                        .bg(theme.muted.opacity(0.5))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(SPACE_SM))
-                                .size_full()
-                                .caption()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .when(is_best, |t| t.font_weight(FontWeight::BOLD))
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .when(is_best, |t| t.font_weight(FontWeight::BOLD))
-                                        .child(stat),
-                                ),
-                        ),
-                );
-            }
-            page = page.child(
-                div()
-                    .id(SharedString::from(format!("poll-card-{poll_idx}")))
-                    .flex()
-                    .gap(px(SPACE_SM))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.table)
-                    .child(
-                        div()
-                            .w(px(SPACE_XS))
-                            .rounded(px(2.))
-                            .bg(brand_color(platform))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_SM))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .caption()
-                                    .text_color(theme.muted_foreground)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .child(Icon::empty().path(icon_path).size_3p5().flex_shrink_0())
-                                            .child(div().font_weight(FontWeight::BOLD).child(kind)),
-                                    )
-                                    .when(!when.is_empty(), |header| header.child(div().child(when))),
-                            )
-                            .child(div().font_weight(FontWeight::BOLD).body().child(title))
-                            .child(choices_col),
-                    ),
-            );
-        }
-        for (pin_idx, pin) in chat["pins"].as_array().into_iter().flatten().enumerate() {
-            let platform = pin["platform"].as_str().unwrap_or("twitch");
-            let user = pin["user"].as_str().unwrap_or_default().to_owned();
-            let text_val = pin["text"].as_str().unwrap_or_default().to_owned();
-            let by = pin["by"].as_str().unwrap_or_default().to_owned();
-            let when = pin["when"].as_str().unwrap_or_default().to_owned();
-            let can_unpin = pin["canUnpin"] == true;
-            let msg_id = pin["msgId"].as_str().unwrap_or_default().to_owned();
-            let plat_id = platform.to_owned();
-            page = page.child(
-                div()
-                    .id(SharedString::from(format!("pin-card-{pin_idx}")))
-                    .flex()
-                    .gap(px(SPACE_SM))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.table)
-                    .child(
-                        div()
-                            .w(px(SPACE_XS))
-                            .rounded(px(2.))
-                            .bg(brand_color(platform))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .caption()
-                                    .text_color(theme.muted_foreground)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .child(Icon::empty().path("icons/pin.svg").size_3().flex_shrink_0())
-                                            .child(div().child(by)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
-                                            .when(!when.is_empty(), |header| header.child(div().child(when)))
-                                            .when(can_unpin && !msg_id.is_empty(), |header| {
-                                                header.child(
-                                                    Button::new(SharedString::from(format!("unpin-{pin_idx}")))
-                                                        .xsmall()
-                                                        .ghost()
-                                                        .icon(Icon::empty().path("icons/pin-off.svg"))
-                                                        .tooltip(text("unpin"))
-                                                        .accessibility_label(text("unpin"))
-                                                        .on_click(move |_, _, _| {
-                                                            send(json!({
-                                                                "request": "StreamerzChat",
-                                                                "op": "act",
-                                                                "platform": plat_id,
-                                                                "msgId": msg_id,
-                                                                "act": "unpin",
-                                                                "id": "chat:act"
-                                                            }));
-                                                        }),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(SPACE_XS))
-                                    .caption()
-                                    .child(div().font_weight(FontWeight::BOLD).child(format!("{user}:")))
-                                    .child(div().flex_1().min_w_0().truncate().child(text_val)),
-                            ),
-                    ),
-            );
-        }
-        // What AutoMod holds: who, what and why, let through or kept out from here.
-        for (held_idx, held) in chat["held"].as_array().into_iter().flatten().enumerate() {
-            let get = |k: &str| held[k].as_str().unwrap_or_default().to_owned();
-            let (id, user, said, title) = (get("msgId"), get("user"), get("text"), get("title"));
-            let decide = |allow: bool, label: String, icon: &str, id: String| {
-                Button::new(SharedString::from(format!("held-{}-{held_idx}", if allow { "allow" } else { "deny" })))
-                    .xsmall()
-                    .icon(Icon::empty().path(format!("icons/{icon}.svg")))
-                    .label(label)
-                    .on_click(move |_, _, _| {
-                        send(json!({"request": "StreamerzChat", "op": "held", "msgId": id, "allow": allow, "id": "chat:held"}));
-                    })
-            };
-            page = page.child(
-                div()
-                    .id(SharedString::from(format!("held-card-{held_idx}")))
-                    .flex()
-                    .gap(px(SPACE_SM))
-                    .px(px(SPACE_MD))
-                    .py(px(SPACE_SM))
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.table)
-                    .child(
-                        div()
-                            .w(px(3.))
-                            .rounded(px(2.))
-                            .bg(brand_color("twitch"))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(SPACE_SM))
-                                    .caption()
-                                    .text_color(theme.muted_foreground)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .min_w_0()
-                                            .child(Icon::empty().path("icons/shield.svg").size_3().flex_shrink_0())
-                                            .child(div().min_w_0().truncate().child(title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(SPACE_XS))
-                                            .child(decide(true, get("allow"), "check", id.clone()))
-                                            .child(decide(false, get("deny"), "x", id.clone())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(SPACE_XS))
-                                    .caption()
-                                    .child(div().font_weight(FontWeight::BOLD).child(format!("{user}:")))
-                                    .child(div().flex_1().min_w_0().truncate().child(said)),
-                            ),
-                    ),
-            );
-        }
-        for line in chat["modes"].as_array().into_iter().flatten() {
-            page = page.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_SM))
-                    .px(px(SPACE_SM))
-                    .caption()
-                    .text_color(theme.muted_foreground)
-                    .child(Icon::empty().path("icons/info.svg").size_3().flex_shrink_0())
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(line.as_str().unwrap_or_default().to_owned()),
-                    ),
-            );
-        }
         let view = chat["view"].as_str().unwrap_or("all");
         let at_of = |id: &str| {
             PLATFORMS
@@ -3234,7 +3535,7 @@ impl Render for ChatView {
                 row
             }
             id if present.iter().any(|platform| platform["id"] == id) => {
-                let platform = present.iter().find(|platform| platform["id"] == id).cloned();
+                let platform = present.iter().find(|platform| platform["id"] == id).copied();
                 div()
                     .flex()
                     .flex_1()
@@ -3417,9 +3718,11 @@ mod tests {
     #[cfg(feature = "test-support")]
     mod ui {
         use super::super::{ChatView, MOST};
+        use gpui_kit::component::WindowExt;
+        use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
-            div, px, size, AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
-            Window, WindowBounds, WindowOptions,
+            div, px, size, AppContext, Bounds, Entity, IntoElement, KeyDownEvent, Keystroke, ParentElement, Render,
+            Styled, TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
         };
         use serde_json::json;
 
@@ -3448,8 +3751,7 @@ mod tests {
             })
         }
 
-        #[gpui_kit::test]
-        fn chat_caps_history_syncs_panes_and_reports_view_and_held_errors(cx: &mut TestAppContext) {
+        fn new_chat(cx: &mut TestAppContext) -> (WindowHandle<gpui_kit::base::Root>, Entity<ChatView>) {
             cx.update(|cx| {
                 gpui_kit::init(cx);
                 crate::theme::apply(true, cx);
@@ -3479,7 +3781,12 @@ mod tests {
                 window.downcast::<gpui_kit::base::Root>().expect("root window")
             });
             let chat = slot.borrow().clone().expect("chat created");
+            (window, chat)
+        }
 
+        #[gpui_kit::test]
+        fn chat_caps_history_syncs_panes_and_reports_view_and_held_errors(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
             cx.update_window(window.into(), |_, window, cx| {
                 // Feed MOST + 50 lines and verify history stays capped at MOST.
                 let batch: Vec<_> = (1..=(MOST as u64 + 50))
@@ -3501,10 +3808,26 @@ mod tests {
                 assert_eq!(view.lines[0]["seq"], 51);
                 assert_eq!(view.panes[0].seqs.len(), MOST);
                 assert_eq!(view.panes[1].seqs.len(), MOST);
+                assert!(view.model["chat"]["lines"].is_null());
 
                 // Non-HTTP costIcon ("coins") must not be queued for image downloads.
                 chat.update(cx, |view, _| {
                     assert_eq!(view.images.next_batch(), None);
+                });
+
+                chat.update(cx, |view, cx| {
+                    let line = json!({"seq": MOST as u64 + 51, "platform": "twitch"});
+                    view.update_model(base_chat(vec![line], false, MOST as u64 + 51), window, cx);
+                    assert_eq!(view.lines.len(), MOST);
+                    assert_eq!(view.lines[0]["seq"], 52);
+                    assert_eq!(view.panes[1].seqs.last(), Some(&(MOST as u64 + 51)));
+
+                    let replacement = json!({"seq": 1, "platform": "twitch"});
+                    view.update_model(base_chat(vec![replacement.clone()], true, 1), window, cx);
+                    assert_eq!(view.lines, vec![replacement]);
+                    assert_eq!(view.panes[0].seqs, vec![1]);
+                    assert_eq!(view.panes[1].seqs, vec![1]);
+                    assert!(view.model["chat"]["lines"].is_null());
                 });
 
                 // Errors from "view" and "held" are surfaced instead of swallowed.
@@ -3525,41 +3848,321 @@ mod tests {
                     );
                 });
                 assert!(chat.read(cx).error.is_some());
+            })
+            .unwrap();
+        }
 
-                // A failed send restores the user's draft and surfaces the validation error.
-                let long = "a".repeat(501);
+        #[gpui_kit::test]
+        fn chat_reissues_a_read_queued_while_the_previous_one_failed(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.refresh();
+                    view.refresh();
+                    assert!(view.reading && view.read_again);
+                    view.apply("read", json!({"status": "error", "error": "Read failed."}), window, cx);
+                    assert!(view.error.is_some());
+                    assert!(view.reading);
+                    assert!(!view.read_again);
+                    view.apply("read", base_chat(Vec::new(), false, 0), window, cx);
+                    assert!(view.error.is_none());
+                    assert!(!view.reading);
+                });
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn message_all_requires_an_available_target_and_keeps_the_unsent_draft(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                let mut model = base_chat(Vec::new(), false, 0);
+                model["chat"]["platforms"][0]["send"] = false.into();
+                chat.update(cx, |view, cx| view.update_model(model.clone(), window, cx));
+                window.render_frame(cx);
+                assert_eq!(window.find("message-all").disabled(), Some(true));
+
+                model["chat"]["platforms"][0]["send"] = true.into();
+                chat.update(cx, |view, cx| view.update_model(model, window, cx));
+                window.render_frame(cx);
+                assert_ne!(window.find("message-all").disabled(), Some(true));
+                window.click("message-all", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_ne!(window.find("message-all-send").disabled(), Some(true));
+                let bot = window.find("msg-all-bot").checked();
+                window.click("msg-all-bot", cx);
+                window.render_frame(cx);
+                assert_ne!(window.find("msg-all-bot").checked(), bot);
+                window.click("msg-all-plat-twitch", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find("message-all-send").disabled(), Some(true));
+                chat.update(cx, |view, cx| {
+                    let input = view.all_input.clone();
+                    input.update(cx, |input, cx| input.set_value("Keep this draft", window, cx));
+                    view.submit_all(window, cx);
+                    assert_eq!(input.read(cx).value(), "Keep this draft");
+                    assert!(view.pending_sends.is_empty());
+                });
+                assert!(window.has_active_dialog(cx));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn overlapping_chat_sends_keep_their_own_drafts(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let twitch = view.panes[1].input.clone();
+                    let youtube = view.panes[2].input.clone();
+                    let long = "a".repeat(501);
+                    twitch.update(cx, |input, cx| input.set_value(long.clone(), window, cx));
+                    view.submit(1, window, cx);
+                    let twitch_id = *view.pending_sends.keys().next().unwrap();
+                    youtube.update(cx, |input, cx| input.set_value("Second pane", window, cx));
+                    view.submit(2, window, cx);
+                    let youtube_id = *view.pending_sends.keys().find(|id| **id != twitch_id).unwrap();
+                    youtube.update(cx, |input, cx| input.set_value("New draft", window, cx));
+                    view.submit(2, window, cx);
+                    assert_eq!(view.pending_sends.len(), 2);
+                    assert_eq!(youtube.read(cx).value(), "New draft");
+
+                    // The second request can finish first. It must leave the first draft recoverable.
+                    let notice = "Sent as a regular message.";
+                    view.apply(
+                        &format!("send:{youtube_id}"),
+                        json!({"status": "ok", "sent": ["youtube"], "notice": notice}),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(view.notice.as_deref(), Some(notice));
+                    assert_eq!(twitch.read(cx).value(), "");
+                    view.apply(
+                        &format!("send:{twitch_id}"),
+                        json!({
+                            "status": "error", "error": "Twitch messages can have up to 500 characters."
+                        }),
+                        window,
+                        cx,
+                    );
+                    assert!(view.error.is_some());
+                    assert!(view.notice.is_none());
+                    assert_eq!(twitch.read(cx).value(), long);
+                    assert_eq!(youtube.read(cx).value(), "New draft");
+                    assert!(view.pending_sends.is_empty());
+                });
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn chat_suggestions_ignore_superseded_dismissed_and_moved_drafts(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            cx.update_window(window.into(), |_, window, cx| {
                 chat.update(cx, |view, cx| {
                     let input = view.panes[1].input.clone();
-                    input.update(cx, |input, cx| input.set_value(long.clone(), window, cx));
-                    view.submit(1, window, cx);
-                });
-                assert_eq!(chat.read(cx).panes[1].input.read(cx).value(), "");
-                chat.update(cx, |view, cx| {
-                    view.apply(
-                        "send",
-                        json!({"status": "error", "error": "Twitch messages can have up to 500 characters."}),
-                        window,
-                        cx,
-                    );
-                });
-                assert!(chat.read(cx).error.is_some());
-                assert_eq!(chat.read(cx).panes[1].input.read(cx).value(), long);
+                    let response = |fill| {
+                        json!({"status": "ok", "suggest": {
+                            "rows": [{"fill": fill, "title": fill}]
+                        }})
+                    };
+                    input.update(cx, |input, cx| input.set_value("/ban", window, cx));
+                    view.ask_suggest(1, cx);
+                    let old = view.suggest_request.as_ref().unwrap().0;
+                    input.update(cx, |input, cx| input.set_value("/timeout", window, cx));
+                    view.ask_suggest(1, cx);
+                    let current = view.suggest_request.as_ref().unwrap().0;
+                    view.apply(&format!("suggest:{old}"), response("/ban"), window, cx);
+                    assert!(view.suggest.is_none());
+                    view.apply(&format!("suggest:{current}"), response("/timeout "), window, cx);
+                    view.apply(&format!("suggest:{old}"), response("/ban"), window, cx);
+                    assert_eq!(view.suggest.as_ref().unwrap().rows[0]["fill"], "/timeout ");
 
-                // A stale-reply fallback succeeds with a notice banner that clears on the next send.
-                chat.update(cx, |view, cx| {
-                    view.apply(
-                        "send",
-                        json!({"status": "ok", "sent": ["twitch"], "notice": "Sent as a regular message."}),
+                    // A completion must not edit the draft after the caret moves.
+                    input.update(cx, |input, cx| input.set_selected_range(0..0, cx));
+                    view.complete(window, cx);
+                    assert!(view.suggest.is_none());
+                    assert_eq!(input.read(cx).value(), "/timeout");
+
+                    view.ask_suggest(1, cx);
+                    let dismissed = view.suggest_request.as_ref().unwrap().0;
+                    view.suggest_key(
+                        1,
+                        &KeyDownEvent {
+                            keystroke: Keystroke::parse("escape").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
                         window,
                         cx,
                     );
+                    view.apply(&format!("suggest:{dismissed}"), response("/timeout"), window, cx);
+                    assert!(view.suggest.is_none());
+                    assert!(view.suggest_request.is_none());
                 });
-                assert!(chat.read(cx).error.is_none());
-                assert_eq!(chat.read(cx).notice.as_deref(), Some("Sent as a regular message."));
-                chat.update(cx, |view, cx| {
-                    view.apply("send", json!({"status": "ok", "sent": ["twitch"]}), window, cx);
-                });
-                assert!(chat.read(cx).notice.is_none());
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn pins_polls_and_modes_stay_inside_their_own_columns_and_above_composer(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let side_model = |view_mode: &str| {
+                json!({
+                    "chat": {
+                        "gen": 1,
+                        "reset": true,
+                        "seq": 2,
+                        "lines": [
+                            {"seq": 1, "platform": "twitch", "user": "alice", "text": "hi", "parts": [{"t": "hi"}]},
+                            {"seq": 2, "platform": "kick", "user": "bob", "text": "yo", "parts": [{"t": "yo"}]}
+                        ],
+                        "platforms": [
+                            {
+                                "id": "twitch", "name": "Twitch", "present": true, "connected": true, "send": true,
+                                "modes": "Slow mode (5s)", "modeIcon": "timer",
+                                "room": {"name": "alanzoka", "picture": ""},
+                                "sender": {"name": "me", "picture": ""}
+                            },
+                            {
+                                "id": "kick", "name": "Kick", "present": true, "connected": true, "send": true,
+                                "modes": "Slow mode (3s)", "modeIcon": "timer",
+                                "room": {"name": "YoDa", "picture": ""},
+                                "sender": {"name": "me", "picture": ""}
+                            }
+                        ],
+                        "pins": [
+                            {
+                                "platform": "kick", "msgId": "k1", "user": "Psibocotom",
+                                "text": "Vila do Yodismo", "by": "Pinned by Psibocotom",
+                                "when": "3:00 left", "canUnpin": false
+                            }
+                        ],
+                        "held": [
+                            {
+                                "msgId": "h1", "user": "troll", "text": "held msg",
+                                "title": "AutoMod held", "allow": "Allow", "deny": "Deny"
+                            }
+                        ],
+                        "modes": ["Twitch: Slow mode (5s)", "Kick: Slow mode (3s)"],
+                        "connected": true,
+                        "history": true,
+                        "view": view_mode,
+                        "texts": {"sendPlaceholder": "Send", "show": "Show", "all": "All", "side": "Side by side"}
+                    }
+                })
+            };
+
+            cx.update_window(window.into(), |_, window, cx| {
+                // 1. Side-by-side: Twitch is pane 1, Kick is pane 3.
+                chat.update(cx, |view, cx| view.update_model(side_model("side"), window, cx));
+                window.render_frame(cx);
+
+                assert!(
+                    window.try_find("pin-card-3-0").is_some(),
+                    "Kick pin should render in Kick pane"
+                );
+                assert!(
+                    window.try_find("pin-card-1-0").is_none(),
+                    "Kick pin must not render in Twitch pane"
+                );
+                assert!(
+                    window.try_find("held-card-1-0").is_some(),
+                    "AutoMod held should render in Twitch pane"
+                );
+                assert!(
+                    window.try_find("held-card-3-0").is_none(),
+                    "AutoMod held must not render in Kick pane"
+                );
+                assert!(
+                    window.try_find("chat-mode-1").is_some(),
+                    "Twitch mode should render in Twitch pane"
+                );
+                assert!(
+                    window.try_find("chat-mode-3").is_some(),
+                    "Kick mode should render in Kick pane"
+                );
+
+                let tw_list = window.find("chat-list-1").bounds();
+                let kk_list = window.find("chat-list-3").bounds();
+                let tw_held = window.find("held-card-1-0").bounds();
+                let kk_pin = window.find("pin-card-3-0").bounds();
+                let tw_mode = window.find("chat-mode-1").bounds();
+                let kk_mode = window.find("chat-mode-3").bounds();
+                let tw_send = window.find("chat-send-1").bounds();
+                let kk_send = window.find("chat-send-3").bounds();
+
+                // Both framed chat boxes align at the exact same top edge; banners float on top inside each box.
+                assert_eq!(tw_list.origin.y, kk_list.origin.y, "chat boxes must align at the top");
+                assert!(
+                    kk_pin.origin.x >= kk_list.origin.x && kk_pin.right() <= kk_list.right(),
+                    "Kick pin must float inside Kick's chat box horizontally"
+                );
+                assert!(
+                    kk_pin.origin.y >= kk_list.origin.y && kk_pin.origin.y <= kk_list.origin.y + px(16.),
+                    "Kick pin must sit overlaid at the top of Kick's chat box"
+                );
+                assert!(
+                    tw_held.origin.x >= tw_list.origin.x
+                        && tw_held.right() <= tw_list.right()
+                        && tw_held.origin.y >= tw_list.origin.y
+                        && tw_held.origin.y <= tw_list.origin.y + px(16.),
+                    "AutoMod held banner must float at the top of Twitch's chat box"
+                );
+
+                // Each mode indicator sits at the bottom of its own column, below the list and above the composer.
+                assert!(
+                    tw_mode.origin.y >= tw_list.bottom() - px(1.),
+                    "Twitch mode must sit below Twitch list"
+                );
+                assert!(
+                    tw_mode.bottom() <= tw_send.origin.y + px(4.),
+                    "Twitch mode must sit above Twitch composer"
+                );
+                assert!(
+                    tw_mode.right() <= kk_list.origin.x + px(1.),
+                    "Twitch mode must stay in Twitch column"
+                );
+
+                assert!(
+                    kk_mode.origin.y >= kk_list.bottom() - px(1.),
+                    "Kick mode must sit below Kick list"
+                );
+                assert!(
+                    kk_mode.bottom() <= kk_send.origin.y + px(4.),
+                    "Kick mode must sit above Kick composer"
+                );
+                assert!(
+                    kk_mode.origin.x >= tw_list.right(),
+                    "Kick mode must stay in Kick column"
+                );
+
+                // 2. Single-platform Twitch view hides Kick's pin and Kick's mode.
+                chat.update(cx, |view, cx| view.update_model(side_model("twitch"), window, cx));
+                window.render_frame(cx);
+                assert!(window.try_find("pin-card-3-0").is_none());
+                assert!(window.try_find("pin-card-1-0").is_none());
+                assert!(window.try_find("held-card-1-0").is_some());
+                assert!(window.try_find("chat-mode-1").is_some());
+                assert!(window.try_find("chat-mode-3").is_none());
+
+                // 3. Combined view shows banners in pane 0 and platform-named modes at the bottom.
+                chat.update(cx, |view, cx| view.update_model(side_model("all"), window, cx));
+                window.render_frame(cx);
+                assert!(window.try_find("pin-card-0-0").is_some());
+                assert!(window.try_find("chat-mode-all-0").is_some());
+                assert!(window.try_find("chat-mode-all-1").is_some());
+                let all_list = window.find("chat-list-0").bounds();
+                let all_mode = window.find("chat-mode-all-0").bounds();
+                assert!(all_mode.origin.y >= all_list.bottom() - px(1.));
             })
             .unwrap();
         }

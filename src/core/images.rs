@@ -20,13 +20,46 @@ const MAX_PICTURE: u64 = 8 * 1024 * 1024;
 const DOWNLOAD_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 /// How much of a file is read to tell what kind of picture it is.
 const SNIFF_BYTES: usize = 512;
+/// Wait before retrying a failed picture download so broken or expired URLs don't spin.
+const FAIL_RETRY: std::time::Duration = std::time::Duration::from_secs(120);
+/// Most failed URLs remembered at once.
+const MAX_FAILED: usize = 2048;
+/// Touch a cached picture's mtime on cold load once it is older than a day so LRU pruning keeps active files.
+const TOUCH_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// Abandoned `.part` temp files older than this are removed during pruning.
+const ORPHAN_PART_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 thread_local! {
     /// Pictures on disk, by URL (this thread is the engine's: every request comes through it).
     static KNOWN: RefCell<HashMap<String, PathBuf>> = RefCell::default();
-    /// URLs being downloaded or already tried this run.
+    /// URLs being downloaded.
     static ASKED: RefCell<HashSet<String>> = RefCell::default();
+    /// URLs whose last download failed, with when it failed.
+    static FAILED: RefCell<HashMap<String, std::time::Instant>> = RefCell::default();
     static ARRIVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn recently_failed(url: &str) -> bool {
+    FAILED.with_borrow_mut(|failed| match failed.get(url) {
+        Some(at) if at.elapsed() < FAIL_RETRY => true,
+        Some(_) => {
+            failed.remove(url);
+            false
+        }
+        None => false,
+    })
+}
+
+fn record_failure(url: &str) {
+    FAILED.with_borrow_mut(|failed| {
+        if failed.len() >= MAX_FAILED {
+            failed.retain(|_, at| at.elapsed() < FAIL_RETRY);
+            if failed.len() >= MAX_FAILED {
+                failed.clear();
+            }
+        }
+        failed.insert(url.to_owned(), std::time::Instant::now());
+    });
 }
 static FETCHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_ONCE);
 
@@ -65,6 +98,9 @@ pub fn lookup(url: &str) -> Option<PathBuf> {
     if WARMING_NOW.with_borrow_mut(|now| now.get_mut(url).map(|asked| *asked = true).is_some()) {
         return None;
     }
+    if recently_failed(url) {
+        return None;
+    }
     let stem = stem(url);
     if ASKED.with_borrow_mut(|asked| {
         if asked.len() > 20_000 {
@@ -78,7 +114,7 @@ pub fn lookup(url: &str) -> Option<PathBuf> {
 }
 
 /// The file holding `url`, if it is on disk already.
-fn lookup_on_disk(url: &str) -> Option<PathBuf> {
+pub(crate) fn lookup_on_disk(url: &str) -> Option<PathBuf> {
     if let Some(path) = KNOWN.with_borrow(|known| known.get(url).cloned()) {
         if path.is_file() {
             return Some(path);
@@ -86,6 +122,19 @@ fn lookup_on_disk(url: &str) -> Option<PathBuf> {
         KNOWN.with_borrow_mut(|known| known.remove(url));
     }
     let path = on_disk(&stem(url))?;
+    // Refresh mtime on cold load if older than a day so pruning evicts unused files first.
+    if let Ok(meta) = path.metadata() {
+        if meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= TOUCH_AFTER)
+        {
+            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        }
+    }
     KNOWN.with_borrow_mut(|known| {
         if known.len() > 4000 {
             known.clear();
@@ -109,10 +158,20 @@ fn on_disk_in(folder: &std::path::Path, stem: &str) -> Option<PathBuf> {
 
 fn fetch(url: String, stem: String) {
     tokio::task::spawn_local(async move {
-        if download(&url, &stem).await.is_some() {
+        let result = finish_fetch(&url, download(&url, &stem)).await;
+        if result.is_some() {
+            FAILED.with_borrow_mut(|failed| failed.remove(&url));
             crate::host::images_changed();
+        } else {
+            record_failure(&url);
         }
     });
+}
+
+async fn finish_fetch<T>(url: &str, work: impl std::future::Future<Output = T>) -> T {
+    let result = work.await;
+    ASKED.with_borrow_mut(|asked| asked.remove(url));
+    result
 }
 
 /// The first bytes of a file, to tell what it holds.
@@ -141,9 +200,19 @@ fn kept(download: &crate::http::Download, part: &std::path::Path) -> Option<&'st
 async fn download(url: &str, stem: &str) -> Option<u64> {
     let _one = FETCHING.acquire().await;
     let folder = dir();
-    std::fs::create_dir_all(&folder).ok()?;
+    {
+        let _guard = crate::dev_write_guard().ok()?;
+        std::fs::create_dir_all(&folder).ok()?;
+    }
     let part = folder.join(format!("{stem}.part"));
     let got = tokio::time::timeout(DOWNLOAD_TIME, crate::http::download(url, &[], &part, MAX_PICTURE)).await;
+    let _guard = match crate::dev_write_guard() {
+        Ok(g) => g,
+        Err(_) => {
+            let _ = std::fs::remove_file(&part);
+            return None;
+        }
+    };
     let got = match got {
         Ok(Ok(got)) => kept(&got, &part).map(|extension| (extension, got.len)),
         _ => None,
@@ -158,6 +227,7 @@ async fn download(url: &str, stem: &str) -> Option<u64> {
     if crate::fileio::commit(&part, &folder.join(format!("{stem}.{extension}"))).is_err() {
         return None;
     }
+    drop(_guard);
     let count = ARRIVED.with(|arrived| {
         arrived.set(arrived.get() + 1);
         arrived.get()
@@ -211,15 +281,22 @@ pub fn warm(urls: Vec<String>, wanted: impl Fn() -> bool + 'static) {
                     bytes.set(bytes.get() + std::fs::metadata(path).map_or(0, |meta| meta.len()));
                     continue;
                 }
-                // Asked by a page already (being downloaded, or tried this run), or by a list before.
+                // Already being downloaded by a page or a list, or recently failed.
                 if ASKED.with_borrow(|asked| asked.contains(&url))
                     || WARMING_NOW.with_borrow(|now| now.contains_key(&url))
+                    || recently_failed(&url)
                 {
                     continue;
                 }
                 WARMING_NOW.with_borrow_mut(|now| now.insert(url.clone(), false));
-                bytes.set(bytes.get() + download(&url, &stem).await.unwrap_or(0));
-                if WARMING_NOW.with_borrow_mut(|now| now.remove(&url)) == Some(true) {
+                let got = download(&url, &stem).await;
+                if let Some(len) = got {
+                    FAILED.with_borrow_mut(|failed| failed.remove(&url));
+                    bytes.set(bytes.get() + len);
+                } else {
+                    record_failure(&url);
+                }
+                if WARMING_NOW.with_borrow_mut(|now| now.remove(&url)) == Some(true) && got.is_some() {
                     crate::host::images_changed();
                 }
             }
@@ -227,27 +304,46 @@ pub fn warm(urls: Vec<String>, wanted: impl Fn() -> bool + 'static) {
     }
 }
 
-/// Drop the least recently written pictures until the folder holds at most `keep` bytes.
+/// Drop orphaned `.part` files and the least recently used pictures until the folder holds at most `keep` bytes.
 fn prune(folder: &std::path::Path, keep: u64) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
-    let mut files: Vec<_> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
-            Some((meta.modified().ok()?, meta.len(), entry.path()))
-        })
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if path.extension().and_then(|e| e.to_str()) == Some("part") {
+            if meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= ORPHAN_PART_AGE)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if let Ok(modified) = meta.modified() {
+            files.push((modified, meta.len(), path));
+        }
+    }
     let mut total: u64 = files.iter().map(|file| file.1).sum();
     files.sort_unstable_by_key(|file| file.0);
+    let mut removed = false;
     for (_, length, path) in files {
         if total <= keep {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
             total -= length;
+            removed = true;
         }
+    }
+    if removed {
+        KNOWN.with_borrow_mut(|known| known.retain(|_, p| p.is_file()));
     }
 }
 
@@ -265,6 +361,18 @@ pub fn files(urls: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_and_evicted_downloads_can_be_requested_again() {
+        crate::engine::tests::run(async {
+            let url = "https://example.invalid/test";
+            for result in [None, Some(1), Some(1)] {
+                assert!(ASKED.with_borrow_mut(|asked| asked.insert(url.into())));
+                assert_eq!(finish_fetch(url, async { result }).await, result);
+                assert!(!ASKED.with_borrow(|asked| asked.contains(url)));
+            }
+        });
+    }
 
     #[test]
     fn pictures_are_named_by_what_they_are_not_by_their_address() {
@@ -349,5 +457,33 @@ mod tests {
         assert!(lookup("").is_none());
         assert!(lookup("file:///etc/passwd").is_none());
         assert_eq!(files(&["ftp://x"]), json!({}));
+    }
+
+    #[test]
+    fn prune_removes_orphan_part_files_and_failed_urls_back_off() {
+        let folder = std::env::temp_dir().join(format!("streamerz-images-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let stale_part = folder.join("stale.part");
+        let active_part = folder.join("active.part");
+        std::fs::write(&stale_part, b"partial").unwrap();
+        std::fs::write(&active_part, b"partial").unwrap();
+        let old = std::time::SystemTime::now() - ORPHAN_PART_AGE - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_part)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        prune(&folder, 1024);
+        assert!(!stale_part.exists(), "abandoned .part file should be removed");
+        assert!(active_part.exists(), "in-flight .part file should be kept");
+        let _ = std::fs::remove_dir_all(&folder);
+
+        let url = "https://example.invalid/broken-404.png";
+        assert!(!recently_failed(url));
+        record_failure(url);
+        assert!(recently_failed(url));
+        FAILED.with_borrow_mut(|f| f.remove(url));
     }
 }

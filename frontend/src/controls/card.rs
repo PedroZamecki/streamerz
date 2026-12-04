@@ -13,6 +13,8 @@ pub struct Card {
     /// it arrives after the card opened and survives the card being drawn again.
     lookup: Value,
     images: Pictures,
+    /// Pictures landed while a request was out: its reply may have been written before they did.
+    ask_again: bool,
     /// The box shows what actions get for them, not what they said.
     details: bool,
     /// How many times the platform was asked again while it had not finished.
@@ -33,6 +35,7 @@ impl Card {
             route,
             lookup: Value::Null,
             images,
+            ask_again: false,
             details: false,
             retries: 0,
         };
@@ -85,13 +88,28 @@ impl Card {
         self.retries += 1;
         true
     }
-    fn ask_images(&mut self) {
+    fn ask_images(&mut self) -> bool {
         let wanted = super::chat::ChatView::card_urls(&self.lookup);
-        self.images.ask_for(wanted.iter().map(String::as_str));
+        self.images.ask_for(wanted.iter().map(String::as_str))
+    }
+    #[cfg(test)]
+    pub(super) fn images_request(&self) -> Option<Value> {
+        let wanted = super::chat::ChatView::card_urls(&self.lookup);
+        self.images.request_for(wanted.iter().map(String::as_str))
     }
     pub fn images(&mut self, value: &Value, cx: &mut Context<Self>) {
-        self.images.apply(value, HashSet::new);
+        self.take_images(value);
         cx.notify();
+    }
+    fn take_images(&mut self, reply: &Value) {
+        self.images.apply(reply, HashSet::new);
+        if std::mem::take(&mut self.ask_again) {
+            self.ask_images();
+        }
+    }
+    /// The core downloaded pictures: ask again for the ones this card still misses.
+    pub fn images_arrived(&mut self) {
+        self.ask_again = !self.ask_images();
     }
 }
 impl Render for Card {
@@ -135,6 +153,7 @@ mod tests {
             route: "chat:1".into(),
             lookup: Value::Null,
             images: Pictures::new("chat:1:card-images", BATCH, REMEMBERED, MAX_PENDING),
+            ask_again: false,
             details: false,
             retries: 0,
         };
@@ -144,5 +163,45 @@ mod tests {
         assert_eq!(asked as u32, RETRIES);
         card.lookup = json!({"user": "someone"});
         assert!(!card.retry());
+    }
+
+    #[test]
+    fn pictures_that_land_after_the_card_opened_are_asked_for_until_all_are_here() {
+        let (avatar, badge) = ("https://cdn.example/avatar.png", "https://cdn.example/badge.png");
+        let mut card = Card {
+            model: json!({"id": "twitch|1"}),
+            route: "list:0:community_user".into(),
+            lookup: json!({"picture": avatar, "badges": [{"url": badge}]}),
+            images: Pictures::new("list:0:community_user:card-images", BATCH, REMEMBERED, MAX_PENDING),
+            ask_again: false,
+            details: false,
+            retries: 0,
+        };
+        let missing = |card: &Card| card.images_request().map(|request| request["urls"].clone());
+        assert!(card.ask_images());
+        assert_eq!(missing(&card), None, "one request at a time");
+
+        // The first reply is empty: the downloads have only started. Nothing is asked until one lands.
+        card.take_images(&json!({"files": {}}));
+        assert_eq!(missing(&card), Some(json!([avatar, badge])));
+        card.images_arrived();
+        assert_eq!(missing(&card), None, "asked");
+
+        // One lands while that request is out, and its reply was written before: asked once more.
+        card.images_arrived();
+        card.take_images(&json!({"files": {}}));
+        assert_eq!(missing(&card), None, "asked again by itself");
+        card.take_images(&json!({"files": {avatar: "/tmp/avatar.png"}}));
+        assert_eq!(
+            missing(&card),
+            Some(json!([badge])),
+            "no spinning on what is not here yet"
+        );
+
+        card.images_arrived();
+        card.take_images(&json!({"files": {badge: "/tmp/badge.png"}}));
+        card.images_arrived();
+        assert_eq!(missing(&card), None);
+        assert!(!card.images.ask_for([avatar, badge]), "nothing left to ask");
     }
 }

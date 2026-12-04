@@ -27,6 +27,15 @@ streamerz.onSettings(s => {
   settings = s;
   while (wall.children.length > limit()) drop(wall.firstChild);
 });
+// What a removal takes: one message (msgId), all of a user's (userId), or with neither the whole chat
+// of its platform (a moderator's /clear).
+function removes(r, platform, msg, user) {
+  if (r.platform && platform !== r.platform) return false;
+  if (r.msgId) return msg === r.msgId;
+  if (r.userId) return user === r.userId;
+  return !!r.platform;
+}
+
 streamerz.chat(line => {
   if ((Array.isArray(settings.platforms) && !settings.platforms.includes(line.platform)) || line.deleted) return;
   let added = 0;
@@ -54,8 +63,8 @@ streamerz.chat(line => {
   }
 }, { removed: r => {
   for (const image of [...wall.children]) {
-    const samePlatform = !r.platform || (image.dataset.user || "").startsWith(r.platform + ":");
-    if (r.msgId ? (image.dataset.msg === r.msgId && samePlatform) : (r.userId && image.dataset.user === r.platform + ":" + r.userId)) drop(image);
+    const [platform, ...user] = (image.dataset.user || "").split(":");
+    if (removes(r, platform, image.dataset.msg || "", user.join(":"))) drop(image);
   }
 }});
 </script>

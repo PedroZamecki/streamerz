@@ -105,13 +105,35 @@ END
         .unwrap();
 }
 
-// The reference and the guides (docs/, and the README, CHAT and PLUGINS guides), built in for the MCP
-// server (src/docs.rs): `DOCS`, (path under docs/ or the file's name, text).
+// The reference and the public guides built in for the MCP server (src/docs.rs).
 fn docs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    println!("cargo:rerun-if-changed=docs");
-    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
-    let mut dirs = vec![root.join("docs")];
+    let guides = [
+        ("README.md", "README.md"),
+        ("CHAT.md", "CHAT.md"),
+        ("PLUGINS.md", "PLUGINS.md"),
+        ("AUTOMATION.md", "docs/AUTOMATION.md"),
+        ("docs/CHAT.md", "docs/CHAT.md"),
+        ("COMMANDS.md", "docs/COMMANDS.md"),
+        ("ERRORS.md", "docs/ERRORS.md"),
+        ("INTEGRATIONS.md", "docs/INTEGRATIONS.md"),
+        ("MCP.md", "docs/MCP.md"),
+        ("OVERLAYS.md", "docs/OVERLAYS.md"),
+        ("SCENARIOS.md", "docs/SCENARIOS.md"),
+        ("SOUNDS.md", "docs/SOUNDS.md"),
+        ("STREAM-PAGE.md", "docs/STREAM-PAGE.md"),
+        ("TIKTOK.md", "docs/TIKTOK.md"),
+        ("VOICES.md", "docs/VOICES.md"),
+    ];
+    let mut files: Vec<_> = guides
+        .into_iter()
+        .map(|(name, path)| {
+            println!("cargo:rerun-if-changed={path}");
+            (name.to_owned(), root.join(path))
+        })
+        .collect();
+    println!("cargo:rerun-if-changed=docs/reference");
+    let mut dirs = vec![root.join("docs/reference")];
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
@@ -122,10 +144,6 @@ fn docs() {
                 files.push((rel.to_string_lossy().replace('\\', "/"), p));
             }
         }
-    }
-    for name in ["README.md", "CHAT.md", "PLUGINS.md"] {
-        println!("cargo:rerun-if-changed={name}");
-        files.push((name.into(), root.join(name)));
     }
     files.sort();
     let mut out = String::from("pub const DOCS: &[(&str, &str)] = &[\n");

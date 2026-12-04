@@ -34,6 +34,14 @@
 let settings = streamerz.settings;
 let ignored = new Set();
 let lanes = []; // When each lane's last message has moved clear of the right edge (ms).
+const EVENT_KINDS = new Set(["sub", "resub", "giftsub", "giftbomb", "member", "gift", "raid"]);
+
+function allowedEvent(line) {
+  if (!EVENT_KINDS.has(line.kind)) return false;
+  if (line.kind === "gift" && line.args && line.args.giftType === 1 && !line.args.repeatEnd) return false;
+  if (line.kind === "giftsub" && line.args && line.args.fromGiftBomb) return false;
+  return true;
+}
 
 streamerz.onSettings(s => {
   settings = s;
@@ -54,6 +62,7 @@ streamerz.onSettings(s => {
 });
 
 function fly(line) {
+  if (!line || line.deleted) return;
   // "From" is a platforms setting: the list of the ones ticked.
   if (Array.isArray(settings.platforms) && !settings.platforms.includes(line.platform)) return;
   if (ignored.has(String(line.user || "").toLowerCase())) return;
@@ -91,11 +100,21 @@ function fly(line) {
   el.addEventListener("animationend", clean, { once: true });
 }
 
+// What a removal takes: one message (msgId), all of a user's (userId), or with neither the whole chat
+// of its platform (a moderator's /clear).
+function removes(r, platform, msg, user) {
+  if (r.platform && platform !== r.platform) return false;
+  if (r.msgId) return msg === r.msgId;
+  if (r.userId) return user === r.userId;
+  return !!r.platform;
+}
+
 streamerz.chat(fly, {
   removed: r => {
     for (const el of [...sky.children]) {
-      const samePlatform = !r.platform || (el.dataset.user || "").startsWith(r.platform + ":");
-      if (r.msgId ? (el.dataset.msg === r.msgId && samePlatform) : (r.userId && el.dataset.user === r.platform + ":" + r.userId)) {
+      // data-user is "platform:userId" (see streamerz.line).
+      const [platform, ...user] = (el.dataset.user || "").split(":");
+      if (removes(r, platform, el.dataset.msg || "", user.join(":"))) {
         clearTimeout(el._timer);
         el.remove();
       }
@@ -103,7 +122,7 @@ streamerz.chat(fly, {
   },
 });
 streamerz.alerts(line => {
-  if (settings.showEvents !== false) fly(line);
+  if (settings.showEvents !== false && allowedEvent(line)) fly(line);
 });
 </script>
 </body>

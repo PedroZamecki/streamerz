@@ -91,33 +91,55 @@ const LAYOUT = { "Picture above": "", "Picture at the left": "beside-left", "Pic
 // How much an alert is worth, for a rule's "At least" and "At most": the bits of a cheer, the viewers
 // of a raid, the subs of a gift bomb, the months of a resub, the money of a Super Chat, the coins of a
 // TikTok gift.
+function money(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  const d = String(v ?? "").replace(/[^0-9.,]/g, "");
+  if (!d) return 0;
+  const sep = Math.max(d.lastIndexOf("."), d.lastIndexOf(","));
+  if (sep >= 0 && d.length - sep === 3) {
+    return Number(d.slice(0, sep).replace(/[.,]/g, "") + "." + d.slice(sep + 1)) || 0;
+  }
+  if (sep >= 0 && d.length - sep !== 4 && d.indexOf(d[sep]) === sep) {
+    return Number(d.slice(0, sep).replace(/[.,]/g, "") + "." + d.slice(sep + 1)) || 0;
+  }
+  return Number(d.replace(/[.,]/g, "")) || 0;
+}
+
 function amount(a) {
   const g = a.args || {};
   const n = v => Number(v) || 0;
   switch (a.kind) {
-    case "cheer": return n(g.bits);
-    case "raid": return n(g.viewers);
+    case "cheer": return n(g.bits) || n(g["kicks.amount"]) || n(g.kicks) || n(g.amount);
+    case "raid": return n(g.viewers) || n(g.viewerCount);
     case "giftbomb": return n(g.gifts) || n(g.count);
-    case "resub": return n(g.cumulative) || n(g.cumulativeMonths) || n(g.months);
-    case "superchat": case "supersticker": return n(g.microAmount) / 1e6 || n(g.amount);
+    case "resub": return n(g.cumulative) || n(g.cumulativeMonths) || n(g.months) || n(g.monthsSubscribed);
+    case "superchat": case "supersticker": return n(g.microAmount) / 1e6 || money(g.amount);
     case "gift": return n(g.coins) || n(g.diamondCount) * (n(g.repeatCount) || 1);
-    default: return n(g.amount) || n(g.count) || n(g.months);
+    default: return money(g.amount) || n(g.count) || n(g.months);
   }
 }
 
 // The words a rule's text can use, each filled in for this alert.
 function words(a) {
   const g = a.args || {};
+  const shownAmount = a.kind === "gift"
+    ? String(g.repeatCount || 1)
+    : String(
+      g.amountString || g.formattedAmount || g.formatted_amount
+      || (typeof g.amount === "string" && g.amount.trim())
+      || amount(a) || ""
+    );
   return {
     user: a.user || g.user || "Someone",
-    amount: String(a.kind === "gift" ? (g.repeatCount || 1) : amount(a) || ""),
+    amount: shownAmount,
     event: a.event || "",
     message: a.text || "",
     platform: (streamerz.platforms[a.platform] || {}).name || a.platform || "",
-    gift: g.giftName || g.rewardName || g.reward || "",
-    tier: String(g.tier || ""),
-    months: String(g.cumulative || g.cumulativeMonths || g.months || ""),
-    coins: String(g.coins || ""),
+    gift: g.giftName || g.rewardName || g.rewardTitle || g["reward.title"] || g.reward
+      || g.recipientUser || g["recipient.userName"] || g.recipientUserName || "",
+    tier: String(g.tier || g.levelName || ""),
+    months: String(g.cumulative || g.cumulativeMonths || g.months || g.monthsSubscribed || ""),
+    coins: String(g.coins || (a.kind === "gift" ? amount(a) || "" : "")),
   };
 }
 
@@ -141,31 +163,50 @@ const waiting = [];
 const showing = [];
 const last = [];
 let paused = false;
+let muted = false;
 let resting = false;
 let restTimer = 0;
+
+// TikTok combos that already have an alert, by who and which gift, until their last tick.
+const combos = new Map();
 
 function take(a) {
   if (!a || !a.kind) return;
   if (Array.isArray(S.platforms) && !S.platforms.includes(a.platform)) return;
   // A gift bomb's single gifts follow it one by one: shown as the one alert of the bomb.
   if (S.mergeGifts !== false && a.kind === "giftsub" && a.args && a.args.fromGiftBomb) return;
-  // A TikTok combo grows on the card that shows it (or the one that waits) instead of a new card.
-  if (S.combos !== false && a.kind === "gift" && a.platform === "tiktok") {
-    const same = x => x.a.kind === "gift" && x.a.userId === a.userId &&
-      (x.a.args || {}).giftId === (a.args || {}).giftId;
-    const shown = showing.find(x => !x.leaving && same(x)) || waiting.find(same);
-    if (shown) return grow(shown, a);
+  // A TikTok combo (giftType 1) comes once per tick, and repeatEnd on the last one. With combos on it
+  // grows on its one alert (and is shown once, even after that alert left); off, only the last tick shows.
+  const g = a.args || {};
+  const combo = a.kind === "gift" && a.platform === "tiktok" && g.giftType === 1;
+  const key = a.userId + ":" + g.giftId;
+  if (combo && S.combos === false && g.repeatEnd !== true) return;
+  if (combo && S.combos !== false) {
+    const item = combos.get(key);
+    if (g.repeatEnd === true) combos.delete(key);
+    if (item) {
+      if (!item.leaving && (showing.includes(item) || waiting.includes(item))) grow(item, a);
+      else item.record.a = a;
+      return;
+    }
   }
   const rule = pick(a);
   if (!rule) return;
-  waiting.push({ a, rule, at: Date.now() });
-  last.unshift({ a, rule });
+  const record = { a, rule };
+  const item = { a, rule, at: Date.now(), record };
+  waiting.push(item);
+  last.unshift(record);
   last.length = Math.min(last.length, 5);
+  if (combo && S.combos !== false && g.repeatEnd !== true) {
+    combos.set(key, item);
+    if (combos.size > 100) combos.delete(combos.keys().next().value);
+  }
   pump();
 }
 
 function grow(item, a) {
   item.a = a;
+  if (item.record) item.record.a = a;
   const count = item.el && item.el.querySelector(".count");
   if (count) {
     count.textContent = "x" + ((a.args || {}).repeatCount || 1);
@@ -277,14 +318,19 @@ function show(item) {
   if (rule.sound) {
     const audio = new Audio(rule.sound);
     audio.volume = Math.max(0, Math.min(1, ((Number(rule.volume ?? 80) || 0) / 100) * ((Number(S.volume ?? 100) || 0) / 100)));
-    audio.muted = !!S.muted;
+    audio.muted = muted;
     audio.onloadedmetadata = () => {
       if (item.leaving || !Number.isFinite(audio.duration)) return;
       item.soundMs = audio.duration * 1000;
       clearTimeout(item.timer);
       item.timer = setTimeout(() => leave(item), seconds(item));
     };
-    audio.play().catch(() => {});
+    // Over once it ends, or when it can't play at all: the voice waits for either.
+    item.soundOver = new Promise(over => {
+      audio.addEventListener("ended", over);
+      audio.addEventListener("error", over);
+      audio.play().catch(over);
+    });
     item.audio = audio;
   }
   // Say aloud: spoken by a voice of this computer, after the sound (needs voice.speak).
@@ -294,13 +340,14 @@ function show(item) {
       .then(voice => {
         if (item.leaving) return;
         voice.volume = Math.max(0, Math.min(1, (Number(S.volume ?? 100) || 0) / 100));
-        voice.muted = !!S.muted;
+        voice.muted = muted;
         item.voice = voice;
         item.voiceMs = voice.durationMs || 0;
         clearTimeout(item.timer);
         item.timer = setTimeout(() => leave(item), seconds(item));
-        const start = () => voice.play().catch(() => {});
-        if (item.audio && !item.audio.ended) item.audio.addEventListener("ended", start, { once: true });
+        // Pausing the sound of an alert that leaves also ends the wait: that one stays silent.
+        const start = () => { if (!item.leaving) voice.play().catch(() => {}); };
+        if (item.soundOver) item.soundOver.then(start);
         else start();
       })
       .catch(e => streamerz.log("Say aloud: " + e.message));
@@ -367,7 +414,7 @@ function look(s) {
 // The controls are a topic (Settings: Control topic) an action or a dock sets with the Overlay
 // sub-action: {"do": "pause"}, "resume", "skip", "replay", "clear", "mute" or "unmute".
 const topic = name => (S.controlTopic || "alertbox") + (name ? "." + name : "");
-const state = () => ({ paused, showing: showing.length, waiting: waiting.length, muted: !!S.muted });
+const state = () => ({ paused, showing: showing.length, waiting: waiting.length, muted });
 
 function control(value, old) {
   if (old || !value) return;
@@ -377,8 +424,8 @@ function control(value, old) {
     case "skip": clearTimeout(restTimer); resting = false; showing.slice().forEach(leave); break;
     case "clear": clearTimeout(restTimer); resting = false; waiting.length = 0; showing.slice().forEach(leave); break;
     case "replay": if (last[0]) { waiting.unshift({ ...last[0], at: Date.now() }); pump(); } break;
-    case "mute": S.muted = true; showing.forEach(i => { if (i.audio) i.audio.muted = true; if (i.voice) i.voice.muted = true; }); break;
-    case "unmute": S.muted = false; showing.forEach(i => { if (i.audio) i.audio.muted = false; if (i.voice) i.voice.muted = false; }); break;
+    case "mute": muted = true; showing.forEach(i => { if (i.audio) i.audio.muted = true; if (i.voice) i.voice.muted = true; }); break;
+    case "unmute": muted = false; showing.forEach(i => { if (i.audio) i.audio.muted = false; if (i.voice) i.voice.muted = false; }); break;
   }
   streamerz.publish(topic("state"), state());
 }

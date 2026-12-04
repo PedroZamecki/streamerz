@@ -411,18 +411,27 @@ pub fn evaluate_platform(
                     accounts_fix("tiktok.channel"),
                 ));
             }
+            let sending_fix = || PreflightFix {
+                label: tr("btn.set_up").to_owned(),
+                page: "Accounts".to_owned(),
+                action: "tiktok.sending".to_owned(),
+                dialog: "tiktok_sending".to_owned(),
+                form: String::new(),
+            };
+            if bridge.logged_in() == Some(false) {
+                return Some((
+                    "blocker",
+                    "tiktok_login_required",
+                    tr("accounts.tiktok_sending.socket_login").to_owned(),
+                    sending_fix(),
+                ));
+            }
             if !bridge.is_connected() || !bridge.ready() {
                 return Some((
                     "warning",
                     "tiktok_bridge_not_ready",
                     tr("stream.tiktok_bridge").to_owned(),
-                    PreflightFix {
-                        label: tr("btn.set_up").to_owned(),
-                        page: "Accounts".to_owned(),
-                        action: "tiktok.sending".to_owned(),
-                        dialog: "tiktok_sending".to_owned(),
-                        form: String::new(),
-                    },
+                    sending_fix(),
                 ));
             }
             if !bridge.user().is_empty()
@@ -479,13 +488,17 @@ fn stream_issue(engine: &Engine, platform: &str) -> Option<(&'static str, &'stat
     ))
 }
 
-/// Build a complete `PreflightReport` from already-discovered `inventories` (and optional main
-/// stream service/server hints passed by the OBS companion script).
-pub fn evaluate_inventories(
+pub(super) struct CompanionHint<'a> {
+    connection_id: &'a str,
+    platform: String,
+    source: &'static str,
+}
+
+/// Evaluate readiness for every discovered output with an optional connection-scoped OBS hint.
+pub(super) fn evaluate_inventories(
     engine: &Engine,
     inventories: &[(String, Inventory)],
-    main_service_hint: Option<&str>,
-    main_server_hint: Option<&str>,
+    hint: Option<CompanionHint<'_>>,
 ) -> PreflightReport {
     let config = engine.config();
     let obs_configured = !config.obs.connections.is_empty();
@@ -543,12 +556,9 @@ pub fn evaluate_inventories(
             let mut o = raw.clone();
             // If OBS main stream has no platform from GetStreamServiceSettings, fall back to companion hints.
             if o.source == "obs" && o.platform.is_none() {
-                if let Some(p) = main_service_hint.and_then(outputs::platform) {
-                    o.platform = Some(p);
-                    o.platform_source = Some("service".into());
-                } else if let Some(p) = main_server_hint.and_then(outputs::platform_from_server) {
-                    o.platform = Some(p);
-                    o.platform_source = Some("server".into());
+                if let Some(hint) = hint.as_ref().filter(|hint| hint.connection_id == inv.connection_id) {
+                    o.platform = Some(hint.platform.clone());
+                    o.platform_source = Some(hint.source.into());
                 }
             }
             let choice_index = choice_index_for(&o, &config.obs_output_prefs, &inv.connection_id);
@@ -834,9 +844,31 @@ pub async fn discover_all(engine: &Engine) -> Vec<(String, Inventory)> {
 /// Run an on-demand preflight check, optionally showing a desktop notification if issues are found.
 pub async fn check(engine: &Rc<Engine>, req: &Value) -> Result<PreflightReport, String> {
     let inventories = discover_all(engine).await;
-    let main_service = req["mainService"].as_str().filter(|s| !s.is_empty());
-    let main_server = req["mainServer"].as_str().filter(|s| !s.is_empty());
-    let report = evaluate_inventories(engine, &inventories, main_service, main_server);
+    let connection = req["connectionId"].as_str().filter(|id| !id.is_empty()).or_else(|| {
+        // Older scripts omit the connection ID. Only use their hints in a single-instance setup.
+        match inventories.as_slice() {
+            [(_, inv)] if engine.config().obs.connections.len() <= 1 => Some(inv.connection_id.as_str()),
+            _ => None,
+        }
+    });
+    let hint = connection.and_then(|connection_id| {
+        let (platform, source) = req["mainService"]
+            .as_str()
+            .and_then(outputs::platform)
+            .map(|platform| (platform, "service"))
+            .or_else(|| {
+                req["mainServer"]
+                    .as_str()
+                    .and_then(outputs::platform_from_server)
+                    .map(|platform| (platform, "server"))
+            })?;
+        Some(CompanionHint {
+            connection_id,
+            platform,
+            source,
+        })
+    });
+    let report = evaluate_inventories(engine, &inventories, hint);
     if req["notify"] == true && !report.issues.is_empty() {
         notify_report(engine, "companion", &report, true);
     }
@@ -894,7 +926,7 @@ pub fn on_obs_connected(engine: &Rc<Engine>, connection_id: &str) {
     let conn_id = connection_id.to_owned();
     tokio::task::spawn_local(async move {
         let inventories = discover_all(&engine).await;
-        let report = evaluate_inventories(&engine, &inventories, None, None);
+        let report = evaluate_inventories(&engine, &inventories, None);
         // On initial OBS connection, only toast if there is a hard blocker on a required output.
         if report
             .issues
@@ -914,7 +946,7 @@ pub fn on_obs_stream_starting(engine: &Rc<Engine>, connection_id: &str, vendor_o
     let vendor_name = vendor_output.map(str::to_owned);
     tokio::task::spawn_local(async move {
         let inventories = discover_all(&engine).await;
-        let report = evaluate_inventories(&engine, &inventories, None, None);
+        let report = evaluate_inventories(&engine, &inventories, None);
         let key = match vendor_name.as_deref() {
             Some(name) if !name.is_empty() => format!("start:{conn_id}:{name}"),
             _ => format!("start:{conn_id}"),
@@ -960,7 +992,7 @@ pub fn set_output_choice(
     });
     let inventories = super::stream::cached_obs_inventories();
     if !inventories.is_empty() {
-        let _ = evaluate_inventories(engine, &inventories, None, None);
+        let _ = evaluate_inventories(engine, &inventories, None);
     }
     super::stream::obs_changed();
     crate::host::changed();
@@ -1026,6 +1058,17 @@ pub fn companion_script(config: &crate::Config) -> String {
     let cmd_json =
         serde_json::to_string(&launch_command_args()).unwrap_or_else(|_| "[\"Streamerz\", \"--hidden\"]".into());
     let ws_json = serde_json::to_string(&ws).unwrap_or_else(|_| "\"ws://127.0.0.1:8080/\"".into());
+    let connections: Vec<_> = config
+        .obs
+        .connections
+        .iter()
+        .filter_map(|c| {
+            let id = c.get("id")?.as_str()?.trim();
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+            (!id.is_empty()).then_some([id, name])
+        })
+        .collect();
+    let connections_json = serde_json::to_string(&connections).unwrap_or_else(|_| "[]".into());
 
     format!(
         r#"# Streamerz Companion Script for OBS Studio (Tools -> Scripts)
@@ -1051,6 +1094,7 @@ except ImportError:
 
 DEFAULT_WS_URL = {ws_json}
 DEFAULT_LAUNCH_CMD = {cmd_json}
+OBS_CONNECTIONS = {connections_json}
 
 STATE = {{
     "auto_launch": True,
@@ -1058,6 +1102,7 @@ STATE = {{
     "check_on_start": True,
     "strict_mode": False,
     "ws_url": DEFAULT_WS_URL,
+    "obs_connection_id": "",
     "launch_cmd": DEFAULT_LAUNCH_CMD[0] if DEFAULT_LAUNCH_CMD else "Streamerz",
 }}
 
@@ -1287,6 +1332,7 @@ def ensure_running_and_preflight(trigger="startup", main_service="", main_server
                 "notify": True,
                 "mainService": main_service,
                 "mainServer": main_server,
+                "connectionId": STATE["obs_connection_id"],
             }},
             timeout=4.0,
         )
@@ -1352,6 +1398,7 @@ def script_defaults(settings):
     obs.obs_data_set_default_bool(settings, "check_on_start", True)
     obs.obs_data_set_default_bool(settings, "strict_mode", False)
     obs.obs_data_set_default_string(settings, "ws_url", DEFAULT_WS_URL)
+    obs.obs_data_set_default_string(settings, "obs_connection_id", "")
     obs.obs_data_set_default_string(
         settings,
         "launch_cmd",
@@ -1367,6 +1414,7 @@ def script_update(settings):
     STATE["check_on_start"] = obs.obs_data_get_bool(settings, "check_on_start")
     STATE["strict_mode"] = obs.obs_data_get_bool(settings, "strict_mode")
     STATE["ws_url"] = obs.obs_data_get_string(settings, "ws_url") or DEFAULT_WS_URL
+    STATE["obs_connection_id"] = obs.obs_data_get_string(settings, "obs_connection_id") or ""
     STATE["launch_cmd"] = obs.obs_data_get_string(settings, "launch_cmd") or (
         DEFAULT_LAUNCH_CMD[0] if DEFAULT_LAUNCH_CMD else "Streamerz"
     )
@@ -1433,6 +1481,14 @@ def script_properties():
         "Streamerz WebSocket URL",
         obs.OBS_TEXT_DEFAULT,
     )
+    if len(OBS_CONNECTIONS) > 1:
+        connections = obs.obs_properties_add_list(
+            props, "obs_connection_id", "This OBS connection in Streamerz",
+            obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING,
+        )
+        obs.obs_property_list_add_string(connections, "Choose a connection", "")
+        for connection_id, name in OBS_CONNECTIONS:
+            obs.obs_property_list_add_string(connections, name or connection_id, connection_id)
     obs.obs_properties_add_text(
         props,
         "launch_cmd",
@@ -1501,7 +1557,7 @@ pub fn companion_sections(engine: &Rc<Engine>) -> Vec<Value> {
     let path_str = path.display().to_string();
 
     let inventories = super::stream::cached_obs_inventories();
-    let report = evaluate_inventories(engine, &inventories, None, None);
+    let report = evaluate_inventories(engine, &inventories, None);
 
     let health = match report.status.as_str() {
         "blocked" => "down",
@@ -1802,7 +1858,7 @@ mod tests {
                 ],
             };
 
-            let report = evaluate_inventories(&engine, &[("Studio".into(), inv)], None, None);
+            let report = evaluate_inventories(&engine, &[("Studio".into(), inv)], None);
             assert!(!report.ready, "Kick login is missing so preflight is blocked");
             assert_eq!(report.status, "blocked");
             assert_eq!(report.outputs.len(), 5);
@@ -1829,10 +1885,36 @@ mod tests {
                     make_output("main", "aitum-multistream", "Kick", "Kick", Some("kick")),
                 ],
             };
-            let report2 = evaluate_inventories(&engine, &[("Studio".into(), inv2)], None, None);
+            let report2 = evaluate_inventories(&engine, &[("Studio".into(), inv2)], None);
             assert!(report2.ready);
             assert_eq!(report2.status, "ready");
             assert_eq!(report2.outputs[1].status, "ignored");
+            crate::scenario::fakes::uninstall();
+        });
+    }
+
+    #[test]
+    fn companion_service_hint_only_maps_the_sending_obs() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config = serde_json::from_value(json!({"obs": {"connections": [
+                {"id": "a", "name": "Studio A"}, {"id": "b", "name": "Studio B"}
+            ]}}))
+            .unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            crate::scenario::fakes::install(&engine, &json!({"obs": {}}), None);
+            let report = check(&engine, &json!({"connectionId": "a", "mainService": "Twitch"}))
+                .await
+                .unwrap();
+            assert_eq!(report.outputs.len(), 2);
+            assert_eq!(report.outputs[0].platform.as_deref(), Some("twitch"));
+            assert_eq!(report.outputs[1].platform, None);
+            assert_eq!(report.outputs[1].status, "warning");
+            assert!(report.issues.iter().any(|issue| {
+                issue.code == "output_platform_unmapped" && issue.output_id.as_ref() == Some(&report.outputs[1].id)
+            }));
+            let legacy = check(&engine, &json!({"mainService": "Twitch"})).await.unwrap();
+            assert!(legacy.outputs.iter().all(|output| output.platform.is_none()));
             crate::scenario::fakes::uninstall();
         });
     }
@@ -1871,10 +1953,10 @@ mod tests {
                     .map(|i| i.code.clone())
                     .collect::<Vec<_>>()
             };
-            assert!(kick(&evaluate_inventories(&engine, &[], None, None)).is_empty());
+            assert!(kick(&evaluate_inventories(&engine, &[], None)).is_empty());
             // Disconnect keeps the handle: its API answers, but nothing is read.
             engine.kick().unwrap().set_connected(false);
-            let report = evaluate_inventories(&engine, &[], None, None);
+            let report = evaluate_inventories(&engine, &[], None);
             assert_eq!(kick(&report), ["kick_disconnected"]);
             let issue = report.issues.iter().find(|i| i.code == "kick_disconnected").unwrap();
             assert_eq!(
@@ -1890,11 +1972,11 @@ mod tests {
                 capabilities: vec![],
                 outputs: vec![make_output("main", "aitum-multistream", "Kick", "Kick", Some("kick"))],
             };
-            let report = evaluate_inventories(&engine, &[("Studio".into(), inv)], None, None);
+            let report = evaluate_inventories(&engine, &[("Studio".into(), inv)], None);
             assert_eq!(report.outputs[0].status, "blocked");
             assert!(!report.ready);
             engine.kick().unwrap().set_connected(true);
-            assert!(kick(&evaluate_inventories(&engine, &[], None, None)).is_empty());
+            assert!(kick(&evaluate_inventories(&engine, &[], None)).is_empty());
             crate::scenario::fakes::uninstall();
         });
     }
@@ -1966,5 +2048,29 @@ mod tests {
         for unknown in [None, Some(""), Some("orkut")] {
             assert_eq!(option_labels(unknown)[0], tr("preflight.platform_auto_unknown"));
         }
+    }
+
+    #[test]
+    fn tiktok_preflight_requires_browser_login_when_bridge_reports_no_user() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|c| c.tiktok.channel = "my_tiktok".into());
+            // Connected and ready, empty user, loginRequired = true -> login issue, not ready.
+            engine.tiktok_bridge.test_state(true, true, true, "");
+            let issue = evaluate_platform(&engine, "tiktok").expect("missing login must be reported");
+            assert_eq!(issue.0, "blocker");
+            assert_eq!(issue.1, "tiktok_login_required");
+            assert_eq!(issue.3.action, "tiktok.sending");
+
+            // Connected and ready, empty user, loginRequired = false -> still not logged in.
+            engine.tiktok_bridge.test_state(true, true, false, "");
+            let issue = evaluate_platform(&engine, "tiktok").expect("empty user must be reported");
+            assert_eq!(issue.1, "tiktok_login_required");
+
+            // Logged in on the same channel -> ready.
+            engine.tiktok_bridge.test_state(true, true, false, "my_tiktok");
+            assert!(evaluate_platform(&engine, "tiktok").is_none());
+        });
     }
 }

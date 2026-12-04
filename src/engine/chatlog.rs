@@ -195,13 +195,11 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
         105 => ev("twitch", "gift", TWITCH, "chat.ev.gift_sub", None),
         106 => ev("twitch", "gift", TWITCH, "chat.ev.gift_bomb", None),
         107 => ev("twitch", "swords", TWITCH, "chat.ev.raid", None),
-        // One with words comes as a chat message too (marked with the reward): shown there.
-        112 if !text("rawInput").is_empty() => return None,
         112 => Ev {
             cost: Some("rewardCost"),
             picture: Some("rewardImage"),
             color: Some("rewardColor"),
-            ..ev("twitch", "", TWITCH, "chat.ev.reward", None)
+            ..ev("twitch", "", TWITCH, "chat.ev.reward", Some("rawInput"))
         },
         // The rewards every channel has (highlight a message, unlock an emote...) and the power-ups.
         194 => {
@@ -286,8 +284,6 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
         4008 => ev("youtube", "star", MEMBERS, "chat.ev.member", None),
         4009 => ev("youtube", "star", MEMBERS, "chat.ev.milestone", Some("message")),
         4014 => ev("youtube", "gift", MEMBERS, "chat.ev.member_gift", None),
-        // A combo gift repeats while it grows: shown once, when it ends.
-        41002 if a.get("giftType").and_then(Value::as_u64) == Some(1) && !yes("repeatEnd") => return None,
         41002 => Ev {
             cost: Some("coins"),
             picture: Some("giftPictureUrl"),
@@ -298,6 +294,90 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
         41006 => ev("tiktok", "star", TIKTOK, "chat.ev.sub", None),
         _ => return None,
     })
+}
+
+/// A live message, shared by the chat log and the overlay feed.
+fn live_line(c: &Chat) -> Line {
+    let was_action = c.args.get("isAction").and_then(Value::as_bool).unwrap_or(false);
+    let (plain, action) = match action_of(&c.text) {
+        Some(a) => (a.to_string(), true),
+        None => (c.text.clone(), was_action),
+    };
+    let (text, emotes) = normalize_line_emotes(&c.platform, plain, &c.emotes);
+    let time = crate::fmt::shown_time(&crate::fmt::now());
+    let handle = (c.platform == "tiktok")
+        .then(|| {
+            c.args
+                .get("uniqueId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(Box::<str>::from)
+        })
+        .flatten();
+    let reply = Reply::from_args(&c.args);
+    let text = match &reply {
+        Some(r) => r.strip(&text),
+        None => text,
+    };
+    let (tag, accent) = special(c.args.get("messageType").and_then(Value::as_str).unwrap_or(""))
+        .map(|(t, a)| (t.to_string(), a.to_string()))
+        .unwrap_or_default();
+    let mut line = Line {
+        platform: c.platform.clone(),
+        msg_id: c.msg_id.clone(),
+        time,
+        ts: crate::fmt::now_ms() as i64,
+        user: c.user.clone(),
+        user_id: c.user_id.clone(),
+        handle,
+        reply,
+        text,
+        action,
+        emotes,
+        gif: c
+            .args
+            .get("messageGifUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        broadcaster: c.broadcaster,
+        moderator: c.moderator,
+        vip: c.vip,
+        subscriber: c.subscriber,
+        color: c.args.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        tag,
+        accent,
+        badges: c
+            .args
+            .get("badges")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let k = b["key"].as_str().or_else(|| b["name"].as_str())?;
+                Some((k.to_string(), b["imageUrl"].as_str().unwrap_or("").to_string()))
+            })
+            .collect(),
+        ..Default::default()
+    };
+    // A message sent with a channel reward: the reward over it, with its picture and price.
+    let arg = |k: &str| c.args.get(k).and_then(Value::as_str).unwrap_or("");
+    if !arg("messageRewardId").is_empty() {
+        line.tag = match arg("messageRewardTitle") {
+            "" => crate::i18n::tr("chat.tag.reward_other").to_string(),
+            title => crate::i18n::tr("chat.tag.reward").replace("%title%", title),
+        };
+        line.cost = c.args.get("messageRewardCost").and_then(Value::as_u64).unwrap_or(0);
+        line.cost_icon = arg("messageRewardPoints").into();
+        line.picture = arg("messageRewardImage").into();
+        line.accent = Some(arg("messageRewardColor"))
+            .filter(|c| c.len() == 7 && c.starts_with('#'))
+            .unwrap_or(TWITCH)
+            .into();
+    }
+    // A gigantified emote is the message's last emote, drawn big.
+    line.huge = arg("messageType") == "power_ups_gigantified_emote";
+    line
 }
 
 /// What sets a Twitch message apart (its EventSub `message_type`): the words above it and its colour.
@@ -868,6 +948,9 @@ impl Engine {
     /// Keep a chat message for the window (called by `chat`).
     pub(super) fn log_chat(self: &Rc<Self>, c: &Chat) {
         if self.memory_saver {
+            if index(&c.platform).is_some() && self.listening("Chat", "Line") {
+                self.chat_to_overlays(&live_line(c), &avatar_of(&c.args));
+            }
             return;
         }
         // Our own message: its badges say our role now (modded or unmodded since we connected).
@@ -909,13 +992,7 @@ impl Engine {
                 };
                 log.remember_emote(i, tok, e.1.clone());
             }
-            let was_action = c.args.get("isAction").and_then(Value::as_bool).unwrap_or(false);
-            let (plain, action) = match action_of(&c.text) {
-                Some(a) => (a.to_string(), true),
-                None => (c.text.clone(), was_action),
-            };
-            let (text, emotes) = normalize_line_emotes(&c.platform, plain, &c.emotes);
-            let time = crate::fmt::shown_time(&crate::fmt::now());
+            let mut line = live_line(c);
             let key = (c.platform.clone(), c.user_id.clone());
             let user_cap = log.limits.total.max(256);
             if !log.users.contains_key(&key) && log.users.len() >= user_cap {
@@ -923,90 +1000,21 @@ impl Engine {
                     log.users.remove(&old);
                 }
             }
-            let handle = (c.platform == "tiktok")
-                .then(|| {
-                    c.args
-                        .get("uniqueId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(Box::<str>::from)
-                })
-                .flatten();
             log.seen_seq += 1;
             let last_seen = log.seen_seq;
             let seen = log.users.entry(key).or_insert_with(|| Seen {
-                first: time.clone(),
+                first: line.time.clone(),
                 ..Default::default()
             });
             seen.messages += 1;
             seen.last = last_seen;
-            seen.name = handle.as_deref().unwrap_or(&c.user).to_string();
+            seen.name = line.handle.as_deref().unwrap_or(&c.user).to_string();
             seen.args = c
                 .args
                 .iter()
                 .filter(|(k, v)| about_user(k) && !v.is_array() && !v.is_object())
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let reply = Reply::from_args(&c.args);
-            let text = reply.as_ref().map_or(text.clone(), |r| r.strip(&text));
-            let (tag, accent) = special(c.args.get("messageType").and_then(Value::as_str).unwrap_or(""))
-                .map(|(t, a)| (t.to_string(), a.to_string()))
-                .unwrap_or_default();
-            let mut line = Line {
-                platform: c.platform.clone(),
-                msg_id: c.msg_id.clone(),
-                time,
-                ts: crate::fmt::now_ms() as i64,
-                user: c.user.clone(),
-                user_id: c.user_id.clone(),
-                handle,
-                reply,
-                text,
-                action,
-                emotes,
-                gif: c
-                    .args
-                    .get("messageGifUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                broadcaster: c.broadcaster,
-                moderator: c.moderator,
-                vip: c.vip,
-                subscriber: c.subscriber,
-                color: c.args.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                tag,
-                accent,
-                badges: c
-                    .args
-                    .get("badges")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|b| {
-                        let k = b["key"].as_str().or_else(|| b["name"].as_str())?;
-                        Some((k.to_string(), b["imageUrl"].as_str().unwrap_or("").to_string()))
-                    })
-                    .collect(),
-                ..Default::default()
-            };
-            // A message sent with a channel reward: the reward over it, with its picture and price.
-            let arg = |k: &str| c.args.get(k).and_then(Value::as_str).unwrap_or("");
-            if !arg("messageRewardId").is_empty() {
-                line.tag = match arg("messageRewardTitle") {
-                    "" => crate::i18n::tr("chat.tag.reward_other").to_string(),
-                    title => crate::i18n::tr("chat.tag.reward").replace("%title%", title),
-                };
-                line.cost = c.args.get("messageRewardCost").and_then(Value::as_u64).unwrap_or(0);
-                line.cost_icon = arg("messageRewardPoints").into();
-                line.picture = arg("messageRewardImage").into();
-                line.accent = Some(arg("messageRewardColor"))
-                    .filter(|c| c.len() == 7 && c.starts_with('#'))
-                    .unwrap_or(TWITCH)
-                    .into();
-            }
-            // A gigantified emote is the message's last emote, drawn big.
-            line.huge = arg("messageType") == "power_ups_gigantified_emote";
             // The platform's copy of what we sent from here: it takes the place of the line shown at send.
             let norm_user = |s: &str| -> String {
                 s.chars()
@@ -1091,18 +1099,20 @@ impl Engine {
 
     /// What a trigger shows in the chat, if anything (see `event_of`).
     pub(super) fn chat_event(self: &Rc<Self>, kind: u32, a: &Obj) {
-        if self.memory_saver {
-            return;
-        }
-        // A follow is told to the overlays only (the chat doesn't show it): nothing is built for it
-        // when no page listens.
-        let shown = event_of(kind, a).is_some();
+        // A reward with text also arrives as a tagged chat message. A growing gift combo
+        // updates the overlay on every tick, while the chat and Replay keep the completed gift.
+        let live_only = (kind == 112 && a.get("rawInput").and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+            || (kind == 41002
+                && a.get("giftType").and_then(Value::as_u64) == Some(1)
+                && a.get("repeatEnd").and_then(Value::as_bool) != Some(true));
+        let shown = !self.memory_saver && !live_only && event_of(kind, a).is_some();
         if !shown && !self.listening("Chat", "Alert") {
             return;
         }
         let Some(line) = event_line(kind, a) else { return };
-        // Kept for the overlay page's Replay.
-        crate::core::overlay_test::remember(kind, a);
+        if !self.memory_saver && (!live_only || kind == 112) {
+            crate::core::overlay_test::remember(kind, a);
+        }
         self.emit("Chat", "Alert", || alert_value(self, kind, a, &line, &avatar_of(a)));
         if !shown {
             return;
@@ -1554,10 +1564,60 @@ impl Engine {
                 add("Picture", &picture.into());
                 add("Banner", &banner.into());
             }
-            // TikTok has nothing to ask: its chat messages carry the sender's picture.
+            // TikTok chat messages carry a signed avatar URL; fall back to a public lookup when
+            // missing (e.g. from Community or after restart) or when the signed URL expired off disk.
             "tiktok" => {
-                if let Some(seen) = self.chatter(platform, user_id) {
-                    add("Picture", seen.args.get("profilePictureUrl").unwrap_or(&Value::Null));
+                let mut pic = self
+                    .chatter(platform, user_id)
+                    .and_then(|seen| {
+                        seen.args
+                            .get("profilePictureUrl")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .filter(|u| !u.is_empty());
+                let now = crate::fmt::now_secs();
+                let needs_refresh = match pic.as_deref() {
+                    None => true,
+                    Some(u) => {
+                        crate::core::accounts::expiring_url(u, now) && crate::core::images::lookup_on_disk(u).is_none()
+                    }
+                };
+                if needs_refresh {
+                    let handle = {
+                        let st = self.st.borrow();
+                        st.chat_log
+                            .users
+                            .get(&("tiktok".to_string(), user_id.to_string()))
+                            .and_then(|u| u.args.get("uniqueId").and_then(Value::as_str))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                st.chat_log
+                                    .lines
+                                    .iter()
+                                    .rev()
+                                    .find(|l| l.platform == "tiktok" && l.user_id == user_id)
+                                    .and_then(|l| l.handle.as_deref().map(str::to_owned))
+                            })
+                    }
+                    .or_else(|| {
+                        self.community_user("tiktok", user_id)
+                            .and_then(|u| u.get("name").and_then(Value::as_str).map(str::to_owned))
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        (!user_id.is_empty() && !user_id.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| user_id.to_owned())
+                    });
+                    if let Some(handle) = handle {
+                        if let (Some(fresh), _) = crate::webcast::public_profile(&handle).await {
+                            pic = Some(fresh);
+                        }
+                    }
+                }
+                if let Some(url) = pic {
+                    add("Picture", &Value::String(url));
                 }
             }
             _ => {}
@@ -1661,6 +1721,16 @@ impl Engine {
 
     /// Drops `platform`'s line `msg_id`, or all of `user_id`'s lines: deleted, banned or timed out.
     pub fn chat_remove(&self, platform: &str, msg_id: &str, user_id: &str) {
+        if !msg_id.is_empty() || !user_id.is_empty() {
+            self.remove_chat_lines(platform, msg_id, user_id, false);
+        }
+    }
+
+    pub fn chat_clear(&self, platform: &str) {
+        self.remove_chat_lines(platform, "", "", true);
+    }
+
+    fn remove_chat_lines(&self, platform: &str, msg_id: &str, user_id: &str, clear: bool) {
         self.emit(
             "Chat",
             "Removed",
@@ -1674,7 +1744,8 @@ impl Engine {
         let before = log.pins.len();
         log.pins.retain(|pin| {
             pin.platform != platform
-                || !((!msg_id.is_empty() && pin.msg_id == msg_id)
+                || !(clear
+                    || (!msg_id.is_empty() && pin.msg_id == msg_id)
                     || (!user_id.is_empty()
                         && log
                             .lines
@@ -1686,7 +1757,9 @@ impl Engine {
             l.platform == platform
                 && !l.note
                 && !l.deleted
-                && ((!msg_id.is_empty() && l.msg_id == msg_id) || (!user_id.is_empty() && l.user_id == user_id))
+                && (clear
+                    || (!msg_id.is_empty() && l.msg_id == msg_id)
+                    || (!user_id.is_empty() && l.user_id == user_id))
         }) {
             l.deleted = true;
             l.pinned = None;
@@ -2399,6 +2472,7 @@ impl Engine {
             .iter()
             .map(|e| e.0.clone())
             .collect();
+        let mut queued = Vec::with_capacity(to.len());
         for &p in to {
             let bot = bot && p != "tiktok";
             let text = for_platform(text, p, &kick_known);
@@ -2420,6 +2494,7 @@ impl Engine {
             }
             let to = reply_id.map(|l| format!(", reply to @{}", l.user)).unwrap_or_default();
             let reply_id = reply_id.map(|l| l.msg_id.clone());
+            queued.push(p);
             if self.dev_out(p, &text, bot) {
                 self.chat_note(p, format!("(dev, not sent{to}) {text}"));
                 continue;
@@ -2492,7 +2567,7 @@ impl Engine {
                 }
             });
         }
-        to.iter().copied().filter(|p| *p != "tiktok").collect()
+        queued
     }
 }
 
@@ -2507,7 +2582,88 @@ pub fn can_send(c: &crate::Config, platform: &str) -> bool {
     }
 }
 
-/// What happens in a channel that the chat doesn't show but an alert overlay does: a follow.
+/// Alert-only donation and shop events. Keep purchase and pledge activity separate from tips.
+struct Support {
+    platform: &'static str,
+    kind: &'static str,
+    user: &'static str,
+    message: &'static str,
+}
+
+fn support_event(code: u32) -> Option<Support> {
+    use crate::donations::*;
+    let (platform, kind, user, message) = match code {
+        crate::twitch::T_CHARITY_DONATION => ("twitch", "donation", "user", ""),
+        T_SL_DONATION => ("streamlabs", "donation", "donationFrom", "donationMessage"),
+        T_SL_CHARITY_DONATION => (
+            "streamlabs",
+            "donation",
+            "charityDonationFrom",
+            "charityDonationMessage",
+        ),
+        T_SL_MERCHANDISE => ("streamlabs", "purchase", "merchandiseFrom", "merchandiseMessage"),
+        T_SE_TIP => ("streamelements", "donation", "tipUsername", "tipMessage"),
+        T_SE_MERCH => ("streamelements", "purchase", "merchUsername", "merchMessage"),
+        T_KOFI_DONATION => ("kofi", "donation", "user", "message"),
+        T_KOFI_SUBSCRIPTION => ("kofi", "sub", "user", "message"),
+        T_KOFI_RESUBSCRIPTION => ("kofi", "resub", "user", "message"),
+        T_KOFI_SHOP_ORDER | T_KOFI_COMMISSION => ("kofi", "purchase", "user", "message"),
+        T_PATREON_PLEDGE_CREATED | T_PATREON_PLEDGE_UPDATED => ("patreon", "pledge", "user", ""),
+        T_PATREON_PLEDGE_DELETED => ("patreon", "pledge_ended", "user", ""),
+        T_DONORDRIVE_DONATION => ("donordrive", "donation", "donorName", "donorMessage"),
+        T_TIPEEESTREAM_DONATION => ("tipeeestream", "donation", "user", "message"),
+        T_TREATSTREAM_TREAT => ("treatstream", "gift", "user", "message"),
+        T_SHOPIFY_ORDER_CREATED | T_SHOPIFY_ORDER_PAID => ("shopify", "purchase", "shopify.customer.first_name", ""),
+        T_FW_GIFT_PURCHASE => ("fourthwall", "gift", "fw.username", "fw.message"),
+        T_FW_ORDER_PLACED | T_FW_ORDER_UPDATED => ("fourthwall", "purchase", "fw.username", "fw.message"),
+        T_FW_DONATION => ("fourthwall", "donation", "fw.username", "fw.message"),
+        T_FW_SUBSCRIPTION_PURCHASED => ("fourthwall", "sub", "fw.username", "fw.message"),
+        T_PALLYGG_CAMPAIGN_TIP => ("pallygg", "donation", "tipDisplayName", "tipMessage"),
+        T_STREAMLOOTS_PACK_PURCHASED => ("streamloots", "purchase", "username", "message"),
+        T_STREAMLOOTS_PACK_GIFTED => ("streamloots", "gift", "username", "message"),
+        T_STREAMLOOTS_CARD_REDEEMED => ("streamloots", "reward", "username", "message"),
+        T_STREAMLOOTS_REACTION => ("streamloots", "reaction", "username", "message"),
+        T_THRONE_GIFT_PURCHASED | T_THRONE_GIFT_CROWDFUNDED => ("throne", "gift", "throne.gifterLogin", ""),
+        T_THRONE_CONTRIBUTION_PURCHASED => ("throne", "donation", "throne.gifterLogin", ""),
+        _ => return None,
+    };
+    Some(Support {
+        platform,
+        kind,
+        user,
+        message,
+    })
+}
+
+impl Support {
+    fn event(&self) -> Ev {
+        let (icon, says) = match self.kind {
+            "donation" => ("heart", "chat.ev.donation"),
+            "purchase" => ("shopping-bag", "chat.ev.purchase"),
+            "sub" => ("star", "chat.ev.sub"),
+            "resub" => ("star", "chat.ev.resub_simple"),
+            "pledge" => ("heart", "chat.ev.pledge"),
+            "pledge_ended" => ("heart", "chat.ev.pledge_ended"),
+            "gift" => ("gift", "chat.ev.gift"),
+            "reaction" => ("smile", "chat.ev.reaction"),
+            _ => ("sparkles", "chat.ev.reward_other"),
+        };
+        Ev {
+            platform: self.platform,
+            icon,
+            accent: if self.platform == "twitch" { TWITCH } else { QUIET },
+            says,
+            with: (!self.message.is_empty()).then_some(self.message),
+            cost: None,
+            cost_icon: "",
+            picture: None,
+            huge: false,
+            color: None,
+        }
+    }
+}
+
+/// Follows are shown by alert overlays only.
 fn overlay_event(kind: u32) -> Option<Ev> {
     let ev = |platform, accent, says| Ev {
         platform,
@@ -2532,14 +2688,22 @@ fn overlay_event(kind: u32) -> Option<Ev> {
 /// A trigger as the line the chat (or an alert overlay) shows for it: who, what happened in words,
 /// what they wrote with it, its icon, colour, cost and picture. None: it is not an event to show.
 pub fn event_line(kind: u32, a: &Obj) -> Option<Line> {
-    let ev = event_of(kind, a).or_else(|| overlay_event(kind))?;
+    let support = support_event(kind);
+    let ev = event_of(kind, a)
+        .or_else(|| overlay_event(kind))
+        .or_else(|| support.as_ref().map(Support::event))?;
     let get = |k: &str| a.get(k).map(crate::vars::text).unwrap_or_default();
     let says = crate::vars::simple(crate::i18n::tr(ev.says), a, &Obj::new());
     let said = ev.with.map(get).unwrap_or_default();
     let (text, emotes) = normalize_line_emotes(ev.platform, said, &[]);
-    let user = Some(get("user"))
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| get("userName"));
+    let user = support
+        .as_ref()
+        .into_iter()
+        .map(|event| event.user)
+        .chain(["user", "userName"])
+        .map(get)
+        .find(|name| !name.is_empty())
+        .unwrap_or_default();
     let cost_icon = if !ev.cost_icon.is_empty() {
         ev.cost_icon.to_string()
     } else {
@@ -2571,11 +2735,12 @@ pub fn event_line(kind: u32, a: &Obj) -> Option<Line> {
 
 /// What kind of thing an event is, in one word a page can count by, whatever the platform:
 /// `follow`, `sub`, `resub`, `giftsub`, `giftbomb`, `cheer`, `raid`, `superchat`, `supersticker`,
-/// `member`, `gift`, `share`, `reward`, `powerup`, `streak`, `announcement`, `timeout`, `ban`.
+/// `member`, `gift`, `share`, `reward`, `powerup`, `streak`, `announcement`, `timeout`, `ban`,
+/// `donation`, `purchase`, `pledge`, `pledge_ended`, `reaction`.
 pub fn alert_kind(kind: u32) -> &'static str {
     match kind {
-        101 | 35011 | 41004 => "follow",
-        103 | 35014 | 41006 | 4018 => "sub",
+        101 | 35011 | 4018 | 41004 => "follow",
+        103 | 35014 | 41006 => "sub",
         104 | 35015 | 4009 => "resub",
         105 | 35016 => "giftsub",
         106 | 35017 | 4014 => "giftbomb",
@@ -2592,7 +2757,7 @@ pub fn alert_kind(kind: u32) -> &'static str {
         138 | 481 => "announcement",
         136 | 35018 => "timeout",
         137 | 35019 => "ban",
-        _ => "other",
+        _ => support_event(kind).map_or("other", |event| event.kind),
     }
 }
 
@@ -3006,8 +3171,9 @@ mod tests {
         let ev = event_of(496, &a(serde_json::json!({"powerUpTitle": "Dance"}))).unwrap();
         assert!(crate::i18n::tr(ev.says).contains("%powerUpTitle%"));
         assert!(event_of(472, &a(serde_json::json!({"streak": 3}))).is_some());
-        // A reward with words is a chat message with the reward over it: not shown twice.
-        assert!(event_of(112, &a(serde_json::json!({"rawInput": "drink!"}))).is_none());
+        // The alert carries the words even when the same redemption arrives as a chat message.
+        let reward = event_line(112, &a(serde_json::json!({"rawInput": "drink!"}))).unwrap();
+        assert_eq!(reward.text, "drink!");
         let ev = event_of(112, &a(serde_json::json!({"rawInput": "", "rewardImage": "i"}))).unwrap();
         assert_eq!((ev.picture, ev.color), (Some("rewardImage"), Some("rewardColor")));
     }
@@ -3403,6 +3569,194 @@ mod tests {
     }
 
     #[test]
+    fn donation_handlers_send_named_overlay_alerts() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let cfg = std::sync::Arc::new(tokio::sync::watch::channel(crate::Config::default()).0);
+            let e = Engine::new(cfg.clone(), |_| {});
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.listen(
+                1,
+                &std::collections::HashMap::from([("Chat".into(), ["Alert".into()].into())]),
+                &tx,
+            );
+            crate::donations::handle_streamlabs(
+                &e,
+                "donation",
+                &serde_json::json!({
+                    "from": "Ana", "amount": 10, "formatted_amount": "$10.00", "currency": "USD", "message": "Hi"
+                }),
+            );
+            crate::donations::handle_streamelements(
+                &e,
+                "tip",
+                &serde_json::json!({
+                    "username": "Bo", "amount": 2, "currency": "USD"
+                }),
+            );
+            crate::twitch::handle_notification(
+                &e,
+                &Default::default(),
+                &cfg,
+                "channel.charity_campaign.donate",
+                &serde_json::json!({"user_id": "13", "user_name": "Cy", "amount": {"value": 700, "decimal_places": 2, "currency": "USD"}}),
+            );
+            let got = heard(&mut rx);
+            assert_eq!(got.len(), 3);
+            for ((event, alert), (platform, user)) in
+                got.iter()
+                    .zip([("streamlabs", "Ana"), ("streamelements", "Bo"), ("twitch", "Cy")])
+            {
+                assert_eq!(event, "Alert");
+                assert_eq!(alert["kind"], "donation");
+                assert_eq!(alert["platform"], platform);
+                assert_eq!(alert["user"], user);
+            }
+            assert_eq!(got[0].1["text"], "Hi");
+            assert_eq!(got[2].1["args"]["charity.amount.value"], 7.0);
+        });
+    }
+
+    #[test]
+    fn twitch_text_rewards_reach_live_alerts_and_play_rule() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(serde_json::json!({"actions": []}));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.listen(
+                1,
+                &std::collections::HashMap::from([("Chat".into(), ["Alert".into()].into())]),
+                &tx,
+            );
+            let args = crate::core::overlay_test::made_up(112, 0);
+            e.chat_event(112, &args);
+            let got = heard(&mut rx);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].1["kind"], "reward");
+            assert_eq!(got[0].1["text"], args["rawInput"]);
+            assert!(e.chat_sync(u64::MAX, 0).2.is_empty());
+            crate::core::overlay_test::play(&e, "Reward Box", 112, &args).unwrap();
+        });
+    }
+
+    #[test]
+    fn tiktok_combo_updates_reach_overlays_and_only_completion_is_logged() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(serde_json::json!({"actions": []}));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.listen(
+                1,
+                &std::collections::HashMap::from([("Chat".into(), ["Alert".into()].into())]),
+                &tx,
+            );
+            for (repeat, ended) in [(1, false), (3, true)] {
+                crate::tiktok::handle_tiktok_event(
+                    &e,
+                    "host",
+                    "gift",
+                    &serde_json::json!({
+                        "nickname": "Ana", "userId": "1", "giftId": 2, "giftName": "Rose",
+                        "diamondCount": 1, "giftType": 1, "repeatCount": repeat, "repeatEnd": ended
+                    }),
+                );
+                let got = heard(&mut rx);
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0].1["userId"], "1");
+                assert_eq!(got[0].1["args"]["giftId"], 2);
+                assert_eq!(got[0].1["args"]["repeatCount"], repeat);
+                assert_eq!(got[0].1["args"]["repeatEnd"], ended);
+                assert_eq!(e.chat_sync(u64::MAX, 0).2.len(), usize::from(ended));
+            }
+        });
+    }
+
+    #[test]
+    fn memory_saver_forwards_chat_without_keeping_history() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let config = crate::Config {
+                memory_saver: true,
+                ..Default::default()
+            };
+            let e = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.listen(
+                1,
+                &std::collections::HashMap::from([("Chat".into(), ["Line".into(), "Alert".into()].into())]),
+                &tx,
+            );
+            e.chat(&Chat {
+                platform: "twitch".into(),
+                user: "Ana".into(),
+                user_id: "42".into(),
+                text: "hi".into(),
+                ..Default::default()
+            });
+            let args = Obj::from_iter([("user".into(), "Ana".into())]);
+            e.chat_event(101, &args);
+            e.chat_event(103, &args);
+            let got = heard(&mut rx);
+            assert_eq!(got.len(), 3);
+            assert_eq!(got[0].0, "Line");
+            assert_eq!(got[0].1["text"], "hi");
+            assert_eq!(got[1].1["kind"], "follow");
+            assert_eq!(got[2].1["kind"], "sub");
+            assert!(e.chat_sync(u64::MAX, 0).2.is_empty());
+            assert!(e.chatter("twitch", "42").is_none());
+        });
+    }
+
+    #[test]
+    fn twitch_clear_removes_twitch_chat_only_and_notifies_overlays() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let cfg = std::sync::Arc::new(tokio::sync::watch::channel(crate::Config::default()).0);
+            let e = Engine::new(cfg.clone(), |_| {});
+            // Lines are only kept with chat history on.
+            e.change(|c| c.window.chat.save_history = true);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.listen(
+                1,
+                &std::collections::HashMap::from([("Chat".into(), ["Removed".into()].into())]),
+                &tx,
+            );
+            for (platform, msg_id) in [("twitch", "42"), ("kick", "43")] {
+                e.log_chat(&Chat {
+                    platform: platform.into(),
+                    user: "Ana".into(),
+                    msg_id: msg_id.into(),
+                    text: "hi".into(),
+                    ..Default::default()
+                });
+            }
+            crate::twitch::handle_notification(
+                &e,
+                &Default::default(),
+                &cfg,
+                "channel.chat.clear",
+                &serde_json::json!({}),
+            );
+            assert_eq!(
+                heard(&mut rx),
+                vec![(
+                    "Removed".into(),
+                    serde_json::json!({"platform": "twitch", "msgId": "", "userId": ""})
+                )]
+            );
+            let lines = e.chat_sync(u64::MAX, 0).2;
+            assert!(lines.iter().find(|l| l.platform == "twitch").unwrap().deleted);
+            assert!(!lines.iter().find(|l| l.platform == "kick").unwrap().deleted);
+        });
+    }
+
+    #[test]
+    fn youtube_free_subscriber_alert_counts_as_a_follow() {
+        assert_eq!(alert_kind(4018), "follow");
+        assert_eq!(event_line(4018, &Obj::new()).unwrap().platform, "youtube");
+    }
+
+    #[test]
     fn events_show_in_the_chat_once_and_in_words() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
@@ -3656,6 +4010,26 @@ mod tests {
             assert_eq!(texts("kick")[0], "k7");
             assert_eq!(texts("twitch")[0], "t2");
         });
+    }
+
+    #[test]
+    fn turning_history_off_and_on_keeps_its_limits() {
+        let off = crate::ChatLimits {
+            save_history: false,
+            per_platform: 250,
+            total: 600,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!((off.per_platform, off.total), (250, 600));
+        let on = crate::ChatLimits {
+            save_history: true,
+            ..off
+        }
+        .clamped();
+        assert_eq!((on.per_platform, on.total), (250, 600));
+        // While it's off nothing is kept, whatever the limits say.
+        assert_eq!(off.excess([Some(0), Some(1)].into_iter()), vec![0, 1]);
     }
 
     #[test]

@@ -142,7 +142,7 @@ streamerz.on("wheel.spin", (who, old) => {
     const user = typeof who === "string" && who ? who : "";
     result.textContent = slice.label;
     result.classList.add("on");
-    if (!isTest && settings.announce !== false) {
+    if (!isTest && !streamerz.preview && settings.announce !== false) {
       const text = String(settings.message || "{user} spun the wheel: {result}")
         .replace("{user}", () => user || "Someone").replace("{result}", () => slice.label);
       streamerz.say(text).catch(e => streamerz.log("The wheel could not write in the chat: " + e.message));

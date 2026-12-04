@@ -335,18 +335,28 @@ impl Engine {
     }
 
     fn plugin_load(self: &Rc<Self>, id: &str) {
-        let Some((_, path)) = installed().into_iter().find(|p| p.0 == id) else {
-            return crate::error(format!("Plugin {id}: not in {}", dir().display()));
-        };
-        match load(id, &path, Rc::downgrade(self)) {
-            Ok(p) => {
-                crate::say(format!("Plugin {} {} on", p.manifest.name, p.manifest.version));
-                self.plugins.borrow_mut().push(p);
-                let settings = self.plugin_settings(id);
-                self.plugin_event(id, json!({"kind": "start", "settings": settings}));
-            }
-            Err(e) => crate::error(format!("Plugin {id}: {e}")),
+        match self.plugin_open(id) {
+            Ok(p) => self.plugin_started(p),
+            Err(e) => crate::error(e),
         }
+    }
+
+    /// Plugin `id`'s file, loaded; or why it can't be.
+    fn plugin_open(self: &Rc<Self>, id: &str) -> Result<Loaded, String> {
+        let (_, path) = installed()
+            .into_iter()
+            .find(|p| p.0 == id)
+            .ok_or_else(|| format!("Plugin {id}: not in {}", dir().display()))?;
+        load(id, &path, Rc::downgrade(self)).map_err(|e| format!("Plugin {id}: {e}"))
+    }
+
+    /// A loaded plugin runs, and is told its settings.
+    fn plugin_started(self: &Rc<Self>, p: Loaded) {
+        crate::say(format!("Plugin {} {} on", p.manifest.name, p.manifest.version));
+        let id = p.id.clone();
+        self.plugins.borrow_mut().push(p);
+        let settings = self.plugin_settings(&id);
+        self.plugin_event(&id, json!({"kind": "start", "settings": settings}));
     }
 
     fn plugin_settings(&self, id: &str) -> Value {
@@ -359,15 +369,41 @@ impl Engine {
         )
     }
 
-    /// Turns plugin `id` on or off (and keeps it so).
+    /// Turns plugin `id` on or off (and keeps it so); what went wrong is logged.
     pub fn plugin_enable(self: &Rc<Self>, id: &str, on: bool) {
-        self.change(|c| c.plugins.entry(id.into()).or_default().enabled = on);
-        self.plugins.borrow_mut().retain(|p| p.id != id);
-        if on {
-            self.plugin_load(id);
-        } else {
-            crate::say(format!("Plugin {id} off"));
+        if let Err(e) = self.plugin_turn(id, on) {
+            crate::error(e);
         }
+    }
+
+    /// Turns plugin `id` on or off and keeps it so, only once that worked: a plugin that won't load
+    /// stays as it was (not retried at every start), and an id no plugin has adds nothing.
+    pub fn plugin_turn(self: &Rc<Self>, id: &str, on: bool) -> Result<(), String> {
+        if on {
+            let p = self.plugin_open(id)?;
+            self.plugins.borrow_mut().retain(|p| p.id != id);
+            self.change(|c| c.plugins.entry(id.into()).or_default().enabled = true);
+            self.plugin_started(p);
+            return Ok(());
+        }
+        let (known, enabled) = {
+            let config = self.config();
+            let kept = config.plugins.get(id);
+            (kept.is_some(), kept.is_some_and(|p| p.enabled))
+        };
+        if !known && !installed().iter().any(|p| p.0 == id) {
+            return Err(format!("Plugin {id}: not in {}", dir().display()));
+        }
+        self.plugins.borrow_mut().retain(|p| p.id != id);
+        if enabled {
+            self.change(|c| {
+                if let Some(p) = c.plugins.get_mut(id) {
+                    p.enabled = false;
+                }
+            });
+        }
+        crate::say(format!("Plugin {id} off"));
+        Ok(())
     }
 
     /// New settings for plugin `id`: kept, and told to it.
@@ -621,6 +657,42 @@ mod tests {
         let (reply, _) = p.deliver(&json!({})).unwrap();
         assert!(reply.unwrap()["unix"].as_f64().unwrap() > 1.7e9);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plugin_is_kept_on_only_once_it_loads_and_off_only_when_it_exists() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            std::fs::create_dir_all(dir()).unwrap();
+            let broken = format!("broken-{}", std::process::id());
+            let good = format!("echo-{}", std::process::id());
+            std::fs::write(dir().join(format!("{broken}.wasm")), "not a plugin").unwrap();
+            std::fs::write(dir().join(format!("{good}.wasm")), ECHO).unwrap();
+            let kept = |id: &str| e.config().plugins.get(id).map(|p| p.enabled);
+
+            // A file that won't load, or no file at all: an error and nothing kept to retry at start.
+            assert!(e.plugin_turn(&broken, true).unwrap_err().contains("not a plugin"));
+            assert_eq!(kept(&broken), None);
+            assert!(e.plugin_turn("no-such-plugin", true).is_err());
+            assert_eq!(kept("no-such-plugin"), None);
+            // Off for an id no plugin has: an error, and no empty entry.
+            assert!(e.plugin_turn("no-such-plugin", false).is_err());
+            assert_eq!(kept("no-such-plugin"), None);
+            // Off for one that is there but was never on: fine, nothing written.
+            assert!(e.plugin_turn(&broken, false).is_ok());
+            assert_eq!(kept(&broken), None);
+
+            assert!(e.plugin_turn(&good, true).is_ok());
+            assert_eq!(kept(&good), Some(true));
+            assert!(e.plugins_on().iter().any(|p| p.0 == good));
+            assert!(e.plugin_turn(&good, false).is_ok());
+            assert_eq!(kept(&good), Some(false));
+            assert!(e.plugins_on().is_empty());
+
+            let _ = std::fs::remove_file(dir().join(format!("{broken}.wasm")));
+            let _ = std::fs::remove_file(dir().join(format!("{good}.wasm")));
+        });
     }
 
     /// With STREAMERZ_PLUGIN_OUT=<dir>: writes the echo plugin there as a .wasm, to try by hand.

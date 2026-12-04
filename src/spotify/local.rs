@@ -59,6 +59,11 @@ async fn step(
                 || now.album != before.album
                 || now.duration_ms != before.duration_ms
         }
+        // A monitor that starts again knows no song, and the topic may still hold the one that played
+        // when the last stopped (its pages closed, then the player did): nothing playing is told.
+        (None, None) => engine
+            .overlay_value("song")
+            .is_some_and(|song| song != serde_json::json!({"playing": false})),
         _ => false,
     };
     if engine.config().spotify.local_monitor {
@@ -554,6 +559,29 @@ mod tests {
         b.title = "Two".into();
         assert_eq!(super::changes(Some(&a), Some(&b)), [99809, 99826]);
         assert_eq!(super::changes(Some(&b), None), [99808]);
+    }
+
+    #[test]
+    fn a_monitor_that_starts_again_with_no_player_clears_the_song_it_left() {
+        use crate::engine::tests::{engine, run};
+        use serde_json::json;
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            // Nothing was ever shown: nothing is made up.
+            super::step(&e, &mut None, None).await;
+            assert_eq!(e.overlay_value("song"), None);
+            let track = super::LocalTrack {
+                title: "One".into(),
+                artist: "Artist".into(),
+                playing: true,
+                ..Default::default()
+            };
+            e.overlay_publish("song", track.song());
+            // The pages closed with it playing, the player closed, a page opened: the first look clears it.
+            super::step(&e, &mut None, None).await;
+            assert_eq!(e.overlay_value("song"), Some(json!({"playing": false})));
+        });
     }
 
     #[test]

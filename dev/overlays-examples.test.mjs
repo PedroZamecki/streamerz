@@ -136,7 +136,7 @@ function makeEl(tag, id = "") {
   return el;
 }
 
-function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
+function harness({ settings = {}, ids = [], speak, say, actions, run, set, preview = false } = {}) {
   const byId = Object.create(null);
   for (const id of ids) byId[id] = makeEl("div", id);
   const timers = new Map();
@@ -145,7 +145,7 @@ function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
   let nextTimer = 0, nextInterval = 0, nextRaf = 0;
   let now = 1_000_000;
   const listeners = { settings: [], chat: [], removed: [], alerts: [], topics: new Map(), events: new Map(), controls: new Map() };
-  const published = [], said = [], logged = [], audios = [];
+  const published = [], said = [], logged = [], audios = [], ran = [], sets = [];
 
   class MockAudio {
     constructor(src) {
@@ -161,6 +161,7 @@ function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
     play() { this.played = true; return Promise.resolve(); }
     pause() { this.paused = true; }
     addEventListener(type, fn) { (this._listeners.get(type) || this._listeners.set(type, []).get(type)).push(fn); }
+    dispatch(type) { for (const fn of this._listeners.get(type) || []) fn({ target: this }); }
   }
 
   class MockImage {
@@ -171,6 +172,7 @@ function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
     settings: structuredClone(settings),
     group: "Demo",
     testing: false,
+    preview,
     state: Object.create(null),
     platforms: {
       twitch: { name: "Twitch", color: "#9146ff" },
@@ -186,12 +188,13 @@ function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
     animate: () => Promise.resolve(),
     words: line => { const f = { _fragment: true, children: [line.text || ""] }; return f; },
     avatar: () => Promise.resolve(""),
-    line: line => {
+    line: (line, options = {}) => {
       const el = makeEl("div");
-      el.className = "sz-line sz-" + line.platform;
+      el.className = "sz-line sz-" + line.platform + (line.deleted ? " sz-deleted" : "");
       el.dataset.msg = line.msgId || "";
       el.dataset.user = line.platform + ":" + (line.userId || "");
       el.textContent = (line.user || "") + ": " + (line.text || "");
+      el._options = { ...options };
       return el;
     },
     onSettings(fn) { listeners.settings.push(fn); fn(this.settings); return this; },
@@ -233,7 +236,14 @@ function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
     log(text) { logged.push(text); return Promise.resolve(); },
     speak(text, opts) { return speak ? speak(text, opts) : Promise.resolve(new MockAudio("/speech/1")); },
     actions() { return actions ? actions() : Promise.resolve([]); },
-    set() { return Promise.resolve(); },
+    run(action, args) {
+      ran.push({ action, args });
+      return run ? run(action, args) : Promise.resolve();
+    },
+    set(name, value) {
+      sets.push({ name, value });
+      return set ? set(name, value) : Promise.resolve();
+    },
   };
 
   const document = {
@@ -272,7 +282,7 @@ function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
   const ctx = vm.createContext(globals);
   return {
     ctx, window, document, streamerz, byId, timers, intervals, rafs, listeners,
-    published, said, logged, audios, MockAudio,
+    published, said, logged, audios, ran, sets, MockAudio,
     advance(ms) { now += ms; },
     setNow(t) { now = t; },
     runDueTimers() {
@@ -282,6 +292,11 @@ function harness({ settings = {}, ids = [], speak, say, actions } = {}) {
     },
     emitSettings(next) {
       Object.assign(streamerz.settings, next);
+      for (const fn of listeners.settings) fn(streamerz.settings);
+    },
+    replaceSettings(next) {
+      for (const k of Object.keys(streamerz.settings)) delete streamerz.settings[k];
+      Object.assign(streamerz.settings, structuredClone(next));
       for (const fn of listeners.settings) fn(streamerz.settings);
     },
     emitTopic(topic, val, old = false) {
@@ -369,6 +384,71 @@ test("alert-box: queue never deadlocks without animationend, mutes voice, and gu
   assert.equal(h.window.alertBox.waiting.length, 1);
 });
 
+// An alert with a sound and words to say, whose sound plays as `play` says.
+function sayingAlert(play) {
+  const { script } = readExample("alert-box/files/index.html");
+  let resolveSpeak;
+  const h = harness({
+    ids: ["stage", "extra"],
+    settings: {
+      mode: "One at a time", animOut: "None",
+      rules: [{ when: "Follow", from: "Any", sound: "chime.wav", say: "Hi %user%", seconds: 2 }],
+    },
+    speak: () => new Promise(r => { resolveSpeak = r; }),
+  });
+  const Base = h.MockAudio;
+  h.ctx.Audio = class extends Base { play() { super.play(); return play(); } };
+  vm.runInContext(script, h.ctx);
+  h.emitAlert({ kind: "follow", platform: "twitch", user: "Ana", args: {} });
+  const voice = new Base("/speech/1");
+  let starts = 0;
+  voice.play = () => { starts++; return Promise.resolve(); };
+  return {
+    h, voice, sound: h.audios[0],
+    speak: async () => { resolveSpeak(voice); await new Promise(r => setImmediate(r)); },
+    starts: () => starts,
+  };
+}
+
+test("alert-box: speaks once when the rule's sound is refused, before or after the voice is ready", async () => {
+  const early = sayingAlert(() => Promise.reject(new Error("no such file")));
+  await new Promise(r => setImmediate(r));
+  await early.speak();
+  // The element reports the same failure as an event: still one voice.
+  early.sound.dispatch("error");
+  await new Promise(r => setImmediate(r));
+  assert.equal(early.starts(), 1);
+
+  let reject;
+  const late = sayingAlert(() => new Promise((_, r) => { reject = r; }));
+  await late.speak();
+  assert.equal(late.starts(), 0, "the voice waits for the sound");
+  reject(new Error("no such file"));
+  await new Promise(r => setImmediate(r));
+  assert.equal(late.starts(), 1);
+});
+
+test("alert-box: speaks once after a sound that fails midway, or that ends", async () => {
+  for (const events of [["error", "error"], ["ended", "error"]]) {
+    const a = sayingAlert(() => Promise.resolve());
+    await a.speak();
+    assert.equal(a.starts(), 0, "the voice waits for the sound");
+    for (const name of events) a.sound.dispatch(name);
+    await new Promise(r => setImmediate(r));
+    assert.equal(a.starts(), 1, events.join(" then "));
+  }
+});
+
+test("alert-box: an alert that left stays silent when pausing its sound rejects play()", async () => {
+  let reject;
+  const a = sayingAlert(() => new Promise((_, r) => { reject = r; }));
+  await a.speak();
+  a.h.window.alertBox.control({ do: "skip" });
+  reject(new Error("aborted by pause()"));
+  await new Promise(r => setImmediate(r));
+  assert.equal(a.starts(), 0);
+});
+
 test("chat-aloud: serializes async speak calls, cancels on disable/skip, and bounds queue", async () => {
   const { script } = readExample("chat-aloud/files/index.html");
   const pending = [];
@@ -401,6 +481,60 @@ test("chat-aloud: serializes async speak calls, cancels on disable/skip, and bou
   assert.equal(pending.length, 1);
 });
 
+// Read chat aloud, with every synthesis held until the test lets it finish.
+function reading() {
+  const { script } = readExample("chat-aloud/files/index.html");
+  const pending = [];
+  const h = harness({
+    ids: ["caption"],
+    speak: text => new Promise(resolve => {
+      const audio = new h.MockAudio("/speech/" + pending.length);
+      pending.push({ text, audio, resolve: () => resolve(audio) });
+    }),
+  });
+  vm.runInContext(script, h.ctx);
+  const say = text => h.emitChat({ platform: "twitch", user: "ana", text });
+  return { h, pending, say };
+}
+
+test("chat-aloud: Skip during synthesis goes on to the waiting line", async () => {
+  const { h, pending, say } = reading();
+  say("first");
+  say("second");
+  h.emitControl("skip", 2, 1);
+  pending[0].resolve();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pending[0].audio.played, undefined);
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].text, "second");
+});
+
+test("chat-aloud: Reading off then on during synthesis reads what came after", async () => {
+  const { h, pending, say } = reading();
+  say("first");
+  h.emitControl("on", false);
+  h.emitControl("on", true);
+  say("second");
+  assert.equal(pending.length, 1, "one synthesis at a time");
+  pending[0].resolve();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pending[0].audio.played, undefined);
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].text, "second");
+});
+
+test("chat-aloud: Skip while a line plays hides its caption", async () => {
+  const { h, pending, say } = reading();
+  say("first");
+  pending[0].resolve();
+  await new Promise(r => setImmediate(r));
+  const caption = h.byId.caption;
+  assert.equal(caption.hidden, false, "the caption shows while it plays");
+  h.emitControl("skip", 2, 1);
+  await new Promise(r => setImmediate(r));
+  assert.equal(caption.hidden, true);
+});
+
 test("chat: cancels fade timers on trim and isolates cross-platform moderation", () => {
   const { script } = readExample("chat/files/index.html");
   const h = harness({
@@ -419,9 +553,9 @@ test("chat: cancels fade timers on trim and isolates cross-platform moderation",
   assert.equal(h.byId.chat.children[0].dataset.user, "kick:2");
   assert.equal(h.timers.size, 2);
 
-  // Empty msgId + empty userId must not wipe unrelated messages.
+  // A removal that names no platform and no ids must not wipe anything.
   h.emitChat({ platform: "kick", user: "c", userId: "", msgId: "", text: "no id" });
-  h.emitRemoved({ platform: "kick", msgId: "", userId: "" });
+  h.emitRemoved({ platform: "", msgId: "", userId: "" });
   assert.equal(h.byId.chat.children.length, 2);
 
   // Trimming when max is exceeded clears timers of trimmed messages.
@@ -594,7 +728,7 @@ test("scene-banner: rapid scene changes do not hide the newer scene", async () =
   };
   vm.runInContext(script, h.ctx);
 
-  h.emitEvent("ObsStudio.SceneChanged", { sceneName: "BRB" });
+  h.emitEvent("Obs.SceneChanged", { sceneName: "BRB" });
   assert.equal(h.byId.banner.hidden, false);
   assert.equal(h.byId.banner.textContent, "Be right back");
 
@@ -603,7 +737,7 @@ test("scene-banner: rapid scene changes do not hide the newer scene", async () =
   h.runDueTimers();
   assert.equal(leaves.length, 1);
 
-  h.emitEvent("ObsStudio.SceneChanged", { sceneName: "Live" });
+  h.emitEvent("Obs.SceneChanged", { sceneName: "Live" });
   assert.equal(leaves.length, 2);
   // First leave resolves late: must NOT hide the banner.
   leaves[0]();
@@ -725,4 +859,555 @@ test("control-dock, top-gifters, goal and credits handle edge inputs safely", as
   h3.streamerz.testing = true;
   h3.emitAlert({ kind: "gift", platform: "tiktok", args: { diamondCount: 5, repeatCount: 4 } });
   assert.equal(h3.byId.title.textContent, "20/100");
+});
+
+test("alert-box: reads platform args for Kick cheers, Kick rewards, gift sub recipients, and Super Chat currency", () => {
+  const { script } = readExample("alert-box/files/index.html");
+  const h = harness({
+    ids: ["stage", "extra"],
+    settings: {
+      platforms: ["twitch", "youtube", "kick", "tiktok"],
+      rules: [
+        { when: "Cheer", from: "Any", min: 100, max: 0, text: "%user% cheered %amount%", seconds: 2 },
+        { when: "Reward", from: "Any", min: 0, max: 0, text: "%user% redeemed %gift%", seconds: 2 },
+        { when: "Gift sub", from: "Any", min: 0, max: 0, text: "%user% gifted a sub to %gift%", seconds: 2 },
+        { when: "Super Chat", from: "Any", min: 5, max: 0, text: "%user% sent %amount%", seconds: 2 },
+      ],
+    },
+  });
+  vm.runInContext(script, h.ctx);
+  const { amount, words, pick } = h.window.alertBox;
+
+  // Kick cheer with kicks.amount (no bits).
+  const kickCheer = { kind: "cheer", platform: "kick", user: "duda", args: { "kicks.amount": 250, amount: 250 } };
+  assert.equal(amount(kickCheer), 250);
+  assert.equal(words(kickCheer).amount, "250");
+  assert.ok(pick(kickCheer), "Kick cheer above min matches rule");
+
+  const kickCheerOnlyDot = { kind: "cheer", platform: "kick", user: "duda", args: { "kicks.amount": 150 } };
+  assert.equal(amount(kickCheerOnlyDot), 150);
+  assert.equal(words(kickCheerOnlyDot).amount, "150");
+
+  // Kick reward title.
+  const kickReward = { kind: "reward", platform: "kick", user: "duda", args: { "reward.title": "Hydrate" } };
+  assert.equal(words(kickReward).gift, "Hydrate");
+
+  // Twitch and Kick gift sub recipients.
+  const twitchGift = { kind: "giftsub", platform: "twitch", user: "Ana", args: { recipientUser: "Bob", recipientUserName: "bob" } };
+  assert.equal(words(twitchGift).gift, "Bob");
+  const kickGift = { kind: "giftsub", platform: "kick", user: "duda", args: { "recipient.userName": "kai_k" } };
+  assert.equal(words(kickGift).gift, "kai_k");
+
+  // YouTube Super Chat from Test sample (currency string only, no microAmount).
+  const testSuper = { kind: "superchat", platform: "youtube", user: "Leo", args: { amount: "$10.00" } };
+  assert.equal(amount(testSuper), 10);
+  assert.equal(words(testSuper).amount, "$10.00");
+  assert.ok(pick(testSuper), "Test Super Chat above min matches rule");
+
+  // Live YouTube Super Chat keeps currency text while comparing numeric microAmount.
+  const liveSuper = { kind: "superchat", platform: "youtube", user: "Leo", args: { amount: "€2.50", microAmount: 2_500_000, currencyCode: "EUR" } };
+  assert.equal(amount(liveSuper), 2.5);
+  assert.equal(words(liveSuper).amount, "€2.50");
+
+  // Template test sample with amountString keeps currency text.
+  const tplSuper = { kind: "superchat", platform: "youtube", user: "Bea", args: { amount: 20, amountString: "$20.00" } };
+  assert.equal(amount(tplSuper), 20);
+  assert.equal(words(tplSuper).amount, "$20.00");
+});
+
+test("alert-box: mute state survives settings replacement", () => {
+  const { script } = readExample("alert-box/files/index.html");
+  const baseSettings = {
+    platforms: ["twitch"],
+    mode: "One at a time",
+    animOut: "None",
+    scale: 100,
+    rules: [{ when: "Follow", from: "Any", text: "%user% followed", sound: "chime.wav", seconds: 2 }],
+  };
+  const h = harness({ ids: ["stage", "extra"], settings: baseSettings });
+  vm.runInContext(script, h.ctx);
+
+  h.window.alertBox.control({ do: "mute" });
+  assert.equal(h.window.alertBox.state().muted, true);
+
+  // Client replaces all keys on streamerz.settings when Settings arrives.
+  h.replaceSettings({ ...baseSettings, scale: 125 });
+  assert.equal(h.window.alertBox.state().muted, true);
+
+  h.emitAlert({ kind: "follow", platform: "twitch", user: "Ana", args: {} });
+  assert.equal(h.audios[0].muted, true);
+});
+
+test("goal: counts Kick and YouTube gift bombs by count and preserves counts across racing Settings echoes", async () => {
+  const { script } = readExample("goal/files/index.html");
+  const resolvers = [];
+  const h = harness({
+    ids: ["goal", "title", "fill", "numbers", "reached"],
+    settings: { counts: "Subs and members", target: 100, current: 0, title: "{current}/{target}", platforms: ["twitch", "kick", "youtube"] },
+    set: () => new Promise(r => resolvers.push(r)),
+  });
+  vm.runInContext(script, h.ctx);
+
+  // Kick mass gift (35017) and YouTube membership gift (4014) use args.count.
+  h.emitAlert({ kind: "giftbomb", platform: "kick", args: { count: 10 } });
+  assert.equal(h.byId.title.textContent, "10/100");
+  assert.equal(h.sets.length, 1);
+  assert.equal(h.sets[0].value, 10);
+
+  // Second alert arrives while first set is in flight.
+  h.emitAlert({ kind: "giftbomb", platform: "youtube", args: { count: 5 } });
+  assert.equal(h.byId.title.textContent, "15/100");
+  assert.equal(h.sets.length, 1, "writes are serialized");
+
+  // Settings echo for the first write arrives: must NOT revert 15 back to 10.
+  h.emitSettings({ current: 10 });
+  assert.equal(h.byId.title.textContent, "15/100");
+
+  // Unrelated settings change before second write lands must NOT revert 15 either.
+  h.emitSettings({ barColor: "#22c55e" });
+  assert.equal(h.byId.title.textContent, "15/100");
+
+  // First write finishes -> second write (15) starts.
+  resolvers[0]();
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.sets.length, 2);
+  assert.equal(h.sets[1].value, 15);
+
+  resolvers[1]();
+  await new Promise(r => setImmediate(r));
+  h.emitSettings({ current: 15 });
+  assert.equal(h.byId.title.textContent, "15/100");
+
+  // Delayed Settings echo arriving after immediate-resolving writes must not clobber later count.
+  const h2 = harness({
+    ids: ["goal", "title", "fill", "numbers", "reached"],
+    settings: { counts: "Follows", target: 10, current: 0, title: "{current}/{target}", platforms: ["twitch"] },
+  });
+  vm.runInContext(script, h2.ctx);
+  h2.emitAlert({ kind: "follow", platform: "twitch", args: {} });
+  await new Promise(r => setImmediate(r));
+  h2.emitAlert({ kind: "follow", platform: "twitch", args: {} });
+  await new Promise(r => setImmediate(r));
+  h2.emitSettings({ current: 1 });
+  assert.equal(h2.byId.title.textContent, "2/10");
+  h2.emitSettings({ current: 2 });
+  assert.equal(h2.byId.title.textContent, "2/10");
+
+  // Manual reset in Settings after echoes settled updates current to 0.
+  h2.emitSettings({ current: 0 });
+  assert.equal(h2.byId.title.textContent, "0/10");
+});
+
+test("scene-banner: allows seconds=0 in template and keeps banner until next scene", async () => {
+  const tpl = JSON.parse(readFileSync(new URL("../assets/examples/scene-banner/template.json", import.meta.url), "utf8"));
+  const secondsVar = tpl.meta.variables.find(v => v.name === "seconds");
+  assert.equal(secondsVar.min, 0);
+
+  const { script } = readExample("scene-banner/files/index.html");
+  const h = harness({
+    ids: ["banner"],
+    settings: { seconds: 0, banners: [{ scene: "BRB", text: "Be right back" }] },
+  });
+  h.byId.banner.hidden = true;
+  vm.runInContext(script, h.ctx);
+
+  h.emitEvent("Obs.SceneChanged", { sceneName: "BRB" });
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.byId.banner.hidden, false);
+  assert.equal(h.timers.size, 0, "seconds=0 schedules no hide timer");
+  h.advance(60_000);
+  h.runDueTimers();
+  assert.equal(h.byId.banner.hidden, false);
+
+  h.emitEvent("Obs.SceneChanged", { sceneName: "Gameplay" });
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.byId.banner.hidden, true);
+});
+
+test("control-dock: uses in-page two-click confirm instead of window.confirm", async () => {
+  const { script } = readExample("control-dock/files/dock.html");
+  const h = harness({
+    ids: ["grid", "note", "reload"],
+    settings: { confirm: true, columns: 2 },
+    actions: () => Promise.resolve([
+      { id: "a", name: "Alpha", enabled: true },
+      { id: "b", name: "Beta", enabled: true },
+    ]),
+  });
+  h.ctx.confirm = () => { throw new Error("window.confirm is blocked in OBS docks"); };
+  h.window.confirm = h.ctx.confirm;
+  vm.runInContext(script, h.ctx);
+  await new Promise(r => setImmediate(r));
+
+  const [btnA, btnB] = h.byId.grid.children;
+  // First click arms Alpha without running it or calling window.confirm.
+  await btnA.onclick();
+  assert.equal(h.ran.length, 0);
+  assert.equal(btnA.classList.contains("armed"), true);
+  assert.equal(btnA.textContent, "Run Alpha?");
+
+  // Clicking Beta disarms Alpha and arms Beta.
+  await btnB.onclick();
+  assert.equal(h.ran.length, 0);
+  assert.equal(btnA.classList.contains("armed"), false);
+  assert.equal(btnA.textContent, "Alpha");
+  assert.equal(btnB.classList.contains("armed"), true);
+
+  // Second click on Beta runs it and disarms.
+  await btnB.onclick();
+  assert.equal(h.ran.length, 1);
+  assert.equal(h.ran[0].action, "b");
+  assert.equal(btnB.classList.contains("armed"), false);
+  assert.equal(btnB.textContent, "Beta");
+
+  // Auto-disarms after timeout.
+  await btnA.onclick();
+  assert.equal(btnA.classList.contains("armed"), true);
+  h.advance(4000);
+  h.runDueTimers();
+  assert.equal(btnA.classList.contains("armed"), false);
+  assert.equal(btnA.textContent, "Alpha");
+});
+
+test("poll, wheel and goal: skip live side effects in preview mode", () => {
+  // Poll in preview skips start and result chat announcements.
+  const p = readExample("poll/files/index.html");
+  const hp = harness({
+    ids: ["stage", "poll", "clock", "question", "choices", "how"],
+    settings: { seconds: 10, announce: true },
+    preview: true,
+  });
+  vm.runInContext(p.script, hp.ctx);
+  hp.emitTopic("poll.start", "Q? | One | Two", false);
+  hp.emitChat({ platform: "twitch", user: "ana", userId: "1", text: "1" });
+  hp.emitTopic("poll.end", 1, false);
+  assert.equal(hp.said.length, 0);
+
+  // Wheel in preview skips chat announcement.
+  const w = readExample("wheel/files/index.html");
+  const hw = harness({
+    ids: ["stage", "title", "wheel", "result"],
+    settings: { spinSeconds: 2, announce: true, slices: [{ label: "A", weight: 1 }, { label: "B", weight: 1 }] },
+    preview: true,
+  });
+  vm.runInContext(w.script, hw.ctx);
+  hw.emitTopic("wheel.spin", "ana", false);
+  hw.advance(2500);
+  hw.runDueTimers();
+  assert.equal(hw.said.length, 0);
+
+  // Goal in preview updates bar visually without calling streamerz.set.
+  const g = readExample("goal/files/index.html");
+  const hg = harness({
+    ids: ["goal", "title", "fill", "numbers", "reached"],
+    settings: { counts: "Follows", target: 10, current: 0, title: "{current}/{target}", platforms: ["twitch"] },
+    preview: true,
+  });
+  vm.runInContext(g.script, hg.ctx);
+  hg.emitAlert({ kind: "follow", platform: "twitch", args: {} });
+  assert.equal(hg.byId.title.textContent, "1/10");
+  assert.equal(hg.sets.length, 0);
+});
+
+test("chat-aloud: drops moderated queued lines, stops moderated playing line, and applies volume and caption live", async () => {
+  const { script } = readExample("chat-aloud/files/index.html");
+  const pending = [];
+  const h = harness({
+    ids: ["caption"],
+    settings: { platforms: ["twitch", "kick"], volume: 100, caption: true },
+    speak: text => new Promise(resolve => {
+      const audio = new h.MockAudio("/speech/" + pending.length);
+      pending.push({ text, audio, resolve: () => resolve(audio) });
+    }),
+  });
+  vm.runInContext(script, h.ctx);
+
+  // Queue 4 messages: m1 starts synthesizing; m2 (deleted by msgId) and m3 (user banned) wait; m4 stays.
+  h.emitChat({ platform: "twitch", user: "ana", userId: "u1", msgId: "m1", text: "one" });
+  h.emitChat({ platform: "twitch", user: "bob", userId: "u2", msgId: "m2", text: "two" });
+  h.emitChat({ platform: "twitch", user: "cy", userId: "u3", msgId: "m3", text: "three" });
+  h.emitChat({ platform: "kick", user: "dee", userId: "u3", msgId: "m2", text: "four" });
+  assert.equal(pending.length, 1);
+
+  // Delete m2 and ban u3 on twitch: kick's m2/u3 must stay unaffected.
+  h.emitRemoved({ platform: "twitch", msgId: "m2", userId: "" });
+  h.emitRemoved({ platform: "twitch", msgId: "", userId: "u3" });
+
+  // Resolve m1 and let it start playing; verify live volume and caption toggles.
+  pending[0].resolve();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pending[0].audio.volume, 1);
+  assert.equal(h.byId.caption.hidden, false);
+
+  h.emitSettings({ volume: 30, caption: false });
+  assert.equal(pending[0].audio.volume, 0.3);
+  assert.equal(h.byId.caption.hidden, true);
+  h.emitSettings({ caption: true });
+  assert.equal(h.byId.caption.hidden, false);
+
+  // Moderate m1 while playing: pauses audio, hides caption, skips m2 & m3, speaks kick's "four".
+  h.emitRemoved({ platform: "twitch", msgId: "m1", userId: "" });
+  await new Promise(r => setImmediate(r));
+  assert.equal(pending[0].audio.paused, true);
+  assert.equal(h.byId.caption.hidden, true);
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].text, "four");
+
+  // Delete "four" while it is still synthesizing: resolved audio must not play.
+  h.emitRemoved({ platform: "kick", msgId: "m2", userId: "" });
+  pending[1].resolve();
+  await new Promise(r => setImmediate(r));
+  assert.equal(pending[1].audio.played, undefined);
+});
+
+test("chat, chat-dock and danmaku: skip deleted history, filter showEvents kinds, and apply settings live", () => {
+  // Chat overlay: deleted history omitted, showEvents filters kinds, settings update existing lines.
+  const chatEx = readExample("chat/files/index.html");
+  const hc = harness({
+    ids: ["chat"],
+    settings: { platforms: ["twitch", "kick"], showPlatform: true, showBadges: true, showAvatars: false, showTime: false, showEvents: true, hideCommands: false },
+  });
+  vm.runInContext(chatEx.script, hc.ctx);
+
+  hc.emitChat({ platform: "twitch", user: "ana", userId: "1", msgId: "d1", text: "gone", deleted: true });
+  assert.equal(hc.byId.chat.children.length, 0, "deleted history line is omitted");
+
+  hc.emitChat({ platform: "twitch", user: "ana", userId: "1", msgId: "m1", text: "hello" });
+  hc.emitChat({ platform: "kick", user: "bot", userId: "2", msgId: "m2", text: "!help" });
+  hc.emitAlert({ kind: "follow", platform: "twitch", user: "f", event: "followed" });
+  hc.emitAlert({ kind: "timeout", platform: "twitch", user: "t", event: "timed out" });
+  hc.emitAlert({ kind: "ban", platform: "twitch", user: "b", event: "banned" });
+  hc.emitAlert({ kind: "gift", platform: "tiktok", user: "tt", event: "Rose", args: { giftType: 1, repeatEnd: false } });
+  hc.emitAlert({ kind: "sub", platform: "twitch", user: "subber", event: "subscribed" });
+  assert.equal(hc.byId.chat.children.length, 3, "only chat lines and allowed event kinds appear");
+
+  // Toggle display and filter settings live on already-rendered lines.
+  hc.emitSettings({ showTime: true, showBadges: false, showPlatform: false, showAvatars: true, hideCommands: true, showEvents: false });
+  assert.equal(hc.byId.chat.children.length, 1);
+  assert.equal(hc.byId.chat.children[0]._options.time, true);
+  assert.equal(hc.byId.chat.children[0]._options.badges, false);
+  assert.equal(hc.byId.chat.children[0]._options.platform, false);
+  assert.equal(hc.byId.chat.children[0]._options.avatar, true);
+
+  // Turning showEvents back on restores the sub event; adding ana to ignore hides her line.
+  hc.emitSettings({ showEvents: true, ignore: "ana" });
+  assert.equal(hc.byId.chat.children.length, 1);
+  assert.match(hc.byId.chat.children[0].textContent, /^subber:/);
+
+  // Chat dock: filters showEvents kinds and re-renders existing lines while keeping deleted class.
+  const dockEx = readExample("chat-dock/files/index.html");
+  const hd = harness({
+    ids: ["chat", "bar", "where", "text", "note"],
+    settings: { showTime: true, showBadges: true, showAvatars: false, showEvents: true },
+  });
+  vm.runInContext(dockEx.script, hd.ctx);
+  hd.emitChat({ platform: "twitch", user: "ana", userId: "1", msgId: "m1", text: "hi" });
+  hd.emitRemoved({ platform: "twitch", msgId: "m1", userId: "" });
+  hd.emitAlert({ kind: "follow", platform: "twitch", user: "f", event: "followed" });
+  hd.emitAlert({ kind: "raid", platform: "twitch", user: "r", event: "raided" });
+  assert.equal(hd.byId.chat.children.length, 2);
+  hd.emitSettings({ showTime: false, showAvatars: true, showEvents: false });
+  assert.equal(hd.byId.chat.children.length, 1);
+  assert.equal(hd.byId.chat.children[0].classList.contains("deleted"), true);
+  assert.equal(hd.byId.chat.children[0]._options.time, false);
+  assert.equal(hd.byId.chat.children[0]._options.avatar, true);
+
+  // Flying chat (danmaku): skips deleted lines and non-sub/gift/raid alerts.
+  const danEx = readExample("danmaku/files/index.html");
+  const hdan = harness({ ids: ["sky"], settings: { platforms: ["twitch"], showEvents: true, speed: 5, most: 10 } });
+  vm.runInContext(danEx.script, hdan.ctx);
+  hdan.emitChat({ platform: "twitch", user: "ana", userId: "1", msgId: "1", text: "gone", deleted: true });
+  hdan.emitAlert({ kind: "follow", platform: "twitch", user: "f", event: "followed" });
+  hdan.emitAlert({ kind: "ban", platform: "twitch", user: "b", event: "banned" });
+  hdan.emitAlert({ kind: "raid", platform: "twitch", user: "r", event: "raided" });
+  assert.equal(hdan.byId.sky.children.length, 1);
+});
+
+test("now-playing, poll and countdown-to: live marquee, live howTo, and persisted addMinute", async () => {
+  // Now playing: recomputes marquee --over and .long when settings change.
+  const np = readExample("now-playing/files/index.html");
+  const hnp = harness({
+    ids: ["stage", "card", "back", "cover", "words", "label", "title", "artist", "album", "progress", "now", "track", "bar", "end"],
+    settings: { hideWhenPaused: false, showFor: 0, scale: 100 },
+  });
+  hnp.byId.back.append(makeEl("i"), makeEl("i"));
+  for (const id of ["title", "artist", "album"]) {
+    hnp.byId[id].clientWidth = 200;
+    const span = makeEl("span");
+    span.offsetWidth = 180;
+    hnp.byId[id].append(span);
+  }
+  vm.runInContext(np.script, hnp.ctx);
+
+  hnp.emitTopic("song", { title: "A Long Song Title", artist: "Artist", playing: true, durationMs: 60000, positionMs: 0, at: 1_000_000 });
+  assert.equal(hnp.byId.title.classList.contains("long"), false);
+
+  // Larger scale makes the span overflow the line width: Settings must recompute marquee.
+  hnp.byId.title.firstElementChild.offsetWidth = 320;
+  hnp.emitSettings({ scale: 160 });
+  assert.equal(hnp.byId.title.classList.contains("long"), true);
+  assert.equal(hnp.byId.title.style.getPropertyValue("--over"), "-120px");
+
+  // Poll: live howTo updates on active poll without overwriting ended poll.
+  const pollEx = readExample("poll/files/index.html");
+  const hp = harness({
+    ids: ["stage", "poll", "clock", "question", "choices", "how"],
+    settings: { seconds: 30, announce: false, howTo: "Type 1 or 2" },
+  });
+  vm.runInContext(pollEx.script, hp.ctx);
+  hp.emitTopic("poll.start", "Game? | A | B", false);
+  assert.equal(hp.byId.how.textContent, "Type 1 or 2");
+  hp.emitSettings({ howTo: "Reply with the choice number" });
+  assert.equal(hp.byId.how.textContent, "Reply with the choice number");
+  hp.emitTopic("poll.end", 1, false);
+  hp.emitSettings({ howTo: "Should stay hidden when over" });
+  assert.equal(hp.byId.how.textContent, "");
+
+  // Countdown to: addMinute persists target via streamerz.set and handles racing echoes.
+  const ct = readExample("countdown-to/files/index.html");
+  const resolvers = [];
+  const hct = harness({
+    ids: ["card", "title", "time"],
+    settings: { target: 1_000_000 + 60_000, done: "Go!", title: "Soon" },
+    set: () => new Promise(r => resolvers.push(r)),
+  });
+  vm.runInContext(ct.script, hct.ctx);
+  hct.emitControl("addMinute", 1_000_001, 0);
+  assert.equal(hct.sets.length, 1);
+  assert.equal(hct.sets[0].name, "target");
+  assert.equal(hct.sets[0].value, 1_000_000 + 120_000);
+  hct.emitControl("addMinute", 1_000_002, 1_000_001);
+  hct.emitSettings({ target: 1_000_000 + 120_000 }); // delayed echo from first add
+  assert.equal(hct.byId.time.textContent, "3:00");
+  resolvers[0]();
+  await new Promise(r => setImmediate(r));
+  assert.equal(hct.sets.length, 2);
+  assert.equal(hct.sets[1].value, 1_000_000 + 180_000);
+
+  // Countdown to in preview skips streamerz.set.
+  const hctPreview = harness({
+    ids: ["card", "title", "time"],
+    settings: { target: 1_000_000 + 60_000, done: "Go!", title: "Soon" },
+    preview: true,
+  });
+  vm.runInContext(ct.script, hctPreview.ctx);
+  hctPreview.emitControl("addMinute", 1_000_001, 0);
+  assert.equal(hctPreview.byId.time.textContent, "2:00");
+  assert.equal(hctPreview.sets.length, 0);
+});
+
+test("chat, chat-dock, danmaku, emote wall and chat-aloud: a /clear takes that platform's lines only", async () => {
+  const clear = { platform: "twitch", msgId: "", userId: "" };
+  const twitch = { platform: "twitch", user: "ana", userId: "1", msgId: "t1", text: "hi", parts: [{ e: "Kappa", u: "https://e/1.png" }] };
+  const kick = { platform: "kick", user: "bo", userId: "2", msgId: "k1", text: "yo", parts: [{ e: "KEK", u: "https://e/2.png" }] };
+
+  const hc = harness({ ids: ["chat"], settings: { showEvents: true } });
+  vm.runInContext(readExample("chat/files/index.html").script, hc.ctx);
+  hc.emitChat(twitch);
+  hc.emitAlert({ kind: "sub", platform: "twitch", user: "s", userId: "3", event: "subscribed" });
+  hc.emitChat(kick);
+  hc.emitRemoved(clear);
+  assert.deepEqual(hc.byId.chat.children.map(e => e.dataset.user), ["kick:2"]);
+
+  const hd = harness({ ids: ["chat", "bar", "where", "text", "note"], settings: {} });
+  vm.runInContext(readExample("chat-dock/files/index.html").script, hd.ctx);
+  hd.emitChat(twitch);
+  hd.emitChat(kick);
+  hd.emitRemoved(clear);
+  assert.deepEqual(hd.byId.chat.children.map(e => e.classList.contains("deleted")), [true, false]);
+
+  const hs = harness({ ids: ["sky"], settings: { speed: 5, most: 10 } });
+  vm.runInContext(readExample("danmaku/files/index.html").script, hs.ctx);
+  hs.emitChat(twitch);
+  hs.emitChat(kick);
+  hs.emitRemoved(clear);
+  assert.deepEqual(hs.byId.sky.children.map(e => e.dataset.user), ["kick:2"]);
+
+  const hw = harness({ ids: ["wall"], settings: { seconds: 3, most: 10 } });
+  vm.runInContext(readExample("emote-wall/files/index.html").script, hw.ctx);
+  hw.emitChat(twitch);
+  hw.emitChat(kick);
+  hw.emitRemoved(clear);
+  assert.deepEqual(hw.byId.wall.children.map(e => e.dataset.user), ["kick:2"]);
+
+  // Chat aloud: the Twitch line being read stops, the waiting Twitch line goes, Kick's is read next.
+  const pending = [];
+  const ha = harness({
+    ids: ["caption"],
+    settings: { volume: 100, caption: true },
+    speak: text => new Promise(resolve => {
+      const audio = new ha.MockAudio("/speech/" + pending.length);
+      pending.push({ text, audio, resolve: () => resolve(audio) });
+    }),
+  });
+  vm.runInContext(readExample("chat-aloud/files/index.html").script, ha.ctx);
+  ha.emitChat(twitch);
+  ha.emitChat({ ...twitch, msgId: "t2", text: "again" });
+  ha.emitChat(kick);
+  pending[0].resolve();
+  await new Promise(r => setImmediate(r));
+  ha.emitRemoved(clear);
+  await new Promise(r => setImmediate(r));
+  assert.equal(pending[0].audio.paused, true);
+  assert.deepEqual(pending.map(p => p.text).slice(1), ["yo"]);
+});
+
+test("goal, alerts and alert-box: a TikTok combo counts and shows once", () => {
+  const tick = (repeatCount, repeatEnd, extra = {}) => ({
+    kind: "gift", platform: "tiktok", user: "Dee", userId: "d1", event: "sent Rose",
+    args: { giftId: 5655, giftName: "Rose", giftType: 1, diamondCount: 1, repeatCount, repeatEnd, ...extra },
+  });
+
+  // Goal bar: ticks add nothing, the last one adds the whole combo; a gift that is no combo counts at once.
+  const hg = harness({
+    ids: ["goal", "title", "fill", "numbers", "reached"],
+    settings: { counts: "TikTok coins", target: 1000, current: 0, title: "{current}/{target}", platforms: ["tiktok"] },
+  });
+  vm.runInContext(readExample("goal/files/index.html").script, hg.ctx);
+  hg.emitAlert(tick(1, false));
+  hg.emitAlert(tick(3, false));
+  assert.equal(hg.byId.title.textContent, "0/1000");
+  hg.emitAlert(tick(5, true, { coins: 5 }));
+  hg.emitAlert({ kind: "gift", platform: "tiktok", userId: "e", args: { giftType: 0, diamondCount: 100, repeatCount: 1, repeatEnd: false } });
+  assert.equal(hg.byId.title.textContent, "105/1000");
+
+  // Alerts: one card, for the last tick.
+  const hl = harness({ ids: ["list"], settings: {} });
+  vm.runInContext(readExample("alerts/files/index.html").script, hl.ctx);
+  hl.emitAlert(tick(1, false));
+  hl.emitAlert(tick(3, false));
+  assert.equal(hl.byId.list.children.length, 0);
+  hl.emitAlert(tick(5, true));
+  assert.equal(hl.byId.list.children.length, 1);
+
+  // Alert box with combos: the combo grows on its one alert, and is not shown again once that left.
+  const rules = [{ when: "TikTok gift", from: "Any", text: "%user% %amount%", seconds: 2 }];
+  const hb = harness({ ids: ["stage", "extra"], settings: { mode: "One at a time", animOut: "None", rules } });
+  vm.runInContext(readExample("alert-box/files/index.html").script, hb.ctx);
+  const box = hb.window.alertBox;
+  hb.emitAlert(tick(1, false));
+  hb.emitAlert(tick(2, false));
+  assert.equal(box.showing.length, 1);
+  assert.equal(box.waiting.length, 0);
+  assert.equal(box.showing[0].el.querySelector(".count").textContent, "x2");
+  box.control({ do: "skip" });
+  assert.equal(box.showing.length, 0);
+  hb.emitAlert(tick(4, false));
+  hb.emitAlert(tick(5, true));
+  assert.equal(box.showing.length + box.waiting.length, 0);
+  // Replay shows the whole combo; a new combo of the same gift is a new alert.
+  assert.equal(box.last[0].a.args.repeatCount, 5);
+  assert.equal(box.last.length, 1);
+  hb.emitAlert(tick(1, false));
+  assert.equal(box.showing.length, 1);
+
+  // Alert box without combos: only the last tick shows.
+  const ho = harness({ ids: ["stage", "extra"], settings: { mode: "One at a time", animOut: "None", combos: false, rules } });
+  vm.runInContext(readExample("alert-box/files/index.html").script, ho.ctx);
+  ho.emitAlert(tick(1, false));
+  ho.emitAlert(tick(3, false));
+  assert.equal(ho.window.alertBox.showing.length, 0);
+  ho.emitAlert(tick(5, true));
+  assert.equal(ho.window.alertBox.showing.length, 1);
+  assert.equal(ho.window.alertBox.showing[0].el.querySelector(".count").textContent, "x5");
 });

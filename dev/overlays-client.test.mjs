@@ -172,6 +172,21 @@ test("websocket reconnect backs off exponentially and resets on open", () => {
   assert.equal(flushNextTimer(), 2000);
 });
 
+test("a page Streamerz served says when, so a file saved while it was away loads it again", () => {
+  const { streamerz, state, flushNextTimer } = loadClient({
+    config: { server: "http://127.0.0.1:7474", settings: {}, controls: {}, group: "Demo", token: "tok", served: 1700000000000 },
+  });
+  streamerz.on("score", () => {});
+  flushNextTimer();
+  assert.equal(new URL(state.sockets[0].url).searchParams.get("served"), "1700000000000");
+
+  // A copy saved to disk has no stamp, and asks for nothing.
+  const copy = loadClient();
+  copy.streamerz.on("score", () => {});
+  copy.flushNextTimer();
+  assert.equal(new URL(copy.state.sockets[0].url).searchParams.get("served"), null);
+});
+
 test("stale websocket messages and malformed JSON are ignored", () => {
   const { streamerz, state, flushNextTimer } = loadClient();
   const seen = [];
@@ -195,6 +210,75 @@ test("stale websocket messages and malformed JSON are ignored", () => {
   second.onmessage({ data: "{}" });
   second.onmessage({ data: JSON.stringify({ event: { source: "Overlay", type: "score" }, data: "live" }) });
   assert.deepEqual(seen, ["live"]);
+});
+
+// A page that asked for history, with the answer held until the test gives it.
+function withHistory() {
+  let answer, fail;
+  const client = loadClient({
+    fetchHandler: () => new Promise((resolve, reject) => {
+      answer = lines => resolve({ json: async () => ({ ok: true, lines }) });
+      fail = reject;
+    }),
+  });
+  const live = (type, data, source = "Chat") =>
+    client.state.sockets.at(-1).onmessage({ data: JSON.stringify({ event: { source, type }, data }) });
+  const settle = () => new Promise(r => setImmediate(r));
+  return { ...client, live, settle, answer: lines => (answer(lines), settle()), fail: e => (fail(e), settle()) };
+}
+
+const msg = (msgId, platform = "twitch") => ({ platform, msgId, user: "ana", text: "text " + msgId });
+
+test("chat history comes first, and a line that also arrived live is given once", async () => {
+  const c = withHistory();
+  const seen = [];
+  c.streamerz.chat(l => seen.push(l.platform + " " + l.msgId), { history: 10, removed: r => seen.push("removed " + r.msgId) });
+  c.flushNextTimer();
+  c.live("Line", msg("2"));
+  c.live("Removed", { platform: "twitch", msgId: "2" });
+  c.live("Line", msg("4"));
+  assert.deepEqual(seen, [], "live lines wait for the history");
+  await c.answer([msg("1"), msg("2"), msg("3")]);
+  // The removal of a line is told after the line itself.
+  assert.deepEqual(seen, ["twitch 1", "twitch 2", "twitch 3", "removed 2", "twitch 4"]);
+
+  // A live copy still on its way when the history came; the same id elsewhere is another message.
+  seen.length = 0;
+  c.live("Line", msg("3"));
+  c.live("Line", msg("3", "kick"));
+  c.live("Line", msg("5"));
+  assert.deepEqual(seen, ["kick 3", "twitch 5"]);
+});
+
+test("alerts history is not doubled by a live copy, which has no msgId", async () => {
+  const c = withHistory();
+  const seen = [];
+  c.streamerz.alerts(a => seen.push(a.user + (a.kind ? " live" : "")), { history: 10 });
+  c.flushNextTimer();
+  const event = user => ({ platform: "twitch", user, userId: user, event: "subscribed", time: "12:00", text: "" });
+  const alert = user => ({ ...event(user), kind: "sub", args: {} });
+  c.live("Alert", alert("bo"));
+  c.live("Alert", alert("cy"));
+  await c.answer([event("ana"), event("bo")]);
+  assert.deepEqual(seen, ["ana", "bo", "cy live"]);
+
+  // Without an id only what waited is matched: the same thing happening again later is new.
+  seen.length = 0;
+  c.live("Alert", alert("ana"));
+  assert.deepEqual(seen, ["ana live"]);
+});
+
+test("a history that fails lets the held lines through, and Test is never held", async () => {
+  const c = withHistory();
+  const seen = [];
+  c.streamerz.chat(l => seen.push([l.msgId, c.streamerz.testing]), { history: 10 });
+  c.flushNextTimer();
+  c.live("Line", msg("1"));
+  c.live("Test", { events: [["Chat.Line", msg("test")]] }, "Test");
+  assert.deepEqual(seen, [["test", true]]);
+  await c.fail(new Error("offline"));
+  c.live("Line", msg("2"));
+  assert.deepEqual(seen, [["test", true], ["1", false], ["2", false]]);
 });
 
 test("avatars cache evicts old entries and retries after transient errors", async () => {
@@ -477,4 +561,121 @@ test("board.html resets button title after recovery and debounces rapid clicks",
   assert.equal(timers.size, 1);
   [...timers.values()][0].fn();
   assert.equal(btn.classList.contains("on"), false);
+});
+
+test("wildcard topics and bare sources receive live events", () => {
+  const { streamerz, state, flushNextTimer } = loadClient();
+  const got = [];
+  streamerz.on("*", v => got.push(v));
+  streamerz.event("Twitch", v => got.push(v));
+  flushNextTimer();
+  const ws = state.sockets.at(-1);
+  ws.onmessage({ data: JSON.stringify({ event: { source: "Overlay", type: "score" }, data: 1 }) });
+  ws.onmessage({ data: JSON.stringify({ event: { source: "Twitch", type: "Follow" }, data: 2 }) });
+  assert.deepEqual(got, [1, 2]);
+});
+
+test("replayed settings and controls only notify changes with previous value", () => {
+  const { streamerz, state, flushNextTimer } = loadClient({ config: { server: "", group: "Demo", token: "", settings: { title: "Hi" }, controls: { show: true } } });
+  const settings = [], controls = [];
+  streamerz.onSettings(s => settings.push(s.title));
+  streamerz.control("show", (v, old) => controls.push([v, old]));
+  flushNextTimer();
+  const ws = state.sockets.at(-1);
+  const send = (source, data) => ws.onmessage({ data: JSON.stringify({ event: { source, type: "Demo" }, data, replay: true }) });
+  send("Settings", { title: "Hi" });
+  send("Control", { name: "show", value: true });
+  send("Settings", { title: "Bye" });
+  send("Control", { name: "show", value: false });
+  assert.deepEqual(settings, ["Hi", "Bye"]);
+  assert.deepEqual(controls, [[true, undefined], [false, true]]);
+});
+
+test("line renders tags and costs on messages and alerts", () => {
+  const { streamerz } = loadClient();
+  for (const event of [undefined, "redeemed"]) {
+    const line = streamerz.line({ platform: "twitch", user: "Ana", tag: "First", cost: 500, costIcon: "gem", event });
+    assert.equal(line.children.find(e => e.className === "sz-tag").textContent, "First");
+    const cost = line.children.find(e => e.className === "sz-cost");
+    assert.equal(cost.children[0].className, "sz-icon");
+    assert.equal(cost.children[1], "500");
+  }
+});
+
+test("Play preserves exit direction and reveals hidden elements", () => {
+  const leave = { name: "fade" };
+  const { streamerz, state, flushNextTimer } = loadClient({ config: { server: "", group: "Demo", token: "", settings: { leave }, controls: {} } });
+  const el = makeElement("div");
+  streamerz.animate(el, streamerz.settings.leave, { out: true });
+  el.hidden = true;
+  flushNextTimer();
+  state.sockets.at(-1).onmessage({ data: JSON.stringify({ event: { source: "Play", type: "Demo" }, data: { name: "leave" } }) });
+  assert.equal(el.hidden, false);
+  assert.equal(el._animations.at(-1).opts.direction, "reverse");
+});
+
+test("saved settings never reload a page: a page's own streamerz.set would reload it on each", () => {
+  const { streamerz, state, flushNextTimer } = loadClient({ config: { server: "", group: "Demo", token: "", settings: { title: "Hi" }, controls: {} } });
+  streamerz.on("viewers", () => {});
+  flushNextTimer();
+  state.sockets.at(-1).onmessage({ data: JSON.stringify({ event: { source: "Settings", type: "Demo" }, data: { title: "Bye" } }) });
+  assert.equal(state.reloaded ?? 0, 0);
+  assert.equal(streamerz.settings.title, "Bye");
+});
+
+test("declarations expose control replies and line payload fields", () => {
+  const types = readFileSync(new URL("../assets/overlays/streamerz.d.ts", import.meta.url), "utf8");
+  for (const part of ["value?: unknown", "platforms: Platform[]", "costIcon?: string", "pending?: boolean", "old: boolean | undefined"]) assert.ok(types.includes(part));
+});
+
+test("subscription parameters preserve commas and settings paths use the server", () => {
+  const { streamerz, state, flushNextTimer } = loadClient({ config: {
+    server: "http://example.test", group: "One, Two", token: "tok", controls: {},
+    settings: { sound: { file: "/overlays/One/sound.ogg" } },
+  }});
+  assert.equal(streamerz.settings.sound.file, "http://example.test/overlays/One/sound.ogg");
+  streamerz.on("one,two", () => {});
+  streamerz.event("Twitch.Follow", () => {});
+  streamerz.event("Settings.One, Two", () => {});
+  flushNextTimer();
+  const q = new URL(state.sockets[0].url).searchParams;
+  assert.deepEqual(q.getAll("topic"), ["one,two"]);
+  assert.deepEqual(q.getAll("event"), ["Twitch.Follow", "Settings.One, Two"]);
+  state.sockets[0].onmessage({data: JSON.stringify({event: {source: "Settings", type: "One, Two"}, data: { sound: { file: "/overlays/One/new.ogg" } }})});
+  assert.equal(streamerz.settings.sound.file, "http://example.test/overlays/One/new.ogg");
+});
+
+test("events under their older names still reach the page, live and from Test", () => {
+  const { streamerz, state, flushNextTimer } = loadClient();
+  const got = [];
+  const renamed = {
+    "ObsStudio.SceneChanged": ["Obs", "SceneChanged"],
+    "Inputs.KeyPress": ["Inputs", "InputKeyPress"],
+    "Inputs.MouseClick": ["Inputs", "InputMouseClick"],
+    "Twitch.FirstWords": ["Twitch", "FirstWord"],
+    "StreamerbotRemote.InstanceSignal": ["StreamerBotRemote", "InstanceSignal"],
+    "Misc.ClipboardChanged": ["System", "ClipboardChanged"],
+    "Webhook.CustomWebhook": ["StreamerBot", "CustomWebook"],
+  };
+  for (const old of Object.keys(renamed)) streamerz.event(old, (data, name) => got.push([old, data, name]));
+  const sources = [];
+  streamerz.event("ObsStudio.*", (data, name) => sources.push(name));
+  streamerz.event("StreamerbotRemote", (data, name) => sources.push(name));
+  // Names that were never renamed, or are prototype keys, stay as they are.
+  streamerz.event("constructor", () => {});
+  flushNextTimer();
+  const ws = state.sockets.at(-1);
+  const q = new URL(ws.url).searchParams.getAll("event");
+  assert.ok(q.includes("Obs.SceneChanged") && q.includes("Obs.*") && q.includes("StreamerBotRemote") && q.includes("constructor"));
+  for (const [old, [source, type]] of Object.entries(renamed)) {
+    ws.onmessage({ data: JSON.stringify({ event: { source, type }, data: { old } }) });
+  }
+  // Data made in the page's own context: compared as JSON.
+  const plain = v => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(got), Object.entries(renamed).map(([old, [source, type]]) => [old, { old }, source + "." + type]));
+  assert.deepEqual(sources, ["Obs.SceneChanged", "StreamerBotRemote.InstanceSignal"]);
+  // A template's Test may still name an event the old way.
+  got.length = 0;
+  ws.onmessage({ data: JSON.stringify({ event: { source: "Test", type: "Demo" }, data: { events: [["ObsStudio.SceneChanged", { sceneName: "Intro" }]] } }) });
+  assert.deepEqual(plain(got), [["ObsStudio.SceneChanged", { sceneName: "Intro" }, "Obs.SceneChanged"]]);
 });

@@ -38,6 +38,8 @@ pub fn shell(dialog: Dialog, title: impl Into<SharedString>, width: f32, window:
     let title: SharedString = title.into();
     let title_tip = title.clone();
     dialog
+        // Enter never closes a dialog on its own: the body (a form, a prompt) does its main action.
+        .on_ok(|_, _, _| false)
         .centered()
         .pt(px(0.))
         .pb(px(0.))
@@ -178,7 +180,7 @@ pub fn close_footer(cx: &App) -> Div {
 #[cfg(all(test, feature = "test-support"))]
 mod confirm_tests {
     use gpui_kit::component::WindowExt;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestEventExt, TestWindowExt};
     use gpui_kit::{
         div, px, size, AppContext, Bounds, IntoElement, Render, Role, TestAppContext, WindowBounds, WindowOptions,
     };
@@ -229,6 +231,16 @@ mod confirm_tests {
             assert_eq!(group.role(), Some(Role::Group));
             assert_eq!(group.label(), Some("Delete overlay"));
             assert!(window.has_active_dialog(cx));
+            // Enter on the dialog itself neither closes it nor runs the operation.
+            window.key_down("enter", false, cx);
+            window.key_up("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(done.get(), 0);
+            window.render_frame(cx);
             window.click("confirm-action", cx);
         })
         .unwrap();

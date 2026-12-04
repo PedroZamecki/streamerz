@@ -14,9 +14,19 @@
 <script>
 // Each chat message is spoken (streamerz.speak, needs voice.speak) in turn, as an <audio> of this page,
 // so OBS hears it on this source. The live controls Reading and Skip turn it off and skip one.
-let s = {}, on = true, now = null, busy = false, seq = 0;
+let s = {}, on = true, now = null, currentLine = null, busy = false, seq = 0;
 const waiting = [];
 const MAX_WAITING = 50;
+
+// What a removal takes: one message (msgId), all of a user's (userId), or with neither the whole chat
+// of its platform (a moderator's /clear).
+function matchesRemoved(line, r) {
+  if (!line || !r) return false;
+  if (r.platform && line.platform !== r.platform) return false;
+  if (r.msgId) return line.msgId === r.msgId;
+  if (r.userId) return line.userId === r.userId;
+  return !!r.platform;
+}
 
 function fit(line) {
   let text = String(line.text || "").trim();
@@ -31,6 +41,8 @@ function fit(line) {
 
 function stopCurrent() {
   seq++;
+  currentLine = null;
+  caption.hidden = true;
   if (now) {
     const audio = now;
     now = null;
@@ -45,24 +57,28 @@ async function next() {
   const text = fit(line);
   if (!text) return next();
   busy = true;
+  currentLine = line;
   const run = ++seq;
   try {
     const audio = await streamerz.speak(text, s.voice ? { voice: s.voice } : {});
-    if (!on || run !== seq) return;
-    now = audio;
-    audio.volume = Math.max(0, Math.min(1, (Number(s.volume ?? 100) || 0) / 100));
-    if (s.caption !== false) (caption.textContent = line.user), (caption.hidden = false);
-    window.lastSpoken = text;
-    await new Promise(done => {
-      audio.onended = audio.onerror = done;
-      audio.play().catch(done);
-    });
+    // Skipped, moderated, or Reading turned off while the voice was made: not played, and on to the next.
+    if (on && run === seq) {
+      now = audio;
+      audio.volume = Math.max(0, Math.min(1, (Number(s.volume ?? 100) || 0) / 100));
+      if (s.caption !== false) (caption.textContent = line.user), (caption.hidden = false);
+      window.lastSpoken = text;
+      await new Promise(done => {
+        audio.onended = audio.onerror = done;
+        audio.play().catch(done);
+      });
+    }
   } catch (e) {
     streamerz.log("Read chat aloud: " + e.message);
   } finally {
     if (run === seq) {
       caption.hidden = true;
       now = null;
+      currentLine = null;
     }
     busy = false;
   }
@@ -73,14 +89,26 @@ streamerz.onSettings(next_ => {
   s = next_;
   caption.style.cssText = streamerz.css(s.style);
   streamerz.place(caption, s.where);
+  if (now) {
+    now.volume = Math.max(0, Math.min(1, (Number(s.volume ?? 100) || 0) / 100));
+    if (s.caption === false) caption.hidden = true;
+    else if (currentLine) { caption.textContent = currentLine.user; caption.hidden = false; }
+  }
 });
 
 streamerz.chat(line => {
-  if (!on) return;
+  if (!on || line.deleted) return;
   if (Array.isArray(s.platforms) && !s.platforms.includes(line.platform)) return;
   if (waiting.length >= MAX_WAITING) waiting.shift();
   waiting.push(line);
   next();
+}, {
+  removed: r => {
+    for (let i = waiting.length - 1; i >= 0; i--) {
+      if (matchesRemoved(waiting[i], r)) waiting.splice(i, 1);
+    }
+    if (currentLine && matchesRemoved(currentLine, r)) stopCurrent();
+  },
 });
 
 streamerz.control("on", value => {

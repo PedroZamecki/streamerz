@@ -6,6 +6,10 @@ instance's WebSocket address when needed. Development instances normally use
 `ws://127.0.0.1:8090/`; the shipped default is port 8080. The MCP process itself
 opens no window and connects only when a tool needs the running app.
 
+Call `guide` without a name to list the user guides and reference index. `CHAT`
+opens the quick guide, and `docs/CHAT` opens the detailed guide. Use
+`reference/README` for the reference index.
+
 ## Build and test an action
 
 1. Call `list_templates` first. A template may already cover the task.
@@ -25,8 +29,12 @@ opens no window and connects only when a tool needs the running app.
 
 ## Inspect and change a running instance
 
-`get` reads actions, commands, timers, user groups and queues, and
-`action_history` returns recent action runs with their observed `executionStatus`.
+`get` reads actions, commands, timers, user groups, queues, globals, file watchers
+and tails, WebSocket clients and servers, and OBS Studio and Streamlabs Desktop
+connections. Get a global by row ID from `core_view globals`. `get`, `entity_form`
+and `entity_draft` mask credentials. When saving an existing item, leaving a secret
+masked or omitting it keeps the stored value. `action_history` returns recent action
+runs with their observed `executionStatus`.
 Action groups have
 separate tools for membership, metadata, variables, icons, files and export.
 `export_actions` and `export_group` return both an export object and an import
@@ -40,8 +48,23 @@ require an enabled, signed-in integration, except `spotify_local`, which reads a
 Windows media session. OBS requests and Spotify playback and queue controls act
 on real applications, including in dev mode. Disabled integrations remain off.
 
-`sounds` lists what Streamerz plays now, its outputs and master volume, and pauses, resumes or turns
-down sounds by name; `sound_play` and `sound_stop` play and stop a file. They use this computer's real
+Use `core_status` for current connection health in normal mode. `core_view` shows
+the window's models, including `accounts`, `stream_apps`, `servers` and `spotify`.
+To change a read channel, use `search_channels`, then call `core_action` in the
+`accounts` domain with `<platform>.set_channel` and pass the handle as `itemId`.
+Use `<platform>.own_channel` for the signed-in account's channel. The
+`<platform>.channel` action returns the channel finder model. Twitch also supports
+`twitch.more_permissions`. Check `prompts` for pending user steps. You can cancel a
+Twitch device login wait with `answer_prompt`. Its device code appears in the window.
+
+`connection` with `action: "refresh"` reads OBS Studio or Streamlabs Desktop
+connection state. Omit `itemId` to read all connections of that kind. Connect and
+disconnect require an existing connection.
+
+`sounds` lists what Streamerz plays now, including each sound's `positionMs` and
+`durationMs`, the outputs and the master volume. It can pause, resume or turn
+down sounds by name. `sound_play` returns `soundId` and `durationMs`. `sound_stop`
+stops playback. These tools use this computer's real
 speakers and fire no trigger (see `docs/SOUNDS.md`). The Sounds page (Playing, Library, Board, Voices,
 Find voices, Output) is `core_view` and `core_action` with the domain `sounds`. `speak` says a text with
 an installed system, neural or custom voice, in turn with the other speeches, and stops, clears, pauses or
@@ -58,8 +81,10 @@ and `core_action` as the window's do. `overlay_draft` reads and changes the edit
 the Alerts tab of an alert box is the `alerts` tab of that view.
 
 `agents` discovers clients. `agent_setup` changes the selected client's config;
-ask the user before changing another program. `tiktok_bridge` status is read-only;
-install, login and remove affect the user's browser setup. `tiktok_gifts` reads
+ask the user before changing another program. `tiktok_bridge` status is read-only.
+Retry refreshes the connected extension's sign-in and sending state. Login asks
+the paired browser to sign in to TikTok. Install and remove affect the user's
+browser setup. `tiktok_gifts` reads
 the connected TikTok room's discovered gift catalog (and refreshes it through the
 browser account when `refresh: true` is passed).
 
@@ -81,10 +106,11 @@ The MCP bridge does not authenticate WebSocket sessions. Use a separate local de
 instance with authentication off. An unavailable service or bad tool argument
 returns `isError: true` with a reason. A failed scenario returns `passed: false`
 and its failures. Tool arguments are checked before requests reach the app.
-Connection setup, sends and replies have timeouts. A channel search allows 60
-seconds for its reply; other requests allow 10. After a timeout or dropped
-connection, the next call reconnects. A timed-out mutation may have completed:
-read its state before retrying it.
+Most requests allow 10 seconds for a reply. Channel search allows 60 seconds.
+OBS outputs, TikTok login and gift refresh allow 50 seconds. Template import or
+inspection, sub-actions and OBS requests allow 35 seconds. After a timeout, a
+dropped connection or an authentication challenge, the next call reconnects.
+A timed-out mutation may have completed. Read its state before retrying it.
 
 Run `python3 dev/mcp_smoke.py target/debug/Streamerz` to exercise every advertised
 tool through stdio on a separate dev instance at `DISPLAY=:99`. It uses scratch

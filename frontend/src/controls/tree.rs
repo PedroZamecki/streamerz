@@ -1,5 +1,6 @@
 //! A searchable tree with a button bar and a right-click menu, drawn from any model of nodes and
 //! buttons. The core decides what the rows and buttons mean; a page decides what a press does.
+use super::rows::KeyMenu;
 use super::slot::Slot;
 use crate::i18n::tr;
 use crate::theme::{
@@ -9,7 +10,7 @@ use gpui_kit::component::{
     button::Button,
     input::{Input, InputEvent, InputState},
     list::ListItem,
-    menu::{ContextMenuExt, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     switch::Switch,
     tree::{tree, TreeItem, TreeState},
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -17,7 +18,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// A row of the tree as a page needs it.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +65,8 @@ pub struct Options {
     /// The page's header carries the buttons the model marks `"header": true`, so the bar under the tree
     /// leaves them out (the Actions page: Add, Import, Templates).
     pub in_header: bool,
+    /// The pane is a dialog's (a picker): its keys work while that dialog is up.
+    pub in_dialog: bool,
 }
 
 pub struct TreePane {
@@ -72,6 +78,10 @@ pub struct TreePane {
     selected: Option<Node>,
     /// Folders the user turned away from their starting state.
     toggled: HashSet<String>,
+    /// How each row looks, by its id: worked out when the model changes, not on every frame.
+    visuals: Rc<HashMap<SharedString, RowVisual>>,
+    /// The selected row's menu, opened from the keyboard.
+    key_menu: KeyMenu,
     options: Options,
     id: SharedString,
     header_view: Entity<Slot<Self>>,
@@ -125,20 +135,26 @@ pub(super) fn has_folders(nodes: &Value) -> bool {
         .any(|node| node["children"].as_array().is_some_and(|kids| !kids.is_empty()) || node["kind"] == "group")
 }
 
-/// Lightweight display fields extracted from a node without cloning its children subtree.
+/// How a row looks, read from its node once per model (cheap to clone into the row's elements).
 struct RowVisual {
     muted: bool,
     italic: bool,
     bold: bool,
-    icon: String,
+    /// The icon's file (`icons/<name>.svg`).
+    icon: SharedString,
     tip: Option<SharedString>,
-    toggle: Option<(bool, String, Value)>,
-    logo: Option<String>,
-    icon_file: Option<String>,
-    note_text: Option<String>,
-    note_icon: String,
+    /// Checked, the switch's label and the id of the button it presses.
+    toggle: Option<(bool, SharedString, SharedString)>,
+    logo: Option<SharedString>,
+    icon_file: Option<Arc<Path>>,
+    note_text: Option<SharedString>,
+    note_icon: SharedString,
     warn: bool,
     off: bool,
+}
+
+fn icon_path(name: Option<&str>) -> SharedString {
+    SharedString::from(format!("icons/{}.svg", name.unwrap_or("circle")))
 }
 
 impl RowVisual {
@@ -148,38 +164,49 @@ impl RowVisual {
                 muted: false,
                 italic: false,
                 bold: false,
-                icon: "circle".to_owned(),
+                icon: icon_path(None),
                 tip: None,
                 toggle: None,
                 logo: None,
                 icon_file: None,
                 note_text: None,
-                note_icon: "circle".to_owned(),
+                note_icon: icon_path(None),
                 warn: false,
                 off: false,
             };
         };
+        let text = |value: &Value| value.as_str().map(|text| SharedString::from(text.to_owned()));
         let muted = value["muted"] == true;
         Self {
             muted,
             italic: value["italic"] == true,
             bold: value["kind"] == "group" || value["kind"] == "category",
-            icon: value["icon"].as_str().unwrap_or("circle").to_owned(),
-            tip: value["tip"].as_str().map(|tip| SharedString::from(tip.to_owned())),
+            icon: icon_path(value["icon"].as_str()),
+            tip: text(&value["tip"]),
             toggle: value["toggle"].is_object().then(|| {
                 (
                     value["toggle"]["checked"] == true,
-                    value["toggle"]["label"].as_str().unwrap_or_default().to_owned(),
-                    value["toggle"]["action"].clone(),
+                    text(&value["toggle"]["label"]).unwrap_or_default(),
+                    text(&value["toggle"]["action"]).unwrap_or_default(),
                 )
             }),
-            logo: value["logo"].as_str().map(str::to_owned),
-            icon_file: value["iconFile"].as_str().map(str::to_owned),
-            note_text: value["note"]["text"].as_str().map(str::to_owned),
-            note_icon: value["note"]["icon"].as_str().unwrap_or("circle").to_owned(),
+            logo: text(&value["logo"]),
+            icon_file: value["iconFile"].as_str().map(|file| Arc::from(Path::new(file))),
+            note_text: text(&value["note"]["text"]),
+            note_icon: icon_path(value["note"]["icon"].as_str()),
             warn: value["warn"] == true,
             off: (value["kind"] == "trigger" && muted) || value["off"] == true,
         }
+    }
+}
+
+/// Every row's look, by id, down the whole tree.
+fn visuals_of(nodes: &Value, out: &mut HashMap<SharedString, RowVisual>) {
+    for node in nodes.as_array().into_iter().flatten() {
+        if let Some(id) = node["id"].as_str() {
+            out.insert(SharedString::from(id.to_owned()), RowVisual::from_value(Some(node)));
+        }
+        visuals_of(&node["children"], out);
     }
 }
 
@@ -191,6 +218,46 @@ fn node_of(value: &Value) -> Node {
         detail: value["detail"].clone(),
         confirm: value["confirm"].clone(),
     }
+}
+
+/// Whether opening a row (a double click, Enter) means anything: folders only fold.
+fn opens(node: &Node) -> bool {
+    node.kind != "group" && node.kind != "category"
+}
+
+/// A row's menu: the tree's buttons, greyed where the row can't take them (right-click and keyboard alike).
+fn row_menu(pane: &TreePane, owner: &WeakEntity<TreePane>, id: &str, mut menu: PopupMenu) -> PopupMenu {
+    let (idle, node, specs) = {
+        let Some(value) = find(&pane.model["nodes"], id) else {
+            return menu;
+        };
+        let node = node_of(value);
+        let specs: Vec<Value> = pane.model["buttons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|spec| spec["hidden"] != true || enabled(spec, Some(&node)))
+            .cloned()
+            .collect();
+        (pane.options.idle, node, specs)
+    };
+    for spec in specs {
+        let owner = owner.clone();
+        let label = spec["label"].as_str().unwrap_or_default().to_owned();
+        let icon = spec["icon"].as_str().unwrap_or("circle").to_owned();
+        let disabled = idle || !enabled(&spec, Some(&node));
+        let row = node.clone();
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                .disabled(disabled)
+                .on_click(move |_, _, cx| {
+                    let (pressed, row) = (spec.clone(), row.clone());
+                    let _ = owner.update(cx, |pane, cx| pane.press(pressed, Some(row), cx));
+                }),
+        );
+    }
+    menu
 }
 
 /// Whether a button can act on this row.
@@ -237,6 +304,17 @@ impl TreePane {
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&state, |pane, _, event, cx| {
             use gpui_kit::base::TreeEvent;
+            // The picked row shows again inside the folder just opened.
+            if let (Some(node), TreeEvent::Expanded(_)) = (&pane.selected, event) {
+                let id: SharedString = node.id.clone().into();
+                pane.state.update(cx, |state, cx| {
+                    if state.selected_index().is_none() {
+                        if let Some(ix) = state.index_of(&id) {
+                            state.set_selected_index(Some(ix), cx);
+                        }
+                    }
+                });
+            }
             if !pane.query(cx).is_empty() {
                 return;
             }
@@ -273,10 +351,13 @@ impl TreePane {
             visible_empty: false,
             selected: None,
             toggled: HashSet::new(),
+            visuals: Rc::default(),
+            key_menu: KeyMenu::default(),
             options,
             id: id.into(),
             _subscriptions: subscriptions,
         };
+        pane.visuals = Self::visuals(&pane.model);
         pane.rebuild(cx);
         pane
     }
@@ -330,7 +411,33 @@ impl TreePane {
     }
     pub fn set_model(&mut self, model: Value, cx: &mut Context<Self>) {
         self.model = model;
+        self.visuals = Self::visuals(&self.model);
         self.rebuild(cx);
+    }
+
+    /// Every row's look, worked out once per model.
+    fn visuals(model: &Value) -> Rc<HashMap<SharedString, RowVisual>> {
+        let mut visuals = HashMap::new();
+        visuals_of(&model["nodes"], &mut visuals);
+        Rc::new(visuals)
+    }
+
+    /// Opens the selected row's menu from the keyboard (the Menu key or Shift+F10), under that row.
+    fn open_key_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.state.read(cx).selected_index() else {
+            return false;
+        };
+        let Some(id) = self.selected.as_ref().map(|node| node.id.clone()) else {
+            return false;
+        };
+        self.state.update(cx, |state, _| {
+            state.scroll_to_item(ix, gpui_kit::ScrollStrategy::Nearest)
+        });
+        let owner = cx.entity().downgrade();
+        let key_menu = self.key_menu.clone();
+        key_menu.open(|menu, _, _| row_menu(self, &owner, &id, menu), window, cx);
+        cx.notify();
+        true
     }
 
     fn items(&self, nodes: &Value, query: &str) -> Vec<TreeItem> {
@@ -374,18 +481,15 @@ impl TreePane {
         let items = self.items(&self.model["nodes"], &query);
         self.visible_empty = items.is_empty();
         let wanted = self.selected.as_ref().map(|node| node.id.clone());
-        let mut found = None;
         self.state.update(cx, |state, cx| {
             state.set_items(items, cx);
             if let Some(id) = &wanted {
-                let id: SharedString = id.clone().into();
-                if let Some(ix) = state.index_of(&id) {
-                    state.set_selected_index(Some(ix), cx);
-                    found = Some(id);
-                }
+                let ix = state.index_of(&id.clone().into());
+                state.set_selected_index(ix, cx);
             }
         });
-        let now = found.and_then(|id| find(&self.model["nodes"], &id)).map(node_of);
+        // A row folded away or hidden by the search stays picked while it is still in the tree.
+        let now = wanted.and_then(|id| find(&self.model["nodes"], &id)).map(node_of);
         if now != self.selected {
             self.selected = now.clone();
             cx.emit(PaneEvent::Selected(now));
@@ -432,7 +536,7 @@ impl TreePane {
             self.selected = Some(node.clone());
             cx.emit(PaneEvent::Selected(Some(node.clone())));
         }
-        if clicks >= 2 && value["kind"] != "group" && value["kind"] != "category" {
+        if clicks >= 2 && opens(&node) {
             cx.emit(PaneEvent::Activate(node));
         }
         cx.notify();
@@ -570,13 +674,18 @@ impl Render for TreePane {
             let weak = weak.clone();
             let id = self.id.clone();
             let has_folders = has_folders(&self.model["nodes"]);
+            let (visuals, key_menu) = (self.visuals.clone(), self.key_menu.clone());
             move |ix: usize, entry: &gpui_kit::base::TreeEntry, selected: bool, _: &mut Window, cx: &mut App| {
                 let item = entry.item();
-                let node_id = item.id.to_string();
-                let visual = weak
-                    .upgrade()
-                    .map(|pane| RowVisual::from_value(find(&pane.read(cx).model["nodes"], &node_id)))
-                    .unwrap_or_else(|| RowVisual::from_value(None));
+                let node_id = item.id.clone();
+                let fallback;
+                let visual = match visuals.get(&item.id) {
+                    Some(visual) => visual,
+                    None => {
+                        fallback = RowVisual::from_value(None);
+                        &fallback
+                    }
+                };
                 let color = if visual.muted {
                     cx.theme().muted_foreground
                 } else {
@@ -592,7 +701,7 @@ impl Render for TreePane {
                 let folder = entry.is_folder();
                 let weak = weak.clone();
                 let toggle_owner = weak.clone();
-                let tip = visual.tip.or_else(|| {
+                let tip = visual.tip.clone().or_else(|| {
                     let s = item.label.to_string();
                     (!s.is_empty()).then(|| SharedString::from(s))
                 });
@@ -604,9 +713,10 @@ impl Render for TreePane {
                     .h(px(CONTROL_HEIGHT))
                     .on_click(move |event, _, cx| {
                         let clicks = event.click_count();
-                        let node_id = node_id.clone();
                         let _ = weak.update(cx, |pane, cx| pane.clicked(&node_id, clicks, cx));
                     })
+                    // The menu the keyboard opened hangs under the selected row.
+                    .when(selected, |row| row.children(key_menu.element()))
                     .child(
                         div()
                             .id(SharedString::from(format!("{id}-line-{ix}")))
@@ -624,9 +734,9 @@ impl Render for TreePane {
                             .line_height(px(LINE_BODY))
                             .pl(px(entry.depth() as f32 * SPACE_LG))
                             .text_color(color)
-                            .when_some(visual.toggle, |line, (checked, toggle_label, action)| {
+                            .when_some(visual.toggle.clone(), |line, (checked, toggle_label, action)| {
                                 let weak = toggle_owner.clone();
-                                let node_id = item.id.to_string();
+                                let node_id = item.id.clone();
                                 line.child(
                                     Switch::new(SharedString::from(format!("{id}-toggle-{ix}")))
                                         .small()
@@ -638,7 +748,7 @@ impl Render for TreePane {
                                                 let spec = pane.model["buttons"]
                                                     .as_array()
                                                     .and_then(|buttons| {
-                                                        buttons.iter().find(|spec| spec["id"] == action)
+                                                        buttons.iter().find(|spec| spec["id"] == action.as_ref())
                                                     })
                                                     .cloned();
                                                 let node = find(&pane.model["nodes"], &node_id).map(node_of);
@@ -666,29 +776,28 @@ impl Render for TreePane {
                                         )
                                     }),
                             )
-                            .child(match visual.icon_file {
+                            .child(match visual.icon_file.clone() {
                                 // A platform's or app's logo, in its own colours.
-                                None if visual.logo.is_some() && !visual.muted => img(visual.logo.unwrap_or_default())
-                                    .id(SharedString::from(format!("{id}-logo-{ix}")))
-                                    .size_4()
-                                    .flex_shrink_0()
-                                    .into_any_element(),
+                                None if visual.logo.is_some() && !visual.muted => {
+                                    img(visual.logo.clone().unwrap_or_default())
+                                        .id(SharedString::from(format!("{id}-logo-{ix}")))
+                                        .size_4()
+                                        .flex_shrink_0()
+                                        .into_any_element()
+                                }
                                 // A group's own picture replaces the folder.
-                                Some(file) => img(std::path::PathBuf::from(file))
+                                Some(file) => img(file)
                                     .id(SharedString::from(format!("{id}-icon-{ix}")))
                                     .size_4()
                                     .rounded_sm()
                                     .flex_shrink_0()
                                     .object_fit(ObjectFit::Cover)
                                     .into_any_element(),
-                                None => Icon::empty()
-                                    .path(format!("icons/{}.svg", visual.icon))
-                                    .small()
-                                    .into_any_element(),
+                                None => Icon::empty().path(visual.icon.clone()).small().into_any_element(),
                             })
                             .child(label)
                             // A quiet count at the right (an action's sub-actions).
-                            .when_some(visual.note_text, |row, text| {
+                            .when_some(visual.note_text.clone(), |row, text| {
                                 row.child(
                                     div()
                                         .flex_shrink_0()
@@ -698,7 +807,7 @@ impl Render for TreePane {
                                         .text_size(px(FONT_CAPTION))
                                         .line_height(px(LINE_CAPTION))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(Icon::empty().path(format!("icons/{}.svg", visual.note_icon)).size_3())
+                                        .child(Icon::empty().path(visual.note_icon.clone()).size_3())
                                         .child(text),
                                 )
                             })
@@ -719,45 +828,14 @@ impl Render for TreePane {
             }
         };
         let menu_weak = weak.clone();
-        let list = tree(&self.state, rows).context_menu(move |_, entry, mut menu, _, cx| {
-            let Some(pane) = menu_weak.upgrade() else {
-                return menu;
-            };
-            let (idle, node, specs) = {
-                let pane = pane.read(cx);
-                let Some(value) = find(&pane.model["nodes"], &entry.item().id) else {
-                    return menu;
-                };
-                let node = node_of(value);
-                let specs: Vec<Value> = pane.model["buttons"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|spec| spec["hidden"] != true || enabled(spec, Some(&node)))
-                    .cloned()
-                    .collect();
-                (pane.options.idle, node, specs)
-            };
-            for spec in specs {
-                let owner = menu_weak.clone();
-                let label = spec["label"].as_str().unwrap_or_default().to_owned();
-                let icon = spec["icon"].as_str().unwrap_or("circle").to_owned();
-                let disabled = idle || !enabled(&spec, Some(&node));
-                let row = node.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .icon(Icon::empty().path(format!("icons/{icon}.svg")))
-                        .disabled(disabled)
-                        .on_click(move |_, _, cx| {
-                            let (pressed, row) = (spec.clone(), row.clone());
-                            let _ = owner.update(cx, |pane, cx| pane.press(pressed, Some(row), cx));
-                        }),
-                );
-            }
-            menu
+        let list = tree(&self.state, rows).context_menu(move |_, entry, menu, _, cx| match menu_weak.upgrade() {
+            Some(pane) => row_menu(pane.read(cx), &menu_weak, &entry.item().id, menu),
+            None => menu,
         });
         let empty = self.model["nodes"].as_array().is_none_or(Vec::is_empty);
-        // Keys on the selected row (the search box keeps its own): Enter/F2 edit/rename, Delete deletes, Space switches.
+        // Keys on the selected row (the search box keeps its own): Enter/F2 edit/rename (Enter opens a row
+        // with nothing to edit, as a double click does), Delete deletes, Space switches, the Menu key and
+        // Shift+F10 open its menu.
         let mut body = div()
             .size_full()
             .flex()
@@ -768,7 +846,7 @@ impl Render for TreePane {
                 if event.keystroke.modifiers.control
                     || event.keystroke.modifiers.alt
                     || event.keystroke.modifiers.platform
-                    || window.has_active_dialog(cx)
+                    || (window.has_active_dialog(cx) && !pane.options.in_dialog)
                 {
                     return;
                 }
@@ -779,9 +857,19 @@ impl Render for TreePane {
                 let Some(node) = pane.selected.clone().filter(|_| !typing) else {
                     return;
                 };
+                if KeyMenu::wanted(&event.keystroke) {
+                    if pane.open_key_menu(window, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 let buttons = pane.model["buttons"].as_array().map(Vec::as_slice).unwrap_or_default();
-                if let Some(spec) = key_spec(event.keystroke.key.as_str(), buttons, &node) {
+                let key = event.keystroke.key.as_str();
+                if let Some(spec) = key_spec(key, buttons, &node) {
                     pane.press(spec, Some(node), cx);
+                    cx.stop_propagation();
+                } else if key == "enter" && !event.keystroke.modifiers.shift && opens(&node) {
+                    cx.emit(PaneEvent::Activate(node));
                     cx.stop_propagation();
                 }
             }));
@@ -1071,10 +1159,29 @@ pub(crate) mod tests {
         pane.visible_empty
     }
 
+    /// Gives the keyboard to the tree's rows (as a click on one does).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn focus_rows(
+        pane: &gpui_kit::Entity<super::TreePane>,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        let state = pane.read(cx).state.clone();
+        state.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// Presses a key (with its modifiers, `shift-f10`) where the keyboard is.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn press(key: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+        use gpui_kit::test::TestEventExt;
+        window.key_down(key, false, cx);
+        window.key_up(key, cx);
+    }
+
     #[cfg(feature = "test-support")]
     mod ui {
         use super::super::{Options, TreePane};
-        use super::{is_visible_empty, matching_ids, search_input};
+        use super::{focus_rows, is_visible_empty, matching_ids, press, search_input};
         use gpui_kit::test::{TestQueryExt, TestWindowExt};
         use gpui_kit::{
             div, px, size, AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
@@ -1354,6 +1461,207 @@ pub(crate) mod tests {
             .unwrap();
             cx.run_until_parked();
             assert_eq!(pressed.get(), 1);
+        }
+
+        fn actions_model() -> serde_json::Value {
+            json!({
+                "title": "Actions",
+                "nodes": [
+                    {
+                        "id": "g1",
+                        "kind": "group",
+                        "label": "Group 1",
+                        "children": [
+                            {"id": "a1", "kind": "action", "label": "Action 1"},
+                            {"id": "a2", "kind": "action", "label": "Action 2"}
+                        ]
+                    }
+                ],
+                "buttons": [
+                    {"id": "rename", "label": "Rename", "icon": "pencil", "needs": ["action"]},
+                    {"id": "delete", "label": "Delete", "icon": "trash-2", "needs": ["action"]}
+                ]
+            })
+        }
+
+        #[gpui_kit::test]
+        fn the_menu_key_and_shift_f10_open_the_selected_rows_menu(cx: &mut TestAppContext) {
+            let (window, pane) = open_tree(actions_model(), true, Options::default(), cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                pane.update(cx, |pane, cx| pane.select("a1", cx));
+                window.render_frame(cx);
+                assert!(window.try_find("popup-menu").is_none());
+                focus_rows(&pane, window, cx);
+                press("shift-f10", window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(pane.read(cx).key_menu.is_open(), "Shift+F10 opens the row's menu");
+                let menu = window.find("popup-menu").bounds();
+                for label in ["Rename", "Delete"] {
+                    let item = window.find_by_label(label).bounds();
+                    assert!(menu.contains(&item.center()), "{label} is in the menu");
+                }
+                // It hangs under the selected row.
+                let row = window.find("test-row-1").bounds();
+                assert!(menu.top() >= row.top(), "{menu:?} under {row:?}");
+                press("escape", window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(!pane.read(cx).key_menu.is_open(), "Escape closes it");
+                assert!(window.try_find("popup-menu").is_none());
+                focus_rows(&pane, window, cx);
+                press("menu", window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(pane.read(cx).key_menu.is_open(), "the Menu key opens it too");
+                assert!(window.try_find("popup-menu").is_some());
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn a_folded_or_searched_away_pick_stays_picked(cx: &mut TestAppContext) {
+            let (window, pane) = open_tree(
+                actions_model(),
+                true,
+                Options {
+                    closed: true,
+                    ..Options::default()
+                },
+                cx,
+            );
+            let cleared = std::rc::Rc::new(std::cell::Cell::new(false));
+            let cleared_cb = cleared.clone();
+            cx.update_window(window.into(), |_, window, cx| {
+                cx.subscribe(&pane, move |_, event: &super::super::PaneEvent, _| {
+                    if matches!(event, super::super::PaneEvent::Selected(None)) {
+                        cleared_cb.set(true);
+                    }
+                })
+                .detach();
+                window.render_frame(cx);
+                pane.update(cx, |pane, cx| pane.select("a1", cx));
+                pane.update(cx, |pane, cx| pane.open_all(false, cx));
+                window.render_frame(cx);
+                assert_eq!(pane.read(cx).selected().map(|n| n.id.as_str()), Some("a1"));
+                assert!(!cleared.get(), "Collapse all keeps the pick");
+                // Opened again, the row shows as picked.
+                pane.update(cx, |pane, cx| pane.open_all(true, cx));
+                assert_eq!(
+                    pane.read(cx)
+                        .state
+                        .read(cx)
+                        .selected_item()
+                        .map(|item| item.id.to_string()),
+                    Some("a1".into())
+                );
+                let search = search_input(pane.read(cx)).expect("search input");
+                type_text(&search, "zzz", window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(pane.read(cx).selected().map(|n| n.id.as_str()), Some("a1"));
+                assert!(!cleared.get(), "a search that hides it keeps the pick");
+                // Gone from the model: nothing is picked.
+                let mut model = actions_model();
+                model["nodes"][0]["children"] = json!([{"id": "a2", "kind": "action", "label": "Action 2"}]);
+                pane.update(cx, |pane, cx| pane.set_model(model, cx));
+                assert!(pane.read(cx).selected().is_none());
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cleared.get());
+        }
+
+        #[gpui_kit::test]
+        fn enter_opens_a_row_with_nothing_to_edit_and_folds_a_folder(cx: &mut TestAppContext) {
+            let model = json!({
+                "nodes": [
+                    {
+                        "id": "cat",
+                        "kind": "category",
+                        "label": "Twitch",
+                        "children": [{"id": "101", "kind": "item", "label": "Follow"}]
+                    }
+                ]
+            });
+            let (window, pane) = open_tree(model, true, Options::default(), cx);
+            let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let opened_cb = opened.clone();
+            cx.update_window(window.into(), |_, window, cx| {
+                cx.subscribe(&pane, move |_, event: &super::super::PaneEvent, _| {
+                    if let super::super::PaneEvent::Activate(node) = event {
+                        opened_cb.borrow_mut().push(node.id.clone());
+                    }
+                })
+                .detach();
+                window.render_frame(cx);
+                pane.update(cx, |pane, cx| pane.select("cat", cx));
+                focus_rows(&pane, window, cx);
+                press("enter", window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(opened.borrow().is_empty(), "a folder doesn't open");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                pane.update(cx, |pane, cx| pane.select("101", cx));
+                window.render_frame(cx);
+                focus_rows(&pane, window, cx);
+                press("enter", window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(*opened.borrow(), vec!["101"]);
+        }
+
+        #[gpui_kit::test]
+        fn rows_are_drawn_from_looks_worked_out_with_the_model(cx: &mut TestAppContext) {
+            let model = json!({
+                "nodes": [
+                    {"id": "t1", "kind": "trigger", "label": "Follow", "toggle": {"checked": true, "label": "On", "action": "switch"}},
+                    {"id": "t2", "kind": "trigger", "label": "Cheer", "muted": true}
+                ],
+                "buttons": [{"id": "switch", "label": "On/Off", "icon": "power", "needs": ["trigger"]}]
+            });
+            let (window, pane) = open_tree(model.clone(), false, Options::default(), cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                {
+                    let visuals = &pane.read(cx).visuals;
+                    assert_eq!(visuals.len(), 2);
+                    assert!(visuals["t1"].toggle.is_some());
+                    assert!(visuals["t2"].muted && visuals["t2"].off);
+                }
+                assert!(window.try_find("test-toggle-0").is_some());
+                // Drawing reads the looks, not the model: a model changed behind the pane's back draws the same.
+                pane.update(cx, |pane, cx| {
+                    pane.model["nodes"][0]["toggle"] = serde_json::Value::Null;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("test-toggle-0").is_some());
+                // A new model works them out again.
+                let mut model = model.clone();
+                model["nodes"][0]["toggle"] = serde_json::Value::Null;
+                pane.update(cx, |pane, cx| pane.set_model(model, cx));
+                window.render_frame(cx);
+                assert!(window.try_find("test-toggle-0").is_none());
+                assert!(pane.read(cx).visuals["t1"].toggle.is_none());
+            })
+            .unwrap();
         }
     }
 }

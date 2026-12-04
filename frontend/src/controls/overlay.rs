@@ -2,6 +2,7 @@
 //! its tabs (Settings, Test, Media, Live, Alerts for an alert box, Code). The core gives the model (the
 //! `overlay` of the Overlays read); every change is a core request, as everywhere else.
 use super::form::Form;
+use super::page::{foldable, label_width, title_room};
 use crate::i18n::tr;
 use crate::send;
 use crate::theme::{self, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
@@ -38,6 +39,8 @@ pub struct OverlayPage {
     form_kind: String,
     /// Each change of the settings form goes to the preview as a draft.
     _form_edits: Option<Subscription>,
+    /// The page's width inside the window's frame, as the window gives it: the toolbar folds to fit.
+    fit_width: f32,
     /// A form asked by a toolbar button (Add to OBS, Export), shown as a dialog.
     dialog: Option<Entity<Form>>,
     focus: FocusHandle,
@@ -59,6 +62,10 @@ pub struct OverlayPage {
     /// Your scene: a picture of OBS's program scene behind a see-through page.
     scene: Option<Arc<RenderImage>>,
     scene_seq: u64,
+    /// The whole draft is being saved (Save of the draft bar off the Settings tab): its answer is awaited.
+    saving: bool,
+    /// Back once the save asked for by Leave, Save has worked; on an error the page stays.
+    leaving: bool,
 }
 
 /// What can be behind the preview: see-through (a checkerboard), dark, light, or the OBS scene.
@@ -68,6 +75,17 @@ const BACKGROUNDS: [(&str, &str); 4] = [
     ("#f4f4f5", "overlays.preview.light"),
     ("scene", "overlays.preview.scene"),
 ];
+
+/// The settings form's changes as a draft: a field put back as it was is sent too, with the form's
+/// first value, so the draft drops it. `sent` holds the fields the draft was last given.
+fn draft_changes(mut changes: Vec<Value>, fields: &Value, sent: &mut std::collections::BTreeSet<u64>) -> Vec<Value> {
+    let now: std::collections::BTreeSet<u64> = changes.iter().filter_map(|c| c["field"].as_u64()).collect();
+    for at in sent.difference(&now) {
+        changes.push(json!({"field": at, "value": fields[*at as usize]["value"]}));
+    }
+    *sent = now;
+    changes
+}
 
 /// A model value as text: a string as it is, anything else as JSON (nothing for null).
 fn text_of(value: &Value) -> String {
@@ -175,6 +193,7 @@ impl OverlayPage {
             form: None,
             form_kind: String::new(),
             _form_edits: None,
+            fit_width: 0.,
             dialog: None,
             focus: cx.focus_handle(),
             preview_key: String::new(),
@@ -190,6 +209,8 @@ impl OverlayPage {
             preview_scroll: ScrollHandle::new(),
             scene: None,
             scene_seq: 0,
+            saving: false,
+            leaving: false,
         };
         page.update_model(model, window, cx);
         page
@@ -202,6 +223,14 @@ impl OverlayPage {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
+    }
+
+    /// The window gives the page's width on every frame: the same width again does nothing.
+    pub fn set_fit(&mut self, width: f32, cx: &mut Context<Self>) {
+        if width != self.fit_width {
+            self.fit_width = width;
+            cx.notify();
+        }
     }
 
     pub fn update_model(&mut self, model: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,13 +256,17 @@ impl OverlayPage {
             // The settings are drafts as they are changed: the preview shows them before Save.
             let (route, id) = (self.route.clone(), model["id"].clone());
             self._form_edits = match model["tab"].as_str() {
-                Some("settings") => Some(cx.subscribe(&new, move |_, form, _: &super::form::Edited, cx| {
-                    let changes = form.read(cx).changes(cx);
-                    send(
-                        json!({"request": "StreamerzPreview", "op": "draft", "itemId": id, "changes": changes,
+                Some("settings") => {
+                    let mut sent = std::collections::BTreeSet::new();
+                    Some(cx.subscribe(&new, move |_, form, _: &super::form::Edited, cx| {
+                        let form = form.read(cx);
+                        let changes = draft_changes(form.changes(cx), &form.model["fields"], &mut sent);
+                        send(
+                            json!({"request": "StreamerzPreview", "op": "draft", "itemId": id, "changes": changes,
                         "id": format!("{route}:draft")}),
-                    );
-                })),
+                        );
+                    }))
+                }
                 // The live controls: each change is set at once, only the ones that changed since.
                 Some("live") => {
                     let mut sent: std::collections::HashMap<u64, Value> = Default::default();
@@ -370,7 +403,37 @@ impl OverlayPage {
             }
             return false;
         }
+        if let Some((index, what)) = operation
+            .strip_prefix("dialog-save:gallery:")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            if let (Some(form), Ok(index)) = (&self.dialog, index.parse()) {
+                form.update(cx, |form, cx| form.gallery_reply(index, what, &value, cx));
+            }
+            return false;
+        }
+        if let Some(index) = operation.strip_prefix("press:").and_then(|rest| rest.parse().ok()) {
+            if let Some(form) = &self.form {
+                form.update(cx, |form, cx| form.press_reply(index, &value, window, cx));
+            }
+            return false;
+        }
+        if let Some(index) = operation
+            .strip_prefix("dialog-save:press:")
+            .and_then(|rest| rest.parse().ok())
+        {
+            if let Some(form) = &self.dialog {
+                form.update(cx, |form, cx| form.press_reply(index, &value, window, cx));
+            }
+            return false;
+        }
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
+            // A save that failed: the page stays, with its draft and the error.
+            if matches!(operation, "save" | "draft-save") {
+                self.saving = false;
+                self.leaving = false;
+                cx.notify();
+            }
             if operation == "draft" {
                 if let Some(form) = &self.form {
                     form.update(cx, |form, cx| {
@@ -388,7 +451,7 @@ impl OverlayPage {
             }
             let form = match operation {
                 "save" | "json" => self.form.clone(),
-                "dialog-save" => self.dialog.clone(),
+                "dialog-save" | "dialog-save:json" => self.dialog.clone(),
                 _ => None,
             };
             match form {
@@ -446,7 +509,12 @@ impl OverlayPage {
                 self.form = None;
                 self.form_kind.clear();
                 window.push_notification(tr("overlays.saved").to_owned(), cx);
-                true
+                self.saved(cx)
+            }
+            "draft-save" => {
+                self.saving = false;
+                window.push_notification(tr("overlays.saved").to_owned(), cx);
+                self.saved(cx)
             }
             "json" => {
                 if let Some(form) = &self.form {
@@ -473,16 +541,47 @@ impl OverlayPage {
                 let route = format!("{}:dialog-save", self.route);
                 let form = cx.new(|cx| Form::new(value, route, window, cx));
                 self.dialog = Some(form.clone());
+                let owner = cx.entity().downgrade();
                 window.open_dialog(cx, move |dialog, window, cx| {
+                    let (cancel_form, cancel_owner) = (form.clone(), owner.clone());
+                    let (close_form, close_owner) = (form.clone(), owner.clone());
                     super::dialog::shell(dialog, title.clone(), 560., window, cx)
                         .child(super::dialog::body(form.clone()))
                         .footer(form.read(cx).buttons_view())
+                        .on_cancel(move |_, _, cx| {
+                            if cancel_form.read(cx).pending {
+                                return false;
+                            }
+                            let _ = cancel_owner.update(cx, |page, cx| {
+                                if page.dialog.as_ref() == Some(&cancel_form) {
+                                    page.dialog = None;
+                                }
+                                cx.notify();
+                            });
+                            true
+                        })
+                        .on_close(move |_, _, cx| {
+                            let _ = close_owner.update(cx, |page, _| {
+                                if page.dialog.as_ref() == Some(&close_form) {
+                                    page.dialog = None;
+                                }
+                            });
+                        })
                 });
                 false
             }
+            "dialog-save:json" => {
+                if let Some(form) = &self.dialog {
+                    form.update(cx, |form, cx| {
+                        form.show_json(value["json"].as_str().unwrap_or_default(), window, cx)
+                    });
+                }
+                false
+            }
             "dialog-save" => {
-                self.dialog = None;
-                window.close_dialog(cx);
+                if self.dialog.take().is_some() {
+                    window.close_dialog(cx);
+                }
                 if let Some(message) = value["message"].as_str() {
                     window.push_notification(message.to_owned(), cx);
                 }
@@ -497,6 +596,9 @@ impl OverlayPage {
     pub fn images_arrived(&mut self, cx: &mut Context<Self>) {
         if let Some(form) = &self.form {
             form.update(cx, |form, cx| form.images_arrived(cx));
+        }
+        if let Some(dialog) = &self.dialog {
+            dialog.update(cx, |form, cx| form.images_arrived(cx));
         }
     }
 
@@ -525,14 +627,19 @@ impl OverlayPage {
         );
     }
 
-    fn button(&self, id: impl Into<ElementId>, spec: &Value, cx: &mut Context<Self>) -> Button {
+    /// A button of the model with its icon and what it does, still unnamed.
+    fn icon_button(&self, id: impl Into<ElementId>, spec: &Value, cx: &mut Context<Self>) -> Button {
         let spec_for_click = spec.clone();
-        let label = spec["label"].as_str().unwrap_or_default().to_owned();
         let icon = spec["icon"].as_str().unwrap_or("circle").to_owned();
-        let button = Button::new(id)
+        Button::new(id)
             .h(px(CONTROL_HEIGHT))
             .icon(Icon::empty().path(format!("icons/{icon}.svg")).size(px(13.)))
-            .on_click(cx.listener(move |page, _, window, cx| page.press(&spec_for_click, window, cx)));
+            .on_click(cx.listener(move |page, _, window, cx| page.press(&spec_for_click, window, cx)))
+    }
+
+    fn button(&self, id: impl Into<ElementId>, spec: &Value, cx: &mut Context<Self>) -> Button {
+        let label = spec["label"].as_str().unwrap_or_default().to_owned();
+        let button = self.icon_button(id, spec, cx);
         // A row's lesser buttons are their icon, named on hover (and in the right-click menu).
         if spec["iconOnly"] == true {
             button.tooltip(label.clone()).accessibility_label(label)
@@ -541,10 +648,18 @@ impl OverlayPage {
         }
     }
 
+    /// The item's buttons for the title row: with their words, or all folded to their icons when the
+    /// title and the words don't fit on it.
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let mut bar = div().flex().flex_wrap().items_center().gap(px(SPACE_SM));
-        for (index, spec) in self.model["toolbar"].as_array().into_iter().flatten().enumerate() {
-            bar = bar.child(self.button(("overlay-button", index), spec, cx));
+        let specs = self.model["toolbar"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let label = |spec: &Value| spec["label"].as_str().unwrap_or_default().to_owned();
+        let wanted: f32 = specs.iter().map(|spec| label_width(&label(spec)) + SPACE_SM).sum();
+        let title = self.model["title"].as_str().unwrap_or_default();
+        let words = title_room(title) + wanted <= self.fit_width;
+        let mut bar = div().flex().items_center().gap(px(SPACE_SM));
+        for (index, spec) in specs.iter().enumerate() {
+            let button = self.icon_button(("overlay-button", index), spec, cx);
+            bar = bar.child(foldable(button, label(spec), None, words));
         }
         bar
     }
@@ -919,6 +1034,35 @@ impl OverlayPage {
         self.model["draft"].as_u64().unwrap_or(0)
     }
 
+    /// Save everything pending, from any tab. On Settings its form is saved (it brings in the files
+    /// typed in it) and the core saves the rest of the draft with it; elsewhere the draft is saved.
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        if self.form_kind.starts_with("overlay:settings:") {
+            if let Some(form) = &self.form {
+                form.update(cx, |form, cx| form.submit(false, cx));
+                return;
+            }
+        }
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        send(
+            json!({"request": "StreamerzPreview", "op": "save", "itemId": self.model["id"],
+            "id": format!("{}:draft-save", self.route)}),
+        );
+        cx.notify();
+    }
+
+    /// A save worked: Back when Leave asked for it, else read the page again.
+    fn saved(&mut self, cx: &mut Context<Self>) -> bool {
+        if std::mem::take(&mut self.leaving) {
+            cx.emit(OverlayEvent::Back);
+            return false;
+        }
+        true
+    }
+
     /// Back to the list; with a draft, asks first: Save, Discard or Cancel.
     pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft() == 0 {
@@ -929,8 +1073,7 @@ impl OverlayPage {
         let (id, route) = (self.model["id"].clone(), self.route.clone());
         window.open_dialog(cx, move |dialog, window, cx| {
             let (save_owner, discard_owner) = (owner.clone(), owner.clone());
-            let (save_id, discard_id, save_route, discard_route) =
-                (id.clone(), id.clone(), route.clone(), route.clone());
+            let (discard_id, discard_route) = (id.clone(), route.clone());
             let buttons = div()
                 .flex()
                 .justify_end()
@@ -957,10 +1100,12 @@ impl OverlayPage {
                         .primary()
                         .label(tr("btn.save"))
                         .on_click(move |_, window, cx| {
-                            send(json!({"request": "StreamerzPreview", "op": "save", "itemId": save_id,
-                            "id": format!("{save_route}:revert")}));
                             window.close_dialog(cx);
-                            let _ = save_owner.update(cx, |_, cx| cx.emit(OverlayEvent::Back));
+                            // Back once it is saved: on an error the page stays and shows it.
+                            let _ = save_owner.update(cx, |page, cx| {
+                                page.leaving = true;
+                                page.save_all(cx);
+                            });
                         }),
                 );
             let footer = super::dialog::footer(None, buttons, cx);
@@ -991,7 +1136,8 @@ impl OverlayPage {
                 }),
         );
         if draft > 0 && !live {
-            let form = self.form.clone();
+            let owner = cx.entity().downgrade();
+            let saving = self.saving || self.form.as_ref().is_some_and(|f| f.read(cx).pending);
             bar = bar
                 .child(
                     div()
@@ -1017,10 +1163,9 @@ impl OverlayPage {
                         .h(px(CONTROL_HEIGHT))
                         .primary()
                         .label(tr("btn.save"))
+                        .disabled(saving)
                         .on_click(move |_, _, cx| {
-                            if let Some(form) = &form {
-                                form.update(cx, |form, cx| form.submit(false, cx));
-                            }
+                            let _ = owner.update(cx, |page, cx| page.save_all(cx));
                         }),
                 );
         }
@@ -1083,7 +1228,7 @@ impl Render for OverlayPage {
             .id("overlay-page")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     page.leave(window, cx);
                 }
             }))
@@ -1113,7 +1258,7 @@ impl Render for OverlayPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, light_squares, page_point, text_of};
+    use super::{base64, draft_changes, light_squares, page_point, text_of};
     use gpui_kit::{point, px, size, Bounds};
     use serde_json::json;
 
@@ -1168,10 +1313,484 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_put_back_as_it_was_leaves_the_draft() {
+        let fields = serde_json::json!([{"value": "about"}, {"value": "A"}, {"value": 3}]);
+        let mut sent = std::collections::BTreeSet::new();
+        let b = serde_json::json!({"field": 1, "value": "B"});
+        assert_eq!(draft_changes(vec![b.clone()], &fields, &mut sent), [b]);
+        // Back to A: the form has no change left, the draft is told A.
+        assert_eq!(
+            draft_changes(Vec::new(), &fields, &mut sent),
+            [serde_json::json!({"field": 1, "value": "A"})]
+        );
+        assert!(draft_changes(Vec::new(), &fields, &mut sent).is_empty(), "told once");
+    }
+
+    #[test]
     fn model_values_show_as_text() {
         assert_eq!(text_of(&json!("Alerts")), "Alerts");
         assert_eq!(text_of(&json!(null)), "");
         assert_eq!(text_of(&json!(1920)), "1920");
         assert_eq!(text_of(&json!(true)), "true");
+    }
+
+    #[cfg(feature = "test-support")]
+    mod ui {
+        use super::super::{OverlayEvent, OverlayPage};
+        use gpui_kit::component::WindowExt;
+        use gpui_kit::test::{TestQueryExt, TestWindowExt};
+        use gpui_kit::{
+            div, px, size, AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Role, Styled,
+            TestAppContext, Window, WindowBounds, WindowOptions,
+        };
+        use serde_json::{json, Value};
+
+        struct OverlayHost(Entity<OverlayPage>);
+        impl Render for OverlayHost {
+            fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+                div().size_full().p_4().child(self.0.clone())
+            }
+        }
+
+        fn overlay_model() -> Value {
+            json!({
+                "id": "Alerts:index.html",
+                "title": "Alerts",
+                "subtitle": "1920x1080",
+                "back": "Overlays",
+                "width": 1920,
+                "height": 1080,
+                "tab": "settings",
+                "draft": 1,
+                "live": false,
+                "toolbar": [
+                    {"id": "export", "label": "Export", "icon": "upload", "form": "overlay:export:Alerts:index.html"}
+                ],
+                "tabs": {
+                    "selected": "settings",
+                    "options": [{"id": "settings", "label": "Settings"}]
+                },
+                "sections": [
+                    {
+                        "form": {
+                            "kind": "overlay:settings:Alerts:index.html",
+                            "title": "Alerts settings",
+                            "fields": [
+                                {"key": "heading", "label": "Heading", "value": "New alert", "widget": {"kind": "text"}}
+                            ]
+                        }
+                    }
+                ]
+            })
+        }
+
+        fn export_form_model() -> Value {
+            json!({
+                "kind": "overlay:export:Alerts:index.html",
+                "title": "Export Alerts",
+                "item": {"id": ""},
+                "fields": [
+                    {"key": "author", "label": "Author", "value": "", "widget": {"kind": "text"}},
+                    {"key": "file", "label": "File", "value": "/tmp/alerts.streamerz", "widget": {"kind": "text"}}
+                ]
+            })
+        }
+
+        fn open_overlay(
+            cx: &mut TestAppContext,
+        ) -> (gpui_kit::WindowHandle<gpui_kit::base::Root>, Entity<OverlayPage>) {
+            open_overlay_with(cx, overlay_model())
+        }
+
+        /// The Alerts tab with a rule changed: rows and no form of its own.
+        fn alerts_model() -> Value {
+            let mut model = overlay_model();
+            model["tab"] = "alerts".into();
+            model["tabs"] = json!({"selected": "alerts", "options": [
+                {"id": "settings", "label": "Settings"}, {"id": "alerts", "label": "Alerts"}]});
+            model["sections"] = json!([{"title": "Rules", "rows": [{"text": "Follow, Any", "icon": "bell"}]}]);
+            model
+        }
+
+        fn open_overlay_with(
+            cx: &mut TestAppContext,
+            model: Value,
+        ) -> (gpui_kit::WindowHandle<gpui_kit::base::Root>, Entity<OverlayPage>) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<OverlayPage>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let s = slot.clone();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(1200.), px(800.)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let page = cx.new(|cx| OverlayPage::new(model, "overlay:1".into(), window, cx));
+                        *s.borrow_mut() = Some(page.clone());
+                        cx.new(|_| OverlayHost(page))
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            let page = slot.borrow().clone().expect("overlay page created");
+            (window, page)
+        }
+
+        /// The window around the page: the sidebar and the frame's side padding, so the page has the
+        /// width the window would give it.
+        struct FramedHost(Entity<OverlayPage>);
+        impl Render for FramedHost {
+            fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+                let side = crate::theme::SIDEBAR_WIDTH;
+                let pad = crate::theme::PAGE_PAD_X;
+                let width = f32::from(window.viewport_size().width) - side - 2. * pad;
+                self.0.update(cx, |page, cx| page.set_fit(width, cx));
+                div()
+                    .size_full()
+                    .flex()
+                    .child(div().w(px(side)).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().px(px(pad)).child(self.0.clone()))
+            }
+        }
+
+        #[gpui_kit::test]
+        fn the_header_buttons_fold_to_icons_and_leave_the_title_in_a_narrow_window(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            // The longest words (Portuguese) and a title longer than its room.
+            let labels = [
+                "Adicionar ao OBS",
+                "Copiar URL",
+                "Abrir no navegador",
+                "Abrir pasta",
+                "Exportar",
+            ];
+            let title = "Relógio com um nome bem comprido para a página";
+            for (width, words) in [(720., false), (1600., true)] {
+                let mut model = overlay_model();
+                model["title"] = title.into();
+                model["toolbar"] = labels
+                    .iter()
+                    .map(|label| json!({"id": label, "label": label, "icon": "upload"}))
+                    .collect();
+                let window = cx.update(|cx| {
+                    let bounds = Bounds {
+                        origin: gpui_kit::Point::default(),
+                        size: size(px(width), px(650.)),
+                    };
+                    let (window, _) = gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let page = cx.new(|cx| OverlayPage::new(model, "overlay:1".into(), window, cx));
+                            cx.new(|_| FramedHost(page))
+                        },
+                    )
+                    .expect("open test window");
+                    window.downcast::<gpui_kit::base::Root>().expect("root window")
+                });
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let heading = window.find("page-title").bounds();
+                    assert!(
+                        heading.size.width >= px(100.),
+                        "{width}: the title is gone: {heading:?}"
+                    );
+                    let mut after = heading.right();
+                    for label in labels {
+                        let button = window.find_by_label(label).bounds();
+                        assert!(
+                            button.left() >= after,
+                            "{width}: {label} covers what is before it: {button:?}"
+                        );
+                        assert!(
+                            button.right() <= px(width),
+                            "{width}: {label} runs past the window: {button:?}"
+                        );
+                        assert!(
+                            button.top() >= px(0.) && button.bottom() <= px(650.),
+                            "{label}: {button:?}"
+                        );
+                        assert_eq!(button.size.width > px(34.), words, "{width}: {label}: {button:?}");
+                        after = button.right();
+                    }
+                })
+                .unwrap();
+            }
+        }
+
+        #[gpui_kit::test]
+        fn dialog_form_edit_json_handles_structured_error_draft_preservation_and_cancel_cleanup(
+            cx: &mut TestAppContext,
+        ) {
+            let (window, page) = open_overlay(cx);
+
+            // Open the overlay toolbar dialog form and type a draft field change.
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let reload = page.update(cx, |page, cx| page.apply("form", export_form_model(), window, cx));
+                assert!(!reload);
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                assert!(page.read(cx).dialog.is_some());
+                window.input("Streamer", cx);
+                window.render_frame(cx);
+                let dialog = page.read(cx).dialog.clone().expect("dialog form");
+                assert_eq!(
+                    dialog.read(cx).changes(cx),
+                    vec![json!({"field": 0, "value": "Streamer"})]
+                );
+
+                // Clicking Edit JSON marks the dialog pending; cancel is blocked while pending.
+                window.click("edit-json", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let dialog = page.read(cx).dialog.clone().expect("dialog form");
+                assert!(dialog.read(cx).pending);
+                crate::controls::dialog::dismiss(window, cx);
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx), "pending dialog must not dismiss");
+                assert!(page.read(cx).dialog.is_some());
+
+                // A structured error on :dialog-save:json clears pending, shows the error, and preserves draft fields.
+                let err_reply = json!({
+                    "status": "error",
+                    "code": "validation",
+                    "title": "Check the entered details",
+                    "error": "Author name is invalid",
+                    "recommendation": "Remove invalid characters and try again."
+                });
+                let reload = page.update(cx, |page, cx| page.apply("dialog-save:json", err_reply, window, cx));
+                assert!(!reload);
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                assert!(!dialog.read(cx).pending);
+                let err = dialog.read(cx).error.clone().expect("structured dialog error");
+                assert_eq!(err.code, "validation");
+                assert_eq!(err.description, "Author name is invalid");
+                assert_eq!(
+                    dialog.read(cx).changes(cx),
+                    vec![json!({"field": 0, "value": "Streamer"})],
+                    "draft field edits must be preserved after dialog-save:json error"
+                );
+
+                // Retrying Edit JSON and receiving a draft JSON reply opens the shared JSON editor.
+                window.click("edit-json", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let dialog = page.read(cx).dialog.clone().expect("dialog form");
+                assert!(dialog.read(cx).pending);
+                let json_reply = json!({
+                    "status": "ok",
+                    "json": "{\n  \"author\": \"Streamer\",\n  \"file\": \"/tmp/alerts.streamerz\"\n}"
+                });
+                let reload = page.update(cx, |page, cx| page.apply("dialog-save:json", json_reply, window, cx));
+                assert!(!reload);
+                window.render_frame(cx);
+                assert!(!dialog.read(cx).pending);
+                assert!(dialog.read(cx).error.is_none());
+                let editors = window.find_all_by_role(Role::MultilineTextInput);
+                assert_eq!(editors.len(), 1, "dialog should switch to the shared JSON editor");
+                assert!(
+                    editors[0]
+                        .value()
+                        .is_some_and(|v| v.contains("\"author\": \"Streamer\"")),
+                    "JSON editor should display the draft JSON"
+                );
+
+                // Editing the JSON and failing Save preserves the JSON draft and displays the structured error.
+                window.input("!", cx);
+                window.render_frame(cx);
+                window.click("save-form", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let dialog = page.read(cx).dialog.clone().expect("dialog form");
+                assert!(dialog.read(cx).pending);
+                let save_err = json!({
+                    "status": "error",
+                    "code": "validation",
+                    "title": "Invalid JSON",
+                    "error": "Unexpected token in JSON",
+                    "recommendation": "Fix the JSON syntax and save again."
+                });
+                let reload = page.update(cx, |page, cx| page.apply("dialog-save", save_err, window, cx));
+                assert!(!reload);
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                assert!(!dialog.read(cx).pending);
+                assert_eq!(
+                    dialog.read(cx).error.as_ref().map(|e| e.description.as_str()),
+                    Some("Unexpected token in JSON")
+                );
+                let editors = window.find_all_by_role(Role::MultilineTextInput);
+                assert!(
+                    editors[0].value().is_some_and(|v| v.contains('!')),
+                    "edited JSON draft must stay intact after save error"
+                );
+
+                // Cancelling clears OverlayPage.dialog without disturbing the Settings tab form or draft count.
+                window.click("cancel-form", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(!window.has_active_dialog(cx));
+                assert!(page.read(cx).dialog.is_none(), "cancel must clear dialog state");
+                assert_eq!(page.read(cx).draft(), 1, "page settings draft must stay preserved");
+                assert!(page.read(cx).form.is_some(), "page settings form must stay intact");
+
+                // Reopening and saving closes the dialog, clears dialog state, and requests a page reload.
+                assert!(!page.update(cx, |page, cx| page.apply("form", export_form_model(), window, cx)));
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                let reload = page.update(cx, |page, cx| {
+                    page.apply(
+                        "dialog-save",
+                        json!({"status": "ok", "message": "Exported"}),
+                        window,
+                        cx,
+                    )
+                });
+                assert!(reload);
+                window.render_frame(cx);
+                assert!(!window.has_active_dialog(cx));
+                assert!(page.read(cx).dialog.is_none());
+            })
+            .unwrap();
+        }
+
+        /// Counts the page's Back events.
+        fn backs(
+            cx: &mut TestAppContext,
+            page: &Entity<OverlayPage>,
+        ) -> (std::rc::Rc<std::cell::Cell<u32>>, gpui_kit::Subscription) {
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = count.clone();
+            let subscription = cx.update(|cx| {
+                cx.subscribe(page, move |_, event: &OverlayEvent, _| {
+                    if matches!(event, OverlayEvent::Back) {
+                        seen.set(seen.get() + 1);
+                    }
+                })
+            });
+            (count, subscription)
+        }
+
+        #[gpui_kit::test]
+        fn save_works_on_a_tab_without_a_form(cx: &mut TestAppContext) {
+            let (window, page) = open_overlay_with(cx, alerts_model());
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(page.read(cx).form.is_none(), "the Alerts tab has no form");
+                window.click("overlay-save", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                assert!(page.read(cx).saving, "the whole draft is being saved");
+                let reload = page.update(cx, |page, cx| {
+                    page.apply("draft-save", json!({"status": "ok"}), window, cx)
+                });
+                assert!(reload, "read again with what was saved");
+                assert!(!page.read(cx).saving);
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn leave_with_save_goes_back_only_once_it_is_saved(cx: &mut TestAppContext) {
+            let (window, page) = open_overlay_with(cx, alerts_model());
+            let (back, _subscription) = backs(cx, &page);
+            let leave_and_save = |cx: &mut TestAppContext| {
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    page.update(cx, |page, cx| page.leave(window, cx));
+                    window.render_frame(cx);
+                    assert!(window.has_active_dialog(cx));
+                    window.click("leave-save", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            };
+            leave_and_save(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                assert!(page.read(cx).leaving && page.read(cx).saving);
+                assert_eq!(back.get(), 0, "not before the answer");
+                let failed = json!({"status": "error", "code": "validation", "error": "The disk is full"});
+                assert!(!page.update(cx, |page, cx| page.apply("draft-save", failed, window, cx)));
+                assert!(!page.read(cx).leaving && !page.read(cx).saving);
+                assert_eq!(page.read(cx).draft(), 1, "the draft stays");
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(back.get(), 0, "a failed save stays on the page");
+            leave_and_save(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                assert!(!page.update(cx, |page, cx| page.apply(
+                    "draft-save",
+                    json!({"status": "ok"}),
+                    window,
+                    cx
+                )));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(back.get(), 1, "Back once saved");
+        }
+
+        #[gpui_kit::test]
+        fn leave_with_save_on_settings_waits_for_the_form(cx: &mut TestAppContext) {
+            let (window, page) = open_overlay(cx);
+            let (back, _subscription) = backs(cx, &page);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                page.update(cx, |page, cx| page.leave(window, cx));
+                window.render_frame(cx);
+                window.click("leave-save", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                let form = page.read(cx).form.clone().expect("settings form");
+                assert!(form.read(cx).pending, "the form is saved, with the rest of the draft");
+                let failed = json!({"status": "error", "code": "validation", "error": "Heading is too long"});
+                page.update(cx, |page, cx| page.apply("save", failed, window, cx));
+                assert!(form.read(cx).error.is_some(), "the error shows on the form");
+                assert!(!page.read(cx).leaving);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(back.get(), 0);
+        }
     }
 }

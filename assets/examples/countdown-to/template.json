@@ -117,6 +117,9 @@
         "name": "sounds/chime.wav"
       }
     ],
+    "permissions": [
+      "values.write"
+    ],
     "template": {
       "id": "streamerz.example.countdown-to",
       "version": "1.0.0",

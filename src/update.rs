@@ -170,10 +170,10 @@ fn beside(path: &Path, ext: &str) -> PathBuf {
 /// The largest release file taken: the plain Linux program is ~45 MB.
 const MAX_SIZE: u64 = 256 << 20;
 
-/// Why a downloaded file isn't the program it should be: an error page (not an ELF or an exe, or tiny),
-/// a download cut short (fewer bytes than GitHub lists), or another file (not the SHA-256 GitHub lists).
-fn unsound(got: &crate::http::Download, size: u64, sha256: Option<&str>) -> Option<String> {
-    let program = got.magic.starts_with(b"\x7fELF") || got.magic.starts_with(b"MZ");
+const PROGRAM_MAGIC: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
+
+/// Checks the download against the expected executable format, size and checksum.
+fn unsound(got: &crate::http::Download, size: u64, sha256: Option<&str>, magic: &[u8]) -> Option<String> {
     if got.status != 200 {
         Some(format!("HTTP {}", got.status))
     } else if !got.complete || (size > 0 && got.len != size) {
@@ -181,7 +181,10 @@ fn unsound(got: &crate::http::Download, size: u64, sha256: Option<&str>) -> Opti
             "update.cut_short",
             &[("got", &got.len.to_string()), ("size", &size.to_string())],
         ))
-    } else if !program || got.len <= 100_000 || sha256.is_some_and(|want| !want.eq_ignore_ascii_case(&got.sha256)) {
+    } else if !got.magic.starts_with(magic)
+        || got.len <= 100_000
+        || sha256.is_some_and(|want| !want.eq_ignore_ascii_case(&got.sha256))
+    {
         Some(tr("update.not_program").to_string())
     } else {
         None
@@ -327,9 +330,15 @@ impl Staged {
         if file.metadata()?.len() != self.len {
             return Ok(false);
         }
+        let mut magic = [0; PROGRAM_MAGIC.len()];
+        file.read_exact(&mut magic)?;
+        if magic != PROGRAM_MAGIC {
+            return Ok(false);
+        }
         let mut hash = sha2::Sha256::new();
         let mut buffer = [0u8; 32 * 1024];
-        let mut remaining = self.len;
+        hash.update(magic);
+        let mut remaining = self.len - magic.len() as u64;
         while remaining > 0 {
             let length = remaining.min(buffer.len() as u64) as usize;
             let got = file.read(&mut buffer[..length])?;
@@ -392,7 +401,7 @@ async fn stage(r: &Release, protected: bool) -> Result<(PathBuf, PathBuf), Strin
     remove_if_present(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     let headers = [("User-Agent".to_string(), "Streamerz".to_string())];
     let got = crate::http::download(&r.url, &headers, &part, MAX_SIZE).await?;
-    if let Some(why) = unsound(&got, r.size, r.sha256.as_deref()) {
+    if let Some(why) = unsound(&got, r.size, r.sha256.as_deref(), PROGRAM_MAGIC) {
         let _ = std::fs::remove_file(&part);
         return Err(why);
     }
@@ -427,12 +436,7 @@ fn publish_staged(part: &Path, new: &Path, tag: &Path, manifest: &Staged) -> std
 
 fn apply_unprivileged(path: &Path, new: &Path) -> Result<(), String> {
     if cfg!(windows) {
-        let old = free_old_path(path);
-        std::fs::rename(path, &old).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Err(e) = std::fs::rename(new, path) {
-            let _ = std::fs::rename(&old, path);
-            return Err(format!("{}: {e}", path.display()));
-        }
+        replace_windows(path, new, |from, to| std::fs::rename(from, to))?;
     } else {
         if std::fs::rename(new, path).is_err() {
             #[cfg(unix)]
@@ -444,6 +448,23 @@ fn apply_unprivileged(path: &Path, new: &Path) -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let _ = std::fs::remove_file(new);
         }
+    }
+    Ok(())
+}
+
+fn replace_windows(
+    path: &Path,
+    new: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let old = free_old_path(path);
+    rename(path, &old).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(e) = rename(new, path) {
+        let mut error = format!("{}: {e}", path.display());
+        if let Err(rollback) = rename(&old, path) {
+            error.push_str(&format!(". Could not restore {}: {rollback}", old.display()));
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -489,7 +510,11 @@ try {{
     [IO.File]::Copy($source, $temp, $false)
     [IO.File]::Move($target, $old)
     try {{ [IO.File]::Move($temp, $target) }}
-    catch {{ [IO.File]::Move($old, $target); throw }}
+    catch {{
+        try {{ [IO.File]::Move($old, $target) }}
+        catch {{ exit 123 }}
+        throw
+    }}
 }}
 finally {{ Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }}
 Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
@@ -525,6 +550,11 @@ fn apply_elevated_windows(path: &Path, new: &Path) -> Result<(), String> {
         .map_err(|e| format!("powershell: {e}"))?;
     if status.code() == Some(122) {
         Err("cancelled".into())
+    } else if status.code() == Some(123) {
+        Err(format!(
+            "{}: update and rollback failed. The previous executable is saved as .old or .old.N.",
+            path.display()
+        ))
     } else if status.success() && path.is_file() {
         let _ = std::fs::remove_file(new);
         Ok(())
@@ -653,12 +683,14 @@ fn apply(path: &Path, new: &Path, tag: &Path) -> Result<(), String> {
 /// in place and started (this process quits).
 pub fn tidy() {
     let Some((path, _)) = installed() else { return };
-    for ext in ["old", "part"] {
-        let _ = std::fs::remove_file(beside(&path, ext));
-    }
-    // Updates made while an older copy still ran left it as .old.2, .old.3...
-    for n in 2..10 {
-        let _ = std::fs::remove_file(beside(&path, &format!("old.{n}")));
+    if path.is_file() {
+        // Updates made while an older copy still ran left it as .old.2, .old.3...
+        for ext in ["old", "part"] {
+            let _ = std::fs::remove_file(beside(&path, ext));
+        }
+        for n in 2..10 {
+            let _ = std::fs::remove_file(beside(&path, &format!("old.{n}")));
+        }
     }
     let Some((new, tag)) = find_staged(&path) else { return };
     let newer = matches!(
@@ -825,7 +857,23 @@ pub async fn watch(cfg: std::sync::Arc<tokio::sync::watch::Sender<crate::Config>
 }
 
 /// Starts the new build and quits this one.
-pub fn restart() -> ! {
+pub fn restart() {
+    match launch_replacement() {
+        Ok(()) => crate::crash::quit(0),
+        Err(error) => {
+            crate::error(error.clone());
+            crate::core::prompts::notice(tr("field.restart").into(), error);
+        }
+    }
+}
+
+/// Restored files are already on disk. Exit without saving the old in-memory state over them.
+pub fn restart_after_restore<T>() -> Result<T, String> {
+    launch_replacement()?;
+    crate::crash::quit_after_restore()
+}
+
+fn launch_replacement() -> Result<(), String> {
     // The user chose to restart: the new copy's window may take the front (Windows lets only the
     // process the user acted on do that, unless it hands it on).
     #[cfg(windows)]
@@ -835,17 +883,22 @@ pub fn restart() -> ! {
             windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY,
         );
     }
-    if let Some(exe) = exe() {
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(std::env::args_os().skip(1).filter(|a| a != "--restart-handover"));
-        cmd.arg("--restart-handover");
-        // The AppImage this ran from mounted itself and told its children where; the new one makes its own.
-        for v in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
-            cmd.env_remove(v);
-        }
-        let _ = cmd.spawn();
+    launch_replacement_with(exe(), |cmd| cmd.spawn().map(drop))
+}
+
+fn launch_replacement_with(
+    exe: Option<PathBuf>,
+    spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let exe = exe.ok_or("Could not restart Streamerz. Its executable path is unavailable.")?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(std::env::args_os().skip(1).filter(|a| a != "--restart-handover"));
+    cmd.arg("--restart-handover");
+    // The AppImage this ran from mounted itself and told its children where; the new one makes its own.
+    for v in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+        cmd.env_remove(v);
     }
-    crate::crash::quit(0)
+    spawn(&mut cmd).map_err(|e| format!("Could not restart Streamerz ({}): {e}", exe.display()))
 }
 
 #[cfg(test)]
@@ -904,14 +957,52 @@ mod tests {
             sha256: sha256.into(),
             magic: magic.to_vec(),
         };
-        assert!(unsound(&got(200, 200_000, true, "ab", b"\x7fELF"), 200_000, Some("AB")).is_none());
-        assert!(unsound(&got(200, 200_000, true, "ab", b"MZ\x90\0"), 0, None).is_none());
+        let elf = b"\x7fELF";
+        let exe = b"MZ";
+        assert!(unsound(&got(200, 200_000, true, "ab", elf), 200_000, Some("AB"), elf).is_none());
+        assert!(unsound(&got(200, 200_000, true, "ab", exe), 0, None, exe).is_none());
+        assert!(unsound(&got(200, 200_000, true, "ab", elf), 0, None, exe).is_some());
+        assert!(unsound(&got(200, 200_000, true, "ab", exe), 0, None, elf).is_some());
         // The 1.7.0 failure: a 25 MB exe cut at 16 MB.
-        assert!(unsound(&got(200, 16 << 20, true, "ab", b"MZ\x90\0"), 25_311_232, Some("ab")).is_some());
-        assert!(unsound(&got(200, 200_000, false, "ab", b"MZ\x90\0"), 0, None).is_some());
-        assert!(unsound(&got(200, 200_000, true, "ab", b"MZ\x90\0"), 200_000, Some("00")).is_some());
-        assert!(unsound(&got(200, 22, true, "ab", b"<htm"), 0, None).is_some());
-        assert!(unsound(&got(404, 200_000, true, "ab", b"MZ\x90\0"), 0, None).is_some());
+        assert!(unsound(&got(200, 16 << 20, true, "ab", exe), 25_311_232, Some("ab"), exe).is_some());
+        assert!(unsound(&got(200, 200_000, false, "ab", exe), 0, None, exe).is_some());
+        assert!(unsound(&got(200, 200_000, true, "ab", exe), 200_000, Some("00"), exe).is_some());
+        assert!(unsound(&got(200, 22, true, "ab", b"<htm"), 0, None, exe).is_some());
+        assert!(unsound(&got(404, 200_000, true, "ab", exe), 0, None, exe).is_some());
+    }
+
+    #[test]
+    fn restart_reports_spawn_failure() {
+        let error = super::launch_replacement_with(Some("Streamerz".into()), |cmd| {
+            assert!(cmd.get_args().any(|arg| arg == "--restart-handover"));
+            Err(std::io::Error::other("injected launch error"))
+        })
+        .unwrap_err();
+        assert!(error.contains("injected launch error"));
+    }
+
+    #[test]
+    fn windows_replace_rolls_back_and_reports_if_rollback_fails() {
+        let target = Path::new("Streamerz-test.exe");
+        let new = Path::new("Streamerz-test.exe.new");
+        let old = super::free_old_path(target);
+        for rollback_fails in [false, true] {
+            let mut expected = [(target, old.as_path()), (new, target), (old.as_path(), target)].into_iter();
+            let error = super::replace_windows(target, new, |from, to| {
+                assert_eq!(Some((from, to)), expected.next());
+                if from == new {
+                    Err(std::io::Error::other("install error"))
+                } else if from == old && rollback_fails {
+                    Err(std::io::Error::other("rollback error"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(expected.next().is_none());
+            assert!(error.contains("install error"));
+            assert_eq!(error.contains("rollback error"), rollback_fails);
+        }
     }
 
     #[test]
@@ -994,12 +1085,14 @@ mod tests {
 
         let new_file = temp.join("Streamerz Renamed Executable.new");
         let ver_file = temp.join("Streamerz Renamed Executable.version");
-        let bytes = vec![1; 100_001];
+        use sha2::Digest;
+        let mut bytes = vec![1; 100_001];
+        bytes[..super::PROGRAM_MAGIC.len()].copy_from_slice(super::PROGRAM_MAGIC);
         std::fs::write(&new_file, &bytes).unwrap();
         let manifest = super::Staged {
             tag: "v9.9.9".into(),
             len: bytes.len() as u64,
-            sha256: "c135ee244e997557e86c912c09ffc1a1b85504996cbc87abdcadad4fa0022be6".into(),
+            sha256: crate::fmt::hex(&sha2::Sha256::digest(&bytes)),
         };
         std::fs::write(&ver_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -1018,18 +1111,21 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let target = dir.join("Streamerz");
         let (new, tag, part) = super::staged_paths(&target, false);
-        let original = vec![1; 100_001];
+        use sha2::Digest;
+        let mut original = vec![1; 100_001];
+        original[..super::PROGRAM_MAGIC.len()].copy_from_slice(super::PROGRAM_MAGIC);
         let manifest = super::Staged {
             tag: "v9.9.9".into(),
             len: original.len() as u64,
-            sha256: "c135ee244e997557e86c912c09ffc1a1b85504996cbc87abdcadad4fa0022be6".into(),
+            sha256: crate::fmt::hex(&sha2::Sha256::digest(&original)),
         };
         std::fs::write(&target, b"installed").unwrap();
         std::fs::write(&part, &original).unwrap();
         super::publish_staged(&part, &new, &tag, &manifest).unwrap();
         assert!(super::Staged::read(&tag).unwrap().verify(&new).unwrap());
         // A same-size change must be picked up by the digest, even after a restart.
-        std::fs::write(&new, vec![2; original.len()]).unwrap();
+        *original.last_mut().unwrap() = 2;
+        std::fs::write(&new, original).unwrap();
         assert!(super::apply(&target, &new, &tag).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"installed");
         assert!(!tag.exists() && !new.exists());
@@ -1109,8 +1205,9 @@ mod tests {
         let copy = script.find("[IO.File]::Copy($source, $temp, $false)").unwrap();
         let backup = script.find("[IO.File]::Move($target, $old)").unwrap();
         let replace = script.find("[IO.File]::Move($temp, $target)").unwrap();
-        let restore = script.find("catch { [IO.File]::Move($old, $target); throw }").unwrap();
+        let restore = script.find("[IO.File]::Move($old, $target)").unwrap();
         assert!(copy < backup && backup < replace && replace < restore);
+        assert!(script.contains("catch { exit 123 }"));
     }
 
     #[cfg(unix)]

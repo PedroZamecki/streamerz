@@ -16,11 +16,37 @@
 // The settings come from Streamerz (Overlays, this overlay, Settings). They show what the newer kinds
 // give a page: `target` is milliseconds since 1970, the styles become CSS with streamerz.css, the place
 // goes to streamerz.place, the animation to streamerz.animate, and the sound is an address and a volume.
-// extra: the minutes Add a minute (a live control) put on top of the target.
-let s = {}, ended = false, holdUntil = 0, extra = 0, started = false, timer = 0;
+// target: updated by Settings or by Add a minute (persisted with streamerz.set so refreshes keep it).
+let s = {}, target = 0, serverTarget = 0, saving = false, dirty = false;
+const echoes = [];
+let ended = false, holdUntil = 0, started = false, timer = 0;
+
+function save() {
+  if (saving) {
+    dirty = true;
+    return;
+  }
+  saving = true;
+  const value = Math.round(target);
+  echoes.push(value);
+  if (echoes.length > 32) echoes.shift();
+  streamerz.set("target", value)
+    .catch(e => {
+      const i = echoes.indexOf(value);
+      if (i >= 0) echoes.splice(i, 1);
+      streamerz.log("Countdown could not keep the new target: " + e.message);
+    })
+    .finally(() => {
+      saving = false;
+      if (dirty) {
+        dirty = false;
+        save();
+      }
+    });
+}
 
 function left() {
-  return Math.max(0, (Number(s.target) || 0) + extra - Date.now());
+  return Math.max(0, target - Date.now());
 }
 
 function shown(ms) {
@@ -54,7 +80,7 @@ function tick() {
     timer = setTimeout(tick, hold);
     return;
   }
-  if (!s.target) {
+  if (!target) {
     title.style.display = "";
     time.textContent = "--:--";
     return;
@@ -74,6 +100,19 @@ streamerz.onSettings(next => {
   const first = !started;
   started = true;
   s = next;
+  const nextTarget = Number(s.target) || 0;
+  const idx = echoes.indexOf(nextTarget);
+  if (idx >= 0) {
+    echoes.splice(0, idx + 1);
+    serverTarget = nextTarget;
+  } else if ((saving || dirty) && nextTarget === serverTarget) {
+    // An unrelated settings change arrived before our own write landed.
+  } else {
+    echoes.length = 0;
+    dirty = false;
+    serverTarget = nextTarget;
+    target = nextTarget;
+  }
   title.textContent = s.title || "";
   title.style.cssText = streamerz.css(s.titleStyle);
   time.style.cssText = streamerz.css(s.timeStyle);
@@ -96,9 +135,10 @@ streamerz.on(streamerz.group + ".celebrate", (value, old) => old || end(true));
 streamerz.control("show", on => (card.style.visibility = on === false ? "hidden" : ""));
 streamerz.control("size", percent => (document.body.style.zoom = (Number(percent) || 100) / 100));
 streamerz.control("addMinute", (at, old) => {
-  if (old === undefined) return;
-  extra += 60000;
+  if (old === undefined || !target) return;
+  target = Math.max(Date.now(), target) + 60000;
   tick();
+  if (!streamerz.testing && !streamerz.preview) save();
 });
 </script>
 </body>

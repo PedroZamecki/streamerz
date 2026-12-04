@@ -219,6 +219,41 @@ impl Changes {
         self.ready.notified().await;
         self.topics.swap(0, Ordering::AcqRel)
     }
+    /// A new window reads its page, the prompts and the look itself: what changed before it opened
+    /// is dropped, so it doesn't read them all again right away. Kept: dev commands waiting to go
+    /// out and the raise that brings it to the front.
+    fn opening(&self) {
+        self.topics.fetch_and(Self::KEPT_ON_OPEN, Ordering::AcqRel);
+    }
+    const KEPT_ON_OPEN: u32 = 64 | 128;
+}
+
+/// The `core.changed` topics worth telling a window that shows `tab`. The chat and the overlay preview
+/// only matter on their own page (opening it reads them fresh); the log stays, since the sidebar's
+/// connection summary follows it.
+fn topic_names(topics: u32, tab: &str) -> Vec<&'static str> {
+    // A window with no page remembered opens on the chat.
+    let tab = if tab.is_empty() { "Chat" } else { tab };
+    let mut topics = topics;
+    if tab != "Chat" {
+        topics &= !2;
+    }
+    if tab != "Overlays" {
+        topics &= !256;
+    }
+    [
+        (1, "config"),
+        (2, "chat"),
+        (4, "log"),
+        (8, "images"),
+        (16, "theme"),
+        (32, "prompts"),
+        (128, "raise"),
+        (256, "preview"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, name)| (topics & bit != 0).then_some(name))
+    .collect()
 }
 
 pub struct Frontend {
@@ -442,6 +477,7 @@ impl Frontend {
         requests_tx: tokio::sync::mpsc::Sender<super::requests::Call>,
         recovered_crash: Option<Value>,
     ) -> io::Result<Exit> {
+        changes.opening();
         let mut ready = json!({
             "event": "core.ready",
             "protocol": 1,
@@ -510,7 +546,7 @@ impl Frontend {
                             pending.insert(serial, reply);
                             send_frame(&mut self.input, &json!({"event": "frontend.dev", "commandId": serial, "command": command}), "sending UI dev command").await?;
                         }
-                        let names: Vec<_> = [(1, "config"), (2, "chat"), (4, "log"), (8, "images"), (16, "theme"), (32, "prompts"), (128, "raise"), (256, "preview")].into_iter().filter_map(|(bit, name)| (topics & bit != 0).then_some(name)).collect();
+                        let names = topic_names(topics, &engine.config().window.tab);
                         if !names.is_empty() {
                             let mut notification = json!({"event":"core.changed", "topics":names});
                             if topics & 17 != 0 { notification["appearance"] = json!({"dark":crate::host::dark_of(&engine.config()), "animations":engine.config().animations}); }
@@ -950,6 +986,57 @@ mod tests {
             changes.mark(event);
             assert_eq!(changes.topics.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn a_new_window_drops_what_changed_before_it_but_keeps_dev_commands_and_the_raise() {
+        use crate::host::Event;
+        let changes = Changes::default();
+        for event in [
+            Event::Changed,
+            Event::Chat,
+            Event::Log,
+            Event::Image,
+            Event::Theme,
+            Event::Input,
+            Event::Preview,
+        ] {
+            changes.mark(event);
+        }
+        changes.opening();
+        assert_eq!(
+            changes.topics.load(Ordering::Acquire),
+            0,
+            "stale page topics read again"
+        );
+        changes.mark(Event::Dev);
+        changes.mark(Event::Show);
+        changes.mark(Event::Changed);
+        changes.opening();
+        assert_eq!(changes.topics.load(Ordering::Acquire), 64 | 128);
+        assert_eq!(topic_names(64 | 128, "Chat"), ["raise"]);
+    }
+
+    #[test]
+    fn chat_and_preview_reach_only_their_own_page() {
+        let all = 1 | 2 | 4 | 8 | 16 | 32 | 128 | 256;
+        assert_eq!(
+            topic_names(all, "Settings"),
+            ["config", "log", "images", "theme", "prompts", "raise"]
+        );
+        assert_eq!(
+            topic_names(all, "Chat"),
+            ["config", "chat", "log", "images", "theme", "prompts", "raise"]
+        );
+        // No page remembered: the window opens on the chat.
+        assert_eq!(topic_names(2, ""), ["chat"]);
+        assert_eq!(
+            topic_names(all, "Overlays"),
+            ["config", "log", "images", "theme", "prompts", "raise", "preview"]
+        );
+        // The log feeds the sidebar's connection summary on every page.
+        assert_eq!(topic_names(4, "Settings"), ["log"]);
+        assert!(topic_names(2 | 256, "Log").is_empty());
     }
 }
 

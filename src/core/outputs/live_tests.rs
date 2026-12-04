@@ -122,7 +122,7 @@ fn stream_lifecycle_through_backend() {
         let e = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut subs = crate::engine::events::Subs::new();
-        crate::engine::events::update(&mut subs, &json!({"ObsStudio":["Connected"]}), true);
+        crate::engine::events::update(&mut subs, &json!({"Obs":["Connected"]}), true);
         e.listen(123, &subs, &tx);
         let obs = e.obs_start();
         tokio::time::timeout(Duration::from_secs(15), rx.recv())
@@ -269,7 +269,7 @@ fn stream_lifecycle_through_backend() {
         if std::env::var("STREAMERZ_TEST_OBS_RECONNECT").as_deref() == Ok("1") {
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut subs = crate::engine::events::Subs::new();
-            crate::engine::events::update(&mut subs, &json!({"ObsStudio":["Event"]}), true);
+            crate::engine::events::update(&mut subs, &json!({"Obs":["Event"]}), true);
             e.listen(124, &subs, &event_tx);
             main_receiver.child.kill().await.unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {

@@ -13,18 +13,19 @@ const MAX_TOPICS: usize = 64;
 
 impl Engine {
     /// Set a topic's value and send it to the overlays listening.
-    pub fn overlay_publish(&self, topic: &str, value: Value) {
+    pub fn overlay_publish(&self, topic: &str, value: Value) -> bool {
         if topic.is_empty() || topic.len() > 100 {
-            return;
+            return false;
         }
         {
             let mut seen = self.overlay_state.borrow_mut();
             if !seen.contains_key(topic) && seen.len() >= MAX_TOPICS {
-                return;
+                return false;
             }
             seen.insert(topic.into(), value.clone());
         }
         self.emit("Overlay", topic, || value);
+        true
     }
 
     /// The value a new listener of `topic` starts with.

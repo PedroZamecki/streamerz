@@ -116,10 +116,10 @@ impl Drop for Gone {
 }
 
 async fn connection(e: &Rc<Engine>, tcp: tokio::net::TcpStream, id: u64) -> Result<(), String> {
-    let ws = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(tcp))
-        .await
-        .map_err(|_| "WebSocket handshake timed out".to_string())?
-        .map_err(|x| x.to_string())?;
+    // The same door as the WebSocket server's: a page on another website is refused, and its requests
+    // that change settings need that server's password when it has one (the plugin never asks for them).
+    let allowed = e.config().websockets.allowed_origins.clone();
+    let (ws, _) = crate::servers::accept(tcp, String::new(), allowed, false).await?;
     let (mut sink, mut stream) = ws.split();
     // What the sub-actions push, and the events it subscribed to.
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -165,9 +165,9 @@ async fn connection(e: &Rc<Engine>, tcp: tokio::net::TcpStream, id: u64) -> Resu
                         } else {
                             req["args"] = json!({"__source": T_ACTION, "eventSource": "streamdeck"});
                         }
-                        crate::servers::answer(e, &req, true).unwrap_or(json!({"id": rid})).to_string()
+                        crate::servers::answer(e, &req, false).unwrap_or(json!({"id": rid})).to_string()
                     }
-                    _ => crate::servers::answer(e, &req, true).unwrap_or(json!({"id": rid})).to_string(),
+                    _ => crate::servers::answer(e, &req, false).unwrap_or(json!({"id": rid})).to_string(),
                 }
             }
             p = push_rx.recv() => match p { Some(p) => p, None => return Ok(()) },
@@ -337,6 +337,58 @@ mod tests {
         assert!(out.contains(&"T sd-up".to_string()), "{out:?}");
         assert!(out.contains(&"T btn 17001 streamdeck".to_string()), "{out:?}");
         assert!(out.contains(&"T sd-down".to_string()), "{out:?}");
+    }
+
+    #[test]
+    fn other_websites_are_refused_and_settings_need_the_websocket_password() {
+        use crate::engine::tests::{action, engine, log, run};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let btn = action("btn", "Button", json!([log("T btn")]));
+        let e = engine(json!({"actions": [btn]}));
+        run(async move {
+            e.change(|c| c.websockets.enable_auth = true);
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let srv = tokio::task::spawn_local(run_server(e.clone(), port)).abort_handle();
+            let url = format!("ws://127.0.0.1:{port}/");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            // The plugin (no Origin) gets in.
+            let mut ws = loop {
+                match crate::http::ws_connect(&url).await {
+                    Ok((ws, _)) => break ws,
+                    Err(_) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(15)).await
+                    }
+                    Err(err) => panic!("streamdeck server did not accept on {url}: {err}"),
+                }
+            };
+            // A page on another website doesn't.
+            let mut request = url.as_str().into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("Origin", "https://evil.example".parse().unwrap());
+            assert!(tokio_tungstenite::connect_async(request).await.is_err());
+
+            let mut ask = async |request: Value| -> Value {
+                ws.send(Message::Text(request.to_string().into())).await.unwrap();
+                let reply = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                serde_json::from_str(reply.to_text().unwrap()).unwrap()
+            };
+            let saved = ask(json!({"request": "StreamerzSave", "id": "s", "what": "action",
+                "item": {"id": "new", "name": "New"}}))
+            .await;
+            assert_eq!(saved["status"], "error", "{saved}");
+            assert!(e.config().actions.actions.iter().all(|a| a.id != "new"));
+            let pressed = ask(json!({"request": "DoAction", "id": "1", "action": {"id": "btn"}})).await;
+            assert_eq!(pressed["status"], "ok", "a button still runs its action");
+            srv.abort();
+        });
     }
 
     async fn run_server(e: Rc<Engine>, port: u16) {

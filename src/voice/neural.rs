@@ -594,7 +594,20 @@ async fn request(req: Value) -> Result<(Value, Vec<u8>), String> {
 /// Stops the `Streamerz-Voice` worker process completely, returning its RAM to the OS.
 pub async fn unload() {
     let mut guard = worker_proc().lock().await;
-    let proc = guard.take();
+    stop(guard.take()).await;
+}
+
+/// Stops the worker unless a voice is loaded in it: one started only to unpack a voice has nothing to
+/// keep ready, whatever "Keep loaded" says, and would hold its RAM until the next speech.
+async fn unload_unless_loaded() {
+    let mut guard = worker_proc().lock().await;
+    if guard.is_some() && worker_meta().lock().unwrap_or_else(|e| e.into_inner()).loaded.is_none() {
+        stop(guard.take()).await;
+    }
+}
+
+/// Stops the worker the caller took out (holding the lock, so no request starts another meanwhile).
+async fn stop(proc: Option<WorkerProc>) {
     worker_stopped();
     if let Some(mut p) = proc {
         drop(p.stdin);
@@ -728,6 +741,7 @@ pub async fn install_model_from(
     if unpacked.is_ok() {
         let _ = std::fs::remove_file(&part);
     }
+    unload_unless_loaded().await;
     unpacked.map(|_| ())
 }
 
@@ -1215,7 +1229,7 @@ for line in sys.stdin:
             let port = listener.local_addr().unwrap().port();
             let served = payload.clone();
             tokio::spawn(async move {
-                for _ in 0..2 {
+                for _ in 0..3 {
                     let (mut s, _) = listener.accept().await.unwrap();
                     let mut buf = [0u8; 1024];
                     let _ = s.read(&mut buf).await;
@@ -1243,12 +1257,19 @@ for line in sys.stdin:
                 .unwrap();
             assert!(is_model_installed("piper:pt_BR-faber"));
             assert!(installed_voices().iter().any(|v| v.id == "piper:pt_BR-faber"));
+            assert!(!state().running, "a worker started only to unpack stops");
 
             // Speaking returns a valid WAV and updates worker state.
             let wav = speak("Olá mundo", "piper:pt_BR-faber", 1.0, 1.2).await.unwrap();
             assert!(wav.starts_with(b"RIFF"));
             let st = state();
             assert!(st.running && st.memory_bytes == 12345678);
+            // Installing again leaves a loaded voice where it is.
+            install_model_from("piper:pt_BR-faber", "Faber", &url, payload.len() as u64, &sha)
+                .await
+                .unwrap();
+            let st = state();
+            assert!(st.running && st.loaded.is_some(), "a loaded voice stays loaded");
 
             let wav = speak("exit on state", "piper:pt_BR-faber", 1.0, 1.0).await.unwrap();
             assert!(wav.starts_with(b"RIFF"));

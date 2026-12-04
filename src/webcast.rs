@@ -17,10 +17,15 @@ fn existed_cache() -> &'static Mutex<HashSet<String>> {
     EXISTED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+const MAX_EXISTED: usize = 512;
+
 pub fn remember_existing_user(user: &str) {
     let key = user.trim().trim_start_matches('@').to_lowercase();
     if !key.is_empty() {
         if let Ok(mut set) = existed_cache().lock() {
+            if set.len() >= MAX_EXISTED && !set.contains(&key) {
+                set.clear();
+            }
             set.insert(key);
         }
     }
@@ -229,32 +234,74 @@ fn with(mut a: Value, b: Value) -> Value {
     a
 }
 
+/// Pick the first `https://` image URL in a format Streamerz can decode (skipping HEIC/HEIF/AVIF
+/// when TikTok lists those ahead of WebP/JPEG/PNG).
+pub fn pick_image_url<'a>(urls: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut fallback: Option<&'a str> = None;
+    for raw in urls {
+        let u = raw.trim();
+        if !u.starts_with("https://") {
+            continue;
+        }
+        let base = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+        if base.ends_with(".heic") || base.ends_with(".heif") || base.ends_with(".avif") {
+            continue;
+        }
+        if base.ends_with(".webp")
+            || base.ends_with(".jpeg")
+            || base.ends_with(".jpg")
+            || base.ends_with(".png")
+            || base.ends_with(".gif")
+            || base.ends_with(".svg")
+        {
+            return Some(u);
+        }
+        fallback.get_or_insert(u);
+    }
+    fallback
+}
+
+/// Best supported image URL from a TikTok `Image` protobuf (field 1: repeated `url_list`).
+fn msg_image_url(m: Msg) -> Option<String> {
+    let urls: Vec<String> = m
+        .all(1)
+        .filter_map(|b| std::str::from_utf8(b).ok().map(str::to_owned))
+        .collect();
+    pick_image_url(urls.iter().map(String::as_str)).map(str::to_owned)
+}
+
 /// Extract badge image URLs directly from TikTok's `User` protobuf (`badge_image_list` 21 and `badge_list` 64).
 fn user_badge_urls(u: Msg) -> Vec<String> {
     let mut urls = Vec::new();
-    let mut push = |url: String| {
-        if url.starts_with("https://") && !urls.contains(&url) {
-            urls.push(url);
+    let mut push = |url: Option<String>| {
+        if let Some(url) = url {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
         }
     };
     for img in u.all(21) {
-        push(Msg(img).str(1));
+        push(msg_image_url(Msg(img)));
     }
     for b in u.all(64) {
         let b = Msg(b);
-        push(b.msg(20).msg(2).str(1));
-        push(b.msg(23).msg(2).str(1));
+        push(msg_image_url(b.msg(20).msg(2)));
+        push(msg_image_url(b.msg(23).msg(2)));
     }
     urls
 }
 
 /// TikTok-Live-Connector's flat user fields (what TikFinity and tikstream send).
 fn user(u: Msg, common: Msg) -> Value {
+    let pic = msg_image_url(u.msg(9))
+        .or_else(|| msg_image_url(u.msg(10)))
+        .or_else(|| msg_image_url(u.msg(11)))
+        .unwrap_or_default();
     json!({
         "userId": u.int(1).to_string(),
         "uniqueId": u.str(38),
         "nickname": u.str(3),
-        "profilePictureUrl": u.msg(9).str(1),
+        "profilePictureUrl": pic,
         "badgeUrls": user_badge_urls(u),
         "msgId": common.int(2).to_string(),
         "createTime": common.int(4),
@@ -279,8 +326,8 @@ fn chat_comment_and_emotes(raw_comment: String, m: Msg) -> (String, Vec<Value>) 
             let idx = usize::try_from(ew.int(1)).unwrap_or(usize::MAX);
             let em = ew.msg(2);
             let id = em.str(1);
-            let url = em.msg(2).str(1);
-            if id.is_empty() || !url.starts_with("https://") {
+            let url = msg_image_url(em.msg(2))?;
+            if id.is_empty() {
                 return None;
             }
             Some((idx, format!("[tiktok:{id}]"), url))
@@ -364,11 +411,12 @@ pub fn event(kind: &str, m: Msg) -> Option<(&'static str, Value)> {
             for raw in m.all(3) {
                 let em = Msg(raw);
                 let id = em.str(1);
-                let url = em.msg(2).str(1);
-                if !id.is_empty() && url.starts_with("https://") {
-                    let tok = format!("[tiktok:{id}]");
-                    toks.push(tok.clone());
-                    emotes.push(json!({ "token": tok, "url": url }));
+                if !id.is_empty() {
+                    if let Some(url) = msg_image_url(em.msg(2)) {
+                        let tok = format!("[tiktok:{id}]");
+                        toks.push(tok.clone());
+                        emotes.push(json!({ "token": tok, "url": url }));
+                    }
                 }
             }
             if toks.is_empty() {
@@ -431,7 +479,7 @@ pub fn event(kind: &str, m: Msg) -> Option<(&'static str, Value)> {
                         "giftId": m.int(2),
                         "giftName": g.str(16),
                         "giftType": g.opt_int(11),
-                        "giftPictureUrl": g.msg(1).str(1),
+                        "giftPictureUrl": msg_image_url(g.msg(1)).unwrap_or_default(),
                         "diamondCount": g.opt_int(12),
                         "repeatCount": m.int(5),
                         "repeatEnd": m.int(9) == 1,
@@ -446,6 +494,13 @@ pub fn event(kind: &str, m: Msg) -> Option<(&'static str, Value)> {
     })
 }
 
+thread_local! {
+    /// Short-lived anonymous `ttwid` cookie shared across room and profile lookups.
+    static TTWID_CACHE: std::cell::RefCell<Option<(u64, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+const TTWID_TTL_SECS: u64 = 30 * 60;
+
 /// The anonymous device cookie TikTok's WebSocket wants (the homepage stopped setting it; /explore does).
 pub async fn ttwid() -> Result<String, String> {
     let r = crate::http::request(
@@ -455,12 +510,81 @@ pub async fn ttwid() -> Result<String, String> {
         b"",
     )
     .await?;
-    r.headers
+    let cookie = r
+        .headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
         .find_map(|(_, v)| v.strip_prefix("ttwid=")?.split(';').next().filter(|t| !t.is_empty()))
         .map(str::to_string)
-        .ok_or_else(|| "TikTok sent no ttwid cookie".into())
+        .ok_or_else(|| "TikTok sent no ttwid cookie".to_string())?;
+    let now = crate::fmt::now_secs();
+    TTWID_CACHE.with_borrow_mut(|slot| *slot = Some((now, cookie.clone())));
+    Ok(cookie)
+}
+
+async fn cached_ttwid() -> Result<String, String> {
+    let now = crate::fmt::now_secs();
+    if let Some(cookie) = TTWID_CACHE.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|(at, _)| now.saturating_sub(*at) < TTWID_TTL_SECS)
+            .map(|(_, c)| c.clone())
+    }) {
+        return Ok(cookie);
+    }
+    ttwid().await
+}
+
+/// Extract avatar URL and nickname from a TikTok JSON user object (`api-live/user/room` or passport).
+pub(crate) fn json_avatar_url(u: &Value, keys: &[&str]) -> Option<String> {
+    let mut urls: Vec<&str> = Vec::new();
+    for key in keys {
+        let field = &u[*key];
+        if let Some(s) = field.as_str() {
+            urls.push(s);
+        } else if let Some(list) = field["url_list"].as_array() {
+            for item in list {
+                if let Some(s) = item.as_str() {
+                    urls.push(s);
+                }
+            }
+        }
+    }
+    pick_image_url(urls).map(str::to_owned)
+}
+
+fn user_room_profile(v: &Value) -> (Option<String>, Option<String>) {
+    let u = &v["data"]["user"];
+    let avatar = json_avatar_url(u, &["avatarThumb", "avatarMedium", "avatarLarger"]);
+    let nick = u["nickname"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (avatar, nick)
+}
+
+/// Public profile picture and nickname for a TikTok `@handle` (works for live, offline, and never-live accounts).
+pub async fn public_profile(channel: &str) -> (Option<String>, Option<String>) {
+    let clean = crate::tiktok::clean_tiktok_channel(channel);
+    if clean.is_empty() {
+        return (None, None);
+    }
+    let mut nick = None;
+    if let Ok(t) = cached_ttwid().await {
+        if let Ok(v) = fetch_user_room_raw(&clean, &t).await {
+            if v["statusCode"].as_i64() == Some(0) {
+                remember_existing_user(&clean);
+                let (avatar, found_nick) = user_room_profile(&v);
+                if avatar.is_some() {
+                    return (avatar, found_nick);
+                }
+                nick = found_nick;
+            }
+        }
+    }
+    let (_, emb_avatar, emb_nick) = probe_embed(&clean).await;
+    let emb_avatar = emb_avatar.filter(|u| pick_image_url([u.as_str()]).is_some());
+    (emb_avatar, emb_nick.or(nick))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -560,9 +684,13 @@ async fn fetch_user_room_raw(channel: &str, ttwid: &str) -> Result<Value, String
     ];
     let r = crate::http::request("GET", &url, &h, b"").await?;
     if r.status == 429 {
+        TTWID_CACHE.with_borrow_mut(|slot| *slot = None);
         return Err("TikTok rate limit reached; backing off".into());
     }
-    serde_json::from_slice(&r.body).map_err(|_| format!("TikTok answered HTTP {}", r.status))
+    serde_json::from_slice(&r.body).map_err(|_| {
+        TTWID_CACHE.with_borrow_mut(|slot| *slot = None);
+        format!("TikTok answered HTTP {}", r.status)
+    })
 }
 
 /// The channel's live room ID, distinguishing normal offline/standby states from missing handles or
@@ -580,14 +708,20 @@ pub async fn room_id(channel: &str, ttwid: &str, known_account: bool) -> Result<
 
 pub(crate) async fn room_from_response(channel: &str, v: &Value, known_account: bool) -> Result<u64, RoomLookupError> {
     match v["statusCode"].as_i64() {
-        Some(0) => remember_existing_user(channel),
+        Some(0) => {
+            remember_existing_user(channel);
+            let (avatar, nick) = user_room_profile(v);
+            crate::core::accounts::remember_channel_profile("tiktok", channel, avatar.as_deref(), nick.as_deref());
+        }
         // TikTok's Live service returns 19881007 (LIVE_USER_NOT_EXIST) for valid accounts that have
         // never started a livestream.
         Some(19881007) => {
             if known_account || has_existed(channel) {
                 return Err(RoomLookupError::NeverLive);
             }
-            return Err(match probe_embed(channel).await.0 {
+            let (probe, avatar, nick) = probe_embed(channel).await;
+            crate::core::accounts::remember_channel_profile("tiktok", channel, avatar.as_deref(), nick.as_deref());
+            return Err(match probe {
                 EmbedProbe::Exists => RoomLookupError::NeverLive,
                 EmbedProbe::Transient => RoomLookupError::Offline,
                 EmbedProbe::NotFound => RoomLookupError::NotFound,
@@ -1053,5 +1187,34 @@ mod tests {
         let (kind, data) = event("WebcastSubNotifyMessage", Msg(&sub)).unwrap();
         assert_eq!(kind, "subscribe");
         assert_eq!(data["subMonth"], 6);
+    }
+
+    #[test]
+    fn pick_image_url_skips_unsupported_formats_and_user_falls_back_to_medium_avatar() {
+        assert_eq!(
+            pick_image_url([
+                "http://insecure.example/a.webp",
+                "https://p16-sign.tiktokcdn.com/avatar.heic?x-expires=1",
+                "https://p16-sign.tiktokcdn.com/avatar.avif?x-expires=1",
+                "https://p16-sign.tiktokcdn.com/avatar.webp?x-expires=1",
+                "https://p16-sign.tiktokcdn.com/avatar.jpeg?x-expires=1",
+            ]),
+            Some("https://p16-sign.tiktokcdn.com/avatar.webp?x-expires=1")
+        );
+        assert_eq!(pick_image_url(["https://p16-sign.tiktokcdn.com/only.heic?x=1"]), None);
+
+        // User with HEIC-only avatar_thumb (field 9) falls back to WebP in avatar_medium (field 10).
+        let mut thumb = Vec::new();
+        put_bytes(&mut thumb, 1, b"https://cdn.example/a.heic?x=1");
+        let mut medium = Vec::new();
+        put_bytes(&mut medium, 1, b"https://cdn.example/b.avif?x=1");
+        put_bytes(&mut medium, 1, b"https://cdn.example/b.webp?x=1");
+        let mut u = Vec::new();
+        put_int(&mut u, 1, 777);
+        put_bytes(&mut u, 38, b"zonga");
+        put_bytes(&mut u, 9, &thumb);
+        put_bytes(&mut u, 10, &medium);
+        let parsed = user(Msg(&u), Msg(&[]));
+        assert_eq!(parsed["profilePictureUrl"], "https://cdn.example/b.webp?x=1");
     }
 }

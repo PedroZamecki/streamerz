@@ -68,6 +68,8 @@ pub struct Readiness {
     platforms: Vec<(Service, Platform)>,
     /// Twitch's account type for the channel: "partner", "affiliate" or "" (neither). None until read.
     twitch_type: Option<String>,
+    /// Granted Twitch broadcaster scopes when a usable login is saved (`None` if no valid login).
+    twitch_scopes: Option<Vec<String>>,
     obs: Vec<Link>,
     slobs: Vec<Link>,
     others: Vec<(Service, Simple)>,
@@ -131,7 +133,9 @@ impl Readiness {
                         engine.kick_connected(),
                     ),
                     Service::YouTube => (
-                        config.youtube.broadcaster.is_some() || !config.youtube.channel_id.trim().is_empty(),
+                        config.youtube.broadcaster.is_some()
+                            || !config.youtube.channel_id.trim().is_empty()
+                            || !config.youtube.video_id.trim().is_empty(),
                         engine.youtube_connected() || engine.youtube_standby(),
                     ),
                     _ => (
@@ -161,6 +165,15 @@ impl Readiness {
             ));
         }
         let config = engine.config();
+        ready.twitch_scopes = config
+            .twitch
+            .broadcaster
+            .as_ref()
+            .filter(|a| {
+                !a.token.access_token.is_empty()
+                    && crate::oauth::token_ready(&a.token.access_token, &a.token.refresh_token, a.token.expires_at)
+            })
+            .map(|a| a.token.scope.clone());
         let link = |item: &Obj, up: bool| Link {
             id: item.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
             name: item.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -174,9 +187,9 @@ impl Readiness {
             let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
             ready.slobs.push(link(item, engine.slobs_up(id)));
         }
-        let spotify = &config.spotify;
-        let spotify_login = spotify.enabled && !spotify.token.access_token.is_empty();
-        let spotify_any = spotify_login || spotify.local_monitor;
+        let spotify = crate::spotify::state(&config.spotify);
+        let spotify_login = spotify.api_ready;
+        let spotify_any = spotify.api_ready || spotify.local_monitor;
         ready.others.push((
             Service::Spotify,
             Simple {
@@ -403,6 +416,21 @@ impl Readiness {
         }
     }
 
+    /// Extra Twitch permission checked at runtime by `engine::twitch_extra_scope`.
+    fn check_twitch_scope(&self, scope: &str) -> Option<Warning> {
+        let granted = self.twitch_scopes.as_ref()?;
+        if granted.iter().any(|g| g == scope) {
+            return None;
+        }
+        Some(warning(
+            "blocker",
+            Service::Twitch,
+            "scope_missing",
+            tr("tools.needs_more").to_owned(),
+            accounts_fix("twitch.more_permissions".into()),
+        ))
+    }
+
     /// What is wrong for an item of this type (`connection` is the OBS or Streamlabs Desktop connection
     /// it names, if any).
     pub fn for_code(&self, kind: Kind, code: u32, connection: &str) -> Vec<Warning> {
@@ -411,6 +439,15 @@ impl Readiness {
             if let Some(found) = self.check(&need, kind == Kind::Trigger, connection) {
                 if !out.iter().any(|seen| seen.code == found.code) {
                     out.push(found);
+                }
+            }
+        }
+        if kind == Kind::SubAction {
+            if let Some(scope) = crate::engine::twitch_extra_scope(u64::from(code)) {
+                if let Some(found) = self.check_twitch_scope(scope) {
+                    if !out.iter().any(|seen| seen.code == found.code) {
+                        out.push(found);
+                    }
                 }
             }
         }
@@ -603,6 +640,11 @@ pub fn report(engine: &Engine, action: &str, kind: Option<Kind>) -> Result<Value
             })
             .count();
         entry["affected"] = affected.into();
+        if affected == 0 {
+            if let Some(issue) = entry.get_mut("issue").and_then(Value::as_object_mut) {
+                issue.insert("severity".into(), json!("info"));
+            }
+        }
     }
     Ok(
         json!({"summary": {"actions": chosen.len(), "items": items.len(), "blockers": blockers, "warnings": warnings},
@@ -952,5 +994,92 @@ mod tests {
         // A warning repeated by two needs of one type is listed once.
         let found = ready.for_code(Kind::SubAction, 30, "");
         assert_eq!(codes(&found), ["obs_disconnected"]);
+    }
+
+    #[test]
+    fn youtube_video_only_reader_counts_as_set_up_in_readiness() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine(json!({"actions": []}));
+            engine.change(|c| c.youtube.video_id = "dQw4w9WgXcQ".into());
+            let off = Readiness::capture(&engine);
+            let yt = off.platform(Service::YouTube).unwrap();
+            assert!(yt.set_up);
+            assert!(!yt.up);
+            // A YouTube chat trigger says disconnected (not "not_set_up") when off.
+            assert_eq!(codes(&off.for_code(Kind::Trigger, 4003, "")), ["youtube_disconnected"]);
+
+            let (handle, _rx) = crate::youtube::YouTubeHandle::detached();
+            engine.set_youtube(handle);
+            let live = Readiness::capture(&engine);
+            let yt = live.platform(Service::YouTube).unwrap();
+            assert!(yt.set_up && yt.up);
+            assert!(live.for_code(Kind::Trigger, 4003, "").is_empty());
+        });
+    }
+
+    #[test]
+    fn readiness_flags_missing_twitch_extra_scope_and_points_to_reauth() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine(json!({"actions": []}));
+            let base: Vec<String> = crate::twitch::BROADCASTER_SCOPES.iter().map(|s| (*s).into()).collect();
+            engine.change(|c| {
+                c.twitch.broadcaster = Some(crate::twitch::TwitchAccount {
+                    user_id: "1".into(),
+                    login: "streamer".into(),
+                    display_name: "Streamer".into(),
+                    token: crate::twitch::TwitchToken {
+                        access_token: "tok".into(),
+                        refresh_token: "ref".into(),
+                        expires_at: crate::fmt::now_secs() + 3600,
+                        scope: base.clone(),
+                    },
+                });
+            });
+            let (handle, _rx) = crate::twitch::TwitchHandle::detached();
+            engine.set_twitch(handle);
+
+            // Sub-action 99545 (Create Clip From VOD) needs channel:manage:clips.
+            let missing = type_report(&engine, Kind::SubAction, 99545, "").unwrap();
+            assert_eq!(missing["ok"], false);
+            assert_eq!(missing["warnings"][0]["code"], "twitch_scope_missing");
+            assert_eq!(missing["warnings"][0]["severity"], "blocker");
+            assert_eq!(missing["warnings"][0]["fix"]["action"], "twitch.more_permissions");
+
+            // Once channel:manage:clips is granted, the warning clears.
+            engine.change(|c| {
+                c.twitch
+                    .broadcaster
+                    .as_mut()
+                    .unwrap()
+                    .token
+                    .scope
+                    .push("channel:manage:clips".into());
+            });
+            let ok = type_report(&engine, Kind::SubAction, 99545, "").unwrap();
+            assert_eq!(ok["ok"], true);
+            assert_eq!(ok["warnings"], json!([]));
+        });
+    }
+
+    #[test]
+    fn unused_integrations_have_info_severity_matching_zero_blockers() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine(json!({"actions": []}));
+            let report = report(&engine, "", None).unwrap();
+            assert_eq!(report["summary"]["blockers"], 0);
+            for service in report["services"].as_array().unwrap() {
+                assert_eq!(service["affected"], 0);
+                if let Some(issue) = service.get("issue").filter(|v| v.is_object()) {
+                    assert_eq!(
+                        issue["severity"], "info",
+                        "unused service {} should not be a blocker",
+                        service["service"]
+                    );
+                }
+            }
+        });
     }
 }

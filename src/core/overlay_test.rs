@@ -165,8 +165,8 @@ fn risky_actions(engine: &Rc<Engine>, code: u32) -> Vec<String> {
         .collect()
 }
 
-/// Send from the test form: its `changes` over the form's starting values.
-pub fn send(engine: &Rc<Engine>, group: &str, request: &Value) -> Result<Value, String> {
+/// The test form's `changes` over its starting values, by field.
+fn values_of(request: &Value) -> Vec<Value> {
     let start = form(String::new());
     let mut values: Vec<Value> = start["fields"]
         .as_array()
@@ -179,17 +179,43 @@ pub fn send(engine: &Rc<Engine>, group: &str, request: &Value) -> Result<Value, 
             *slot = change["value"].clone();
         }
     }
-    let text = |at: usize| crate::vars::text(&values[at]);
-    let picked = values[0].as_u64().unwrap_or(0) as usize;
-    let code = match EVENTS.get(picked) {
-        Some(code) => *code,
-        None => text(1)
+    values
+}
+
+/// The event the test form picked: one of the chips, else the trigger code typed.
+fn picked_code(values: &[Value]) -> Result<u32, String> {
+    match EVENTS.get(values[0].as_u64().unwrap_or(0) as usize) {
+        Some(code) => Ok(*code),
+        None => crate::vars::text(&values[1])
             .trim()
             .parse::<u32>()
             .ok()
             .filter(|c| crate::types::name(crate::types::TRIGGERS, *c).is_some())
-            .ok_or_else(|| tr("overlays.test.no_code").to_owned())?,
-    };
+            .ok_or_else(|| tr("overlays.test.no_code").to_owned()),
+    }
+}
+
+/// A draft of the test form: checked as Send checks it, and nothing is sent.
+pub fn preview(request: &Value) -> Result<Value, String> {
+    let values = values_of(request);
+    picked_code(&values)?;
+    let start = form(String::new());
+    let item: serde_json::Map<String, Value> = start["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(values)
+        .map(|(f, v)| (f["key"].as_str().unwrap_or_default().to_owned(), v))
+        .collect();
+    let text = serde_json::to_string_pretty(&item).map_err(|error| error.to_string())?;
+    Ok(json!({"item": item, "json": text}))
+}
+
+/// Send from the test form: its `changes` over the form's starting values.
+pub fn send(engine: &Rc<Engine>, group: &str, request: &Value) -> Result<Value, String> {
+    let values = values_of(request);
+    let text = |at: usize| crate::vars::text(&values[at]);
+    let code = picked_code(&values)?;
     let count = text(3).trim().parse::<u64>().unwrap_or(1).clamp(1, 200);
     let gap = crate::fmt::parse_number(&text(4)).unwrap_or(1.0).clamp(0.0, 60.0);
     let target = values[5].as_u64().unwrap_or(0);

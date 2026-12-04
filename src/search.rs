@@ -143,10 +143,8 @@ pub fn tiktok_found(v: &Value) -> Vec<Found> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(handle)
                     .to_string(),
-                picture: u["avatar_thumb"]["url_list"][0]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
+                picture: crate::webcast::json_avatar_url(u, &["avatar_thumb", "avatar_medium", "avatar_larger"])
+                    .unwrap_or_default(),
                 detail: u["follower_count"].as_u64().map(compact).unwrap_or_default(),
                 live: u["room_id"].as_u64().is_some_and(|id| id != 0)
                     || u["room_id"].as_str().is_some_and(|id| !id.is_empty() && id != "0"),
@@ -255,6 +253,17 @@ mod tests {
         assert!(found[0].live && !found[1].live && found[2].live);
         assert_eq!(found[1].name, "offline");
         assert!(tiktok_found(&Value::Null).is_empty());
+
+        let heic_fallback = tiktok_found(&json!({"user_list": [{
+            "user_info": {
+                "unique_id": "heicuser",
+                "nickname": "Heic User",
+                "avatar_thumb": {"url_list": ["https://cdn.example/thumb.heic?x=1"]},
+                "avatar_medium": {"url_list": ["https://cdn.example/med.avif?x=1", "https://cdn.example/med.jpeg?x=1"]}
+            }
+        }]}));
+        assert_eq!(heic_fallback.len(), 1);
+        assert_eq!(heic_fallback[0].picture, "https://cdn.example/med.jpeg?x=1");
     }
 
     #[test]

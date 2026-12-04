@@ -356,36 +356,48 @@ mod imp {
 mod imp {
     use super::Change;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc::UnboundedSender;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
-        FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
         FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::IO::CancelIoEx;
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-    /// Stops the blocking read when the watch is dropped.
-    struct Stop(Arc<AtomicIsize>, Arc<AtomicBool>);
+    struct Watch {
+        handle: OwnedHandle,
+        stopped: Mutex<bool>,
+    }
+
+    /// Serialize cancellation with submitting the next read.
+    struct Stop(Arc<Watch>);
 
     impl Drop for Stop {
         fn drop(&mut self) {
-            self.1.store(true, Ordering::Relaxed);
-            let h = self.0.load(Ordering::Relaxed);
-            if h != 0 {
-                // SAFETY: the handle stays open until the reading thread sees `stopped`.
-                unsafe { CancelIoEx(h as HANDLE, std::ptr::null()) };
-            }
+            let mut stopped = self.0.stopped.lock().unwrap();
+            *stopped = true;
+            // SAFETY: both the watcher and worker own the handle until their work is done.
+            unsafe { CancelIoEx(self.0.handle.as_raw_handle(), std::ptr::null()) };
         }
     }
 
     pub async fn watch(dir: PathBuf, recursive: bool, tx: UnboundedSender<Change>) -> std::io::Result<()> {
+        let (_stop, read) = start(dir, recursive, tx)?;
+        read.await.unwrap_or(Ok(()))
+    }
+
+    fn start(
+        dir: PathBuf,
+        recursive: bool,
+        tx: UnboundedSender<Change>,
+    ) -> std::io::Result<(Stop, tokio::task::JoinHandle<std::io::Result<()>>)> {
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: a NUL-terminated path; the handle is closed by the reading thread.
+        // SAFETY: a NUL-terminated path.
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -393,45 +405,67 @@ mod imp {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
-        let raw = h as isize;
-        let handle = Arc::new(AtomicIsize::new(raw));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let _stop = Stop(handle.clone(), stopped.clone());
+        // SAFETY: ownership of a valid handle returned by CreateFileW.
+        let handle = unsafe { OwnedHandle::from_raw_handle(h) };
+        let watch = Arc::new(Watch {
+            handle,
+            stopped: Mutex::new(false),
+        });
+        let stop = Stop(watch.clone());
         let read = tokio::task::spawn_blocking(move || {
-            let h = raw as HANDLE;
+            let h = watch.handle.as_raw_handle();
             let mut buf = vec![0u32; 16 * 1024];
             let mut old: Option<PathBuf> = None;
             let filter = FILE_NOTIFY_CHANGE_FILE_NAME
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_LAST_WRITE
                 | FILE_NOTIFY_CHANGE_SIZE;
-            let out = loop {
-                let mut got = 0u32;
-                // SAFETY: a directory handle and our aligned buffer; synchronous call.
-                let ok = unsafe {
-                    ReadDirectoryChangesW(
-                        h,
-                        buf.as_mut_ptr().cast(),
-                        (buf.len() * 4) as u32,
-                        recursive as i32,
-                        filter,
-                        &mut got,
-                        std::ptr::null_mut(),
-                        None,
-                    )
-                };
-                if stopped.load(Ordering::Relaxed) {
-                    break Ok(());
+            'read: loop {
+                // There is only one outstanding operation, so the directory handle signals completion.
+                let mut operation = OVERLAPPED::default();
+                {
+                    let stopped = watch.stopped.lock().unwrap();
+                    if *stopped {
+                        break Ok(());
+                    }
+                    // SAFETY: the handle is overlapped. The buffer and operation stay valid
+                    // until GetOverlappedResult reports completion.
+                    let ok = unsafe {
+                        ReadDirectoryChangesW(
+                            h,
+                            buf.as_mut_ptr().cast(),
+                            (buf.len() * 4) as u32,
+                            recursive as i32,
+                            filter,
+                            std::ptr::null_mut(),
+                            &raw mut operation,
+                            None,
+                        )
+                    };
+                    if ok == 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                            break Err(error);
+                        }
+                    }
                 }
+                let mut got = 0u32;
+                // SAFETY: the operation and its buffer are live, even while cancellation completes.
+                let ok = unsafe { GetOverlappedResult(h, &raw mut operation, &mut got, 1) };
                 if ok == 0 {
-                    break Err(std::io::Error::last_os_error());
+                    let error = std::io::Error::last_os_error();
+                    break if *watch.stopped.lock().unwrap() {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    };
                 }
                 let bytes = buf.as_ptr().cast::<u8>();
                 let mut at = 0usize;
@@ -466,7 +500,7 @@ mod imp {
                         };
                         if let Some(c) = change {
                             if tx.send(c).is_err() {
-                                break;
+                                break 'read Ok(());
                             }
                         }
                         if next == 0 {
@@ -475,13 +509,39 @@ mod imp {
                         at += next;
                     }
                 }
-            };
-            handle.store(0, Ordering::Relaxed);
-            // SAFETY: our handle, closed once.
-            unsafe { CloseHandle(h) };
-            out
+            }
         });
-        read.await.unwrap_or(Ok(()))
+        Ok((stop, read))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn dropping_a_watch_before_its_first_read_stops_the_worker() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("streamerz-watch-{}", crate::engine::uuid()));
+        std::fs::create_dir(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release_worker, wait) = std::sync::mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || wait.recv().unwrap());
+        let result = runtime.block_on(async {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stop, worker) = start(dir.clone(), false, tx).unwrap();
+            drop(stop);
+            release_worker.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), worker).await
+        });
+        let cleanup = std::fs::remove_dir(&dir);
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        result
+            .expect("file watcher kept reading after cancellation")
+            .unwrap()
+            .unwrap();
+        cleanup.unwrap();
     }
 }
 

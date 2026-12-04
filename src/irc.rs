@@ -495,6 +495,7 @@ async fn session(
                     if cfg.borrow().twitch.channel_id != id {
                         cfg.send_modify(|c| c.twitch.channel_id.clone_from(&id));
                     }
+                    crate::emotes::load_local(&cfg.borrow());
                     crate::twitch::load_public_badges(&id).await;
                     crate::twitch::load_public_rewards(&id).await;
                     let hist = crate::twitch::recent_messages(channel, &id).await;

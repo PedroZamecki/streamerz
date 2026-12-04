@@ -977,8 +977,12 @@ const SE_URL: &str = "wss://realtime.streamelements.com/socket.io/?EIO=3&transpo
 /// The running connections: each only while its token (or participant) is set.
 #[derive(Default)]
 pub struct Live {
-    cfg: Option<DonationsConfig>,
-    tasks: Vec<crate::emote_events::Abort>,
+    se_token: Option<String>,
+    se_task: Option<crate::emote_events::Abort>,
+    sl_token: Option<String>,
+    sl_task: Option<crate::emote_events::Abort>,
+    dd_cfg: Option<(String, String)>,
+    dd_task: Option<crate::emote_events::Abort>,
     pub streamelements: Rc<Cell<bool>>,
     pub streamlabs: Rc<Cell<bool>>,
 }
@@ -1056,13 +1060,23 @@ pub(crate) fn redact_secrets(msg: &str, secret: Option<&str>) -> String {
     redacted
 }
 
+enum SocketEnd {
+    Connect(String),
+    Refused(String),
+    Closed(String),
+}
+
 /// One socket.io session (Engine.IO 3, what both services speak): `hello` is sent once connected,
-/// `on` gets each event's name and first argument and returns Some(why) to stop. Returns why it ended.
-async fn socket_io(url: &str, hello: Option<String>, mut on: impl FnMut(&str, &Value) -> Option<String>) -> String {
+/// `on` gets each event's name and first argument and returns Some(end) to stop. Returns why it ended.
+async fn socket_io(
+    url: &str,
+    hello: Option<String>,
+    mut on: impl FnMut(&str, &Value) -> Option<SocketEnd>,
+) -> SocketEnd {
     let mut ws = match tokio::time::timeout(Duration::from_secs(15), crate::http::ws_connect(url)).await {
         Ok(Ok((ws, _))) => ws,
-        Ok(Err(e)) => return e.to_string(),
-        Err(_) => return "connection timed out".into(),
+        Ok(Err(e)) => return SocketEnd::Connect(e.to_string()),
+        Err(_) => return SocketEnd::Connect("connection timed out".into()),
     };
     // The server's ping interval; the client pings (Engine.IO 3).
     let mut ping = tokio::time::interval(Duration::from_secs(25));
@@ -1073,10 +1087,10 @@ async fn socket_io(url: &str, hello: Option<String>, mut on: impl FnMut(&str, &V
         let m = tokio::select! {
             _ = ping.tick() => {
                 if last_rx.elapsed() > ping_timeout {
-                    return "ping timeout".into();
+                    return SocketEnd::Closed("ping timeout".into());
                 }
                 if ws.send(Message::Text("2".into())).await.is_err() {
-                    return "connection lost".into();
+                    return SocketEnd::Closed("connection lost".into());
                 }
                 continue;
             }
@@ -1096,7 +1110,7 @@ async fn socket_io(url: &str, hello: Option<String>, mut on: impl FnMut(&str, &V
                 last_rx = Instant::now();
                 continue;
             }
-            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return "connection closed".into(),
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return SocketEnd::Closed("connection closed".into()),
             Some(Ok(_)) => continue,
         };
         if let Some(open) = t.strip_prefix('0') {
@@ -1107,27 +1121,30 @@ async fn socket_io(url: &str, hello: Option<String>, mut on: impl FnMut(&str, &V
         } else if t.as_str() == "40" {
             if let Some(h) = &hello {
                 if ws.send(Message::Text(h.clone().into())).await.is_err() {
-                    return "connection lost".into();
+                    return SocketEnd::Closed("connection lost".into());
                 }
             }
-            if let Some(why) = on("connect", &Value::Null) {
-                return why;
+            if let Some(end) = on("connect", &Value::Null) {
+                return end;
             }
         } else if let Some(err) = t.strip_prefix("44") {
-            return format!("refused: {}", text(&serde_json::from_str(err).unwrap_or_default()));
+            return SocketEnd::Refused(format!(
+                "refused: {}",
+                text(&serde_json::from_str(err).unwrap_or_default())
+            ));
         } else if let Some(ev) = t.strip_prefix("42") {
             let v: Value = serde_json::from_str(ev).unwrap_or_default();
-            if let Some(why) = on(v[0].as_str().unwrap_or(""), &v[1]) {
-                return why;
+            if let Some(end) = on(v[0].as_str().unwrap_or(""), &v[1]) {
+                return end;
             }
         } else if t.as_str() == "41" || t.as_str() == "1" {
-            return "disconnected by the server".into();
+            return SocketEnd::Closed("disconnected by the server".into());
         }
     }
 }
 
 /// Keep reconnecting a socket.io service, a minute apart; the Connected and Disconnected triggers
-/// follow the connection.
+/// follow the connection. A refused token stops retrying until the token changes or Retry is pressed.
 async fn keep(
     e: Rc<Engine>,
     who: &'static str,
@@ -1137,18 +1154,27 @@ async fn keep(
     up: Rc<Cell<bool>>,
     handle: fn(&Rc<Engine>, &str, &Value),
 ) {
+    let status_key = if who == "Streamlabs" {
+        "streamlabs"
+    } else {
+        "streamelements"
+    };
     let mut seen = SeenIds::new(512);
     loop {
-        let why = socket_io(&url, hello.clone(), |name, d| {
+        let end = socket_io(&url, hello.clone(), |name, d| {
             match (who, name) {
                 // Streamlabs checks the token before it lets the socket connect; StreamElements after.
                 ("Streamlabs", "connect") | ("StreamElements", "authenticated") => {
                     up.set(true);
+                    crate::core::status::clear_failure(status_key);
+                    crate::host::changed();
                     crate::say(format!("{who}: connected"));
                     handle(&e, "connected", &Value::Null);
                     handle(&e, "authenticated", &Value::Null);
                 }
-                ("StreamElements", "unauthorized") => return Some("the JWT token was refused".into()),
+                ("StreamElements", "unauthorized") => {
+                    return Some(SocketEnd::Refused("the JWT token was refused".into()));
+                }
                 ("StreamElements", "event") => {
                     let id = d["_id"]
                         .as_str()
@@ -1203,10 +1229,24 @@ async fn keep(
             None
         })
         .await;
+        let was_up = up.replace(false);
+        let (failure, why, stop) = match end {
+            SocketEnd::Connect(why) => (crate::core::status::Failure::Connect, why, false),
+            SocketEnd::Refused(why) => (crate::core::status::Failure::Handshake, why, true),
+            SocketEnd::Closed(why) => (crate::core::status::Failure::Closed, why, false),
+        };
         let safe_why = redact_secrets(&why, secret.as_deref());
-        crate::warn(format!("{who}: {safe_why}; trying again in a minute"));
-        if up.replace(false) {
+        if stop {
+            crate::warn(format!("{who}: {safe_why}"));
+        } else {
+            crate::warn(format!("{who}: {safe_why}; trying again in a minute"));
+        }
+        crate::core::status::record_failure(status_key, failure);
+        if was_up {
             handle(&e, "disconnected", &Value::Null);
+        }
+        if stop {
+            return;
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
@@ -1229,110 +1269,125 @@ async fn dd_get(url: &str, etag: &str) -> (u16, String, Value) {
     }
 }
 
+struct DonorDriveState {
+    etag: String,
+    seen: SeenIds,
+    first: bool,
+    logged_404: bool,
+}
+
+impl DonorDriveState {
+    fn new() -> Self {
+        Self {
+            etag: String::new(),
+            seen: SeenIds::new(512),
+            first: true,
+            logged_404: false,
+        }
+    }
+}
+
+/// One DonorDrive poll step; returns how long to wait before the next poll.
+async fn donordrive_poll(e: &Rc<Engine>, base: &str, id: &str, api: &str, state: &mut DonorDriveState) -> Duration {
+    let (status, tag, mut profile) = dd_get(api, &state.etag).await;
+    if status != 404 {
+        state.logged_404 = false;
+    }
+    match status {
+        200 => {
+            if !profile.is_object() {
+                return Duration::from_secs(15);
+            }
+            let (list_status, _, list) = dd_get(&format!("{api}/donations?limit=20"), "").await;
+            if list_status != 200 || !list.is_array() {
+                // Don't advance etag or clear `first` if fetching donations failed, or the next poll would replay history.
+                return Duration::from_secs(15);
+            }
+            state.etag = tag;
+            let new: Vec<Value> = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| d.is_object() && state.seen.check_new(&text(&d["donationID"])))
+                .cloned()
+                .collect();
+            if let Some(obj) = profile.as_object_mut() {
+                obj.insert("donations".into(), list);
+            }
+            if !state.first {
+                handle_donordrive(e, "ProfileUpdated", &profile);
+                let has_incentive = new.iter().any(|d| !text(&d["incentiveID"]).trim().is_empty());
+                let incentives = if has_incentive {
+                    dd_get(&format!("{api}/incentives"), "").await.2
+                } else {
+                    Value::Null
+                };
+                // Oldest first.
+                for mut d in new.into_iter().rev() {
+                    let Some(obj) = d.as_object_mut() else {
+                        continue;
+                    };
+                    obj.insert("profile".into(), profile.clone());
+                    let inc =
+                        incentives.as_array().into_iter().flatten().find(|i| {
+                            i.is_object() && i["incentiveID"] == d["incentiveID"] && !i["incentiveID"].is_null()
+                        });
+                    handle_donordrive(e, "Donation", &d);
+                    if let Some(i) = inc {
+                        if let Some(obj) = d.as_object_mut() {
+                            obj.insert("incentive".into(), i.clone());
+                        }
+                        handle_donordrive(e, "Incentive", &d);
+                    }
+                }
+            } else {
+                crate::say(format!("DonorDrive: watching {}", text(&profile["displayName"])));
+            }
+            state.first = false;
+            Duration::from_secs(15)
+        }
+        304 => Duration::from_secs(15),
+        404 => {
+            if !state.logged_404 {
+                crate::error(format!("DonorDrive: no participant {id} at {base}"));
+                state.logged_404 = true;
+            }
+            Duration::from_secs(15)
+        }
+        429 => Duration::from_secs(60),
+        _ => Duration::from_secs(15),
+    }
+}
+
 /// Poll a DonorDrive participant every 15 s (what DonorDrive asks for), asking only whether it
 /// changed; on a change, its new donations.
 async fn donordrive(e: Rc<Engine>, base: String, id: String) {
     let api = format!("{}/api/participants/{id}", base.trim_end_matches('/'));
-    let (mut etag, mut seen, mut first, mut logged_404) = (String::new(), SeenIds::new(512), true, false);
+    let mut state = DonorDriveState::new();
     loop {
-        let (status, tag, mut profile) = dd_get(&api, &etag).await;
-        if status != 404 {
-            logged_404 = false;
-        }
-        match status {
-            200 => {
-                let (list_status, _, list) = dd_get(&format!("{api}/donations?limit=20"), "").await;
-                if list_status != 200 {
-                    // Don't advance etag or clear `first` if fetching donations failed, or the next poll would replay history.
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                    continue;
-                }
-                etag = tag;
-                let new: Vec<Value> = list
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|d| seen.check_new(&text(&d["donationID"])))
-                    .cloned()
-                    .collect();
-                profile["donations"] = list;
-                if !first {
-                    handle_donordrive(&e, "ProfileUpdated", &profile);
-                    let has_incentive = new.iter().any(|d| !text(&d["incentiveID"]).trim().is_empty());
-                    let incentives = if has_incentive {
-                        dd_get(&format!("{api}/incentives"), "").await.2
-                    } else {
-                        Value::Null
-                    };
-                    // Oldest first.
-                    for mut d in new.into_iter().rev() {
-                        d["profile"] = profile.clone();
-                        let inc = incentives
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|i| i["incentiveID"] == d["incentiveID"] && !i["incentiveID"].is_null());
-                        handle_donordrive(&e, "Donation", &d);
-                        if let Some(i) = inc {
-                            d["incentive"] = i.clone();
-                            handle_donordrive(&e, "Incentive", &d);
-                        }
-                    }
-                } else {
-                    crate::say(format!("DonorDrive: watching {}", text(&profile["displayName"])));
-                }
-                first = false;
-            }
-            304 => {}
-            404 => {
-                if !logged_404 {
-                    crate::error(format!("DonorDrive: no participant {id} at {base}"));
-                    logged_404 = true;
-                }
-            }
-            429 => tokio::time::sleep(Duration::from_secs(45)).await,
-            _ => {}
-        }
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        let wait = donordrive_poll(&e, &base, &id, &api, &mut state).await;
+        tokio::time::sleep(wait).await;
     }
 }
 
 impl Engine {
-    /// Start, restart or stop the donation connections to match the settings.
-    /// Connect the donation services again now (the window's Retry).
-    pub fn donations_retry(self: &Rc<Self>) {
-        self.donations.borrow_mut().cfg = None;
-        self.donations_sync();
-    }
-
-    pub fn donations_sync(self: &Rc<Self>) {
-        let cfg = self.config().donations.clone();
-        let mut live = self.donations.borrow_mut();
-        if live.cfg.as_ref() == Some(&cfg) {
-            return;
+    /// Start, restart or stop one donation provider (StreamElements, Streamlabs, or DonorDrive).
+    fn sync_streamelements(self: &Rc<Self>, live: &mut Live, token: &str, force: bool) -> bool {
+        let se = token.trim();
+        if !force && live.se_token.as_deref() == Some(se) {
+            return false;
         }
-        live.tasks.clear();
-        for (up, who) in [
-            (&live.streamelements, "streamelements"),
-            (&live.streamlabs, "streamlabs"),
-        ] {
-            if up.replace(false) {
-                let handle = if who == "streamlabs" {
-                    handle_streamlabs
-                } else {
-                    handle_streamelements
-                };
-                handle(self, "disconnected", &Value::Null);
-            }
+        live.se_task = None;
+        crate::core::status::clear_failure("streamelements");
+        let changed = live.streamelements.replace(false);
+        if changed {
+            handle_streamelements(self, "disconnected", &Value::Null);
         }
-        use crate::emote_events::Abort;
-        use tokio::task::spawn_local;
-        let se = cfg.streamelements_token.trim();
         if !se.is_empty() {
             let hello = json!(["authenticate", {"method": "jwt", "token": se}]);
             let (up, url) = (live.streamelements.clone(), SE_URL.to_string());
             let hello = Some(format!("42{hello}"));
-            live.tasks.push(Abort(spawn_local(keep(
+            live.se_task = Some(crate::emote_events::Abort(tokio::task::spawn_local(keep(
                 self.clone(),
                 "StreamElements",
                 url,
@@ -1342,14 +1397,28 @@ impl Engine {
                 handle_streamelements,
             ))));
         }
-        let sl = cfg.streamlabs_token.trim();
+        live.se_token = Some(se.to_owned());
+        changed
+    }
+
+    fn sync_streamlabs(self: &Rc<Self>, live: &mut Live, token: &str, force: bool) -> bool {
+        let sl = token.trim();
+        if !force && live.sl_token.as_deref() == Some(sl) {
+            return false;
+        }
+        live.sl_task = None;
+        crate::core::status::clear_failure("streamlabs");
+        let changed = live.streamlabs.replace(false);
+        if changed {
+            handle_streamlabs(self, "disconnected", &Value::Null);
+        }
         if !sl.is_empty() {
             let url = format!(
                 "wss://sockets.streamlabs.com/socket.io/?token={}&EIO=3&transport=websocket",
                 crate::commands::url_encode(sl)
             );
             let up = live.streamlabs.clone();
-            live.tasks.push(Abort(spawn_local(keep(
+            live.sl_task = Some(crate::emote_events::Abort(tokio::task::spawn_local(keep(
                 self.clone(),
                 "Streamlabs",
                 url,
@@ -1359,17 +1428,89 @@ impl Engine {
                 handle_streamlabs,
             ))));
         }
-        let (base, id) = (cfg.donordrive_instance.trim(), cfg.donordrive_participant_id.trim());
-        if !base.is_empty() && !id.is_empty() {
-            let base = if base.contains("://") {
-                base.to_string()
-            } else {
-                format!("https://{base}")
-            };
-            live.tasks
-                .push(Abort(spawn_local(donordrive(self.clone(), base, id.into()))));
+        live.sl_token = Some(sl.to_owned());
+        changed
+    }
+
+    fn sync_donordrive(self: &Rc<Self>, live: &mut Live, base: &str, id: &str, force: bool) {
+        let key = (base.trim().to_owned(), id.trim().to_owned());
+        if !force && live.dd_cfg.as_ref() == Some(&key) {
+            return;
         }
-        live.cfg = Some(cfg);
+        live.dd_task = None;
+        if !key.0.is_empty() && !key.1.is_empty() {
+            let url = if key.0.contains("://") {
+                key.0.clone()
+            } else {
+                format!("https://{}", key.0)
+            };
+            live.dd_task = Some(crate::emote_events::Abort(tokio::task::spawn_local(donordrive(
+                self.clone(),
+                url,
+                key.1.clone(),
+            ))));
+        }
+        live.dd_cfg = Some(key);
+    }
+
+    /// Reconnect one donation provider without disturbing sibling providers.
+    pub fn donations_retry_one(self: &Rc<Self>, provider: &str) {
+        let cfg = self.config().donations.clone();
+        let mut live = self.donations.borrow_mut();
+        let changed = match provider {
+            "streamelements" => self.sync_streamelements(&mut live, &cfg.streamelements_token, true),
+            "streamlabs" => self.sync_streamlabs(&mut live, &cfg.streamlabs_token, true),
+            "donordrive" => {
+                self.sync_donordrive(
+                    &mut live,
+                    &cfg.donordrive_instance,
+                    &cfg.donordrive_participant_id,
+                    true,
+                );
+                false
+            }
+            _ => false,
+        };
+        drop(live);
+        if changed {
+            crate::host::changed();
+        }
+    }
+
+    /// Connect all donation services again now.
+    pub fn donations_retry(self: &Rc<Self>) {
+        let cfg = self.config().donations.clone();
+        let mut live = self.donations.borrow_mut();
+        let changed = self.sync_streamelements(&mut live, &cfg.streamelements_token, true)
+            | self.sync_streamlabs(&mut live, &cfg.streamlabs_token, true);
+        self.sync_donordrive(
+            &mut live,
+            &cfg.donordrive_instance,
+            &cfg.donordrive_participant_id,
+            true,
+        );
+        drop(live);
+        if changed {
+            crate::host::changed();
+        }
+    }
+
+    /// Start, restart or stop the donation connections to match the settings.
+    pub fn donations_sync(self: &Rc<Self>) {
+        let cfg = self.config().donations.clone();
+        let mut live = self.donations.borrow_mut();
+        let changed = self.sync_streamelements(&mut live, &cfg.streamelements_token, false)
+            | self.sync_streamlabs(&mut live, &cfg.streamlabs_token, false);
+        self.sync_donordrive(
+            &mut live,
+            &cfg.donordrive_instance,
+            &cfg.donordrive_participant_id,
+            false,
+        );
+        drop(live);
+        if changed {
+            crate::host::changed();
+        }
     }
 }
 
@@ -1920,5 +2061,301 @@ mod tests {
         assert_eq!(out.iter().filter(|x| *x == "T Ana 5.5").count(), 1, "{out:?}");
         assert_eq!(out.iter().filter(|x| *x == "T SL Bo 12.5").count(), 1, "{out:?}");
         assert!(!out.iter().any(|x| x.contains("Ghost") || x.contains("Sub")), "{out:?}");
+    }
+
+    #[test]
+    fn refused_donation_tokens_record_failure_and_stop_retrying() {
+        use crate::engine::tests::{action, engine, log, run};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut down = action("sl_down", "sl_down", json!([log("T SL_DOWN")]));
+        down["triggers"] = json!([{"id": "t", "type": T_SL_DISCONNECTED, "enabled": true}]);
+        let e = engine(json!({"actions": [down]}));
+
+        let out = run(async move {
+            // 1. StreamElements unauthorized: records Handshake failure and returns without looping.
+            let se_accepts = Arc::new(AtomicUsize::new(0));
+            let se_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let se_url = format!(
+                "ws://{}/socket.io/?EIO=3&transport=websocket",
+                se_listener.local_addr().unwrap()
+            );
+            let se_count = se_accepts.clone();
+            let se_srv = tokio::spawn(async move {
+                if let Ok((s, _)) = se_listener.accept().await {
+                    se_count.fetch_add(1, Ordering::Relaxed);
+                    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                    ws.send(Message::Text(
+                        r#"0{"sid":"x","pingInterval":25000,"pingTimeout":60000}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text("40".into())).await.unwrap();
+                    let _ = ws.next().await; // authenticate hello
+                    ws.send(Message::Text(r#"42["unauthorized",{"message":"jwt invalid"}]"#.into()))
+                        .await
+                        .unwrap();
+                }
+            });
+            crate::core::status::clear_failure("streamelements");
+            let se_up = Rc::new(Cell::new(false));
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                keep(
+                    e.clone(),
+                    "StreamElements",
+                    se_url,
+                    Some("bad-jwt".into()),
+                    Some(r#"42["authenticate",{"method":"jwt","token":"bad-jwt"}]"#.into()),
+                    se_up.clone(),
+                    handle_streamelements,
+                ),
+            )
+            .await
+            .expect("refused StreamElements token must stop retrying");
+            se_srv.await.unwrap();
+            assert!(!se_up.get());
+            assert_eq!(se_accepts.load(Ordering::Relaxed), 1);
+            let se_fail = crate::core::status::failure("streamelements").expect("streamelements failure recorded");
+            assert_eq!(se_fail["reason"], crate::i18n::tr("conns.failure.handshake"));
+
+            // 2. Streamlabs 44 refusal: records Handshake failure and returns without looping.
+            let sl_accepts = Arc::new(AtomicUsize::new(0));
+            let sl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sl_url = format!(
+                "ws://{}/socket.io/?EIO=3&transport=websocket",
+                sl_listener.local_addr().unwrap()
+            );
+            let sl_count = sl_accepts.clone();
+            let sl_srv = tokio::spawn(async move {
+                if let Ok((s, _)) = sl_listener.accept().await {
+                    sl_count.fetch_add(1, Ordering::Relaxed);
+                    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                    ws.send(Message::Text(
+                        r#"0{"sid":"x","pingInterval":25000,"pingTimeout":60000}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(r#"44"Invalid token""#.into())).await.unwrap();
+                }
+            });
+            crate::core::status::clear_failure("streamlabs");
+            let sl_up = Rc::new(Cell::new(false));
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                keep(
+                    e.clone(),
+                    "Streamlabs",
+                    sl_url,
+                    Some("bad-sl".into()),
+                    None,
+                    sl_up.clone(),
+                    handle_streamlabs,
+                ),
+            )
+            .await
+            .expect("refused Streamlabs token must stop retrying");
+            sl_srv.await.unwrap();
+            assert!(!sl_up.get());
+            assert_eq!(sl_accepts.load(Ordering::Relaxed), 1);
+            let sl_fail = crate::core::status::failure("streamlabs").expect("streamlabs failure recorded");
+            assert_eq!(sl_fail["reason"], crate::i18n::tr("conns.failure.handshake"));
+
+            // 3. Successful connect clears prior failure, and unexpected close records Closed failure.
+            let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+            let sl2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sl2_url = format!(
+                "ws://{}/socket.io/?EIO=3&transport=websocket",
+                sl2_listener.local_addr().unwrap()
+            );
+            let sl2_srv = tokio::spawn(async move {
+                let (s, _) = sl2_listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                ws.send(Message::Text(
+                    r#"0{"sid":"x","pingInterval":25000,"pingTimeout":60000}"#.into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text("40".into())).await.unwrap();
+                let _ = close_rx.await;
+                let _ = ws.send(Message::Close(None)).await;
+            });
+            let sl2_up = Rc::new(Cell::new(false));
+            let changes = crate::host::CHANGES.get();
+            let task = crate::emote_events::Abort(tokio::task::spawn_local(keep(
+                e.clone(),
+                "Streamlabs",
+                sl2_url,
+                None,
+                None,
+                sl2_up.clone(),
+                handle_streamlabs,
+            )));
+            for _ in 0..50 {
+                if sl2_up.get() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(sl2_up.get(), "Streamlabs connected");
+            // The old failure went and the window was told the connection is up.
+            assert!(crate::host::CHANGES.get() >= changes + 2);
+            assert!(
+                crate::core::status::failure("streamlabs").is_none(),
+                "connecting clears prior failure"
+            );
+            let _ = close_tx.send(());
+            for _ in 0..50 {
+                if !sl2_up.get() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!sl2_up.get());
+            let closed = crate::core::status::failure("streamlabs").expect("close failure recorded");
+            assert_eq!(closed["reason"], crate::i18n::tr("conns.failure.closed"));
+            drop(task);
+            sl2_srv.await.unwrap();
+
+            // 4. donations_retry clears stale failures even when config is unchanged.
+            e.donations_sync();
+            crate::core::status::record_failure("streamelements", crate::core::status::Failure::Handshake);
+            crate::core::status::record_failure("streamlabs", crate::core::status::Failure::Handshake);
+            e.donations_retry();
+            assert!(crate::core::status::failure("streamelements").is_none());
+            assert!(crate::core::status::failure("streamlabs").is_none());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        assert!(out.iter().any(|x| x == "T SL_DOWN"), "{out:?}");
+    }
+
+    #[test]
+    fn donordrive_poll_skips_non_object_payloads_without_panicking() {
+        use crate::engine::tests::{action, engine, log, run};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prof = action("dd_p", "dd_p", json!([log("T P %name% %raised%")]));
+        prof["triggers"] = json!([{"id": "t1", "type": T_DONORDRIVE_PROFILE_UPDATED, "enabled": true}]);
+        let mut don = action("dd_d", "dd_d", json!([log("T D %donorName% %donorAmount%")]));
+        don["triggers"] = json!([{"id": "t2", "type": T_DONORDRIVE_DONATION, "enabled": true}]);
+        let e = engine(json!({"actions": [prof, don]}));
+
+        let out = run(async move {
+            let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+                // Non-object profiles: array, number, string (must not panic or advance state).
+                ("[]", ""),
+                ("42", ""),
+                (r#""oops""#, ""),
+                // Valid profile object + non-array donations list (must not panic or clear `first`).
+                (r#"{"displayName":"Jane","sumDonations":10}"#, r#""v1""#),
+                (r#""not-an-array""#, ""),
+                // Valid initial poll with mixed non-object donation items.
+                (r#"{"displayName":"Jane","sumDonations":10}"#, r#""v1""#),
+                (
+                    r#"[1,"bad",null,{"donationID":"d1","amount":10,"displayName":"Init"}]"#,
+                    "",
+                ),
+                // Follow-up poll with mixed non-object items and one new donation object.
+                (r#"{"displayName":"Jane","sumDonations":25}"#, r#""v2""#),
+                (
+                    r#"[99,"bad",{"donationID":"d2","amount":15,"displayName":"Sam"},{"donationID":"d1","amount":10,"displayName":"Init"}]"#,
+                    "",
+                ),
+            ])));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let q = responses.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let next = q.lock().unwrap().pop_front();
+                    let Some((body, etag)) = next else { break };
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let etag_hdr = if etag.is_empty() {
+                        String::new()
+                    } else {
+                        format!("ETag: {etag}\r\n")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{etag_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            });
+
+            let api = format!("{base}/api/participants/123");
+            let mut state = DonorDriveState::new();
+            // 3 non-object profiles + 1 non-array donations list: none advance `first` or `etag`.
+            for _ in 0..4 {
+                donordrive_poll(&e, &base, "123", &api, &mut state).await;
+                assert!(state.first);
+                assert!(state.etag.is_empty());
+            }
+            // Initial valid poll (skips non-object items in donations array).
+            donordrive_poll(&e, &base, "123", &api, &mut state).await;
+            assert!(!state.first);
+            assert_eq!(state.etag, r#""v1""#);
+
+            // Second valid poll (fires ProfileUpdated and Donation for Sam, skips non-object items).
+            donordrive_poll(&e, &base, "123", &api, &mut state).await;
+            assert_eq!(state.etag, r#""v2""#);
+            srv.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        assert!(out.iter().any(|x| x == "T P Jane 25"), "{out:?}");
+        assert!(out.iter().any(|x| x == "T D Sam 15"), "{out:?}");
+        assert!(
+            !out.iter().any(|x| x.contains("Init")),
+            "initial donation must not replay: {out:?}"
+        );
+    }
+
+    #[test]
+    fn retrying_one_donation_provider_preserves_sibling_tasks_and_state() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            // Seed synthetic running tasks for all three providers without touching the network.
+            let spawn_idle = || crate::emote_events::Abort(tokio::task::spawn_local(std::future::pending::<()>()));
+            let (sl_id, dd_id) = {
+                let mut live = engine.donations.borrow_mut();
+                live.se_token = Some(String::new());
+                live.sl_token = Some("sl-tok".into());
+                live.dd_cfg = Some(("https://example.invalid".into(), "42".into()));
+                live.se_task = Some(spawn_idle());
+                live.sl_task = Some(spawn_idle());
+                live.dd_task = Some(spawn_idle());
+                live.streamlabs.set(true);
+                (
+                    live.sl_task.as_ref().unwrap().0.id(),
+                    live.dd_task.as_ref().unwrap().0.id(),
+                )
+            };
+            crate::core::status::record_failure("streamelements", crate::core::status::Failure::Handshake);
+            crate::core::status::record_failure("streamlabs", crate::core::status::Failure::Closed);
+
+            // Retry only StreamElements: its failure clears and its task is replaced/dropped,
+            // while Streamlabs (task, live flag, failure) and DonorDrive stay untouched.
+            engine.donations_retry_one("streamelements");
+            assert!(crate::core::status::failure("streamelements").is_none());
+            assert!(crate::core::status::failure("streamlabs").is_some());
+            {
+                let live = engine.donations.borrow();
+                assert!(live.se_task.is_none());
+                assert!(live.streamlabs.get());
+                assert_eq!(live.sl_task.as_ref().unwrap().0.id(), sl_id);
+                assert!(!live.sl_task.as_ref().unwrap().0.is_finished());
+                assert_eq!(live.dd_task.as_ref().unwrap().0.id(), dd_id);
+                assert!(!live.dd_task.as_ref().unwrap().0.is_finished());
+            }
+            crate::core::status::clear_failure("streamlabs");
+        });
     }
 }

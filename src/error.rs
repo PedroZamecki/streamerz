@@ -368,12 +368,57 @@ impl StreamerzError {
     }
 
     pub fn not_found(description: impl Into<String>) -> Self {
-        Self::new(
-            "not_found",
-            tr("error.not_found.title"),
-            description,
-            tr("error.not_found.recommendation"),
-        )
+        let description = description.into();
+        let advice = tr(not_found_advice(&description));
+        Self::new("not_found", tr("error.not_found.title"), description, advice)
+    }
+
+    /// Messages whose words would mislead the guesses in `from_message`: a missing set-up step or a
+    /// missing item that reads like a network or unexpected failure.
+    fn known(clean: &str, lower: &str) -> Option<Self> {
+        if not_found_advice(clean) != NOT_FOUND_ADVICE
+            || ["no obs_connection ", "no slobs_connection ", "no overlay named "]
+                .iter()
+                .any(|start| lower.starts_with(start))
+        {
+            return Some(Self::not_found(clean));
+        }
+        if lower.contains("no obs connection is set up")
+            || lower == "no configured obs connection"
+            || clean == tr("overlays.obs.none")
+        {
+            return Some(Self::new(
+                "obs.not_set_up",
+                tr("error.obs_setup.title"),
+                clean,
+                tr("error.obs_setup.recommendation"),
+            ));
+        }
+        if clean == tr("overlays.test.closed") {
+            return Some(Self::new(
+                "overlay.closed",
+                tr("error.overlay_closed.title"),
+                clean,
+                tr("error.overlay_closed.recommendation"),
+            ));
+        }
+        if clean == tr("overlays.server_off") {
+            return Some(
+                Self::new(
+                    "server.http.off",
+                    tr("error.http_off.title"),
+                    clean,
+                    tr("error.http_off.recommendation"),
+                )
+                .with_action(ErrorAction {
+                    id: "open-servers".into(),
+                    kind: "navigate".into(),
+                    target: "Servers".into(),
+                    label: tr("error.action.open_servers").into(),
+                }),
+            );
+        }
+        None
     }
 
     pub fn network(description: impl Into<String>) -> Self {
@@ -430,6 +475,9 @@ impl StreamerzError {
         }
         let clean = redact(trimmed);
         let lower = clean.to_ascii_lowercase();
+        if let Some(known) = Self::known(&clean, &lower) {
+            return known;
+        }
         if lower.contains("authentication") || lower.contains("unauthorized") || lower.contains("forbidden") {
             return Self::auth_required(clean);
         }
@@ -579,6 +627,23 @@ impl StreamerzError {
             lines.push(format!("- {rec}"));
         }
         lines.join("\n")
+    }
+}
+
+const NOT_FOUND_ADVICE: &str = "error.not_found.recommendation";
+
+/// The advice for a "not found" message: where to list what exists.
+fn not_found_advice(description: &str) -> &'static str {
+    let lower = description.trim().to_ascii_lowercase();
+    if lower == "action not found"
+        || lower.starts_with("no action ")
+        || (lower.starts_with("the action '") && lower.ends_with("' was not found"))
+    {
+        "error.not_found.action_recommendation"
+    } else if lower.starts_with("no trigger ") {
+        "error.not_found.trigger_recommendation"
+    } else {
+        NOT_FOUND_ADVICE
     }
 }
 
@@ -749,6 +814,74 @@ mod tests {
         assert_eq!(wire["error"], unknown.description);
         let parsed = StreamerzError::from_response(&wire).expect("parsed");
         assert_eq!(parsed, unknown);
+    }
+
+    fn advised(message: &str, code: &str, advice: &'static str) {
+        let err = StreamerzError::from_message(message);
+        assert_eq!(
+            (err.code.as_str(), err.recommendation.as_str()),
+            (code, tr(advice)),
+            "{message}"
+        );
+        assert_ne!(tr(advice), advice, "{advice} has no words in the catalog");
+        assert_eq!(err.description, message);
+    }
+
+    #[test]
+    fn a_missing_obs_connection_says_to_add_one() {
+        for message in [
+            "No OBS connection is set up",
+            "No configured OBS connection",
+            tr("overlays.obs.none"),
+        ] {
+            advised(message, "obs.not_set_up", "error.obs_setup.recommendation");
+        }
+        assert!(tr("error.obs_setup.recommendation").contains("obs_connection"));
+        assert_eq!(StreamerzError::from_message("OBS isn't connected").code, "network");
+    }
+
+    #[test]
+    fn a_closed_overlay_and_an_off_http_server_say_what_to_open() {
+        advised(
+            tr("overlays.test.closed"),
+            "overlay.closed",
+            "error.overlay_closed.recommendation",
+        );
+        advised(
+            tr("overlays.server_off"),
+            "server.http.off",
+            "error.http_off.recommendation",
+        );
+        assert!(tr("error.http_off.recommendation").contains("server_http"));
+    }
+
+    #[test]
+    fn not_found_errors_point_to_what_lists_the_items() {
+        for message in [
+            "The action 'Nope' was not found",
+            "The action 'Test connection' was not found",
+            "action not found",
+        ] {
+            advised(message, "not_found", "error.not_found.action_recommendation");
+        }
+        assert!(tr("error.not_found.action_recommendation").contains("list_actions"));
+        advised(
+            "no trigger TwitchFollows",
+            "not_found",
+            "error.not_found.trigger_recommendation",
+        );
+        assert!(tr("error.not_found.trigger_recommendation").contains("list_triggers"));
+        for message in [
+            "no obs_connection abc",
+            "no overlay named Connection lost",
+            "group not found",
+        ] {
+            advised(message, "not_found", "error.not_found.recommendation");
+        }
+        assert_eq!(
+            StreamerzError::not_found("action not found").recommendation,
+            tr("error.not_found.action_recommendation")
+        );
     }
 
     #[test]

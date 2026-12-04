@@ -200,6 +200,47 @@ pub struct SpotifyConfig {
     pub token: Token,
 }
 
+/// Snapshot of Spotify's configured credentials, Web API readiness, and local playback state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    /// Whether the Spotify Web API integration is enabled.
+    pub enabled: bool,
+    /// Whether a usable login is saved (a non-stale access token, or a refresh token with a client ID).
+    pub signed_in: bool,
+    /// Whether Web API calls can run right now (`enabled && signed_in`).
+    pub api_ready: bool,
+    /// Whether saved credentials exist but are expired or missing the client ID needed to refresh.
+    pub expired: bool,
+    /// Whether local media-session monitoring is enabled.
+    pub local_monitor: bool,
+}
+
+/// Classify Spotify's saved credentials, Web API readiness, and local monitor flag from one rule.
+pub fn state(config: &SpotifyConfig) -> State {
+    let has_access = !config.token.access_token.is_empty();
+    let has_refresh = !config.token.refresh_token.is_empty();
+    let fresh_access = has_access && !crate::oauth::stale(config.token.expires_at);
+    let can_refresh = has_refresh && !config.client_id.trim().is_empty();
+    let signed_in = fresh_access || can_refresh;
+    let expired = !signed_in && (has_access || has_refresh);
+    State {
+        enabled: config.enabled,
+        signed_in,
+        api_ready: config.enabled && signed_in,
+        expired,
+        local_monitor: config.local_monitor,
+    }
+}
+
+/// Which source `MusicPort::current` queried for `config` ("api" or "local").
+pub fn current_source(config: &SpotifyConfig, track: Option<&Track>) -> &'static str {
+    if !config.enabled || track.is_some_and(|t| t.uri.is_empty()) {
+        "local"
+    } else {
+        "api"
+    }
+}
+
 /// Obtain a usable saved token, refreshing it only on demand.
 pub async fn saved_token(engine: &std::rc::Rc<crate::engine::Engine>) -> Result<String, String> {
     saved_token_at(engine, TOKEN).await
@@ -209,13 +250,14 @@ async fn saved_token_at(engine: &std::rc::Rc<crate::engine::Engine>, token_url: 
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH.lock().await;
     let config = engine.config().spotify.clone();
-    if !config.enabled {
+    let status = state(&config);
+    if !status.enabled {
         return Err("Spotify is disabled".into());
     }
-    if config.token.access_token.is_empty() {
+    if !status.api_ready {
         return Err("Spotify login is required".into());
     }
-    if !crate::oauth::stale(config.token.expires_at) {
+    if !config.token.access_token.is_empty() && !crate::oauth::stale(config.token.expires_at) {
         return Ok(config.token.access_token);
     }
     let token = match refresh_at(token_url, &config.client_id, &config.token).await {
@@ -1956,5 +1998,108 @@ mod tests {
                 })
                 .await
         });
+    }
+
+    #[test]
+    fn state_distinguishes_credentials_api_readiness_expiry_and_local_playback() {
+        let future = crate::fmt::now_secs() + 3600;
+        let empty = SpotifyConfig::default();
+        assert_eq!(
+            state(&empty),
+            State {
+                enabled: false,
+                signed_in: false,
+                api_ready: false,
+                expired: false,
+                local_monitor: false,
+            }
+        );
+
+        // Disabled with a fresh access token: signed in, but API is not ready; local lookup still reports "local".
+        let disabled_signed = SpotifyConfig {
+            enabled: false,
+            local_monitor: true,
+            client_id: "cid".into(),
+            token: Token {
+                access_token: "acc".into(),
+                refresh_token: String::new(),
+                expires_at: future,
+            },
+        };
+        assert_eq!(
+            state(&disabled_signed),
+            State {
+                enabled: false,
+                signed_in: true,
+                api_ready: false,
+                expired: false,
+                local_monitor: true,
+            }
+        );
+        assert_eq!(current_source(&disabled_signed, None), "local");
+
+        // Enabled with access-only (fresh vs expired).
+        let access_fresh = SpotifyConfig {
+            enabled: true,
+            token: Token {
+                access_token: "acc".into(),
+                refresh_token: String::new(),
+                expires_at: future,
+            },
+            ..Default::default()
+        };
+        assert!(state(&access_fresh).signed_in);
+        assert!(state(&access_fresh).api_ready);
+        assert!(!state(&access_fresh).expired);
+        assert_eq!(current_source(&access_fresh, None), "api");
+
+        let access_expired = SpotifyConfig {
+            enabled: true,
+            token: Token {
+                access_token: "acc".into(),
+                refresh_token: String::new(),
+                expires_at: 1,
+            },
+            ..Default::default()
+        };
+        assert!(!state(&access_expired).signed_in);
+        assert!(!state(&access_expired).api_ready);
+        assert!(state(&access_expired).expired);
+
+        // Refresh-only needs client_id to refresh on demand.
+        let refresh_only_ready = SpotifyConfig {
+            enabled: true,
+            client_id: "cid".into(),
+            token: Token {
+                access_token: String::new(),
+                refresh_token: "ref".into(),
+                expires_at: 0,
+            },
+            ..Default::default()
+        };
+        assert!(state(&refresh_only_ready).signed_in);
+        assert!(state(&refresh_only_ready).api_ready);
+        assert!(!state(&refresh_only_ready).expired);
+
+        let refresh_no_client = SpotifyConfig {
+            client_id: String::new(),
+            ..refresh_only_ready
+        };
+        assert!(!state(&refresh_no_client).signed_in);
+        assert!(!state(&refresh_no_client).api_ready);
+        assert!(state(&refresh_no_client).expired);
+
+        // Local track always reports "local" even if API is enabled.
+        let local_track = Track {
+            uri: String::new(),
+            name: "Song".into(),
+            artists: vec!["Artist".into()],
+            playing: true,
+            duration_ms: 1000,
+            explicit: false,
+            popularity: 0,
+            restricted: false,
+        };
+        assert_eq!(current_source(&access_fresh, Some(&local_track)), "local");
     }
 }

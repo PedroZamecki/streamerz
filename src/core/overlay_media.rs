@@ -280,7 +280,15 @@ fn free_name(meta: &groups::Meta, wanted: &str) -> Result<String, String> {
 }
 
 /// Add (a file of this computer), Rename (the settings that name it follow) and Replace.
-pub fn edit(engine: &Rc<Engine>, group: &str, form: &str, file: &str, value: &str) -> Result<Value, String> {
+/// A `preview` checks the change the same way and keeps nothing.
+pub fn edit(
+    engine: &Rc<Engine>,
+    group: &str,
+    form: &str,
+    file: &str,
+    value: &str,
+    preview: bool,
+) -> Result<Value, String> {
     let mut meta = groups::meta(&engine.config(), group);
     let mut renamed: Option<(String, String)> = None;
     match form {
@@ -314,6 +322,9 @@ pub fn edit(engine: &Rc<Engine>, group: &str, form: &str, file: &str, value: &st
             meta.files[at] = read_in(&meta, &path.display().to_string(), Some(wanted))?;
             renamed = Some((file.to_owned(), wanted.to_owned()));
         }
+    }
+    if preview {
+        return Ok(json!({"item": {"value": value}, "json": "{}"}));
     }
     let mut result = Ok(());
     engine.change(|c| {

@@ -275,10 +275,18 @@ fn delete_in(root: &Path, b: &Backup) -> Result<(), String> {
     std::fs::remove_dir_all(&b.dir).map_err(|e| format!("{}: {e}", b.dir.display()))
 }
 
-/// Puts `b`'s files back, after backing up the ones there now. Streamerz must restart after it (what it
-/// holds in memory would be saved over them).
-pub fn restore(b: &Backup) -> Result<(), String> {
-    restore_in(&root(), &b.dir, &files(), crate::brand::VERSION, now())
+/// Flush current state before copying it into a backup. Older queued writes must finish first.
+pub fn flush_current(engine: &crate::engine::Engine) -> std::io::Result<()> {
+    crate::wait_for_saves();
+    crate::save(&engine.config())?;
+    engine.flush_community()
+}
+
+/// Puts `b`'s files back after backing up the current state. The caller must restart without saving.
+pub fn restore(b: &Backup, engine: &crate::engine::Engine) -> Result<(), String> {
+    restore_in(&root(), &b.dir, &files(), crate::brand::VERSION, now(), || {
+        flush_current(engine).map_err(|error| crate::i18n::trf("backups.save_failed", &[("error", &error.to_string())]))
+    })
 }
 
 fn read_backup_files(from: &Path, to: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
@@ -302,9 +310,17 @@ fn read_backup_files(from: &Path, to: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8
     Ok(loaded)
 }
 
-fn restore_in(root: &Path, from: &Path, to: &[PathBuf], version: &str, made: i64) -> Result<(), String> {
+fn restore_in(
+    root: &Path,
+    from: &Path,
+    to: &[PathBuf],
+    version: &str,
+    made: i64,
+    flush: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     // Read and verify the backup before touching live files or making the pre-restore backup.
     let loaded = read_backup_files(from, to)?;
+    flush()?;
     make_in_keeping(root, to, Kind::Restore, version, "", made, Some(from))?;
     apply_restored_files(&loaded)
 }
@@ -536,7 +552,7 @@ mod tests {
         std::fs::write(&cfg, "{\"v\":99}").unwrap();
         std::fs::write(&com, "{\"c\":99}").unwrap();
         // Restoring the 10th oldest automatic backup must not prune it before reading.
-        restore_in(&root, &oldest.dir, &files, "1.1.0", 500).unwrap();
+        restore_in(&root, &oldest.dir, &files, "1.1.0", 500, || Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"v\":0}");
         assert_eq!(std::fs::read_to_string(&com).unwrap(), "{\"c\":0}");
 
@@ -546,7 +562,10 @@ mod tests {
         std::fs::write(&cfg, "{\"v\":42}").unwrap();
         std::fs::write(&com, "{\"c\":42}").unwrap();
         let count_before = list_in(&root).len();
-        assert!(restore_in(&root, &corrupt.dir, &files, "1.1.0", 700).is_err());
+        assert!(restore_in(&root, &corrupt.dir, &files, "1.1.0", 700, || {
+            panic!("do not flush current state before validating the backup")
+        })
+        .is_err());
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"v\":42}");
         assert_eq!(std::fs::read_to_string(&com).unwrap(), "{\"c\":42}");
         assert_eq!(list_in(&root).len(), count_before);
@@ -554,8 +573,63 @@ mod tests {
         // An empty backup directory fails restore instead of silently succeeding.
         let empty = root.join("empty-backup");
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(restore_in(&root, &empty, &files, "1.1.0", 800).is_err());
+        assert!(restore_in(&root, &empty, &files, "1.1.0", 800, || Ok(())).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn restored_settings_and_community_survive_process_shutdown() {
+        const CHILD: &str = "STREAMERZ_TEST_RESTORE_SHUTDOWN";
+        const RESTORED_SETTINGS: &[u8] = br#"{"start_hidden":true}"#;
+        const RESTORED_COMMUNITY: &[u8] = br#"{"users":[],"credits":{}}"#;
+        if std::env::var_os(CHILD).is_some() {
+            let [cfg, community] = files();
+            std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+            std::fs::write(&cfg, RESTORED_SETTINGS).unwrap();
+            std::fs::write(&community, RESTORED_COMMUNITY).unwrap();
+            let backup = make(Kind::Manual, "1.0.0", "").unwrap();
+
+            crate::save_later(&crate::Config::default());
+            let current = crate::Config {
+                start_hidden: false,
+                ..Default::default()
+            };
+            let engine =
+                crate::engine::Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(current).0), |config| {
+                    crate::save(config).unwrap()
+                });
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            crate::engine::set_current(&engine, sender);
+            restore(&backup, &engine).unwrap();
+            crate::crash::quit_after_restore();
+        }
+
+        // The worker uses config_path's isolated test directory and exits through real shutdown.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backup::tests::restored_settings_and_community_survive_process_shutdown",
+            ])
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("streamerz-test-{}", child.id()));
+        let result = child.wait().unwrap();
+        let settings = std::fs::read(root.join("streamerz.json"));
+        let community = std::fs::read(root.join("community.json"));
+        let before_restore = list_in(&root.join("backups"))
+            .into_iter()
+            .find(|backup| backup.info.kind == Kind::Restore)
+            .map(|backup| {
+                let cfg = std::fs::read(backup.dir.join("streamerz.json.gz")).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&gunzip(&cfg).unwrap()).unwrap();
+                json["start_hidden"].clone()
+            });
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.success());
+        assert_eq!(settings.unwrap(), RESTORED_SETTINGS);
+        assert_eq!(community.unwrap(), RESTORED_COMMUNITY);
+        assert_eq!(before_restore, Some(serde_json::Value::Bool(false)));
     }
 
     #[test]

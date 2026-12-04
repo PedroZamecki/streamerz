@@ -3,6 +3,7 @@ use super::gallery::Gallery;
 use super::slot::Slot;
 use crate::theme::{CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, LINE_BODY, LINE_CAPTION, SPACE_MD, SPACE_SM, SPACE_XS};
 use crate::{i18n::tr, send};
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
@@ -217,6 +218,8 @@ pub struct Form {
     /// A file picked with Browse, for its field (set into the box on the next draw, which has the window).
     picked: Option<(usize, String)>,
     autofocus: bool,
+    /// Holds the keyboard when nothing in the form can be typed in, so Enter still reaches it.
+    focus: FocusHandle,
     /// Section headings toggle their fields without changing form values.
     section_toggles: std::collections::HashSet<usize>,
     /// A size's height over its width while Keep ratio is ticked (parts only).
@@ -663,6 +666,7 @@ impl Form {
             buttons_view: Slot::new(|form, _, cx| form.buttons(cx).into_any_element(), cx),
             picked: None,
             autofocus: !inline,
+            focus: cx.focus_handle(),
             section_toggles: std::collections::HashSet::new(),
             ratio: None,
             ratio_fields,
@@ -964,7 +968,20 @@ impl Render for Form {
                 match index.and_then(|index| self.fields.get(index)) {
                     Some(Field::Text(input)) => input.update(cx, |input, cx| input.focus(window, cx)),
                     Some(Field::Multi(input)) => input.update(cx, |input, cx| input.focus(window, cx)),
-                    _ => {}
+                    // Nothing to type in: the form takes the keyboard from the bare dialog, which would
+                    // close on Enter. Focus held by something else (a picker's tree) stays there.
+                    _ => {
+                        let focus = self.focus.clone();
+                        window.defer(cx, move |window, cx| {
+                            if window
+                                .context_stack()
+                                .last()
+                                .is_some_and(|keys| keys.contains("Dialog"))
+                            {
+                                focus.focus(window, cx);
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -1286,6 +1303,11 @@ impl Render for Form {
             .gap(px(SPACE_MD))
             .when(json, |form| form.h(px(height)))
             .when(!json, |form| form.max_h(px(cap)))
+            .track_focus(&self.focus)
+            // Enter goes on to the dialog, which would close itself with nothing done: the form saves
+            // instead, as its main button does, and the dialog stays until the core answers. A box of
+            // several lines keeps Enter for a new line, and an open list for its pick.
+            .on_action(cx.listener(|form, _: &Confirm, _, cx| form.submit(false, cx)))
             .child(body)
             .into_any_element()
     }
@@ -1895,50 +1917,48 @@ impl Form {
     /// The form's buttons, for the dialog's footer: Edit JSON at the left, OK and Cancel at the right.
     pub fn buttons(&self, cx: &mut Context<Self>) -> Div {
         let left = (self.json_editor.is_none() && self.model["json"] != false).then(|| {
-            Button::new("edit-json")
+            let button = Button::new("edit-json")
                 .h(px(CONTROL_HEIGHT))
                 .ghost()
                 .icon(gpui_kit::component::Icon::empty().path("icons/braces.svg"))
                 .label(tr("btn.edit_json"))
-                .disabled(self.pending)
-                .on_click(cx.listener(|form, _, _, cx| form.submit(true, cx)))
-                .into_any_element()
+                .disabled(self.pending);
+            footer_button(button, cx, |form: &mut Self, _, cx| form.submit(true, cx)).into_any_element()
         });
+        let cancel = Button::new("cancel-form")
+            .h(px(CONTROL_HEIGHT))
+            .label(tr("dialogs.cancel"))
+            .disabled(self.pending);
+        let alternate = (self.json_editor.is_none() && self.model["alternateSubmit"].is_object()).then(|| {
+            let action = self.model["alternateSubmit"].clone();
+            let button = Button::new("alternate-submit")
+                .h(px(CONTROL_HEIGHT))
+                .label(action["label"].as_str().unwrap_or_default().to_owned())
+                .disabled(self.pending);
+            footer_button(button, cx, move |form: &mut Self, _, cx| {
+                form.submit_action(false, &action["changes"], cx)
+            })
+        });
+        let save = Button::new("save-form")
+            .h(px(CONTROL_HEIGHT))
+            .primary()
+            .label(
+                if self.json_editor.is_some() {
+                    Some(tr("btn.save"))
+                } else {
+                    self.model["okLabel"].as_str()
+                }
+                .map_or_else(|| tr("dialogs.ok").to_owned(), str::to_owned),
+            )
+            .disabled(self.pending);
         let right = div()
             .flex()
             .gap(px(SPACE_SM))
-            .child(
-                Button::new("cancel-form")
-                    .h(px(CONTROL_HEIGHT))
-                    .label(tr("dialogs.cancel"))
-                    .disabled(self.pending)
-                    .on_click(cx.listener(|_, _, window, cx| super::dialog::dismiss(window, cx))),
-            )
-            .children(
-                (self.json_editor.is_none() && self.model["alternateSubmit"].is_object()).then(|| {
-                    let action = self.model["alternateSubmit"].clone();
-                    Button::new("alternate-submit")
-                        .h(px(CONTROL_HEIGHT))
-                        .label(action["label"].as_str().unwrap_or_default().to_owned())
-                        .disabled(self.pending)
-                        .on_click(cx.listener(move |form, _, _, cx| form.submit_action(false, &action["changes"], cx)))
-                }),
-            )
-            .child(
-                Button::new("save-form")
-                    .h(px(CONTROL_HEIGHT))
-                    .primary()
-                    .label(
-                        if self.json_editor.is_some() {
-                            Some(tr("btn.save"))
-                        } else {
-                            self.model["okLabel"].as_str()
-                        }
-                        .map_or_else(|| tr("dialogs.ok").to_owned(), str::to_owned),
-                    )
-                    .disabled(self.pending)
-                    .on_click(cx.listener(|form, _, _, cx| form.submit(false, cx))),
-            );
+            .child(footer_button(cancel, cx, |_: &mut Self, window, cx| {
+                super::dialog::dismiss(window, cx)
+            }))
+            .children(alternate)
+            .child(footer_button(save, cx, |form: &mut Self, _, cx| form.submit(false, cx)));
         super::dialog::footer(left, right, cx)
     }
 
@@ -1946,6 +1966,21 @@ impl Form {
     pub fn buttons_view(&self) -> Entity<Slot<Self>> {
         self.buttons_view.clone()
     }
+}
+
+/// A dialog's footer button that does the same when clicked and when Enter is pressed while it has the
+/// focus: the dialog would otherwise take the key, and close with nothing done.
+pub(super) fn footer_button<V: 'static>(
+    button: Button,
+    cx: &mut Context<V>,
+    press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Div {
+    let press = std::rc::Rc::new(press);
+    let enter = press.clone();
+    div()
+        .flex()
+        .on_action(cx.listener(move |view, _: &Confirm, window, cx| enter(view, window, cx)))
+        .child(button.on_click(cx.listener(move |view, _, window, cx| press(view, window, cx))))
 }
 
 /// A text field is a dark box with a quiet border.
@@ -2040,6 +2075,7 @@ mod tests {
     #[cfg(feature = "test-support")]
     mod ui {
         use super::super::{Field, Form};
+        use gpui_kit::component::WindowExt;
         use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
         use gpui_kit::{
             div, px, size, AppContext, Bounds, Entity, Focusable, IntoElement, ParentElement, Render, Styled,
@@ -2087,6 +2123,120 @@ mod tests {
             });
             let form = form_slot.borrow().clone().expect("form created");
             (window, form)
+        }
+
+        /// A form in its dialog, opened as the pages open it: a pending save refuses to be dismissed.
+        fn open_in_dialog(
+            model: serde_json::Value,
+            cx: &mut TestAppContext,
+        ) -> (gpui_kit::WindowHandle<gpui_kit::base::Root>, Entity<Form>) {
+            let (window, _) = open_form(json!({"title": "Page", "fields": []}), cx);
+            let form = cx
+                .update_window(window.into(), |_, window, cx| {
+                    let form = cx.new(|cx| Form::new(model, "test:save".into(), window, cx));
+                    let shown = form.clone();
+                    window.open_dialog(cx, move |dialog, window, cx| {
+                        let pending = shown.clone();
+                        crate::controls::dialog::shell(dialog, "Add", 560., window, cx)
+                            .child(crate::controls::dialog::body(shown.clone()))
+                            .footer(shown.read(cx).buttons_view())
+                            .on_cancel(move |_, _, cx| !pending.read(cx).pending)
+                    });
+                    form
+                })
+                .unwrap();
+            settle(window, cx);
+            (window, form)
+        }
+
+        fn settle(window: gpui_kit::WindowHandle<gpui_kit::base::Root>, cx: &mut TestAppContext) {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        fn press(key: &str, window: gpui_kit::WindowHandle<gpui_kit::base::Root>, cx: &mut TestAppContext) {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.key_down(key, false, cx);
+                window.key_up(key, cx);
+            })
+            .unwrap();
+            settle(window, cx);
+        }
+
+        /// (the save was sent, the dialog is open)
+        fn state(
+            form: &Entity<Form>,
+            window: gpui_kit::WindowHandle<gpui_kit::base::Root>,
+            cx: &mut TestAppContext,
+        ) -> (bool, bool) {
+            cx.update_window(window.into(), |_, window, cx| {
+                (form.read(cx).pending, window.has_active_dialog(cx))
+            })
+            .unwrap()
+        }
+
+        #[gpui_kit::test]
+        fn enter_in_a_single_line_field_saves_and_the_dialog_waits_for_the_core(cx: &mut TestAppContext) {
+            let model = json!({"title": "Add timer", "fields": [{"key": "name", "label": "Name", "value": ""}]});
+            let (window, form) = open_in_dialog(model, cx);
+            cx.update_window(window.into(), |_, window, cx| window.input("Hydrate", cx))
+                .unwrap();
+            settle(window, cx);
+            press("enter", window, cx);
+            assert_eq!(state(&form, window, cx), (true, true));
+            // Again while the core has not answered: still there.
+            press("enter", window, cx);
+            assert_eq!(state(&form, window, cx), (true, true));
+        }
+
+        #[gpui_kit::test]
+        fn enter_in_a_box_of_lines_adds_a_line_and_saves_nothing(cx: &mut TestAppContext) {
+            let model = json!({"title": "Add", "fields": [
+                {"key": "text", "label": "Text", "value": "", "widget": {"kind": "multi"}}
+            ]});
+            let (window, form) = open_in_dialog(model, cx);
+            cx.update_window(window.into(), |_, window, cx| window.input("one", cx))
+                .unwrap();
+            settle(window, cx);
+            press("enter", window, cx);
+            assert_eq!(state(&form, window, cx), (false, true));
+            cx.update_window(window.into(), |_, _, cx| {
+                assert_eq!(form.read(cx).value(0, cx), Some(json!("one\n")));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn enter_saves_a_form_with_nothing_to_type_in(cx: &mut TestAppContext) {
+            let model = json!({"title": "Add", "fields": [
+                {"key": "on", "label": "Enabled", "value": true, "widget": {"kind": "bool"}}
+            ]});
+            let (window, form) = open_in_dialog(model, cx);
+            press("enter", window, cx);
+            assert_eq!(state(&form, window, cx), (true, true));
+        }
+
+        #[gpui_kit::test]
+        fn enter_on_a_focused_cancel_closes_without_saving(cx: &mut TestAppContext) {
+            let model =
+                json!({"title": "Add", "json": false, "fields": [{"key": "name", "label": "Name", "value": "a"}]});
+            let (window, form) = open_in_dialog(model, cx);
+            let mut there = false;
+            for _ in 0..12 {
+                press("tab", window, cx);
+                there = cx
+                    .update_window(window.into(), |_, window, _| window.find("cancel-form").focused())
+                    .unwrap()
+                    == Some(true);
+                if there {
+                    break;
+                }
+            }
+            assert!(there, "Tab reaches Cancel");
+            press("enter", window, cx);
+            assert_eq!(state(&form, window, cx), (false, false));
         }
 
         #[gpui_kit::test]

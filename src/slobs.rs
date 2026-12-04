@@ -179,9 +179,13 @@ impl Engine {
         let mut dropped_up = Vec::new();
         self.slobs.conns.borrow_mut().retain(|id, c| {
             let was_running = !c.task.is_finished();
-            let keep = was_running && list.contains(&c.cfg);
+            let unchanged = list.contains(&c.cfg);
+            let keep = was_running && unchanged;
             if !keep {
                 c.task.abort();
+                if !unchanged {
+                    crate::core::status::clear_failure(&format!("slobs:{id}"));
+                }
                 if c.up.replace(false) {
                     dropped_up.push(c.cfg.clone());
                 }
@@ -224,12 +228,22 @@ impl Engine {
 
     /// Disconnect (all of them for "").
     pub fn slobs_disconnect(self: &Rc<Self>, id: &str) {
+        if id.is_empty() {
+            for item in &self.config().slobs.connections {
+                if let Some(cid) = item.get("id").and_then(Value::as_str) {
+                    crate::core::status::clear_failure(&format!("slobs:{cid}"));
+                }
+            }
+        } else {
+            crate::core::status::clear_failure(&format!("slobs:{id}"));
+        }
         let gone: Vec<Conn> = {
             let mut conns = self.slobs.conns.borrow_mut();
             let ids: Vec<String> = conns.keys().filter(|k| id.is_empty() || *k == id).cloned().collect();
             ids.iter().filter_map(|k| conns.remove(k)).collect()
         };
         for c in gone {
+            crate::core::status::clear_failure(&format!("slobs:{}", s(&c.cfg, "id")));
             c.task.abort();
             if c.up.get() {
                 self.slobs_fire(&c.cfg, 22002, "Disconnected", "Disconnected", None);

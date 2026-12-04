@@ -12,6 +12,22 @@
     try { f(value, name); } catch (e) { console.error(e); }
   });
   const connect = () => { clearTimeout(timer); timer = setTimeout(open, 0); };
+  // Events that took Streamer.bot's names: a page written with the older name still gets them.
+  const RENAMED = Object.assign(Object.create(null), {
+    "Inputs.KeyPress": "Inputs.InputKeyPress",
+    "Inputs.MouseClick": "Inputs.InputMouseClick",
+    "Twitch.FirstWords": "Twitch.FirstWord",
+    "Misc.ClipboardChanged": "System.ClipboardChanged",
+    "Webhook.CustomWebhook": "StreamerBot.CustomWebook",
+  });
+  const SOURCES = Object.assign(Object.create(null), { ObsStudio: "Obs", StreamerbotRemote: "StreamerBotRemote" });
+  const current = name => {
+    name = String(name);
+    if (RENAMED[name]) return RENAMED[name];
+    const dot = name.indexOf(".");
+    const source = dot < 0 ? name : name.slice(0, dot);
+    return SOURCES[source] ? SOURCES[source] + (dot < 0 ? "" : name.slice(dot)) : name;
+  };
   // The live feed: one WebSocket to Streamerz for everything this page listens to. (Not server-sent
   // events: a browser keeps only six of those open to one address, and OBS has more sources than that.)
   function open() {
@@ -23,10 +39,14 @@
     // Saved settings reach every page that listens at all: its Extra CSS follows them.
     const listened = new Set([...events, "Settings." + C.group]);
     const q = new URLSearchParams({
-      topics: [...topics].join(","), events: [...listened].join(","), group: C.group, token: C.token,
+      group: C.group, token: C.token,
       page: safeDecode(location.pathname),
     });
+    for (const topic of topics) q.append("topic", topic);
+    for (const event of listened) q.append("event", event);
     if (preview) q.set("preview", "1");
+    // When Streamerz served this page: a file saved after it, while the page was away, loads it again.
+    if (C.served) q.set("served", String(C.served));
     const ws = (source = new WebSocket((C.server || location.origin).replace(/^http/, "ws") + "/overlays/events?" + q));
     ws.onopen = () => { if (source === ws) delay = BASE_DELAY; };
     // Streamerz closed or restarted: back off while it is away, so idle sources stay quiet in OBS.
@@ -46,15 +66,21 @@
       if (e.source === "Overlay") {
         last[e.type] = d.data;
         fire(e.type, d.data, !!d.replay);
+        if (e.type !== "*") fire("*", d.data, !!d.replay);
       } else if (e.source === "Test") {
         // Test on the Overlays page: made-up topics and events, handed to whatever this page listens to.
         // While it runs streamerz.testing is true, so a page that keeps what it counts can leave it out.
         streamerz.testing = true;
         try {
-          for (const [topic, value] of Object.entries((d.data && d.data.topics) || {})) fire(topic, value);
-          for (const [name, data] of (d.data && d.data.events) || []) {
+          for (const [topic, value] of Object.entries((d.data && d.data.topics) || {})) {
+            fire(topic, value);
+            if (topic !== "*") fire("*", value);
+          }
+          for (const [given, data] of (d.data && d.data.events) || []) {
+            const name = current(given);
             fire("event:" + name, data, name);
             fire("event:" + name.split(".")[0] + ".*", data, name);
+            fire("event:" + name.split(".")[0], data, name);
           }
         } finally {
           streamerz.testing = false;
@@ -62,8 +88,10 @@
       } else if (e.source === "Control") {
         // A live control was set (the Live tab, a dock, an action, a page).
         const { name, value, old } = d.data || {};
+        const previous = controls[name];
+        if (d.replay && JSON.stringify(previous) === JSON.stringify(value)) return;
         if (name !== undefined && value !== undefined) controls[name] = value;
-        fire("control:" + name, value, old);
+        fire("control:" + name, value, d.replay ? previous : old);
       } else if (e.source === "Sound") {
         // Play Sound In Overlay: the page plays it itself, so OBS mixes it with this source.
         const a = new Audio(whole(d.data.url));
@@ -86,20 +114,24 @@
         const follows = (handlers["event:Settings." + C.group] || []).length;
         if (!follows && !onlyCss(d.data)) return location.reload();
         Object.keys(streamerz.settings).forEach(k => delete streamerz.settings[k]);
-        Object.assign(streamerz.settings, d.data);
+        Object.assign(streamerz.settings, resolveSettings(d.data));
         extraCss();
         fire("event:Settings." + C.group, streamerz.settings);
       } else if (e.source === "Settings") {
         // A preview page shows the draft: the saved settings come back through Draft.
         if (preview) return;
+        if (d.replay && JSON.stringify(streamerz.settings) === JSON.stringify(d.data)) return;
+        // No reload here, unlike a Draft: pages save their own values (streamerz.set) and would reload on
+        // each. A page that follows its settings listens with streamerz.onSettings.
         Object.keys(streamerz.settings).forEach(k => delete streamerz.settings[k]);
-        Object.assign(streamerz.settings, d.data);
+        Object.assign(streamerz.settings, resolveSettings(d.data));
         extraCss();
         fire("event:Settings." + e.type, streamerz.settings);
       } else {
         const name = e.source + "." + e.type;
         fire("event:" + name, d.data, name);
         fire("event:" + e.source + ".*", d.data, name);
+        fire("event:" + e.source, d.data, name);
       }
     };
   }
@@ -137,12 +169,16 @@
   const running = new WeakMap();
   // Sounds an action plays on this page (Play Sound In Overlay), until they end or are stopped.
   const sounds = new Set();
-  const prune = set => { for (const el of set) if (!el.isConnected) set.delete(el); };
+  const prune = set => { for (const el of set.keys()) if (!el.isConnected) set.delete(el); };
   const replay = name => {
     const set = played[name];
     if (!set) return;
     prune(set);
-    for (const el of set) streamerz.animate(el, streamerz.settings[name]);
+    for (const [el, options] of set) {
+      const hidden = el.hidden;
+      el.hidden = false;
+      streamerz.animate(el, streamerz.settings[name], options).finally(() => { el.hidden = hidden; });
+    }
   };
   // Ask Streamerz to do something. Resolves with its answer, rejects with why it didn't.
   const call = (op, data) =>
@@ -174,7 +210,14 @@
   addEventListener("unhandledrejection", e => report(String((e.reason && e.reason.message) || e.reason)));
   // A picture Streamerz has (see streamerz.asset), and an address of its own made whole.
   const asset = path => C.server + "/overlays/-/" + path;
-  const whole = url => (typeof url === "string" && url[0] === "/" ? C.server + url : url);
+  const whole = url => (typeof url === "string" && url[0] === "/" ? (C.server || "") + url : url);
+  const resolveSettings = value => {
+    if (typeof value === "string") return value.startsWith("/overlays/") ? whole(value) : value;
+    if (Array.isArray(value)) return value.map(resolveSettings);
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, resolveSettings(v)]));
+    return value;
+  };
+  Object.assign(C.settings, resolveSettings(C.settings));
   const make = (tag, cls, text) => {
     const el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -189,6 +232,51 @@
   };
   const avatars = new Map();
   const MAX_AVATARS = 500;
+  // Hands fn the history, then the live lines: those that arrive while the history is on its way wait
+  // for it, and none is given twice. Removals wait too, so one never comes before its line.
+  const MAX_HELD = 200;
+  const withHistory = (name, fn, query, removed) => {
+    let held = [];
+    // History lines whose live copy may still be coming: by msgId, and (events have none) as written.
+    const ids = new Set();
+    let unnamed = [];
+    const id = l => l.platform + ":" + l.msgId;
+    const written = l => JSON.stringify([l.platform, l.userId, l.user, l.event, l.text, l.cost, l.picture, l.time]);
+    const give = (f, value, from) => { try { f(value, from); } catch (e) { console.error(e); } };
+    const listen = (event, f, isLine) =>
+      streamerz.event(event, (value, from) => {
+        // What Test sends is handled at once, while streamerz.testing says so.
+        if (streamerz.testing) return f(value, from);
+        if (held) {
+          held.push([f, value, from, isLine]);
+          if (held.length > MAX_HELD) held.shift();
+        } else if (!(isLine && value.msgId && ids.delete(id(value)))) f(value, from);
+      });
+    const start = lines => {
+      for (const l of lines) {
+        if (l.msgId) ids.add(id(l));
+        else unnamed.push(written(l));
+        give(fn, l);
+      }
+      for (const [f, value, from, isLine] of held) {
+        if (isLine && value.msgId) {
+          if (ids.delete(id(value))) continue;
+        } else if (isLine) {
+          const at = unnamed.indexOf(written(value));
+          if (at >= 0) {
+            unnamed.splice(at, 1);
+            continue;
+          }
+        }
+        give(f, value, from);
+      }
+      held = unnamed = null;
+    };
+    if (removed) listen("Chat.Removed", removed, false);
+    listen(name, fn, true);
+    call("chat", query).then(r => start(r.lines || []), e => (console.error(e), start([])));
+    return streamerz;
+  };
   const streamerz = {
     settings: C.settings,
     group: C.group,
@@ -278,7 +366,6 @@
         what.append(head);
         if (line.icon) what.append(picture("sz-icon", streamerz.icon(line.icon, line.accent)));
         what.append(name(), " " + line.event);
-        if (line.cost) what.append(make("span", "sz-cost", String(line.cost)));
         el.append(what);
       } else {
         if (options.badges !== false) {
@@ -291,6 +378,13 @@
         }
         head.append(name());
         el.append(head);
+      }
+      if (line.tag) el.append(make("span", "sz-tag", line.tag));
+      if (line.cost != null) {
+        const cost = make("span", "sz-cost");
+        if (line.costIcon) cost.append(picture("sz-icon", streamerz.icon(line.costIcon, line.accent)));
+        cost.append(String(line.cost));
+        el.append(cost);
       }
       if (line.text || (line.parts || []).length) {
         const text = make("span", "sz-text");
@@ -325,9 +419,9 @@
       const a = anim || {}, steps = moves[a.name];
       const name = Object.keys(streamerz.settings).find(k => streamerz.settings[k] === anim);
       if (name) {
-        const set = (played[name] ||= new Set());
+        const set = (played[name] ||= new Map());
         prune(set);
-        set.add(el);
+        set.set(el, { ...options });
         // Play comes through the page's feed: open it if the page listens to nothing else.
         if (!source) connect();
       }
@@ -388,13 +482,11 @@
     // url, art, icon}], text, parts: [{t: text} or {e: name, u: picture, big}] (the emotes of every
     // provider already found), time, msgId, avatar, reply: {user, text}, broadcaster, moderator, vip,
     // subscriber, action, gif, picture, tag}. streamerz.line(line) draws one. `removed` gets {platform,
-    // msgId, userId} when a moderator deletes a message or a user's messages.
+    // msgId, userId} when a moderator deletes a message or a user's messages (both empty: a /clear of
+    // that platform's chat).
     chat(fn, options = {}) {
       if (options.history)
-        call("chat", { count: options.history, alerts: false }).then(
-          r => (r.lines || []).forEach(l => { try { fn(l); } catch (e) { console.error(e); } }),
-          console.error,
-        );
+        return withHistory("Chat.Line", fn, { count: options.history, alerts: false }, options.removed);
       if (options.removed) streamerz.event("Chat.Removed", options.removed);
       return streamerz.event("Chat.Line", fn);
     },
@@ -403,13 +495,10 @@
     // words), icon (a Lucide name: star, gift, swords, user-plus, gem...), accent (its colour), cost,
     // picture (a reward's, a gift's), text (what they wrote with it)}. To count with, a live one also
     // has kind (follow, sub, resub, giftsub, giftbomb, cheer, raid, superchat, member, gift, reward...),
-    // trigger (the trigger's name) and args (its arguments: bits, viewers, coins, repeatCount...).
+    // trigger (the trigger's name) and args (its arguments: bits, viewers, coins, repeatCount...). A
+    // TikTok combo (args.giftType 1) comes at every tick, with args.repeatEnd true only on the last.
     alerts(fn, options = {}) {
-      if (options.history)
-        call("chat", { count: options.history, lines: false }).then(
-          r => (r.lines || []).forEach(l => { try { fn(l); } catch (e) { console.error(e); } }),
-          console.error,
-        );
+      if (options.history) return withHistory("Chat.Alert", fn, { count: options.history, lines: false });
       return streamerz.event("Chat.Alert", fn);
     },
     // streamerz.song(s => ...): the song on the Spotify app of this computer, at every change (a new
@@ -459,8 +548,9 @@
       connect();
       return streamerz;
     },
-    // streamerz.event("Spotify.TrackChanged", data => ...): any Streamerz event ("Twitch.*" for all of one source).
+    // streamerz.event("Twitch.Follow", data => ...): any Streamerz event ("Twitch.*" for all of one source).
     event(name, fn) {
+      name = current(name);
       (handlers["event:" + name] ||= []).push(fn);
       events.add(name);
       connect();

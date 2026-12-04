@@ -2,7 +2,7 @@
 //! The frontend registers a sink and decides whether a notification requires a redraw.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// How the window's colours are picked.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -45,20 +45,63 @@ pub enum Event {
 }
 
 type Sink = Box<dyn Fn(Event) + Send + Sync>;
-static SINK: OnceLock<Sink> = OnceLock::new();
+
+struct Events {
+    sink: OnceLock<Sink>,
+    pending_show: Mutex<bool>,
+}
+
+impl Events {
+    const fn new() -> Self {
+        Self {
+            sink: OnceLock::new(),
+            pending_show: Mutex::new(false),
+        }
+    }
+
+    fn subscribe(&self, sink: Sink) {
+        let _ = self.sink.set(sink);
+        let pending = std::mem::take(&mut *self.pending_show.lock().unwrap());
+        if pending {
+            self.show();
+        }
+    }
+
+    fn show(&self) {
+        let sink = {
+            let mut pending = self.pending_show.lock().unwrap();
+            let Some(sink) = self.sink.get() else {
+                *pending = true;
+                return;
+            };
+            sink
+        };
+        sink(Event::Show);
+    }
+}
+
+static EVENTS: Events = Events::new();
 
 /// Install the frontend's event sink once during startup. A headless core needs no subscriber.
 pub fn subscribe(sink: impl Fn(Event) + Send + Sync + 'static) {
-    let _ = SINK.set(Box::new(sink));
+    EVENTS.subscribe(Box::new(sink));
 }
 
 fn emit(event: Event) {
-    if let Some(sink) = SINK.get() {
+    if let Some(sink) = EVENTS.sink.get() {
         sink(event);
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many changes this test thread reported: the sink is process-wide and set only once.
+    pub static CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn changed() {
+    #[cfg(test)]
+    CHANGES.set(CHANGES.get() + 1);
     emit(Event::Changed);
 }
 
@@ -77,7 +120,6 @@ pub fn polls_changed() {
     changed();
 }
 
-use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 pub(crate) type Relogin = (&'static str, bool);
@@ -134,7 +176,7 @@ pub fn toggle() {
 }
 /// Shows the window, leaving it as it is when it's up already.
 pub fn show() {
-    emit(Event::Show);
+    EVENTS.show();
 }
 pub fn restart() {
     emit(Event::Restart);
@@ -242,7 +284,7 @@ pub(crate) static DEV: Mutex<Vec<DevCmd>> = Mutex::new(Vec::new());
 
 /// Forward development instrumentation to the attached frontend adapter.
 pub fn dev(command: String) -> Option<oneshot::Receiver<String>> {
-    SINK.get()?;
+    EVENTS.sink.get()?;
     if !ATTACHED.load(Ordering::Relaxed) {
         return None;
     }
@@ -270,6 +312,19 @@ pub fn detach() {
 #[cfg(test)]
 mod detach_tests {
     use super::*;
+    #[test]
+    fn early_show_is_delivered_once_when_the_sink_is_installed() {
+        let events = Events::new();
+        events.show();
+        events.show();
+        let (sent, received) = std::sync::mpsc::channel();
+        events.subscribe(Box::new(move |event| sent.send(event).unwrap()));
+        assert_eq!(received.try_recv().unwrap(), Event::Show);
+        assert!(received.try_recv().is_err());
+        events.show();
+        assert_eq!(received.try_recv().unwrap(), Event::Show);
+    }
+
     #[test]
     fn a_dev_command_queued_while_the_frontend_ends_is_released() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());

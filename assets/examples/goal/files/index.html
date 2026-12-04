@@ -36,10 +36,50 @@
 // "Store values"). Change "Count now" in its settings to start again from another number.
 let settings = streamerz.settings;
 let current = Number(settings.current) || 0;
+let serverCurrent = current;
+let saving = false;
+let dirty = false;
+const echoes = [];
+
+function save() {
+  if (saving) {
+    dirty = true;
+    return;
+  }
+  saving = true;
+  const value = current;
+  echoes.push(value);
+  if (echoes.length > 32) echoes.shift();
+  streamerz.set("current", value)
+    .catch(e => {
+      const i = echoes.indexOf(value);
+      if (i >= 0) echoes.splice(i, 1);
+      streamerz.log("The goal could not keep its count: " + e.message);
+    })
+    .finally(() => {
+      saving = false;
+      if (dirty) {
+        dirty = false;
+        save();
+      }
+    });
+}
 
 streamerz.onSettings(s => {
   settings = s;
-  current = Number(s.current) || 0;
+  const next = Number(s.current) || 0;
+  const idx = echoes.indexOf(next);
+  if (idx >= 0) {
+    echoes.splice(0, idx + 1);
+    serverCurrent = next;
+  } else if ((saving || dirty) && next === serverCurrent) {
+    // An unrelated settings change arrived before our own write landed.
+  } else {
+    echoes.length = 0;
+    dirty = false;
+    serverCurrent = next;
+    current = next;
+  }
   const root = document.documentElement.style;
   root.setProperty("--bar", s.barColor || "#a78bfa");
   root.setProperty("--end", s.barEnd || s.barColor || "#f472b6");
@@ -76,11 +116,13 @@ function worth(alert) {
       if (["sub", "resub", "member"].includes(alert.kind)) return 1;
       // Each sub of a gift bomb comes alone too: counted once, with the bomb.
       if (alert.kind === "giftsub") return args.fromGiftBomb ? 0 : 1;
-      if (alert.kind === "giftbomb") return Number(args.gifts) || 1;
+      if (alert.kind === "giftbomb") return Number(args.gifts) || Number(args.count) || 1;
       return 0;
     case "Bits and Kicks":
-      return alert.kind === "cheer" ? Number(args.bits || args.amount) || 0 : 0;
+      return alert.kind === "cheer" ? Number(args.bits || args["kicks.amount"] || args.kicks || args.amount) || 0 : 0;
     case "TikTok coins":
+      // A combo (giftType 1) comes once per tick: counted once, on its last tick (repeatEnd).
+      if (args.giftType === 1 && args.repeatEnd !== true) return 0;
       return alert.kind === "gift" && alert.platform === "tiktok"
         ? Number(args.coins) || (Number(args.diamondCount) || 0) * (Number(args.repeatCount) || 1)
         : 0;
@@ -95,8 +137,8 @@ streamerz.alerts(alert => {
   if (!n) return;
   current += n;
   draw(true);
-  // What Test sends is made up: shown, never kept.
-  if (!streamerz.testing) streamerz.set("current", current).catch(e => streamerz.log("The goal could not keep its count: " + e.message));
+  // What Test sends is made up, and a preview is not live: shown, never kept.
+  if (!streamerz.testing && !streamerz.preview) save();
 });
 </script>
 </body>
