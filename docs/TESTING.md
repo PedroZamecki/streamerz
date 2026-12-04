@@ -349,7 +349,7 @@ Removal evidence, review scope and release blockers are in [REVIEW_1.6.0.md](REV
 | Windows executable, scenarios under Wine | Passed, all 149 scenarios. |
 | Windows unit tests under Wine | 519 passed, zero failed, 11 ignored, with four test threads. |
 | `python3 -P dev/smoke.py target/fast/Streamerz` | Passed, every page, menus and card. Screenshots in `/tmp/szsmoke`. Visual inspection found a narrow three-button dialog defect that the smoke's text bounds check misses. |
-| `python3 -P dev/mcp_smoke.py target/fast/Streamerz` | All 54 advertised tools passed. |
+| `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz` | Passed three consecutive runs after `cargo build --profile fast --features dev-ui`. Exercised all 98 advertised tools, including a Chromium overlay screenshot and silent WAV playback. Each run reported the known `voice_install` and `voice_remove` request ID bug. |
 | `python3 -P dev/automation-smoke.py target/fast/Streamerz` | Passed. Narrow and wide editor screenshots in `/tmp/streamerz-automation-ui-grse2dbq`. |
 | Settings restart-state and narrow/wide screenshots | Passed through `dev/memory.py --visit-settings`, in `/tmp/streamerz-settings-final/off`. |
 | Native Windows UAC, Linux polkit/sudo installation, signing and store publication | Not executed. Requires native/manual or external-service verification. |
@@ -795,3 +795,45 @@ Unavailable / not run locally: `actionlint` and `cargo-audit` (not installed on 
 GitHub Pages artifact upload/deploy timing and GitHub Release creation; live Chrome Web Store,
 Microsoft Edge Add-ons, and Mozilla AMO publishing; native Windows execution; and Linux release
 repackaging (unchanged since the `release/1.10.1` run above).
+
+## Version 1.10.2 local verification (2026-12-04)
+
+Bug-fix release on `release/1.10.2` (storage, chat layout/pins/emotes/avatars, connections, overlays,
+TikTok extension 1.4.2, MCP, Windows/updates, release workflows, and cache hardening).
+
+Final pre-PR local checks on Linux (2026-12-04):
+
+| Check | Result |
+| --- | --- |
+| `git diff --check`, `cargo fmt --check` (root and `voice/`), YAML parse of all `.github/workflows/*.yml` | Passed. |
+| `cargo clippy --profile ci-test --all-targets --locked -- -D warnings` (root, `--features dev-ui`, and `voice/`) | Passed, zero warnings. |
+| `cargo test --profile ci-test --locked` | **1,316 passed, 0 failed, 14 ignored** (up from 1,198 on v1.10.1). |
+| `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked` | **154 passed, 0 failed, 0 ignored** (up from 112 on v1.10.1). |
+| `cargo test --manifest-path voice/Cargo.toml --locked` | **5 passed, 0 failed, 0 ignored**. |
+| `STREAMERZ_VERSION=v1.10.2 cargo build --release --locked` and `target/release/Streamerz --scenario tests/scenarios` | **192 of 192 scenarios passed**, exit 0 (2 Windows-only scenarios reported unavailable on Linux). |
+| `dev/ui-smoke.py` (`en_US` and `pt_BR`, `fast` profile with `dev-ui`, `xvfb-run` on `DISPLAY=:99`) | Passed in both locales (`en_US` hidden dev backend RSS 16,068 KiB, idle CPU 0.00%); live wide and narrow screenshots checked on `DISPLAY=:99` against Twitch, Kick and TikTok. |
+| `env -u WAYLAND_DISPLAY TMPDIR=/tmp xvfb-run -n 99 -s "-screen 0 1600x1200x24" python3 -P dev/mcp_smoke.py target/fast/Streamerz` | Passed: 98 MCP tools, stdio protocol, authoring round trips and integration errors. |
+| `dev/locale.py check` | Passed (`pt_BR`: 51 of 2,924 texts still match English). |
+| `node --test dev/tiktok-extension.test.mjs dev/stream-check.test.mjs dev/overlays-client.test.mjs dev/overlays-examples.test.mjs` and `node dev/test-subathon-overlay.cjs` | **82 passed, 0 failed** (24 extension, 3 stream-check, 55 overlays); Subathon overlay check passed. |
+| `python3 -P -m unittest discover -s dev -p 'test_*.py'` | **42 passed, 0 failed**. |
+| `dev/scan_secrets.py` (staged) and branch/working-tree history scan over `HEAD` + diff | Passed, zero findings (full local `--all` scan also sees unpruned temporary worktree branches from earlier rounds that are not in `HEAD` or `origin`). |
+| `cargo audit` | Passed (exit 0; 10 allowed warnings: 9 unmaintained transitive crates with no fixed upgrade and 1 yanked `pin-project-lite` 0.2.17). |
+| `dev/package-extensions.py` | Passed (Chrome, Edge and Firefox extension zips built for version 1.4.2). |
+| `cargo xwin check --locked --target x86_64-pc-windows-msvc --target-dir target/xwin` (default and `--features dev-ui`) | Passed (Windows type-check only). |
+| `sh dev/appimage.sh v1.10.2` and `dev/packages.sh v1.10.2` | Passed: standalone binary (`cmp` match), `.deb` (`ar`+`tar` checked), `.rpm` (non-empty), `.pkg.tar.zst` (`tar --zstd` checked), Flatpak OSTree repo (`flatpak repo` checked), and AppImage + `.zsync` (`APPIMAGE_EXTRACT_AND_RUN=1` passed all 192 scenarios). |
+| `GITHUB_OUTPUT=/dev/stdout bash dev/release-version.sh pull_request` | `tag=v1.10.2`, `last=v1.10.1`. |
+
+Hidden RSS and idle CPU (Linux production release binaries, isolated empty config, `DISPLAY=:99`, 30 s sample from `t=20s` to `t=50s` at 100 Hz after startup settle, without Twitch or OBS connected):
+
+| Build | Binary size | Settled RSS (`t=20s`) | Post-update-check RSS (`t=50s`, `RssAnon`) | Idle CPU ticks (30 s) | Child processes |
+| --- | --- | --- | --- | --- | --- |
+| Published `v1.10.1` release | 51,749,640 B (49.35 MiB) | 14,888 KiB (14.54 MiB) | 20,452 KiB (19.97 MiB; 4,088 KiB anon) | 0 | none |
+| `release/1.10.2` (this branch) | 51,364,224 B (48.98 MiB) | 15,244 KiB (14.89 MiB) | 20,960 KiB (20.47 MiB; 4,260 KiB anon) | 0 | none |
+
+Unavailable / not run locally: `actionlint`, `dpkg-deb` and `rpm` (not installed on this machine, so
+`.deb` contents were checked with `ar`+`tar` and `.rpm` contents were not inspected with `rpm -qlp`);
+`voice/` release build (untouched in 1.10.2; `voice/` debug tests and clippy passed, while a local
+release link of `zstd-sys` hit SIGKILL); native Windows runtime and `Streamerz-Voice.exe` execution;
+GPG / SignPath signing and store uploads (Chrome Web Store, Edge Add-ons, Mozilla AMO); GitHub
+Actions artifact reuse, Pages deploy and Release creation; and the connected Twitch + OBS hidden
+RSS/CPU measurement.

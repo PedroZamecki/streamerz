@@ -3,8 +3,118 @@
 ## Version 1.10.2: bug fixes
 
 - [x] Preserve the UI process exit status and final diagnostic messages when its pipe closes.
+- [x] Storage: a backup restore survives the restart; damaged settings and Community files are kept aside
+  instead of overwritten.
+- [x] Chat: drafts survive failed sends, autocomplete only fills the draft it was asked for, a failed read
+  is retried, send buttons are off when nothing can send, Message all checkboxes redraw.
+- [x] Queues and signals: Pending hides excluded running actions and refreshes when a run ends; drained
+  signal queues are freed; typed dates are validated.
+- [x] Speech: the speech queue no longer holds the settings lock while it unloads a voice (it could freeze
+  the engine).
+- [x] Connections: OBS and Streamlabs Desktop errors clear on edit, delete and disconnect; edits apply to
+  running OBS connections; Kick and YouTube work after logging in without a channel; StreamElements and
+  Streamlabs Retry works, their state shows, and a refused token stops retrying; clearing a channel
+  without a login disconnects; DonorDrive skips unexpected replies instead of crashing.
+- [x] Twitch: logging in while reading a channel switches to EventSub; the bot session closes on logout
+  and stops on a refused token; a bot logged in or changed while connected gets its session at once; a
+  failed channel lookup is shown and retried.
+- [x] Dialogs: Enter does the main action and never closes a dialog unsaved; Channel Finder puts OK last;
+  prompts focus their input; Overlay Export's Edit JSON works; the overlay page header folds to icons.
+- [x] Pages: the Log search keeps its filter in view; Actions shows errors with nothing open; dropdowns
+  update their labels; user cards show pictures that arrive late; lists stop relaying out every frame.
+- [x] Lighter: a page switch or window move reads the page once and saves only real changes; chat and
+  preview updates reach only their pages; chat lines no longer ask for the status.
+- [x] Extension publishing stays retryable when a store fails or the version wasn't raised.
+- [x] Safety: the Stream Deck server refuses other websites and needs the WebSocket password for
+  settings, as the WebSocket server does.
+- [x] Pickers and trees: Collapse all or a search keeps the pick and its form; Enter picks; Menu and
+  Shift+F10 open a row's menu; a form that fails to load says why inside the picker; the description is
+  said once; narrow windows give the tree room; the gift gallery fits and works with the keys.
+- [x] Connections dialog follows the status while open; failed Retry, Undo and Redo say why; a rejected
+  setting can be sent again with Enter.
+- [x] Polls and stream: a prediction prompt resolves only the prediction it showed; Start All skips an
+  output just set to Ignore; OBS hints apply only to their own OBS; a failed YouTube End Poll shows;
+  a late refresh keeps newer pushed stream info.
+- [x] Pages: images load again after a failed download; Community sorts dates by time; channel-only
+  Twitch counts as a connection; rewards deleted on Twitch leave on Refresh.
+- [x] Overlays: a page that reconnects gets the settings and controls it missed and loads saved files;
+  Now playing clears a closed player; Read chat aloud goes on after Skip and hides its caption; the Alert
+  box speaks when its sound fails; chat history and live lines don't repeat.
+- [x] TikTok extension 1.4.2: Firefox recovers from a failed page load; a request is never cut off by the
+  idle timer.
+- [x] MCP: reading a page doesn't move the window's tab; rewards, group members and the log are reachable;
+  slow requests get the time they need; plugins switch on only when they load; STREAMERZ_DEV=0 is off.
+- [x] Windows and updates: a failed update or restart keeps a working program; the restart waits for the
+  old one to finish saving; update files must match the platform; clipboard writes, the file watcher, an
+  early tray Show and network-share paths work.
+- [x] Releases: a rerun of an older release can't replace newer package repositories; pull request
+  binaries are kept until the merge publishes them.
+- [x] Voice: installing a voice doesn't leave the voice helper running.
+- [x] MCP context: credentials are masked; connectors, accounts and readiness are read right (Spotify
+  signed in or ready, a server that failed to start shows down); connect and disconnect refuse what isn't
+  set up; reads with `peek` never look anything up; actions run from MCP say so; tool schemas and guides
+  match what the tools take; the MCP smoke covers every tool.
+- [x] Errors give advice that fits: OBS not set up, an overlay page closed, the HTTP server off, a missing
+  action or trigger.
+- [x] Voices over the WebSocket name their voice with `voiceId` (`id` is the request id); removing the
+  default voice clears it.
+- [x] Chat history limits are kept while history is off.
+- [x] Overlays: event names follow Streamer.bot (old names still work); Publish says when a topic was not
+  sent; donations reach the alert pages; a page's own saved values never reload it; the examples fix
+  combos, platform /clear, goals, Countdown to's Add a minute and the control dock's confirm.
+- [x] Overlay editor: Save works from any tab and Leave waits for it; reverting a field to its original
+  drops it from the draft; drafts are validated before they're saved.
+- [x] Chat layout, emotes and avatars: side-by-side pins, polls and AutoMod banners overlay the top of
+  their own chat box; slow and emote-only notices sit above each composer; pin-countdown labels translate
+  in both locales; Kick 7TV channel and personal emotes resolve cleanly; TikTok channel avatars load even
+  when a handle starts with a dot.
+- [x] Caches: legacy emote catalogs are pruned; failed image downloads back off without retry loops and
+  cold disk hits refresh LRU order; emote refreshes cancel superseded fetches, parallelize providers,
+  throttle personal 7TV lookups with 429 backoff and skip saving partial catalogs; avatar, TikTok room
+  and present-viewer caches stay bounded.
+
+Known and left: with several Streamer.bot Remote instances, a wildcard Wait for Signal can take a queued
+signal out of arrival order.
 
 The original Windows UI shutdown remains undiagnosed. Investigate if it recurs with an exit status or a panic report.
+
+## Version 1.11.0: MCP and overlay reach (planned)
+
+Found by the 1.10.2 audits as missing features, not bugs. Kept out of 1.10.2 on 2026-12-04 ("None now, plan 1.11").
+
+MCP:
+- [ ] Reach: MCP works with the WebSocket password on; `status` and `log` without dev mode; a catalog tool
+  (OBS scenes, sources and outputs, rewards, MIDI devices, sound devices, voices, gifts, categories); retry a
+  server and dismiss an error; TikTok stream state; disabled plugins and their load errors in `list_plugins`;
+  list countdowns; set the default voice and its settings; `import_actions` takes the exported text.
+- [ ] State: Accounts read with names, login expiry and missing scopes; Spotify, DonorDrive and the servers
+  in `core_status`; the stored OBS failure reason in `automation_warnings` and `obs_preflight`; more
+  `core_read` domains (stream, moderation, rewards, overlays, sounds); log lines with time and level filter.
+- [ ] Replies: `add_template` returns what it made; `action_history` has args; `inject_chat` returns the
+  line's seq; `chat_out` entries say when a real send would fail; `set_channel` says Connect is next.
+- [ ] Testing: `run_subaction` takes args and a group; `overlay_shot` takes events and topics;
+  `overlay_test` warns when no open page listens; `list_triggers` and `list_subactions` match plain words
+  and say what's available; `describe` includes widgets.
+- [ ] Live: an optional wait on connect and other accepted actions; an event feed instead of polling;
+  requests handled side by side so a waiting sub-action doesn't block `answer_prompt`.
+
+Overlay pages:
+- [ ] Read-only data: stream state (live, uptime, title, category, who can send), polls and predictions,
+  pinned messages, recent alerts (last follower, sub, tip), the current OBS scene and outputs, credits with
+  every platform, global and user global variables.
+- [ ] Page controls: countdown pause, add and reset; `streamerz.off` and the connection state; the voice
+  list and speech start and end; an atomic increment for counters; running another group's action with its
+  results (opt-in permission); chat moderation and real replies from docks.
+- [ ] OBS and examples: per-page OBS options (route audio to OBS, refresh when the scene shows, so
+  Starting soon counts from when it's shown); Now playing from any media player; file and sound columns in
+  list settings; Subathon and Top gifters for Kick, YouTube, TikTok and more donation services, with live
+  controls.
+
+Overlay editor:
+- [ ] Duplicate an overlay (name prompt, copies files and settings).
+- [ ] Edit an overlay's text files in the Code tab (Open Folder stays).
+- [ ] Author setting declarations and saved test sequences in the window, as `overlay_save` can.
+- [ ] Media: video thumbnails, drop to add, font samples, a grid view and a playback device.
 
 ## Moderation workspace
 
@@ -42,7 +152,7 @@ version. Implement its phases on that branch, following `AGENTS.md`.
 | Scripting | No C#. The "Run a Program" sub-action is extended: it runs any exe/script, passes the arguments as JSON on stdin, and reads `key=value` lines or a JSON object from stdout back into arguments. No embedded interpreter. |
 | Variables | Full Streamer.bot parity: `%arg%`, `~global~`, persisted and temporary globals, user globals, inline functions (`$math()$` style, same names and syntax as the docs), same argument names per trigger. `$math()$` covers a common subset of mXparser: numbers, `+ - * / ^ %`, parentheses, comparisons, `& | ~`, abs round floor ceil min max sqrt exp ln log log10 sin cos tan asin acos atan sign rand/rnd, pi and e; anything else gives NaN with a log line, as Streamer.bot does. `%x:format%` follows .NET format strings in the OS locale (glibc locale data on Linux, Windows' own on Windows). |
 | Editor | Native GPUI window + tray (starts hidden), with the same tabs and panes as Streamer.bot: Actions (groups tree, sub-actions list, triggers list), Commands, Platforms, Stream Apps, Integrations, Servers/Clients, Settings, Log. The zinc look, dark and light. Tools: action history (last N runs with their args, re-run), pending queue view (running/queued per queue, clear), test trigger (fire any trigger with sample args). |
-| Storage | One `streamerz.json` next to the exe: settings, actions, commands, timers, queues, globals, user data and tokens. Gitignored. Written atomically (temp file + rename) with a `.bak` of the previous version. |
+| Storage | One `streamerz.json` next to the exe: settings, actions, commands, timers, queues, globals, user data and tokens. Gitignored. Written atomically (temp file + rename) with a `.bak` of the previous version. A save after a failed load keeps the damaged settings in a separate `.damaged` copy. |
 | Twitch | EventSub WebSocket for chat and every event, Helix REST for sub-actions, no IRC. Broadcaster account plus an optional bot account (chat is sent as the bot when set, as in Streamer.bot). Device-code OAuth with our public client ID, so there's no secret in the exe. |
 | Kick | Read through Kick's public Pusher websocket (what kick.com uses): chat, follows, subs, gifts and more, with no login. The official API with OAuth is used to send chat and moderate. That needs the **user's own Kick app** (client ID + secret pasted in Settings), because Kick requires a secret even for refresh. Official webhooks are optional, through a user-run tunnel to the local HTTP server, with signatures verified (RSA-SHA256, Kick's public key). |
 | YouTube | Read chat and events through InnerTube (what the youtube.com page uses): no quota, no login. The official Data API with Google OAuth, through **the user's own Google client** (Desktop app, pasted in Accounts > YouTube > Advanced, like Kick: nothing shared is shipped) is used to send messages, moderate and set the title/description. If InnerTube breaks, the fallback is the official gRPC `liveChatMessages.streamList`, which Streamer.bot itself uses. |
