@@ -13,6 +13,7 @@
   button:hover { filter: brightness(1.12); }
   button:active { transform: scale(.97); }
   button.main { grid-column: 1 / -1; min-height: 64px; font-size: 1.15em; }
+  button.armed { background: #b45309; box-shadow: 0 0 0 2px rgba(255, 255, 255, .5); }
   button.ran { animation: ran .6s ease; }
   @keyframes ran { 30% { box-shadow: 0 0 0 4px rgba(255, 255, 255, .5); } }
   button:disabled { opacity: .45; cursor: default; }
@@ -33,6 +34,15 @@
 // The "Big button" setting is an "action" setting: one of those actions, picked by name.
 let settings = streamerz.settings;
 let loadSeq = 0;
+let armed = null;
+
+function disarm() {
+  if (!armed) return;
+  clearTimeout(armed.timer);
+  armed.button.classList.remove("armed");
+  armed.button.textContent = armed.name;
+  armed = null;
+}
 
 streamerz.onSettings(s => {
   settings = s;
@@ -58,6 +68,7 @@ async function load() {
     return;
   }
   if (run !== loadSeq) return;
+  disarm();
   grid.replaceChildren();
   // The big one first, then the rest by name.
   list.sort((a, b) => (b.id === settings.main) - (a.id === settings.main) || a.name.localeCompare(b.name));
@@ -68,7 +79,21 @@ async function load() {
     button.title = action.enabled ? "" : "This action is off";
     if (action.id === settings.main) button.classList.add("main");
     button.onclick = async () => {
-      if (settings.confirm && !confirm("Run " + action.name + "?")) return;
+      if (settings.confirm) {
+        if (!armed || armed.button !== button) {
+          disarm();
+          button.classList.add("armed");
+          button.textContent = "Run " + action.name + "?";
+          say("Click again to run " + action.name);
+          armed = {
+            button,
+            name: action.name,
+            timer: setTimeout(() => { disarm(); say(""); }, 4000),
+          };
+          return;
+        }
+        disarm();
+      }
       try {
         await streamerz.run(action.id);
         button.classList.remove("ran");

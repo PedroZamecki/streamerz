@@ -10,6 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
@@ -188,6 +189,95 @@ impl Action {
     }
 }
 pub type Handler = Rc<dyn Fn(Action, usize, &mut Window, &mut App)>;
+
+/// A row's menu opened from the keyboard (the Menu key or Shift+F10): the same items as its right-click
+/// menu, drawn under the row and focused, so arrows, Enter and Escape work as in any menu. `Rows` and
+/// `TreePane` share it.
+#[derive(Clone, Default)]
+pub struct KeyMenu(Rc<RefCell<KeyMenuState>>);
+#[derive(Default)]
+struct KeyMenuState {
+    menu: Option<Entity<PopupMenu>>,
+    _dismissed: Option<Subscription>,
+}
+impl KeyMenu {
+    /// Whether this key opens the selected row's menu.
+    pub fn wanted(keystroke: &Keystroke) -> bool {
+        let keys = &keystroke.modifiers;
+        if keys.control || keys.alt || keys.platform {
+            return false;
+        }
+        match keystroke.key.as_str() {
+            "menu" => true,
+            "f10" => keys.shift,
+            _ => false,
+        }
+    }
+
+    /// Builds the menu and focuses it; Escape, a pick or a click outside closes it and gives the focus back.
+    pub fn open(
+        &self,
+        build: impl FnOnce(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let back = window.focused(cx);
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            let menu = build(menu, window, cx);
+            match back {
+                Some(handle) => menu.action_context(handle),
+                None => menu,
+            }
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let state = Rc::downgrade(&self.0);
+        let dismissed = window.subscribe(&menu, cx, move |_, _: &DismissEvent, window, _| {
+            if let Some(state) = state.upgrade() {
+                state.borrow_mut().menu = None;
+                window.refresh();
+            }
+        });
+        let mut state = self.0.borrow_mut();
+        state.menu = Some(menu);
+        state._dismissed = Some(dismissed);
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub fn is_open(&self) -> bool {
+        self.0.borrow().menu.is_some()
+    }
+
+    /// The open menu, for the row it is about: it hangs under that row.
+    pub fn element(&self) -> Option<AnyElement> {
+        let menu = self.0.borrow().menu.clone()?;
+        Some(
+            div()
+                .absolute()
+                .left(px(crate::theme::SPACE_LG))
+                .top(relative(1.))
+                .child(
+                    deferred(anchored().snap_to_window_with_margin(px(8.)).child(menu))
+                        .with_priority(gpui_kit::base::POPUP_PRIORITY),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// A row's menu: every action, greyed where the row can't take it (right-click and keyboard alike).
+fn row_menu(model: &Value, handler: &Handler, row: usize, mut menu: PopupMenu) -> PopupMenu {
+    for action in Action::actions(model) {
+        let handler = handler.clone();
+        menu = menu.item(
+            PopupMenuItem::new(action.row_label(model, Some(row)))
+                .icon(action.row_icon(model, Some(row)))
+                .disabled(!action.enabled(model, Some(row)))
+                .on_click(move |_, window, cx| handler(action, row, window, cx)),
+        );
+    }
+    menu
+}
+
 /// Called with a column key and whether it should sort descending, when a header asks for it.
 pub type Sorter = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 pub struct Rows {
@@ -199,6 +289,9 @@ pub struct Rows {
     pub fit: f32,
     visible: Vec<usize>,
     fitted: Vec<f32>,
+    key_menu: KeyMenu,
+    /// The row the keyboard's menu is about.
+    key_row: Option<usize>,
 }
 impl Rows {
     pub fn new(model: Value, action: Handler, sort: Sorter) -> Self {
@@ -209,6 +302,8 @@ impl Rows {
             fit: 0.,
             visible: Vec::new(),
             fitted: Vec::new(),
+            key_menu: KeyMenu::default(),
+            key_row: None,
         };
         rows.layout();
         rows
@@ -355,6 +450,28 @@ impl Rows {
     }
     pub fn id(&self, row: usize) -> Option<&str> {
         self.model["rows"][row]["id"].as_str()
+    }
+
+    /// Opens the selected row's menu from the keyboard, under that row, with the same items as its
+    /// right-click menu. Returns whether there was a row to open it for.
+    pub fn open_key_menu(table: &Entity<TableState<Self>>, window: &mut Window, cx: &mut App) -> bool {
+        let Some(row) = table.read(cx).selected_row() else {
+            return false;
+        };
+        table.update(cx, |table, cx| {
+            table.scroll_to_row(row, cx);
+            let Self {
+                model,
+                action,
+                key_menu,
+                key_row,
+                ..
+            } = table.delegate_mut();
+            *key_row = Some(row);
+            key_menu.open(|menu, _, _| row_menu(model, action, row, menu), window, cx);
+            cx.notify();
+        });
+        true
     }
 }
 impl TableDelegate for Rows {
@@ -546,23 +663,18 @@ impl TableDelegate for Rows {
             .or_else(|| cell["text"].as_str())
             .map(|text| text.to_owned().into())
     }
+    fn render_tr(&mut self, row: usize, _: &mut Window, _: &mut Context<TableState<Self>>) -> Stateful<Div> {
+        let menu = (self.key_row == Some(row)).then(|| self.key_menu.element()).flatten();
+        div().id(("row", row)).children(menu)
+    }
     fn context_menu(
         &mut self,
         row: usize,
-        mut menu: PopupMenu,
+        menu: PopupMenu,
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        for action in Action::actions(&self.model) {
-            let handler = self.action.clone();
-            menu = menu.item(
-                PopupMenuItem::new(action.row_label(&self.model, Some(row)))
-                    .icon(action.row_icon(&self.model, Some(row)))
-                    .disabled(!action.enabled(&self.model, Some(row)))
-                    .on_click(move |_, window, cx| handler(action, row, window, cx)),
-            );
-        }
-        menu
+        row_menu(&self.model, &self.action, row, menu)
     }
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let handler = self.action.clone();
@@ -791,5 +903,110 @@ mod tests {
             widths.iter().all(|width| (*width - 48.).abs() < 0.01),
             "minimum holds: {widths:?}"
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    mod ui {
+        use super::super::{Action, KeyMenu};
+        use crate::controls::list::List;
+        use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
+        use gpui_kit::{
+            div, px, size, AppContext, Bounds, Entity, IntoElement, Keystroke, ParentElement, Render, Styled,
+            TestAppContext, Window, WindowBounds, WindowOptions,
+        };
+        use serde_json::json;
+
+        struct Host(Entity<List>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+                div().w(px(700.)).h(px(500.)).child(self.0.clone())
+            }
+        }
+
+        #[test]
+        fn only_the_menu_key_and_shift_f10_open_a_rows_menu() {
+            let wanted = |key: &'static str| KeyMenu::wanted(&Keystroke::parse(key).expect("keystroke"));
+            assert!(wanted("menu") && wanted("shift-f10") && wanted("shift-menu"));
+            assert!(!wanted("f10") && !wanted("ctrl-shift-f10") && !wanted("alt-menu") && !wanted("enter"));
+        }
+
+        #[gpui_kit::test]
+        fn the_keyboard_opens_the_selected_rows_menu(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let model = json!({
+                "kind": "command",
+                "title": "Command",
+                "actions": ["edit", {"id": "test", "label": "Try it", "needs": "row"}, "delete"],
+                "columns": [{"key": "name", "label": "Name", "width": 200}],
+                "rows": [
+                    {"id": "cmd-1", "cells": ["Shoutout"]},
+                    {"id": "cmd-2", "cells": ["Lurk"]}
+                ]
+            });
+            let labels: Vec<String> = Action::actions(&model)
+                .into_iter()
+                .map(|action| action.row_label(&model, Some(1)))
+                .collect();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(800.), px(600.)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let list = cx.new(|cx| List::new(model, "test:list".into(), window, cx));
+                        cx.new(|_| Host(list))
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let row = window.find_by_label("Lurk").bounds();
+                window.pointer_down(row.center(), gpui_kit::MouseButton::Left, cx);
+                window.pointer_up(row.center(), gpui_kit::MouseButton::Left, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            for key in ["shift-f10", "menu"] {
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    assert!(window.try_find("popup-menu").is_none(), "no menu before {key}");
+                    window.key_down(key, false, cx);
+                    window.key_up(key, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let menu = window.find("popup-menu").bounds();
+                    for label in &labels {
+                        assert!(
+                            window
+                                .find_all_by_label(label)
+                                .iter()
+                                .any(|item| menu.contains(&item.bounds().center())),
+                            "{label} is in the menu {key} opened"
+                        );
+                    }
+                    // It hangs under the selected row, not the first one.
+                    let row = window.find_by_label("Lurk").bounds();
+                    assert!(menu.top() >= row.top(), "{menu:?} under {row:?}");
+                    window.key_down("escape", false, cx);
+                    window.key_up("escape", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+        }
     }
 }

@@ -245,6 +245,20 @@ pub fn markdown_notice(title: String, meta: Vec<NoticeMeta>, text: String) {
 pub fn list() -> Vec<Prompt> {
     BROKER.lock().map(|mut broker| broker.list()).unwrap_or_default()
 }
+
+pub fn public_list() -> Vec<Prompt> {
+    let mut prompts = list();
+    for prompt in &mut prompts {
+        if let Content::Wait { text, link, copy, .. } = &mut prompt.content {
+            if copy.take().is_some() {
+                *text =
+                    "Complete authorization in the browser window opened by Streamerz, or cancel this prompt.".into();
+                *link = None;
+            }
+        }
+    }
+    prompts
+}
 pub fn answer(id: u64, value: Value) -> Result<(), String> {
     BROKER
         .lock()

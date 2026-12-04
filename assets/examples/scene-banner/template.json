@@ -43,7 +43,7 @@
         "label": "Shown for (seconds)",
         "kind": "slider",
         "default": 6,
-        "min": 2,
+        "min": 0,
         "max": 30,
         "step": 1,
         "description": "0 keeps it until the next scene"
@@ -125,7 +125,7 @@
       "test": {
         "events": [
           [
-            "ObsStudio.SceneChanged",
+            "Obs.SceneChanged",
             {
               "sceneName": "Just Chatting",
               "obs.oldSceneName": "Starting soon"

@@ -51,6 +51,9 @@ declare namespace Streamerz {
     /** A highlight or event colour. */
     accent?: string;
     tag?: string;
+    cost?: number;
+    costIcon?: string;
+    pending?: boolean;
     deleted?: boolean;
     /** Original text of a deleted message, when kept. */
     original?: string;
@@ -77,7 +80,10 @@ declare namespace Streamerz {
     kind?: AlertKind;
     /** The trigger's name, as in the reference ("TwitchCheer"). Live events only. */
     trigger?: string;
-    /** The trigger's own arguments: bits, viewers, coins, repeatCount. Live events only. */
+    /**
+     * The trigger's own arguments: bits, viewers, coins, repeatCount. Live events only. A TikTok combo
+     * (giftType 1) comes once per tick, with repeatEnd true only on its last one: count that one.
+     */
     args?: Record<string, string | number | boolean>;
   }
 
@@ -124,6 +130,7 @@ declare namespace Streamerz {
     platform: Platform;
     /** The message deleted, or empty when all of a user's messages are. */
     msgId: string;
+    /** Whose messages are deleted. With msgId also empty, the platform's whole chat was cleared. */
     userId: string;
   }
 
@@ -238,7 +245,7 @@ declare namespace Streamerz {
     onSettings(fn: (settings: Record<string, Setting>) => void): Api;
     /** A live control (`meta.template.controls`): `fn(value, old)` now and at every change; `.set` sets one. */
     readonly control: ((name: string, fn: (value: any, old: any) => void) => Api) & {
-      set(name: string, value: unknown): Promise<unknown>;
+      set(name: string, value?: unknown): Promise<{ ok: boolean; name: string; value: unknown; old: unknown }>;
     };
     /** The live controls' values now, by name. */
     readonly controls: Record<string, unknown>;
@@ -249,11 +256,14 @@ declare namespace Streamerz {
     /** A `textStyle` setting as CSS: `el.style.cssText += streamerz.css(s.title)`. */
     css(style: TextStyle): string;
     /** A topic: its current value first (`old` is true for one from before the page opened), then every change. */
-    on(topic: "viewers", fn: (value: Viewers, old: boolean) => void): Api;
-    on(topic: "song", fn: (value: Song, old: boolean) => void): Api;
-    on(topic: "ad", fn: (value: Ad, old: boolean) => void): Api;
-    on(topic: string, fn: (value: any, old: boolean) => void): Api;
-    /** Any Streamerz event by `Source.Type` ("Twitch.Follow"), or `Source.*` for all of one source. */
+    on(topic: "viewers", fn: (value: Viewers, old: boolean | undefined) => void): Api;
+    on(topic: "song", fn: (value: Song, old: boolean | undefined) => void): Api;
+    on(topic: "ad", fn: (value: Ad, old: boolean | undefined) => void): Api;
+    on(topic: string, fn: (value: any, old: boolean | undefined) => void): Api;
+    /**
+     * Any Streamerz event by `Source.Type` ("Twitch.Follow"), or `Source.*` for all of one source. Older
+     * names ("ObsStudio.SceneChanged") still work; the handler is given the current one.
+     */
     event(name: string, fn: (data: any, name: string) => void): Api;
 
     /** Every chat message of every connected platform. Needs `chat.read`. */
@@ -286,7 +296,7 @@ declare namespace Streamerz {
     /** The actions connected to this overlay. Needs `actions.run`. */
     actions(): Promise<Action[]>;
     /** Send to chat, on every connected platform by default. Needs `chat.send`. */
-    say(text: string, options?: { platform?: Platform | "all"; bot?: boolean }): Promise<unknown>;
+    say(text: string, options?: { platform?: Platform | "all"; bot?: boolean }): Promise<{ ok: boolean; platforms: Platform[] }>;
     /** Keep a value of the overlay across restarts (`%group.name%` in actions). Needs `values.write`. */
     set(name: string, value: unknown): Promise<unknown>;
     get(name: string): Promise<any>;

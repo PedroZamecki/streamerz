@@ -1,11 +1,13 @@
 //! Core prompts are ordinary in-window dialogs; the core owns their lifetime and answers.
+use super::form::footer_button;
 use super::slot::Slot;
 use crate::theme::{CONTROL_HEIGHT, FONT_MICRO, LINE_MICRO, SPACE_SM, SPACE_XS};
 use crate::{i18n::tr, send};
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputState},
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable, Sizable, WindowExt,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -101,6 +103,8 @@ pub struct Prompt {
     pub pending: bool,
     pub error: Option<crate::error::StreamerzError>,
     buttons_view: Entity<Slot<Self>>,
+    /// The input takes the focus at the first render, once the dialog is open.
+    autofocus: bool,
 }
 impl Prompt {
     pub fn new(model: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -111,6 +115,7 @@ impl Prompt {
             })
         });
         Self {
+            autofocus: input.is_some(),
             model,
             input,
             selected: None,
@@ -131,6 +136,56 @@ impl Prompt {
         self.error = None;
         cx.notify();
     }
+    /// Opens the prompt as its dialog. Escape and the close button cancel it, Enter answers as its main
+    /// button does, and either way the dialog stays until the core takes the answer.
+    pub fn open(prompt: &Entity<Self>, title: String, window: &mut Window, cx: &mut App) {
+        let model = &prompt.read(cx).model;
+        let width = if model["kind"] == "notice" && model["markdown"] == true {
+            620.
+        } else {
+            448.
+        };
+        let prompt = prompt.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            super::dialog::shell(dialog, title.clone(), width, window, cx)
+                .child(super::dialog::body(prompt.clone()))
+                .footer(prompt.read(cx).buttons_view())
+                .on_ok({
+                    let prompt = prompt.clone();
+                    move |_, _, cx| {
+                        prompt.update(cx, |prompt, cx| prompt.accept(cx));
+                        false
+                    }
+                })
+                .on_cancel({
+                    let prompt = prompt.clone();
+                    move |_, _, cx| {
+                        prompt.update(cx, |prompt, cx| prompt.cancel(cx));
+                        false
+                    }
+                })
+        });
+    }
+    /// Answers as the main button does. A wait has none, and a choice not yet made has nothing to say.
+    fn accept(&mut self, cx: &mut Context<Self>) {
+        let value = match self.model["kind"].as_str() {
+            Some("wait") => return,
+            // A confirm with no yes is only acknowledged, by its one button.
+            Some("confirm") => json!(self.model["yes"].as_str().is_some_and(|yes| !yes.is_empty())),
+            Some("choice") => match &self.selected {
+                Some(selected) => json!(selected),
+                None => return,
+            },
+            // A notice is only acknowledged: it has no box to read.
+            Some("notice") => Value::Null,
+            _ => json!(self
+                .input
+                .as_ref()
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default()),
+        };
+        self.answer(value, cx);
+    }
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.answer(
             if self.model["kind"] == "confirm" {
@@ -148,6 +203,11 @@ impl Render for Prompt {
         let notice = self.model["kind"] == "notice";
         let confirm = self.model["kind"] == "confirm";
         let choice = self.model["kind"] == "choice";
+        if std::mem::take(&mut self.autofocus) {
+            if let Some(input) = &self.input {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
         let mut body = div().w_full().min_w_0().flex().flex_col().gap(px(SPACE_SM));
         if let Some(err) = &self.error {
             body = body.child(super::notice::error(err, cx));
@@ -205,16 +265,31 @@ impl Render for Prompt {
             for (index, option) in self.model["options"].as_array().into_iter().flatten().enumerate() {
                 let id = option["id"].as_str().unwrap_or_default().to_owned();
                 let selected = self.selected.as_ref() == Some(&id);
+                let focused = id.clone();
                 body = body.child(
-                    Button::new(("prompt-choice", index))
-                        .h(px(CONTROL_HEIGHT))
-                        .label(option["label"].as_str().unwrap_or_default().to_owned())
-                        .disabled(self.pending)
-                        .when(selected, |button| button.primary())
-                        .on_click(cx.listener(move |prompt, _, _, cx| {
-                            prompt.selected = Some(id.clone());
-                            cx.notify();
-                        })),
+                    div()
+                        .flex()
+                        .flex_col()
+                        // Enter on a focused option picks it first, so it never answers with another one.
+                        .on_action(cx.listener(move |prompt, _: &Confirm, _, cx| {
+                            if prompt.selected.as_ref() == Some(&focused) {
+                                prompt.accept(cx);
+                            } else {
+                                prompt.selected = Some(focused.clone());
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            Button::new(("prompt-choice", index))
+                                .h(px(CONTROL_HEIGHT))
+                                .label(option["label"].as_str().unwrap_or_default().to_owned())
+                                .disabled(self.pending)
+                                .when(selected, |button| button.primary())
+                                .on_click(cx.listener(move |prompt, _, _, cx| {
+                                    prompt.selected = Some(id.clone());
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
         } else if let Some(input) = &self.input {
@@ -257,48 +332,23 @@ impl Prompt {
         };
         // A confirm with no yes is only acknowledged: its one button (OK) is the main one.
         let only_no = confirm && yes.is_empty();
-        let right = div()
-            .flex()
-            .gap(px(SPACE_SM))
-            .when(!notice, |row| {
-                row.child(
-                    Button::new("cancel-prompt")
-                        .h(px(CONTROL_HEIGHT))
-                        .label(no.to_owned())
-                        .when(only_no, |button| button.primary())
-                        .disabled(self.pending)
-                        .on_click(cx.listener(|prompt, _, _, cx| prompt.cancel(cx))),
-                )
-            })
-            .when(!waiting && !only_no, |row| {
-                row.child(
-                    Button::new("answer-prompt")
-                        .h(px(CONTROL_HEIGHT))
-                        .primary()
-                        .label(yes.to_owned())
-                        .disabled(self.pending || choice && self.selected.is_none())
-                        .on_click(cx.listener(move |prompt, _, _, cx| {
-                            // A notice is only acknowledged: it has no box to read.
-                            let value = if confirm {
-                                json!(true)
-                            } else if choice {
-                                let Some(selected) = prompt.selected.clone() else {
-                                    return;
-                                };
-                                json!(selected)
-                            } else if notice {
-                                Value::Null
-                            } else {
-                                json!(prompt
-                                    .input
-                                    .as_ref()
-                                    .map(|input| input.read(cx).value().to_string())
-                                    .unwrap_or_default())
-                            };
-                            prompt.answer(value, cx);
-                        })),
-                )
-            });
+        let cancel = (!notice).then(|| {
+            let button = Button::new("cancel-prompt")
+                .h(px(CONTROL_HEIGHT))
+                .label(no.to_owned())
+                .when(only_no, |button| button.primary())
+                .disabled(self.pending);
+            footer_button(button, cx, |prompt: &mut Self, _, cx| prompt.cancel(cx))
+        });
+        let answer = (!waiting && !only_no).then(|| {
+            let button = Button::new("answer-prompt")
+                .h(px(CONTROL_HEIGHT))
+                .primary()
+                .label(yes.to_owned())
+                .disabled(self.pending || choice && self.selected.is_none());
+            footer_button(button, cx, |prompt: &mut Self, _, cx| prompt.accept(cx))
+        });
+        let right = div().flex().gap(px(SPACE_SM)).children(cancel).children(answer);
         super::dialog::footer(None, right, cx)
     }
 
@@ -311,10 +361,11 @@ impl Prompt {
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::Prompt;
-    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use gpui_kit::component::WindowExt;
+    use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
     use gpui_kit::{
-        div, px, size, AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
-        WindowBounds, WindowOptions,
+        div, px, size, AppContext, Bounds, Entity, Focusable, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, Window, WindowBounds, WindowOptions,
     };
     use serde_json::json;
 
@@ -462,5 +513,160 @@ mod tests {
             assert!(prompt.read(cx).pending);
         })
         .unwrap();
+    }
+
+    /// A prompt in its dialog, opened as the app opens it, over a notice drawn on the page.
+    fn open_in_dialog(
+        model: serde_json::Value,
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::WindowHandle<gpui_kit::base::Root>, Entity<Prompt>) {
+        let (window, _) = open_prompt(json!({"id": 1, "kind": "notice", "text": "Behind"}), cx);
+        let prompt = cx
+            .update_window(window.into(), |_, window, cx| {
+                let prompt = cx.new(|cx| Prompt::new(model, window, cx));
+                Prompt::open(&prompt, "Question".into(), window, cx);
+                prompt
+            })
+            .unwrap();
+        settle(window, cx);
+        (window, prompt)
+    }
+
+    fn settle(window: gpui_kit::WindowHandle<gpui_kit::base::Root>, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn press(key: &str, window: gpui_kit::WindowHandle<gpui_kit::base::Root>, cx: &mut TestAppContext) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.key_down(key, false, cx);
+            window.key_up(key, cx);
+        })
+        .unwrap();
+        settle(window, cx);
+    }
+
+    fn tab_to(
+        id: impl Into<gpui_kit::ElementId>,
+        window: gpui_kit::WindowHandle<gpui_kit::base::Root>,
+        cx: &mut TestAppContext,
+    ) {
+        let id = id.into();
+        for _ in 0..12 {
+            press("tab", window, cx);
+            let there = cx
+                .update_window(window.into(), |_, window, _| window.find(id.clone()).focused())
+                .unwrap();
+            if there == Some(true) {
+                return;
+            }
+        }
+        panic!("Tab never reached {id:?}");
+    }
+
+    /// Whether the prompt has answered, with its dialog still there for the core to close.
+    fn answered(
+        prompt: &Entity<Prompt>,
+        window: gpui_kit::WindowHandle<gpui_kit::base::Root>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter must not close the dialog by itself"
+            );
+            prompt.read(cx).pending
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn input_prompt_in_its_dialog_has_the_focus_and_enter_answers(cx: &mut TestAppContext) {
+        let model = json!({"id": 11, "kind": "input", "title": "Rename", "prompt": "New name", "text": "Initial"});
+        let (window, prompt) = open_in_dialog(model, cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let input = prompt.read(cx).input.clone().expect("input");
+            assert!(
+                input.read(cx).focus_handle(cx).is_focused(window),
+                "the box takes the focus"
+            );
+        })
+        .unwrap();
+        assert!(!answered(&prompt, window, cx));
+        press("enter", window, cx);
+        assert!(answered(&prompt, window, cx), "Enter answers");
+    }
+
+    #[gpui_kit::test]
+    fn enter_answers_a_confirm_and_a_notice(cx: &mut TestAppContext) {
+        let (window, prompt) = open_in_dialog(
+            json!({"id": 12, "kind": "confirm", "text": "Proceed?", "yes": "Yes", "no": "No"}),
+            cx,
+        );
+        press("enter", window, cx);
+        assert!(answered(&prompt, window, cx));
+
+        let notice = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.close_dialog(cx);
+                let notice = cx.new(|cx| Prompt::new(json!({"id": 13, "kind": "notice", "text": "Done"}), window, cx));
+                Prompt::open(&notice, "Notice".into(), window, cx);
+                notice
+            })
+            .unwrap();
+        settle(window, cx);
+        press("enter", window, cx);
+        assert!(answered(&notice, window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn enter_does_nothing_on_a_wait_or_a_choice_not_made(cx: &mut TestAppContext) {
+        let (window, prompt) = open_in_dialog(json!({"id": 14, "kind": "wait", "text": "Log in"}), cx);
+        press("enter", window, cx);
+        assert!(!answered(&prompt, window, cx));
+
+        let model =
+            json!({"id": 15, "kind": "choice", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]});
+        let choice = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.close_dialog(cx);
+                let choice = cx.new(|cx| Prompt::new(model, window, cx));
+                Prompt::open(&choice, "Pick".into(), window, cx);
+                choice
+            })
+            .unwrap();
+        settle(window, cx);
+        press("enter", window, cx);
+        assert!(!answered(&choice, window, cx));
+
+        // Enter on a focused option picks that one; a second Enter answers with it.
+        cx.update_window(window.into(), |_, _, cx| {
+            choice.update(cx, |prompt, cx| {
+                prompt.selected = Some("a".into());
+                cx.notify();
+            })
+        })
+        .unwrap();
+        tab_to(("prompt-choice", 1usize), window, cx);
+        press("enter", window, cx);
+        assert!(!answered(&choice, window, cx));
+        cx.update_window(window.into(), |_, _, cx| {
+            assert_eq!(choice.read(cx).selected.as_deref(), Some("b"))
+        })
+        .unwrap();
+        press("enter", window, cx);
+        assert!(answered(&choice, window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_focused_cancel_cancels_instead_of_answering(cx: &mut TestAppContext) {
+        // With nothing chosen the main button would do nothing, so an answer here is Cancel's.
+        let model = json!({"id": 16, "kind": "choice", "options": [{"id": "a", "label": "A"}]});
+        let (window, prompt) = open_in_dialog(model, cx);
+        tab_to("cancel-prompt", window, cx);
+        press("enter", window, cx);
+        assert!(answered(&prompt, window, cx));
     }
 }

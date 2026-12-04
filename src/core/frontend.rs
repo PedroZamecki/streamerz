@@ -6,14 +6,14 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Notify;
 
@@ -219,6 +219,41 @@ impl Changes {
         self.ready.notified().await;
         self.topics.swap(0, Ordering::AcqRel)
     }
+    /// A new window reads its page, the prompts and the look itself: what changed before it opened
+    /// is dropped, so it doesn't read them all again right away. Kept: dev commands waiting to go
+    /// out and the raise that brings it to the front.
+    fn opening(&self) {
+        self.topics.fetch_and(Self::KEPT_ON_OPEN, Ordering::AcqRel);
+    }
+    const KEPT_ON_OPEN: u32 = 64 | 128;
+}
+
+/// The `core.changed` topics worth telling a window that shows `tab`. The chat and the overlay preview
+/// only matter on their own page (opening it reads them fresh); the log stays, since the sidebar's
+/// connection summary follows it.
+fn topic_names(topics: u32, tab: &str) -> Vec<&'static str> {
+    // A window with no page remembered opens on the chat.
+    let tab = if tab.is_empty() { "Chat" } else { tab };
+    let mut topics = topics;
+    if tab != "Chat" {
+        topics &= !2;
+    }
+    if tab != "Overlays" {
+        topics &= !256;
+    }
+    [
+        (1, "config"),
+        (2, "chat"),
+        (4, "log"),
+        (8, "images"),
+        (16, "theme"),
+        (32, "prompts"),
+        (128, "raise"),
+        (256, "preview"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, name)| (topics & bit != 0).then_some(name))
+    .collect()
 }
 
 pub struct Frontend {
@@ -302,17 +337,84 @@ pub(crate) fn handle_diag_request(request: &Value, crash_info: &mut Option<Crash
     }
 }
 
-/// Drains any buffered diagnostic frames from the child's stdout after process exit.
+/// Read final diagnostic frames without dispatching requests from a closing window.
+async fn read_diag_frames<R: AsyncBufRead + Unpin>(
+    output: &mut protocol::Reader<R>,
+    crash_info: &mut Option<CrashInfo>,
+) {
+    while let Ok(Some(frame)) = output.read().await {
+        handle_diag_request(&frame, crash_info);
+    }
+}
+
 async fn drain_diag_frames<R: AsyncBufRead + Unpin>(
     output: &mut protocol::Reader<R>,
     crash_info: &mut Option<CrashInfo>,
 ) {
-    let _ = tokio::time::timeout(Duration::from_millis(200), async {
-        while let Ok(Some(frame)) = output.read().await {
-            handle_diag_request(&frame, crash_info);
+    let _ = tokio::time::timeout(Duration::from_millis(200), read_diag_frames(output, crash_info)).await;
+}
+
+/// Keep the operation and OS error together when a renderer pipe fails.
+fn pipe_error(operation: &str, error: io::Error) -> io::Error {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) {
+        return io::Error::new(io::ErrorKind::BrokenPipe, format!("{operation}: {error}"));
+    }
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
+
+async fn send_frame(input: &mut (impl AsyncWrite + Unpin), value: &Value, operation: &str) -> io::Result<()> {
+    protocol::write(input, value)
+        .await
+        .map_err(|error| pipe_error(operation, error))
+}
+
+/// Reap the child before reporting a pipe failure, and collect any final panic or log frames.
+async fn finish_session<R: AsyncBufRead + Unpin>(
+    child: &mut Child,
+    pid: Option<u32>,
+    output: &mut protocol::Reader<R>,
+    result: io::Result<Option<ExitStatus>>,
+    crash_info: &mut Option<CrashInfo>,
+) -> io::Result<(bool, bool, String)> {
+    let (status, failure, killed) = match result {
+        Ok(Some(status)) => (status, None, false),
+        end => {
+            let failure = end.err();
+            let waited = {
+                let wait = tokio::time::timeout(Duration::from_secs(2), child.wait());
+                tokio::pin!(wait);
+                tokio::select! {
+                    result = &mut wait => result,
+                    () = read_diag_frames(output, crash_info) => wait.await,
+                }
+            };
+            match waited {
+                Ok(result) => (result?, failure, false),
+                Err(_) => match child.start_kill() {
+                    Ok(()) => (child.wait().await?, failure, true),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => (child.wait().await?, failure, false),
+                    Err(error) => return Err(error),
+                },
+            }
         }
-    })
-    .await;
+    };
+    drain_diag_frames(output, crash_info).await;
+    let failed = failure
+        .as_ref()
+        .is_some_and(|error| !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof));
+    let stopped = !killed && stopped_from_outside(&status);
+    let mut summary = status.to_string();
+    if let Some(pid) = pid {
+        summary = format!("PID {pid}, {summary}");
+    }
+    if killed {
+        summary.push_str(", terminated by Streamerz after the UI failed to exit within 2 seconds");
+    }
+    if let Some(error) = failure {
+        summary.push_str(&format!(", {error}"));
+    }
+    Ok((status.success() && !failed && !killed, stopped, summary))
 }
 
 impl Frontend {
@@ -375,6 +477,7 @@ impl Frontend {
         requests_tx: tokio::sync::mpsc::Sender<super::requests::Call>,
         recovered_crash: Option<Value>,
     ) -> io::Result<Exit> {
+        changes.opening();
         let mut ready = json!({
             "event": "core.ready",
             "protocol": 1,
@@ -396,99 +499,78 @@ impl Frontend {
         if let Some(crash) = recovered_crash {
             ready["recoveredCrash"] = crash;
         }
-        protocol::write(&mut self.input, &ready).await?;
-        let mut pending = std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<String>>::new();
-        let mut serial = 0u64;
-        let mut requests = FuturesUnordered::new();
-        let mut crash_info: Option<CrashInfo> = None;
-        // The window asks for its first page only once it is open.
+        let pid = self.child.id();
+        let mut crash_info = None;
         let mut opened = false;
-        let exit_status = loop {
-            tokio::select! {
-                frame = self.output.read() => {
-                    let request = match frame {
-                        Ok(Some(request)) => request,
-                        Ok(None) => break None,
-                        Err(error) => {
-                            crate::warn(format!("Frontend pipe read failed: {error}"));
-                            break None;
+        let result = async {
+            send_frame(&mut self.input, &ready, "sending UI handshake").await?;
+            let mut pending = std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<String>>::new();
+            let mut serial = 0u64;
+            let mut requests = FuturesUnordered::new();
+            // The window asks for its first page only once it is open.
+            loop {
+                tokio::select! {
+                    frame = self.output.read() => {
+                        let request = match frame {
+                            Ok(Some(request)) => request,
+                            Ok(None) => break Ok(None),
+                            Err(error) => return Err(pipe_error("reading UI request", error)),
+                        };
+                        if !request.get("request").is_some_and(|v| v.is_string()) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "frontend request has no name"));
                         }
-                    };
-                    if !request.get("request").is_some_and(|v| v.is_string()) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "frontend request has no name"));
-                    }
-                    if handle_diag_request(&request, &mut crash_info) {
-                        continue;
-                    }
-                    if request["request"] == "FrontendDevResult" {
-                        if let Some(reply) = request["commandId"].as_u64().and_then(|id| pending.remove(&id)) {
-                            let _ = reply.send(request["result"].as_str().unwrap_or_default().to_owned());
+                        if handle_diag_request(&request, &mut crash_info) {
+                            continue;
                         }
-                        continue;
+                        if request["request"] == "FrontendDevResult" {
+                            if let Some(reply) = request["commandId"].as_u64().and_then(|id| pending.remove(&id)) {
+                                let _ = reply.send(request["result"].as_str().unwrap_or_default().to_owned());
+                            }
+                            continue;
+                        }
+                        opened = true;
+                        // Possession of this inherited pipe establishes the local frontend identity.
+                        let (reply, response) = tokio::sync::oneshot::channel();
+                        requests_tx.send((request, reply)).await.map_err(|_| io::Error::other("backend request channel closed"))?;
+                        requests.push(response);
                     }
-                    opened = true;
-                    // Possession of this inherited pipe establishes the local frontend identity.
-                    let (reply, response) = tokio::sync::oneshot::channel();
-                    requests_tx.send((request, reply)).await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "backend request channel closed"))?;
-                    requests.push(response);
-                }
-                Some(reply) = requests.next(), if !requests.is_empty() => {
-                    let reply = reply.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "backend request was abandoned"))?;
-                    protocol::write(&mut self.input, &reply).await?;
-                }
-                topics = changes.next() => {
-                    if topics == 0 { continue; }
-                    let commands = crate::host::DEV.lock().map(|mut commands| std::mem::take(&mut *commands)).unwrap_or_default();
-                    for (command, reply) in commands {
-                        serial = serial.wrapping_add(1);
-                        pending.insert(serial, reply);
-                        protocol::write(&mut self.input, &json!({"event": "frontend.dev", "commandId": serial, "command": command})).await?;
+                    Some(reply) = requests.next(), if !requests.is_empty() => {
+                        let reply = reply.map_err(|_| io::Error::other("backend request was abandoned"))?;
+                        send_frame(&mut self.input, &reply, "sending UI reply").await?;
                     }
-                    let names: Vec<_> = [(1, "config"), (2, "chat"), (4, "log"), (8, "images"), (16, "theme"), (32, "prompts"), (128, "raise"), (256, "preview")].into_iter().filter_map(|(bit, name)| (topics & bit != 0).then_some(name)).collect();
-                    if !names.is_empty() {
-                        let mut notification = json!({"event":"core.changed", "topics":names});
-                        if topics & 17 != 0 { notification["appearance"] = json!({"dark":crate::host::dark_of(&engine.config()), "animations":engine.config().animations}); }
-                        if topics & 1 != 0 { notification["debugLog"] = json!(crate::debug_log()); }
-                        protocol::write(&mut self.input, &notification).await?;
+                    topics = changes.next() => {
+                        if topics == 0 { continue; }
+                        let commands = crate::host::DEV.lock().map(|mut commands| std::mem::take(&mut *commands)).unwrap_or_default();
+                        for (command, reply) in commands {
+                            serial = serial.wrapping_add(1);
+                            pending.insert(serial, reply);
+                            send_frame(&mut self.input, &json!({"event": "frontend.dev", "commandId": serial, "command": command}), "sending UI dev command").await?;
+                        }
+                        let names = topic_names(topics, &engine.config().window.tab);
+                        if !names.is_empty() {
+                            let mut notification = json!({"event":"core.changed", "topics":names});
+                            if topics & 17 != 0 { notification["appearance"] = json!({"dark":crate::host::dark_of(&engine.config()), "animations":engine.config().animations}); }
+                            if topics & 1 != 0 { notification["debugLog"] = json!(crate::debug_log()); }
+                            send_frame(&mut self.input, &notification, "sending UI update").await?;
+                        }
                     }
-                }
-                status = self.child.wait() => {
-                    drain_diag_frames(&mut self.output, &mut crash_info).await;
-                    break Some(status?);
+                    status = self.child.wait() => {
+                        break status.map(Some);
+                    }
                 }
             }
-        };
+        }
+        .await;
 
-        let status = match exit_status {
-            Some(status) => status,
-            None => match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    self.child.kill().await.or_else(|error| {
-                        if error.kind() == io::ErrorKind::InvalidInput {
-                            Ok(())
-                        } else {
-                            Err(error)
-                        }
-                    })?;
-                    self.child.wait().await?
-                }
-            },
-        };
-
+        drop(self.input);
+        let result = finish_session(&mut self.child, pid, &mut self.output, result, &mut crash_info).await;
         // The overlay preview is drawn only by the window: it goes with it.
         crate::overlay_preview::stop();
-        let stopped = stopped_from_outside(&status);
+        let (success, stopped, summary) = result?;
         if stopped && crash_info.is_none() {
-            crate::say(format!("The window was closed from outside Streamerz ({status})"));
+            crate::say(format!("The window was closed from outside Streamerz ({summary})"));
         }
-        Ok(exit_of(
-            opened,
-            status.success(),
-            stopped,
-            crash_info,
-            status.to_string(),
-        ))
+        Ok(exit_of(opened, success, stopped, crash_info, summary))
     }
 }
 
@@ -784,6 +866,63 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_error_232_keeps_the_pipe_operation_and_os_error() {
+        let error = pipe_error("sending UI update", io::Error::from_raw_os_error(232));
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(error.to_string().contains("sending UI update"));
+        assert!(error.to_string().contains("232"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_ui_write_keeps_the_child_exit_status_and_final_diagnostics() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for code in [0, 23] {
+                let mut child = Command::new("sh")
+                    .args(["-c", r#"exec 0<&-; printf '{"request":"FrontendLog","text":"last UI diagnostic (%s)"}\n' "$1"; exit "$1""#, "sh", &code.to_string()])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let pid = child.id().unwrap();
+                let mut input = child.stdin.take().unwrap();
+                let mut output = BufReader::new(child.stdout.take().unwrap());
+                // The marker is written after the child closes its input. Leave the frame buffered.
+                use tokio::io::AsyncBufReadExt;
+                assert!(!output.fill_buf().await.unwrap().is_empty());
+                let error = send_frame(&mut input, &json!({"event":"core.changed"}), "sending UI update")
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                drop(input);
+
+                let (success, stopped, summary) = finish_session(
+                    &mut child,
+                    Some(pid),
+                    &mut protocol::Reader::new(output),
+                    Err(error),
+                    &mut None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(success, code == 0);
+                assert!(!stopped);
+                assert!(summary.contains(&format!("PID {pid}, exit status: {code}")), "{summary}");
+                assert!(summary.contains("sending UI update"), "{summary}");
+                let marker = format!("last UI diagnostic ({code})");
+                assert!(crate::log_tail_tagged(20).iter().any(|line| line.contains(&marker)));
+            }
+        });
+    }
+
     #[test]
     fn only_diagnostic_frames_are_kept_by_the_backend() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -847,6 +986,57 @@ mod tests {
             changes.mark(event);
             assert_eq!(changes.topics.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn a_new_window_drops_what_changed_before_it_but_keeps_dev_commands_and_the_raise() {
+        use crate::host::Event;
+        let changes = Changes::default();
+        for event in [
+            Event::Changed,
+            Event::Chat,
+            Event::Log,
+            Event::Image,
+            Event::Theme,
+            Event::Input,
+            Event::Preview,
+        ] {
+            changes.mark(event);
+        }
+        changes.opening();
+        assert_eq!(
+            changes.topics.load(Ordering::Acquire),
+            0,
+            "stale page topics read again"
+        );
+        changes.mark(Event::Dev);
+        changes.mark(Event::Show);
+        changes.mark(Event::Changed);
+        changes.opening();
+        assert_eq!(changes.topics.load(Ordering::Acquire), 64 | 128);
+        assert_eq!(topic_names(64 | 128, "Chat"), ["raise"]);
+    }
+
+    #[test]
+    fn chat_and_preview_reach_only_their_own_page() {
+        let all = 1 | 2 | 4 | 8 | 16 | 32 | 128 | 256;
+        assert_eq!(
+            topic_names(all, "Settings"),
+            ["config", "log", "images", "theme", "prompts", "raise"]
+        );
+        assert_eq!(
+            topic_names(all, "Chat"),
+            ["config", "chat", "log", "images", "theme", "prompts", "raise"]
+        );
+        // No page remembered: the window opens on the chat.
+        assert_eq!(topic_names(2, ""), ["chat"]);
+        assert_eq!(
+            topic_names(all, "Overlays"),
+            ["config", "log", "images", "theme", "prompts", "raise", "preview"]
+        );
+        // The log feeds the sidebar's connection summary on every page.
+        assert_eq!(topic_names(4, "Settings"), ["log"]);
+        assert!(topic_names(2 | 256, "Log").is_empty());
     }
 }
 

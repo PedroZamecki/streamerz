@@ -251,7 +251,8 @@ try {
   check(await t.js("alertBox.waiting.length") === 0, "its single gifts don't follow");
   await ask({ request: "StreamerzOverlayPublish", topic: "alertbox", value: { do: "clear" } });
   await t.until("stage.querySelectorAll('.alert').length === 0");
-  const rose = n => alert("tiktok", "Dee", "gift", { giftName: "Rose", giftId: 5655, repeatCount: n, coins: n });
+  // A combo comes once per tick (giftType 1), with repeatEnd on the last one.
+  const rose = n => alert("tiktok", "Dee", "gift", { giftName: "Rose", giftId: 5655, giftType: 1, repeatCount: n, repeatEnd: n === 5, coins: n });
   await box([rose(1)]);
   check(await t.until("stage.querySelector('.count')?.textContent === 'x1'"), "a TikTok gift shows its count");
   await box([rose(2)]);
@@ -467,8 +468,11 @@ try {
   check(await dockTab.until("document.querySelectorAll('.row').length === 3 && !document.querySelector('.switch').checked && document.querySelector('.switch').offsetWidth === 34"), "the controls dock draws them as they are");
   await dockTab.js("document.querySelector('.switch').click(); 1");
   check(await t.until("card.style.visibility === ''"), "a toggle of the dock reaches the page");
-  await dockTab.js("[...document.querySelectorAll('button')].find(b => b.textContent.includes('Add a minute')).click(); 1");
+  // Add a minute moves the saved target, so a reload keeps it.
   await values("Countdown to", { target: Date.now() + 30000 });
+  // The end ("Starting now!") stays its few seconds before the new target shows.
+  check(await t.until("/^0:[23]\\d$/.test(time.textContent)", 12000), "the page counts to the set target: " + await t.js("time.textContent"));
+  await dockTab.js("[...document.querySelectorAll('button')].find(b => b.textContent.includes('Add a minute')).click(); 1");
   check(await t.until("/^1:[23]\\d$/.test(time.textContent)", 4000), "a button of the dock adds a minute: " + await t.js("time.textContent"));
   await dockTab.shot("/tmp/szoverlay/example-countdown-to-dock.png");
   check(dockTab.errors.length === 0, "the dock has no page errors " + dockTab.errors.join(" | "));

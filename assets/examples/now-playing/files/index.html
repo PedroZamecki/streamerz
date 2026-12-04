@@ -119,7 +119,7 @@ streamerz.onSettings(s => {
   $("progress").hidden = s.showProgress === false;
   $("now").hidden = $("end").hidden = s.showTime === false;
   paint();
-  show();
+  show(true);
 });
 
 streamerz.song(s => {
@@ -174,16 +174,16 @@ function syncTicker() {
   else if (!running && ticker) { clearInterval(ticker); ticker = 0; }
 }
 
-function show() {
+function show(remeasure = false) {
   const card = $("card");
   const on = !!(song && song.title) && (song.playing || settings.hideWhenPaused === false);
   card.classList.toggle("playing", !!(song && song.playing));
   syncTicker();
   if (!on) return card.classList.add("away");
 
-  set("title", song.title);
-  set("artist", song.artist || "");
-  set("album", song.album || "");
+  set("title", song.title, remeasure);
+  set("artist", song.artist || "", remeasure);
+  set("album", song.album || "", remeasure);
   if (song.cover !== lastCover) {
     lastCover = song.cover;
     $("cover").style.backgroundImage = song.cover ? cssUrl(song.cover) : "";
@@ -212,11 +212,11 @@ function show() {
 }
 
 // Text into a line, and whether it is too long to fit (then it slides).
-function set(id, text) {
+function set(id, text, force) {
   const line = $(id), span = line.firstElementChild;
-  if (span.textContent === text) return;
+  if (!force && span.textContent === text) return;
   span.textContent = text;
-  const over = span.offsetWidth - line.clientWidth;
+  const over = Math.max(0, span.offsetWidth - line.clientWidth);
   line.classList.toggle("long", over > 4);
   line.style.setProperty("--over", -over + "px");
   line.style.setProperty("--time", Math.max(5, over / 25) + "s");

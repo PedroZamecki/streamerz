@@ -2291,7 +2291,14 @@ mod tests {
             parse_when("2026-11-15T20:00:00Z"),
             crate::fmt::parse_iso("2026-11-15T20:00:00Z")
         );
-        assert!(parse_when("tomorrow").is_none());
+        for invalid in [
+            "tomorrow",
+            "2026-02-29 20:00",
+            "2026-11-15 24:01",
+            "2026-11-15T20:00:00+02:99",
+        ] {
+            assert!(parse_when(invalid).is_none(), "{invalid}");
+        }
         // A local time keeps the offset of its own day, winter or summer.
         for (typed, iso) in [
             ("2026-01-15 20:00", "2026-01-15T20:00:00Z"),

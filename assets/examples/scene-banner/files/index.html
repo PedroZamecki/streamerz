@@ -12,7 +12,7 @@
 <body>
 <div id="banner" hidden></div>
 <script>
-// When OBS changes scene (ObsStudio.SceneChanged), the banner says what its row says for that scene.
+// When OBS changes scene (Obs.SceneChanged), the banner says what its row says for that scene.
 // The look comes from the newer kinds of setting: streamerz.css, streamerz.place, streamerz.animate.
 let s = {}, timer, seq = 0;
 
@@ -46,7 +46,7 @@ streamerz.onSettings(next => {
   streamerz.place(banner, s.where);
 });
 
-streamerz.event("ObsStudio.SceneChanged", e => show(e.sceneName || e["obs.sceneName"]));
+streamerz.event("Obs.SceneChanged", e => show(e.sceneName || e["obs.sceneName"]));
 </script>
 </body>
 </html>

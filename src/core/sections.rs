@@ -354,7 +354,7 @@ fn namespace_sections(mut sections: Vec<Value>, namespace: &str) -> Vec<Value> {
 }
 
 fn spotify_on(config: &crate::Config) -> bool {
-    config.spotify.enabled && !config.spotify.token.access_token.is_empty()
+    crate::spotify::state(&config.spotify).api_ready
 }
 
 fn integrations(engine: &Rc<Engine>) -> Vec<Value> {

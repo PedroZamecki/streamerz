@@ -149,10 +149,38 @@ impl Catalog {
             .flatten()
             .any(|s| s.title == tr("emotes.missing_scope"))
     }
+
+    /// Whether every configured platform got at least one emote source (so a partial catalog where
+    /// Kick or Twitch failed transiently is not cached as fresh for 12 hours).
+    fn complete_for(&self, p: &LoadParams) -> bool {
+        if !p.kick_slug.is_empty()
+            && self.kick_native.iter().all(|s| s.emotes.is_empty())
+            && self.kick_7tv.iter().all(|s| s.emotes.is_empty())
+        {
+            return false;
+        }
+        if !p.tw_chan_id.is_empty()
+            && self.twitch_7tv[0].iter().all(|s| s.emotes.is_empty())
+            && self.twitch_bttv.iter().all(|s| s.emotes.is_empty())
+            && self.twitch_ffz.iter().all(|s| s.emotes.is_empty())
+        {
+            return false;
+        }
+        true
+    }
 }
 
 struct Store {
-    last_key: String,
+    /// Latest config key requested by the app.
+    want_key: String,
+    /// Config key currently loaded in `cat`/`lookup`.
+    loaded_key: String,
+    /// Config key currently being fetched in the background (aborted if superseded).
+    in_flight: Option<(String, tokio::task::AbortHandle)>,
+    /// When `loaded_key` was refreshed in memory (re-fetches automatically after `FRESH`).
+    loaded_at: Option<std::time::Instant>,
+    /// Last failed key and when it failed (retried after `FAIL_RETRY`).
+    failed: Option<(String, std::time::Instant)>,
     /// Fast lookup maps for chat line rendering: `[twitch, kick, youtube]`.
     lookup: [HashMap<String, String>; 3],
     kick_tags: HashMap<String, String>,
@@ -166,7 +194,11 @@ fn store() -> &'static Mutex<Store> {
     static S: OnceLock<Mutex<Store>> = OnceLock::new();
     S.get_or_init(|| {
         Mutex::new(Store {
-            last_key: String::new(),
+            want_key: String::new(),
+            loaded_key: String::new(),
+            in_flight: None,
+            loaded_at: None,
+            failed: None,
             lookup: [HashMap::new(), HashMap::new(), HashMap::new()],
             kick_tags: HashMap::new(),
             seen_kick: HashMap::new(),
@@ -289,11 +321,29 @@ fn catalog(s: &Store, platform: &str, word: &str) -> Option<String> {
     s.lookup[i].get(word).cloned()
 }
 
-/// What a chatter's own 7TV emotes are: `Some(name -> url)` once looked up, `None` while it's asked.
-type Personal = Option<HashMap<String, String>>;
+/// What a chatter's own 7TV emotes are: ready map once confirmed, loading while in flight, or
+/// failed with a retry timestamp on network/API errors (never permanently poisoned).
+enum Personal {
+    Loading,
+    Ready(HashMap<String, String>),
+    Failed(std::time::Instant),
+}
 
 /// Chatters looked up before the oldest are forgotten (their sets are small, but chats are long).
 const PERSONAL_MAX: usize = 400;
+const PERSONAL_FAIL_RETRY: std::time::Duration = std::time::Duration::from_secs(120);
+/// Cap concurrent chatter 7TV lookups so busy chats cannot flood 7TV into HTTP 429 rate limits.
+static PERSONAL_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Unix timestamp until which optional chatter 7TV lookups pause after an HTTP 429 response.
+static SEVENTV_BACKOFF_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn seventv_backed_off() -> bool {
+    crate::fmt::now_secs() < SEVENTV_BACKOFF_UNTIL.load(Ordering::Relaxed)
+}
+
+fn note_seventv_rate_limit() {
+    SEVENTV_BACKOFF_UNTIL.store(crate::fmt::now_secs().saturating_add(60), Ordering::Relaxed);
+}
 
 fn personal_store() -> &'static Mutex<HashMap<String, Personal>> {
     static S: OnceLock<Mutex<HashMap<String, Personal>>> = OnceLock::new();
@@ -302,13 +352,10 @@ fn personal_store() -> &'static Mutex<HashMap<String, Personal>> {
 
 /// The emote called `word` in the personal 7TV set of chatter `uid` on `platform`, if it's known.
 pub fn personal(platform: &str, uid: &str, word: &str) -> Option<String> {
-    personal_store()
-        .lock()
-        .ok()?
-        .get(&format!("{platform}:{uid}"))?
-        .as_ref()?
-        .get(word)
-        .cloned()
+    match personal_store().lock().ok()?.get(&format!("{platform}:{uid}"))? {
+        Personal::Ready(map) => map.get(word).cloned(),
+        Personal::Loading | Personal::Failed(_) => None,
+    }
 }
 
 /// Looks up the personal 7TV set of a chatter, once: their own emotes, which everyone with 7TV sees in
@@ -321,51 +368,111 @@ pub fn want_personal(platform: &str, uid: &str) {
         _ => return,
     };
     let Some(cmds) = crate::engine::commands() else { return };
-    if uid.is_empty() || crate::memory_saver() {
+    if uid.is_empty() || crate::memory_saver() || seventv_backed_off() {
         return;
     }
+    // Let the channel's own emote catalog finish loading before spending 7TV budget on individual chatters.
+    if store().lock().is_ok_and(|st| st.in_flight.is_some()) {
+        return;
+    }
+    let Ok(permit) = PERSONAL_SEM.try_acquire() else {
+        return;
+    };
     let key = format!("{platform}:{uid}");
     {
         let Ok(mut m) = personal_store().lock() else { return };
-        if m.contains_key(&key) {
-            return;
+        match m.get(&key) {
+            Some(Personal::Loading | Personal::Ready(_)) => return,
+            Some(Personal::Failed(at)) if at.elapsed() < PERSONAL_FAIL_RETRY => return,
+            _ => {}
         }
         if m.len() >= PERSONAL_MAX {
             m.clear();
         }
-        m.insert(key.clone(), None);
+        m.insert(key.clone(), Personal::Loading);
     }
     let x = crate::host::image_scale();
     let uid = uid.to_string();
     tell(cmds, move |_| {
         tokio::task::spawn_local(async move {
-            let set = fetch_7tv_personal(plat, &uid, x).await;
-            if let Ok(mut m) = personal_store().lock() {
-                m.insert(key, Some(set.into_iter().collect()));
+            let _permit = permit;
+            match fetch_7tv_personal(plat, &uid, x).await {
+                Some(set) => {
+                    let had = !set.is_empty();
+                    if let Ok(mut m) = personal_store().lock() {
+                        m.insert(key, Personal::Ready(set.into_iter().collect()));
+                    }
+                    if had {
+                        REV.fetch_add(1, Ordering::Relaxed);
+                        crate::host::images_changed();
+                        crate::host::chat();
+                    }
+                }
+                None => {
+                    if let Ok(mut m) = personal_store().lock() {
+                        m.insert(key, Personal::Failed(std::time::Instant::now()));
+                    }
+                }
             }
-            REV.fetch_add(1, Ordering::Relaxed);
-            crate::host::images_changed();
         });
     });
 }
 
-/// 7TV's personal emote set of a chatter (only its GraphQL API has it).
-async fn fetch_7tv_personal(platform: &str, uid: &str, x: u8) -> Vec<(String, String)> {
-    let v = gql_7tv(&format!(
-        "{{ users {{ userByConnection(platform: {platform}, platformId: {}) {{ personalEmoteSet {{ emotes(perPage: 1000) {{ items {{ alias emote {{ id defaultName }} }} }} }} }} }} }}",
-        json!(uid)
-    ))
-    .await;
-    parse_7tv_personal(&v, x)
+/// 7TV's personal and special emote sets of a chatter (only its GraphQL API has them).
+/// Returns `None` on network/HTTP/GraphQL errors so transient failures can be retried.
+async fn fetch_7tv_personal(platform: &str, uid: &str, x: u8) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for page in 1..=5 {
+        let special = if page == 1 {
+            " specialEmoteSets { emotes(perPage: 1000) { items { alias emote { id defaultName } } } }"
+        } else {
+            ""
+        };
+        let v = gql_7tv(&format!(
+            "{{ users {{ userByConnection(platform: {platform}, platformId: {}) {{ personalEmoteSet {{ emotes(page: {page}, perPage: 1000) {{ items {{ alias emote {{ id defaultName }} }} pageCount }} }}{special} }} }} }}",
+            json!(uid)
+        ))
+        .await?;
+        let items = parse_7tv_personal(&v, x);
+        if items.is_empty() && page > 1 {
+            break;
+        }
+        for item in items {
+            if !out.iter().any(|(n, _): &(String, String)| n == &item.0) {
+                out.push(item);
+            }
+        }
+        let page_count = v
+            .pointer("/data/users/userByConnection/personalEmoteSet/emotes/pageCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        if page >= page_count {
+            break;
+        }
+    }
+    Some(out)
 }
 
 fn parse_7tv_personal(v: &Value, x: u8) -> Vec<(String, String)> {
-    parse_7tv_items(
+    let mut out = parse_7tv_items(
         &v.pointer("/data/users/userByConnection/personalEmoteSet/emotes/items")
             .cloned()
             .unwrap_or_default(),
         x,
-    )
+    );
+    if let Some(specials) = v
+        .pointer("/data/users/userByConnection/specialEmoteSets")
+        .and_then(Value::as_array)
+    {
+        for set in specials {
+            for item in parse_7tv_items(&set["emotes"]["items"], x) {
+                if !out.iter().any(|(n, _)| n == &item.0) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Kick's native `[emote:id:name]` tag for `word`, if loaded from Kick's emote catalog.
@@ -569,6 +676,7 @@ fn apply_catalog(cat: Catalog) {
     }
     REV.fetch_add(1, Ordering::Relaxed);
     crate::host::images_changed();
+    crate::host::chat();
 }
 
 #[derive(Clone)]
@@ -580,7 +688,10 @@ struct LoadParams {
     tw_broadcaster: Option<(String, String)>,
     tw_bot: Option<(String, String)>,
     kick_slug: String,
-    kick_uid: String,
+    /// Watched Kick channel's user ID (what 7TV indexes Kick channels by, distinct from channel_id).
+    kick_chan_uid: String,
+    /// Logged-in Kick broadcaster's user ID (for their personal 7TV emote set).
+    kick_acct_uid: String,
     kick_user_slug: Option<String>,
     kick_token: Option<String>,
     yt_chan_id: String,
@@ -606,7 +717,8 @@ impl LoadParams {
             || self.tw_broadcaster.is_some()
             || self.tw_bot.is_some()
             || !self.kick_slug.is_empty()
-            || !self.kick_uid.is_empty()
+            || !self.kick_chan_uid.is_empty()
+            || !self.kick_acct_uid.is_empty()
             || self.kick_token.is_some()
             || !self.yt_chan_id.is_empty()
     }
@@ -644,11 +756,26 @@ impl LoadParams {
             .map(|b| b.token.access_token.clone())
             .or_else(|| cfg.kick.bot.as_ref().map(|b| b.token.access_token.clone()))
             .filter(|t| !t.is_empty());
-        let kick_uid = cfg
+        let kick_acct_uid = cfg
             .kick
-            .channel_id
+            .broadcaster
+            .as_ref()
+            .filter(|a| a.user_id != 0)
+            .map(|a| a.user_id.to_string())
+            .unwrap_or_default();
+        // 7TV indexes Kick channels by their Kick user_id (NOT channel.id). When reading our own
+        // channel without a cached channel_user_id, the logged-in broadcaster's user_id matches.
+        let kick_chan_uid = cfg
+            .kick
+            .channel_user_id
+            .filter(|id| *id != 0)
             .map(|id| id.to_string())
-            .or_else(|| cfg.kick.broadcaster.as_ref().map(|a| a.user_id.to_string()))
+            .or_else(|| {
+                let own = kick_user_slug
+                    .as_deref()
+                    .is_some_and(|u| kick_slug.is_empty() || u == kick_slug);
+                own.then(|| kick_acct_uid.clone()).filter(|s| !s.is_empty())
+            })
             .unwrap_or_default();
         let yt_chan_id = crate::youtube::clean_youtube_channel(&cfg.youtube.channel_id);
         let b_id = tw_broadcaster.as_ref().map_or("", |(id, _)| id.as_str());
@@ -658,9 +785,10 @@ impl LoadParams {
         let bot_tok = tw_bot.as_ref().map_or("", |(_, t)| t.as_str());
         let k_user = kick_user_slug.as_deref().unwrap_or("");
         let k_has_tok = kick_token.is_some();
-        let cache_key =
-            format!("{tw_chan_id}:{b_id}:{b_tok}:{bot_id}:{bot_tok}:{kick_slug}:{kick_uid}:{k_user}:{k_has_tok}:{yt_chan_id}:{x}x");
-        let file_id = format!("{tw_chan_id}-{b_id}-{bot_id}-{kick_slug}-{k_user}-{yt_chan_id}-{x}x")
+        let cache_key = format!(
+            "{tw_chan_id}:{b_id}:{b_tok}:{bot_id}:{bot_tok}:{kick_slug}:{kick_chan_uid}:{kick_acct_uid}:{k_user}:{k_has_tok}:{yt_chan_id}:{x}x"
+        );
+        let file_id = format!("{tw_chan_id}-{b_id}-{bot_id}-{kick_slug}-{kick_chan_uid}-{k_user}-{yt_chan_id}-{x}x")
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -672,13 +800,14 @@ impl LoadParams {
             .collect::<String>();
         Self {
             cache_key,
-            file_name: format!("emote-catalog-{file_id}"),
+            file_name: format!("emote-catalog-v2-{file_id}"),
             x,
             tw_chan_id,
             tw_broadcaster,
             tw_bot,
             kick_slug,
-            kick_uid,
+            kick_chan_uid,
+            kick_acct_uid,
             kick_user_slug,
             kick_token,
             yt_chan_id,
@@ -688,21 +817,59 @@ impl LoadParams {
 
 /// How long saved emote catalogs are considered fresh before refreshing in the background.
 const FRESH: u64 = 12 * 60 * 60;
+/// Wait before retrying an emote catalog fetch that failed completely.
+const CATALOG_FAIL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+/// Most emote catalog files kept on disk across channel switches.
+const KEEP_CATALOG_FILES: usize = 6;
 
 /// Like `load_for_config`, for a caller that already runs on the engine's local set (the core).
 pub fn load_local(config: &Config) {
     if let Some(p) = stale_params(config) {
-        tokio::task::spawn_local(fetch_and_keep(p));
+        let key = p.cache_key.clone();
+        let task = tokio::task::spawn_local(fetch_and_keep(p));
+        if let Ok(mut st) = store().lock() {
+            if let Some((_, old)) = st.in_flight.replace((key, task.abort_handle())) {
+                old.abort();
+            }
+        }
     }
 }
 
 async fn fetch_and_keep(p: LoadParams) {
-    let cat = fetch_all(&p).await;
-    // A catalog the network left empty isn't kept as fresh.
-    if let (true, false, Ok(val)) = (cat.loaded(), cat.wants_login(), serde_json::to_value(&cat)) {
-        crate::cache::save(&p.file_name, &val);
+    let (cat, all_ok) = fetch_all(&p).await;
+    let complete = all_ok && cat.loaded() && !cat.wants_login() && cat.complete_for(&p);
+    if complete {
+        if let Ok(val) = serde_json::to_value(&cat) {
+            crate::cache::save(&p.file_name, &val);
+            crate::cache::prune_prefix("emote-catalog-", "emote-catalog-v2-", KEEP_CATALOG_FILES);
+        }
     }
-    apply_catalog(cat);
+    let apply = {
+        let Ok(mut st) = store().lock() else { return };
+        if st.in_flight.as_ref().is_some_and(|(k, _)| k == &p.cache_key) {
+            st.in_flight = None;
+        }
+        // Ignore an out-of-order fetch whose config was superseded while it ran.
+        if st.want_key != p.cache_key {
+            false
+        } else if !cat.loaded() {
+            // Network failure: retry after backoff without wiping an existing catalog.
+            st.failed = Some((p.cache_key.clone(), std::time::Instant::now()));
+            false
+        } else {
+            st.loaded_key.clone_from(&p.cache_key);
+            st.loaded_at = if complete {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            st.failed = (!complete).then(|| (p.cache_key.clone(), std::time::Instant::now()));
+            true
+        }
+    };
+    if apply {
+        apply_catalog(cat);
+    }
 }
 
 /// What to fetch for `config`, or `None` when the catalog in use is the right one and fresh enough.
@@ -716,25 +883,51 @@ fn stale_params(config: &Config) -> Option<LoadParams> {
     if !p.wanted() {
         return None;
     }
-    {
+    let already_loaded_same = {
         let Ok(mut st) = store().lock() else { return None };
-        if st.last_key == p.cache_key {
+        st.want_key.clone_from(&p.cache_key);
+        if st.in_flight.as_ref().is_some_and(|(k, _)| k == &p.cache_key) {
             return None;
         }
-        st.last_key.clone_from(&p.cache_key);
-    }
-    let fresh = match crate::cache::saved(&p.file_name) {
-        Some((age, v)) => match serde_json::from_value::<Catalog>(v) {
-            Ok(cat) => {
-                let fresh = cat.loaded() && age < FRESH && !cat.wants_login();
-                apply_catalog(cat);
-                fresh
-            }
-            Err(_) => false,
-        },
-        None => false,
+        if st.loaded_key == p.cache_key
+            && st
+                .loaded_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(FRESH))
+        {
+            return None;
+        }
+        if st
+            .failed
+            .as_ref()
+            .is_some_and(|(k, at)| k == &p.cache_key && at.elapsed() < CATALOG_FAIL_RETRY)
+        {
+            return None;
+        }
+        st.loaded_key == p.cache_key
     };
-    (!fresh).then_some(p)
+    let mut fresh = false;
+    if !already_loaded_same {
+        if let Some((age, v)) = crate::cache::saved(&p.file_name) {
+            if let Ok(cat) = serde_json::from_value::<Catalog>(v) {
+                if cat.loaded() {
+                    fresh = age < FRESH && !cat.wants_login() && cat.complete_for(&p);
+                    if let Ok(mut st) = store().lock() {
+                        st.loaded_key.clone_from(&p.cache_key);
+                        st.loaded_at = fresh.then(|| {
+                            std::time::Instant::now()
+                                .checked_sub(std::time::Duration::from_secs(age))
+                                .unwrap_or_else(std::time::Instant::now)
+                        });
+                    }
+                    apply_catalog(cat);
+                }
+            }
+        }
+    }
+    if fresh {
+        return None;
+    }
+    Some(p)
 }
 
 async fn get_json(url: &str, headers: &[(String, String)]) -> (u16, Value) {
@@ -1159,14 +1352,27 @@ async fn fetch_kick_native(
 }
 
 /// A 7TV GraphQL answer (its REST answers carry every emote's whole description: 2 MB for a big set,
-/// where names and ids are 60 KB).
-async fn gql_7tv(query: &str) -> Value {
+/// where names and ids are 60 KB). Returns `None` on transport, non-200 HTTP, or GraphQL errors.
+async fn gql_7tv(query: &str) -> Option<Value> {
     let headers = [("Content-Type".to_string(), "application/json".to_string())];
     let body = json!({ "query": query }).to_string();
-    match crate::http::request("POST", "https://7tv.io/v4/gql", &headers, body.as_bytes()).await {
-        Ok(r) => serde_json::from_slice(&r.body).unwrap_or_default(),
-        Err(_) => Value::Null,
+    let r = crate::http::request("POST", "https://7tv.io/v4/gql", &headers, body.as_bytes())
+        .await
+        .ok()?;
+    if r.status == 429 {
+        note_seventv_rate_limit();
+        return None;
     }
+    if r.status != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&r.body).ok()?;
+    if v.get("errors").and_then(Value::as_array).is_some_and(|e| !e.is_empty())
+        && v.get("data").is_none_or(Value::is_null)
+    {
+        return None;
+    }
+    Some(v)
 }
 
 /// The emotes of a 7TV set, as `(name, url)`, from its GraphQL `items`.
@@ -1176,26 +1382,34 @@ fn parse_7tv_items(items: &Value, x: u8) -> Vec<(String, String)> {
         .into_iter()
         .flatten()
         .filter_map(|e| {
-            let id = e.pointer("/emote/id")?.as_str()?;
-            let name = e["alias"].as_str().or(e.pointer("/emote/defaultName")?.as_str())?;
+            let id = e.pointer("/emote/id")?.as_str().filter(|s| !s.is_empty())?;
+            let name = e["alias"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| e.pointer("/emote/defaultName")?.as_str().filter(|s| !s.is_empty()))?;
             Some((name.to_string(), format!("https://cdn.7tv.app/emote/{id}/{x}x.webp")))
         })
         .collect()
 }
 
-/// The name and emotes of the set a user has active on `platform` ("twitch", "kick", "youtube").
-async fn fetch_7tv_user_set(platform: &str, uid: &str, x: u8) -> (String, Vec<(String, String)>) {
+/// The name, emotes, and health (`ok`) of the set a user has active on `platform` ("twitch", "kick", "youtube").
+/// Falls back to 7TV v3 REST only when v4 GraphQL failed transiently, never on a valid empty 200 answer.
+async fn fetch_7tv_user_set(platform: &str, uid: &str, x: u8) -> (String, Vec<(String, String)>, bool) {
     if uid.is_empty() {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), true);
     }
-    let (mut name, mut out) = (String::new(), Vec::new());
+    let (mut name, mut out, mut gql_failed) = (String::new(), Vec::new(), false);
     for page in 1..=10 {
-        let v = gql_7tv(&format!(
+        let Some(v) = gql_7tv(&format!(
             "{{ users {{ userByConnection(platform: {}, platformId: {}) {{ style {{ activeEmoteSet {{ name emotes(page: {page}, perPage: 1000) {{ items {{ alias emote {{ id defaultName }} }} pageCount }} }} }} }} }} }}",
             platform.to_uppercase(),
             json!(uid)
         ))
-        .await;
+        .await
+        else {
+            gql_failed = true;
+            break;
+        };
         let set = v.pointer("/data/users/userByConnection/style/activeEmoteSet");
         let Some(set) = set.filter(|s| s.is_object()) else {
             break;
@@ -1206,18 +1420,144 @@ async fn fetch_7tv_user_set(platform: &str, uid: &str, x: u8) -> (String, Vec<(S
             break;
         }
     }
-    (name, out)
+    if gql_failed && out.is_empty() {
+        let url = format!(
+            "https://7tv.io/v3/users/{}/{}",
+            platform.to_lowercase(),
+            crate::commands::url_encode(uid)
+        );
+        let (status, v) = get_json(&url, &[]).await;
+        if status == 429 {
+            note_seventv_rate_limit();
+            return (name, out, false);
+        }
+        if status == 200 && v["emote_set"].is_object() {
+            name = v["emote_set"]["name"].as_str().unwrap_or("").to_string();
+            out = parse_7tv_vec(&v["emote_set"], x);
+            return (name, out, true);
+        }
+        return (name, out, status == 404);
+    }
+    (name, out, !gql_failed)
 }
 
-async fn fetch_all(p: &LoadParams) -> Catalog {
+async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
     let x = p.x;
+    let tw_third_fut = async {
+        if p.tw_chan_id.is_empty() {
+            return (Value::Null, Value::Null, Vec::new(), true);
+        }
+        let ffz_url = format!("https://api.frankerfacez.com/v1/room/id/{}", p.tw_chan_id);
+        let bttv_url = format!("https://api.betterttv.net/3/cached/users/twitch/{}", p.tw_chan_id);
+        let ((_, ffz_room), (_, bttv_room), (_, s7_chan, s7_ok)) = tokio::join!(
+            get_json(&ffz_url, &[]),
+            get_json(&bttv_url, &[]),
+            fetch_7tv_user_set("twitch", &p.tw_chan_id, x),
+        );
+        (ffz_room, bttv_room, s7_chan, s7_ok)
+    };
+    let tw_personal_fut = async {
+        let broad = async {
+            match p.tw_broadcaster.as_ref().map(|(id, _)| id.as_str()) {
+                Some(b_id) if !b_id.is_empty() => {
+                    let set = fetch_7tv_personal("TWITCH", b_id, x).await.unwrap_or_default();
+                    (!set.is_empty()).then_some(set)
+                }
+                _ => None,
+            }
+        };
+        let bot = async {
+            match p.tw_bot.as_ref().map(|(id, _)| id.as_str()) {
+                Some(bot_id) if !bot_id.is_empty() => {
+                    let mut set = fetch_7tv_personal("TWITCH", bot_id, x).await.unwrap_or_default();
+                    if bot_id != p.tw_chan_id {
+                        let (_, user_set, _) = fetch_7tv_user_set("twitch", bot_id, x).await;
+                        for (k, v) in user_set {
+                            if !set.iter().any(|(n, _)| n == &k) {
+                                set.push((k, v));
+                            }
+                        }
+                    }
+                    (!set.is_empty()).then_some(set)
+                }
+                _ => None,
+            }
+        };
+        tokio::join!(broad, bot)
+    };
+    let kick_third_fut = async {
+        let kick_chan_uid = if !p.kick_chan_uid.is_empty() {
+            p.kick_chan_uid.clone()
+        } else if !p.kick_slug.is_empty() {
+            let url = format!(
+                "https://kick.com/api/v2/channels/{}",
+                crate::commands::url_encode(&p.kick_slug)
+            );
+            let headers = [("Accept".to_string(), "application/json".to_string())];
+            let (status, body) = get_json(&url, &headers).await;
+            if status == 200 {
+                body["user_id"]
+                    .as_u64()
+                    .filter(|id| *id != 0)
+                    .map(|id| id.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let personal_fut = async {
+            if !p.kick_acct_uid.is_empty() {
+                fetch_7tv_personal("KICK", &p.kick_acct_uid, x)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        let chan_fut = async {
+            if !kick_chan_uid.is_empty() {
+                let (_, k7, ok) = fetch_7tv_user_set("kick", &kick_chan_uid, x).await;
+                (Some(k7), ok)
+            } else {
+                (None, p.kick_slug.is_empty())
+            }
+        };
+        let (personal, (k7, ok)) = tokio::join!(personal_fut, chan_fut);
+        (personal, k7, ok)
+    };
+    let yt_third_fut = async {
+        let yt_chan_id = if p.yt_chan_id.starts_with("UC") {
+            p.yt_chan_id.clone()
+        } else if !p.yt_chan_id.is_empty() {
+            crate::youtube::resolve_channel_id(&p.yt_chan_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if yt_chan_id.starts_with("UC") {
+            let yb_url = format!("https://api.betterttv.net/3/cached/users/youtube/{yt_chan_id}");
+            let ((_, y7, y7_ok), (_, yb)) =
+                tokio::join!(fetch_7tv_user_set("youtube", &yt_chan_id, x), get_json(&yb_url, &[]),);
+            (y7, yb, y7_ok)
+        } else {
+            (Vec::new(), Value::Null, p.yt_chan_id.is_empty())
+        }
+    };
+
     let (
         (_, ffz_global_v),
         (_, bttv_global_v),
-        (_, seven_global_v),
+        (seven_global_status, seven_global_v),
         tw_broad_native,
         tw_bot_native,
         (kick_native, kick_tags),
+        (ffz_room, bttv_room, tw_chan_7tv, tw_7tv_ok),
+        (broad_7tv_personal, bot_7tv_extra),
+        (kick_7tv_personal, kick_chan_7tv, kick_7tv_ok),
+        (yt_chan_7tv, yt_bttv_room, yt_7tv_ok),
     ) = tokio::join!(
         get_json("https://api.frankerfacez.com/v1/set/global", &[]),
         get_json("https://api.betterttv.net/3/cached/emotes/global", &[]),
@@ -1225,7 +1565,15 @@ async fn fetch_all(p: &LoadParams) -> Catalog {
         fetch_twitch_account_emotes(&p.tw_chan_id, p.tw_broadcaster.as_ref(), false, x),
         fetch_twitch_account_emotes(&p.tw_chan_id, p.tw_bot.as_ref(), true, x),
         fetch_kick_native(&p.kick_slug, p.kick_user_slug.as_deref(), p.kick_token.as_deref()),
+        tw_third_fut,
+        tw_personal_fut,
+        kick_third_fut,
+        yt_third_fut,
     );
+    if seven_global_status == 429 {
+        note_seventv_rate_limit();
+    }
+    let all_ok = seven_global_status == 200 && tw_7tv_ok && kick_7tv_ok && yt_7tv_ok;
 
     let ffz_global = parse_ffz_vec(&ffz_global_v["sets"], x);
     let bttv_global = parse_bttv_vec(&bttv_global_v, x);
@@ -1236,19 +1584,9 @@ async fn fetch_all(p: &LoadParams) -> Catalog {
         .to_string();
     let seven_global = parse_7tv_vec(&seven_global_v, x);
 
-    // Twitch channel 7TV / BTTV / FFZ
     let mut twitch_bttv = Vec::new();
     let mut twitch_ffz = Vec::new();
-    let mut tw_chan_7tv = Vec::new();
     if !p.tw_chan_id.is_empty() {
-        let ffz_url = format!("https://api.frankerfacez.com/v1/room/id/{}", p.tw_chan_id);
-        let bttv_url = format!("https://api.betterttv.net/3/cached/users/twitch/{}", p.tw_chan_id);
-        let ((_, ffz_room), (_, bttv_room), (_, s7_chan)) = tokio::join!(
-            get_json(&ffz_url, &[]),
-            get_json(&bttv_url, &[]),
-            fetch_7tv_user_set("twitch", &p.tw_chan_id, x),
-        );
-        tw_chan_7tv = s7_chan;
         let ffz_ch = parse_ffz_vec(&ffz_room["sets"], x);
         if !ffz_ch.is_empty() {
             twitch_ffz.push(EmoteSection {
@@ -1307,43 +1645,17 @@ async fn fetch_all(p: &LoadParams) -> Catalog {
         }
         secs
     };
-
-    let broad_7tv_personal = match p.tw_broadcaster.as_ref().map(|(id, _)| id.as_str()) {
-        Some(b_id) if !b_id.is_empty() => {
-            let set = fetch_7tv_personal("TWITCH", b_id, x).await;
-            (!set.is_empty()).then_some(set)
-        }
-        _ => None,
-    };
-    let bot_7tv_extra = match p.tw_bot.as_ref().map(|(id, _)| id.as_str()) {
-        Some(bot_id) if !bot_id.is_empty() => {
-            let mut set = fetch_7tv_personal("TWITCH", bot_id, x).await;
-            if bot_id != p.tw_chan_id {
-                let (_, user_set) = fetch_7tv_user_set("twitch", bot_id, x).await;
-                for (k, v) in user_set {
-                    if !set.iter().any(|(n, _)| n == &k) {
-                        set.push((k, v));
-                    }
-                }
-            }
-            (!set.is_empty()).then_some(set)
-        }
-        _ => None,
-    };
     let twitch_7tv = [build_tw_7tv(broad_7tv_personal), build_tw_7tv(bot_7tv_extra)];
 
-    // Kick 7TV
     let mut kick_7tv = Vec::new();
-    if !p.kick_uid.is_empty() {
-        let personal = fetch_7tv_personal("KICK", &p.kick_uid, x).await;
-        if !personal.is_empty() {
-            kick_7tv.push(EmoteSection {
-                title: tr("emotes.account_7tv").into(),
-                note: None,
-                emotes: personal,
-            });
-        }
-        let (_, k7) = fetch_7tv_user_set("kick", &p.kick_uid, x).await;
+    if !kick_7tv_personal.is_empty() {
+        kick_7tv.push(EmoteSection {
+            title: tr("emotes.account_7tv").into(),
+            note: None,
+            emotes: kick_7tv_personal,
+        });
+    }
+    if let Some(k7) = kick_chan_7tv {
         kick_7tv.push(EmoteSection {
             title: tr("emotes.channel_7tv").into(),
             note: k7.is_empty().then(|| tr("emotes.no_7tv_kick_set").into()),
@@ -1358,28 +1670,23 @@ async fn fetch_all(p: &LoadParams) -> Catalog {
         });
     }
 
-    // YouTube 7TV + BTTV
     let mut youtube_7tv = Vec::new();
     let mut youtube_bttv = Vec::new();
-    if p.yt_chan_id.starts_with("UC") {
-        let yb_url = format!("https://api.betterttv.net/3/cached/users/youtube/{}", p.yt_chan_id);
-        let ((_, y7), (_, yb)) = tokio::join!(fetch_7tv_user_set("youtube", &p.yt_chan_id, x), get_json(&yb_url, &[]),);
-        if !y7.is_empty() {
-            youtube_7tv.push(EmoteSection {
-                title: tr("emotes.channel_7tv").into(),
-                note: None,
-                emotes: y7,
-            });
-        }
-        let mut yb_ch = parse_bttv_vec(&yb["channelEmotes"], x);
-        yb_ch.extend(parse_bttv_vec(&yb["sharedEmotes"], x));
-        if !yb_ch.is_empty() {
-            youtube_bttv.push(EmoteSection {
-                title: tr("emotes.channel_shared_bttv").into(),
-                note: None,
-                emotes: yb_ch,
-            });
-        }
+    if !yt_chan_7tv.is_empty() {
+        youtube_7tv.push(EmoteSection {
+            title: tr("emotes.channel_7tv").into(),
+            note: None,
+            emotes: yt_chan_7tv,
+        });
+    }
+    let mut yb_ch = parse_bttv_vec(&yt_bttv_room["channelEmotes"], x);
+    yb_ch.extend(parse_bttv_vec(&yt_bttv_room["sharedEmotes"], x));
+    if !yb_ch.is_empty() {
+        youtube_bttv.push(EmoteSection {
+            title: tr("emotes.channel_shared_bttv").into(),
+            note: None,
+            emotes: yb_ch,
+        });
     }
     if !seven_global.is_empty() {
         youtube_7tv.push(EmoteSection {
@@ -1396,17 +1703,20 @@ async fn fetch_all(p: &LoadParams) -> Catalog {
         });
     }
 
-    Catalog {
-        twitch_native: [tw_broad_native, tw_bot_native],
-        twitch_7tv,
-        twitch_bttv,
-        twitch_ffz,
-        kick_native,
-        kick_tags,
-        kick_7tv,
-        youtube_7tv,
-        youtube_bttv,
-    }
+    (
+        Catalog {
+            twitch_native: [tw_broad_native, tw_bot_native],
+            twitch_7tv,
+            twitch_bttv,
+            twitch_ffz,
+            kick_native,
+            kick_tags,
+            kick_7tv,
+            youtube_7tv,
+            youtube_bttv,
+        },
+        all_ok,
+    )
 }
 
 #[cfg(test)]
@@ -1759,5 +2069,94 @@ mod tests {
             kick_tag("collectiblesWIDEGIGACHAD"),
             Some("[emote:5748016:collectiblesWIDEGIGACHAD]".into())
         );
+    }
+
+    #[test]
+    fn kick_7tv_uses_channel_user_id_and_versions_cache_filename() {
+        let mut cfg = Config::default();
+        cfg.kick.channel = "yoda".into();
+        // channel_id (64245633) is NOT what 7TV indexes Kick channels by; user_id (65393138) is.
+        cfg.kick.channel_id = Some(64_245_633);
+        cfg.kick.channel_user_id = Some(65_393_138);
+        cfg.kick.broadcaster = Some(crate::kick::KickAccount {
+            user_id: 999,
+            username: "myacct".into(),
+            token: Default::default(),
+        });
+        let p = LoadParams::with_scale(&cfg, 2);
+        assert_eq!(p.kick_chan_uid, "65393138");
+        assert_eq!(p.kick_acct_uid, "999");
+        assert!(p.file_name.starts_with("emote-catalog-v2-"));
+        assert!(p.file_name.contains("65393138"));
+
+        // Without channel_user_id on someone else's channel, never substitute broadcaster.user_id or channel_id.
+        cfg.kick.channel_user_id = None;
+        let p_unresolved = LoadParams::with_scale(&cfg, 2);
+        assert_eq!(p_unresolved.kick_chan_uid, "");
+        assert_ne!(p_unresolved.file_name, p.file_name);
+        assert_ne!(p_unresolved.cache_key, p.cache_key);
+
+        // When reading our own channel, broadcaster.user_id is the channel's user_id too.
+        cfg.kick.channel = "myacct".into();
+        let p_own = LoadParams::with_scale(&cfg, 2);
+        assert_eq!(p_own.kick_chan_uid, "999");
+    }
+
+    #[test]
+    fn parse_7tv_items_and_personal_skip_empty_alias_and_include_special_sets() {
+        let v = json!({"data": {"users": {"userByConnection": {
+            "personalEmoteSet": {"emotes": {"items": [
+                {"alias": "", "emote": {"id": "A1", "defaultName": "wow"}},
+                {"alias": "custom", "emote": {"id": "B2", "defaultName": "orig"}},
+                {"alias": "bad", "emote": {"id": "", "defaultName": "none"}}
+            ]}},
+            "specialEmoteSets": [
+                {"emotes": {"items": [
+                    {"alias": "", "emote": {"id": "C3", "defaultName": "specialOne"}},
+                    {"alias": "custom", "emote": {"id": "D4", "defaultName": "dup"}}
+                ]}}
+            ]
+        }}}});
+        assert_eq!(
+            parse_7tv_personal(&v, 2),
+            vec![
+                ("wow".into(), "https://cdn.7tv.app/emote/A1/2x.webp".into()),
+                ("custom".into(), "https://cdn.7tv.app/emote/B2/2x.webp".into()),
+                ("specialOne".into(), "https://cdn.7tv.app/emote/C3/2x.webp".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn complete_for_rejects_partial_catalogs_where_a_configured_platform_failed() {
+        let mut cfg = Config::default();
+        cfg.twitch.channel = "alanzoka".into();
+        cfg.twitch.channel_id = "123".into();
+        cfg.kick.channel = "yoda".into();
+        cfg.kick.channel_user_id = Some(65_393_138);
+        let p = LoadParams::with_scale(&cfg, 2);
+
+        let sec = |name: &str| {
+            vec![EmoteSection {
+                title: "set".into(),
+                note: None,
+                emotes: vec![(name.into(), "https://e/1".into())],
+            }]
+        };
+        // Twitch loaded, Kick completely failed -> not complete, must not cache as fresh for 12h.
+        let partial = Catalog {
+            twitch_7tv: [sec("Kappa"), vec![]],
+            ..Default::default()
+        };
+        assert!(partial.loaded());
+        assert!(!partial.complete_for(&p));
+
+        // Both Twitch and Kick loaded -> complete.
+        let full = Catalog {
+            twitch_7tv: [sec("Kappa"), vec![]],
+            kick_7tv: sec("wow"),
+            ..Default::default()
+        };
+        assert!(full.complete_for(&p));
     }
 }

@@ -48,6 +48,26 @@ fn text(value: Option<&Value>) -> String {
     }
 }
 
+pub const SECRET_MASK: &str = "[redacted]";
+
+pub fn keep_secrets(item: &mut Obj, original: &Obj, keys: impl Iterator<Item = &'static str>) {
+    for key in keys {
+        if item
+            .get(key)
+            .is_none_or(|value| value.is_null() || matches!(value.as_str(), Some("" | SECRET_MASK)))
+        {
+            if let Some(old) = original.get(key) {
+                item.insert(key.into(), old.clone());
+            } else if item
+                .get(key)
+                .is_some_and(|value| value == SECRET_MASK || value.is_null())
+            {
+                item.shift_remove(key);
+            }
+        }
+    }
+}
+
 pub fn apply(fields: &[F], original: &Obj, changes: &[Value]) -> Result<Obj, String> {
     let mut draft = original.clone();
     let mut seen = std::collections::HashSet::with_capacity(changes.len());
@@ -68,7 +88,7 @@ pub fn apply(fields: &[F], original: &Obj, changes: &[Value]) -> Result<Obj, Str
         }
         let value = &change["value"];
         // Unchanged controls must keep missing fields, numeric types and imported unknown data.
-        if *value == shown(widget, original.get(*key)) {
+        if *value == shown(widget, original.get(*key)) || (matches!(widget, W::Secret) && value.is_null()) {
             continue;
         }
         let invalid = || crate::i18n::trf("forms.invalid_value", &[("label", field_label(label))]);

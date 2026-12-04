@@ -143,6 +143,15 @@ fn queue_signal(queue: &mut VecDeque<Obj>, payload: Obj) {
     queue.push_back(payload);
 }
 
+fn pop_queued_signal<K: Eq + std::hash::Hash>(queues: &mut HashMap<K, VecDeque<Obj>>, key: &K) -> Option<Obj> {
+    let queue = queues.get_mut(key)?;
+    let payload = queue.pop_front();
+    if queue.is_empty() {
+        queues.remove(key);
+    }
+    payload
+}
+
 /// Forget the waiters that stopped waiting (timed out or stopped), so a signal never sent leaves
 /// nothing behind.
 fn prune_waiters<K: Eq + std::hash::Hash>(waiters: &mut HashMap<K, Vec<oneshot::Sender<Obj>>>, key: &K) {
@@ -178,8 +187,14 @@ pub fn record_warning(message: &str) {
 struct Queue {
     paused: bool,
     waiting: VecDeque<Run>,
-    /// Running runs: id and action name.
-    running: Vec<(String, String)>,
+    running: Vec<RunningAction>,
+}
+
+/// The running slots needed for queue scheduling and the Pending view.
+struct RunningAction {
+    run_id: String,
+    action_id: String,
+    name: String,
 }
 
 #[derive(Default)]
@@ -509,6 +524,21 @@ pub use speech::wav_length_ms;
 pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOPES, YOUTUBE_CATEGORIES};
 
 /// A random version 4 UUID.
+/// Dev mode is on for `STREAMERZ_DEV=1` (any value but empty or `0`): `STREAMERZ_DEV=0` leaves it off.
+fn dev_mode(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+#[cfg(test)]
+#[test]
+fn dev_mode_is_off_for_zero_and_empty() {
+    use std::ffi::OsStr;
+    assert!(dev_mode(Some(OsStr::new("1"))));
+    assert!(!dev_mode(Some(OsStr::new("0"))));
+    assert!(!dev_mode(Some(OsStr::new(""))));
+    assert!(!dev_mode(None));
+}
+
 pub fn uuid() -> String {
     let r = |bits: u32| crate::math::secure_u64() >> (64 - bits);
     let (a, b2, c, d, e) = (r(32), r(16), r(12), r(14), r(48));
@@ -669,7 +699,7 @@ impl Engine {
             cfg,
             save,
             st: RefCell::new(State {
-                dev_out: std::env::var_os("STREAMERZ_DEV").map(|_| Vec::new()),
+                dev_out: dev_mode(std::env::var_os("STREAMERZ_DEV").as_deref()).then(Vec::new),
                 ..Default::default()
             }),
             hub: RefCell::default(),
@@ -980,6 +1010,31 @@ impl Engine {
         });
     }
 
+    /// Remembers the window's page or place: `f` says whether it changed anything. Saved soon like
+    /// `change`, but quietly: no page is read again and no settings watcher wakes, since only the next
+    /// window to open reads these. Returns whether anything changed (nothing is saved when not).
+    pub fn change_window(self: &Rc<Self>, f: impl FnOnce(&mut crate::WindowState) -> bool) -> bool {
+        let mut changed = false;
+        self.cfg.send_if_modified(|config| {
+            changed = f(&mut config.window);
+            false
+        });
+        if !changed {
+            return false;
+        }
+        let mut st = self.st.borrow_mut();
+        if !st.save_pending {
+            st.save_pending = true;
+            let me = self.clone();
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                me.st.borrow_mut().save_pending = false;
+                (me.save)(&me.cfg.borrow());
+            });
+        }
+        true
+    }
+
     /// The settings' sender, for code that takes it (platform event handlers in scenarios).
     pub(crate) fn cfg_tx(&self) -> &Arc<watch::Sender<Config>> {
         &self.cfg
@@ -1016,7 +1071,7 @@ impl Engine {
                     && (want_ev.is_empty() || want_ev == ev_str)
             },
         );
-        self.emit("StreamerbotRemote", "InstanceTrigger", || {
+        self.emit("StreamerBotRemote", "InstanceTrigger", || {
             json!({
                 "instanceId": instance_id,
                 "eventName": event_name,
@@ -1066,7 +1121,7 @@ impl Engine {
                     && (want_sig.is_empty() || want_sig == sig_str)
             },
         );
-        self.emit("StreamerbotRemote", "InstanceSignal", || {
+        self.emit("StreamerBotRemote", "InstanceSignal", || {
             json!({
                 "instanceId": instance_id,
                 "signalName": signal_name,
@@ -1079,15 +1134,13 @@ impl Engine {
         let (queued, rx) = {
             let mut st = self.st.borrow_mut();
             let key = (instance_id.to_string(), signal_name.to_string());
-            let queued = if let Some(q) = st.remote_signals.get_mut(&key) {
-                q.pop_front()
-            } else if instance_id.is_empty() || instance_id == "Any" {
-                st.remote_signals
-                    .iter_mut()
-                    .find_map(|(k, v)| if k.1 == signal_name { v.pop_front() } else { None })
-            } else {
-                None
-            };
+            let queued = pop_queued_signal(&mut st.remote_signals, &key).or_else(|| {
+                if !instance_id.is_empty() && instance_id != "Any" {
+                    return None;
+                }
+                let key = st.remote_signals.keys().find(|k| k.1 == signal_name)?.clone();
+                pop_queued_signal(&mut st.remote_signals, &key)
+            });
             if let Some(p) = queued {
                 (Some(p), None)
             } else {
@@ -1185,7 +1238,7 @@ impl Engine {
                 want.is_empty() || want == "Any" || want == inst_id_str
             },
         );
-        self.emit("StreamerbotRemote", "InstanceConnected", || {
+        self.emit("StreamerBotRemote", "InstanceConnected", || {
             json!({
                 "instanceId": instance_id,
                 "instanceName": instance_name
@@ -1249,7 +1302,7 @@ impl Engine {
                 want.is_empty() || want == "Any" || want == inst_id_str
             },
         );
-        self.emit("StreamerbotRemote", "InstanceDisconnected", || {
+        self.emit("StreamerBotRemote", "InstanceDisconnected", || {
             json!({
                 "instanceId": instance_id,
                 "instanceName": instance_name
@@ -1436,7 +1489,11 @@ impl Engine {
         if concurrent {
             // Outside any queue.
             let me = self.clone();
-            tokio::task::spawn_local(async move { me.execute(run).await });
+            tokio::task::spawn_local(async move {
+                if me.execute(run).await {
+                    crate::host::changed();
+                }
+            });
             return Some(out);
         }
         self.st
@@ -1474,7 +1531,11 @@ impl Engine {
                     return;
                 }
                 let Some(run) = q.waiting.pop_front() else { return };
-                q.running.push((run.id.clone(), run.name.clone()));
+                q.running.push(RunningAction {
+                    run_id: run.id.clone(),
+                    action_id: run.action.clone(),
+                    name: run.name.clone(),
+                });
                 run
             };
             let (me, queue) = (self.clone(), queue.to_string());
@@ -1482,19 +1543,20 @@ impl Engine {
                 let id = run.id.clone();
                 me.execute(run).await;
                 if let Some(q) = me.st.borrow_mut().queues.get_mut(&queue) {
-                    q.running.retain(|(r, _)| *r != id);
+                    q.running.retain(|r| r.run_id != id);
                 }
                 me.pump(&queue);
+                crate::host::changed();
             });
         }
     }
 
-    /// Run an action's sub-actions, with the run's arguments plus the action's own.
-    async fn execute(self: &Rc<Self>, run: Run) {
+    /// Run an action's sub-actions. Return whether a history record was added.
+    async fn execute(self: &Rc<Self>, run: Run) -> bool {
         let Some((subs, random, group)) = self.action(&run.action, |a| {
             (a.sub_actions.clone(), a.random_action, a.group.clone())
         }) else {
-            return;
+            return false;
         };
         let mut ctx = Ctx { args: run.args, group };
         let start = ctx.args.clone();
@@ -1519,7 +1581,7 @@ impl Engine {
                 "id": run.id, "actionId": run.action, "name": run.name, "arguments": ctx.args})
         });
         if self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false) {
-            return;
+            return false;
         }
         let mut st = self.st.borrow_mut();
         if st.history.len() == HISTORY {
@@ -1534,8 +1596,7 @@ impl Engine {
             queued_at: run.queued_at,
             ms: started.0.elapsed().as_secs_f64() * 1000.0,
         });
-        drop(st);
-        crate::host::changed();
+        true
     }
 
     /// Run a sub-action list: in order, or one of the enabled ones at random (by weight).
@@ -1957,12 +2018,7 @@ impl Engine {
                         0 => 30_000,
                         t => t.min(30_000),
                     };
-                    let queued = self
-                        .st
-                        .borrow_mut()
-                        .signals
-                        .get_mut(&name)
-                        .and_then(VecDeque::pop_front);
+                    let queued = pop_queued_signal(&mut self.st.borrow_mut().signals, &name);
                     let got = match queued {
                         Some(p) => Some(p),
                         None => {
@@ -2213,8 +2269,12 @@ impl Engine {
         let st = self.st.borrow();
         let mut out = Vec::new();
         for (q, x) in &st.queues {
-            // ponytail: running runs only keep their name; Exclude from Pending hides waiting ones.
-            out.extend(x.running.iter().map(|(_, nm)| (q.clone(), nm.clone(), true)));
+            out.extend(
+                x.running
+                    .iter()
+                    .filter(|r| shown(&r.action_id))
+                    .map(|r| (q.clone(), r.name.clone(), true)),
+            );
             out.extend(
                 x.waiting
                     .iter()
@@ -2786,6 +2846,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn excluded_actions_are_hidden_in_both_waiting_and_running_slots() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hidden = action("h", "hidden", json!([]));
+        hidden["excludeFromPending"] = json!(true);
+        let visible = action("v", "visible", json!([]));
+        run(async {
+            let e = engine(json!({"blocking": true, "actions": [hidden, visible]}));
+            e.pause(DEFAULT_QUEUE, true, false);
+            e.queue("h", Obj::new()).unwrap();
+            e.queue("v", Obj::new()).unwrap();
+            let waiting = [(DEFAULT_QUEUE.to_owned(), "visible".to_owned(), false)];
+            assert_eq!(e.pending(), waiting);
+
+            // Resuming reserves the first running slot immediately. The hidden run must
+            // still block the visible one even though it is absent from the model.
+            e.pause(DEFAULT_QUEUE, false, false);
+            assert_eq!(e.pending(), waiting);
+        });
+    }
+
+    #[test]
+    fn queue_completion_invalidates_pending_without_a_history_entry() {
+        use crate::host::CHANGES;
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hidden_from_history = action("h", "hidden from history", json!([]));
+        hidden_from_history["excludeFromHistory"] = json!(true);
+        run(async {
+            let e = engine(json!({"blocking": true, "actions": [hidden_from_history]}));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut subscriptions = events::Subs::new();
+            events::update(&mut subscriptions, &json!({"Raw": ["ActionCompleted"]}), true);
+            e.listen(1, &subscriptions, &tx);
+            e.queue("h", Obj::new()).unwrap();
+            assert_eq!(
+                e.pending(),
+                [(DEFAULT_QUEUE.to_owned(), "hidden from history".to_owned(), true)]
+            );
+            CHANGES.set(0);
+
+            // The completion event wakes us after the queue task has returned to the LocalSet.
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(e.pending().is_empty());
+            assert!(e.history().is_empty());
+            assert_eq!(CHANGES.get(), 1);
+        });
+    }
+
+    #[test]
     fn queues_globals_signals_triggers() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let q = "11111111-0000-0000-0000-000000000000";
@@ -3237,6 +3348,45 @@ rust
             assert_eq!(c.args["i"], 50, "the oldest were dropped");
             let first = e.wait_remote_signal("inst", "r", 5).await.unwrap();
             assert_eq!(first["i"], 50);
+        });
+    }
+
+    #[test]
+    fn wildcard_remote_waits_can_move_to_another_instance_after_draining_the_exact_key() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            for instance in ["", "Any"] {
+                e.deliver_remote_signal(instance, "advance", obj(json!({"source": "exact"})));
+                e.deliver_remote_signal("other", "advance", obj(json!({"source": "other"})));
+                let exact = e.wait_remote_signal(instance, "advance", 10).await.unwrap();
+                assert_eq!(exact["source"], "exact");
+                let wildcard = e.wait_remote_signal(instance, "advance", 10).await.unwrap();
+                assert_eq!(wildcard["source"], "other");
+                assert!(e.st.borrow().remote_signals.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn draining_local_signals_releases_their_queue_storage() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            let send = |n| {
+                obj(json!({
+                    "type": 1031, "signalName": "advance", "queueSignal": true, "customArgs": {"n": n}
+                }))
+            };
+            let wait = obj(json!({"type": 1032, "signalName": "advance", "timeout": 10}));
+            e.one(&mut ctx(), &send(1)).await;
+            e.one(&mut ctx(), &send(2)).await;
+            for expected in [1, 2] {
+                let mut context = ctx();
+                e.one(&mut context, &wait).await;
+                assert_eq!(context.args["n"], expected);
+            }
+            assert!(e.st.borrow().signals.is_empty());
         });
     }
 

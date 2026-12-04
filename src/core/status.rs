@@ -35,8 +35,16 @@ pub fn record_failure(key: &str, reason: Failure) {
     crate::host::changed();
 }
 
+/// Forget a connection's failure; the window is told only when there was one.
 pub fn clear_failure(key: &str) {
-    FAILURES.with_borrow_mut(|items| items.retain(|(id, _, _)| id != key));
+    let cleared = FAILURES.with_borrow_mut(|items| {
+        let before = items.len();
+        items.retain(|(id, _, _)| id != key);
+        items.len() != before
+    });
+    if cleared {
+        crate::host::changed();
+    }
 }
 
 pub fn failure(key: &str) -> Option<Value> {
@@ -73,28 +81,30 @@ fn list(engine: &Rc<Engine>) -> Vec<Connection> {
         (
             "Twitch",
             "twitch",
-            config.twitch.broadcaster.is_some(),
+            config.twitch.broadcaster.is_some() || !config.twitch.channel.trim().is_empty(),
             engine.twitch_connected(),
             false,
         ),
         (
             "YouTube",
             "youtube",
-            config.youtube.broadcaster.is_some() || !config.youtube.channel_id.is_empty(),
+            config.youtube.broadcaster.is_some()
+                || !config.youtube.channel_id.trim().is_empty()
+                || !config.youtube.video_id.trim().is_empty(),
             engine.youtube_connected(),
             engine.youtube_standby(),
         ),
         (
             "Kick",
             "kick",
-            config.kick.broadcaster.is_some() || !config.kick.channel.is_empty(),
+            config.kick.broadcaster.is_some() || !config.kick.channel.trim().is_empty(),
             engine.kick_connected(),
             false,
         ),
         (
             "TikTok",
             "tiktok",
-            crate::tiktok_bridge::set_up(&config) || !config.tiktok.channel.is_empty(),
+            crate::tiktok_bridge::set_up(&config) || !config.tiktok.channel.trim().is_empty(),
             engine.tiktok_connected(),
             engine.tiktok_standby(),
         ),
@@ -253,6 +263,19 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_failure_tells_the_window_only_when_there_was_one() {
+        FAILURES.with_borrow_mut(|items| items.clear());
+        record_failure("obs:a", Failure::Closed);
+        let before = crate::host::CHANGES.get();
+        clear_failure("obs:a");
+        assert!(failure("obs:a").is_none());
+        assert_eq!(crate::host::CHANGES.get(), before + 1);
+        clear_failure("obs:a");
+        clear_failure("obs:never");
+        assert_eq!(crate::host::CHANGES.get(), before + 1);
+    }
+
+    #[test]
     fn nothing_set_up_says_so_and_saving_succeeds() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         crate::engine::tests::run(async {
@@ -261,6 +284,9 @@ mod tests {
             assert_eq!(status["total"], 0);
             assert_eq!(status["health"], "unset");
             assert_eq!(status["text"], tr("conns.nothing_set_up"));
+            engine.change(|config| config.twitch.channel = "channel".into());
+            assert_eq!(summary(&engine)["total"], 1);
+            engine.change(|config| config.twitch.channel.clear());
             engine.change(|config| {
                 config
                     .obs
@@ -271,6 +297,29 @@ mod tests {
             assert_eq!(status["total"], 1);
             assert_eq!(status["up"], 0);
             assert_eq!(status["connections"][0]["name"], "OBS: Main");
+        });
+    }
+
+    #[test]
+    fn youtube_video_only_reader_appears_in_status_summary() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|config| config.youtube.video_id = "dQw4w9WgXcQ".into());
+            let off = summary(&engine);
+            assert_eq!(off["total"], 1);
+            assert_eq!(off["up"], 0);
+            assert_eq!(off["health"], "off");
+            assert_eq!(off["connections"][0]["key"], "youtube");
+
+            let (handle, _rx) = crate::youtube::YouTubeHandle::detached();
+            engine.set_youtube(handle);
+            let live = summary(&engine);
+            assert_eq!(live["total"], 1);
+            assert_eq!(live["up"], 1);
+            assert_eq!(live["health"], "up");
+            assert_eq!(live["connections"][0]["key"], "youtube");
+            assert_eq!(live["connections"][0]["up"], true);
         });
     }
 }

@@ -581,26 +581,8 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Option<Result<Value, 
         "voice_remove" => {
             if id.starts_with("custom:") {
                 engine.remove_custom_voice(id).map(|_| json!({"accepted": true}))
-            } else if id.starts_with("piper:") {
-                let model = id.to_string();
-                let eng = engine.clone();
-                tokio::task::spawn_local(async move {
-                    if let Err(e) = neural::remove_model(&model).await {
-                        crate::warn(format!("Remove voice: {e}"));
-                    } else if eng.config().voices.voice == model {
-                        eng.change(|c| c.voices.voice.clear());
-                    }
-                });
-                Ok(json!({"accepted": true}))
-            } else if id.starts_with("kokoro:") {
-                let eng = engine.clone();
-                tokio::task::spawn_local(async move {
-                    if let Err(e) = neural::remove_model("kokoro:multi-lang-v1").await {
-                        crate::warn(format!("Remove Kokoro: {e}"));
-                    } else if eng.config().voices.voice.starts_with("kokoro:") {
-                        eng.change(|c| c.voices.voice.clear());
-                    }
-                });
+            } else if id.starts_with("piper:") || id.starts_with("kokoro:") {
+                remove_model(engine, id);
                 Ok(json!({"accepted": true}))
             } else {
                 Err(tr("voices.cannot_delete_system").into())
@@ -611,15 +593,21 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Option<Result<Value, 
             if !neural::is_model_installed(&model) {
                 return Some(Err(tr("voices.not_installed").into()));
             }
-            tokio::task::spawn_local(async move {
-                if let Err(e) = neural::remove_model(&model).await {
-                    crate::warn(format!("Remove voice: {e}"));
-                }
-            });
+            remove_model(engine, &model);
             Ok(json!({"accepted": true}))
         }
         _ => return None,
     })
+}
+
+/// Deletes a downloaded model in the background, as the voice request does.
+fn remove_model(engine: &Rc<Engine>, id: &str) {
+    let (engine, id) = (engine.clone(), id.to_string());
+    tokio::task::spawn_local(async move {
+        if let Err(e) = engine.remove_voice_model(&id).await {
+            crate::warn(format!("Remove voice: {e}"));
+        }
+    });
 }
 
 /// Speaks a short preview of an unsaved Mix, Recording or Effect form directly on the monitor device.

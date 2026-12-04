@@ -511,8 +511,13 @@ pub fn first_page(engine: &Rc<Engine>, group: &str) -> Result<String, String> {
 }
 
 /// An overlay's own page: what the window draws in place of the list once a row is opened, and what
-/// MCP reads as `overlay:<group>`. `tab` is the one shown (empty: Settings).
+/// MCP reads as `overlay:<group>`. `tab` is the one shown (empty: the last one, else Settings).
 pub fn page(engine: &Rc<Engine>, id: &str, tab: &str) -> Result<Value, String> {
+    page_with(engine, id, tab, false)
+}
+
+/// `page`; a `peek` (an assistant's read) only looks: the tab the window shows next stays as it was.
+pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result<Value, String> {
     let (group, file) = row(engine, id)?;
     let config = engine.config();
     let meta = groups::meta(&config, &group);
@@ -524,7 +529,9 @@ pub fn page(engine: &Rc<Engine>, id: &str, tab: &str) -> Result<Value, String> {
         .unwrap_or_default();
     let tab = if tab.is_empty() { remembered.as_str() } else { tab };
     let tab = if tabs.contains(&tab) { tab } else { "settings" };
-    LAST_TAB.with_borrow_mut(|last| last.insert(group.clone(), tab.to_owned()));
+    if !peek {
+        LAST_TAB.with_borrow_mut(|last| last.insert(group.clone(), tab.to_owned()));
+    }
     let options: Vec<Value> = tabs
         .iter()
         .map(|t| {
@@ -864,19 +871,23 @@ pub fn is_press(action: &str) -> bool {
 
 /// What a button of a settings form does. `itemId` is the overlay; a sound's `value` is the form's.
 pub fn press(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
-    let group = request["itemId"].as_str().unwrap_or_default();
+    let item = request["itemId"].as_str().unwrap_or_default();
+    // The overlay by its group, or by a row id (`<group>:<file>`) as the other operations take it.
+    let group = if groups::exists(&engine.config(), item) {
+        item.to_owned()
+    } else {
+        row(engine, item).map(|(group, _)| group)?
+    };
+    let group = group.as_str();
     let action = request["action"].as_str().unwrap_or_default();
     let (op, name) = action.split_once(':').ok_or("no setting named")?;
-    let config = engine.config();
-    if !groups::exists(&config, group) {
-        return Err(tr("overlays.gone").to_owned());
-    }
-    // A button of the Live tab: pressed now.
+    // A button of the Live tab: pressed now, told to actions as from who pressed it.
     if op == "control" {
-        drop(config);
-        engine.overlay_control_set(group, name, &Value::Null, "window", false)?;
+        let from = if request["from"] == "mcp" { "mcp" } else { "window" };
+        engine.overlay_control_set(group, name, &Value::Null, from, false)?;
         return Ok(json!({"accepted": true}));
     }
+    let config = engine.config();
     let def = groups::meta(&config, group)
         .variables
         .into_iter()
@@ -1510,40 +1521,56 @@ fn pixels(item: &serde_json::Map<String, Value>, key: &str, label: &'static str)
         .ok_or_else(|| trf("forms.invalid_value", &[("label", tr(label))]))
 }
 
+/// After the Settings form was saved: the settings it saved leave the draft (the form had the last
+/// word on them) and the rest of the draft (an Alerts rule, a setting typed before the page was read
+/// again) is saved too. One Save keeps everything pending; nothing of another tab is dropped.
+fn save_rest_of_draft(engine: &Rc<Engine>, group: &str, request: &Value) -> Result<(), String> {
+    let defs = groups::settings_defs(&groups::meta(&engine.config(), group));
+    let changed: Vec<&str> = request["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["field"].as_u64())
+        .filter_map(|at| (at as usize).checked_sub(1).and_then(|i| defs.get(i)))
+        .map(|d| d.name.as_str())
+        .collect();
+    for name in engine.overlay_draft(group).keys() {
+        if changed.contains(&name.as_str()) || !defs.iter().any(|d| &d.name == name) {
+            engine.overlay_draft_revert(group, Some(name));
+        }
+    }
+    engine.overlay_draft_save(group).map(|_| ())
+}
+
 /// `StreamerzEditEntity` and `StreamerzEntityDraft` for this page's forms.
 pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<Value, String> {
     let (name, id) = parts(request);
     if name == "settings" {
         let (group, _) = row(engine, &id)?;
-        return super::actions::group_settings_edit(engine, &group, request, preview).map(|mut saved| {
-            if saved["saved"].is_string() {
-                saved["saved"] = id.clone().into();
-                // What was saved is the form as it was: no draft is left.
-                engine.overlay_draft_revert(&group, None);
-            }
-            saved
-        });
+        let mut saved = super::actions::group_settings_edit(engine, &group, request, preview)?;
+        if saved["saved"].is_string() {
+            saved["saved"] = id.clone().into();
+            save_rest_of_draft(engine, &group, request)?;
+        }
+        return Ok(saved);
     }
     if name == "test" {
         let (group, _) = row(engine, &id)?;
+        if preview {
+            return super::overlay_test::preview(request);
+        }
         return super::overlay_test::send(engine, &group, request);
     }
     if name == "rule" {
         let (row_id, index) = id.split_once('|').unwrap_or((id.as_str(), "new"));
         let (group, _) = row(engine, row_id)?;
-        if preview {
-            return Ok(json!({"item": {}, "json": "{}"}));
-        }
-        return super::overlay_alerts::save(engine, &group, index, request);
+        return super::overlay_alerts::save(engine, &group, index, request, preview);
     }
     if matches!(name.as_str(), "media_add" | "media_rename" | "media_replace") {
         let (row_id, file) = id.split_once('|').unwrap_or((id.as_str(), ""));
         let (group, _) = row(engine, row_id)?;
         let value = request["changes"][0]["value"].as_str().unwrap_or_default();
-        if preview {
-            return Ok(json!({"item": {"value": value}, "json": "{}"}));
-        }
-        return super::overlay_media::edit(engine, &group, &name, file, value);
+        return super::overlay_media::edit(engine, &group, &name, file, value, preview);
     }
     let form = form_for(engine, request)?;
     let item = filled(&form, request)?;
@@ -1554,7 +1581,9 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
         }
         let text = item["value"].as_str().unwrap_or_default();
         let value = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.to_owned()));
-        engine.overlay_publish(&topic, value);
+        if !engine.overlay_publish(&topic, value) {
+            return Err("The topic could not be published. Check its length and the topic limit.".into());
+        }
         return Ok(json!({"accepted": true, "message": tr("overlays.test.done")}));
     }
     if preview {
@@ -1740,6 +1769,17 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     }
 }
 
+/// The one setting the starter page reads (`settings.text`), to show how settings work.
+fn starter_setting() -> groups::Def {
+    groups::Def {
+        name: "text".into(),
+        label: tr("overlays.new.setting").into(),
+        kind: groups::Kind::Text,
+        default: "Hello".into(),
+        ..Default::default()
+    }
+}
+
 /// A new overlay: a group of its own with the starter page, one setting to show how they work, and
 /// the page listed. The name gets a number when it is taken.
 pub fn new_overlay(config: &mut crate::Config, wanted: &str, dock: bool) -> Result<String, String> {
@@ -1754,13 +1794,7 @@ pub fn new_overlay(config: &mut crate::Config, wanted: &str, dock: bool) -> Resu
         .find(|name| !groups::exists(config, name))
         .ok_or("no name left for it")?;
     let meta = groups::Meta {
-        variables: vec![groups::Def {
-            name: "text".into(),
-            label: tr("overlays.new.setting").into(),
-            kind: groups::Kind::Text,
-            default: "Hello".into(),
-            ..Default::default()
-        }],
+        variables: vec![starter_setting()],
         files: vec![
             groups::text_file("index.html", overlays::STARTER),
             groups::text_file(overlays::TYPES_FILE, overlays::TYPES),
@@ -1992,6 +2026,8 @@ fn save(config: &mut crate::Config, req: &Value) -> Result<Value, String> {
     if created && !meta.files.iter().any(|f| groups::is_page(&f.name)) {
         meta.files.push(groups::text_file("index.html", overlays::STARTER));
         fresh.push("index.html".into());
+        // With the setting it reads, as New overlay makes it (`settings` given replace it).
+        meta.variables.push(starter_setting());
     }
     // The types of `window.streamerz` come with anything new, for whoever edits it in an editor.
     if created && !meta.files.iter().any(|f| f.name == overlays::TYPES_FILE) {
@@ -2055,6 +2091,9 @@ fn save(config: &mut crate::Config, req: &Value) -> Result<Value, String> {
     groups::set_values(config, &name, values)?;
     match &req["connect"] {
         Value::Bool(true) => groups::connect(config, &name, "")?,
+        Value::Bool(false) if groups::listed(config, &name) => {
+            groups::ungroup(config, &name);
+        }
         Value::String(group) => groups::connect(config, &name, group)?,
         _ => {}
     }
@@ -2530,6 +2569,23 @@ mod tests {
             drop(c);
             // A press, the WebSocket op (as MCP), and a page's call.
             press(&e, &json!({"itemId": group, "action": "control:addMinute"})).unwrap();
+            // The row id names the overlay as for every other operation; MCP's press says it is MCP's.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut subs = crate::engine::events::Subs::new();
+            subs.entry("Control".into()).or_default().insert(group.clone());
+            e.listen(91, &subs, &tx);
+            press(&e, &json!({"itemId": id, "action": "control:addMinute", "from": "mcp"})).unwrap();
+            let told: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(told["data"]["from"], "mcp");
+            press(&e, &json!({"itemId": id, "action": "control:addMinute"})).unwrap();
+            let told: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(told["data"]["from"], "window");
+            e.listen(91, &crate::engine::events::Subs::new(), &tx);
+            assert!(press(
+                &e,
+                &json!({"itemId": "Nobody:index.html", "action": "control:addMinute"})
+            )
+            .is_err());
             let read = request(
                 &e,
                 &json!({"op": "control", "overlay": group, "control": "size", "value": "77"}),
@@ -2619,6 +2675,9 @@ mod tests {
                 code["overlay"]["sections"][0]["form"]["kind"],
                 format!("overlay:page:{id}")
             );
+            // An assistant's look at another tab leaves the one the window comes back to.
+            assert_eq!(page_with(&e, &id, "test", true).unwrap()["overlay"]["tab"], "test");
+            assert_eq!(super::page(&e, &id, "").unwrap()["overlay"]["tab"], "code");
             let again =
                 super::super::view::read_request(&e, &json!({"domain": DOMAIN, "view": {"overlay": id}})).unwrap();
             assert_eq!(again["overlay"]["tab"], "code", "the tab shown last comes back");
@@ -2688,17 +2747,36 @@ mod tests {
             .unwrap();
             assert_eq!(sent["accepted"], true);
             let any = json!({"kind": format!("overlay:test:{id}"), "changes": [{"field": 0, "value": super::super::overlay_test::EVENTS.len()}, {"field": 1, "value": "706"}]});
+            assert!(edit_form(&e, &any, true).is_ok(), "preview must not send the event");
             assert!(
                 edit_form(&e, &any, false).is_err(),
                 "Streamer.bot Started is no alert a page shows"
             );
             let topic = json!({"kind": format!("overlay:topic:{id}"), "changes": [{"field": 0, "value": "score"}, {"field": 1, "value": "{\"a\": 1}"}]});
             assert_eq!(edit_form(&e, &topic, false).unwrap()["accepted"], true);
+            for i in 0..64 {
+                e.overlay_publish(&format!("filled-{i}"), json!(i));
+            }
+            let full =
+                json!({"kind": format!("overlay:topic:{id}"), "changes": [{"field": 0, "value": "one-too-many"}]});
+            assert!(edit_form(&e, &full, false).is_err());
 
             // The Media tab: a file brought in, renamed (a setting that named it follows) and deleted.
             let picture = std::env::temp_dir().join(format!("streamerz-media-{}.png", std::process::id()));
             std::fs::write(&picture, b"not really a png").unwrap();
             let add = json!({"kind": format!("overlay:media_add:{id}"), "changes": [{"field": 0, "value": picture.display().to_string()}]});
+            let files = groups::meta(&e.config(), "Clock").files.len();
+            edit_form(&e, &add, true).unwrap();
+            assert_eq!(
+                groups::meta(&e.config(), "Clock").files.len(),
+                files,
+                "a draft adds nothing"
+            );
+            let missing = json!({"kind": format!("overlay:media_add:{id}"), "changes": [{"field": 0, "value": "/no/such/file.png"}]});
+            assert!(
+                edit_form(&e, &missing, true).is_err(),
+                "a draft says what Add would refuse"
+            );
             edit_form(&e, &add, false).unwrap();
             let name = picture.file_name().unwrap().to_str().unwrap().to_owned();
             let media = super::super::view::read_request(
@@ -2974,6 +3052,12 @@ mod tests {
                 .unwrap()
                 .ends_with("/overlays/Score/index.html"));
             assert!(groups::names(&e.config()).is_empty());
+            let starter = groups::meta(&e.config(), "Score");
+            assert_eq!(
+                starter.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+                ["text"],
+                "the setting the starter page reads, as New overlay adds it"
+            );
             // Files, settings, values, permissions and what Test adds, in one request.
             let page = "<!doctype html><title>Score</title><script>streamerz.chat(l => document.title = l.text); \
                         streamerz.on('score', v => document.body.textContent = v)</script>";
@@ -3043,6 +3127,11 @@ mod tests {
             let linked = ask(json!({"op": "connect", "overlay": "Score"})).await.unwrap();
             assert_eq!(linked["connected"], true);
             assert_eq!(groups::names(&e.config()), ["Score"]);
+            let free = ask(json!({"op": "save", "overlay": "Score", "connect": false}))
+                .await
+                .unwrap();
+            assert_eq!(free["connected"], false);
+            ask(json!({"op": "connect", "overlay": "Score"})).await.unwrap();
             let free = ask(json!({"op": "disconnect", "overlay": "Score"})).await.unwrap();
             assert_eq!(free["connected"], false);
             assert!(ask(json!({"op": "disconnect", "overlay": "Score"})).await.is_err());

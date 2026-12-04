@@ -351,7 +351,7 @@ impl Engine {
         ran
     }
 
-    /// Dev mode (`STREAMERZ_DEV` set).
+    /// Dev mode (`STREAMERZ_DEV` set to anything but empty or `0`).
     pub fn dev(&self) -> bool {
         self.st.borrow().dev_out.is_some()
     }
@@ -648,13 +648,13 @@ impl Engine {
                 want.is_empty() || want.eq_ignore_ascii_case(&n)
             },
         );
-        self.emit("Webhook", "CustomWebhook", || Value::Object(args));
+        self.emit("StreamerBot", "CustomWebook", || Value::Object(args));
     }
 
     /// Clipboard Changed (from the window, `ui/clipboard.rs`).
     pub fn clipboard_changed(self: &Rc<Self>, args: Obj) {
         self.fire(42001, "Clipboard Changed", "Core/System", "system", &args, |_| true);
-        self.emit("Misc", "ClipboardChanged", || Value::Object(args));
+        self.emit("System", "ClipboardChanged", || Value::Object(args));
     }
 
     /// Toast Activation: a toast from Toast Notification was clicked.
@@ -1540,6 +1540,8 @@ impl Engine {
                     p if p.is_empty() => "0".to_string(),
                     p => p,
                 };
+                let target = (kind == 571 && (o.contains_key("predictionId") || o.contains_key("winningOutcomeId")))
+                    .then(|| (s(o, "predictionId"), s(o, "winningOutcomeId")));
                 let r: Result<(), String> = async {
                     let v = tw
                         .helix(
@@ -1558,10 +1560,12 @@ impl Engine {
                             a.iter()
                                 .find(|p| p["status"] == "ACTIVE" || (kind != 570 && p["status"] == "LOCKED"))
                         })
-                        .cloned()
                         .ok_or("no active prediction")?;
-                    prediction_args(&p, &mut ctx.args);
-                    let outcomes = p["outcomes"].as_array().cloned().unwrap_or_default();
+                    if target.is_some_and(|(id, _)| id.is_empty() || p["id"] != id) {
+                        return Err("Prediction changed before it could be resolved".into());
+                    }
+                    prediction_args(p, &mut ctx.args);
+                    let outcomes = p["outcomes"].as_array().map_or(&[][..], Vec::as_slice);
                     let mut body = json!({"broadcaster_id": "{broadcaster_id}", "id": p["id"]});
                     body["status"] = match kind {
                         569 => "CANCELED",
@@ -1570,14 +1574,18 @@ impl Engine {
                     }
                     .into();
                     if kind >= 571 {
-                        let win = if kind == 572 {
+                        let win = if let Some((_, id)) = target {
+                            outcomes
+                                .iter()
+                                .position(|outcome| !id.is_empty() && outcome["id"] == id)
+                        } else if kind == 572 {
                             outcomes
                                 .iter()
                                 .position(|x| x["title"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(&pick)))
                         } else {
                             pick.trim().parse::<usize>().ok().filter(|i| *i < outcomes.len())
                         }
-                        .ok_or_else(|| format!("no outcome '{pick}'"))?;
+                        .ok_or_else(|| format!("no outcome '{}'", target.map_or(pick.as_str(), |(_, id)| id)))?;
                         body["winning_outcome_id"] = outcomes[win]["id"].clone();
                         ctx.args.insert("prediction.winningIndex".into(), win.into());
                         for (k, f) in [

@@ -190,7 +190,7 @@ impl Frontend {
             .cloned()
             .collect()
     }
-    /// Pictures the core downloaded reach an open form's picture pickers and the channel finder (no
+    /// Pictures the core downloaded reach an open card, form picture picker or channel finder (no
     /// page read).
     pub fn images_for_forms(&mut self, topics: Option<&Vec<Value>>, cx: &mut Context<Self>) {
         if topics.is_some_and(|topics| topics.iter().any(|topic| topic == "images")) {
@@ -202,6 +202,9 @@ impl Frontend {
             }
             if let Some(sections) = self.sections.clone() {
                 sections.update(cx, |sections, cx| sections.images_arrived(cx));
+            }
+            for list in &self.lists {
+                list.update(cx, |list, cx| list.images_arrived(cx));
             }
         }
     }
@@ -226,7 +229,7 @@ impl Frontend {
     pub fn request_status(&self) {
         send(json!({"request": "StreamerzCoreStatus", "id": "status"}));
     }
-    fn show_connections(&mut self, connections: Value, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, cx| {
             let max_h = crate::controls::dialog::fit_height(180., 140., 480., window);
@@ -238,7 +241,13 @@ impl Frontend {
                 .flex()
                 .flex_col()
                 .gap(px(theme::SPACE_XS));
-            let items = connections.as_array().cloned().unwrap_or_default();
+            // Read on every frame: the dialog follows the status while it is open.
+            let frontend = owner.upgrade();
+            let items = frontend
+                .as_ref()
+                .and_then(|frontend| frontend.read(cx).status["connections"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if items.is_empty() {
                 list = list.child(
                     div()
@@ -284,22 +293,26 @@ impl Frontend {
                                     })
                                 })
                         })
-                        .child(
+                        .child({
+                            let state = item["state"].as_str().unwrap_or_default().to_owned();
                             div()
                                 .id(("conn-state", index))
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(state.clone())
                                 .flex()
                                 .items_center()
                                 .gap(px(theme::SPACE_XS))
                                 .flex_shrink_0()
                                 .text_color(color)
                                 .child(Icon::empty().path(format!("icons/{icon}.svg")).size_3p5())
-                                .child(item["state"].as_str().unwrap_or_default().to_owned())
+                                .child(state)
                                 .when(!tip.is_empty(), |state| {
                                     state.tooltip(move |window, cx| {
                                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                                     })
-                                }),
-                        )
+                                })
+                        })
                         // A fixed slot, so the buttons line up whether or not a row has this one.
                         .child(div().w(px(theme::CONTROL_HEIGHT)).flex_shrink_0().when(!action.is_empty(), |slot| {
                             let icon = if item["standby"] == true { "refresh-cw" } else { "plug" };
@@ -428,8 +441,7 @@ impl Frontend {
             self.navigate_to(&target, false, window, cx);
         }
     }
-    /// Keeps a new status. False when it is the one already shown: the core answers a status request
-    /// on every change (each chat line, each preview frame), and most leave it as it was.
+    /// Keep a changed status without redrawing when the core returns the one already shown.
     fn take_status(&mut self, value: Value) -> bool {
         if self.status == value {
             return false;
@@ -465,6 +477,17 @@ impl Frontend {
             }
             return;
         }
+        // Requests with nowhere of their own to show an answer: a failure is told, the rest follows
+        // from the core's events.
+        if matches!(
+            id.as_str(),
+            "retry" | "retry-server" | "dismiss-error" | "undo" | "redo"
+        ) {
+            if let Some(err) = crate::error::StreamerzError::from_response(&value) {
+                window.push_notification(err.summary_line(), cx);
+            }
+            return;
+        }
         if id == "prompts" {
             let prompts = value["prompts"].as_array();
             if let Some(id) = self.prompt_id {
@@ -482,23 +505,10 @@ impl Frontend {
                     .filter(|t| !t.is_empty())
                     .unwrap_or("Streamerz")
                     .to_owned();
-                let is_markdown = model["kind"] == "notice" && model["markdown"] == true;
                 self.prompt_id = model["id"].as_u64();
                 let prompt = cx.new(|cx| Prompt::new(model.clone(), window, cx));
                 self.prompt = Some(prompt.clone());
-                window.open_dialog(cx, move |dialog, window, cx| {
-                    let width = if is_markdown { 620. } else { 448. };
-                    crate::controls::dialog::shell(dialog, title.clone(), width, window, cx)
-                        .child(crate::controls::dialog::body(prompt.clone()))
-                        .footer(prompt.read(cx).buttons_view())
-                        .on_cancel({
-                            let prompt = prompt.clone();
-                            move |_, _, cx| {
-                                prompt.update(cx, |prompt, cx| prompt.cancel(cx));
-                                false
-                            }
-                        })
-                });
+                Prompt::open(&prompt, title, window, cx);
             }
             cx.notify();
             return;
@@ -985,6 +995,9 @@ impl Render for Frontend {
         // A list that stands for the page hands its page-wide buttons (Add, Pause all) to the header.
         let mut header_actions = None;
         let content_width = self.content_width(window);
+        if let Some(overlay) = &self.overlay {
+            overlay.update(cx, |overlay, cx| overlay.set_fit(content_width, cx));
+        }
         for (index, list) in visible.iter().enumerate() {
             let page_title = title.clone();
             let single = list_sections == 1 && self.sections.is_none();
@@ -1238,7 +1251,6 @@ impl Render for Frontend {
             let text = self.status["text"].as_str().unwrap_or_default().to_owned();
             (text.clone(), text)
         };
-        let connections = self.status["connections"].clone();
         let bar = div()
             .flex()
             .items_center()
@@ -1281,9 +1293,7 @@ impl Render for Frontend {
                                 })
                             })
                     })
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.show_connections(connections.clone(), window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| this.show_connections(window, cx))),
             )
             .child(
                 Button::new("hide")
@@ -1424,6 +1434,97 @@ mod tests {
             vec![],
         );
         assert_eq!(frontend.recovered_crash, Some(crash));
+    }
+
+    /// A window with the whole frontend in it, under the toolkit's root (dialogs, notifications).
+    #[cfg(feature = "test-support")]
+    fn open(cx: &mut gpui_kit::TestAppContext) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Frontend>) {
+        use gpui_kit::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let window = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: gpui_kit::Point::default(),
+                size: size(px(800.), px(600.)),
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            let (window, _) = gpui_kit::open_window(options, cx, move |_, cx| {
+                let frontend = cx.new(|_| Frontend::new(json!([]), "Streamerz".into(), "Chat".into(), None, vec![]));
+                *keep.borrow_mut() = Some(frontend.clone());
+                frontend
+            })
+            .expect("open test window");
+            window
+        });
+        let frontend = slot.borrow().clone().expect("frontend created");
+        (window, frontend)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn the_open_connections_dialog_follows_the_status(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext};
+        let (window, frontend) = open(cx);
+        let status = |health: &str, state: &str| {
+            json!({"id": "status", "health": health, "text": state, "activeErrors": [], "connections": [
+                {"name": "Twitch", "brand": "twitch", "page": "Accounts", "key": "twitch", "health": health, "state": state}
+            ]})
+        };
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |this, cx| {
+                this.apply(status("down", "Off"), window, cx);
+                this.show_connections(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(("conn-state", 0usize)).label(), Some("Off"));
+            frontend.update(cx, |this, cx| this.apply(status("up", "Connected"), window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(("conn-state", 0usize)).label(), Some("Connected"));
+        })
+        .unwrap();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_failed_request_with_no_page_of_its_own_is_notified(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{component::WindowExt, AppContext};
+        let (window, frontend) = open(cx);
+        for (count, id) in ["retry", "retry-server", "dismiss-error", "undo", "redo"]
+            .into_iter()
+            .enumerate()
+        {
+            cx.update_window(window, |_, window, cx| {
+                frontend.update(cx, |this, cx| {
+                    this.apply(json!({"id": id, "status": "ok"}), window, cx);
+                    this.apply(
+                        json!({"id": id, "status": "error", "error": "no connection"}),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                assert_eq!(window.notifications(cx).len(), count + 1, "{id}");
+            })
+            .unwrap();
+        }
     }
 
     #[test]

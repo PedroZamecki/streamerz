@@ -392,7 +392,7 @@ impl Engine {
             let g = |k: &str| t.get(k).and_then(Value::as_i64).unwrap_or(0);
             g("keyCode") == code && norm(g("modifierMask")) == n
         });
-        self.emit("Inputs", "KeyPress", || json!(args));
+        self.emit("Inputs", "InputKeyPress", || json!(args));
     }
 
     /// A mouse button was clicked (SharpHook's numbers: 1 left, 2 right, 3 middle, 4 back, 5 forward).
@@ -407,7 +407,7 @@ impl Engine {
             matches!(t.get("button").and_then(Value::as_i64), None | Some(0))
                 || t.get("button").and_then(Value::as_i64) == Some(button)
         });
-        self.emit("Inputs", "MouseClick", || json!(args));
+        self.emit("Inputs", "InputMouseClick", || json!(args));
     }
 }
 

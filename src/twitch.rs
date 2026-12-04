@@ -842,6 +842,7 @@ pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> TwitchHand
         is_connected,
         wanted: Arc::new(AtomicBool::new(false)),
         read_task: None,
+        read_anonymous: false,
     };
     tokio::task::spawn_local(runner.run());
     handle
@@ -857,6 +858,8 @@ struct Runner {
     /// The EventSub supervisor + read loop; aborted on Disconnect, which closes the socket and stops
     /// the session's other tasks (they are `Abort` guards inside it).
     read_task: Option<tokio::task::JoinHandle<()>>,
+    /// `read_task` is the chat read without a login (irc.rs), not the logged-in EventSub session.
+    read_anonymous: bool,
 }
 
 /// How long an EventSub socket may say nothing: its keepalive time (10 s unless it says) and a margin.
@@ -887,24 +890,35 @@ pub async fn renew_logins(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>)
 
 /// Refresh broadcaster and/or bot tokens when about to expire (or unconditionally if `force`).
 async fn refresh_accounts(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, force: bool) {
-    refresh_with(
-        engine,
-        cfg,
-        force,
-        |rt| async move { refresh_token(CLIENT_ID, &rt).await },
-    )
+    refresh_with(engine, cfg, force, &[false, true], |rt| async move {
+        refresh_token(CLIENT_ID, &rt).await
+    })
     .await;
 }
 
-async fn refresh_with<F, Fut>(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, force: bool, ask: F)
-where
+/// Renew one account's token now (Twitch refused it): the bot's (`bot`) or the broadcaster's.
+async fn refresh_one(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, bot: bool) {
+    refresh_with(engine, cfg, true, &[bot], |rt| async move {
+        refresh_token(CLIENT_ID, &rt).await
+    })
+    .await;
+}
+
+/// Renew the tokens of `accounts` (false the broadcaster, true the bot) that need it, or all of them (`force`).
+async fn refresh_with<F, Fut>(
+    engine: &Rc<Engine>,
+    cfg: &Arc<watch::Sender<Config>>,
+    force: bool,
+    accounts: &[bool],
+    ask: F,
+) where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<TokenResp, String>>,
 {
     let lock = REFRESHING.with(Rc::clone);
     let _one_at_a_time = lock.lock().await;
     let now = crate::fmt::now_secs();
-    for bot in [false, true] {
+    for &bot in accounts {
         let rt = {
             let c = cfg.borrow();
             let a = if bot { &c.twitch.bot } else { &c.twitch.broadcaster };
@@ -1100,20 +1114,35 @@ impl Runner {
     }
 
     async fn connect_eventsub(&mut self) {
-        if self.is_connected.load(Ordering::Relaxed) && self.read_task.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
-        }
         let (anonymous, channel) = {
             let c = self.cfg.borrow();
             (c.twitch.broadcaster.is_none(), !c.twitch.channel.trim().is_empty())
         };
+        // Already connected the way the logins ask for. A login made while the chat is read without one
+        // goes on: the logged-in session takes that read's place.
+        if self.is_connected.load(Ordering::Relaxed)
+            && self.read_task.as_ref().is_some_and(|t| !t.is_finished())
+            && self.read_anonymous == anonymous
+        {
+            return;
+        }
         if anonymous && !channel {
             crate::error("Twitch: no account logged in and no channel set".into());
             return;
         }
+        if self.is_connected.load(Ordering::Relaxed) && !self.read_anonymous {
+            self.disconnect();
+        }
         if let Some(t) = self.read_task.take() {
             t.abort();
         }
+        // The read without a login said no "connected" trigger, so it leaves without a "disconnected" one.
+        if self.is_connected.swap(false, Ordering::Relaxed) {
+            self.engine.set_chat_viewers("twitch", None);
+            crate::roles::clear("twitch");
+            crate::host::changed();
+        }
+        self.read_anonymous = anonymous;
         // A channel and no login: its chat, read only.
         if anonymous {
             self.wanted.store(true, Ordering::Relaxed);
@@ -1425,12 +1454,36 @@ async fn channel_view(cfg: &Arc<watch::Sender<Config>>, me: TwitchAccount) -> Re
         cfg.send_modify(|c| c.twitch.channel_id = id);
         let _ = crate::save(&cfg.borrow());
     }
+    crate::emotes::load_local(&cfg.borrow());
     Ok(TwitchAccount {
         user_id: found.user_id,
         login: found.login,
         display_name: found.display_name,
         token: me.token,
     })
+}
+
+/// After the channel read could not be looked up: the failure is shown and the wait before the next try is
+/// returned, or None when there is no such channel (trying again won't find it). A refused login is
+/// renewed first; one that can't be is found gone at the next try.
+async fn view_retry(
+    error: &str,
+    engine: &Rc<Engine>,
+    cfg: &Arc<watch::Sender<Config>>,
+    retries: &mut u32,
+) -> Option<Duration> {
+    use crate::core::status::{record_failure, Failure};
+    if error.contains("No user found") {
+        record_failure("twitch", Failure::Connect);
+        return None;
+    }
+    if error.contains("HTTP 401") {
+        record_failure("twitch", Failure::Handshake);
+        refresh_one(engine, cfg, false).await;
+    } else {
+        record_failure("twitch", Failure::Connect);
+    }
+    Some(crate::http::reconnect_delay(retries, 30))
 }
 
 async fn supervise_eventsub(
@@ -1446,7 +1499,7 @@ async fn supervise_eventsub(
     while wanted.load(Ordering::Relaxed) {
         refresh_accounts(&engine, &cfg, false).await;
 
-        let (broadcaster, bot, url, custom_url) = {
+        let (broadcaster, url, custom_url) = {
             let c = cfg.borrow();
             let Some(b) = c.twitch.broadcaster.clone() else {
                 wanted.store(false, Ordering::Relaxed);
@@ -1473,7 +1526,6 @@ async fn supervise_eventsub(
                 break;
             }
             logged_locked = false;
-            let bot = c.twitch.bot.clone().filter(|bt| !bt.token.access_token.is_empty());
             let custom = c
                 .twitch
                 .eventsub_url
@@ -1484,19 +1536,26 @@ async fn supervise_eventsub(
                 .eventsub_url
                 .clone()
                 .unwrap_or_else(|| DEFAULT_EVENTSUB_URL.into());
-            (b, bot, u, custom)
+            (b, u, custom)
         };
 
         // Someone else's channel (a moderator's use): the session is about that channel, with this
         // account's login. Its id is looked up once.
         let broadcaster = match channel_view(&cfg, broadcaster).await {
             Ok(b) => b,
-            Err(e) => {
-                crate::error(format!("Twitch: {e}"));
-                wanted.store(false, Ordering::Relaxed);
-                crate::host::changed();
-                break;
-            }
+            Err(e) => match view_retry(&e, &engine, &cfg, &mut retries).await {
+                Some(delay) => {
+                    crate::warn(format!("Twitch: {e}; retrying in {}s", delay.as_secs()));
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                None => {
+                    crate::error(format!("Twitch: {e}"));
+                    wanted.store(false, Ordering::Relaxed);
+                    crate::host::changed();
+                    break;
+                }
+            },
         };
         SUBS_URL.with_borrow_mut(|s| *s = subs_url(&url));
         if first_connect_log {
@@ -1523,14 +1582,12 @@ async fn supervise_eventsub(
         crate::host::changed();
 
         // Stops with this session, and with this task when Disconnect aborts it.
-        let bot_task = bot.is_some().then(|| {
-            Abort(tokio::task::spawn_local(bot_eventsub(
-                engine.clone(),
-                cfg.clone(),
-                url.clone(),
-                broadcaster.clone(),
-            )))
-        });
+        let bot_task = Abort(tokio::task::spawn_local(bot_sessions(
+            engine.clone(),
+            cfg.clone(),
+            url.clone(),
+            broadcaster.clone(),
+        )));
 
         let started = std::time::Instant::now();
         let auth_refused = Arc::new(AtomicBool::new(false));
@@ -1818,25 +1875,69 @@ async fn run_eventsub_loop(
     crate::host::changed();
 }
 
+/// The bot's sessions while the broadcaster's lasts: one for each bot that logs in, so a bot logged in,
+/// changed or logged in again while Twitch is connected gets its whispers without a reconnect. A session
+/// that ended waits for another login (a new token), never retries the one that ended it.
+async fn bot_sessions(engine: Rc<Engine>, cfg: Arc<watch::Sender<Config>>, url: String, broadcaster: TwitchAccount) {
+    let mut settings = cfg.subscribe();
+    let mut ended: Option<String> = None;
+    loop {
+        let token = live_bot(&settings.borrow_and_update()).map(|b| b.token.access_token);
+        match token {
+            Some(token) if ended.as_ref() != Some(&token) => {
+                bot_eventsub(engine.clone(), cfg.clone(), url.clone(), broadcaster.clone()).await;
+                ended = Some(token);
+                // Another login while it ran: its session starts now.
+                settings.mark_changed();
+            }
+            _ => {
+                if settings.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// The bot's EventSub session (its whispers) while the broadcaster's lasts: opened again when it drops on
-/// its own, waiting longer each time it fails soon. Ends when the bot has no login left.
+/// its own, waiting longer each time it fails soon. Ends when the bot has no login left: logged out, or
+/// its token refused and not renewed.
 async fn bot_eventsub(engine: Rc<Engine>, cfg: Arc<watch::Sender<Config>>, url: String, broadcaster: TwitchAccount) {
     let mut fails = 0u32;
     loop {
         refresh_accounts(&engine, &cfg, false).await;
-        let Some(bot) = cfg
-            .borrow()
-            .twitch
-            .bot
-            .clone()
-            .filter(|b| !b.token.access_token.is_empty())
-        else {
+        let Some(bot) = live_bot(&cfg.borrow()) else {
             return;
         };
         let started = std::time::Instant::now();
-        match crate::http::ws_connect(&url).await {
-            Ok((ws, _)) => run_bot_eventsub_loop(ws, engine.clone(), cfg.clone(), broadcaster.clone(), bot).await,
-            Err(e) => crate::warn(format!("Twitch: bot EventSub connect failed ({e})")),
+        let end = match crate::http::ws_connect(&url).await {
+            Ok((ws, _)) => {
+                run_bot_eventsub_loop(ws, engine.clone(), cfg.clone(), broadcaster.clone(), bot.clone()).await
+            }
+            Err(e) => {
+                crate::warn(format!("Twitch: bot EventSub connect failed ({e})"));
+                BotEnd::Dropped
+            }
+        };
+        match end {
+            BotEnd::Dropped => {}
+            BotEnd::LoggedOut => return,
+            BotEnd::Refused => {
+                refresh_one(&engine, &cfg, true).await;
+                // A refused renewal forgot the token (and asked for a login).
+                let Some(now) = live_bot(&cfg.borrow()) else {
+                    return;
+                };
+                // Nothing to renew it with: the same token would be refused again.
+                if now.token.access_token == bot.token.access_token && now.token.refresh_token.is_empty() {
+                    crate::error(format!(
+                        "Twitch: bot @{} login refused; log in again in Accounts",
+                        bot.login
+                    ));
+                    crate::notify::login_needed("Twitch", true);
+                    return;
+                }
+            }
         }
         fails = if started.elapsed() >= Duration::from_secs(60) {
             1
@@ -1845,6 +1946,30 @@ async fn bot_eventsub(engine: Rc<Engine>, cfg: Arc<watch::Sender<Config>>, url: 
         };
         tokio::time::sleep(bot_retry(fails)).await;
     }
+}
+
+/// The bot account, if it has a token to connect with.
+fn live_bot(c: &Config) -> Option<TwitchAccount> {
+    c.twitch.bot.clone().filter(|b| !b.token.access_token.is_empty())
+}
+
+/// Whether `bot` no longer is the logged-in bot (logged out, its login gone, or another account).
+fn bot_gone(c: &Config, bot: &TwitchAccount) -> bool {
+    c.twitch
+        .bot
+        .as_ref()
+        .is_none_or(|b| b.user_id != bot.user_id || b.token.access_token.is_empty())
+}
+
+/// How a bot session ended.
+#[derive(Debug, PartialEq)]
+enum BotEnd {
+    /// The socket closed or went quiet: opened again.
+    Dropped,
+    /// The bot logged out: nothing to open again.
+    LoggedOut,
+    /// Twitch refused the token.
+    Refused,
 }
 
 /// The wait before the bot's session is opened again after `fails` short ones: 2 s, doubling, 5 minutes at
@@ -1859,14 +1984,31 @@ async fn run_bot_eventsub_loop(
     cfg: Arc<watch::Sender<Config>>,
     broadcaster: TwitchAccount,
     bot: TwitchAccount,
-) {
+) -> BotEnd {
     use futures_util::StreamExt;
     let mut reconnecting = false;
+    let mut end = BotEnd::Dropped;
+    // A logout closes the session at once: the settings say when they change.
+    let mut settings = cfg.subscribe();
 
     // Twitch sends something every `keepalive_timeout_seconds` (10 by default): a socket that says nothing
     // for a good while longer is dead, though nothing closed it, and is opened again.
     let mut quiet = Duration::from_secs(30);
-    while let Ok(Some(msg)) = tokio::time::timeout(quiet, ws.next()).await {
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        let next = tokio::select! {
+            next = tokio::time::timeout_at(heard + quiet, ws.next()) => next,
+            changed = settings.changed() => {
+                if changed.is_err() || bot_gone(&settings.borrow_and_update(), &bot) {
+                    crate::say(format!("Twitch: bot @{} logged out; its EventSub closed", bot.login));
+                    end = BotEnd::LoggedOut;
+                    break;
+                }
+                continue;
+            }
+        };
+        let Ok(Some(msg)) = next else { break };
+        heard = tokio::time::Instant::now();
         let raw = match msg {
             Ok(tokio_tungstenite::tungstenite::Message::Text(t)) => t,
             Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
@@ -1903,21 +2045,23 @@ async fn run_bot_eventsub_loop(
                 engine.emit("Twitch", "BotEventSubConnected", || json!(args));
                 engine.emit("Twitch", "BotChatConnected", || json!(args));
 
-                let token = bot.token.access_token.clone();
-                let bid = bot.user_id.clone();
-                let sid = sid.to_string();
-                let dummy = AtomicBool::new(false);
-                tokio::task::spawn_local(async move {
-                    let _ = create_sub(
-                        &sid,
-                        &token,
-                        "user.whisper.message",
-                        "1",
-                        json!({"user_id": bid}),
-                        &dummy,
-                    )
-                    .await;
-                });
+                // One subscription, asked here: a refused token ends the session (renewed, or the bot is
+                // asked to log in again) instead of opening it again and again with the same token.
+                let refused = AtomicBool::new(false);
+                let made = create_sub(
+                    sid,
+                    &bot.token.access_token,
+                    "user.whisper.message",
+                    "1",
+                    json!({"user_id": bot.user_id}),
+                    &refused,
+                )
+                .await;
+                if matches!(made, Sub::Stop) && refused.load(Ordering::Relaxed) {
+                    end = BotEnd::Refused;
+                    break;
+                }
+                heard = tokio::time::Instant::now();
             }
             "notification" => {
                 let sub_type = val
@@ -1936,6 +2080,7 @@ async fn run_bot_eventsub_loop(
                     Ok((new_ws, _)) => {
                         ws = new_ws;
                         reconnecting = true;
+                        heard = tokio::time::Instant::now();
                     }
                     Err(e) => {
                         crate::warn(format!("Twitch: bot EventSub handoff failed ({e})"));
@@ -1967,6 +2112,7 @@ async fn run_bot_eventsub_loop(
     );
     engine.emit("Twitch", "BotEventSubDisconnected", || json!(args));
     engine.emit("Twitch", "BotChatDisconnected", || json!(args));
+    end
 }
 
 /// Our role in the channel read: its owner, else a moderator if Twitch lets us list its chatters (only
@@ -2630,7 +2776,7 @@ pub(crate) fn handle_notification(
                     let user_filter = t.get("userLogon").and_then(Value::as_str).unwrap_or("");
                     user_filter.is_empty() || user_filter.eq_ignore_ascii_case(chatter_login)
                 });
-                engine.emit("Twitch", "FirstWords", || json!(fw_args));
+                engine.emit("Twitch", "FirstWord", || json!(fw_args));
             }
 
             // Command runner
@@ -3694,6 +3840,7 @@ pub(crate) fn handle_notification(
         }
         "channel.chat.clear_user_messages" => engine.chat_remove("twitch", "", es(event, "/target_user_id")),
         "channel.chat.clear" => {
+            engine.chat_clear("twitch");
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             engine.fire(
@@ -4942,13 +5089,8 @@ pub async fn reload_rewards(engine: &Rc<Engine>) -> Result<(), String> {
     let ours = tw
         .helix("GET", "channel_points/custom_rewards", mine, None, false, false)
         .await?;
-    SEEN.with_borrow_mut(|s| {
-        for r in all["data"].as_array().into_iter().flatten() {
-            if let Some(id) = r["id"].as_str() {
-                s.rewards.insert(id.into(), r.clone());
-            }
-        }
-    });
+    sync_reward_list(&all);
+
     let ids = ours["data"]
         .as_array()
         .into_iter()
@@ -4958,6 +5100,18 @@ pub async fn reload_rewards(engine: &Rc<Engine>) -> Result<(), String> {
     OURS.with_borrow_mut(|o| *o = Some(ids));
     publish_rewards();
     Ok(())
+}
+
+pub(crate) fn sync_reward_list(all: &Value) {
+    let Some(rewards) = all["data"].as_array() else { return };
+    SEEN.with_borrow_mut(|seen| {
+        seen.rewards.clear();
+        for reward in rewards {
+            if let Some(id) = reward["id"].as_str() {
+                seen.rewards.insert(id.into(), reward.clone());
+            }
+        }
+    });
 }
 
 /// A reward Streamerz created or changed (Helix's shape): the editors offer it at once.
@@ -5169,6 +5323,16 @@ async fn poll(engine: Rc<Engine>, broadcaster: TwitchAccount) {
 #[cfg(test)]
 pub(crate) mod tests {
     #[test]
+    fn full_reward_list_removes_deleted_rewards() {
+        use super::*;
+        rewards_for_test(vec![json!({"id": "a"}), json!({"id": "b"})], &[]);
+        sync_reward_list(&json!({"data": [{"id": "a"}]}));
+        assert_eq!(rewards_known(), vec![json!({"id": "a"})]);
+        sync_reward_list(&json!({"data": null}));
+        assert_eq!(rewards_known(), vec![json!({"id": "a"})]);
+    }
+
+    #[test]
     fn malformed_unicode_color_does_not_panic() {
         assert_eq!(super::parse_hex_color("aé123"), (255, 255, 255));
     }
@@ -5292,8 +5456,8 @@ pub(crate) mod tests {
                 }
             };
             tokio::join!(
-                refresh_with(&e, &cfg, false, ask(used.clone())),
-                refresh_with(&e, &cfg, false, ask(used.clone()))
+                refresh_with(&e, &cfg, false, &[false, true], ask(used.clone())),
+                refresh_with(&e, &cfg, false, &[false, true], ask(used.clone()))
             );
             let t = cfg.borrow().twitch.broadcaster.clone().unwrap().token;
             assert_eq!((t.access_token.as_str(), t.refresh_token.as_str()), ("new", "r1"));
@@ -6078,6 +6242,239 @@ pub(crate) mod tests {
         assert_eq!(line.badges[0].0, "broadcaster/1");
         assert_eq!(line.emotes.len(), 1);
         assert_eq!(line.emotes[0].0, "Kappa");
+    }
+
+    fn account(id: &str, login: &str, token: &str) -> TwitchAccount {
+        TwitchAccount {
+            user_id: id.into(),
+            login: login.into(),
+            display_name: login.into(),
+            token: TwitchToken {
+                access_token: token.into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A local EventSub socket: says `welcome` (if any) as it opens, then stays open and quiet.
+    async fn mock_eventsub(welcome: Option<Value>) -> String {
+        use futures_util::SinkExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(w) = welcome {
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(w.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            std::future::pending::<()>().await;
+            drop(ws);
+        });
+        url
+    }
+
+    /// A local subscriptions endpoint that answers every request with `status`.
+    async fn mock_subs(status: u16) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/eventsub/subscriptions", listener.local_addr().unwrap());
+        tokio::task::spawn_local(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_login_takes_the_place_of_the_chat_read_without_one() {
+        use std::cell::Cell;
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Dropped(Rc<Cell<bool>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        crate::engine::tests::run(async {
+            let mut c = Config::default();
+            c.twitch.channel = "me".into();
+            // Nothing listens on port 1: the logged-in session fails to connect, locally.
+            c.twitch.eventsub_url = Some("ws://127.0.0.1:1/ws".into());
+            let cfg = Arc::new(watch::channel(c).0);
+            let engine = Engine::new(cfg.clone(), |_| {});
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut runner = Runner {
+                engine,
+                cfg: cfg.clone(),
+                rx,
+                session_id: None,
+                is_connected: Arc::new(AtomicBool::new(true)),
+                wanted: Arc::new(AtomicBool::new(true)),
+                read_task: None,
+                read_anonymous: true,
+            };
+            // The chat read without a login, connected.
+            let gone = Rc::new(Cell::new(false));
+            let guard = Dropped(gone.clone());
+            runner.read_task = Some(tokio::task::spawn_local(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }));
+
+            // Still no login: the read goes on.
+            runner.connect_eventsub().await;
+            tokio::task::yield_now().await;
+            assert!(!gone.get() && runner.read_anonymous);
+            assert!(runner.is_connected.load(Ordering::Relaxed));
+
+            // The broadcaster logs in: the logged-in session replaces the read.
+            cfg.send_modify(|c| c.twitch.broadcaster = Some(account("10", "me", "t")));
+            runner.connect_eventsub().await;
+            tokio::task::yield_now().await;
+            assert!(gone.get(), "the read without a login was stopped");
+            assert!(!runner.read_anonymous && runner.read_task.is_some());
+            assert!(runner.wanted.load(Ordering::Relaxed));
+            assert!(
+                !runner.is_connected.load(Ordering::Relaxed),
+                "not connected until EventSub is"
+            );
+            runner.disconnect();
+        });
+    }
+
+    #[test]
+    fn a_failed_channel_look_up_is_shown_and_tried_again() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let cfg = Arc::new(watch::channel(Config::default()).0);
+            let engine = Engine::new(cfg.clone(), |_| {});
+            let mut retries = 0;
+            crate::core::status::clear_failure("twitch");
+            let down = "no channel @someone (api.twitch.tv: connection reset)";
+            assert_eq!(
+                view_retry(down, &engine, &cfg, &mut retries).await,
+                Some(Duration::from_secs(2))
+            );
+            assert!(crate::core::status::failure("twitch").is_some());
+            assert_eq!(
+                view_retry(down, &engine, &cfg, &mut retries).await,
+                Some(Duration::from_secs(4)),
+                "the same backoff as a failed connect"
+            );
+            let refused = "no channel @someone (Helix users failed: HTTP 401 {})";
+            assert!(view_retry(refused, &engine, &cfg, &mut retries).await.is_some());
+            crate::core::status::clear_failure("twitch");
+            let missing = "no channel @someone (No user found)";
+            assert_eq!(view_retry(missing, &engine, &cfg, &mut retries).await, None);
+            assert!(crate::core::status::failure("twitch").is_some());
+            crate::core::status::clear_failure("twitch");
+        });
+    }
+
+    #[test]
+    fn a_bot_logout_closes_its_session_at_once() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let mut c = Config::default();
+            c.twitch.bot = Some(account("20", "bot", "b"));
+            let cfg = Arc::new(watch::channel(c).0);
+            let engine = Engine::new(cfg.clone(), |_| {});
+            // No welcome: the socket stays open and quiet for longer than the test waits.
+            let url = mock_eventsub(None).await;
+            let session =
+                tokio::task::spawn_local(bot_eventsub(engine.clone(), cfg.clone(), url, account("10", "me", "t")));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!session.is_finished(), "the session stays while the bot is logged in");
+            // A renewed token is the same bot: it stays.
+            cfg.send_modify(|c| c.twitch.bot.as_mut().unwrap().token.access_token = "b2".into());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!session.is_finished());
+            cfg.send_modify(|c| c.twitch.bot = None);
+            tokio::time::timeout(Duration::from_secs(2), session)
+                .await
+                .expect("the session ended with the logout")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_bot_logged_in_or_changed_while_connected_gets_its_session() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let cfg = Arc::new(watch::channel(Config::default()).0);
+            let engine = Engine::new(cfg.clone(), |_| {});
+            // Counts the sessions opened; each stays open and quiet.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+            let opened = Rc::new(std::cell::Cell::new(0));
+            let count = opened.clone();
+            tokio::task::spawn_local(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    count.set(count.get() + 1);
+                    tokio::task::spawn_local(async move {
+                        let ws = tokio_tungstenite::accept_async(stream).await;
+                        std::future::pending::<()>().await;
+                        drop(ws);
+                    });
+                }
+            });
+            let wait = || tokio::time::sleep(Duration::from_millis(200));
+            let sessions =
+                tokio::task::spawn_local(bot_sessions(engine.clone(), cfg.clone(), url, account("10", "me", "t")));
+            wait().await;
+            assert_eq!(opened.get(), 0, "no bot, no session");
+            cfg.send_modify(|c| c.twitch.bot = Some(account("20", "bot", "b")));
+            wait().await;
+            assert_eq!(opened.get(), 1, "a bot logged in while connected");
+            cfg.send_modify(|c| c.twitch.bot = Some(account("30", "other", "o")));
+            wait().await;
+            assert_eq!(opened.get(), 2, "another bot account");
+            cfg.send_modify(|c| c.twitch.bot = None);
+            wait().await;
+            cfg.send_modify(|c| c.twitch.channel = "x".into());
+            wait().await;
+            assert_eq!(opened.get(), 2, "no session while logged out");
+            cfg.send_modify(|c| c.twitch.bot = Some(account("30", "other", "o2")));
+            wait().await;
+            assert_eq!(opened.get(), 3, "logged in again");
+            assert!(!sessions.is_finished());
+            sessions.abort();
+        });
+    }
+
+    #[test]
+    fn a_refused_bot_token_ends_its_session() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::notify::silence(true);
+        crate::engine::tests::run(async {
+            let mut c = Config::default();
+            // No refresh token: nothing can renew it.
+            c.twitch.bot = Some(account("20", "bot", "revoked"));
+            let cfg = Arc::new(watch::channel(c).0);
+            let engine = Engine::new(cfg.clone(), |_| {});
+            let welcome = json!({
+                "metadata": {"message_type": "session_welcome"},
+                "payload": {"session": {"id": "s1", "keepalive_timeout_seconds": 10}},
+            });
+            let url = mock_eventsub(Some(welcome)).await;
+            let subs = mock_subs(401).await;
+            SUBS_URL.with_borrow_mut(|s| *s = subs);
+            let session = bot_eventsub(engine.clone(), cfg.clone(), url, account("10", "me", "t"));
+            let ended = tokio::time::timeout(Duration::from_secs(5), session).await;
+            SUBS_URL.with_borrow_mut(|s| *s = format!("{HELIX_URL}/eventsub/subscriptions"));
+            assert!(
+                ended.is_ok(),
+                "the session stopped instead of reconnecting with the same token"
+            );
+        });
+        crate::host::relogin_done("Twitch", true);
+        crate::notify::silence(false);
     }
 }
 

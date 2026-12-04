@@ -302,8 +302,15 @@ fn ask(engine: &Rc<Engine>, steps: Vec<Step>, clear_note: bool) -> bool {
                 trouble = true;
                 continue;
             }
-            let r = e.run_one(kind, obj(settings)).await;
-            let message = match operation_result(kind, &r) {
+            // YouTube End Poll has no public result argument.
+            let result = if kind == 4012 {
+                let (_, outcome) = e.execute_one(kind, obj(settings)).await;
+                Some(outcome.errors == 0)
+            } else {
+                let args = e.run_one(kind, obj(settings)).await;
+                operation_result(kind, &args)
+            };
+            let message = match result {
                 Some(true) => "polls.done",
                 Some(false) => {
                     trouble = true;
@@ -668,29 +675,30 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                 return unavailable(prediction_why());
             }
             // Which outcome won: the prediction's, picked in a prompt.
-            let names = now.outcomes();
-            if names.is_empty() {
-                return unavailable(tr("polls.no_prediction").into());
-            }
-            let options = names
-                .iter()
+            let prediction_id = s(&now.prediction, "prediction.Id").to_owned();
+            let options: Vec<_> = now
+                .outcomes()
+                .into_iter()
                 .enumerate()
-                .map(|(i, name)| super::prompts::Choice {
-                    id: i.to_string(),
-                    label: name.clone(),
+                .filter_map(|(i, label)| {
+                    let id = s(&now.prediction, &format!("prediction.outcome{i}.id"));
+                    (!id.is_empty()).then(|| super::prompts::Choice { id: id.into(), label })
                 })
                 .collect();
-            let answer = super::prompts::choice(tr("polls.resolve_title").into(), options);
+            if prediction_id.is_empty() || options.is_empty() {
+                return unavailable(tr("polls.no_prediction").into());
+            }
+            let answer = super::prompts::choice(tr("polls.resolve_title").into(), options.clone());
             let engine = engine.clone();
             tokio::task::spawn_local(async move {
-                if let Ok(Some(index)) = answer.await {
-                    if let Some(name) = index.parse::<usize>().ok().and_then(|i| names.get(i)) {
+                if let Ok(Some(id)) = answer.await {
+                    if let Some(choice) = options.iter().find(|choice| choice.id == id) {
                         ask(
                             &engine,
                             vec![(
                                 571,
-                                json!({"winningIndex": index}),
-                                trf("polls.resolve_as", &[("outcome", name)]),
+                                json!({"predictionId": prediction_id, "winningOutcomeId": id}),
+                                trf("polls.resolve_as", &[("outcome", &choice.label)]),
                             )],
                             true,
                         );
@@ -1030,7 +1038,6 @@ mod tests {
     #[test]
     fn operations_without_success_flags_are_not_reported_as_successful() {
         assert_eq!(operation_result(562, &Obj::new()), None);
-        assert_eq!(operation_result(4012, &Obj::new()), None);
         assert_eq!(operation_result(570, &Obj::new()), Some(false));
         assert_eq!(operation_result(569, &Obj::new()), Some(false));
         assert_eq!(operation_result(570, &item(json!({"locked": true}))), Some(true));
@@ -1188,7 +1195,8 @@ mod tests {
             // A prediction that is open: Resolve asks which outcome won, and the answer is acted on.
             let mut prediction = Obj::new();
             crate::engine::prediction_args(
-                &json!({"id": "p", "title": "Win?", "status": "ACTIVE", "outcomes": [{"title": "Yes"}, {"title": "No"}]}),
+                &json!({"id": "p", "title": "Win?", "status": "ACTIVE",
+                    "outcomes": [{"id": "yes", "title": "Yes"}, {"id": "no", "title": "No"}]}),
                 &mut prediction,
             );
             let open = prediction.clone();
@@ -1211,7 +1219,7 @@ mod tests {
                 options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
                 ["Yes", "No"]
             );
-            super::super::prompts::answer(prompt.id, json!("1")).unwrap();
+            super::super::prompts::answer(prompt.id, json!("no")).unwrap();
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
@@ -1232,6 +1240,118 @@ mod tests {
             super::super::prompts::answer(prompt.id, Value::Null).unwrap();
             tokio::task::yield_now().await;
             assert!(!seen().busy);
+        });
+    }
+
+    #[test]
+    fn resolve_prompt_only_settles_the_prediction_and_outcome_it_showed() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config = serde_json::from_value(json!({"twitch": {"broadcaster": {
+                "userId": "1", "login": "me", "token": {"accessToken": "a", "expiresAt": u64::MAX / 2}
+            }}}))
+            .unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let a = json!({"id": "a", "status": "LOCKED",
+                "outcomes": [{"id": "yes", "title": "Yes"}, {"id": "no", "title": "No"}]});
+            let reordered = json!({"id": "a", "status": "LOCKED",
+                "outcomes": [{"id": "no", "title": "No"}, {"id": "yes", "title": "Yes"}]});
+            let b = json!({"id": "b", "status": "ACTIVE",
+                "outcomes": [{"id": "b-yes", "title": "Yes"}, {"id": "b-no", "title": "No"}]});
+            let fakes = crate::scenario::fakes::install(
+                &engine,
+                &json!({"twitch": {"GET predictions": {"$seq": [
+                    {"data": [b]}, {"data": [b]}, {"data": [reordered]}, {"data": [reordered]}
+                ]}}}),
+                None,
+            );
+            for replaced in [true, false] {
+                let mut prediction = Obj::new();
+                crate::engine::prediction_args(&a, &mut prediction);
+                reset(Seen {
+                    received: 1,
+                    ready: [true, false],
+                    prediction_known: true,
+                    prediction,
+                    ..Seen::default()
+                });
+                act(&engine, "resolve").unwrap();
+                let prompt = super::super::prompts::list().pop().unwrap();
+                let super::super::prompts::Content::Choice { options, .. } = prompt.content else {
+                    panic!("expected outcome choices");
+                };
+                let no = options.iter().find(|choice| choice.label == "No").unwrap();
+                super::super::prompts::answer(prompt.id, json!(no.id)).unwrap();
+                for _ in 0..30 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(seen().received > 0 && !seen().busy);
+                assert_eq!(seen().trouble, replaced, "{}", seen().note);
+                let calls = fakes.calls.borrow();
+                let patches: Vec<_> = calls
+                    .iter()
+                    .filter(|call| call["call"] == "PATCH predictions")
+                    .collect();
+                if replaced {
+                    assert!(patches.is_empty(), "{patches:?}");
+                    assert_eq!(seen().prediction["prediction.Id"], "b");
+                } else {
+                    assert_eq!(patches.len(), 1);
+                    assert_eq!(patches[0]["body"]["id"], "a");
+                    assert_eq!(patches[0]["body"]["winning_outcome_id"], "no");
+                    assert_eq!(patches[0]["body"]["status"], "RESOLVED");
+                }
+            }
+            crate::scenario::fakes::uninstall();
+        });
+    }
+
+    #[test]
+    fn failed_youtube_end_poll_shows_an_error_and_keeps_the_poll() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config = serde_json::from_value(json!({"youtube": {"broadcaster": {
+                "token": {"accessToken": "a", "expiresAt": u64::MAX / 2}
+            }}}))
+            .unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let fakes = crate::scenario::fakes::install(
+                &engine,
+                &json!({"youtube": {"endPoll": {"error": "YouTube end poll: HTTP 500"}}}),
+                None,
+            );
+            crate::youtube::handle_innertube_actions(
+                &engine,
+                &[
+                    json!({"showLiveChatActionPanelAction": {"panel": {"liveChatPollRenderer": {
+                        "liveChatPollId": "poll",
+                        "header": {"pollHeaderRenderer": {"pollQuestion": {"simpleText": "Tea?"}}}
+                    }}}}),
+                ],
+            );
+            reset(Seen {
+                received: 1,
+                ready: [false, true],
+                youtube_poll: crate::youtube::current_poll(),
+                ..Seen::default()
+            });
+            act(&engine, "end").unwrap();
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            let after = seen();
+            assert!(fakes.calls.borrow().iter().any(|call| call["call"] == "endPoll"));
+            assert_eq!(status_line(&after).0, "down");
+            assert_eq!(
+                after.note,
+                trf(
+                    "polls.failed",
+                    &[("what", &trf("polls.end_on", &[("where", "YouTube")]))]
+                )
+            );
+            assert_eq!(s(&after.youtube_poll, "poll.id"), "poll");
+            assert_eq!(s(&after.youtube_poll, "poll.question"), "Tea?");
+            crate::scenario::fakes::uninstall();
         });
     }
 

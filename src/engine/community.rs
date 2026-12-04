@@ -123,6 +123,9 @@ pub struct Community {
     /// When it was last written (unix seconds).
     #[serde(skip)]
     saved_at: u64,
+    /// A failed read must never turn into a write of the empty in-memory state.
+    #[serde(skip)]
+    read_failed: bool,
 }
 
 fn file() -> std::path::PathBuf {
@@ -311,11 +314,23 @@ impl Engine {
         if self.memory_saver {
             return;
         }
-        let Ok(input) = std::fs::File::open(file()) else {
-            return;
-        };
-        let Ok(mut c) = serde_json::from_reader::<_, Community>(std::io::BufReader::new(input)) else {
-            return;
+        self.load_community_from(&file());
+    }
+
+    fn load_community_from(&self, path: &std::path::Path) {
+        let loaded = std::fs::File::open(path).and_then(|input| {
+            serde_json::from_reader::<_, Community>(std::io::BufReader::new(input)).map_err(std::io::Error::from)
+        });
+        let mut c = match loaded {
+            Ok(c) => c,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.st.borrow_mut().community.read_failed = true;
+                crate::error(format!(
+                    "Cannot load community.json: {error}. Community saves are paused until restart."
+                ));
+                return;
+            }
         };
         if unix().saturating_sub(c.credits.last_write) > STALE {
             c.credits = Credits::default();
@@ -326,13 +341,17 @@ impl Engine {
 
     /// Write community.json now.
     pub fn flush_community(&self) -> std::io::Result<()> {
-        if self.memory_saver {
+        self.flush_community_to(&file())
+    }
+
+    fn flush_community_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.memory_saver || self.st.borrow().community.read_failed {
             return Ok(());
         }
         let result = {
             let c = &self.st.borrow().community;
             write_snapshot(
-                &file(),
+                path,
                 &Snapshot {
                     users: &c.users,
                     credits: &c.credits,
@@ -349,7 +368,7 @@ impl Engine {
 
     /// Save according to the configured policy; explicit backups use the synchronous checked flush.
     pub fn save_community(&self) {
-        if self.memory_saver {
+        if self.memory_saver || self.st.borrow().community.read_failed {
             return;
         }
         // Streaming bounds temporary storage to the writer buffer and avoids out-of-order writers.
@@ -1159,6 +1178,27 @@ mod tests {
             assert_eq!(channels(&e), ["1@bia"]);
             assert!(e.st.borrow().community.credits.users.is_empty());
         });
+    }
+
+    #[test]
+    fn unreadable_community_survives_a_flush_and_a_repair_can_be_loaded() {
+        let dir = std::env::temp_dir().join(format!("streamerz-community-load-{}", crate::engine::uuid()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("community.json");
+        let damaged = b"{bad";
+        std::fs::write(&path, damaged).unwrap();
+        let e = engine();
+        e.load_community_from(&path);
+        assert!(e.st.borrow().community.read_failed);
+        e.flush_community_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+
+        std::fs::write(&path, br#"{"users":[],"credits":{}}"#).unwrap();
+        e.load_community_from(&path);
+        assert!(!e.st.borrow().community.read_failed);
+        e.flush_community_to(&path).unwrap();
+        assert!(serde_json::from_reader::<_, Community>(std::fs::File::open(&path).unwrap()).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -850,6 +850,16 @@ Only `crash-*.txt` files are reports: the folder also holds the trail (`context.
 where everything written to stderr is kept (a pipe replaces stderr at start; a thread copies each line to
 the file and to the log as a `stderr:` line, and what's left at exit is drained to the file).
 
+If the UI stops without a panic, the report includes its process ID and exit status, together with
+any pipe error. Read the full report with the MCP tool `core_view` and `{"domain":"crashes"}`.
+For a Windows crash, run the read-only collector on the affected machine with the local time in
+the report filename. It returns matching Streamerz entries from the Windows Application log,
+including the faulting module and exception code when recorded.
+
+```powershell
+.\dev\windows-crash.ps1 -At '2026-12-02T14:24:02'
+```
+
 ## Scenarios and the reference
 
 `tests/scenarios/*.json` describe actions, steps (fire a trigger, chat, run an action) and what must come of

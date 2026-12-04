@@ -1069,10 +1069,23 @@ impl Browser {
 /// Formats an absolute local file path as a `file://` URL that Chromium opens as a tab.
 pub fn file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let (raw, unc) = if let Some(raw) = raw.strip_prefix(r"\\?\") {
+        if let Some((_, rest)) = raw
+            .split_once('\\')
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("UNC"))
+        {
+            (rest, true)
+        } else {
+            (raw, false)
+        }
+    } else if let Some(rest) = raw.strip_prefix(r"\\") {
+        (rest, true)
+    } else {
+        (raw.as_ref(), false)
+    };
     let normalized = raw.replace('\\', "/");
     let mut out = String::from("file://");
-    if !normalized.starts_with('/') {
+    if !unc && !normalized.starts_with('/') {
         out.push('/');
     }
     crate::commands::percent_into(&mut out, &normalized, |b| {
@@ -1266,6 +1279,19 @@ mod tests {
             file_url(Path::new(r"\\?\C:\Users\My Name\streamerz\tiktok-setup.html")),
             "file:///C:/Users/My%20Name/streamerz/tiktok-setup.html"
         );
+    }
+
+    #[test]
+    fn unc_file_urls_keep_the_server_as_the_authority() {
+        for path in [
+            r"\\?\UNC\server\share\My Folder\setup#1.html",
+            r"\\server\share\My Folder\setup#1.html",
+        ] {
+            assert_eq!(
+                file_url(Path::new(path)),
+                "file://server/share/My%20Folder/setup%231.html"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

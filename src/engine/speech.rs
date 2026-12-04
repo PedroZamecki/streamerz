@@ -277,7 +277,9 @@ impl Engine {
             });
             let Some(mut item) = next else {
                 if QUEUES.with_borrow(HashMap::is_empty) && !is_speaking() {
-                    crate::voice::neural::maybe_unload_idle(self.config().voices.keep_loaded).await;
+                    // Read it first: a config borrow held across the await blocks every config write.
+                    let keep_loaded = self.config().voices.keep_loaded;
+                    crate::voice::neural::maybe_unload_idle(keep_loaded).await;
                 }
                 return;
             };
@@ -526,6 +528,12 @@ impl Engine {
     /// `voice_mix`): manages neural voices, downloads, unloading, samples and user-made voices.
     pub async fn voice_request(self: &Rc<Self>, req: &Value) -> Result<Value, String> {
         let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        // Over the WebSocket `id` is the request's own: the voice goes in `voiceId` (`id` is read when it's
+        // missing, for callers inside the app).
+        let voice_id = || match req.get("voiceId").and_then(Value::as_str) {
+            Some(voice) => voice.trim().to_string(),
+            None => text("id"),
+        };
         let num = |k: &str, or: f64| req[k].as_f64().filter(|n| n.is_finite()).unwrap_or(or);
         match text("op").as_str() {
             "" | "list" => {
@@ -562,7 +570,7 @@ impl Engine {
             }
             "state" => Ok(serde_json::to_value(crate::voice::neural::state()).unwrap_or_default()),
             "install" => {
-                let id = text("id");
+                let id = voice_id();
                 if id.is_empty() || id == "engine" {
                     crate::voice::neural::install_engine().await?;
                 } else {
@@ -572,7 +580,7 @@ impl Engine {
             }
             "cancel" => Ok(json!({"cancelled": crate::voice::neural::cancel_download()})),
             "remove" => {
-                let id = text("id");
+                let id = voice_id();
                 if id.is_empty() {
                     return Err("id is required".into());
                 }
@@ -581,7 +589,7 @@ impl Engine {
                 } else if id.starts_with("custom:") {
                     self.remove_custom_voice(&id)?;
                 } else {
-                    crate::voice::neural::remove_model(&id).await?;
+                    self.remove_voice_model(&id).await?;
                 }
                 Ok(json!({"removed": id, "engine": crate::voice::neural::state()}))
             }
@@ -590,7 +598,7 @@ impl Engine {
                 Ok(json!({"unloaded": true, "engine": crate::voice::neural::state()}))
             }
             "sample" => {
-                let id = text("id");
+                let id = voice_id();
                 if id.is_empty() {
                     return Err("id is required".into());
                 }
@@ -652,7 +660,7 @@ impl Engine {
                     }
                 };
                 let custom = crate::voice::CustomVoice {
-                    id: custom_voice_id(&name, &text("id")),
+                    id: custom_voice_id(&name, &voice_id()),
                     name,
                     kind: crate::voice::CustomKind::Mix,
                     language: lang,
@@ -667,11 +675,7 @@ impl Engine {
                 };
                 let id = custom.id.clone();
                 self.save_custom_voice(custom.clone());
-                let preview = text("previewText");
-                if !preview.is_empty() {
-                    let cfg = self.config().voices.clone();
-                    self.say_now(&preview, &id, 1.0, 1.0, cfg.volume, "Monitor");
-                }
+                self.preview_voice(&text("previewText"), &id);
                 Ok(json!({"saved": id, "voice": custom}))
             }
             "clone" => {
@@ -686,7 +690,7 @@ impl Engine {
                 if file.is_empty() {
                     return Err("recording file path is required".into());
                 }
-                let id = custom_voice_id(&name, &text("id"));
+                let id = custom_voice_id(&name, &voice_id());
                 let (filename, duration_ms) =
                     crate::voice::neural::import_recording(std::path::Path::new(&file), &id)?;
                 let lang = {
@@ -708,6 +712,7 @@ impl Engine {
                     effect: validate_effect(&text("effect"))?,
                 };
                 self.save_custom_voice(custom.clone());
+                self.preview_voice(&text("previewText"), &id);
                 Ok(json!({"saved": id, "durationMs": duration_ms, "voice": custom}))
             }
             "effect" => {
@@ -723,7 +728,7 @@ impl Engine {
                     return Err("baseVoice must be a system or neural voice, not another custom voice.".into());
                 }
                 let effect = validate_effect(&text("effect"))?;
-                let id = custom_voice_id(&name, &text("id"));
+                let id = custom_voice_id(&name, &voice_id());
                 let lang = {
                     let l = text("language");
                     if l.is_empty() {
@@ -751,6 +756,7 @@ impl Engine {
                     effect,
                 };
                 self.save_custom_voice(custom.clone());
+                self.preview_voice(&text("previewText"), &id);
                 Ok(json!({"saved": id, "voice": custom}))
             }
             "record_mic" => {
@@ -762,6 +768,27 @@ impl Engine {
                 "unknown op {other}: list, state, install, cancel, remove, unload, sample, mix, clone, effect or record_mic"
             )),
         }
+    }
+
+    /// Says `text` with a voice just made, on the monitor output. No text: nothing is said.
+    fn preview_voice(self: &Rc<Self>, text: &str, id: &str) {
+        if !text.is_empty() {
+            let volume = self.config().voices.volume;
+            self.say_now(text, id, 1.0, 1.0, volume, "Monitor");
+        }
+    }
+
+    /// Deletes a downloaded voice model (any Kokoro speaker stands for the one Kokoro model). A default
+    /// voice that spoke with it is cleared.
+    pub async fn remove_voice_model(self: &Rc<Self>, id: &str) -> Result<(), String> {
+        let kokoro = id.starts_with("kokoro:");
+        let model = if kokoro { "kokoro:multi-lang-v1" } else { id };
+        crate::voice::neural::remove_model(model).await?;
+        let default = self.config().voices.voice.clone();
+        if default == model || (kokoro && default.starts_with("kokoro:")) {
+            self.change(|c| c.voices.voice.clear());
+        }
+        Ok(())
     }
 
     pub fn save_custom_voice(self: &Rc<Self>, voice: crate::voice::CustomVoice) {
@@ -1083,6 +1110,49 @@ pub fn wav_length_ms(wav: &[u8]) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// Over the WebSocket `id` is the request's own: the voice a request is about comes in `voiceId`.
+    #[test]
+    fn a_voice_request_reads_its_voice_from_voice_id_not_the_request_id() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(serde_json::json!({"actions": []}));
+            let request = serde_json::json!({"request": "StreamerzVoice", "op": "install", "id": "mcp85",
+                "voiceId": "nonexistent-mcp-voice"});
+            let err = e.voice_request(&request).await.unwrap_err();
+            assert!(err.contains("nonexistent-mcp-voice") && !err.contains("mcp85"), "{err}");
+        });
+    }
+
+    /// `config()` holds the config's read lock until the end of its statement: awaiting in that
+    /// statement lets another task on this thread wait forever to write the config.
+    #[test]
+    fn no_config_borrow_is_held_across_an_await() {
+        fn check(folder: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    check(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    // Split so this test's own source doesn't match.
+                    let (borrow, wait) = (concat!("config", "()"), concat!(".", "await"));
+                    for (n, line) in source.lines().enumerate() {
+                        let held = line
+                            .split(';')
+                            .any(|statement| statement.find(borrow).is_some_and(|at| statement[at..].contains(wait)));
+                        if held {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        check(&src, &mut found);
+        assert!(found.is_empty(), "config borrowed across an await: {found:?}");
+    }
+
     fn f() -> Filters {
         Filters::default()
     }
@@ -1399,12 +1469,50 @@ mod tests {
             let fx_id = fx["saved"].as_str().unwrap().to_string();
             assert_eq!(e.config().voices.custom.len(), 3);
 
+            // Every kind of custom voice says its preview text.
+            e.speech_clear();
+            for (n, request) in [
+                json!({"op": "mix", "id": mix_id, "name": "Warm Host", "parts": [["af_heart", 60], ["am_adam", 40]]}),
+                json!({"op": "clone", "id": clone_id, "name": "My Voice", "consent": true,
+                    "recording": sample_wav.display().to_string()}),
+                json!({"op": "effect", "id": fx_id, "name": "Radio Host", "baseVoice": "en-US"}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut request = request;
+                request["previewText"] = "Hello".into();
+                e.voice_request(&request).await.unwrap();
+                assert_eq!(waiting(), n + 1, "{request}");
+            }
+            e.speech_clear();
+            let rec_name = e
+                .config()
+                .voices
+                .custom
+                .iter()
+                .find(|v| v.id == clone_id)
+                .unwrap()
+                .recording
+                .clone();
+
+            // Removing a model clears a default voice that spoke with it, and leaves any other.
+            for (default, removed, left) in [
+                ("piper:pt_BR-faber", "piper:pt_BR-faber", ""),
+                ("kokoro:af_heart", "kokoro:multi-lang-v1", ""),
+                ("piper:pt_BR-faber", "pocket:en-v1", "piper:pt_BR-faber"),
+            ] {
+                e.change(|c| c.voices.voice = default.into());
+                e.voice_request(&json!({"op": "remove", "id": removed})).await.unwrap();
+                assert_eq!(e.config().voices.voice, left, "removing {removed}");
+            }
+
             // Removing custom voices cleans up their recordings too.
             for id in [mix_id, clone_id, fx_id] {
                 e.voice_request(&json!({"op": "remove", "id": id})).await.unwrap();
             }
             assert!(e.config().voices.custom.is_empty());
-            assert!(!crate::voice::neural::recordings_dir().join(rec_name).exists());
+            assert!(!crate::voice::neural::recordings_dir().join(&rec_name).exists());
         });
         *crate::voice::neural::TEST_DIR.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&tmp);

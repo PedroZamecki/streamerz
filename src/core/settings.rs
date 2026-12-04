@@ -34,6 +34,20 @@ pub const DONORDRIVE: &[F] = &[
         Text,
     ),
 ];
+
+/// These forms serialize the complete settings object, including credentials from sibling forms.
+pub fn shared_secret_keys(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "server_websocket" | "mcp_connection" => &["authPassword"],
+        "donations_streamelements" | "donations_streamlabs" | "donations_donordrive" => &[
+            "kofiToken",
+            "streamelementsToken",
+            "streamlabsToken",
+            "patreonWebhookSecret",
+        ],
+        _ => &[],
+    }
+}
 pub const KINDS: &[&str] = &["server_websocket", "server_http", "server_udp", "server_stream_deck"];
 pub fn fields(kind: &str) -> Option<&'static [F]> {
     match kind {
@@ -112,9 +126,13 @@ pub fn save(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -> Result<
     Ok(json!({"saved": kind}))
 }
 pub fn model(config: &Config) -> Value {
+    let active = crate::error::active_list();
     let rows = KINDS.iter().filter_map(|kind| {
         let settings = read(config, kind)?;
         let on = settings["autoStart"] == true;
+        // A server that is on but couldn't start (its port is taken) isn't up.
+        let key = kind.replacen("server_", "server.", 1);
+        let failed = on.then(|| active.iter().find(|a| a.key == key)).flatten();
         let address = settings["address"].as_str().unwrap_or_default();
         let port = settings["port"].as_u64().unwrap_or_default();
         let endpoint = settings["endpoint"].as_str().unwrap_or("/");
@@ -138,10 +156,14 @@ pub fn model(config: &Config) -> Value {
             "name": title(kind),
             "enabled": on,
             "icon": icon,
-            "health": if on { "up" } else { "off" },
+            "health": if failed.is_some() { "down" } else if on { "up" } else { "off" },
             "location": location,
             "auth": settings["enableAuth"] == true,
-            "text": format!("{}: {}, {location}{password}", title(kind), tr(if on { "lists.servers.enabled" } else { "lists.servers.disabled" }))
+            "failure": failed.map(|a| a.error.description.clone()),
+            "text": match failed {
+                Some(a) => format!("{}: {}, {location}", title(kind), a.error.description),
+                None => format!("{}: {}, {location}{password}", title(kind), tr(if on { "lists.servers.enabled" } else { "lists.servers.disabled" })),
+            }
         }))
     }).collect::<Vec<_>>();
     json!({"kind":"server_settings", "presentation":"settings", "brand":"streamerbot", "title":tr("lists.servers.title"), "guide":tr("lists.servers.state_hint"), "rows":rows, "columns":[], "actions":["toggle", "edit"]})
@@ -149,6 +171,34 @@ pub fn model(config: &Config) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_server_that_failed_to_start_is_down_not_up() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::error::clear_all_active_for_test();
+        let mut config = Config::default();
+        config.http.auto_start = true;
+        let row = |config: &Config| {
+            model(config)["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["kind"] == "server_http")
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row(&config)["health"], "up");
+        crate::error::record_active(
+            "server.http",
+            crate::error::StreamerzError::network("Port 7474 is in use"),
+        );
+        let failed = row(&config);
+        assert_eq!(failed["health"], "down");
+        assert!(failed["text"].as_str().unwrap().contains("Port 7474 is in use"));
+        config.http.auto_start = false;
+        assert_eq!(row(&config)["health"], "off");
+        crate::error::clear_all_active_for_test();
+    }
+
     use super::*;
     #[test]
     fn server_edits_are_atomic_keep_unedited_connections_and_hide_passwords_in_models() {

@@ -192,8 +192,8 @@ pub fn form(engine: &Rc<Engine>, group: &str, kind: String, index: &str) -> Resu
     )
 }
 
-/// Saves a rule's form into the draft.
-pub fn save(engine: &Rc<Engine>, group: &str, index: &str, request: &Value) -> Result<Value, String> {
+/// Saves a rule's form into the draft; a `preview` checks it the same way and keeps nothing.
+pub fn save(engine: &Rc<Engine>, group: &str, index: &str, request: &Value, preview: bool) -> Result<Value, String> {
     let def = rules_def(&engine.config(), group).ok_or_else(|| tr("overlays.alerts.not_alert_box").to_owned())?;
     let mut all = rules(engine, group);
     let at = index.parse::<usize>().ok();
@@ -240,10 +240,12 @@ pub fn save(engine: &Rc<Engine>, group: &str, index: &str, request: &Value) -> R
                             ..Def::default()
                         };
                         let (file, name) = super::actions::bring_in(&meta, &file_def, &typed)?;
-                        meta.files.push(file);
-                        let mut result = Ok(());
-                        engine.change(|cfg| result = groups::set_meta(cfg, group, meta));
-                        result?;
+                        if !preview {
+                            meta.files.push(file);
+                            let mut result = Ok(());
+                            engine.change(|cfg| result = groups::set_meta(cfg, group, meta));
+                            result?;
+                        }
                         name
                     } else {
                         typed
@@ -255,6 +257,18 @@ pub fn save(engine: &Rc<Engine>, group: &str, index: &str, request: &Value) -> R
             c.name.clone(),
             parsed.ok_or_else(|| trf("forms.invalid_value", &[("label", &c.label)]))?,
         );
+    }
+    if preview {
+        let rules = Value::Array(vec![Value::Object(rule.clone())]);
+        let fits = groups::settings_defs(&groups::meta(&engine.config(), group))
+            .iter()
+            .find(|d| d.name == "rules")
+            .is_some_and(|d| d.accepts(&rules));
+        if !fits {
+            return Err(trf("forms.invalid_value", &[("label", tr("overlays.tab.alerts"))]));
+        }
+        let text = serde_json::to_string_pretty(&rule).map_err(|error| error.to_string())?;
+        return Ok(json!({"item": rule, "json": text}));
     }
     match at {
         Some(at) => all[at] = Value::Object(rule),
@@ -390,7 +404,16 @@ mod tests {
             assert_eq!(form["fields"][at("sound")]["choices"][0]["id"], "sounds/chime.wav");
             assert_eq!(form["fields"][at("voice")]["value"], "Default");
             let change = json!({"changes": [{"field": at("text"), "value": "%user% is here!"}, {"field": at("say"), "value": "Welcome %user%"}]});
-            save(&e, &group, "0", &change).unwrap();
+            // A draft of the form checks it as Save does and keeps nothing.
+            let checked = save(&e, &group, "0", &change, true).unwrap();
+            assert_eq!(checked["item"]["say"], "Welcome %user%");
+            assert!(e.overlay_draft(&group).is_empty(), "a preview keeps no draft");
+            let wrong = json!({"changes": [{"field": at("when"), "value": 999}]});
+            assert!(
+                save(&e, &group, "0", &wrong, true).is_err(),
+                "a draft says what Save would refuse"
+            );
+            save(&e, &group, "0", &change, false).unwrap();
             assert_eq!(rules(&e, &group)[0]["say"], "Welcome %user%");
             assert_eq!(e.overlay_draft(&group).len(), 1, "a draft, until Save");
             assert_ne!(
@@ -403,6 +426,7 @@ mod tests {
                 &group,
                 "new",
                 &json!({"changes": [{"field": at("text"), "value": "new one"}]}),
+                false,
             )
             .unwrap();
             let last = rules(&e, &group).len() - 1;
@@ -412,6 +436,48 @@ mod tests {
             assert_eq!(rules(&e, &group).len(), saved);
             act(&e, &group, "rule_play:0").unwrap();
             assert!(act(&e, &group, "rule_play:99").is_err());
+            let _ = crate::groups::set_meta(&mut crate::Config::default(), &group, crate::groups::Meta::default());
+        });
+    }
+
+    #[test]
+    fn saving_the_settings_form_keeps_a_rule_edited_on_the_alerts_tab() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let example = crate::examples::package("alert-box").unwrap();
+            let mut group = String::new();
+            e.change(|c| group = crate::package::install(c, &example).unwrap().0);
+            let id = format!("{group}:index.html");
+            let form = form(&e, &group, "overlay:rule:x|0".into(), "0").unwrap();
+            let say = form["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|f| f["key"] == "say")
+                .unwrap();
+            save(
+                &e,
+                &group,
+                "0",
+                &json!({"changes": [{"field": say, "value": "Kept"}]}),
+                false,
+            )
+            .unwrap();
+            // Another setting changed on the Settings tab, then its Save.
+            let defs = groups::settings_defs(&groups::meta(&e.config(), &group));
+            let at = defs
+                .iter()
+                .position(|d| d.name != "rules" && d.kind == Kind::Text)
+                .unwrap();
+            let other = defs[at].name.clone();
+            let request =
+                json!({"kind": format!("overlay:settings:{id}"), "changes": [{"field": at + 1, "value": "Changed"}]});
+            super::super::overlays::edit_form(&e, &request, false).unwrap();
+            let values = groups::values(&e.config(), &group);
+            assert_eq!(values[&other], "Changed");
+            assert_eq!(values["rules"][0]["say"], "Kept", "the Alerts draft is saved with it");
+            assert!(e.overlay_draft(&group).is_empty());
             let _ = crate::groups::set_meta(&mut crate::Config::default(), &group, crate::groups::Meta::default());
         });
     }

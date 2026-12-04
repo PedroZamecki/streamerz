@@ -2,10 +2,12 @@
 //! and whether they are live, as the platforms' own sites show them, and "Use my own channel". A link or an
 //! @name typed in the box works too (for what can't be searched). The core supplies the model (`finder`),
 //! searches (`StreamerzSearchChannels`) and reads the pick (`<platform>.set_channel`, `.own_channel`).
+use super::form::footer_button;
 use super::images::{Pictures, MAX_PENDING};
 use super::slot::Slot;
 use crate::send;
 use crate::theme::{CONTROL_HEIGHT, FONT_CAPTION, LINE_CAPTION, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
@@ -26,6 +28,8 @@ pub struct Finder {
     /// Where the answers to its requests come back, as an id prefix.
     route: String,
     input: Entity<InputState>,
+    /// Holds the keyboard after a click on a row, so Enter still reaches the finder.
+    focus: FocusHandle,
     rows: Vec<Value>,
     selected: Option<usize>,
     /// What the list says when it has no rows (type to search, searching, nothing found, an error).
@@ -48,15 +52,11 @@ impl Finder {
                 .placeholder(placeholder)
                 .default_value(typed)
         });
-        let subscriptions = vec![cx.subscribe_in(
-            &input,
-            window,
-            |finder, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => finder.typed(cx),
-                InputEvent::PressEnter { .. } => finder.confirm(window, cx),
-                _ => {}
-            },
-        )];
+        let subscriptions = vec![cx.subscribe_in(&input, window, |finder, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                finder.typed(cx);
+            }
+        })];
         let status = model["labels"]["empty"].as_str().unwrap_or_default().to_owned();
         let buttons_view = Slot::new(|finder, _, cx| finder.buttons(cx).into_any_element(), cx);
         let images = Pictures::new(format!("{route}:find-images"), BATCH, REMEMBERED, MAX_PENDING);
@@ -64,6 +64,7 @@ impl Finder {
             model,
             route,
             input,
+            focus: cx.focus_handle(),
             rows: Vec::new(),
             selected: None,
             status,
@@ -177,7 +178,7 @@ impl Finder {
         self.images.arrived();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     fn images_request(&self) -> Option<Value> {
         self.images
             .request_for(self.rows.iter().filter_map(|row| row["picture"].as_str()))
@@ -214,32 +215,31 @@ impl Finder {
         crate::controls::dialog::dismiss(window, cx);
     }
 
-    /// The finder's buttons, for its dialog's footer: "Use my own channel" apart, OK and Cancel at the right.
+    /// The finder's buttons, for its dialog's footer: "Use my own channel" apart, Cancel and OK at the right.
     fn buttons(&self, cx: &mut Context<Self>) -> Div {
         let own = Button::new("find-own")
             .h(px(CONTROL_HEIGHT))
             .icon(Icon::empty().path("icons/user.svg"))
-            .label(self.label("own"))
-            .on_click(cx.listener(|finder, _, window, cx| finder.own(window, cx)))
-            .into_any_element();
+            .label(self.label("own"));
+        let own = footer_button(own, cx, |finder: &mut Self, window, cx| finder.own(window, cx)).into_any_element();
         let typed = !self.input.read(cx).value().trim().is_empty();
+        let cancel = Button::new("find-cancel")
+            .h(px(CONTROL_HEIGHT))
+            .label(self.label("cancel"));
+        let ok = Button::new("find-ok")
+            .h(px(CONTROL_HEIGHT))
+            .primary()
+            .label(self.label("ok"))
+            .disabled(self.selected.is_none() && !typed);
         let right = div()
             .flex()
             .gap(px(SPACE_SM))
-            .child(
-                Button::new("find-ok")
-                    .h(px(CONTROL_HEIGHT))
-                    .primary()
-                    .label(self.label("ok"))
-                    .disabled(self.selected.is_none() && !typed)
-                    .on_click(cx.listener(|finder, _, window, cx| finder.confirm(window, cx))),
-            )
-            .child(
-                Button::new("find-cancel")
-                    .h(px(CONTROL_HEIGHT))
-                    .label(self.label("cancel"))
-                    .on_click(|_, window, cx| crate::controls::dialog::dismiss(window, cx)),
-            );
+            .child(footer_button(cancel, cx, |_: &mut Self, window, cx| {
+                crate::controls::dialog::dismiss(window, cx)
+            }))
+            .child(footer_button(ok, cx, |finder: &mut Self, window, cx| {
+                finder.confirm(window, cx)
+            }));
         super::dialog::footer(Some(own), right, cx)
     }
 
@@ -294,6 +294,7 @@ impl Render for Finder {
             list = list.child(
                 div()
                     .id(("find-row", at))
+                    .test_support()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_SM))
@@ -309,6 +310,13 @@ impl Render for Finder {
                             .rounded_full()
                             .flex_shrink_0()
                             .object_fit(ObjectFit::Cover)
+                            .with_fallback(move || {
+                                Icon::empty()
+                                    .path("icons/circle-user-round.svg")
+                                    .size(px(24.))
+                                    .text_color(muted)
+                                    .into_any_element()
+                            })
                             .into_any_element(),
                         None => Icon::empty()
                             .path("icons/circle-user-round.svg")
@@ -371,6 +379,10 @@ impl Render for Finder {
             .map(str::to_owned);
         div()
             .id("channel-finder")
+            .track_focus(&self.focus)
+            // Enter is OK. It stops here: the dialog would close itself with nothing picked, and the
+            // finder's own close would then reach the dialog under it.
+            .on_action(cx.listener(|finder, _: &Confirm, window, cx| finder.confirm(window, cx)))
             .flex()
             .flex_col()
             .gap(px(SPACE_SM))
@@ -393,12 +405,14 @@ impl Render for Finder {
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::Finder;
+    use gpui_kit::component::WindowExt;
     use gpui_kit::test::{TestEventExt, TestWindowExt};
     use gpui_kit::{
         div, px, size, AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
         WindowBounds, WindowOptions,
     };
     use serde_json::json;
+    use std::{cell::Cell, rc::Rc};
 
     struct FinderHost(Entity<Finder>);
     impl Render for FinderHost {
@@ -657,9 +671,114 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(finder2.read(cx).picked_handle(cx).as_deref(), Some("@manual"));
             assert!(!finder2.read(cx).confirmed);
+            // The footer's main action comes last (docs/UI.md, "Dialogs").
+            let (cancel, ok) = (window.find("find-cancel").bounds(), window.find("find-ok").bounds());
+            assert!(
+                cancel.right() <= ok.left(),
+                "Cancel {cancel:?} must come before OK {ok:?}"
+            );
             window.click("find-ok", cx);
             assert!(finder2.read(cx).confirmed);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_is_ok_and_never_closes_the_dialog_under_the_finder(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let model = json!({"platform": "twitch", "searchable": true, "typed": "",
+            "labels": {"empty": "Type to search.", "own": "Own", "ok": "OK", "cancel": "Cancel"}});
+        let window = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: gpui_kit::Point::default(),
+                size: size(px(640.), px(520.)),
+            };
+            let (window, _) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| gpui_kit::Empty),
+            )
+            .expect("open test window");
+            window.downcast::<gpui_kit::base::Root>().expect("root window")
+        });
+        let under_closed = Rc::new(Cell::new(false));
+        let finder_closed = Rc::new(Cell::new(false));
+        let (under, closed) = (under_closed.clone(), finder_closed.clone());
+        let finder = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let under = under.clone();
+                    dialog.child("Under").on_cancel(move |_, _, _| {
+                        under.set(true);
+                        true
+                    })
+                });
+                let finder = cx.new(|cx| Finder::new(model, "accounts".into(), window, cx));
+                let shown = finder.clone();
+                window.open_dialog(cx, move |dialog, window, cx| {
+                    let closed = closed.clone();
+                    crate::controls::dialog::shell(dialog, "Find", 560., window, cx)
+                        .child(crate::controls::dialog::body(shown.clone()))
+                        .footer(shown.read(cx).buttons_view())
+                        .on_cancel(move |_, _, _| {
+                            closed.set(true);
+                            true
+                        })
+                });
+                let focus = finder.clone();
+                window.defer(cx, move |window, cx| {
+                    focus.update(cx, |finder, cx| finder.focus(window, cx));
+                });
+                finder
+            })
+            .unwrap();
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let enter = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.key_down("enter", false, cx);
+                window.key_up("enter", cx);
+            })
+            .unwrap();
+            settle(cx);
+        };
+        settle(cx);
+
+        // Nothing typed or picked: OK is disabled, and Enter does nothing.
+        enter(cx);
+        assert!(!finder_closed.get() && !under_closed.get());
+        cx.update_window(window.into(), |_, _, cx| assert!(!finder.read(cx).confirmed))
+            .unwrap();
+
+        // A click on a row takes the focus from the box: Enter still reads the row.
+        cx.update_window(window.into(), |_, _, cx| {
+            finder.update(cx, |finder, cx| {
+                let asked = finder.asked;
+                finder.found(asked, json!({"channels": [{"handle": "a", "name": "A"}]}), cx);
+            })
+        })
+        .unwrap();
+        settle(cx);
+        cx.update_window(window.into(), |_, window, cx| window.click(("find-row", 0usize), cx))
+            .unwrap();
+        settle(cx);
+        enter(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(finder.read(cx).confirmed);
+            assert!(window.has_active_dialog(cx), "the dialog under it stays");
+        })
+        .unwrap();
+        assert!(finder_closed.get(), "the finder closes");
+        assert!(!under_closed.get(), "the dialog under it is not dismissed");
     }
 }

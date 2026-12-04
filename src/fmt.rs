@@ -506,21 +506,60 @@ pub fn civil(secs: i64) -> Time {
 /// Unix seconds from an ISO 8601 time as the platforms send it ("2024-08-17T12:34:56Z", or with an
 /// offset such as "+02:00"; fractions ignored).
 pub fn parse_iso(t: &str) -> Option<i64> {
-    let n = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
-    let days = days_from_civil(n(0..4)?, n(5..7)?, n(8..10)?);
-    // An offset after the seconds (and any fraction): "+02:00" is two hours ahead of UTC.
-    let tail = t
-        .get(19..)
-        .unwrap_or("")
-        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    let offset = match (tail.get(..1), tail.get(1..3).and_then(|h| h.parse::<i64>().ok())) {
-        (Some(sign @ ("+" | "-")), Some(h)) => {
-            let m = tail.get(4..6).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
-            (h * 3600 + m * 60) * if sign == "+" { 1 } else { -1 }
-        }
-        _ => 0,
+    let (date, tail) = t.as_bytes().split_at_checked(19)?;
+    if !matches!(
+        (date[4], date[7], date[10], date[13], date[16]),
+        (b'-', b'-', b'T' | b't' | b' ', b':', b':')
+    ) {
+        return None;
+    }
+    let pair = |a: u8, b: u8| {
+        (a.is_ascii_digit() && b.is_ascii_digit()).then(|| i64::from(a - b'0') * 10 + i64::from(b - b'0'))
     };
-    Some(days * 86_400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)? - offset)
+    let at = |i| pair(date[i], date[i + 1]);
+    let year = at(0)? * 100 + at(2)?;
+    let month = at(5)?;
+    let day = at(8)?;
+    let hour = at(11)?;
+    let minute = at(14)?;
+    let second = at(17)?;
+    let last_day = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let tail = if let Some(fraction) = tail.strip_prefix(b".") {
+        let digits = fraction.iter().take_while(|digit| digit.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        &fraction[digits..]
+    } else {
+        tail
+    };
+    let offset = match tail {
+        [] | [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h0, h1, rest @ ..] => {
+            let hours = pair(*h0, *h1)?;
+            let minutes = match rest {
+                [] => 0,
+                [b':', m0, m1] | [m0, m1] => pair(*m0, *m1)?,
+                _ => return None,
+            };
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (hours * 3600 + minutes * 60) * if *sign == b'+' { 1 } else { -1 }
+        }
+        _ => return None,
+    };
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
 /// Unix seconds as an ISO 8601 UTC time (`2026-11-15T20:00:00Z`).
@@ -1496,6 +1535,36 @@ mod tests {
         assert_eq!(iso_utc(t), "2024-08-17T12:34:56Z");
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(parse_iso("2024-08-17"), None);
+    }
+
+    #[test]
+    fn iso_times_reject_invalid_dates_and_offsets() {
+        for invalid in [
+            "2026-02-29T12:00:00Z",
+            "1900-02-29T12:00:00Z",
+            "2024-04-31T12:00:00Z",
+            "2024-01-00T12:00:00Z",
+            "2024/08/17T12:00:00Z",
+            "2024-08-17T25:00:00Z",
+            "2024-08-17T12:60:00Z",
+            "2024-08-17T12:00:61Z",
+            "2024-08-17T12:34:56.Z",
+            "2024-08-17T12:34:56+02:60",
+            "2024-08-17T12:34:56+02:garbage",
+            "2024-08-17T12:34:56Zjunk",
+        ] {
+            assert_eq!(parse_iso(invalid), None, "{invalid}");
+        }
+        let utc = parse_iso("2000-02-29T12:00:00Z");
+        assert!(utc.is_some());
+        for equivalent in [
+            "2000-02-29 12:00:00",
+            "2000-02-29T13:00:00+01",
+            "2000-02-29T17:30:00+0530",
+            "2000-02-29T08:30:00.123-03:30",
+        ] {
+            assert_eq!(parse_iso(equivalent), utc, "{equivalent}");
+        }
     }
 
     #[test]

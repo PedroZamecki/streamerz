@@ -540,6 +540,22 @@ mod tests {
     }
 
     #[test]
+    fn twitch_refresh_removes_deleted_rewards_from_page() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            crate::twitch::rewards_for_test(
+                vec![json!({"id": "a", "title": "A"}), json!({"id": "b", "title": "B"})],
+                &[],
+            );
+            crate::twitch::sync_reward_list(&json!({"data": [{"id": "a", "title": "A"}]}));
+            let list = rewards(&engine);
+            assert!(list.iter().any(|r| r.key == "twitch:a"));
+            assert!(!list.iter().any(|r| r.key == "twitch:b"));
+        });
+    }
+
+    #[test]
     fn rewards_made_elsewhere_are_read_only_and_counts_and_groups_show() {
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions": []}));

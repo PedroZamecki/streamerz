@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 # Compute the version from the same history for a PR merge tree and the main merge.
+# "publish <tag>" instead checks, right before publishing, that this run may still publish.
 set -euo pipefail
 
 event=${1:?event}
+if [[ $event == publish ]]; then
+    tag=${2:?tag}
+    repo=${GH_REPO:?repository}
+    head=$(git rev-parse HEAD)
+    # A rerun of an older run doesn't see newer tags in its history: it must not replace newer repositories,
+    # not even those of a newer run that deployed and failed before tagging.
+    tip=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
+    if [[ $tip != "$head" ]]; then
+        echo "::error::Not publishing $tag: main moved on from $head to $tip. The newest run of main releases these commits."
+        exit 1
+    fi
+    if tagged=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}") && [[ $tagged != "$head" ]]; then
+        echo "::error::Not publishing $tag: the tag already belongs to $tagged."
+        exit 1
+    fi
+    exit 0
+fi
 tags=$(git tag --list 'v[0-9]*')
 matches=()
 while IFS= read -r tag; do

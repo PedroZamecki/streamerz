@@ -236,8 +236,10 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
                             let _ = window_handle.update(cx, |_, window, _| window.activate_window());
                         }
                         view.update(cx, |view, cx| {
-                            view.request_status();
                             let topics = value["topics"].as_array();
+                            if status_may_change(topics.map(Vec::as_slice)) {
+                                view.request_status();
+                            }
                             view.images_for_forms(topics, cx);
                             if topics.is_some_and(|topics| topics.iter().any(|topic| topic == "preview")) {
                                 view.preview_changed(cx);
@@ -285,6 +287,20 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
         return Err(Box::new(error));
     }
     Ok(())
+}
+
+/// Chat lines, preview frames and other presentation updates do not change the connection summary:
+/// a connection going up or down reports a config change.
+fn status_may_change(topics: Option<&[Value]>) -> bool {
+    topics.is_none_or(|topics| {
+        topics.iter().any(|topic| {
+            // Some transports report their state changes through the unified log.
+            !matches!(
+                topic.as_str(),
+                Some("chat" | "preview" | "images" | "prompts" | "theme" | "raise")
+            )
+        })
+    })
 }
 
 /// What the next line from the core is.
@@ -368,6 +384,17 @@ fn fit(
 mod read_tests {
     use super::{read_message, Incoming};
     use serde_json::json;
+
+    #[test]
+    fn presentation_updates_skip_connection_status_round_trips() {
+        use super::status_may_change;
+        assert!(!status_may_change(Some(&[json!("preview"), json!("images")])));
+        assert!(!status_may_change(Some(&[json!("prompts"), json!("theme")])));
+        assert!(!status_may_change(Some(&[json!("chat"), json!("raise")])));
+        assert!(status_may_change(Some(&[json!("preview"), json!("config")])));
+        assert!(status_may_change(Some(&[json!("log")])));
+        assert!(status_may_change(None));
+    }
 
     #[test]
     fn a_bad_line_from_the_core_is_skipped_and_the_next_one_read() {

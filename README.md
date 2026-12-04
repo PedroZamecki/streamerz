@@ -81,7 +81,8 @@ Flatpak sees only part of your system: the **Process Started** and **Process Sto
 programs outside it (the other ways can).
 
 It starts hidden in the tray: click the icon to open the window. Settings are kept in `streamerz.json`
-(and the previous version in `streamerz.json.bak`). **Settings > Updates** chooses what happens with new
+(and the previous version in `streamerz.json.bak`). If loading fails, Streamerz keeps the damaged file
+in a separate `.damaged` copy before saving new settings. **Settings > Updates** chooses what happens with new
 versions: ask first (the default), download them in the background and use them at the next start, or
 leave them alone. Streamerz looks every hour while it's open and tells you with a desktop notification.
 The Flatpak and the packages are updated by the system instead, so they don't look.

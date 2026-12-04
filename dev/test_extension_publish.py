@@ -29,7 +29,7 @@ class PublishCache(unittest.TestCase):
     def test_unchanged_successful_content_does_not_package_or_publish(self):
         with patch("sys.argv", ["publish-extensions.py"]), \
                 patch.object(publisher, "compute_hash", return_value=("same", {})), \
-                patch.object(publisher, "load_cache", return_value={"combined_hash": "same"}), \
+                patch.object(publisher, "load_cache", return_value={"combined_hash": "same", "version": publisher.firefox_version()[1]}), \
                 patch("subprocess.run") as package, patch.object(publisher, "publish_chrome") as publish, \
                 patch.object(publisher, "release_firefox", return_value=True) as release:
             self.assertEqual(publisher.main(), 0)
@@ -37,6 +37,45 @@ class PublishCache(unittest.TestCase):
             publish.assert_not_called()
             # A signed Firefox file missing from its release is still attached.
             release.assert_called_once()
+
+
+    def test_changed_bytes_require_a_new_version_even_with_force(self):
+        cache = {"combined_hash": "old", "version": publisher.firefox_version()[1]}
+        with patch("sys.argv", ["publish-extensions.py", "--force"]), \
+                patch.object(publisher, "compute_hash", return_value=("new", {})), \
+                patch.object(publisher, "load_cache", return_value=cache), \
+                patch.object(publisher, "save_cache") as save, \
+                patch("subprocess.run") as package, \
+                patch.object(publisher, "publish_chrome") as publish:
+            self.assertEqual(publisher.main(), 1)
+            save.assert_not_called()
+            package.assert_not_called()
+            publish.assert_not_called()
+
+    def test_unchanged_legacy_cache_records_its_version_after_release(self):
+        cache = {"combined_hash": "same"}
+        version = publisher.firefox_version()[1]
+        with patch("sys.argv", ["publish-extensions.py"]), \
+                patch.object(publisher, "compute_hash", return_value=("same", {})), \
+                patch.object(publisher, "load_cache", return_value=cache), \
+                patch.object(publisher, "save_cache") as save, \
+                patch.object(publisher, "release_firefox", return_value=True):
+            self.assertEqual(publisher.main(), 0)
+            save.assert_called_once_with({"combined_hash": "same", "version": version})
+
+    def test_edge_initial_submission_is_not_success(self):
+        import tempfile
+        from urllib.error import HTTPError
+
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder) / "extension.zip"
+            bundle.write_bytes(b"fixture")
+            error = HTTPError("https://example.invalid/extension", 404, "Not Found", {}, None)
+            with patch.dict("os.environ", {
+                    "EDGE_CLIENT_ID": "client", "EDGE_API_KEY": "key", "EDGE_PRODUCT_ID": "product"}), \
+                    patch("urllib.request.urlopen", side_effect=error) as request:
+                self.assertFalse(publisher.publish_edge(bundle))
+                request.assert_called_once()
 
 
 class FirefoxRelease(unittest.TestCase):

@@ -89,7 +89,7 @@ streamerz.on("poll.start", (value, old) => {
     endsAt: Date.now() + (Number(seconds) || Number(settings.seconds) || 60) * 1000,
   };
   build();
-  if (!poll.testing && settings.announce !== false)
+  if (!poll.testing && !streamerz.preview && settings.announce !== false)
     say(question + " " + options.map((o, i) => i + 1 + ": " + o).join(", ") + ". " + (settings.howTo || "Type the number to vote"));
 });
 streamerz.on("poll.end", (_, old) => {
@@ -189,6 +189,7 @@ function draw() {
   });
   const left = Math.max(0, Math.ceil((poll.endsAt - Date.now()) / 1000));
   clock.textContent = String(Math.floor(left / 60)).padStart(2, "0") + ":" + String(left % 60).padStart(2, "0");
+  how.textContent = poll.over ? "" : (settings.howTo || "Type the number to vote");
 }
 
 // How it is going, for the dock: told when it starts, at each vote and when it ends (not each second).
@@ -210,7 +211,7 @@ function end() {
   tell();
   const rows = count();
   const best = Math.max(0, ...rows.map(r => r.total));
-  if (!poll.testing && settings.announce !== false) {
+  if (!poll.testing && !streamerz.preview && settings.announce !== false) {
     const winners = rows.filter(r => r.total === best && best > 0).map(r => r.text);
     say(winners.length
       ? (settings.resultText || "The poll is over: {winner} won with {votes} of {all} votes")

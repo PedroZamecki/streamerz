@@ -17,7 +17,7 @@ use gpui_kit::*;
 use serde_json::Value;
 use std::ops::Range;
 
-/// Cells per row, a cell's size and its picture's.
+/// Cells per row (at most: fewer in a narrow window), a cell's size and its picture's.
 const COLUMNS: usize = 6;
 const CELL_W: f32 = 78.;
 const CELL_H: f32 = 92.;
@@ -26,6 +26,14 @@ const PICTURE: f32 = 40.;
 const BATCH: usize = 48;
 /// Pictures remembered before stale entries are evicted.
 const REMEMBERED: usize = 1000;
+/// What the popover adds around the panel: its padding and border on both sides.
+const FRAME: f32 = 2. * 12. + 2.;
+
+/// Cells per row that fit a window this wide, the popover kept inside it like a dialog.
+fn columns_for(window: &Window) -> usize {
+    let room = super::dialog::fit_width(CELL_W * COLUMNS as f32 + 8. + FRAME, window) - FRAME - 8.;
+    ((room / CELL_W).floor() as usize).clamp(1, COLUMNS)
+}
 
 struct Item {
     id: String,
@@ -68,6 +76,10 @@ pub struct Gallery {
     pub loading: bool,
     error: Option<crate::error::StreamerzError>,
     scroll: UniformListScrollHandle,
+    /// Cells per row, as last drawn.
+    columns: usize,
+    /// The cell the arrow keys are on (Enter picks it); none while typing in the search.
+    cursor: Option<usize>,
     id: SharedString,
     _subscription: Subscription,
 }
@@ -98,6 +110,8 @@ impl Gallery {
             loading: false,
             error: None,
             scroll: UniformListScrollHandle::new(),
+            columns: COLUMNS,
+            cursor: None,
             id: SharedString::from(route),
             _subscription: subscription,
         };
@@ -115,7 +129,52 @@ impl Gallery {
         self.shown = (0..self.items.len())
             .filter(|at| query.is_empty() || self.items[*at].label.to_lowercase().contains(&query))
             .collect();
+        self.cursor = None;
         self.images.clear_pending();
+    }
+
+    /// 1 when "any" leads the grid (no search narrowing it), else 0.
+    fn any(&self, cx: &App) -> usize {
+        usize::from(self.search.read(cx).value().trim().is_empty())
+    }
+
+    /// Arrows move between the cells (Down from the search goes to the first, Up from the first row goes
+    /// back), Enter picks the one they are on. Returns whether the key was used.
+    fn key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let keys = &keystroke.modifiers;
+        if keys.control || keys.alt || keys.platform || keys.shift {
+            return false;
+        }
+        let any = self.any(cx);
+        let last = (any + self.shown.len()).checked_sub(1);
+        let (Some(last), columns) = (last, self.columns.max(1)) else {
+            return false;
+        };
+        let next = match (keystroke.key.as_str(), self.cursor) {
+            ("down", None) => Some(0),
+            ("down", Some(at)) => Some((at + columns).min(last)),
+            ("up", Some(at)) => at.checked_sub(columns),
+            ("right", Some(at)) => Some((at + 1).min(last)),
+            ("left", Some(at)) => Some(at.saturating_sub(1)),
+            ("enter", Some(at)) => {
+                let id = match at.checked_sub(any) {
+                    None => String::new(),
+                    Some(at) => match self.shown.get(at).and_then(|&index| self.items.get(index)) {
+                        Some(item) => item.id.clone(),
+                        None => return false,
+                    },
+                };
+                self.pick(id, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        self.cursor = next;
+        if let Some(at) = next {
+            self.scroll.scroll_to_item(at / columns, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+        true
     }
 
     fn want_selected(&mut self) {
@@ -187,6 +246,7 @@ impl Gallery {
     fn pick(&mut self, id: String, cx: &mut Context<Self>) {
         self.selected = id;
         self.open = false;
+        self.cursor = None;
         cx.notify();
     }
 
@@ -263,6 +323,7 @@ impl Gallery {
             .on_open_change(move |open, window, cx| {
                 let _ = owner.update(cx, |gallery, cx| {
                     gallery.open = *open;
+                    gallery.cursor = None;
                     if *open {
                         gallery.search.update(cx, |search, cx| search.focus(window, cx));
                     }
@@ -319,6 +380,8 @@ impl Gallery {
     ) -> AnyElement {
         let theme = cx.theme();
         let chosen = id == self.selected;
+        // The cell the arrow keys are on looks picked: Enter picks it.
+        let marked = chosen || self.cursor == Some(key);
         let tip = SharedString::from(tip);
         div()
             .id(("gallery-cell", key))
@@ -334,8 +397,8 @@ impl Gallery {
             .gap(px(SPACE_XS))
             .rounded(theme.radius)
             .border_1()
-            .border_color(if chosen { theme.ring } else { gpui::transparent_black() })
-            .when(chosen, |cell| cell.bg(theme.accent))
+            .border_color(if marked { theme.ring } else { gpui::transparent_black() })
+            .when(marked, |cell| cell.bg(theme.accent))
             .cursor_pointer()
             .hover(|style| style.bg(theme.accent))
             .when(!tip.is_empty(), |cell| {
@@ -369,8 +432,10 @@ impl Gallery {
 }
 
 impl Render for Gallery {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        self.columns = columns_for(window);
+        let columns = self.columns;
         let tip = self.refresh["tip"]
             .as_str()
             .or(self.refresh["label"].as_str())
@@ -414,7 +479,13 @@ impl Render for Gallery {
             });
         let mut panel = div()
             .id("gallery")
-            .w(px(CELL_W * COLUMNS as f32 + 8.))
+            .test_support()
+            .w(px(CELL_W * columns as f32 + 8.))
+            .on_key_down(cx.listener(|gallery, event: &KeyDownEvent, _, cx| {
+                if gallery.key(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .flex()
             .flex_col()
             .gap(px(SPACE_SM))
@@ -443,9 +514,8 @@ impl Render for Gallery {
             );
             return panel.into_any_element();
         }
-        let searching = !self.search.read(cx).value().trim().is_empty();
         // "Any" leads the grid, unless a search is narrowing it.
-        let any = usize::from(!searching);
+        let any = self.any(cx);
         let count = any + self.shown.len();
         if count == 0 {
             let empty_msg = self.spec["empty"].as_str().unwrap_or_default().to_owned();
@@ -466,13 +536,13 @@ impl Render for Gallery {
                 )
                 .into_any_element();
         }
-        let rows = count.div_ceil(COLUMNS);
+        let rows = count.div_ceil(columns);
         let list = uniform_list(
             "gallery-rows",
             rows,
             cx.processor(move |gallery, range: Range<usize>, _, cx| {
                 let live_count = any + gallery.shown.len();
-                for at in range.clone().flat_map(|row| row * COLUMNS..(row + 1) * COLUMNS) {
+                for at in range.clone().flat_map(|row| row * columns..(row + 1) * columns) {
                     if let Some(item) = at
                         .checked_sub(any)
                         .and_then(|at| gallery.shown.get(at))
@@ -486,7 +556,7 @@ impl Render for Gallery {
                 range
                     .map(|row| {
                         let mut line = div().h(px(CELL_H)).flex();
-                        for at in row * COLUMNS..((row + 1) * COLUMNS).min(live_count) {
+                        for at in row * columns..((row + 1) * columns).min(live_count) {
                             let cell = if at < any {
                                 let icon = Icon::empty()
                                     .path(gallery.icon())
@@ -662,5 +732,99 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn in_a_narrow_window_the_grid_fits_and_the_keys_pick_a_gift(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let field = json!({
+            "key": "gift",
+            "value": "",
+            "gallery": {"any": "Any gift", "search": "Search gifts", "empty": "No matching gifts."},
+            "choices": [
+                {"id": "g-heart", "label": "Heart", "detail": "1"},
+                {"id": "g-rose", "label": "Rose", "detail": "5"},
+                {"id": "g-panda", "label": "Panda", "detail": "10"},
+                {"id": "g-lion", "label": "Lion", "detail": "29999"},
+                {"id": "g-star", "label": "Star", "detail": "99"},
+                {"id": "g-cap", "label": "Cap", "detail": "99"},
+                {"id": "g-galaxy", "label": "Galaxy", "detail": "1000"}
+            ]
+        });
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Gallery>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let s = slot.clone();
+        let width = 420.;
+        let window = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: gpui_kit::Point::default(),
+                size: size(px(width), px(640.)),
+            };
+            let (window, _) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let gallery = cx.new(|cx| Gallery::new(&field, "gift".into(), window, cx));
+                    *s.borrow_mut() = Some(gallery.clone());
+                    cx.new(|_| GalleryHost(gallery))
+                },
+            )
+            .expect("open test window");
+            window.downcast::<gpui_kit::base::Root>().expect("root window")
+        });
+        let gallery = slot.borrow().clone().expect("gallery created");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let trigger = window.find_by_label("Gift").bounds();
+            window.pointer_down(trigger.center(), gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(trigger.center(), gpui_kit::MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let panel = window.find("gallery").bounds();
+            assert!(
+                panel.left() >= px(0.) && panel.right() <= px(width),
+                "{panel:?} inside a {width}px window"
+            );
+            assert!(gallery.read(cx).columns < super::COLUMNS);
+            // Down from the search goes to the first cell ("any"), Right to the next gift.
+            window.key_down("down", false, cx);
+            window.key_down("right", false, cx);
+            window.key_down("enter", false, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(gallery.read(cx).selected, "g-heart");
+            let trigger = window.find_by_label("Gift").bounds();
+            window.pointer_down(trigger.center(), gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(trigger.center(), gpui_kit::MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input("rose", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(gallery.read(cx).shown, vec![1]);
+            window.key_down("down", false, cx);
+            window.key_down("enter", false, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(gallery.read(cx).selected, "g-rose"));
     }
 }

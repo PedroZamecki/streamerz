@@ -29,7 +29,12 @@ pub struct LogView {
 impl LogView {
     pub fn new(model: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hint = model["log"]["searchHint"].as_str().unwrap_or_default().to_owned();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        let initial_search = model["log"]["search"].as_str().unwrap_or_default().to_owned();
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial_search)
+                .placeholder(hint)
+        });
         let subscriptions = vec![cx.subscribe(&search, |view, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 view.changed(input.read(cx).value().to_string(), cx);
@@ -292,5 +297,108 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(emitted.borrow().last(), Some(&(2, "twitch".to_owned())));
+    }
+
+    #[gpui_kit::test]
+    fn restores_persisted_search_and_level_from_model_without_spurious_filter(cx: &mut TestAppContext) {
+        use gpui_kit::component::IndexPath;
+        use gpui_kit::test::TestQueryExt;
+        use gpui_kit::Role;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let model = json!({
+            "log": {
+                "show": "Show",
+                "levels": ["Debug", "Info", "Warn", "Error"],
+                "level": 2,
+                "search": "twitch",
+                "searchHint": "Filter logs",
+                "folder": "Open folder",
+                "lines": [
+                    {"time": "12:00:00", "level": "warn", "tag": "WARN ", "text": "twitch reconnect"}
+                ]
+            }
+        });
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<LogView>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let emitted: std::rc::Rc<std::cell::RefCell<Vec<(usize, String)>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let s = slot.clone();
+        let e = emitted.clone();
+        let window = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: gpui_kit::Point::default(),
+                size: size(px(800.), px(500.)),
+            };
+            let (window, _) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| LogView::new(model, window, cx));
+                    *s.borrow_mut() = Some(view.clone());
+                    let e = e.clone();
+                    let sub = cx.subscribe(&view, move |_, filter: &Filter, _| {
+                        e.borrow_mut().push((filter.level, filter.search.clone()));
+                    });
+                    std::mem::forget(sub);
+                    cx.new(|_| LogHost(view))
+                },
+            )
+            .expect("open test window");
+            window.downcast::<gpui_kit::base::Root>().expect("root window")
+        });
+        let view = slot.borrow().clone().expect("log view created");
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).search.read(cx).value(), "twitch");
+            let inputs = window.find_all_by_role(Role::TextInput);
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].value(), Some("twitch"));
+            let level = view.read(cx).level.clone().expect("level select");
+            assert_eq!(level.read(cx).selected_index(cx), Some(IndexPath::new(2)));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            emitted.borrow().is_empty(),
+            "initializing from model must not emit a redundant Filter event"
+        );
+
+        // Changing level after returning to the Log page keeps the restored search text.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let level = view.read(cx).level.clone().expect("level select");
+            let id = level.entity_id();
+            window.within(("select", id)).click("input", cx);
+            window.render_frame(cx);
+            window.key_down("down", false, cx);
+            window.key_up("down", cx);
+            window.key_down("enter", false, cx);
+            window.key_up("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(emitted.borrow().last(), Some(&(3, "twitch".to_owned())));
+
+        // Clearing the restored search box emits an empty search filter.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let search = view.read(cx).search.clone();
+            search.update(cx, |input, cx| input.focus(window, cx));
+            window.key_down("ctrl-a", false, cx);
+            window.key_up("ctrl-a", cx);
+            window.key_down("backspace", false, cx);
+            window.key_up("backspace", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(emitted.borrow().last(), Some(&(3, String::new())));
     }
 }

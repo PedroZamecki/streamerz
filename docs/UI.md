@@ -48,7 +48,9 @@ local colors, decorative symbols or custom widget styling for one screen.
 When an item has more to it than a dialog holds (an overlay: its preview, settings, tests, files and code),
 opening its row (double-click, Enter, the Open button and its menu item) shows the item's page in place of
 the list, under the same sidebar entry. A Back button above the title (and Escape, and the mouse's back
-button) returns to the list. The title row keeps the item's buttons; tabs under it switch what is shown,
+button) returns to the list. The title row keeps the item's buttons, which fold together to their icons,
+named on hover, when the title and their words don't fit (`page::foldable`); the title truncates before
+anything is cut off. Tabs under it switch what is shown,
 and the core remembers the tab per item, so Back and a new window find it again. The core gives the page
 as a model (the overlay's is `overlay` in the Overlays read, `controls/overlay.rs` draws it), so MCP reads
 the same page.
@@ -163,6 +165,11 @@ from `controls/dialog.rs`:
 Every Cancel or Close button closes through `dialog::dismiss`, as the X and Escape do: the dialog's
 `on_cancel` runs, so the page that opened it knows it closed and can open it again. Never call
 `window.close_dialog` from a Cancel or Close button.
+
+Enter does the dialog's main action, as clicking its last footer button would: a form saves (a multi-line
+box keeps Enter for a new line), the channel finder takes the pick, a prompt answers. Enter on a focused
+footer button presses that button. The dialog stays open until the core answers. `shell` makes Enter do
+nothing on its own, so a dialog without a main action for Enter never closes unanswered.
 
 A form or a prompt hands its buttons to the footer (`Form::buttons_view`, `Prompt::buttons_view`). The user
 card is the one dialog with a header of its own: its banner (picture, name, account age, open and close).

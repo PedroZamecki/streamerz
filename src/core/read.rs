@@ -29,6 +29,20 @@ pub const DOMAINS: &[&str] = &[
     "mcp",
 ];
 
+/// The address a local MCP client uses to reach the configured WebSocket listener.
+pub(crate) fn mcp_url(host: &str, port: u64, path: &str) -> String {
+    let host = match host {
+        "" | "0.0.0.0" | "*" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        host => host,
+    };
+    if host.contains(':') && !host.starts_with('[') {
+        format!("ws://[{host}]:{port}{path}")
+    } else {
+        format!("ws://{host}:{port}{path}")
+    }
+}
+
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     let config = engine.config();
     let data = match domain {
@@ -57,7 +71,10 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             "http": {"address": config.http.address, "port": config.http.port, "enabled": config.http.auto_start},
             "udp": {"port": config.udp.port, "enabled": config.udp.auto_start},
         }),
-        "stream_apps" => json!({"obs": public_connections(&config.obs.connections), "streamlabs": public_connections(&config.slobs.connections)}),
+        "stream_apps" => json!({
+            "obs": public_connections("obs_connection", &config.obs.connections),
+            "streamlabs": public_connections("slobs_connection", &config.slobs.connections),
+        }),
         "integrations" => json!({"spotify": {"enabled": config.spotify.enabled, "localMonitor": config.spotify.local_monitor}}),
         "donations" => json!({"streamElements": engine.donations.borrow().streamelements.get(), "streamlabs": engine.donations.borrow().streamlabs.get()}),
         "plugins" => json!(engine.plugins_on().iter().map(|(id, manifest)| json!({"id": id, "manifest": manifest})).collect::<Vec<_>>()),
@@ -71,7 +88,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         "backups" => json!(crate::backup::list().iter().map(|backup| json!({"name": backup.name(), "info": backup.info, "size": backup.size})).collect::<Vec<_>>()),
         "mcp" => {
             let websocket = &config.websockets;
-            let server = crate::agents::Server::this(format!("ws://{}:{}{}", websocket.address, websocket.port, websocket.endpoint));
+            let server = crate::agents::Server::this(mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint));
             json!(crate::agents::found(&crate::agents::Places::here(), &server).iter().map(|agent| json!({
                 "id": agent.kind.id, "name": agent.kind.name, "state": format!("{:?}", agent.state).to_lowercase(), "config": agent.file,
                 "terminal": agent.cli.is_some(),
@@ -82,26 +99,24 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     Ok(json!({"domain": domain, "data": data}))
 }
 
-fn public_connections(connections: &[crate::model::Obj]) -> Vec<Value> {
+fn public_connections(kind: &str, connections: &[crate::model::Obj]) -> Vec<Value> {
     connections
         .iter()
         .map(|connection| {
-            let mut result = serde_json::Map::new();
-            for key in [
-                "id",
-                "name",
-                "host",
-                "port",
-                "autoConnect",
-                "reconnect",
-                "retryInterval",
-                "version",
-            ] {
+            let info = super::connections::normalize(kind, connection);
+            let mut result = json!({
+                "id": info.id, "name": info.name, "address": info.address,
+                "autoConnect": info.auto_connect, "reconnect": info.reconnect, "retryInterval": info.retry_interval,
+            });
+            if kind == "slobs_connection" {
+                result["default"] = info.is_default.into();
+            }
+            for key in ["host", "port", "version"] {
                 if let Some(value) = connection.get(key) {
-                    result.insert(key.into(), value.clone());
+                    result[key] = value.clone();
                 }
             }
-            Value::Object(result)
+            result
         })
         .collect()
 }
@@ -111,11 +126,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connection_reads_use_an_allowlist_and_do_not_return_credentials_or_unknown_fields() {
-        let connections = vec![json!({"id": "obs", "host": "localhost", "port": 4455, "password": "private", "token": "private", "futureSecret": "private"}).as_object().unwrap().clone()];
+    fn connection_reads_normalize_legacy_flags_and_omit_credentials() {
+        let obs = json!({
+            "id": "obs", "host": "localhost", "port": 4455, "reconnectOnDisconnect": false,
+            "password": "private", "token": "private", "futureSecret": "private",
+        });
         assert_eq!(
-            public_connections(&connections),
-            vec![json!({"id": "obs", "host": "localhost", "port": 4455})]
+            public_connections("obs_connection", std::slice::from_ref(obs.as_object().unwrap())),
+            vec![json!({
+                "id": "obs", "name": "OBS", "host": "localhost", "port": 4455, "address": "localhost:4455",
+                "autoConnect": true, "reconnect": false, "retryInterval": 5,
+            })],
         );
+        let slobs = json!({
+            "id": "desktop", "name": "Desktop", "reconnectOnDisconnect": true, "default": true, "token": "private",
+        });
+        assert_eq!(
+            public_connections("slobs_connection", std::slice::from_ref(slobs.as_object().unwrap())),
+            vec![json!({
+                "id": "desktop", "name": "Desktop", "address": "127.0.0.1:59650",
+                "autoConnect": false, "reconnect": true, "retryInterval": 30, "default": true,
+            })],
+        );
+    }
+
+    #[test]
+    fn mcp_url_uses_loopback_for_wildcards_and_brackets_ipv6() {
+        for host in ["", "*", "0.0.0.0"] {
+            assert_eq!(mcp_url(host, 8090, "/mcp"), "ws://127.0.0.1:8090/mcp");
+        }
+        for host in ["::", "[::]", "::1", "[::1]"] {
+            assert_eq!(mcp_url(host, 8080, "/"), "ws://[::1]:8080/");
+        }
+        assert_eq!(mcp_url("example.test", 8080, "/"), "ws://example.test:8080/");
+        assert_eq!(mcp_url("2001:db8::1", 8080, "/"), "ws://[2001:db8::1]:8080/");
     }
 }

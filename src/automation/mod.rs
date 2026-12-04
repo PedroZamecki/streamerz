@@ -10,6 +10,45 @@ pub mod schema;
 
 use serde_json::{json, Value};
 
+pub fn action_from_item(mut item: crate::model::Obj) -> Result<crate::model::Action, String> {
+    item.entry("enabled").or_insert(true.into());
+    item.entry("queue").or_insert(crate::engine::DEFAULT_QUEUE.into());
+    let mut action: crate::model::Action =
+        serde_json::from_value(Value::Object(item)).map_err(|error| format!("not an action: {error}"))?;
+    for trigger in &mut action.triggers {
+        prepare_step(trigger, false)?;
+    }
+    for subaction in &mut action.sub_actions {
+        prepare_step(subaction, true)?;
+    }
+    crate::edit::renumber(&mut action.sub_actions);
+    Ok(action)
+}
+
+fn prepare_step(step: &mut crate::model::Obj, subaction: bool) -> Result<(), String> {
+    let (kind, table) = if subaction {
+        ("sub-action", crate::types::SUB_ACTIONS)
+    } else {
+        ("trigger", crate::types::TRIGGERS)
+    };
+    let value = step.get("type").ok_or_else(|| format!("{kind} type is required"))?;
+    let code = value.as_u64().and_then(|n| u32::try_from(n).ok());
+    if code.and_then(|code| crate::types::name(table, code)).is_none() {
+        return Err(format!("unknown {kind} type {value}"));
+    }
+    if step.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+        step.insert("id".into(), crate::engine::uuid().into());
+    }
+    if subaction {
+        if let Some(children) = step.get_mut("subActions") {
+            for child in children.as_array_mut().ok_or("subActions must be an array")? {
+                prepare_step(child.as_object_mut().ok_or("sub-action must be an object")?, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Describe a stored automation type without starting a window or connecting to a service.
 /// The same schema drives frontend forms and MCP, including preserved imported fields.
 pub fn describe(kind: &str, code: u32) -> Result<Value, String> {

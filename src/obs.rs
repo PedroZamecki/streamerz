@@ -360,13 +360,14 @@ impl Runner {
                     }
                 }
                 ObsCmd::Reload => {
-                    self.sync_connections(true);
+                    self.sync_connections(false);
                 }
             }
         }
     }
 
     fn stop_connection(&mut self, id: &str) {
+        crate::core::status::clear_failure(&format!("obs:{id}"));
         if let Some(h) = self.conn_handles.get_mut(id) {
             let _ = h.cmd_tx.send(ConnCmd::Disconnect);
             if !h.connected.load(Ordering::Relaxed) {
@@ -405,6 +406,7 @@ impl Runner {
                 self.conn_handles.insert(info.id.clone(), handle);
             } else if let Some(h) = self.conn_handles.get_mut(&info.id) {
                 if h.info != info {
+                    crate::core::status::clear_failure(&format!("obs:{}", info.id));
                     let was_running = h.is_running();
                     let was_connected = h.connected.swap(false, Ordering::Relaxed);
                     let old_info = h.info.clone();
@@ -426,6 +428,7 @@ impl Runner {
         let mut removed_connected = Vec::new();
         self.conn_handles.retain(|id, h| {
             if !active_ids.contains(id) {
+                crate::core::status::clear_failure(&format!("obs:{id}"));
                 let _ = h.cmd_tx.send(ConnCmd::Disconnect);
                 if let Some(task) = h.task.take() {
                     task.abort();
@@ -695,7 +698,7 @@ async fn run_conn_loop(
                                             engine.fire(T_OBS_CONNECTED, "ObsConnected", "OBS Studio", "obs", &args, |t| {
                                                 field_matches(t, "connectionId", &info.id)
                                             });
-                                            engine.emit("ObsStudio", "Connected", || json!(args));
+                                            engine.emit("Obs", "Connected", || json!(args));
                                             crate::core::preflight::on_obs_connected(&engine, &info.id);
                                             tokio::task::spawn_local(publish_catalog(engine.clone(), info.id.clone()));
                                             break;
@@ -920,7 +923,7 @@ fn fire_disconnected(engine: &Rc<Engine>, info: &ObsConnInfo) {
     engine.fire(T_OBS_DISCONNECTED, "ObsDisconnected", "OBS Studio", "obs", &args, |t| {
         field_matches(t, "connectionId", &info.id)
     });
-    engine.emit("ObsStudio", "Disconnected", || json!(args));
+    engine.emit("Obs", "Disconnected", || json!(args));
 }
 
 pub(crate) fn handle_obs_message(
@@ -963,7 +966,7 @@ pub(crate) fn handle_obs_message(
             engine.fire(T_OBS_EVENT, "ObsEvent", "OBS Studio", "obs", &args, move |t| {
                 field_matches(t, "connectionId", &info_id) && field_matches(t, "eventType", &ev_type_owned)
             });
-            engine.emit("ObsStudio", "Event", || json!(args));
+            engine.emit("Obs", "Event", || json!(args));
 
             // Specific triggers
             match event_type {
@@ -992,7 +995,7 @@ pub(crate) fn handle_obs_message(
                             field_matches(t, "connectionId", &info_id) && field_matches(t, "sceneName", &scene_clone)
                         },
                     );
-                    engine.emit("ObsStudio", "SceneChanged", || json!(scene_args));
+                    engine.emit("Obs", "SceneChanged", || json!(scene_args));
                 }
                 // The scenes and sources the editors offer follow what OBS has.
                 "SceneListChanged" | "SceneCreated" | "SceneRemoved" | "SceneNameChanged" | "InputCreated"
@@ -1025,7 +1028,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("ObsStudio", "StreamingStarted", || json!(args));
+                        engine.emit("Obs", "StreamingStarted", || json!(args));
                     } else {
                         crate::core::stream::obs_changed();
                         engine.fire(
@@ -1036,7 +1039,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("ObsStudio", "StreamingStopped", || json!(args));
+                        engine.emit("Obs", "StreamingStopped", || json!(args));
                     }
                 }
                 "RecordStateChanged" => {
@@ -1059,7 +1062,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("ObsStudio", "RecordingStarted", || json!(args));
+                        engine.emit("Obs", "RecordingStarted", || json!(args));
                     } else {
                         engine.fire(
                             T_OBS_RECORDING_STOPPED,
@@ -1069,7 +1072,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("ObsStudio", "RecordingStopped", || json!(args));
+                        engine.emit("Obs", "RecordingStopped", || json!(args));
                     }
                 }
                 "VendorEvent" => {
@@ -1110,7 +1113,7 @@ pub(crate) fn handle_obs_message(
                                 && field_matches(t, "eventType", &v_type_clone)
                         },
                     );
-                    engine.emit("ObsStudio", "VendorEvent", || json!(args));
+                    engine.emit("Obs", "VendorEvent", || json!(args));
                 }
                 _ => {}
             }

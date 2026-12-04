@@ -619,6 +619,37 @@ pub const USER_GROUP_FIELDS: &[crate::automation::schema::F] = &[("name", "Name"
 /// How many people the page lists (the most recent first); the rest stay in the engine.
 const USERS_SHOWN: usize = 500;
 
+fn sort_community_users(users: &mut [crate::engine::community::UserRow], by_column: &str, desc: bool) {
+    if by_column == "first" || !["platform", "name", "role"].contains(&by_column) {
+        users.sort_by_cached_key(|user| {
+            let date = if by_column == "first" {
+                &user.first_message
+            } else {
+                &user.last_active
+            };
+            (crate::fmt::parse_iso(date), user.display.clone(), user.id.clone())
+        });
+        if desc {
+            users.reverse();
+        }
+    } else {
+        users.sort_by(|a, b| {
+            let by = match by_column {
+                "platform" => a.platform.cmp(&b.platform),
+                "name" => a.display.to_lowercase().cmp(&b.display.to_lowercase()),
+                _ => a.role.cmp(&b.role),
+            }
+            .then_with(|| a.display.cmp(&b.display))
+            .then_with(|| a.id.cmp(&b.id));
+            if desc {
+                by.reverse()
+            } else {
+                by
+            }
+        });
+    }
+}
+
 fn role_name(role: u64) -> &'static str {
     tr(match role {
         1 => "lists.community.role_viewer",
@@ -665,22 +696,7 @@ fn users_table(engine: &Rc<Engine>, view: &Value) -> Value {
     users.retain(|user| !hidden.contains(&user.platform));
     let by_column = view["sort"]["column"].as_str().unwrap_or("last");
     let desc = view["sort"]["desc"].as_bool().unwrap_or(true);
-    users.sort_by(|a, b| {
-        let by = match by_column {
-            "platform" => a.platform.cmp(&b.platform),
-            "name" => a.display.to_lowercase().cmp(&b.display.to_lowercase()),
-            "role" => a.role.cmp(&b.role),
-            "first" => a.first_message.cmp(&b.first_message),
-            _ => a.last_active.cmp(&b.last_active),
-        }
-        .then_with(|| a.display.cmp(&b.display))
-        .then_with(|| a.id.cmp(&b.id));
-        if desc {
-            by.reverse()
-        } else {
-            by
-        }
-    });
+    sort_community_users(&mut users, by_column, desc);
     let total = users.len();
     users.truncate(USERS_SHOWN);
     let rows = users
@@ -1061,11 +1077,7 @@ fn card_group(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
 /// Where an agent's MCP server reaches this Streamerz (what `Streamerz --mcp` reads from the config).
 fn mcp_url(config: &crate::Config) -> String {
     let websocket = &config.websockets;
-    let host = match websocket.address.as_str() {
-        "" | "0.0.0.0" | "*" => "127.0.0.1",
-        host => host,
-    };
-    format!("ws://{host}:{}{}", websocket.port, websocket.endpoint)
+    super::read::mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
 }
 
 fn mcp_server(engine: &Rc<Engine>) -> crate::agents::Server {
@@ -1651,10 +1663,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
             accepted
         }
         ("backups", "backup_now") => {
-            crate::save(&engine.config())
-                .map_err(|error| trf("backups.save_failed", &[("error", &error.to_string())]))?;
-            engine
-                .flush_community()
+            crate::backup::flush_current(engine)
                 .map_err(|error| trf("backups.save_failed", &[("error", &error.to_string())]))?;
             let made = crate::backup::make(crate::backup::Kind::Manual, crate::brand::VERSION, "")
                 .map_err(|error| trf("backups.create_failed", &[("error", &error)]))?;
@@ -1670,9 +1679,10 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
                 crate::backup::delete(&backup).map_err(|error| trf("backups.delete_failed", &[("error", &error)]))?;
                 return accepted;
             }
-            crate::backup::restore(&backup).map_err(|error| trf("backups.restore_failed", &[("error", &error)]))?;
+            crate::backup::restore(&backup, engine)
+                .map_err(|error| trf("backups.restore_failed", &[("error", &error)]))?;
             crate::say(trf("backups.restored", &[("name", &backup.name())]));
-            crate::update::restart()
+            crate::update::restart_after_restore()
         }
         ("log", "open_folder") => Ok(super::log::open_folder()),
         ("backups", "open_folder") => open_folder(&crate::backup::root()),
@@ -1788,6 +1798,37 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn community_dates_sort_by_instant_across_offsets() {
+        use crate::engine::community::UserRow;
+        let mut users = vec![
+            UserRow {
+                id: "early".into(),
+                first_message: "2026-11-01T01:30:00-04:00".into(),
+                last_active: "2026-11-01T01:30:00-04:00".into(),
+                ..Default::default()
+            },
+            UserRow {
+                id: "late".into(),
+                first_message: "2026-11-01T01:15:00-05:00".into(),
+                last_active: "2026-11-01T01:15:00-05:00".into(),
+                ..Default::default()
+            },
+        ];
+        for column in ["first", "last"] {
+            sort_community_users(&mut users, column, false);
+            assert_eq!(
+                users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
+                ["early", "late"]
+            );
+            sort_community_users(&mut users, column, true);
+            assert_eq!(
+                users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
+                ["late", "early"]
+            );
+        }
+    }
 
     #[test]
     fn the_default_queue_cannot_be_edited_or_deleted_and_pause_all_follows_state() {

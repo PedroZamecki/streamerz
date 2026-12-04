@@ -474,16 +474,9 @@ impl ChatLimits {
     pub fn clamped(self) -> Self {
         Self {
             save_history: self.save_history,
-            per_platform: if self.save_history {
-                self.per_platform.clamp(Self::LEAST, Self::MOST)
-            } else {
-                0
-            },
-            total: if self.save_history {
-                self.total.clamp(Self::LEAST, Self::MOST)
-            } else {
-                0
-            },
+            // Kept while history is off (nothing is stored then), so turning it on again keeps them.
+            per_platform: self.per_platform.clamp(Self::LEAST, Self::MOST),
+            total: self.total.clamp(Self::LEAST, Self::MOST),
             lifetime: self.lifetime.min(30 * 24 * 3600),
             fade_in: self.fade_in.min(3000),
             fade_out: self.fade_out.min(10_000),
@@ -928,12 +921,50 @@ fn windows_config_path_display_omits_extended_prefix() {
     assert_eq!(display_path_text(r"\\?\UNC\server\share", true), r"\\server\share");
 }
 
+/// Held while settings are written: the window and the engine both save, one at a time. It lists the
+/// files that failed to load, which are copied aside before anything is written over them.
+static SAVING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Only the owner can read settings and their copies: they may hold logins (see secrets.rs).
+fn private_file() -> Option<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        Some(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Copies settings that failed to load to `.damaged` (else `.damaged-1`, ...), never over a different
+/// copy. A file that is gone has nothing to keep.
+fn keep_damaged(path: &Path) -> std::io::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for n in 0..1000 {
+        let copy = match n {
+            0 => with(path, ".damaged"),
+            n => with(path, &format!(".damaged-{n}")),
+        };
+        match std::fs::read(&copy) {
+            Ok(kept) if kept == bytes => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return fileio::replace(&copy, private_file(), |f| f.write_all(&bytes));
+            }
+            _ => {}
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 /// `save_to`, from the config already as JSON (sealing its secrets happens here).
 fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
     let _dev_guard = dev_write_guard()?;
-    // The window and the engine both save: one at a time.
-    static SAVING: Mutex<()> = Mutex::new(());
-    let _one = SAVING.lock();
+    let mut failed = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     // Development cleanup removes the directory while shutdown saves may still be queued.
     // Never recreate it from a background save.
     if DEV_DIR.get().is_none() {
@@ -942,20 +973,25 @@ fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
         }
     }
     secrets::seal(&mut v);
-    match std::fs::copy(path, with(path, ".bak")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    let damaged = failed.iter().position(|p| p == path);
+    if damaged.is_some() {
+        // Its bytes are kept first, and the .bak stays: it is the last good version.
+        keep_damaged(path)?;
+    } else {
+        match std::fs::copy(path, with(path, ".bak")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
-    // Only the owner can read it: it may hold logins (see secrets.rs).
-    #[cfg(unix)]
-    let private = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-    #[cfg(not(unix))]
-    let private = None;
-    fileio::replace(path, private, |f| {
+    fileio::replace(path, private_file(), |f| {
         let mut w = std::io::BufWriter::new(f);
         serde_json::to_writer_pretty(&mut w, &v)?;
         w.flush()
-    })
+    })?;
+    if let Some(i) = damaged {
+        failed.swap_remove(i);
+    }
+    Ok(())
 }
 
 fn save(c: &Config) -> std::io::Result<()> {
@@ -1037,7 +1073,8 @@ struct CorruptedConfig {
 }
 
 /// The config, else its `.bak`, else the defaults. Written back, so new settings show up in the
-/// file; an invalid or unreadable file is left alone and reported as a `StreamerzError`.
+/// file; an invalid or unreadable file is left alone, copied aside by the next save, and reported as a
+/// `StreamerzError`.
 fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     enum ReadConfigError {
         Io(std::io::Error),
@@ -1050,6 +1087,10 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
         serde_json::from_value::<Config>(value).map_err(ReadConfigError::Parse)
     };
     let recover = |detail: String| -> (Config, Option<CorruptedConfig>) {
+        SAVING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
         let report = |recovered_backup| CorruptedConfig {
             path: display_config_path(path),
             detail: detail.clone(),
@@ -1799,6 +1840,90 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
         crate::error::clear_all_active_for_test();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn damaged_dir(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("streamerz-{name}-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("streamerz.json");
+        (dir, path)
+    }
+
+    #[test]
+    fn saves_after_recovery_keep_the_damaged_file_and_the_good_bak() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = damaged_dir("damaged-bak");
+        let good = br#"{"dark":false,"future":"good"}"#;
+        std::fs::write(&path, "{broken").unwrap();
+        std::fs::write(with(&path, ".bak"), good).unwrap();
+        // An older copy is never written over.
+        std::fs::write(with(&path, ".damaged"), "older").unwrap();
+        let (mut config, report) = load_from_with_report(&path);
+        assert!(report.unwrap().recovered_backup);
+
+        save_to(&path, &config).unwrap();
+        assert_eq!(std::fs::read(with(&path, ".damaged")).unwrap(), b"older");
+        assert_eq!(std::fs::read(with(&path, ".damaged-1")).unwrap(), b"{broken");
+        assert_eq!(std::fs::read(with(&path, ".bak")).unwrap(), good);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let copy = std::fs::metadata(with(&path, ".damaged-1")).unwrap();
+            assert_eq!(copy.permissions().mode() & 0o777, 0o600);
+        }
+
+        // From then on saves are ordinary ones: the .bak is the previous version again.
+        let first = std::fs::read(&path).unwrap();
+        config.dark = true;
+        save_to(&path, &config).unwrap();
+        assert_eq!(std::fs::read(with(&path, ".bak")).unwrap(), first);
+        assert_ne!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(std::fs::read(with(&path, ".damaged-1")).unwrap(), b"{broken");
+        assert!(!with(&path, ".damaged-2").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saves_after_invalid_utf8_without_a_bak_keep_its_bytes() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = damaged_dir("damaged-utf8");
+        std::fs::write(&path, b"\xff\xfe\xfd").unwrap();
+        let (config, report) = load_from_with_report(&path);
+        assert!(!report.unwrap().recovered_backup);
+
+        save_to(&path, &config).unwrap();
+        assert_eq!(std::fs::read(with(&path, ".damaged")).unwrap(), b"\xff\xfe\xfd");
+        assert!(!with(&path, ".bak").exists());
+
+        let first = std::fs::read(&path).unwrap();
+        save_to(&path, &config).unwrap();
+        assert_eq!(std::fs::read(with(&path, ".bak")).unwrap(), first);
+        assert_eq!(std::fs::read(with(&path, ".damaged")).unwrap(), b"\xff\xfe\xfd");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_written_while_the_damaged_file_cannot_be_copied() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = damaged_dir("damaged-unreadable");
+        let good = br#"{"dark":false}"#;
+        // A folder in the file's place can't be read.
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(with(&path, ".bak"), good).unwrap();
+        let (config, report) = load_from_with_report(&path);
+        assert!(report.unwrap().recovered_backup);
+        for _ in 0..2 {
+            assert!(save_to(&path, &config).is_err());
+            assert_eq!(std::fs::read(with(&path, ".bak")).unwrap(), good);
+        }
+        // Readable again: the next save keeps it and goes through.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "{broken").unwrap();
+        save_to(&path, &config).unwrap();
+        assert_eq!(std::fs::read(with(&path, ".damaged")).unwrap(), b"{broken");
+        assert_eq!(std::fs::read(with(&path, ".bak")).unwrap(), good);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

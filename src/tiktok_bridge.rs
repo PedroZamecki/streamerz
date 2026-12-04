@@ -23,7 +23,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.4.1";
+pub const EXTENSION_VERSION: &str = "1.4.2";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -576,7 +576,7 @@ pub fn status(e: &Engine) -> Value {
         "setUp": set_up(&e.config()),
         "connected": b.is_connected(),
         "socketConnected": b.is_connected(),
-        "loggedIn": if !b.is_connected() { None } else if b.login_required() { Some(false) } else if b.ready() { Some(!b.user().is_empty()) } else { None },
+        "loggedIn": b.logged_in(),
         "wsUrl": server_url(&e.config()),
         "protocol": {"minimum": MIN_PROTOCOL, "maximum": PROTOCOL},
         "user": b.user(),
@@ -691,6 +691,18 @@ impl Bridge {
     pub fn login_required(&self) -> bool {
         self.login_required.get()
     }
+    /// Whether the connected browser extension has a logged-in TikTok user (`None` until known).
+    pub fn logged_in(&self) -> Option<bool> {
+        if !self.is_connected() {
+            None
+        } else if self.login_required() {
+            Some(false)
+        } else if self.ready() {
+            Some(!self.user().is_empty())
+        } else {
+            None
+        }
+    }
     pub fn error(&self) -> String {
         self.error.borrow().clone()
     }
@@ -701,6 +713,25 @@ impl Bridge {
     pub(crate) fn test_account(&self, user: &str, uid: &str) {
         *self.user.borrow_mut() = user.into();
         *self.uid.borrow_mut() = uid.into();
+    }
+    #[cfg(test)]
+    pub(crate) fn test_state(&self, connected: bool, ready: bool, login_required: bool, user: &str) {
+        if connected {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let serial = self.serial.get() + 1;
+            self.serial.set(serial);
+            *self.link.borrow_mut() = Some(Link {
+                tx,
+                pending: HashMap::new(),
+                next: 0,
+                serial,
+            });
+        } else {
+            self.link.borrow_mut().take();
+        }
+        self.ready.set(ready);
+        self.login_required.set(login_required);
+        *self.user.borrow_mut() = user.into();
     }
 
     /// Browser cookies stay in memory and are requested only when the reader connects.
@@ -1058,29 +1089,36 @@ fn warm(e: &Rc<Engine>, serial: u64) {
             Ok(v) => {
                 *b.user.borrow_mut() = v["data"]["username"].as_str().unwrap_or_default().to_string();
                 *b.uid.borrow_mut() = v["data"]["user_id_str"].as_str().unwrap_or_default().to_string();
-                *b.avatar.borrow_mut() = v["data"]["avatar_url"]
-                    .as_str()
-                    .filter(|u| u.starts_with("https://"))
-                    .unwrap_or_default()
-                    .to_string();
+                *b.avatar.borrow_mut() = crate::webcast::json_avatar_url(
+                    &v["data"],
+                    &["avatar_url", "avatar_thumb", "avatar_medium", "avatar_larger"],
+                )
+                .unwrap_or_default();
                 let user = b.user();
                 if user.is_empty() {
                     b.uid.borrow_mut().clear();
                     b.login_required.set(true);
                 }
-                // Passport sometimes omits the avatar. Reuse signed search once, not an idle poll.
+                // Passport sometimes omits the avatar. Reuse signed search, then public profile once.
                 if b.avatar().is_empty() && !user.is_empty() {
-                    let picture = search(&e, &user)
+                    let mut picture = search(&e, &user)
                         .await
                         .ok()
                         .and_then(|found| found.into_iter().find(|p| p.handle.eq_ignore_ascii_case(&user)))
                         .map(|p| p.picture)
-                        .filter(|url| url.starts_with("https://"))
+                        .filter(|url| crate::webcast::pick_image_url([url.as_str()]).is_some())
                         .unwrap_or_default();
+                    if picture.is_empty() {
+                        picture = crate::webcast::public_profile(&user).await.0.unwrap_or_default();
+                    }
                     if b.serial.get() != serial || !b.is_connected() {
                         return;
                     }
                     *b.avatar.borrow_mut() = picture;
+                }
+                let avatar = b.avatar();
+                if !user.is_empty() && !avatar.is_empty() {
+                    crate::core::accounts::remember_channel_profile("tiktok", &user, Some(&avatar), Some(&user));
                 }
                 b.error.borrow_mut().clear();
                 b.ready.set(true);

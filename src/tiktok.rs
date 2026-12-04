@@ -216,6 +216,11 @@ impl TikTokHandle {
     pub fn current_status(&self) -> TikTokStatus {
         self.state.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_status(&self, s: TikTokStatus) {
+        self.state.set(s);
+    }
 }
 
 pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> TikTokHandle {
@@ -287,6 +292,7 @@ impl Runner {
     fn connect(&mut self) {
         gifts::invalidate();
         self.shared.connected.store(false, Ordering::Relaxed);
+        self.engine.set_chat_viewers("tiktok", None);
         if let Ok(mut room) = self.shared.room_id.lock() {
             *room = None;
         }
@@ -727,10 +733,12 @@ fn tiktok_chat_line(channel: &str, d: &Value) -> Option<Line> {
 
 fn disconnected(engine: &Rc<Engine>, channel: &str) {
     gifts::invalidate();
+    engine.set_chat_viewers("tiktok", None);
     engine.chat_unpinned("tiktok", "");
     STREAM.with_borrow_mut(|s| {
         s.paused = false;
         s.pin_id.clear();
+        s.viewers = 0;
     });
     let mut args = Obj::new();
     args.insert("channel".into(), clean_tiktok_channel(channel).into());
@@ -1067,6 +1075,26 @@ pub mod tests {
             assert!(!shared.connected.load(Ordering::Relaxed));
             assert!(shared.room_id.lock().unwrap().is_none());
             runner.read_task.take().unwrap().abort();
+        });
+    }
+
+    #[test]
+    fn disconnect_publishes_the_missing_viewer_count() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine.simulate_chat_connection("tiktok", Some(true));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let subs = std::collections::HashMap::from([("Overlay".into(), ["viewers".into()].into())]);
+            engine.listen(1, &subs, &tx);
+            handle_tiktok_event(&engine, "host", "roomUser", &json!({"viewerCount": 42}));
+            let count: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(count["data"]["tiktok"], 42);
+            disconnected(&engine, "host");
+            let cleared: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(cleared["data"]["tiktok"], Value::Null);
+            assert_eq!(cleared["data"]["total"], 0);
         });
     }
 

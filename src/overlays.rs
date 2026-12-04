@@ -126,11 +126,19 @@ pub fn call(e: &Rc<Engine>, body: &[u8]) -> (u16, Value) {
             if platform != "all" && !crate::engine::chatlog::PLATFORMS.contains(&platform) {
                 return Err(format!("unknown platform '{platform}'"));
             }
-            if platform != "all" && !e.chat_connected(platform) && !e.dev() {
-                return Err(format!("{platform} is not connected"));
+            if platform != "all" && !e.dev() {
+                if !e.chat_connected(platform) {
+                    return Err(format!("{platform} is not connected"));
+                }
+                if !crate::engine::chatlog::can_send(&c, platform) {
+                    return Err(format!("{platform} is read only"));
+                }
             }
             drop(c);
             let sent = e.send_chat(platform, message, req["bot"].as_bool().unwrap_or(false));
+            if sent.is_empty() {
+                return Err("no platform could send the message".into());
+            }
             Ok(json!({"platforms": sent}))
         })),
         "set" => done(allowed(&c, group, "values.write").and_then(|_| {
@@ -167,7 +175,9 @@ pub fn call(e: &Rc<Engine>, body: &[u8]) -> (u16, Value) {
                 return no(400, "a topic's name is 1 to 100 characters");
             }
             drop(c);
-            e.overlay_publish(topic, req.get("value").cloned().unwrap_or(Value::Null));
+            if !e.overlay_publish(topic, req.get("value").cloned().unwrap_or(Value::Null)) {
+                return no(409, "too many overlay topics");
+            }
             done(Ok(json!({})))
         }
         "chat" => {
@@ -455,8 +465,41 @@ fn saved(change: &crate::fswatch::Change) -> bool {
         Change::WriteClosed(_) => return false,
         Change::Created(p) | Change::Modified(p) | Change::Deleted(p) | Change::Renamed(_, p) => p,
     };
-    let name = crate::fswatch::name_of(path);
+    counts_as_saved(&crate::fswatch::name_of(path))
+}
+
+/// Whether a file of that name is one of the overlay's, not an editor's scratch file.
+fn counts_as_saved(name: &str) -> bool {
     !(name.starts_with('.') || name.ends_with('~') || name.ends_with(".tmp") || !name.contains('.'))
+}
+
+/// Whether a file of the group's folder was saved after `served` (ms since 1970, the clock of this
+/// computer): a page served before it missed the word to load again while it was not connected. A
+/// time still to come (a clock put back) counts for nothing, or the page would load again forever.
+fn saved_since(c: &Config, group: &str, served: u64) -> bool {
+    fn newer(dir: &std::path::Path, served: u64, now: u64, depth: u8) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    depth > 0 && !name.starts_with('.') && newer(&entry.path(), served, now, depth - 1)
+                }
+                Ok(_) if counts_as_saved(&name) => entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok())
+                    .is_some_and(|at| at > served && at <= now),
+                _ => false,
+            }
+        })
+    }
+    groups::folder(c, group).is_some_and(|dir| newer(&dir, served, now_ms(), 8))
 }
 
 /// While a page of the group is open, its folder is watched (by the system, no timer): a file saved
@@ -673,7 +716,8 @@ pub fn settings_with(c: &Config, group: &str, draft: &serde_json::Map<String, Va
         values.insert(name.clone(), value.clone());
     }
     let address = |file: &str| {
-        (!file.is_empty() && !file.starts_with("https://") && !file.starts_with("http://")).then(|| url(c, group, file))
+        (!file.is_empty() && !file.starts_with("https://") && !file.starts_with("http://"))
+            .then(|| url_at("", group, file))
     };
     for d in groups::meta(c, group).variables {
         match d.kind {
@@ -724,7 +768,7 @@ const SPEECH_KEPT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Keeps a speech for the overlay pages to load; its address. The first one kept starts a task that
 /// drops each when its time is up and ends with the last, so no speech stays in memory for good.
-pub fn keep_speech(c: &Config, wav: Vec<u8>) -> String {
+pub fn keep_speech(_c: &Config, wav: Vec<u8>) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let first = SPEECHES.with_borrow_mut(|all| {
@@ -740,7 +784,7 @@ pub fn keep_speech(c: &Config, wav: Vec<u8>) -> String {
             }
         });
     }
-    format!("{}/overlays/-/speech/{id}", base(c))
+    format!("/overlays/-/speech/{id}")
 }
 
 /// Drops the speeches older than `SPEECH_KEPT` at `now`; how many are left.
@@ -780,9 +824,14 @@ pub fn page(html: &str, settings: &Value, group: &str, server: &str, token: &str
 
 /// The same, with the overlay's live controls as they are now (`streamerz.control`).
 pub fn page_with(html: &str, settings: &Value, controls: &Value, group: &str, server: &str, token: &str) -> String {
-    let config = json!({"server": server, "settings": settings, "controls": controls, "group": group, "token": token})
-        .to_string()
-        .replace("</", "<\\/");
+    let mut config =
+        json!({"server": server, "settings": settings, "controls": controls, "group": group, "token": token});
+    // When Streamerz served it: a page that connects again after a file was saved loads again
+    // (`served=` in its feed's address). A copy saved to disk has none, as it can't be served anew.
+    if server.is_empty() {
+        config["served"] = json!(now_ms());
+    }
+    let config = config.to_string().replace("</", "<\\/");
     let script = format!("<script>{}</script>", CLIENT.replace("__STREAMERZ__", &config));
     let (before, after) = html.split_at(head_end(html));
     format!("{before}{script}{after}")
@@ -1227,31 +1276,60 @@ pub async fn respond_disk(
     tcp.shutdown().await
 }
 
-/// The subscriptions a page asks for: `topics=a,b` and `events=Source.Type,Source.*`.
+/// A page sends one `topic` or `event` per value. Older pages send comma-separated lists.
 pub fn subscriptions(query: &str) -> Subs {
     let mut subs = Subs::new();
+    let group = query_value(query, "group");
+    let legacy_settings = group.contains(',').then(|| format!("Settings.{group}"));
     for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else { continue };
-        let v = crate::commands::url_decode(v);
-        for item in v.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-            match k {
-                "topics" => {
-                    subs.entry("Overlay".into()).or_default().insert(item.into());
-                }
-                "events" => {
-                    let (source, kind) = item.split_once('.').unwrap_or((item, "*"));
-                    subs.entry(source.into()).or_default().insert(kind.into());
-                }
-                _ => {}
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if !matches!(key, "topic" | "event" | "topics" | "events") {
+            continue;
+        }
+        let value = crate::commands::url_decode(value);
+        let mut insert = |item: &str| {
+            if item.is_empty() {
+                return;
             }
+            let (source, kind) = match key {
+                "topic" | "topics" => ("Overlay", item),
+                _ => item.split_once('.').unwrap_or((item, "*")),
+            };
+            let (source, kind) = match (source, kind) {
+                ("ObsStudio", kind) => ("Obs", kind),
+                ("StreamerbotRemote", kind) => ("StreamerBotRemote", kind),
+                ("Inputs", "KeyPress") => ("Inputs", "InputKeyPress"),
+                ("Inputs", "MouseClick") => ("Inputs", "InputMouseClick"),
+                ("Twitch", "FirstWords") => ("Twitch", "FirstWord"),
+                ("Misc", "ClipboardChanged") => ("System", "ClipboardChanged"),
+                ("Webhook", "CustomWebhook") => ("StreamerBot", "CustomWebook"),
+                pair => pair,
+            };
+            subs.entry(source.into()).or_default().insert(kind.into());
+        };
+        if matches!(key, "topic" | "event") {
+            insert(&value);
+            continue;
+        }
+        let mut list = value.as_str();
+        // Older bundled clients appended Settings last, before encoding the list.
+        if let Some(settings) = legacy_settings.as_deref().filter(|_| key == "events") {
+            if let Some(rest) = list.strip_suffix(settings) {
+                if rest.is_empty() || rest.ends_with(',') {
+                    insert(settings);
+                    list = rest;
+                }
+            }
+        }
+        for item in list.split(',').map(str::trim) {
+            insert(item);
         }
     }
     subs
 }
 
-/// The subscriptions left after taking away what the page's group may not read: the chat and the
-/// alerts need the group's permission and the page's token (`group=` and `token=`), and a page
-/// follows the settings of its own group only. Topics stay open to every page.
 /// The group whose page asks, when the query carries its name and token (`group=` and `token=`).
 fn caller(c: &Config, query: &str) -> Option<String> {
     let group = query_value(query, "group");
@@ -1277,6 +1355,7 @@ fn page_file(query: &str, group: &str) -> String {
     }
 }
 
+/// Applies the group's permissions to chat and alerts, and scopes settings to the caller.
 pub fn permitted(c: &Config, mut subs: Subs, query: &str) -> Subs {
     let caller = caller(c, query);
     let known = caller.is_some();
@@ -1284,18 +1363,19 @@ pub fn permitted(c: &Config, mut subs: Subs, query: &str) -> Subs {
     let may = |p: &str| known && allowed(c, &group, p).is_ok();
     if let Some(chat) = subs.get_mut("Chat") {
         let (lines, alerts) = (may("chat.read"), may("alerts.read"));
+        let wildcard = chat.remove("*");
+        for (kind, permitted) in [("Line", lines), ("Removed", lines), ("Alert", alerts)] {
+            if wildcard && permitted {
+                chat.insert(kind.into());
+            }
+        }
         chat.retain(|k| match k.as_str() {
             "Line" | "Removed" => lines,
             "Alert" => alerts,
             _ => false,
         });
     }
-    // The page's own settings by the group's whole name: one with a comma in it came apart where the
-    // list of events is split on commas.
-    let own = format!(",Settings.{group},");
-    if known && format!(",{},", query_value(query, "events")).contains(&own) {
-        subs.insert("Settings".into(), std::iter::once(group.clone()).collect());
-    } else if let Some(settings) = subs.get_mut("Settings") {
+    if let Some(settings) = subs.get_mut("Settings") {
         settings.retain(|g| known && *g == group);
     }
     subs.retain(|_, kinds| !kinds.is_empty());
@@ -1349,17 +1429,46 @@ fn feed<'a>(e: &'a Rc<Engine>, query: &str) -> Feed<'a> {
     } else {
         wanted.into_iter().collect()
     };
-    let first = topics
-        .into_iter()
-        .filter_map(|t| {
-            let v = e.overlay_value(&t)?;
-            Some(
-                json!({"replay": true, "timeStamp": crate::engine::globals::iso_now(),
-                    "event": {"source": "Overlay", "type": t}, "data": v})
-                .to_string(),
-            )
-        })
-        .collect();
+    let replay = |source: &str, kind: &str, data: Value| {
+        json!({"replay": true, "timeStamp": crate::engine::globals::iso_now(),
+            "event": {"source": source, "type": kind}, "data": data})
+        .to_string()
+    };
+    let mut first: Vec<String> = Vec::new();
+    if let Some(Open(group, _)) = &open {
+        let c = e.config();
+        let served = query_value(query, "served").parse::<u64>().ok();
+        let wants = |source: &str| subs.get(source).is_some_and(|g| g.contains(group));
+        if served.is_some_and(|served| wants("Reload") && saved_since(&c, group, served)) {
+            // A file was saved while it was away: it loads again, and what follows would be lost.
+            first.push(replay("Reload", group, json!({})));
+        } else {
+            // What changed while it was away (Streamerz restarted, the network dropped) reaches it as
+            // it is now: its settings and the values of its live controls. A button is only pressed,
+            // never kept, so none is pressed again.
+            if wants("Draft") {
+                first.push(replay(
+                    "Draft",
+                    group,
+                    settings_with(&c, group, &e.overlay_draft(group)),
+                ));
+            } else if wants("Settings") {
+                first.push(replay("Settings", group, settings(&c, group)));
+            }
+            if wants("Control") {
+                for (control, value) in groups::controls(&c, group) {
+                    if control.kind != "button" {
+                        first.push(replay("Control", group, json!({"name": control.name, "value": value})));
+                    }
+                }
+            }
+        }
+    }
+    first.extend(
+        topics
+            .into_iter()
+            .filter_map(|t| Some(replay("Overlay", &t, e.overlay_value(&t)?))),
+    );
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
     e.listen(id, &subs, &tx);
@@ -1921,6 +2030,147 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_connects_again_gets_the_settings_and_controls_it_missed_or_loads_again() {
+        use crate::engine::tests::{engine, run};
+        use base64::Engine as _;
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            e.change(|c| {
+                groups::create(c, "Comeback");
+                let meta = groups::Meta {
+                    description: "d".into(),
+                    variables: vec![groups::Def {
+                        name: "current".into(),
+                        label: "Count now".into(),
+                        kind: groups::Kind::Number,
+                        default: json!(0),
+                        ..Default::default()
+                    }],
+                    files: vec![groups::File {
+                        name: "index.html".into(),
+                        content: base64::engine::general_purpose::STANDARD.encode("<p>goal</p>"),
+                        ..Default::default()
+                    }],
+                    template: groups::Template {
+                        controls: vec![
+                            groups::Control {
+                                name: "show".into(),
+                                kind: "toggle".into(),
+                                default: json!(true),
+                                ..Default::default()
+                            },
+                            groups::Control {
+                                name: "pop".into(),
+                                kind: "button".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                groups::set_meta(c, "Comeback", meta).unwrap();
+            });
+            // The page as Streamerz serves it carries when that was.
+            let served = match file(&e.config(), "/overlays/Comeback/index.html") {
+                Served::Bytes(_, _, body) => String::from_utf8(body).unwrap(),
+                Served::Disk(..) => String::new(),
+            };
+            let stamp: u64 = served
+                .split("\"served\":")
+                .nth(1)
+                .unwrap()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                !page("<p>x</p>", &json!({}), "Comeback", "http://h:1", "").contains("\"served\":"),
+                "a copy has none"
+            );
+            let who = format!(
+                "events=Settings.Comeback&group=Comeback&token={}",
+                token(&e.config(), "Comeback")
+            );
+            let q = format!("{who}&served={stamp}");
+            let first = |q: &str| -> Vec<Value> {
+                let page = feed(&e, q);
+                page.first.iter().map(|m| serde_json::from_str(m).unwrap()).collect()
+            };
+            let source = |m: &Value| m["event"]["source"].as_str().unwrap_or_default().to_string();
+
+            // Connected: what it has now, never the button.
+            let now = first(&q);
+            assert_eq!(
+                now.iter().map(source).collect::<Vec<_>>(),
+                ["Settings", "Control"],
+                "{now:?}"
+            );
+            assert_eq!(
+                (&now[0]["data"]["current"], &now[0]["replay"]),
+                (&json!(0), &json!(true))
+            );
+            assert_eq!(
+                now[1]["data"],
+                json!({"name": "show", "value": true}),
+                "no old value: not a change"
+            );
+
+            // Away: the count is set again and the overlay hidden. Coming back, it has both.
+            e.overlay_control_set("Comeback", "show", &json!(false), "window", true)
+                .unwrap();
+            e.overlay_control_set("Comeback", "pop", &Value::Null, "window", true)
+                .unwrap();
+            e.change(|c| {
+                let mut v = groups::values(c, "Comeback");
+                v.insert("current".into(), json!(7));
+                groups::set_values(c, "Comeback", v).unwrap();
+            });
+            let back = first(&q);
+            assert_eq!(
+                back.iter().map(source).collect::<Vec<_>>(),
+                ["Settings", "Control"],
+                "{back:?}"
+            );
+            assert_eq!(back[0]["data"]["current"], 7);
+            assert_eq!(back[1]["data"], json!({"name": "show", "value": false}));
+            // A preview page gets the draft over them, not the saved settings.
+            let mut draft = serde_json::Map::new();
+            draft.insert("current".into(), json!(9));
+            e.overlay_draft_set("Comeback", &draft).unwrap();
+            let preview = first(&format!("{q}&preview=1"));
+            assert_eq!(
+                (source(&preview[0]), &preview[0]["data"]["current"]),
+                ("Draft".into(), &json!(9))
+            );
+            e.overlay_draft_revert("Comeback", None);
+
+            // A file saved while it was away: it loads again, and that is all it gets.
+            let path = groups::file_path(&e.config(), "Comeback", "index.html").unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            std::fs::write(&path, "<p>goal 2</p>").unwrap();
+            let reload = first(&q);
+            assert_eq!(reload.iter().map(source).collect::<Vec<_>>(), ["Reload"], "{reload:?}");
+            // Served after it, with no stamp (an older page) or with a file dated in the future: no reload.
+            assert_eq!(first(&format!("{who}&served={}", now_ms())).len(), 2);
+            assert_eq!(first(&who).len(), 2);
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(later)
+                .unwrap();
+            assert_eq!(first(&q).len(), 2, "a clock put back doesn't reload forever");
+            e.change(|c| {
+                groups::set_meta(c, "Comeback", groups::Meta::default()).unwrap();
+            });
+        });
+    }
+
+    #[test]
     fn the_guide_tells_of_everything_a_page_can_use() {
         let guide = crate::docs::guide("OVERLAYS").expect("docs/OVERLAYS.md is a guide");
         // Every call of `window.streamerz`: the names at the top of the object in the page script.
@@ -2163,7 +2413,210 @@ mod tests {
     }
 
     #[test]
-    fn a_group_with_a_comma_in_its_name_hears_its_own_settings() {
+    fn overlay_calls_report_full_topics_and_chat_destinations() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let group = "Overlay Call Limits";
+            e.change(|c| {
+                groups::create(c, group);
+                groups::set_meta(
+                    c,
+                    group,
+                    groups::Meta {
+                        permissions: vec!["chat.send".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            });
+            let token = token(&e.config(), group);
+            let ask = |mut req: Value| {
+                req["group"] = group.into();
+                req["token"] = token.clone().into();
+                call(&e, req.to_string().as_bytes())
+            };
+            assert_eq!(
+                ask(json!({"op": "say", "text": "hi", "platform": "all"})).1["ok"],
+                false
+            );
+            e.dev_mode();
+            let (status, response) = ask(json!({"op": "say", "text": "hi", "platform": "tiktok"}));
+            assert_eq!(status, 200, "{response}");
+            assert_eq!(response["platforms"], json!(["tiktok"]));
+            assert_eq!(e.dev_take().unwrap()[0]["platform"], "tiktok");
+            assert_eq!(
+                ask(json!({"op": "say", "text": "x".repeat(151), "platform": "tiktok"})).1["ok"],
+                false
+            );
+            for i in 0..64 {
+                assert!(e.overlay_publish(&format!("topic{i}"), json!(i)));
+            }
+            let (status, response) = ask(json!({"op": "publish", "topic": "overflow", "value": 1}));
+            assert_eq!(status, 409);
+            assert_eq!(response["ok"], false);
+            assert_eq!(ask(json!({"op": "publish", "topic": "topic0", "value": 1})).0, 200);
+            e.change(|c| groups::set_meta(c, group, groups::Meta::default()).unwrap());
+        });
+    }
+
+    #[test]
+    fn overlay_assets_use_the_page_origin_and_encoded_paths() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let group = "LAN Overlay";
+            e.change(|c| {
+                c.http.address = "0.0.0.0".into();
+                groups::create(c, group);
+                groups::set_meta(
+                    c,
+                    group,
+                    groups::Meta {
+                        variables: vec![
+                            groups::Def {
+                                name: "picture".into(),
+                                label: "Picture".into(),
+                                kind: groups::Kind::File,
+                                default: json!("img/a b.png"),
+                                ..Default::default()
+                            },
+                            groups::Def {
+                                name: "sound".into(),
+                                label: "Sound".into(),
+                                kind: groups::Kind::Sound,
+                                default: json!({"file": "ping.ogg", "volume": 50}),
+                                ..Default::default()
+                            },
+                        ],
+                        files: vec![groups::File {
+                            name: "ping.ogg".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            });
+            let config = e.config();
+            let values = settings(&config, group);
+            assert_eq!(values["picture"], "/overlays/LAN%20Overlay/img/a%20b.png");
+            assert_eq!(
+                values["sound"],
+                json!({"file": "/overlays/LAN%20Overlay/ping.ogg", "volume": 0.5})
+            );
+            let draft = serde_json::Map::from_iter([("picture".into(), json!("https://example.com/picture.png"))]);
+            assert_eq!(
+                settings_with(&config, group, &draft)["picture"],
+                "https://example.com/picture.png"
+            );
+            let speech = keep_speech(&config, b"RIFFtest".to_vec());
+            assert!(speech.starts_with("/overlays/-/speech/"));
+            assert!(matches!(file(&config, &speech), Served::Bytes(200, "audio/wav", _)));
+            drop(config);
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.listen(1, &Subs::from([("Sound".into(), [group.into()].into())]), &tx);
+            e.overlay_sound(group, "ping.ogg", "ping", 0.5).unwrap();
+            let sound: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(sound["data"]["url"], "/overlays/LAN%20Overlay/ping.ogg");
+            e.change(|c| groups::set_meta(c, group, groups::Meta::default()).unwrap());
+        });
+    }
+
+    #[test]
+    fn legacy_overlay_subscriptions_use_current_events() {
+        let subs = subscriptions("events=ObsStudio.SceneChanged,Inputs.KeyPress,Inputs.MouseClick,Twitch.FirstWords,StreamerbotRemote.InstanceSignal,Misc.ClipboardChanged,Webhook.CustomWebhook");
+        for (source, kind) in [
+            ("Obs", "SceneChanged"),
+            ("Inputs", "InputKeyPress"),
+            ("Inputs", "InputMouseClick"),
+            ("Twitch", "FirstWord"),
+            ("StreamerBotRemote", "InstanceSignal"),
+            ("System", "ClipboardChanged"),
+            ("StreamerBot", "CustomWebook"),
+        ] {
+            assert!(subs.get(source).is_some_and(|kinds| kinds.contains(kind)));
+        }
+    }
+
+    #[test]
+    fn audited_wire_events_match_get_events() {
+        let events: Value = serde_json::from_str(include_str!("events.json")).unwrap();
+        let emit = regex_lite::Regex::new(r#"\.emit\(\s*"([^"]+)",\s*"([^"]+)""#).unwrap();
+        let audited = |source: &str, kind: &str| {
+            matches!(
+                source,
+                "Obs"
+                    | "ObsStudio"
+                    | "Inputs"
+                    | "System"
+                    | "StreamerBot"
+                    | "Webhook"
+                    | "StreamerBotRemote"
+                    | "StreamerbotRemote"
+            ) || matches!(
+                (source, kind),
+                ("Twitch", "FirstWord" | "FirstWords") | ("Misc", "ClipboardChanged")
+            )
+        };
+        let mut missing = Vec::new();
+        for source_code in [
+            include_str!("obs.rs"),
+            include_str!("hotkeys.rs"),
+            include_str!("engine/rest.rs"),
+            include_str!("twitch.rs"),
+            include_str!("engine.rs"),
+        ] {
+            for pair in emit
+                .captures_iter(source_code)
+                .filter(|pair| audited(&pair[1], &pair[2]))
+            {
+                if !events[&pair[1]]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == &pair[2]))
+                {
+                    missing.push(format!("{}.{}", &pair[1], &pair[2]));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "Missing from GetEvents: {}", missing.join(", "));
+    }
+
+    #[test]
+    fn chat_event_wildcards_keep_only_the_permitted_events() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = Config::default();
+        let group = "Chat Wildcards";
+        groups::create(&mut c, group);
+        let who = format!("group={}&token={}&event=Chat.*", uri_component(group), token(&c, group));
+        for (permissions, expected) in [
+            (vec![], vec![]),
+            (vec!["chat.read"], vec!["Line", "Removed"]),
+            (vec!["alerts.read"], vec!["Alert"]),
+            (vec!["chat.read", "alerts.read"], vec!["Alert", "Line", "Removed"]),
+        ] {
+            groups::set_meta(
+                &mut c,
+                group,
+                groups::Meta {
+                    permissions: permissions.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sub = permitted(&c, subscriptions(&who), &who);
+            let mut kinds: Vec<_> = sub.get("Chat").into_iter().flatten().map(String::as_str).collect();
+            kinds.sort_unstable();
+            assert_eq!(kinds, expected);
+        }
+        let wrong = who.replace(&token(&c, group), "invalid");
+        assert!(!permitted(&c, subscriptions(&wrong), &wrong).contains_key("Chat"));
+        groups::set_meta(&mut c, group, groups::Meta::default()).unwrap();
+    }
+
+    #[test]
+    fn overlay_group_commas_stay_inside_topics_and_events() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Config::default();
         groups::create(&mut c, "Goals, subs");
@@ -2172,16 +2625,23 @@ mod tests {
             ..Default::default()
         };
         groups::set_meta(&mut c, "Goals, subs", meta).unwrap();
-        // As the page script sends it: the list joined with commas, then encoded whole.
-        let query = format!(
-            "events={}&group={}&token={}",
-            uri_component("Twitch.Follow,Settings.Goals, subs"),
+        let who = format!(
+            "group={}&token={}",
             uri_component("Goals, subs"),
             token(&c, "Goals, subs")
         );
+        let query = format!("event=Twitch.Follow&event=Settings.Goals%2C+subs&topic=Goals%2C+subs.play&{who}");
         let subs = permitted(&c, subscriptions(&query), &query);
         assert_eq!(subs["Settings"].iter().collect::<Vec<_>>(), ["Goals, subs"]);
         assert!(subs["Twitch"].contains("Follow"));
+        assert_eq!(subs["Overlay"].iter().collect::<Vec<_>>(), ["Goals, subs.play"]);
+        assert!(!subs.contains_key("subs"));
+
+        // A saved page with the old bundled client still hears its own settings.
+        let legacy = format!("events={}&{who}", uri_component("Twitch.Follow,Settings.Goals, subs"));
+        let subs = permitted(&c, subscriptions(&legacy), &legacy);
+        assert_eq!(subs["Settings"].iter().collect::<Vec<_>>(), ["Goals, subs"]);
+        assert!(!subs.contains_key("subs"));
         // Another group's settings stay closed to it.
         let other = format!(
             "events={}&group={}&token={}",

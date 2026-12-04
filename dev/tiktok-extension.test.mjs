@@ -218,6 +218,45 @@ test("activity replaces the idle timer and expiry releases the hidden context", 
   assert.equal(state.contexts.length, 0);
 });
 
+test("the idle timer waits for the requests that are running", async () => {
+  const { state, call } = worker();
+  await new Promise(resolve => setImmediate(resolve));
+  await call({ op: "page" });
+  const finish = [];
+  state.reply = () => new Promise((resolve, reject) => finish.push({ resolve, reject }));
+  const post = call({ op: "fetch", url: "https://webcast.tiktok.com/webcast/room/chat/", init: { method: "POST", body: "hi" } });
+  const read = call({ op: "page" });
+  await new Promise(resolve => setImmediate(resolve));
+  // Whatever is still armed fires now.
+  const expire = async () => {
+    for (const [id, timer] of [...state.timers]) { state.timers.delete(id); timer.callback(); }
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await expire();
+  assert.equal(state.contexts.length, 1);
+
+  finish[1].resolve({ params: {} });
+  await read;
+  await expire();
+  assert.equal(state.contexts.length, 1, "the POST still runs");
+
+  finish[0].resolve({ status: 200, body: "" });
+  assert.equal((await post).status, 200);
+  assert.deepEqual([...state.timers.values()].map(t => t.ms), [90000]);
+  await expire();
+  assert.equal(state.contexts.length, 0);
+});
+
+test("a read that fails twice still leaves its context to expire", async () => {
+  const { state, call } = worker();
+  await new Promise(resolve => setImmediate(resolve));
+  await call({ op: "page" });
+  state.reply = () => { throw new Error("no receiver"); };
+  await assert.rejects(call({ op: "page" }), /no receiver/);
+  assert.equal(state.contexts.length, 1);
+  assert.deepEqual([...state.timers.values()].map(t => t.ms), [90000]);
+});
+
 test("ping timer runs only while connected and malformed WS messages are ignored", async () => {
   const { state, context } = worker();
   await new Promise(resolve => setImmediate(resolve));
@@ -266,17 +305,13 @@ test("failed offscreen creation cleans up session rules", async () => {
   assert.deepEqual(structuredClone(state.rules.at(-1)), { removeRuleIds: [1, 2, 3, 4, 5, 6] });
 });
 
-test("Firefox bridge validates origin and settles pending requests on closeContext", async () => {
+// Firefox's background page: TikTok runs in an iframe of it, which the test answers for.
+function firefox() {
   const listeners = [];
   const posted = [];
   const timers = new Map();
   let nextTimer = 0;
   let removed = false;
-  const frameEl = {
-    style: {},
-    contentWindow: { postMessage(m, target) { posted.push({ m, target }); } },
-    remove() { removed = true; },
-  };
   const browser = {
     runtime: { id: "ff", getManifest: () => ({ version: "1.4.0" }), getURL: p => "moz-extension://ff/" + p, onStartup: { addListener() {} }, onInstalled: { addListener() {} } },
     declarativeNetRequest: { updateSessionRules: async () => {} },
@@ -289,32 +324,83 @@ test("Firefox bridge validates origin and settles pending requests on closeConte
   const win = { addEventListener(type, fn) { if (type === "message") listeners.push(fn); } };
   const ctx = vm.createContext({
     browser, window: win, location: { origin: "moz-extension://ff" },
-    document: { createElement: () => frameEl, body: { appendChild() {} } },
+    document: { body: { appendChild() {} } },
     URL, URLSearchParams, fetch: async () => ({ ok: false }),
     setTimeout(fn, ms) { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
     setInterval() { return 1; }, clearInterval() {}, WebSocket: class {}, console,
   });
   vm.runInContext(readFileSync(new URL("../assets/tiktok-extension/bridge.js", import.meta.url), "utf8"), ctx);
+  const frames = [];
+  ctx.document.createElement = () => {
+    const el = { style: {}, contentWindow: { postMessage(m, target) { posted.push({ m, target }); } }, remove() { this.removed = true; removed = true; } };
+    frames.push(el);
+    return el;
+  };
+  const say = (data, el = frames.at(-1), origin = "https://www.tiktok.com") =>
+    listeners[0]({ source: el.contentWindow, origin, data: { streamerz: true, ...data } });
+  const call = request => vm.runInContext(`handle(${JSON.stringify(request)})`, ctx);
+  const settle = () => new Promise(r => setImmediate(r));
+  return { ctx, frames, posted, timers, say, call, settle, removed: () => removed };
+}
 
-  const req = vm.runInContext('handle({ op: "page" })', ctx);
-  await new Promise(r => setImmediate(r));
+test("Firefox bridge validates origin and settles pending requests on closeContext", async () => {
+  const { ctx, frames, posted, timers, say, call, settle, removed } = firefox();
+
+  const req = call({ op: "page" });
+  await settle();
   // Wrong origin from the same contentWindow must be ignored.
-  listeners[0]({ source: frameEl.contentWindow, origin: "https://evil.example", data: { streamerz: true, ready: true } });
-  await new Promise(r => setImmediate(r));
+  say({ ready: true }, frames[0], "https://evil.example");
+  await settle();
   assert.equal(posted.length, 0);
 
   // Valid TikTok origin readies the frame and posts the request.
-  listeners[0]({ source: frameEl.contentWindow, origin: "https://www.tiktok.com", data: { streamerz: true, ready: true } });
-  await new Promise(r => setImmediate(r));
+  say({ ready: true });
+  await settle();
   assert.equal(posted.length, 1);
 
   // Closing the context while a request is in flight resolves it cleanly and clears its 30s timer.
   await vm.runInContext("closeContext()", ctx);
   const res = await req;
-  assert.equal(removed, true);
+  assert.equal(removed(), true);
   assert.equal(res.error, "Streamerz closed");
   assert.equal(timers.size, 0);
+});
+
+test("Firefox discards a frame that reports it failed to load", async () => {
+  const { frames, posted, timers, say, call, settle } = firefox();
+  const first = call({ op: "page" });
+  await settle();
+  say({ ready: true, error: "x", code: "login_required" });
+  await assert.rejects(first, error => error.message === "x" && error.code === "login_required");
+  assert.equal(frames[0].removed, true);
+  assert.equal(timers.size, 0);
+
+  const second = call({ op: "page" });
+  await settle();
+  assert.equal(frames.length, 2);
+  say({ ready: true });
+  await settle();
+  say({ id: posted.at(-1).m.id, result: { params: {} } });
+  assert.deepEqual((await second).params, {});
+});
+
+test("Firefox discards a frame that never loads", async () => {
+  const { frames, timers, call, settle } = firefox();
+  const first = call({ op: "page" });
+  const failed = assert.rejects(first, /didn't load/);
+  await settle();
+  const [id, timer] = [...timers].find(([, t]) => t.ms === 30000);
+  timers.delete(id);
+  timer.fn();
+  await failed;
+  assert.equal(frames[0].removed, true);
+
+  const second = call({ op: "page" });
+  await settle();
+  assert.equal(frames.length, 2);
+  await call({ op: "close" });
+  await assert.rejects(second, /Streamerz closed/);
 });
 
 test("offscreen.js ignores null runtime messages", () => {

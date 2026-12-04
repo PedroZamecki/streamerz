@@ -132,9 +132,12 @@ fn trail_text(t: &Trail) -> String {
 
 /// The context as it stands now.
 fn context() -> String {
-    let t = TRAIL.try_lock().ok();
-    let none = Trail::default();
-    trail_text(t.as_deref().and_then(Option::as_ref).unwrap_or(&none))
+    live_context().unwrap_or_else(|| trail_text(&Trail::default()))
+}
+
+/// The saved trail is a fallback when the current process cannot read its own trail.
+fn live_context() -> Option<String> {
+    TRAIL.try_lock().ok()?.as_ref().map(trail_text)
 }
 
 /// Starts this run's log: the last one is gzipped away, the oldest ones deleted. Call once, early.
@@ -268,12 +271,19 @@ fn capture_stderr(dir: &Path) {
 /// How bad a line printed to stderr is, from what it says (GLib, GTK and most tools mark it).
 fn stderr_level(line: &str) -> crate::Level {
     let l = line.to_ascii_lowercase();
-    if ["error", "critical", "fatal", "panicked"].iter().any(|w| l.contains(w)) {
-        crate::Level::Error
-    } else if l.contains("warn") {
-        crate::Level::Warn
-    } else {
-        crate::Level::Info
+    let error = ["error", "critical", "fatal", "panicked"]
+        .iter()
+        .filter_map(|w| l.find(w))
+        .min();
+    // A line that calls itself a warning is one, whatever its message then says went wrong.
+    let marked = ["warning:", "warning **", "warn:", "warn]", " warn "]
+        .iter()
+        .filter_map(|w| l.find(w))
+        .min();
+    match error {
+        Some(at) if marked.is_none_or(|mark| at < mark) => crate::Level::Error,
+        _ if l.contains("warn") => crate::Level::Warn,
+        _ => crate::Level::Info,
     }
 }
 
@@ -325,6 +335,14 @@ fn unclean_report(log: &str, stderr: &str, context: &str) -> String {
 /// Quits for good: the marker that says "it stopped unexpectedly" is removed first.
 pub fn quit(code: i32) -> ! {
     crate::engine::shutdown_and_wait();
+    finish_quit(code)
+}
+
+pub fn quit_after_restore() -> ! {
+    finish_quit(0)
+}
+
+fn finish_quit(code: i32) -> ! {
     crate::wait_for_saves();
     crate::hotkeys::release();
     crate::cleanup_first_words();
@@ -542,22 +560,23 @@ fn record_ui_panic_in(
 pub fn record_ui_unclean(status: &str) -> PathBuf {
     crate::fatal_ui(format!("Stopped unexpectedly ({status})"));
     let log = crate::log_tail_try(60);
-    record_ui_unclean_in(&dir(), status, &log)
+    record_ui_unclean_in(&dir(), status, &log, live_context())
 }
 
-fn record_ui_unclean_in(dir: &Path, status: &str, log: &[String]) -> PathBuf {
+fn record_ui_unclean_in(dir: &Path, status: &str, log: &[String], live: Option<String>) -> PathBuf {
     let _ = std::fs::create_dir_all(dir);
     let tail_file = |name: &str, n: usize| {
         let t = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         let lines: Vec<&str> = t.lines().collect();
         lines[lines.len().saturating_sub(n)..].join("\n")
     };
-    let saved_context = std::fs::read_to_string(dir.join("context.txt")).unwrap_or_default();
-    let ctx = if saved_context.trim().is_empty() {
-        context()
-    } else {
-        saved_context
-    };
+    let ctx = live
+        .or_else(|| {
+            std::fs::read_to_string(dir.join("context.txt"))
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+        })
+        .unwrap_or_else(|| trail_text(&Trail::default()));
     let stderr = tail_file("stderr.log", 40);
     let report = format!(
         "Streamerz {} on {} {}\nUI stopped without a crash message ({status}).\n\n{ctx}\nLast stderr lines:\n{stderr}\n\nLast log lines:\n{}\n",
@@ -895,6 +914,18 @@ mod tests {
     }
 
     #[test]
+    fn ui_exit_reports_prefer_current_context_to_the_last_saved_step() {
+        let path = std::env::temp_dir().join(format!("streamerz-ui-trail-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("context.txt"), "Context:\n  UI page: Actions\n").unwrap();
+        let report = record_ui_unclean_in(&path, "exit status: 1", &[], Some("Context:\n  UI page: Chat\n".into()));
+        let body = std::fs::read_to_string(report).unwrap();
+        assert!(body.contains("UI page: Chat"));
+        assert!(!body.contains("UI page: Actions"));
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
     fn ui_crash_paths_and_reports_do_not_collide_and_parse_cleanly() {
         let d = std::env::temp_dir().join(format!("streamerz-ui-crash-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -949,7 +980,7 @@ mod tests {
         assert_eq!(summary(&created_body).1, "direct panic");
 
         // Sleep or distinct name ensured by unique_crash_path for unclean exit too.
-        let unclean = record_ui_unclean_in(&d, "exit status: 139", &["[FATAL] [UI] signal".into()]);
+        let unclean = record_ui_unclean_in(&d, "exit status: 139", &["[FATAL] [UI] signal".into()], None);
         assert_ne!(unclean, created);
         let unclean_body = std::fs::read_to_string(&unclean).unwrap();
         assert!(unclean_body.contains("Wayland protocol error"), "{unclean_body}");

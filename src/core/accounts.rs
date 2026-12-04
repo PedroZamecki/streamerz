@@ -220,27 +220,31 @@ impl P {
         }
     }
 
-    /// Set the channel from what was typed (a URL or @handle works); what was kept.
-    fn set_channel(self, c: &mut crate::Config, raw: &str) -> String {
-        let (v, slot) = match self {
-            P::Twitch => (clean_twitch_channel(raw), &mut c.twitch.channel),
-            P::YouTube => (crate::youtube::clean_youtube_channel(raw), &mut c.youtube.channel_id),
-            P::Kick => (crate::kick::clean_kick_channel(raw), &mut c.kick.channel),
-            P::TikTok => (crate::tiktok::clean_tiktok_channel(raw), &mut c.tiktok.channel),
-        };
-        if *slot != v {
-            slot.clone_from(&v);
-            // The ids looked up for the old channel.
-            match self {
-                P::Kick => {
-                    c.kick.channel_id = None;
-                    c.kick.chatroom_id = None;
-                }
-                P::Twitch => c.twitch.channel_id.clear(),
-                _ => {}
-            }
+    /// The channel from what was typed (a URL or @handle also works).
+    fn clean_channel(self, raw: &str) -> String {
+        match self {
+            P::Twitch => clean_twitch_channel(raw),
+            P::YouTube => crate::youtube::clean_youtube_channel(raw),
+            P::Kick => crate::kick::clean_kick_channel(raw),
+            P::TikTok => crate::tiktok::clean_tiktok_channel(raw),
         }
-        v
+    }
+
+    fn save_channel(self, c: &mut crate::Config, channel: String) {
+        match self {
+            P::Twitch => {
+                c.twitch.channel = channel;
+                c.twitch.channel_id.clear();
+            }
+            P::YouTube => c.youtube.channel_id = channel,
+            P::Kick => {
+                c.kick.channel = channel;
+                c.kick.channel_id = None;
+                c.kick.channel_user_id = None;
+                c.kick.chatroom_id = None;
+            }
+            P::TikTok => c.tiktok.channel = channel,
+        }
     }
 
     /// Whether it connects when Streamerz starts (it does, unless turned off).
@@ -321,6 +325,10 @@ const FRESH: u64 = 24 * 60 * 60;
 const RETRY: u64 = 5 * 60;
 
 /// Whether a signed address (`x-expires=` in it) stops working within ten minutes of `now`.
+pub(crate) fn expiring_url(url: &str, now: u64) -> bool {
+    expiring(url, now)
+}
+
 fn expiring(url: &str, now: u64) -> bool {
     url.split(['?', '&'])
         .find_map(|kv| kv.strip_prefix("x-expires="))
@@ -335,6 +343,9 @@ fn stale(url: &str, at: u64, now: u64) -> bool {
 /// Whether the lookup of `key` may start `now` (once every `RETRY` seconds at most); it is noted.
 fn may_look(key: &str, now: u64) -> bool {
     let Ok(mut looked) = LOOKED.lock() else { return false };
+    if looked.len() >= 64 {
+        looked.retain(|(_, at)| now.saturating_sub(*at) < RETRY);
+    }
     match looked.iter_mut().find(|(have, _)| have == key) {
         Some((_, at)) if now.saturating_sub(*at) < RETRY => false,
         Some((_, at)) => {
@@ -400,7 +411,10 @@ async fn avatar(engine: &Rc<Engine>, p: P, bot: bool) -> Option<String> {
 /// The file holding the account's picture, when it is on disk. The address is kept (looked up again
 /// after a day, or when it is about to stop working); the picture itself comes from the images cache,
 /// and the page is told when either arrives.
-fn picture(engine: &Rc<Engine>, p: P, bot: bool, name: &str) -> Option<String> {
+fn picture(engine: &Rc<Engine>, p: P, bot: bool, name: &str, peek: bool) -> Option<String> {
+    if peek {
+        return None;
+    }
     let key = format!("{}:{bot}:{name}", p.name());
     let now = crate::fmt::now_secs();
     let saved = kept(&key);
@@ -425,10 +439,15 @@ fn picture(engine: &Rc<Engine>, p: P, bot: bool, name: &str) -> Option<String> {
             }
             all[&key] = json!([url, crate::fmt::now_secs()]);
             save_avatars(&all);
+            let _ = super::images::lookup(&url);
             crate::host::images_changed();
         });
     }
-    super::images::lookup(&url).map(|file| file.to_string_lossy().into_owned())
+    if expiring(&url, now) {
+        super::images::lookup_on_disk(&url).map(|file| file.to_string_lossy().into_owned())
+    } else {
+        super::images::lookup(&url).map(|file| file.to_string_lossy().into_owned())
+    }
 }
 
 /// An account's public name (what its profile is found by) and its access token ("" when none).
@@ -472,9 +491,36 @@ fn kept(key: &str) -> Value {
     })
 }
 
+const MAX_AVATAR_ENTRIES: usize = 256;
+const MAX_AVATAR_AGE: u64 = 30 * 24 * 60 * 60;
+
+fn prune_avatars(all: &mut Value, now: u64) {
+    let Some(map) = all.as_object_mut() else {
+        return;
+    };
+    if map.len() <= MAX_AVATAR_ENTRIES {
+        return;
+    }
+    map.retain(|k, v| k == "tiktok:browser" || now.saturating_sub(v[1].as_u64().unwrap_or(0)) < MAX_AVATAR_AGE);
+    if map.len() > MAX_AVATAR_ENTRIES {
+        let mut by_age: Vec<(u64, String)> = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != "tiktok:browser")
+            .map(|(k, v)| (v[1].as_u64().unwrap_or(0), k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(at, _)| *at);
+        let drop_count = map.len().saturating_sub(MAX_AVATAR_ENTRIES);
+        for (_, key) in by_age.into_iter().take(drop_count) {
+            map.remove(&key);
+        }
+    }
+}
+
 fn save_avatars(all: &Value) {
-    crate::cache::save("avatars", all);
-    AVATARS.with_borrow_mut(|kept| *kept = Some(all.clone()));
+    let mut trimmed = all.clone();
+    prune_avatars(&mut trimmed, crate::fmt::now_secs());
+    crate::cache::save("avatars", &trimmed);
+    AVATARS.with_borrow_mut(|kept| *kept = Some(trimmed));
 }
 
 /// A channel's profile picture address and display name ("umaNanaAi"), from public profiles (it works for
@@ -565,7 +611,66 @@ async fn channel_profile(engine: &Rc<Engine>, p: P, channel: &str) -> (Option<St
                 text(&v, "/user/username"),
             )
         }
-        P::TikTok => (None, None),
+        P::TikTok => {
+            let (mut pic, mut shown) = crate::webcast::public_profile(clean).await;
+            if pic.is_none() && engine.tiktok_bridge.ready() {
+                if let Ok(found) = crate::tiktok_bridge::search(engine, clean).await {
+                    if let Some(hit) = found.into_iter().find(|f| f.handle.eq_ignore_ascii_case(clean)) {
+                        pic = (!hit.picture.is_empty()).then_some(hit.picture);
+                        if shown.is_none() && !hit.name.is_empty() {
+                            shown = Some(hit.name);
+                        }
+                    }
+                }
+            }
+            (link(pic), shown)
+        }
+    }
+}
+
+/// Cache a channel's profile picture URL and display name that another request already fetched,
+/// kicking off the image download immediately so headers and account cards show it right away.
+pub fn remember_channel_profile(platform: &str, channel: &str, url: Option<&str>, name: Option<&str>) {
+    let Some(p) = P::from_slug(platform) else {
+        return;
+    };
+    let norm = channel.trim().trim_start_matches('@').to_lowercase();
+    if norm.is_empty() {
+        return;
+    }
+    let url = url.map(str::trim).filter(|u| u.starts_with("http")).unwrap_or_default();
+    let name = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or_default();
+    if url.is_empty() && name.is_empty() {
+        return;
+    }
+    let key = channel_key(p, &norm);
+    let was = kept(&key);
+    let keep = |new: &str, at: usize| {
+        if new.is_empty() {
+            was[at].as_str().unwrap_or_default().to_owned()
+        } else {
+            new.to_owned()
+        }
+    };
+    let next_url = keep(url, 0);
+    let next_name = keep(name, 2);
+    let now = crate::fmt::now_secs();
+    let changed = was[0].as_str() != Some(next_url.as_str())
+        || was[2].as_str() != Some(next_name.as_str())
+        || stale(was[0].as_str().unwrap_or_default(), was[1].as_u64().unwrap_or(0), now);
+    if changed {
+        let mut all = avatars();
+        if !all.is_object() {
+            all = json!({});
+        }
+        all[&key] = json!([next_url, now, next_name]);
+        save_avatars(&all);
+    }
+    if !next_url.is_empty() {
+        let _ = super::images::lookup(&next_url);
+    }
+    if changed {
+        crate::host::images_changed();
     }
 }
 
@@ -597,7 +702,7 @@ fn channel_key(p: P, name: &str) -> String {
 
 /// A channel's display name and picture file: kept on disk (a day), looked up in the background when
 /// missing, old or about to stop working. The frontend is told when either arrives.
-fn channel_card(engine: &Rc<Engine>, p: P, name: &str) -> (Option<String>, Option<String>) {
+fn channel_card(engine: &Rc<Engine>, p: P, name: &str, peek: bool) -> (Option<String>, Option<String>) {
     let norm = name.trim().trim_start_matches('@').to_lowercase();
     if norm.is_empty() {
         return (None, None);
@@ -610,7 +715,8 @@ fn channel_card(engine: &Rc<Engine>, p: P, name: &str) -> (Option<String>, Optio
         entry[1].as_u64().unwrap_or(0),
         entry[2].as_str().unwrap_or_default().to_owned(),
     );
-    if (stale(&url, at, now) || known.is_empty()) && may_look(&key, now) {
+    let need_name = p != P::TikTok && known.is_empty();
+    if !peek && (stale(&url, at, now) || need_name) && may_look(&key, now) {
         let engine = engine.clone();
         tokio::task::spawn_local(async move {
             let (url, shown) = channel_profile(&engine, p, &norm).await;
@@ -631,20 +737,35 @@ fn channel_card(engine: &Rc<Engine>, p: P, name: &str) -> (Option<String>, Optio
                     new.to_owned()
                 }
             };
-            all[&key] = json!([keep(&url, 0), crate::fmt::now_secs(), keep(&shown, 2)]);
+            let next_url = keep(&url, 0);
+            all[&key] = json!([next_url, crate::fmt::now_secs(), keep(&shown, 2)]);
             save_avatars(&all);
+            if !next_url.is_empty() {
+                let _ = super::images::lookup(&next_url);
+            }
             crate::host::images_changed();
         });
     }
-    (
-        Some(known).filter(|known| !known.is_empty()),
-        super::images::lookup(&url).map(|file| file.to_string_lossy().into_owned()),
-    )
+    let file = (!peek)
+        .then(|| {
+            if expiring(&url, now) {
+                super::images::lookup_on_disk(&url)
+            } else {
+                super::images::lookup(&url)
+            }
+            .map(|file| file.to_string_lossy().into_owned())
+        })
+        .flatten();
+    (Some(known).filter(|known| !known.is_empty()), file)
 }
 
 /// The chat room a platform's column shows: the channel's name (the logged-in broadcaster's own when no
 /// other is set) and its picture file.
 pub fn room(engine: &Rc<Engine>, platform: &str) -> Value {
+    room_with(engine, platform, false)
+}
+
+pub fn room_with(engine: &Rc<Engine>, platform: &str, peek: bool) -> Value {
     let Some(p) = P::from_slug(platform) else {
         return json!({"name": "", "picture": ""});
     };
@@ -662,38 +783,49 @@ pub fn room(engine: &Rc<Engine>, platform: &str) -> Value {
     }
     if p == P::TikTok {
         let bridge = &engine.tiktok_bridge;
-        let (user, avatar) = (bridge.user(), bridge.avatar());
+        let user = bridge.user();
         let ours =
             !user.is_empty() && (config.tiktok.channel.is_empty() || user.eq_ignore_ascii_case(&config.tiktok.channel));
-        let picture = if ours {
-            super::images::lookup(&avatar).map(|file| file.to_string_lossy().into_owned())
+        let target = if ours { user.as_str() } else { name.as_str() };
+        let mut picture = if ours {
+            let pic = account_picture_with(engine, "tiktok", false, peek);
+            (!pic.is_empty()).then_some(pic)
         } else {
             None
         };
-        return json!({"name": if ours { user } else { name }, "picture": picture.unwrap_or_default()});
+        if picture.is_none() {
+            picture = channel_card(engine, P::TikTok, target, peek).1;
+        }
+        return json!({"name": target, "picture": picture.unwrap_or_default()});
     }
     // The account's own display name when the channel is its own ("umaNanaAi"); else the platform's.
-    let (known, file) = channel_card(engine, p, &name);
+    let (known, file) = channel_card(engine, p, &name, peek);
     let shown = match (&mine, own && matches!(p, P::Twitch | P::YouTube)) {
         (Some(mine), true) if !mine.is_empty() => mine.clone(),
         _ => known.unwrap_or_else(|| mine.clone().filter(|_| own).unwrap_or_else(|| name.clone())),
     };
     let picture = if own {
-        mine.as_ref().and_then(|mine| picture(engine, p, false, mine)).or(file)
+        mine.as_ref()
+            .and_then(|mine| picture(engine, p, false, mine, peek))
+            .or(file)
     } else {
         file
     };
     json!({"name": shown, "picture": picture.unwrap_or_default()})
 }
 
-/// The browser account's picture address: the live one (kept on disk when it changes), else the last
-/// one kept, so the picture stays while the browser is away, as the other accounts' do.
-fn browser_avatar(bridge: &crate::tiktok_bridge::Bridge) -> String {
+/// The browser account's picture file: the live URL (kept on disk when it changes), falling back
+/// to the previous on-disk copy while a newly rotated URL downloads, or to the public profile card
+/// if the live URL is absent or an expired URL is no longer on disk.
+fn tiktok_account_file(engine: &Rc<Engine>, peek: bool) -> String {
     const KEY: &str = "tiktok:browser";
+    let bridge = &engine.tiktok_bridge;
     let (user, live) = (bridge.user(), bridge.avatar());
     let saved = kept(KEY);
+    let saved_url = saved[0].as_str().unwrap_or_default().to_owned();
+    let saved_user = saved[2].as_str().unwrap_or_default().to_owned();
     if !user.is_empty() && !live.is_empty() {
-        if saved[0].as_str() != Some(live.as_str()) {
+        if !peek && (saved_url != live || saved_user != user) {
             let mut all = avatars();
             if !all.is_object() {
                 all = json!({});
@@ -701,24 +833,56 @@ fn browser_avatar(bridge: &crate::tiktok_bridge::Bridge) -> String {
             all[KEY] = json!([live, crate::fmt::now_secs(), user]);
             save_avatars(&all);
         }
-        return live;
+        if let Some(file) = super::images::lookup(&live) {
+            return file.to_string_lossy().into_owned();
+        }
+        // Keep the previous on-disk copy for the same user while the new signed URL downloads.
+        if !saved_url.is_empty() && saved_user.eq_ignore_ascii_case(&user) {
+            if let Some(file) = super::images::lookup_on_disk(&saved_url) {
+                return file.to_string_lossy().into_owned();
+            }
+        }
+    } else if !saved_url.is_empty() {
+        if let Some(file) = super::images::lookup_on_disk(&saved_url) {
+            return file.to_string_lossy().into_owned();
+        }
+        if !expiring(&saved_url, crate::fmt::now_secs()) {
+            if let Some(file) = super::images::lookup(&saved_url) {
+                return file.to_string_lossy().into_owned();
+            }
+        }
     }
-    saved[0].as_str().unwrap_or_default().to_owned()
+    let effective = if !user.is_empty() {
+        user.as_str()
+    } else {
+        saved_user.as_str()
+    };
+    if !effective.is_empty() {
+        if let Some(file) = channel_card(engine, P::TikTok, effective, peek).1 {
+            return file;
+        }
+    }
+    String::new()
 }
 
 /// An account's picture file for the chat's send box (`bot` picks the slot; TikTok has the browser account).
 pub fn account_picture(engine: &Rc<Engine>, platform: &str, bot: bool) -> String {
+    account_picture_with(engine, platform, bot, false)
+}
+
+pub fn account_picture_with(engine: &Rc<Engine>, platform: &str, bot: bool, peek: bool) -> String {
+    if peek {
+        return String::new();
+    }
     let Some(p) = P::from_slug(platform) else {
         return String::new();
     };
     if p == P::TikTok {
-        return super::images::lookup(&browser_avatar(&engine.tiktok_bridge))
-            .map(|file| file.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        return tiktok_account_file(engine, peek);
     }
     let config = engine.config();
     p.raw_account_name(&config, bot)
-        .and_then(|name| picture(engine, p, bot, &name))
+        .and_then(|name| picture(engine, p, bot, &name, peek))
         .unwrap_or_default()
 }
 
@@ -745,9 +909,14 @@ fn state(health: &str, text: &str) -> Value {
 }
 
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
+    read_with(engine, domain, false)
+}
+
+/// Read an Accounts page model; when `peek` is true, skip background lookups and disk refreshes.
+pub fn read_with(engine: &Rc<Engine>, domain: &str, peek: bool) -> Result<Value, String> {
     let sections = match domain {
-        "accounts" => accounts(engine),
-        "tiktok_sending" => tiktok_sending(engine),
+        "accounts" => accounts(engine, peek),
+        "tiktok_sending" => tiktok_sending(engine, peek),
         _ => return Err(format!("no accounts page for {domain}")),
     };
     Ok(json!({"domain": domain, "sections": sections}))
@@ -761,7 +930,7 @@ fn can_connect(engine: &Rc<Engine>, p: P, config: &crate::Config) -> bool {
         || (p == P::TikTok && !engine.tiktok_bridge.user().is_empty())
 }
 
-fn accounts(engine: &Rc<Engine>) -> Vec<Value> {
+fn accounts(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
     let (on, standby, tiktok) = states(engine);
     let bridge = &engine.tiktok_bridge;
     let locked = crate::secrets::is_locked();
@@ -800,7 +969,7 @@ fn accounts(engine: &Rc<Engine>) -> Vec<Value> {
                 }
                 P::Twitch => String::new(),
                 P::TikTok if !tiktok.is_empty() => tiktok.clone(),
-                p if p.channel(&config).is_empty() => tr("accounts.login_broadcaster_first").into(),
+                _ if !ready => tr("accounts.login_broadcaster_first").into(),
                 _ => String::new(),
             };
             if why.is_empty() {
@@ -888,7 +1057,7 @@ fn accounts(engine: &Rc<Engine>) -> Vec<Value> {
                             None => name.clone(),
                         }
                         .into();
-                        if let Some(file) = picture(engine, p, bot, name) {
+                        if let Some(file) = picture(engine, p, bot, name, peek) {
                             row["picture"] = file.into();
                         }
                     }
@@ -904,7 +1073,7 @@ fn accounts(engine: &Rc<Engine>) -> Vec<Value> {
                     }
                 }
                 if !bot {
-                    rows.push(channel_row(engine, p, &config));
+                    rows.push(channel_row(engine, p, &config, peek));
                 }
             }
         } else {
@@ -914,12 +1083,12 @@ fn accounts(engine: &Rc<Engine>) -> Vec<Value> {
             let mut sending = json!({"key": "tiktok.sending", "label": tr("accounts.row_sending"),
                 "status": state(health, &text), "control": buttons(vec![set_up])});
             // The browser account's picture, as the other accounts have theirs.
-            let face = account_picture(engine, "tiktok", false);
+            let face = account_picture_with(engine, "tiktok", false, peek);
             if !face.is_empty() {
                 sending["picture"] = face.into();
             }
             rows.push(sending);
-            rows.push(channel_row(engine, p, &config));
+            rows.push(channel_row(engine, p, &config, peek));
         }
         rows.push(
             json!({"key": format!("{slug}.autostart"), "label": tr("accounts.autostart"),
@@ -932,13 +1101,13 @@ fn accounts(engine: &Rc<Engine>) -> Vec<Value> {
 }
 
 /// Whose chat is read: the typed channel (or "your own"), and what the logged-in account is there.
-fn channel_row(engine: &Rc<Engine>, p: P, config: &crate::Config) -> Value {
+fn channel_row(engine: &Rc<Engine>, p: P, config: &crate::Config, peek: bool) -> Value {
     let shown = typed_channel(engine, p, config);
     // A channel that was picked shows as the platform writes it ("umaNanaAi"), with its picture.
     let room = if shown.is_empty() {
         Value::Null
     } else {
-        room(engine, p.slug())
+        room_with(engine, p.slug(), peek)
     };
     let shown = room["name"]
         .as_str()
@@ -1109,7 +1278,7 @@ fn downloading() -> Option<String> {
     DOWNLOADING.lock().ok().and_then(|d| d.clone())
 }
 
-fn tiktok_sending(engine: &Rc<Engine>) -> Vec<Value> {
+fn tiktok_sending(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
     let config = engine.config();
     let bridge = &engine.tiktok_bridge;
     let (connected, user, ready, login_required, error, outdated, version) = (
@@ -1123,8 +1292,8 @@ fn tiktok_sending(engine: &Rc<Engine>) -> Vec<Value> {
     );
     let set_up = crate::tiktok_bridge::set_up(&config);
     // Not connected: the extension's files on disk follow this Streamerz again (its address and token),
-    // whatever changed them. Unchanged files are left alone.
-    if set_up && !connected {
+    // whatever changed them. Unchanged files are left alone. Never write during a read-only peek.
+    if !peek && set_up && !connected {
         crate::tiktok_bridge::refresh(&config);
     }
     let is_advanced = ADVANCED_SETUP.load(std::sync::atomic::Ordering::Relaxed);
@@ -1494,6 +1663,23 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
 
 // Operations
 
+/// Connect a platform using the same checks for Accounts Connect and Connections Retry:
+/// an expired login starts relogin instead, and an unconfigured platform returns an error.
+fn connect_platform(engine: &Rc<Engine>, p: P) -> Result<Value, String> {
+    let config = engine.config();
+    if p.expired(&config, false) {
+        drop(config);
+        login(engine, p, false);
+        return Ok(json!({"accepted": true, "relogin": true}));
+    }
+    if !can_connect(engine, p, &config) {
+        return Err(tr("accounts.setup_read_or_login").into());
+    }
+    drop(config);
+    p.connect(engine, true);
+    Ok(json!({"accepted": true}))
+}
+
 /// Run one button of the Accounts page or the TikTok sending dialog.
 pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<Value, String> {
     let accepted = Ok(json!({"accepted": true}));
@@ -1523,16 +1709,10 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
         .ok_or_else(|| format!("accounts has no action {action}"))?;
     let p = P::from_slug(slug).ok_or_else(|| format!("accounts has no platform {slug}"))?;
     match what {
-        // An expired login can't connect: Connect and Logout open the platform's login page instead.
-        "connect" if p.expired(&engine.config(), false) => login(engine, p, false),
-        "connect" if !can_connect(engine, p, &engine.config()) => {
-            return Err(tr("accounts.setup_read_or_login").into());
-        }
-        "connect" | "disconnect" => {
-            if what == "disconnect" {
-                super::status::clear_failure(slug);
-            }
-            p.connect(engine, what == "connect");
+        "connect" => return connect_platform(engine, p),
+        "disconnect" => {
+            super::status::clear_failure(slug);
+            p.connect(engine, false);
         }
         "login" | "bot_login" => login(engine, p, what == "bot_login"),
         // The few tools that need more of Twitch: the broadcaster logs in again, asked for them too.
@@ -1576,19 +1756,20 @@ fn retry(engine: &Rc<Engine>, action: &str, key: &str) -> Result<Value, String> 
     if action != "retry" {
         return Err(format!("connections has no action {action}"));
     }
-    if let Some(p) = P::from_slug(key) {
-        p.connect(engine, true);
+    let result = if let Some(p) = P::from_slug(key) {
+        connect_platform(engine, p)?
     } else if let Some(id) = key.strip_prefix("obs:") {
-        super::connections::apply(engine, "obs_connection", id, "connect")?;
+        super::connections::apply(engine, "obs_connection", id, "connect")?
     } else if let Some(id) = key.strip_prefix("slobs:") {
-        super::connections::apply(engine, "slobs_connection", id, "connect")?;
+        super::connections::apply(engine, "slobs_connection", id, "connect")?
     } else if matches!(key, "streamelements" | "streamlabs") {
-        engine.donations_sync();
+        engine.donations_retry_one(key);
+        json!({"accepted": true})
     } else {
         return Err(format!("no connection {key}"));
-    }
+    };
     crate::host::changed();
-    Ok(json!({"accepted": true}))
+    Ok(result)
 }
 
 fn logout(engine: &Rc<Engine>, p: P, bot: bool) {
@@ -1732,6 +1913,36 @@ fn who(bot: bool) -> String {
     .to_lowercase()
 }
 
+fn save_kick_login(engine: &Rc<Engine>, bot: bool, account: crate::kick::KickAccount) {
+    login_saved(P::Kick, bot);
+    engine.change(|config| {
+        if bot {
+            config.kick.bot = Some(account);
+        } else {
+            config.kick.broadcaster = Some(account);
+            if config.kick.channel.trim().is_empty() {
+                config.kick.channel_id = None;
+                config.kick.channel_user_id = None;
+                config.kick.chatroom_id = None;
+            }
+            config.own_channels();
+        }
+    });
+    crate::emotes::load_local(&engine.config());
+}
+
+fn save_youtube_login(engine: &Rc<Engine>, bot: bool, account: crate::youtube::YouTubeAccount) {
+    login_saved(P::YouTube, bot);
+    engine.change(|config| {
+        if bot {
+            config.youtube.bot = Some(account);
+        } else {
+            config.youtube.broadcaster = Some(account);
+            config.own_channels();
+        }
+    });
+}
+
 /// A login is under way: the old token stays empty until it ends, so the "log in again" question is
 /// not asked again meanwhile (it is released only when the new login is saved).
 fn login(engine: &Rc<Engine>, p: P, bot: bool) {
@@ -1752,17 +1963,7 @@ fn login(engine: &Rc<Engine>, p: P, bot: bool) {
                 "Kick",
                 &who(bot),
                 async move { crate::kick::login(&config, bot).await },
-                move |engine, account| {
-                    login_saved(P::Kick, bot);
-                    engine.change(|config| {
-                        *if bot {
-                            &mut config.kick.bot
-                        } else {
-                            &mut config.kick.broadcaster
-                        } = Some(account)
-                    });
-                    crate::emotes::load_local(&engine.config());
-                },
+                move |engine, account| save_kick_login(engine, bot, account),
             );
         }
         P::YouTube => {
@@ -1772,16 +1973,7 @@ fn login(engine: &Rc<Engine>, p: P, bot: bool) {
                 "YouTube",
                 &who(bot),
                 async move { crate::youtube::login(&config).await },
-                move |engine, account| {
-                    login_saved(P::YouTube, bot);
-                    engine.change(|config| {
-                        *if bot {
-                            &mut config.youtube.bot
-                        } else {
-                            &mut config.youtube.broadcaster
-                        } = Some(account)
-                    });
-                },
+                move |engine, account| save_youtube_login(engine, bot, account),
             );
         }
     }
@@ -1917,6 +2109,12 @@ fn finder(engine: &Rc<Engine>, p: P) -> Value {
     }})
 }
 
+thread_local! {
+    // A newer pick replaces the earlier prompt for the same platform.
+    static CHANNEL_CHANGES: std::cell::RefCell<[Option<tokio::task::JoinHandle<()>>; ALL.len()]> =
+        const { std::cell::RefCell::new([const { None }; ALL.len()]) };
+}
+
 /// Read the channel picked in the finder (`None`: the account's own). Only Twitch reads its account's
 /// channel from an empty one; Kick and YouTube need the channel written (the account's username or
 /// channel id), and TikTok's is the browser account's.
@@ -1945,11 +2143,23 @@ fn choose_channel(engine: &Rc<Engine>, p: P, picked: Option<&str>) -> Result<Val
             P::Twitch => String::new(),
         },
     };
+    let index = p as usize;
+    let previous = CHANNEL_CHANGES.with_borrow_mut(|changes| changes[index].take());
+    if let Some(task) = &previous {
+        task.abort();
+    }
     let engine = engine.clone();
-    tokio::task::spawn_local(async move {
+    let task = tokio::task::spawn_local(async move {
+        // Let the previous task drop its prompt before showing a new one.
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
         set_channel(&engine, p, &channel, None).await;
+        CHANNEL_CHANGES.with_borrow_mut(|changes| drop(changes[index].take()));
+        crate::host::prompts_changed();
         crate::host::changed();
     });
+    CHANNEL_CHANGES.with_borrow_mut(|changes| changes[index] = Some(task));
     Ok(json!({"accepted": true}))
 }
 
@@ -1957,14 +2167,13 @@ fn choose_channel(engine: &Rc<Engine>, p: P, picked: Option<&str>) -> Result<Val
 /// the person, asked) decides what happens to them; the new one is read at once if the old was.
 async fn set_channel(engine: &Rc<Engine>, p: P, raw: &str, leftover: Option<Leftover>) {
     let slug = p.slug();
-    let before = p.channel(&engine.config()).to_string();
-    let old = engine.broadcaster(slug);
-    let saved = engine.community_of(slug, &old);
-    engine.change(|config| drop(p.set_channel(config, raw)));
-    if p.channel(&engine.config()) == before {
+    let before = p.channel(&engine.config()).to_owned();
+    let channel = p.clean_channel(raw);
+    if before == channel {
         return;
     }
-    crate::emotes::load_local(&engine.config());
+    let old = engine.broadcaster(slug);
+    let saved = engine.community_of(slug, &old);
     let what = match leftover {
         Some(what) => what,
         None if saved == 0 => Leftover::Keep,
@@ -1994,16 +2203,23 @@ async fn set_channel(engine: &Rc<Engine>, p: P, raw: &str, leftover: Option<Left
             }
         }
     };
+    // Keep incoming chat in the old room while the prompt is visible. Another settings operation
+    // can still change that room while we wait, so discard the now-stale answer in that case.
+    if p.channel(&engine.config()) != before || engine.broadcaster(slug) != old {
+        return;
+    }
+    engine.change(|config| p.save_channel(config, channel));
+    crate::emotes::load_local(&engine.config());
     engine.channel_changed(slug, &old, what);
-    engine.chat_forget(slug);
-    engine.chat_polls_clear(slug);
-    engine.chat_unpinned(slug, "");
-    // Read the new one now, if it was reading.
     let (on, standby, _) = states(engine);
-    let index = ALL.iter().position(|x| *x == p).unwrap_or(0);
+    let index = p as usize;
     if on[index] || standby[index] {
         p.connect(engine, false);
-        p.connect(engine, true);
+        if can_connect(engine, p, &engine.config()) {
+            p.connect(engine, true);
+        } else {
+            super::status::clear_failure(slug);
+        }
     }
 }
 
@@ -2018,10 +2234,10 @@ fn sending(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
             accepted
         }
         "retry" => {
-            if bridge.login_required() {
+            if bridge.is_connected() && bridge.login_required() {
                 tiktok_login(engine);
             } else {
-                let _ = crate::tiktok_bridge::retry(engine);
+                crate::tiktok_bridge::retry(engine)?;
             }
             accepted
         }
@@ -2400,6 +2616,71 @@ mod tests {
                 .find(|row| row["key"] == "tiktok.channel")
                 .unwrap();
             assert_eq!(channel["value"], "bia");
+        });
+    }
+
+    #[test]
+    fn chat_stays_in_the_old_channel_until_the_latest_pick_is_answered() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            engine.change(|config| config.twitch.channel = "old".into());
+
+            let receive_chat = |user: &str| {
+                engine.chat(&crate::commands::Chat {
+                    platform: "twitch".into(),
+                    user_id: user.into(),
+                    user: user.into(),
+                    text: "hello".into(),
+                    ..Default::default()
+                });
+            };
+            let next_prompt = |after: u64| async move {
+                tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+                    loop {
+                        let prompts = super::super::prompts::list();
+                        if let Some(prompt) = prompts.iter().find(|prompt| {
+                            prompt.id > after
+                                && matches!(
+                                    &prompt.content,
+                                    super::super::prompts::Content::Choice { options, .. }
+                                        if options.iter().any(|option| option.id == "move")
+                                )
+                        }) {
+                            return prompt.id;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("channel change prompt")
+            };
+            receive_chat("before");
+            let last = super::super::prompts::list().last().map_or(0, |prompt| prompt.id);
+            act(&engine, "accounts", "twitch.set_channel", "first").unwrap();
+            let first = next_prompt(last).await;
+            receive_chat("during");
+            assert_eq!(engine.broadcaster("twitch"), "old");
+            assert_eq!(engine.community_of("twitch", "old"), 2);
+            assert_eq!(engine.community_of("twitch", "first"), 0);
+
+            act(&engine, "accounts", "twitch.set_channel", "latest").unwrap();
+            let latest = next_prompt(first).await;
+            assert!(super::super::prompts::answer(first, json!("delete")).is_err());
+            receive_chat("last");
+            // Cancel keeps the old people apart while still reading the new channel.
+            super::super::prompts::answer(latest, Value::Null).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while engine.broadcaster("twitch") == "old" {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("channel change applied");
+            assert_eq!(engine.broadcaster("twitch"), "latest");
+            assert_eq!(engine.community_of("twitch", "old"), 3);
+            assert_eq!(engine.community_of("twitch", "first"), 0);
+            assert_eq!(engine.community_of("twitch", "latest"), 0);
         });
     }
 
@@ -2848,5 +3129,279 @@ mod tests {
                 assert_eq!(shown, keys);
             }
         });
+    }
+
+    #[test]
+    fn kick_and_youtube_broadcaster_login_fills_empty_channels_only() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            // Bot login does not fill empty channels.
+            save_kick_login(
+                &engine,
+                true,
+                crate::kick::KickAccount {
+                    username: "KickBot".into(),
+                    ..Default::default()
+                },
+            );
+            save_youtube_login(
+                &engine,
+                true,
+                crate::youtube::YouTubeAccount {
+                    channel_id: "UC-bot".into(),
+                    name: "Bot".into(),
+                    ..Default::default()
+                },
+            );
+            assert!(engine.config().kick.channel.is_empty());
+            assert!(engine.config().youtube.channel_id.is_empty());
+
+            // Broadcaster login fills empty channels so Connect works immediately.
+            save_kick_login(
+                &engine,
+                false,
+                crate::kick::KickAccount {
+                    username: "KickBroadcaster".into(),
+                    ..Default::default()
+                },
+            );
+            save_youtube_login(
+                &engine,
+                false,
+                crate::youtube::YouTubeAccount {
+                    channel_id: "UC-broadcaster".into(),
+                    name: "Broadcaster".into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(engine.config().kick.channel, "kickbroadcaster");
+            assert_eq!(engine.config().youtube.channel_id, "UC-broadcaster");
+            assert!(can_connect(&engine, P::Kick, &engine.config()));
+            assert!(can_connect(&engine, P::YouTube, &engine.config()));
+
+            // Existing non-empty channels are kept untouched.
+            engine.change(|c| {
+                c.kick.channel = "watched_kick".into();
+                c.youtube.channel_id = "UC-watched".into();
+            });
+            save_kick_login(
+                &engine,
+                false,
+                crate::kick::KickAccount {
+                    username: "AnotherKick".into(),
+                    ..Default::default()
+                },
+            );
+            save_youtube_login(
+                &engine,
+                false,
+                crate::youtube::YouTubeAccount {
+                    channel_id: "UC-another".into(),
+                    name: "Another".into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(engine.config().kick.channel, "watched_kick");
+            assert_eq!(engine.config().youtube.channel_id, "UC-watched");
+        });
+    }
+
+    #[test]
+    fn retrying_donations_resets_cached_config_and_clears_failure() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            // Cache the unchanged empty donations config so donations_sync() alone would return early.
+            engine.donations_sync();
+            crate::core::status::record_failure("streamelements", crate::core::status::Failure::Handshake);
+            assert!(crate::core::status::failure("streamelements").is_some());
+            assert!(act(&engine, "connections", "retry", "streamelements").is_ok());
+            assert!(crate::core::status::failure("streamelements").is_none());
+
+            crate::core::status::record_failure("streamlabs", crate::core::status::Failure::Handshake);
+            assert!(crate::core::status::failure("streamlabs").is_some());
+            assert!(act(&engine, "connections", "retry", "streamlabs").is_ok());
+            assert!(crate::core::status::failure("streamlabs").is_none());
+        });
+    }
+
+    #[test]
+    fn clearing_watched_channel_without_login_disconnects_cleanly() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            // TikTok in standby with a watched channel and no login: clearing must disconnect, not error.
+            // Set to connect by hand, so no runner ever opens a socket here.
+            engine.change(|c| {
+                c.tiktok.channel = "alice".into();
+                c.tiktok.manual_connect = true;
+                c.kick.manual_connect = true;
+            });
+            let tt = engine.tiktok_start();
+            tt.set_status(crate::tiktok::TikTokStatus::Standby("Offline".into()));
+            crate::core::status::record_failure("tiktok", crate::core::status::Failure::Closed);
+            set_channel(&engine, P::TikTok, "", Some(Leftover::Keep)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(engine.config().tiktok.channel.is_empty());
+            assert_eq!(tt.current_status(), crate::tiktok::TikTokStatus::Disconnected);
+            assert!(crate::core::status::failure("tiktok").is_none());
+
+            // Kick connected with a watched channel and no login: clearing must disconnect cleanly without empty-channel error.
+            engine.change(|c| c.kick.channel = "someone".into());
+            let kick = engine.kick_start();
+            kick.set_connected(true);
+            crate::core::status::record_failure("kick", crate::core::status::Failure::Closed);
+            set_channel(&engine, P::Kick, "", Some(Leftover::Keep)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(engine.config().kick.channel.is_empty());
+            assert!(!kick.is_connected());
+            assert!(crate::core::status::failure("kick").is_none());
+            // The Kick runner said nothing about connecting to an empty channel.
+            let logged = crate::CAPTURE.with_borrow(|lines| lines.clone().unwrap_or_default());
+            assert!(
+                !logged.iter().any(|line| line.contains("channel name is empty")),
+                "clearing the Kick channel must not reconnect into an error: {logged:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn connections_retry_matches_accounts_connect_checks_and_tiktok_retry_returns_error() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            // Unconfigured platform fails with the same setup error as Accounts Connect.
+            let err = act(&engine, "connections", "retry", "twitch").unwrap_err();
+            assert_eq!(err, tr("accounts.setup_read_or_login"));
+            assert!(engine.twitch().is_none());
+
+            // Expired login triggers relogin rather than connecting with an empty token.
+            engine.change(|c| {
+                c.twitch.broadcaster = Some(crate::twitch::TwitchAccount {
+                    user_id: "1".into(),
+                    login: "streamer".into(),
+                    display_name: "Streamer".into(),
+                    token: crate::twitch::TwitchToken::default(),
+                });
+            });
+            let relogin = act(&engine, "connections", "retry", "twitch").unwrap();
+            assert_eq!(relogin["relogin"], true);
+            assert!(engine.twitch().is_none());
+
+            // TikTok retry when bridge is disconnected surfaces the same error as tiktok_bridge::retry.
+            let bridge_err = crate::tiktok_bridge::retry(&engine).unwrap_err();
+            let sending_err = act(&engine, "tiktok_sending", "retry", "").unwrap_err();
+            assert_eq!(sending_err, bridge_err);
+        });
+    }
+
+    #[test]
+    fn peek_reads_do_not_schedule_profile_lookups_or_write_tiktok_extension_files() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            engine.change(|c| {
+                c.twitch.channel = "cold_lookup_channel".into();
+                c.twitch.broadcaster = Some(crate::twitch::TwitchAccount {
+                    user_id: "1".into(),
+                    login: "cold_lookup_user".into(),
+                    display_name: "ColdLookup".into(),
+                    token: crate::twitch::TwitchToken {
+                        access_token: "tok".into(),
+                        refresh_token: "ref".into(),
+                        expires_at: crate::fmt::now_secs() + 3600,
+                        scope: vec![],
+                    },
+                });
+                c.tiktok.bridge_token = "a".repeat(64);
+            });
+            // Other tests may look up their own pictures meanwhile: only this test's names count.
+            let ours = || {
+                LOOKED.lock().unwrap().iter().any(|(key, _)| {
+                    let key = key.to_lowercase();
+                    key.contains("cold_lookup") || key.contains("coldlookup")
+                })
+            };
+            let _ = read_with(&engine, "accounts", true).unwrap();
+            assert!(!ours(), "peek accounts read must not schedule profile lookups");
+            // Without peek the same read does look them up, so the check above can see one.
+            let _ = read_with(&engine, "accounts", false).unwrap();
+            assert!(ours(), "a normal accounts read looks up the pictures");
+
+            // Seed an out-of-date scratch extension config.json in the isolated test folder.
+            let dir = crate::tiktok_bridge::folder();
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg_file = dir.join("config.json");
+            std::fs::write(&cfg_file, b"stale-config").unwrap();
+            let _ = read_with(&engine, "tiktok_sending", true).unwrap();
+            assert_eq!(
+                std::fs::read(&cfg_file).unwrap(),
+                b"stale-config",
+                "peek tiktok_sending read must not rewrite extension files"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn tiktok_room_uses_cached_channel_avatar_and_preserves_handle() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            engine.change(|c| c.tiktok.channel = ".z_o_n_g_a".into());
+            let url = "https://p16-sign-va.tiktokcdn.com/zonga-test.webp";
+            // Seed a tiny valid PNG on disk under the image cache stem for `url`.
+            let dir = crate::config_path().with_file_name("cache").join("img");
+            std::fs::create_dir_all(&dir).unwrap();
+            let stem = crate::fmt::hex(&<sha2::Sha256 as sha2::Digest>::digest(url.as_bytes())[..12]);
+            let img_path = dir.join(format!("{stem}.png"));
+            std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n1234").unwrap();
+
+            remember_channel_profile("tiktok", ".z_o_n_g_a", Some(url), Some("Z O N G A"));
+            let room = room_with(&engine, "tiktok", false);
+            assert_eq!(room["name"], ".z_o_n_g_a", "TikTok room keeps the clean handle");
+            assert_eq!(room["picture"], img_path.to_string_lossy().as_ref());
+
+            let row = channel_row(&engine, P::TikTok, &engine.config(), false);
+            assert_eq!(row["value"], ".z_o_n_g_a");
+            assert_eq!(row["picture"], img_path.to_string_lossy().as_ref());
+
+            let _ = std::fs::remove_file(&img_path);
+        });
+    }
+
+    #[test]
+    fn prune_avatars_bounds_size_and_keeps_browser_entry() {
+        let now = 10_000_000u64;
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "tiktok:browser".into(),
+            json!(["https://cdn.example/me.webp", 1, "myacct"]),
+        );
+        for i in 0..(MAX_AVATAR_ENTRIES + 40) {
+            map.insert(
+                format!("twitch:chan:u{i}"),
+                json!([
+                    format!("https://cdn.example/{i}.png"),
+                    now - (i as u64) * 10,
+                    format!("U{i}")
+                ]),
+            );
+        }
+        let mut val = Value::Object(map);
+        prune_avatars(&mut val, now);
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.len(), MAX_AVATAR_ENTRIES);
+        assert!(obj.contains_key("tiktok:browser"), "browser avatar must be preserved");
+        assert!(obj.contains_key("twitch:chan:u0"), "newest entries must stay");
+        assert!(
+            !obj.contains_key(&format!("twitch:chan:u{}", MAX_AVATAR_ENTRIES + 39)),
+            "oldest entries must be pruned"
+        );
     }
 }

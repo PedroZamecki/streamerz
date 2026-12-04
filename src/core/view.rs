@@ -104,15 +104,29 @@ fn note_page(domain: &str) -> bool {
 /// A request's own filters (the log's level and search) on top of the domain.
 pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let domain = request["domain"].as_str().unwrap_or_default();
+    // An assistant's read (`peek`, from MCP) only looks: the window's tab, the viewer polling and what a
+    // page starts when it opens stay as the window left them.
+    if request["peek"] == true {
+        return read_model(engine, domain, request);
+    }
     if note_page(domain) && domain == "rewards" {
         super::rewards::opened(engine);
     }
     super::sounds::opened(domain);
+    // Remembered for the next window, quietly: a "config" change here would make this page read again.
     if let Some(page_id) = super::navigation::page_of(domain) {
-        if engine.config().window.tab != page_id {
-            engine.change(|config| config.window.tab = page_id.to_string());
-        }
+        engine.change_window(|window| {
+            window.tab != page_id && {
+                window.tab = page_id.to_owned();
+                true
+            }
+        });
     }
+    read_model(engine, domain, request)
+}
+
+/// The model a request asks for, with no page-open effects.
+fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Value, String> {
     if domain == "log" {
         return Ok(super::log::read(
             request["level"].as_u64().unwrap_or(1) as usize,
@@ -126,11 +140,16 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
     let opened = request["view"]["overlay"].as_str().filter(|id| !id.is_empty());
     if let (super::overlays::DOMAIN, Some(id)) = (domain, opened) {
         let tab = request["view"]["overlayTab"].as_str().unwrap_or_default();
-        return super::overlays::page(engine, id, tab);
+        return super::overlays::page_with(engine, id, tab, request["peek"] == true);
     }
     if let Some(group) = domain.strip_prefix("overlay:") {
         let id = super::overlays::first_page(engine, group)?;
-        return super::overlays::page(engine, &id, request["tab"].as_str().unwrap_or_default());
+        return super::overlays::page_with(
+            engine,
+            &id,
+            request["tab"].as_str().unwrap_or_default(),
+            request["peek"] == true,
+        );
     }
     if super::actions::supports(domain) {
         return super::actions::read(engine, request);
@@ -146,6 +165,10 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
     }
     if super::pages::supports(domain) {
         return super::pages::read_with(engine, domain, &request["view"]);
+    }
+    if super::accounts::supports(domain) {
+        // A peek (an assistant's read) starts no profile lookup and writes no file.
+        return super::accounts::read_with(engine, domain, request["peek"] == true);
     }
     read(engine, domain)
 }
@@ -534,6 +557,27 @@ mod tests {
             // Non-top-level views (dialogs, member popups) do not change the active tab
             let _ = read_request(&engine, &json!({"domain": "group_members", "itemId": "test"}));
             assert_eq!(engine.config().window.tab, "Chat");
+        });
+    }
+
+    #[test]
+    fn an_mcp_read_keeps_the_remembered_tab_and_viewer_polling() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let _ = read_request(&engine, &json!({"domain": "chat"})).unwrap();
+            assert_eq!(engine.config().window.tab, "Chat");
+            assert!(crate::host::viewers_visible());
+
+            let model = read_request(&engine, &json!({"domain": "community", "peek": true})).unwrap();
+            assert_eq!(model["domain"], "community");
+            assert_eq!(engine.config().window.tab, "Chat");
+            assert!(crate::host::viewers_visible());
+
+            // The window's own read still moves both.
+            let _ = read_request(&engine, &json!({"domain": "community"})).unwrap();
+            assert_eq!(engine.config().window.tab, "Community");
+            assert!(!crate::host::viewers_visible());
         });
     }
 }

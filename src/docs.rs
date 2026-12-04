@@ -207,11 +207,11 @@ pub fn available(kind: &str, code: u32) -> bool {
         | 27001..=27012 | 30001..=30004 | 33001..=33012)
 }
 
-/// The guides (everything outside the reference): their names.
+/// The public guides and the reference index, by name.
 pub fn guides() -> Vec<&'static str> {
     DOCS.iter()
         .map(|(p, _)| *p)
-        .filter(|p| !p.starts_with("reference/"))
+        .filter(|p| !p.starts_with("reference/") || *p == "reference/README.md")
         .collect()
 }
 
@@ -363,13 +363,36 @@ mod tests {
     }
 
     #[test]
-    fn a_guide_is_found_by_name_in_any_case() {
+    fn the_public_guide_names_are_unique_and_reachable() {
         let names = guides();
-        assert!(!names.is_empty() && names.iter().all(|n| !n.starts_with("reference/")));
-        let first = names[0];
-        assert_eq!(guide(first), guide(&first.to_uppercase()));
-        assert_eq!(guide(first.trim_end_matches(".md")), guide(first));
-        assert!(guide("no such guide").is_none());
+        let mut seen = std::collections::HashSet::new();
+        for name in &names {
+            let key = name.trim_end_matches(".md").to_lowercase();
+            assert!(seen.insert(key.clone()), "duplicate guide {name}");
+            let text = guide(name).unwrap_or_else(|| panic!("missing guide {name}"));
+            assert!(!text.is_empty());
+            assert_eq!(guide(&name.to_uppercase()), Some(text));
+            assert_eq!(guide(&key), Some(text));
+        }
+        assert!(names.contains(&"reference/README.md"));
+        assert_eq!(guide("CHAT"), Some(include_str!("../CHAT.md")));
+        assert_eq!(guide("docs/chat"), Some(include_str!("../docs/CHAT.md")));
+        assert_eq!(
+            guide("reference/README"),
+            Some(include_str!("../docs/reference/README.md"))
+        );
+        for internal in [
+            "REVIEW_1.6.0",
+            "EXTENSIONS_PLAN",
+            "MEMORY-EXPERIMENTS",
+            "UNTESTED",
+            "FEATURE-AUDIT",
+            "TESTING",
+            "UI-REVIEW-1.7.1",
+            "no such guide",
+        ] {
+            assert!(guide(internal).is_none(), "{internal}");
+        }
     }
 
     #[test]

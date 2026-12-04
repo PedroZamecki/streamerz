@@ -379,7 +379,9 @@ async fn ws_client(e: Rc<Engine>, c: Obj) {
                                     remote.1 = Some(id);
                                 }
                                 if let Some(event) = val.get("event") {
-                                    if event.get("source").and_then(Value::as_str) == Some("StreamerbotRemote") {
+                                    // Streamer.bot's name, and the one older Streamerz builds sent.
+                                    let source = event.get("source").and_then(Value::as_str);
+                                    if matches!(source, Some("StreamerBotRemote" | "StreamerbotRemote")) {
                                         let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
                                         let data =
                                             val.get("data").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -514,7 +516,7 @@ pub fn origin_ok(origin: Option<&str>, fetch_site: Option<&str>, allowed: &str) 
 /// (403). With `bridge`, the TikTok extension's path is open too, to the extension only; the bool
 /// says it's that. The handshake callback's error type is tungstenite's (a whole HTTP response).
 #[allow(clippy::result_large_err)]
-async fn accept<S>(
+pub(crate) async fn accept<S>(
     stream: S,
     endpoint: String,
     allowed: String,
@@ -632,6 +634,10 @@ fn privileged(kind: &str) -> bool {
 /// Answer a WebSocket request (not Authenticate, Subscribe or UnSubscribe, which need the
 /// connection). None: an unknown request, answered with just its id.
 pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value> {
+    answer_for(e, req, authed, false)
+}
+
+fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> Option<Value> {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let get = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("");
     let persisted = req.get("persisted").and_then(Value::as_bool).unwrap_or(true);
@@ -640,7 +646,14 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
         return Some(error(&id, "Authentication required to use this method"));
     }
     Some(match kind {
-        "StreamerzPrompts" => ok(&id, json!({"prompts": crate::core::prompts::list()})),
+        "StreamerzPrompts" => {
+            let prompts = if private_pipe {
+                crate::core::prompts::list()
+            } else {
+                crate::core::prompts::public_list()
+            };
+            ok(&id, json!({"prompts": prompts}))
+        }
         "StreamerzAnswerPrompt" => match req["promptId"]
             .as_u64()
             .ok_or_else(|| "promptId: an integer".to_owned())
@@ -685,7 +698,12 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
             let form = crate::core::pages::external_form(e, get("kind"), get("itemId"))
                 .unwrap_or_else(|| crate::automation::entities::form(&e.config(), get("kind"), get("itemId")));
             match form {
-                Ok(value) => ok(&id, value),
+                Ok(mut value) => {
+                    if !private_pipe {
+                        crate::automation::entities::redact_form(get("kind"), &mut value);
+                    }
+                    ok(&id, value)
+                }
                 Err(message) => error(&id, &message),
             }
         }
@@ -708,15 +726,34 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
         }
         "StreamerzEditEntity" | "StreamerzEntityDraft" => {
             let apply = || -> Result<Value, String> {
+                use crate::automation::{edits, entities};
                 let kind = get("kind");
-                let item = match (
-                    crate::core::pages::external_form(e, kind, get("itemId")),
-                    crate::core::pages::external_fields(e, kind),
-                ) {
-                    (Some(form), Some(fields)) => crate::automation::entities::draft_with(form?, fields, req)?,
-                    _ => crate::automation::entities::draft(&e.config(), kind, get("itemId"), req)?,
+                let external = crate::core::pages::external_fields(e, kind);
+                let keys =
+                    || entities::secret_keys(kind, external.or_else(|| entities::fields(kind)).unwrap_or_default());
+                let mut item = if external.is_none() && (private_pipe || keys().next().is_none()) {
+                    entities::draft(&e.config(), kind, get("itemId"), req)?
+                } else {
+                    let form = crate::core::pages::external_form(e, kind, get("itemId"))
+                        .unwrap_or_else(|| entities::form(&e.config(), kind, get("itemId")))?;
+                    let original = if !private_pipe && keys().next().is_some() {
+                        form["item"].as_object().cloned()
+                    } else {
+                        None
+                    };
+                    let mut item = match external {
+                        Some(fields) => entities::draft_with(form, fields, req)?,
+                        None => entities::draft_of(form, kind, req)?,
+                    };
+                    if let Some(original) = original {
+                        edits::keep_secrets(&mut item, &original, keys());
+                    }
+                    item
                 };
                 if get("request") == "StreamerzEntityDraft" {
+                    if !private_pipe {
+                        entities::redact_secrets(&mut item, keys());
+                    }
                     let text = serde_json::to_string_pretty(&item).map_err(|error| error.to_string())?;
                     return Ok(json!({"item": item, "json": text}));
                 }
@@ -726,10 +763,11 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
                 if let Some(saved) = crate::core::pages::save_external(e, kind, get("itemId"), item.clone()) {
                     return saved;
                 }
-                if kind == "timer" {
-                    return crate::core::timers::save(e, item);
-                }
-                authoring(e, &json!({"request": "StreamerzSave", "what": kind, "item": item}))
+                authoring_for(
+                    e,
+                    &json!({"request": "StreamerzSave", "what": kind, "item": item}),
+                    private_pipe,
+                )
             };
             match apply() {
                 Ok(value) => ok(&id, value),
@@ -739,13 +777,26 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
         "StreamerzCoreStatus" => ok(&id, crate::core::status::summary(e)),
         "StreamerzAutomationWarnings" => {
             let kind = crate::automation::requirements::Kind::parse(get("kind"));
-            let result = match (get("kind"), kind, req.get("code").and_then(Value::as_u64)) {
+            // A code that isn't a type's (negative, or past 32 bits) is refused, never cut to another type's.
+            let code = match req.get("code").filter(|c| !c.is_null()) {
+                None => Ok(None),
+                Some(c) => c
+                    .as_u64()
+                    .and_then(|c| u32::try_from(c).ok())
+                    .map(Some)
+                    .ok_or_else(|| "code must be an unsigned 32-bit integer".to_owned()),
+            };
+            let result = match (get("kind"), kind, code) {
+                ("", _, _) if !req["code"].is_null() || !get("connectionId").is_empty() => {
+                    Err("kind is required with code or connectionId (trigger or subaction)".into())
+                }
+                (_, _, Err(message)) => Err(message),
                 ("", _, _) => crate::core::requirements::report(e, get("actionId"), None),
                 (_, None, _) => Err("kind is trigger or subaction".to_owned()),
-                (_, Some(kind), Some(code)) => {
-                    crate::core::requirements::type_report(e, kind, code as u32, get("connectionId"))
+                (_, Some(kind), Ok(Some(code))) => {
+                    crate::core::requirements::type_report(e, kind, code, get("connectionId"))
                 }
-                (_, Some(kind), None) => crate::core::requirements::report(e, get("actionId"), Some(kind)),
+                (_, Some(kind), Ok(None)) => crate::core::requirements::report(e, get("actionId"), Some(kind)),
             };
             match result {
                 Ok(value) => ok(&id, value),
@@ -782,10 +833,14 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
             ok(&id, json!({"accepted": true}))
         }
         "StreamerzSelectPage" => {
-            if let Some(page) = req.get("page").and_then(Value::as_str) {
-                if !page.is_empty() && e.config().window.tab != page {
-                    e.change(|config| config.window.tab = page.to_string());
-                }
+            // Only the next window to open reads the page: kept quietly, so the page isn't read again.
+            if let Some(page) = req.get("page").and_then(Value::as_str).filter(|page| !page.is_empty()) {
+                e.change_window(|window| {
+                    window.tab != page && {
+                        window.tab = page.to_owned();
+                        true
+                    }
+                });
             }
             ok(&id, json!({"saved": true}))
         }
@@ -795,26 +850,25 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
             let w = req.get("w").and_then(Value::as_i64).map(|v| v as i32);
             let h = req.get("h").and_then(Value::as_i64).map(|v| v as i32);
             let maximized = req.get("maximized").and_then(Value::as_bool);
-            e.change(|config| {
+            // A move or resize that leaves the window where it was saves nothing.
+            e.change_window(|window| {
+                let before = (window.x, window.y, window.w, window.h, window.maximized);
                 if let Some(x) = x {
-                    config.window.x = Some(x);
+                    window.x = Some(x);
                 }
                 if let Some(y) = y {
-                    config.window.y = Some(y);
+                    window.y = Some(y);
                 }
-                if let Some(w) = w {
-                    if w >= 400 {
-                        config.window.w = w;
-                    }
+                if let Some(w) = w.filter(|&w| w >= 400) {
+                    window.w = w;
                 }
-                if let Some(h) = h {
-                    if h >= 300 {
-                        config.window.h = h;
-                    }
+                if let Some(h) = h.filter(|&h| h >= 300) {
+                    window.h = h;
                 }
                 if let Some(maximized) = maximized {
-                    config.window.maximized = maximized;
+                    window.maximized = maximized;
                 }
+                before != (window.x, window.y, window.w, window.h, window.maximized)
             });
             ok(&id, json!({"saved": true}))
         }
@@ -896,20 +950,19 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
         "DoAction" => {
             let a = req.get("action").cloned().unwrap_or_default();
             let args = req.get("args").and_then(Value::as_object).cloned().unwrap_or_default();
-            match find_action(e, &a).and_then(|x| e.queue(&x, args)) {
-                Some(args) => ok(&id, json!({"args": args})),
-                None => {
-                    let what = a.get("name").or(a.get("id")).and_then(Value::as_str).unwrap_or("");
-                    error(&id, &format!("The action '{what}' was not found"))
-                }
+            let what = a.get("name").or(a.get("id")).and_then(Value::as_str).unwrap_or("");
+            match find_action(e, &a) {
+                Some(action) => match e.queue(&action, args) {
+                    Some(args) => ok(&id, json!({"args": args})),
+                    None => error(&id, &format!("The action '{what}' is disabled")),
+                },
+                None => error(&id, &format!("The action '{what}' was not found")),
             }
         }
         "GetBroadcaster" => {
-            let tw = e.twitch_broadcaster();
+            let config = e.config();
             let mut platforms = Obj::new();
-            let mut connected: Vec<&str> = Vec::new();
-            let mut disconnected: Vec<&str> = vec!["youtube", "kick"];
-            if let Some(b) = tw {
+            if let Some(b) = e.twitch_broadcaster() {
                 platforms.insert(
                     "twitch".into(),
                     json!({
@@ -918,10 +971,22 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
                         "user": b.display_name
                     }),
                 );
-                connected.push("twitch");
-            } else {
-                disconnected.insert(0, "twitch");
             }
+            if let Some(b) = &config.youtube.broadcaster {
+                platforms.insert(
+                    "youtube".into(),
+                    json!({"id": b.channel_id, "userName": b.handle, "user": b.name}),
+                );
+            }
+            if let Some(b) = &config.kick.broadcaster {
+                platforms.insert(
+                    "kick".into(),
+                    json!({"id": b.user_id.to_string(), "userName": b.username, "user": b.username}),
+                );
+            }
+            let (connected, disconnected): (Vec<_>, Vec<_>) = ["twitch", "youtube", "kick"]
+                .into_iter()
+                .partition(|platform| e.chat_connected(platform));
             ok(
                 &id,
                 json!({"platforms": platforms, "connected": connected, "disconnected": disconnected}),
@@ -1048,15 +1113,12 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
         }
         "StreamerzPluginEnable" => {
             let on = req.get("on").and_then(Value::as_bool).unwrap_or(true);
-            e.plugin_enable(get("plugin"), on);
-            let enabled = e.plugins_on().iter().any(|p| p.0 == get("plugin"));
-            if enabled != on {
-                error(&id, "Plugin could not be enabled; check the plugin id and log")
-            } else {
-                ok(&id, json!({"on": enabled}))
+            match e.plugin_turn(get("plugin"), on) {
+                Ok(()) => ok(&id, json!({"on": on})),
+                Err(message) => error(&id, &message),
             }
         }
-        "StreamerzGet" | "StreamerzSave" | "StreamerzDelete" => match authoring(e, req) {
+        "StreamerzGet" | "StreamerzSave" | "StreamerzDelete" => match authoring_for(e, req, private_pipe) {
             Ok(v) => ok(&id, v),
             Err(m) => error(&id, &m),
         },
@@ -1141,7 +1203,10 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
                 if !programs.is_empty() && req["allowPrograms"] != true {
                     error(
                         &id,
-                        "Import contains programs; confirm them before setting allowPrograms",
+                        &format!(
+                            "Confirm these programs before setting allowPrograms:\n{}",
+                            programs.join("\n")
+                        ),
                     )
                 } else {
                     let mut result = Ok(Vec::new());
@@ -1178,9 +1243,12 @@ pub(crate) fn answer(e: &Rc<Engine>, req: &Value, authed: bool) -> Option<Value>
             let topic = get("topic").trim();
             if topic.is_empty() {
                 error(&id, "topic is required")
-            } else {
-                e.overlay_publish(topic, req.get("value").cloned().unwrap_or(Value::Null));
+            } else if topic.len() > 100 {
+                error(&id, "topic is longer than 100 characters")
+            } else if e.overlay_publish(topic, req.get("value").cloned().unwrap_or(Value::Null)) {
                 ok(&id, json!({}))
+            } else {
+                error(&id, "Too many overlay topics: reuse an existing topic name")
             }
         }
         // Sending to TikTok through the browser: status, install (writes the extension) or remove.
@@ -1422,17 +1490,21 @@ fn group_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             let (op, name) = (text("operation"), text("name"));
             e.change(|c| {
                 result = match op {
+                    "create" if group.trim().is_empty() => Err("group name is required"),
                     "create" if groups::create(c, group) => Ok(()),
-                    "create" => Err("group is empty or already exists"),
+                    "create" => Err("group already exists"),
+                    "rename" if !groups::exists(c, group) => Err("group not found"),
+                    "rename" if name.trim().is_empty() => Err("new group name is required"),
+                    "rename" if name == group => Err("new group name is the same as the current name"),
                     "rename" if groups::rename(c, group, name) => Ok(()),
-                    "rename" => Err("group not found, or the new name is empty or already exists"),
+                    "rename" => Err("new group name is already in use"),
                     // A connected overlay is not the group's to delete: it stays, with no actions.
                     "delete" if groups::listed(c, group) => {
                         kept = groups::ungroup(c, group);
                         Ok(())
                     }
                     "delete" if groups::exists(c, group) => {
-                        Err("that is an overlay with no group of actions: delete it with StreamerzOverlay")
+                        Err("that is an overlay with no group of actions: delete it with overlay_delete")
                     }
                     "delete" => Err("group not found"),
                     _ => Err("unknown operation"),
@@ -1539,13 +1611,32 @@ fn group_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 /// StreamerzGet {what, itemId?|name?}: one item, or all of them; StreamerzSave {what, item}: adds it (a new
 /// id when it has none) or replaces the one with its id; StreamerzDelete {what, itemId}.
 /// Legacy clients can still use id for selection; MCP keeps it for request correlation.
-fn authoring(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
+    use crate::automation::{edits, entities};
     let what = req.get("what").and_then(Value::as_str).unwrap_or("");
+    let keys = || entities::secret_keys(what, entities::fields(what).unwrap_or_default());
+    let redact = |item: &mut Value| {
+        if let Some(object) = item.as_object_mut().filter(|_| !private_pipe) {
+            entities::redact_secrets(object, keys());
+        }
+    };
     if crate::core::settings::fields(what).is_some() {
         return match req["request"].as_str().unwrap_or_default() {
-            "StreamerzGet" => Ok(json!({"item":crate::core::settings::read(&e.config(),what)})),
+            "StreamerzGet" => {
+                let mut item = crate::core::settings::read(&e.config(), what);
+                if let Some(item) = &mut item {
+                    redact(item);
+                }
+                Ok(json!({"item": item}))
+            }
             "StreamerzSave" => {
-                crate::core::settings::save(e, what, req["item"].as_object().cloned().ok_or("item: an object")?)
+                let mut item = req["item"].as_object().cloned().ok_or("item: an object")?;
+                if !private_pipe && keys().next().is_some() {
+                    if let Some(Value::Object(old)) = crate::core::settings::read(&e.config(), what) {
+                        edits::keep_secrets(&mut item, &old, keys());
+                    }
+                }
+                crate::core::settings::save(e, what, item)
             }
             _ => Err("settings cannot be deleted".into()),
         };
@@ -1590,8 +1681,11 @@ fn authoring(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     );
     match req.get("request").and_then(Value::as_str).unwrap_or("") {
         "StreamerzGet" => {
-            let all = list(&e.config());
+            let mut all = list(&e.config());
             if want_id.is_empty() && want_name.is_empty() {
+                for item in &mut all {
+                    redact(item);
+                }
                 return Ok(json!({ "items": all }));
             }
             all.into_iter()
@@ -1599,20 +1693,25 @@ fn authoring(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                     (!want_id.is_empty() && key(v, "id") == want_id)
                         || (!want_name.is_empty() && key(v, "name") == want_name)
                 })
-                .map(|v| json!({ "item": v }))
+                .map(|mut v| {
+                    redact(&mut v);
+                    json!({ "item": v })
+                })
                 .ok_or_else(|| format!("no {what} {want_id}{want_name}"))
         }
         "StreamerzSave" => {
             let Some(Value::Object(mut item)) = req.get("item").cloned() else {
                 return Err("item: an object".into());
             };
-            if key(&Value::Object(item.clone()), "id").is_empty() {
+            if what == "timer" {
+                return crate::core::timers::save(e, item);
+            }
+            if item.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
                 item.insert("id".into(), crate::engine::uuid().into());
             }
-            let new_id = key(&Value::Object(item.clone()), "id");
+            let new_id = item["id"].as_str().unwrap().to_owned();
             if what == "action" {
-                let a: crate::model::Action =
-                    serde_json::from_value(Value::Object(item)).map_err(|err| format!("not an action: {err}"))?;
+                let a = crate::automation::action_from_item(item)?;
                 e.change(|c| match c.actions.actions.iter_mut().find(|x| x.id == a.id) {
                     Some(x) => *x = a,
                     None => c.actions.actions.push(a),
@@ -1626,16 +1725,24 @@ fn authoring(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                     };
                     let same = |x: &crate::model::Obj| x.get("id").and_then(Value::as_str) == Some(new_id.as_str());
                     match l.iter_mut().find(|x| same(x)) {
-                        Some(x) => *x = item,
-                        None => l.push(item),
+                        Some(x) => {
+                            if !private_pipe {
+                                edits::keep_secrets(&mut item, x, keys());
+                            }
+                            *x = item;
+                        }
+                        None => {
+                            if !private_pipe {
+                                edits::keep_secrets(&mut item, &Obj::new(), keys());
+                            }
+                            l.push(item);
+                        }
                     }
                 });
-                if what == "timer" {
-                    e.timers();
-                }
                 if matches!(what, "file_watcher" | "file_tail") {
                     e.watchers();
                 }
+                crate::core::connections::config_changed(e, what, &new_id);
                 if what == "queue" {
                     // Through the engine, so a queue no longer blocking starts what's waiting.
                     let blocking = e.config().actions.queues.iter().any(|queue| {
@@ -1688,6 +1795,7 @@ fn authoring(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                 if matches!(what, "file_watcher" | "file_tail") {
                     e.watchers();
                 }
+                crate::core::connections::config_changed(e, what, &want_id);
                 Ok(json!({}))
             } else {
                 Err(format!("no {what} {want_id}"))
@@ -1743,6 +1851,7 @@ async fn websocket(e: Rc<Engine>, s: WsSettings) {
 /// Each connector behind a port, without secrets: for the MCP `connectors` tool.
 pub(crate) fn connectors(e: &Rc<Engine>) -> Value {
     let c = e.config();
+    let spotify = crate::spotify::state(&c.spotify);
     let obs: Vec<Value> = c
         .obs
         .connections
@@ -1755,7 +1864,10 @@ pub(crate) fn connectors(e: &Rc<Engine>) -> Value {
         .collect();
     json!({
         "obs": {"started": e.obs().is_some(), "connections": obs},
-        "spotify": {"enabled": c.spotify.enabled, "signedIn": !c.spotify.token.refresh_token.is_empty()},
+        "spotify": {
+            "enabled": spotify.enabled, "signedIn": spotify.signed_in, "apiReady": spotify.api_ready,
+            "expired": spotify.expired, "localMonitor": spotify.local_monitor,
+        },
     })
 }
 
@@ -1872,11 +1984,7 @@ pub(crate) async fn spotify_request(e: &Rc<Engine>, req: &Value) -> Result<Value
         "StreamerzSpotifyLocal" => Ok(json!({"track": crate::spotify::local::current().await?, "source": "local"})),
         "StreamerzSpotifyCurrent" => {
             let track = music.current(e).await?;
-            let source = if track.as_ref().is_some_and(|t| t.uri.is_empty()) {
-                "local"
-            } else {
-                "api"
-            };
+            let source = crate::spotify::current_source(&e.config().spotify, track.as_ref());
             Ok(json!({"track": track, "source": source}))
         }
         "StreamerzSpotifyFind" => Ok(json!({"track": music.find(e, req["query"].as_str().unwrap_or("")).await?})),
@@ -1901,9 +2009,13 @@ pub(crate) async fn spotify_request(e: &Rc<Engine>, req: &Value) -> Result<Value
     }
 }
 
-/// Shared application request dispatcher for MCP, network clients and the private frontend pipe.
-/// Connection authentication and subscriptions stay in the transport adapter.
+/// Dispatch a request from the core's private frontend pipe.
 pub(crate) async fn request(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool) -> Value {
+    dispatch(e, req, auth_required, authed, true).await
+}
+
+/// Share application rules while keeping credentials on the private pipe.
+async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool, private_pipe: bool) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let kind = req.get("request").and_then(Value::as_str).unwrap_or("");
     if auth_required && !authed && privileged(kind) {
@@ -2002,7 +2114,14 @@ pub(crate) async fn request(e: &Rc<Engine>, req: &Value, auth_required: bool, au
                 }
             }
         }
-        _ => answer(e, req, authed).unwrap_or_else(|| json!({"id": id})),
+        _ => {
+            let result = if private_pipe {
+                answer_for(e, req, authed, true)
+            } else {
+                answer(e, req, authed)
+            };
+            result.unwrap_or_else(|| json!({"id": id}))
+        }
     }
 }
 
@@ -2110,7 +2229,7 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
                             None => error(&id, "no window"),
                         } }
                     }
-                    _ => request(e, &req, s.enable_auth, authed).await,
+                    _ => dispatch(e, &req, s.enable_auth, authed, false).await,
                 };
                 send_websocket(&mut sink, text(reply)).await?;
             }
@@ -2280,8 +2399,15 @@ fn http_answer(e: &Rc<Engine>, method: &str, path: &str, body: &[u8], signature:
             };
             let a = req.get("action").cloned().unwrap_or_default();
             let args = req.get("args").and_then(Value::as_object).cloned().unwrap_or_default();
-            match find_action(e, &a).and_then(|x| e.queue(&x, args)) {
-                Some(_) => (204, None),
+            match find_action(e, &a).map(|x| e.queue(&x, args)) {
+                Some(Some(_)) => (204, None),
+                Some(None) => (
+                    400,
+                    Some(
+                        crate::error::StreamerzError::validation("action is disabled")
+                            .to_http_response(Some(json!({"data": {"action": a}}))),
+                    ),
+                ),
                 None => (
                     400,
                     Some(
@@ -2397,14 +2523,48 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
     };
     let allowed = e.config().websockets.allowed_origins.clone();
     // Webhooks (donations, Kick) come from servers, which send no Origin; browsers are checked.
-    if !origin_ok(h("origin"), h("sec-fetch-site"), &allowed) {
+    let origin = h("origin");
+    if !origin_ok(origin, h("sec-fetch-site"), &allowed) {
         crate::warn(format!(
             "HTTP server: refused a browser page from {}",
-            h("origin").unwrap_or("another website")
+            origin.unwrap_or("another website")
         ));
         tcp.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .await?;
         return tcp.shutdown().await;
+    }
+    let preflight = h("access-control-request-method").filter(|_| method == "OPTIONS");
+    let cors_method = preflight.unwrap_or(method);
+    let cors_origin = origin
+        .filter(|origin| {
+            if origin.eq_ignore_ascii_case("null")
+                || origin
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+            {
+                // Opaque origins also include sandboxed websites. File overlays can read credits and
+                // use their token-scoped API, but cannot preflight unrestricted actions.
+                return matches!(
+                    (cors_method, path),
+                    ("GET", "/GetCredits") | ("POST", "/overlays/call" | "/sounds/board/play")
+                );
+            }
+            origin.starts_with("http://") || origin.starts_with("https://")
+        })
+        .filter(|origin| origin.bytes().all(|b| b.is_ascii_graphic()));
+    if let Some(requested) = preflight {
+        let permitted = cors_origin.is_some()
+            && matches!(requested, "GET" | "POST")
+            && h("access-control-request-headers").is_none_or(|headers| {
+                headers
+                    .split(',')
+                    .all(|header| header.trim().eq_ignore_ascii_case("content-type"))
+            });
+        return if permitted {
+            http_json_response(&mut tcp, 204, None, cors_origin, Some(requested)).await
+        } else {
+            http_json_response(&mut tcp, 403, None, None, None).await
+        };
     }
     // The Sounds page's Board as an OBS dock, with its key.
     if method == "GET" && path == "/sounds/board" {
@@ -2444,18 +2604,18 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
     }
     let len = match http_body_length(&headers) {
         Ok(len) => len,
-        Err(status) => return http_json_response(&mut tcp, status, None).await,
+        Err(status) => return http_json_response(&mut tcp, status, None, cors_origin, None).await,
     };
     let body = match read_http_body(&mut tcp, buf.split_off(head_end + 4), len, deadline).await {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return http_json_response(&mut tcp, 400, None).await;
+            return http_json_response(&mut tcp, 400, None, cors_origin, None).await;
         }
         Err(error) => return Err(error),
     };
     if method == "POST" && path == "/sounds/board/play" {
         let (status, answer) = crate::core::sounds::board_press(e, &body);
-        return crate::overlays::respond(&mut tcp, status, "application/json", answer.to_string().as_bytes()).await;
+        return http_json_response(&mut tcp, status, Some(answer), cors_origin, None).await;
     }
     if method == "POST" && path == "/overlays/call" {
         let (status, answer) = match crate::overlays::avatar(e, &body).await {
@@ -2465,28 +2625,42 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
                 None => crate::overlays::call(e, &body),
             },
         };
-        return crate::overlays::respond(&mut tcp, status, "application/json", answer.to_string().as_bytes()).await;
+        return http_json_response(&mut tcp, status, Some(answer), cors_origin, None).await;
     }
     let (status, json) = http_answer(e, method, path, &body, h("x-patreon-signature"));
-    http_json_response(&mut tcp, status, json).await
+    http_json_response(&mut tcp, status, json, cors_origin, None).await
 }
 
-async fn http_json_response(tcp: &mut TcpStream, status: u16, json: Option<Value>) -> std::io::Result<()> {
+async fn http_json_response(
+    tcp: &mut TcpStream,
+    status: u16,
+    json: Option<Value>,
+    origin: Option<&str>,
+    preflight_method: Option<&str>,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
         413 => "Content Too Large",
         418 => "I'm a teapot",
         _ => "Internal Server Error",
     };
-    let body = json.map(|v| crate::model::to_json(&v, true)).unwrap_or_default();
+    let body = json.map(|v| crate::model::to_json(&v, false)).unwrap_or_default();
     let mut out = format!(
-        "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\nVary: Origin\r\nContent-Length: {}\r\n",
         body.len()
     );
     if !body.is_empty() {
         out += "Content-Type: application/json\r\n";
+    }
+    if let Some(origin) = origin {
+        out += &format!("Access-Control-Allow-Origin: {origin}\r\n");
+    }
+    if let Some(method) = preflight_method {
+        out += &format!("Access-Control-Allow-Methods: {method}\r\nAccess-Control-Allow-Headers: Content-Type\r\n");
     }
     out += "\r\n";
     tcp.write_all(out.as_bytes()).await?;
@@ -2530,6 +2704,487 @@ async fn udp_server(e: Rc<Engine>, s: UdpSettings) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn external_entities_hide_credentials_and_keep_them_on_round_trip() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let secret = "fixture-credential-";
+            e.change(|c| {
+                c.websockets.enable_auth = true;
+                c.websockets.auth_password = format!("{secret}ws");
+                c.obs.connections.push(
+                    json!({"id":"obs","password":format!("{secret}obs"),"autoConnect":false})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                c.slobs.connections.push(
+                    json!({"id":"slobs","token":format!("{secret}slobs"),"autoConnect":false})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                c.donations.streamelements_token = format!("{secret}elements");
+                c.donations.streamlabs_token = format!("{secret}labs");
+                c.donations.kofi_token = format!("{secret}kofi");
+                c.donations.patreon_webhook_secret = format!("{secret}patreon");
+                c.kick.client_secret = format!("{secret}kick");
+                c.youtube.client_secret = format!("{secret}youtube");
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            let engine = e.clone();
+            let server = tokio::task::spawn_local(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let settings = engine.config().websockets.clone();
+                connection(&engine, &settings, tcp, next_websocket_id()).await.unwrap();
+            });
+            let (mut socket, _) = crate::http::ws_connect(&url).await.unwrap();
+            let hello = socket.next().await.unwrap().unwrap();
+            let hello: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+            let auth = auth_response(
+                &format!("{secret}ws"),
+                hello["authentication"]["salt"].as_str().unwrap(),
+                hello["authentication"]["challenge"].as_str().unwrap(),
+            );
+            socket
+                .send(Message::Text(
+                    json!({"request":"Authenticate","authentication":auth,"id":"auth"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let response = socket.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(response.to_text().unwrap()).unwrap()["status"],
+                "ok"
+            );
+            let ask = |req: Value| {
+                let reply = answer(&e, &req, true).unwrap();
+                assert_eq!(reply["status"], "ok", "{reply}");
+                assert!(!reply.to_string().contains(secret), "{reply}");
+                reply
+            };
+            for (kind, item_id, key) in [
+                ("server_websocket", "", "authPassword"),
+                ("obs_connection", "obs", "password"),
+                ("slobs_connection", "slobs", "token"),
+                ("donations_streamelements", "", "streamelementsToken"),
+                ("donations_streamlabs", "", "streamlabsToken"),
+                ("donations_donordrive", "", "streamelementsToken"),
+                ("account_kick", "", "clientSecret"),
+                ("account_youtube", "", "clientSecret"),
+            ] {
+                let req = json!({"request":"StreamerzEntityForm","kind":kind,"itemId":item_id});
+                socket.send(Message::Text(req.to_string().into())).await.unwrap();
+                let response = socket.next().await.unwrap().unwrap();
+                let form: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+                assert_eq!(form["status"], "ok", "{form}");
+                assert!(!form.to_string().contains(secret), "{form}");
+                assert_eq!(form["item"][key], crate::automation::edits::SECRET_MASK);
+                if let Some(field) = form["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|field| field["key"] == key)
+                {
+                    assert_eq!(field["set"], true);
+                    assert_eq!(field["value"], crate::automation::edits::SECRET_MASK);
+                }
+                let draft = ask(json!({"request":"StreamerzEntityDraft","kind":kind,"itemId":item_id,"changes":[]}));
+                assert_eq!(draft["item"][key], form["item"][key]);
+                let local = request(&e, &req, false, true).await;
+                assert!(local["item"][key].as_str().unwrap().starts_with(secret));
+            }
+            for (kind, item_id, key) in [
+                ("obs_connection", "obs", "password"),
+                ("slobs_connection", "slobs", "token"),
+            ] {
+                let all = ask(json!({"request":"StreamerzGet","what":kind}));
+                let saved = ask(json!({"request":"StreamerzGet","what":kind,"itemId":item_id}));
+                assert_eq!(all["items"][0], saved["item"]);
+                let mut item = saved["item"].clone();
+                ask(json!({"request":"StreamerzSave","what":kind,"item":item}));
+                item.as_object_mut().unwrap().shift_remove(key);
+                ask(json!({"request":"StreamerzSave","what":kind,"item":item}));
+                ask(json!({"request":"StreamerzEditEntity","kind":kind,"itemId":item_id,"json":item.to_string()}));
+                let req = json!({"request":"StreamerzEntityForm","kind":kind,"itemId":item_id});
+                let saved = request(&e, &req, false, true).await;
+                assert_eq!(saved["item"][key], format!("{secret}{item_id}"));
+                item[key] = "replacement".into();
+                ask(json!({"request":"StreamerzSave","what":kind,"item":item}));
+                assert_eq!(request(&e, &req, false, true).await["item"][key], "replacement");
+            }
+            let ws = ask(json!({"request":"StreamerzGet","what":"server_websocket"}));
+            let mut item = ws["item"].clone();
+            item.as_object_mut().unwrap().shift_remove("authPassword");
+            ask(json!({"request":"StreamerzSave","what":"server_websocket","item":item}));
+            let form = ask(json!({"request":"StreamerzEntityForm","kind":"server_websocket"}));
+            let field = form["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|f| f["key"] == "authPassword")
+                .unwrap();
+            for value in [json!(""), json!(crate::automation::edits::SECRET_MASK), Value::Null] {
+                ask(
+                    json!({"request":"StreamerzEditEntity","kind":"server_websocket","changes":[{"field":field,"value":value}]}),
+                );
+                assert_eq!(e.config().websockets.auth_password, format!("{secret}ws"));
+            }
+            ask(
+                json!({"request":"StreamerzEditEntity","kind":"server_websocket","changes":[{"field":field,"value":"replacement"}]}),
+            );
+            assert_eq!(e.config().websockets.auth_password, "replacement");
+            let clear = json!({"request":"StreamerzEditEntity","kind":"server_websocket","changes":[{"field":field,"value":""}]});
+            assert_eq!(request(&e, &clear, false, true).await["status"], "ok");
+            assert!(e.config().websockets.auth_password.is_empty());
+            let edit = json!({"request":"StreamerzEditEntity","kind":"account_kick","json":r#"{"id":"","clientId":"new-client"}"#});
+            ask(edit);
+            assert_eq!(e.config().kick.client_id, "new-client");
+            assert_eq!(e.config().kick.client_secret, format!("{secret}kick"));
+            let preview = json!({"request":"StreamerzEntityDraft","kind":"account_kick","changes":[{"field":1,"value":format!("{secret}new")}]});
+            assert_eq!(
+                ask(preview.clone())["item"]["clientSecret"],
+                crate::automation::edits::SECRET_MASK
+            );
+            assert_eq!(
+                request(&e, &preview, false, true).await["item"]["clientSecret"],
+                format!("{secret}new")
+            );
+            assert_eq!(e.config().kick.client_secret, format!("{secret}kick"));
+            socket.close(None).await.unwrap();
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn device_login_code_stays_on_the_private_pipe() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let wait = tokio::task::spawn_local(std::future::pending::<()>());
+            let code = "DEVICE-FIXTURE";
+            crate::core::prompts::wait_with(
+                "Device login fixture".into(),
+                format!("Enter {code}"),
+                wait.abort_handle(),
+                Some(format!("https://example.test/{code}")),
+                Some(code.into()),
+            );
+            let req = json!({"request":"StreamerzPrompts"});
+            let local = request(&e, &req, false, true).await;
+            let local = local["prompts"].as_array().unwrap().last().unwrap();
+            assert_eq!(local["copy"], code);
+            let public = dispatch(&e, &req, false, true, false).await;
+            assert!(!public.to_string().contains(code), "{public}");
+            let public = public["prompts"].as_array().unwrap().last().unwrap();
+            assert_eq!(public["kind"], "wait");
+            assert_eq!(public["id"], local["id"]);
+            assert!(public["text"].as_str().unwrap().contains("browser"));
+            let cancel = json!({"request":"StreamerzAnswerPrompt","promptId":public["id"]});
+            assert_eq!(answer(&e, &cancel, true).unwrap()["status"], "ok");
+            assert!(wait.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    #[test]
+    fn broadcaster_lists_reader_state_independently_of_saved_identity() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            e.dev_mode();
+            e.change(|c| {
+                c.twitch.broadcaster = Some(crate::twitch::TwitchAccount {
+                    user_id: "1".into(),
+                    login: "saved".into(),
+                    display_name: "Saved".into(),
+                    token: Default::default(),
+                });
+                c.youtube.broadcaster = Some(crate::youtube::YouTubeAccount {
+                    channel_id: "UC2".into(),
+                    handle: "@yt".into(),
+                    name: "YouTube fixture".into(),
+                    token: Default::default(),
+                });
+                c.kick.broadcaster = Some(crate::kick::KickAccount {
+                    user_id: 3,
+                    username: "kick_fixture".into(),
+                    token: Default::default(),
+                });
+            });
+            e.simulate_chat_connection("youtube", Some(true));
+            e.simulate_chat_connection("kick", Some(true));
+            let req = json!({"request":"GetBroadcaster"});
+            let reply = answer(&e, &req, false).unwrap();
+            assert_eq!(reply["connected"], json!(["youtube", "kick"]));
+            assert_eq!(reply["disconnected"], json!(["twitch"]));
+            assert_eq!(
+                reply["platforms"]["twitch"],
+                json!({"id":"1","userName":"saved","user":"Saved"})
+            );
+            assert_eq!(reply["platforms"]["youtube"]["id"], "UC2");
+            assert_eq!(reply["platforms"]["kick"]["id"], "3");
+            assert!(reply["platforms"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|p| p.get("token").is_none()));
+            e.change(|c| c.kick.broadcaster = None);
+            let reply = answer(&e, &req, false).unwrap();
+            assert_eq!(reply["connected"], json!(["youtube", "kick"]));
+            assert!(reply["platforms"]["kick"].is_null());
+        });
+    }
+
+    #[test]
+    fn do_action_distinguishes_disabled_and_missing_actions() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions":[{"id":"off","name":"Off","enabled":false}]}));
+            let call = |action: Value| answer(&e, &json!({"request":"DoAction","action":action}), true).unwrap();
+            for action in [json!({"name":"Off"}), json!({"id":"off"})] {
+                let reply = call(action.clone());
+                assert_eq!(reply["status"], "error");
+                assert!(reply["error"].as_str().unwrap().contains("is disabled"));
+                let body = json!({"action": action}).to_string();
+                let (status, response) = http_answer(&e, "POST", "/DoAction", body.as_bytes(), None);
+                assert_eq!(status, 400);
+                assert_eq!(response.unwrap()["error"], "action is disabled");
+            }
+            assert!(call(json!({"name":"Missing"}))["error"]
+                .as_str()
+                .unwrap()
+                .contains("was not found"));
+        });
+    }
+
+    #[test]
+    fn overlay_publish_says_when_a_topic_was_not_sent() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let publish = |topic: String| {
+                answer(
+                    &e,
+                    &json!({"request": "StreamerzOverlayPublish", "topic": topic, "value": 1}),
+                    true,
+                )
+                .unwrap()
+            };
+            assert_eq!(publish("x".repeat(101))["status"], "error");
+            let mut n = 0;
+            while publish(format!("t{n}"))["status"] == "ok" {
+                n += 1;
+                assert!(n <= 1000, "the topic limit never stops a publish");
+            }
+            let full = publish(format!("t{n}"));
+            assert!(
+                full["error"].as_str().unwrap().contains("Too many overlay topics"),
+                "{full}"
+            );
+            // A topic already known still goes out.
+            assert_eq!(publish("t0".into())["status"], "ok");
+        });
+    }
+
+    #[test]
+    fn automation_warnings_refuse_a_code_past_32_bits_and_plugins_report_failures() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let ask = |req: Value| answer(&e, &req, true).unwrap();
+            let warnings =
+                |code: Value| ask(json!({"request": "StreamerzAutomationWarnings", "kind": "trigger", "code": code}));
+            // 4294967397 is 101 (Twitch Follow) past 32 bits: refused, not read as 101.
+            for code in [json!(4294967397_u64), json!(-1), json!("101")] {
+                let reply = warnings(code.clone());
+                assert_eq!(reply["status"], "error", "{code}: {reply}");
+                assert!(reply["error"].as_str().unwrap().contains("32-bit"), "{reply}");
+            }
+            assert_eq!(warnings(json!(101))["status"], "ok");
+            assert_eq!(warnings(Value::Null)["status"], "ok");
+            for (code, connection) in [(json!(101), ""), (Value::Null, "obs-1")] {
+                let reply = ask(json!({"request":"StreamerzAutomationWarnings","code":code,"connectionId":connection}));
+                assert_eq!(reply["status"], "error");
+                assert!(reply["error"].as_str().unwrap().contains("kind is required"));
+            }
+            assert_eq!(
+                ask(json!({"request":"StreamerzAutomationWarnings","kind":"","code":null,"connectionId":""}))["status"],
+                "ok"
+            );
+
+            let plugin = |id: &str, on: bool| ask(json!({"request": "StreamerzPluginEnable", "plugin": id, "on": on}));
+            for on in [true, false] {
+                assert_eq!(plugin("mistyped-plugin", on)["status"], "error");
+            }
+            assert!(!e.config().plugins.contains_key("mistyped-plugin"));
+        });
+    }
+
+    #[test]
+    fn action_save_validates_nested_type_codes_and_fills_ids() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let save = |item| {
+                answer(
+                    &e,
+                    &json!({"request":"StreamerzSave","what":"action","item":item}),
+                    true,
+                )
+                .unwrap()
+            };
+            for (item, message) in [
+                (json!({"triggers":[{"type":999999}]}), "unknown trigger type 999999"),
+                (
+                    json!({"subActions":[{"type":99900,"subActions":[{"type":999999}]}]}),
+                    "unknown sub-action type 999999",
+                ),
+            ] {
+                let reply = save(item);
+                assert_eq!(reply["status"], "error");
+                assert!(reply["error"].as_str().unwrap().contains(message), "{reply}");
+            }
+            assert!(e.config().actions.actions.is_empty());
+            let reply = save(
+                json!({"name":"Valid","triggers":[{"type":101}],"subActions":[{"type":99900,"subActions":[{"type":1020,"id":"kept"}]}]}),
+            );
+            assert_eq!(reply["status"], "ok", "{reply}");
+            let config = e.config();
+            let action = &config.actions.actions[0];
+            assert_eq!(reply["saved"], action.id);
+            assert!(!action.id.is_empty());
+            assert!(action.enabled);
+            assert_eq!(action.queue.as_deref(), Some(crate::engine::DEFAULT_QUEUE));
+            let group = &action.sub_actions[0];
+            assert_ne!(action.triggers[0]["id"], group["id"]);
+            assert!(action.triggers[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+            assert!(group["id"].as_str().is_some_and(|id| !id.is_empty()));
+            assert_eq!(group["subActions"][0]["id"], "kept");
+            assert_eq!(group["subActions"][0]["parentId"], group["id"]);
+            drop(config);
+            assert_eq!(save(json!({"enabled":false}))["status"], "ok");
+            assert!(!e.config().actions.actions[1].enabled);
+        });
+    }
+
+    #[test]
+    fn raw_timer_save_uses_interval_and_link_validation() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions":[{"id":"a","name":"Action"}]}));
+            let save = |item| answer(&e, &json!({"request":"StreamerzSave","what":"timer","item":item}), true).unwrap();
+            for item in [
+                json!({"enabled":false,"interval":0}),
+                json!({"enabled":false,"interval":30,"randomInterval":true,"upperInterval":10}),
+                json!({"enabled":true,"interval":30}),
+                json!({"enabled":true,"interval":30,"_linkedActions":["missing"]}),
+            ] {
+                assert_eq!(save(item)["status"], "error");
+                assert!(e.config().timers.is_empty());
+            }
+            let reply = save(json!({"id":"t","enabled":true,"interval":30,"_linkedActions":["a"],"counter":5}));
+            assert_eq!(reply["saved"], "t", "{reply}");
+            assert_eq!(e.config().actions.actions[0].triggers[0]["timerId"], "t");
+            assert_eq!(
+                save(json!({"id":"t","enabled":true,"interval":35,"counter":0}))["saved"],
+                "t"
+            );
+            assert_eq!(e.config().timers[0]["counter"], 5);
+        });
+    }
+
+    #[test]
+    fn rejected_import_and_group_operations_report_the_specific_cause() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": [],"groups":["One","Two"]}));
+            e.change(|c| {
+                c.action_groups.insert("Overlay".into(), json!({}));
+            });
+            let ask = |req: Value| answer(&e, &req, true).unwrap();
+            let reply = ask(json!({"request":"StreamerzActionImport","export":{"data":{"actions":[
+                {"name":"First","subActions":[{"type":6,"command":"fixture-a"}]},
+                {"name":"Second","subActions":[{"type":6,"command":"fixture-b"}]}
+            ]}}}));
+            assert_eq!(reply["status"], "error");
+            for program in ["fixture-a", "fixture-b"] {
+                assert!(reply["error"].as_str().unwrap().contains(program));
+            }
+            assert!(e.config().actions.actions.is_empty());
+            for (op, group, name, expected) in [
+                ("create", " ", "", "group name is required"),
+                ("create", "One", "", "group already exists"),
+                ("rename", "Missing", "Other", "group not found"),
+                ("rename", "One", " ", "new group name is required"),
+                ("rename", "One", "One", "new group name is the same as the current name"),
+                ("rename", "One", "Two", "new group name is already in use"),
+                ("delete", "Overlay", "", "overlay_delete"),
+            ] {
+                let reply =
+                    ask(json!({"request":"StreamerzManageActionGroup","operation":op,"group":group,"name":name}));
+                assert_eq!(reply["status"], "error", "{reply}");
+                assert!(reply["error"].as_str().unwrap().contains(expected), "{reply}");
+            }
+        });
+    }
+
+    #[test]
+    fn http_cors_echoes_allowed_origins_and_refuses_untrusted_preflights() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            e.change(|c| c.websockets.allowed_origins = "https://overlays.example.test".into());
+            async fn send(e: &Rc<Engine>, raw: &str) -> String {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (server, _) = listener.accept().await.unwrap();
+                client.write_all(raw.as_bytes()).await.unwrap();
+                http_one(e, server).await.unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await.unwrap();
+                reply
+            }
+            let credits = send(&e, "GET /GetCredits HTTP/1.1\r\nOrigin: null\r\n\r\n").await;
+            assert!(credits.starts_with("HTTP/1.1 200 "));
+            assert!(credits.contains("Access-Control-Allow-Origin: null\r\n"));
+            let local = send(&e, "GET /GetActions HTTP/1.1\r\nOrigin: http://127.0.0.1:3000\r\n\r\n").await;
+            assert!(local.contains("Access-Control-Allow-Origin: http://127.0.0.1:3000\r\n"));
+            for path in ["/overlays/call", "/DoAction"] {
+                let preflight = |origin| {
+                    format!("OPTIONS {path} HTTP/1.1\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n")
+                };
+                let allowed = send(&e, &preflight("https://overlays.example.test")).await;
+                assert!(allowed.starts_with("HTTP/1.1 204 "));
+                assert!(allowed.contains("Access-Control-Allow-Origin: https://overlays.example.test\r\n"));
+                assert!(allowed.contains("Access-Control-Allow-Methods: POST\r\n"));
+                assert!(allowed.contains("Access-Control-Allow-Headers: Content-Type\r\n"));
+                let refused = send(&e, &preflight("https://other.example.test")).await;
+                assert!(refused.starts_with("HTTP/1.1 403 "));
+                assert!(!refused.contains("Access-Control-Allow-Origin"));
+                if path == "/DoAction" {
+                    let opaque = send(&e, &preflight("null")).await;
+                    assert!(opaque.starts_with("HTTP/1.1 403 "));
+                    assert!(!opaque.contains("Access-Control-Allow-Origin"));
+                }
+            }
+            let post = send(
+                &e,
+                "POST /DoAction HTTP/1.1\r\nOrigin: https://overlays.example.test\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await;
+            assert!(post.starts_with("HTTP/1.1 400 "));
+            assert!(post.contains("Access-Control-Allow-Origin: https://overlays.example.test\r\n"));
+            let app = send(&e, "GET /GetActions HTTP/1.1\r\n\r\n").await;
+            assert!(app.starts_with("HTTP/1.1 200 "));
+            assert!(!app.contains("Access-Control-Allow-Origin"));
+        });
+    }
+
+    #[test]
     fn authoring_rejects_entities_without_a_config_list() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
@@ -2541,6 +3196,70 @@ mod tests {
                 assert_eq!(reply["id"], "edit");
                 assert_eq!(reply["status"], "error");
                 assert!(reply["error"].as_str().unwrap().starts_with("what: one of "));
+            }
+        });
+    }
+
+    #[test]
+    fn editing_and_deleting_stream_apps_closes_the_old_socket() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        async fn receive_upgrade(listener: &TcpListener) -> BufReader<TcpStream> {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            assert!(line.starts_with("GET "), "{line}");
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    return socket;
+                }
+            }
+        }
+
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            for kind in ["obs_connection", "slobs_connection"] {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let original = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let edited = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let e = crate::engine::tests::engine(json!({"actions": []}));
+                    let save = |listener: &TcpListener| {
+                        let request = json!({"request": "StreamerzSave", "what": kind, "item": {
+                            "id": "local", "name": "Local", "host": "127.0.0.1",
+                            "port": listener.local_addr().unwrap().port(), "autoConnect": false,
+                            "reconnect": true, "reconnectOnDisconnect": true
+                        }});
+                        assert_eq!(authoring_for(&e, &request, false).unwrap()["saved"], "local");
+                    };
+                    save(&original);
+                    assert!(e.obs().is_none(), "saving settings does not start an OBS runner");
+                    crate::core::connections::apply(&e, kind, "local", "connect").unwrap();
+                    let mut old_socket = receive_upgrade(&original).await;
+                    save(&edited);
+                    // Closed by the edit itself, before the new socket is even taken.
+                    assert_eq!(
+                        old_socket.read(&mut [0]).await.unwrap(),
+                        0,
+                        "the old socket remains open"
+                    );
+                    let mut new_socket = receive_upgrade(&edited).await;
+
+                    authoring_for(
+                        &e,
+                        &json!({"request": "StreamerzDelete", "what": kind, "itemId": "local"}),
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        new_socket.read(&mut [0]).await.unwrap(),
+                        0,
+                        "the deleted socket remains open"
+                    );
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{kind} did not apply its settings to the running connection"));
             }
         });
     }
@@ -3774,6 +4493,51 @@ mod tests {
             assert_eq!(engine.config().window.w, 1280);
             assert_eq!(engine.config().window.h, 900);
             assert!(engine.config().window.maximized);
+        });
+    }
+
+    #[test]
+    fn page_and_window_state_are_kept_quietly_and_saved_only_when_they_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SAVES: AtomicUsize = AtomicUsize::new(0);
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config = tokio::sync::watch::channel(crate::Config::default()).0;
+            let engine = crate::engine::Engine::new(std::sync::Arc::new(config), |_| {
+                SAVES.fetch_add(1, Ordering::SeqCst);
+            });
+            let mut watcher = engine.subscribe();
+            watcher.borrow_and_update();
+            let ask = |request: serde_json::Value| super::answer(&engine, &request, true).unwrap();
+            let place =
+                json!({"request": "StreamerzWindowState", "x": 10, "y": 20, "w": 900, "h": 700, "maximized": false});
+
+            assert_eq!(
+                ask(json!({"request": "StreamerzSelectPage", "page": "Settings"}))["status"],
+                "ok"
+            );
+            assert_eq!(engine.config().window.tab, "Settings");
+            // Reading a page remembers it too, the same quiet way.
+            assert_eq!(
+                ask(json!({"request": "StreamerzCoreView", "domain": "log"}))["status"],
+                "ok"
+            );
+            assert_eq!(engine.config().window.tab, "Log");
+            assert_eq!(ask(place.clone())["status"], "ok");
+            assert_eq!((engine.config().window.x, engine.config().window.w), (Some(10), 900));
+            // No settings watcher woke: none of them reads the window's page or place.
+            assert!(!watcher.has_changed().unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            assert_eq!(SAVES.load(Ordering::SeqCst), 1, "one save for the burst");
+
+            // The same page and place again (a startup, a move that ends where it began): nothing is saved.
+            ask(json!({"request": "StreamerzSelectPage", "page": "Log"}));
+            ask(json!({"request": "StreamerzCoreView", "domain": "log"}));
+            ask(place);
+            ask(json!({"request": "StreamerzWindowState", "w": 100, "h": 100}));
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            assert_eq!(SAVES.load(Ordering::SeqCst), 1);
+            assert_eq!((engine.config().window.w, engine.config().window.h), (900, 700));
         });
     }
 

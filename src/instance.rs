@@ -6,29 +6,35 @@ use std::path::Path;
 
 /// The operating system releases the lock even if the process crashes.
 pub fn acquire(dir: &Path) -> io::Result<File> {
-    std::fs::create_dir_all(dir)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("instance.lock"))?;
+    let file = open(dir)?;
     file.try_lock().map_err(io::Error::from)?;
     Ok(file)
 }
 
+fn open(dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("instance.lock"))
+}
+
 /// A restarted process allows the previous process time to release its lock.
 pub fn acquire_after_restart(dir: &Path) -> io::Result<File> {
-    for _ in 0..50 {
-        match acquire(dir) {
-            Ok(lock) => return Ok(lock),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(100))
+    use std::time::{Duration, Instant};
+    let file = open(dir)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match file.try_lock().map_err(io::Error::from) {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => return Err(e),
         }
     }
-    acquire(dir)
 }
 
 /// Asks the copy that holds the lock to show its window, through its own WebSocket server (as the
@@ -105,7 +111,7 @@ mod tests {
         let first = acquire(&dir).unwrap();
         let path = dir.clone();
         let child = std::thread::spawn(move || acquire_after_restart(&path));
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::thread::sleep(std::time::Duration::from_millis(5_300));
         drop(first);
         drop(child.join().unwrap().unwrap());
         std::fs::remove_dir_all(dir).unwrap();

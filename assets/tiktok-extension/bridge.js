@@ -25,9 +25,15 @@ function disconnect() {
   closeContext().catch(() => {});
 }
 
+// The context expires after 90 s without a request: never under one that is running.
 let idleTimer = null;
+let running = 0;
+let hasContext = false;
+function awake() {
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+}
 function touch() {
-  if (idleTimer) clearTimeout(idleTimer);
+  awake();
   idleTimer = setTimeout(() => { closeContext().catch(() => {}); }, 90000);
 }
 
@@ -48,8 +54,9 @@ function setupFirefoxListener() {
 }
 
 async function closeContext() {
-  if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  awake();
   if (creating) await creating.catch(() => {});
+  hasContext = false;
   if (hasOffscreen) {
     if ((await ext.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length) {
       await ext.offscreen.closeDocument();
@@ -114,7 +121,7 @@ async function context() {
       }
       document.body.appendChild(ffFrame);
     }
-  })();
+  })().then(() => { hasContext = true; });
   try { await creating; } finally { creating = null; }
 }
 
@@ -137,36 +144,51 @@ async function handle(m) {
     return { cookie: cookies.filter(c => keep.has(c.name)).map(c => c.name + "=" + c.value).join("; ") };
   }
   if (!["page", "fetch", "search"].includes(m.op)) throw new Error("unknown request " + m.op);
-  await context();
-  if (epoch !== generation) throw new Error("Streamerz closed");
-  let result;
-  if (hasOffscreen) {
-    try { result = await ext.runtime.sendMessage({ target: "offscreen", request: m }); }
-    catch (error) {
-      if (epoch !== generation) throw error;
-      await closeContext();
-      if (m.op === "fetch" && (m.init?.method || "GET").toUpperCase() !== "GET") throw error;
-      await context();
-      if (epoch !== generation) throw new Error("Streamerz closed");
-      result = await ext.runtime.sendMessage({ target: "offscreen", request: m });
-    }
-  } else {
+  running++;
+  awake();
+  try {
+    await context();
+    if (epoch !== generation) throw new Error("Streamerz closed");
+    const result = await (hasOffscreen ? askOffscreen(m, epoch) : askFrame(m));
+    if (result?.error) await closeContext();
+    return result;
+  } finally {
+    if (!--running && hasContext) touch();
+  }
+}
+
+async function askOffscreen(m, epoch) {
+  try { return await ext.runtime.sendMessage({ target: "offscreen", request: m }); }
+  catch (error) {
+    if (epoch !== generation) throw error;
+    await closeContext();
+    if (m.op === "fetch" && (m.init?.method || "GET").toUpperCase() !== "GET") throw error;
+    await context();
+    if (epoch !== generation) throw new Error("Streamerz closed");
+    return ext.runtime.sendMessage({ target: "offscreen", request: m });
+  }
+}
+
+async function askFrame(m) {
+  const frame = ffFrame;
+  try {
     const state = await Promise.race([ffReady, new Promise((_, reject) => {
       const timer = setTimeout(() => reject(new Error("TikTok didn't load. Try again, or log in from Accounts.")), 30000);
       ffReady.then(() => clearTimeout(timer));
     })]);
     if (state.error) throw Object.assign(new Error(state.error), { code: state.code });
     if (!ffFrame?.contentWindow) throw new Error("Streamerz closed");
-    result = await new Promise(resolve => {
-      const id = ++ffNext;
-      const timer = setTimeout(() => { ffPending.delete(id); resolve({ error: "TikTok didn't answer. Try again." }); }, 30000);
-      ffPending.set(id, { resolve, timer });
-      ffFrame.contentWindow.postMessage({ streamerz: true, id, request: m }, ORIGIN);
-    });
+  } catch (error) {
+    // A frame that didn't load never will: the next request gets a new one.
+    if (frame && ffFrame === frame) await closeContext().catch(() => {});
+    throw error;
   }
-  if (result?.error) await closeContext();
-  else touch();
-  return result;
+  return new Promise(resolve => {
+    const id = ++ffNext;
+    const timer = setTimeout(() => { ffPending.delete(id); resolve({ error: "TikTok didn't answer. Try again." }); }, 30000);
+    ffPending.set(id, { resolve, timer });
+    ffFrame.contentWindow.postMessage({ streamerz: true, id, request: m }, ORIGIN);
+  });
 }
 
 const SETUP_RE = /^file:\/\/.*\/tiktok-setup\.html([?#]|$)/;

@@ -283,11 +283,59 @@ struct Access {
     why: [String; 4],
 }
 
+/// Fields supplied by events since the latest refresh began.
+#[derive(Default, Clone, Copy)]
+struct PushedFields {
+    title: bool,
+    category: bool,
+    language: bool,
+    labels: bool,
+    ads: bool,
+    live: bool,
+    paused: bool,
+}
+
+impl PushedFields {
+    fn preserve(self, current: &mut Info, found: &mut Info) {
+        if self.title {
+            found.title = std::mem::take(&mut current.title);
+            found.known = current.known;
+        }
+        if self.category {
+            found.category = std::mem::take(&mut current.category);
+        }
+        if self.language {
+            found.language = std::mem::take(&mut current.language);
+        }
+        if self.labels {
+            found.labels = std::mem::take(&mut current.labels);
+        }
+        if self.ads {
+            found.ads = std::mem::take(&mut current.ads);
+        }
+        if self.live {
+            found.live = current.live;
+            found.since = current.since;
+            if current.live == Some(true) {
+                found.nothing = false;
+            } else {
+                found.viewers = current.viewers;
+                found.likes = current.likes;
+                found.coins = current.coins;
+            }
+        }
+        if self.paused {
+            found.paused = current.paused;
+        }
+    }
+}
+
 /// What the platforms said last, and how the last thing asked went.
 #[derive(Default, Clone)]
 struct Seen {
     access: Access,
     info: [Info; 4],
+    pushed: [PushedFields; 4],
     obs: Vec<ObsState>,
     obs_inventories: Vec<(String, crate::core::outputs::Inventory)>,
     note: String,
@@ -331,6 +379,7 @@ impl Seen {
             return None;
         }
         self.requested = self.requested.wrapping_add(1).max(1);
+        self.pushed = [PushedFields::default(); 4];
         self.busy = mutation;
         Some(self.requested)
     }
@@ -1361,14 +1410,16 @@ fn ask_inner(engine: &Rc<Engine>, steps: Vec<Step>, force: bool, clear_note: boo
             }
             for (platform, found) in [i0, i1, i2, i3].into_iter().enumerate() {
                 match found {
-                    Some(found) => {
-                        if platform == YOUTUBE {
+                    Some(mut found) => {
+                        let pushed = seen.pushed[platform];
+                        if platform == YOUTUBE && !pushed.live {
                             if found.error.is_empty() {
                                 YOUTUBE_ASKED.set(Some(Instant::now()));
                             } else {
                                 YOUTUBE_ASKED.set(None);
                             }
                         }
+                        pushed.preserve(&mut seen.info[platform], &mut found);
                         seen.info[platform] = found;
                     }
                     // YouTube, read lately: what it said then stands.
@@ -1392,7 +1443,7 @@ fn ask_inner(engine: &Rc<Engine>, steps: Vec<Step>, force: bool, clear_note: boo
         if applied {
             let inventories = cached_obs_inventories();
             if !inventories.is_empty() {
-                let _ = crate::core::preflight::evaluate_inventories(&e, &inventories, None, None);
+                let _ = crate::core::preflight::evaluate_inventories(&e, &inventories, None);
             }
             crate::host::changed();
         }
@@ -1411,8 +1462,10 @@ fn apply_push(
             return false;
         }
         let info = &mut seen.info[i];
+        let pushed = &mut seen.pushed[i];
         let mut changed = false;
         if let Some(title) = title {
+            pushed.title = true;
             let title = title.trim();
             if info.title != title || !info.known {
                 info.title = title.to_owned();
@@ -1421,6 +1474,7 @@ fn apply_push(
             }
         }
         if let Some(category) = category {
+            pushed.category = true;
             let category = category.trim();
             if info.category != category {
                 info.category = category.to_owned();
@@ -1429,6 +1483,7 @@ fn apply_push(
         }
         if let Some((language, labels)) = twitch_extra {
             if let Some(language) = language {
+                pushed.language = true;
                 let language = language.trim();
                 if info.language != language {
                     info.language = language.to_owned();
@@ -1436,6 +1491,7 @@ fn apply_push(
                 }
             }
             if let Some(labels) = labels {
+                pushed.labels = true;
                 if info.labels != labels {
                     info.labels = labels;
                     changed = true;
@@ -1472,6 +1528,7 @@ pub fn ad_started(platform: &str, length: u64) {
         if seen.received == 0 || !seen.access.shown[i] {
             return false;
         }
+        seen.pushed[i].ads = true;
         let info = &mut seen.info[i];
         info.ads = if length > 0 {
             trf("stream.ad_running", &[("seconds", &length.to_string())])
@@ -1492,6 +1549,7 @@ pub fn tiktok_paused(paused: bool) {
         if seen.received == 0 || !seen.access.shown[TIKTOK] {
             return false;
         }
+        seen.pushed[TIKTOK].paused = true;
         let info = &mut seen.info[TIKTOK];
         if info.paused == paused {
             return false;
@@ -1518,6 +1576,7 @@ pub fn live_changed(platform: &str, live: bool) {
         return;
     };
     let changed = SEEN.with_borrow_mut(|seen| {
+        seen.pushed[i].live = true;
         let info = &mut seen.info[i];
         if info.live == Some(live) {
             return false;
@@ -1527,6 +1586,7 @@ pub fn live_changed(platform: &str, live: bool) {
         if live {
             info.nothing = false;
         } else {
+            seen.pushed[i].paused = true;
             info.viewers = None;
             info.paused = false;
             info.likes = None;
@@ -2276,7 +2336,8 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
         }
     };
     if matches!(action, "obs.start_all" | "obs.stop_all") {
-        let op = if action == "obs.start_all" { "start" } else { "stop" };
+        let start = action == "obs.start_all";
+        let config = engine.config();
         let targets: Vec<(String, Vec<String>)> = now
             .obs_inventories
             .iter()
@@ -2284,12 +2345,13 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                 let ids: Vec<String> = inv
                     .outputs
                     .iter()
-                    .filter(|o| o.required && o.controllable)
+                    .filter(|o| o.controllable && o.required_by(&inv.connection_id, &config.obs_output_prefs))
                     .map(|o| o.id.clone())
                     .collect();
                 (!ids.is_empty()).then(|| (inv.connection_id.clone(), ids))
             })
             .collect();
+        drop(config);
         if targets.is_empty() {
             return Err(tr("preflight.state_ignored").into());
         }
@@ -2301,9 +2363,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
         tokio::task::spawn_local(async move {
             let mut errors = Vec::new();
             for (conn_id, ids) in targets {
-                match crate::core::outputs::request(&e, &json!({"op": op, "connectionId": conn_id, "outputs": ids}))
-                    .await
-                {
+                match crate::core::outputs::change_required(&e, &conn_id, &ids, start).await {
                     Ok(value) => {
                         for item in value["results"].as_array().into_iter().flatten() {
                             if item["state"] == "error" {
@@ -3889,6 +3949,90 @@ mod tests {
         assert_eq!(seen().info[TWITCH].title, "");
     }
 
+    #[test]
+    fn refresh_waiting_on_obs_preserves_newer_pushed_metadata() {
+        struct WaitingObs(Rc<tokio::sync::Semaphore>);
+
+        impl crate::ports::ObsPort for WaitingObs {
+            fn send_request<'a>(
+                &'a self,
+                _: Option<&'a str>,
+                kind: &'a str,
+                _: Value,
+            ) -> crate::ports::Fut<'a, Result<Value, String>> {
+                Box::pin(async move {
+                    let _permit = self.0.acquire().await.unwrap();
+                    Ok(if kind == "GetStreamStatus" {
+                        json!({"outputActive": true})
+                    } else {
+                        json!({})
+                    })
+                })
+            }
+            fn send_batch<'a>(
+                &'a self,
+                _: Option<&'a str>,
+                _: bool,
+                _: Vec<Value>,
+            ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
+                unreachable!()
+            }
+            fn is_connected(&self, _: Option<&str>) -> bool {
+                true
+            }
+            fn connect(&self, _: Option<&str>) {
+                unreachable!()
+            }
+            fn disconnect(&self, _: Option<&str>) {
+                unreachable!()
+            }
+            fn reload(&self) {
+                unreachable!()
+            }
+        }
+
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config = serde_json::from_value(json!({"twitch": {"broadcaster": {
+                "userId": "1", "login": "me", "token": {"accessToken": "a", "expiresAt": u64::MAX / 2}
+            }}}))
+            .unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            crate::scenario::fakes::install(
+                &engine,
+                &json!({"twitch": {"GET channels": {"data": [
+                    {"title": "A", "game_name": "Read during refresh", "broadcaster_language": "en", "tags": ["Art"]}
+                ]}}}),
+                None,
+            );
+            let gate = Rc::new(tokio::sync::Semaphore::new(0));
+            engine.set_obs(Rc::new(WaitingObs(gate.clone())));
+            let mut initial = ready([true, false, false, false]);
+            initial.info[TWITCH].category = "Same category".into();
+            reset(initial);
+            crate::catalog::set(KNOWN_CATEGORIES, Vec::new());
+            assert!(ask(&engine, Vec::new(), false));
+            for _ in 0..30 {
+                tokio::task::yield_now().await;
+            }
+            assert!(crate::catalog::id_of(KNOWN_CATEGORIES, "Read during refresh").is_some());
+            assert_eq!(seen().received, 1, "OBS still holds the refresh");
+            pushed_twitch(Some("B"), Some("Same category"), Some("pt"), None);
+            gate.add_permits(1);
+            for _ in 0..30 {
+                tokio::task::yield_now().await;
+            }
+            let after = seen();
+            assert_eq!(after.received, 2);
+            assert!(after.obs[0].streaming);
+            assert_eq!(after.info[TWITCH].title, "B");
+            assert_eq!(after.info[TWITCH].category, "Same category");
+            assert_eq!(after.info[TWITCH].language, "pt");
+            assert_eq!(after.info[TWITCH].tags, ["Art"]);
+            crate::scenario::fakes::uninstall();
+        });
+    }
+
     /// Real answers (trimmed), as the platforms gave them on 2026-11-15.
     #[test]
     fn each_platform_answer_reads_into_what_the_card_shows() {
@@ -4586,6 +4730,54 @@ mod tests {
             assert!(seen().trouble, "disconnected OBS error must surface in status note");
             assert!(!seen().note.is_empty());
             assert!(!seen().busy);
+        });
+    }
+
+    #[test]
+    fn start_all_skips_outputs_ignored_since_the_cached_obs_read() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let fakes = crate::scenario::fakes::install(
+                &engine,
+                &json!({"obs": {
+                    "GetStreamStatus": {"$seq": [{"outputActive": false}, {"outputActive": false}, {"outputActive": true}]},
+                    "GetStreamServiceSettings": {"streamServiceSettings": {"service": "Twitch"}},
+                    "GetOutputList": {"outputs": [{"outputName": "YouTube", "outputActive": false,
+                        "outputFlags": {"OBS_OUTPUT_SERVICE": true}}]}
+                }}),
+                None,
+            );
+            let mut initial = ready([false; 4]);
+            initial.obs_inventories = crate::core::preflight::discover_all(&engine).await;
+            let outputs = &initial.obs_inventories[0].1.outputs;
+            assert_eq!(outputs.len(), 2);
+            assert!(outputs.iter().all(|output| output.required));
+            let youtube = outputs[1].clone();
+            reset(initial);
+            crate::core::preflight::set_output_choice(&engine, "default", &youtube.source, &youtube.key, 5).unwrap();
+            assert!(
+                seen().obs_inventories[0].1.outputs[1].required,
+                "the cached read is still stale"
+            );
+            act(&engine, "obs.start_all").unwrap();
+            for _ in 0..30 {
+                tokio::task::yield_now().await;
+            }
+            let starts: Vec<_> = fakes
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|call| {
+                    call["call"]
+                        .as_str()
+                        .filter(|name| name.starts_with("Start"))
+                        .map(str::to_owned)
+                })
+                .collect();
+            assert_eq!(starts, ["StartStream"]);
+            assert!(!seen().busy && !seen().trouble, "{}", seen().note);
+            crate::scenario::fakes::uninstall();
         });
     }
 }

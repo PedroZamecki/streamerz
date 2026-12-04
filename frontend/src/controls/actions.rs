@@ -385,7 +385,10 @@ impl ActionsPage {
                 return false;
             }
             if let Some(err) = crate::error::StreamerzError::from_response(&value) {
-                self.error = Some(err);
+                // Said in the picker: the page's own error line is hidden under the dialog.
+                if let Some(picker) = &self.picker {
+                    picker.update(cx, |picker, cx| picker.set_error(err, cx));
+                }
             } else if let Some(picker) = &self.picker {
                 let form = cx.new(|cx| Form::new(value, format!("{}:save", self.route), window, cx));
                 self.follow(&form, cx);
@@ -464,17 +467,10 @@ impl Render for ActionsPage {
             };
         let stacked = content < 760.;
         let idle = !self.model["actions"]["editor"].is_object();
-        if idle {
-            return div()
-                .size_full()
-                .flex()
-                .gap(px(SPACE_MD))
-                .child(div().flex_1().min_w_0().child(self.actions.clone()))
-                .into_any_element();
-        }
         // The frame's left and right padding is outside the page: widths follow from it.
         let inner = content - 2. * PAGE_PAD_X;
-        let (left_width, right_width) = if stacked {
+        // With nothing open the tree has the whole page.
+        let (left_width, right_width) = if idle || stacked {
             (inner, inner)
         } else {
             (340., inner - 340. - SPACE_MD)
@@ -491,6 +487,28 @@ impl Render for ActionsPage {
                 cx,
             )
         });
+        let mut column = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .text_size(px(FONT_BODY))
+            .line_height(px(LINE_BODY))
+            .gap(px(SPACE_SM));
+        if let Some(err) = &self.error {
+            column = column.child(super::notice::error(err, cx));
+        }
+        if idle {
+            return div()
+                .relative()
+                .size_full()
+                .child(column.child(div().flex_1().min_h_0().child(self.actions.clone())))
+                .into_any_element();
+        }
         if let Some(pane) = &self.triggers {
             pane.update(cx, |pane, cx| {
                 pane.set_options(
@@ -644,21 +662,6 @@ impl Render for ActionsPage {
             .when(stacked, |left| left.h(px(210.)).w_full().flex_shrink_0())
             .when(!stacked, |left| left.w(px(340.)).h_full().flex_shrink_0())
             .child(self.actions.clone());
-        let mut column = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .text_size(px(FONT_BODY))
-            .line_height(px(LINE_BODY))
-            .gap(px(SPACE_SM));
-        if let Some(err) = &self.error {
-            column = column.child(super::notice::error(err, cx));
-        }
         if stacked {
             // Too narrow for two panes: the whole page scrolls instead of squeezing the editor.
             return div()
@@ -712,6 +715,144 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
             div().size_full().child(self.0.clone())
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_pick_whose_form_fails_says_why_inside_the_picker(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let model = json!({"actions": {"tree": {"title": "Actions", "nodes": [], "buttons": []}}});
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<ActionsPage>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let s = slot.clone();
+        let window = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: gpui_kit::Point::default(),
+                size: size(px(1000.), px(700.)),
+            };
+            let (window, _) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let page = cx.new(|cx| ActionsPage::new(model, "actions".into(), window, cx));
+                    *s.borrow_mut() = Some(page.clone());
+                    cx.new(|_| ActionsHost(page))
+                },
+            )
+            .expect("open test window");
+            window.downcast::<gpui_kit::base::Root>().expect("root window")
+        });
+        let page = slot.borrow().clone().expect("actions page created");
+        let picker = json!({
+            "kind": "trigger",
+            "title": "Add Trigger",
+            "hint": "Pick a trigger",
+            "nodes": [{"id": "101", "kind": "item", "label": "Follow", "detail": {"title": "Follow", "text": "A new follower."}}]
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            page.update(cx, |page, cx| page.apply("picker", picker, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let picker = page.read(cx).picker.clone().expect("picker open");
+            picker.update(cx, |picker, cx| picker.select_for_test("101", cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(page.read(cx).picker_choice, "101");
+            let reply = json!({"status": "error", "error": "Twitch is not connected"});
+            page.update(cx, |page, cx| page.apply("picker-form:101", reply, window, cx));
+            window.render_frame(cx);
+            assert!(
+                page.read(cx).error.is_none(),
+                "not on the page, hidden under the dialog"
+            );
+            let (inside, error) = (window.find("picker").bounds(), window.find("validation-error").bounds());
+            assert!(
+                inside.contains(&error.origin) && inside.contains(&error.bottom_right()),
+                "{error:?} inside the picker {inside:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn with_nothing_open_errors_show_and_the_tree_fits_a_narrow_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let buttons: Vec<_> = ["edit", "rename", "duplicate", "delete"]
+            .map(|id| json!({"id": id, "label": id}))
+            .into();
+        let model = json!({
+            "actions": {
+                "tree": {
+                    "title": "Actions",
+                    "nodes": [{"id": "a:1", "kind": "action", "label": "Shoutout"}],
+                    "buttons": buttons
+                }
+            }
+        });
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<ActionsPage>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let s = slot.clone();
+        let window = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: gpui_kit::Point::default(),
+                size: size(px(340.), px(600.)),
+            };
+            let (window, _) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let page = cx.new(|cx| ActionsPage::new(model, "actions".into(), window, cx));
+                    *s.borrow_mut() = Some(page.clone());
+                    cx.new(|_| ActionsHost(page))
+                },
+            )
+            .expect("open test window");
+            window.downcast::<gpui_kit::base::Root>().expect("root window")
+        });
+        let page = slot.borrow().clone().expect("actions page created");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("validation-error").is_none());
+            page.update(cx, |page, cx| {
+                page.apply("act", json!({"status": "error", "error": "Import failed"}), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("validation-error").is_some(),
+                "the error shows with no action open"
+            );
+            // The tree knows its width: four buttons don't fit on one line here, so they wrap.
+            let (first, last) = (
+                window.find("actions-edit-0").bounds(),
+                window.find("actions-delete-3").bounds(),
+            );
+            assert!(
+                last.top() >= first.bottom(),
+                "{first:?} and {last:?} must be on different lines"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

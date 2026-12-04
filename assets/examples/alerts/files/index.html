@@ -90,6 +90,8 @@ function show(line) {
   // "From" is a platforms setting: the list of the ones ticked.
   if (Array.isArray(settings.platforms) && !settings.platforms.includes(line.platform)) return;
   if (never.has(line.icon)) return;
+  // A TikTok combo (giftType 1) comes once per tick: one card, for its last tick (repeatEnd).
+  if (line.kind === "gift" && line.args && line.args.giftType === 1 && line.args.repeatEnd !== true) return;
   if (settings[kinds[line.icon] || "rewards"] === false) return;
 
   const card = document.createElement("div");

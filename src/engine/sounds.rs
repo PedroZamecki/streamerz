@@ -213,7 +213,7 @@ impl Engine {
             .any(|f| f.name == file)
         {
             // Served by Streamerz: the page loads it from where it is served.
-            crate::overlays::url(&config, overlay, file)
+            crate::overlays::url_at("", overlay, file)
         } else {
             return Err(format!("{file} is not one of {overlay}'s files nor a web address"));
         };

@@ -122,7 +122,7 @@ impl Sections {
             return false;
         }
         self.sent_text.insert(key.to_owned(), value.clone());
-        let id = format!("{}:{}", self.route, if commit { "commit" } else { "text" });
+        let id = format!("{}:{}:{key}", self.route, if commit { "commit" } else { "text" });
         send(json!({
             "request": "StreamerzCoreSetting",
             "domain": self.domain,
@@ -169,8 +169,16 @@ impl Sections {
                             .map(IndexPath::new);
                         match self.selects.get(&key) {
                             Some(select) => {
-                                if select.read(cx).selected_index(cx) != selected {
-                                    select.update(cx, |select, cx| select.set_selected_index(selected, window, cx));
+                                // The items follow the model (a new language renames them); `self.model`
+                                // still holds the ones the box shows.
+                                let renamed = options_of(&self.model, &key) != Some(&control["options"]);
+                                if renamed || select.read(cx).selected_index(cx) != selected {
+                                    select.update(cx, |select, cx| {
+                                        if renamed {
+                                            select.set_items(options, window, cx);
+                                        }
+                                        select.set_selected_index(selected, window, cx);
+                                    });
                                 }
                             }
                             None => {
@@ -295,7 +303,16 @@ impl Sections {
             }
             return false;
         }
+        // A text setting's reply names its key: `commit:host`.
+        let (operation, text_key) = match operation.split_once(':') {
+            Some((operation @ ("text" | "commit"), key)) => (operation, Some(key)),
+            _ => (operation, None),
+        };
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
+            // Refused: not kept as sent, so Enter sends it again, and the page is read for what is saved.
+            if let Some(key) = text_key {
+                self.sent_text.remove(key);
+            }
             if operation == "dialog-view" {
                 self.opening = false;
             }
@@ -311,7 +328,7 @@ impl Sections {
                 self.error = Some(err);
             }
             cx.notify();
-            return operation == "set";
+            return operation == "set" || text_key.is_some();
         }
         self.error = None;
         match operation {
@@ -576,6 +593,16 @@ impl Sections {
             _ => div().into_any_element(),
         }
     }
+}
+
+/// The options the select of row `key` has in `model`.
+fn options_of<'a>(model: &'a Value, key: &str) -> Option<&'a Value> {
+    model["sections"]
+        .as_array()?
+        .iter()
+        .flat_map(|section| section["rows"].as_array().into_iter().flatten())
+        .find(|row| row["key"] == key)
+        .map(|row| &row["control"]["options"])
 }
 
 /// A card's frame: rounded, bordered, a shade apart from the page.
@@ -1170,13 +1197,24 @@ impl Render for Sections {
                                         button.icon(Icon::empty().path("icons/search.svg")).label(value.clone())
                                     })
                                     .when_some(face, |button, face| {
+                                        let tone = super::body::icon_tone(cx);
                                         button.child(
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(SPACE_SM))
                                                 .child(
-                                                    img(face).size(px(18.)).rounded_full().object_fit(ObjectFit::Cover),
+                                                    img(face)
+                                                        .size(px(18.))
+                                                        .rounded_full()
+                                                        .object_fit(ObjectFit::Cover)
+                                                        .with_fallback(move || {
+                                                            Icon::empty()
+                                                                .path("icons/search.svg")
+                                                                .size(px(14.))
+                                                                .text_color(tone)
+                                                                .into_any_element()
+                                                        }),
                                                 )
                                                 .child(value.clone()),
                                         )
@@ -1252,13 +1290,32 @@ impl Render for Sections {
                                         },
                                     )
                                     .when_some(row["picture"].as_str(), |line, file| {
+                                        let pic_size = if plat { PICTURE } else { 20. };
+                                        let muted_bg = cx.theme().muted;
+                                        let tone = super::body::icon_tone(cx);
                                         line.child(
                                             img(std::path::PathBuf::from(file))
                                                 .id(SharedString::from(format!("picture-{key}")))
-                                                .size(px(if plat { PICTURE } else { 20. }))
+                                                .size(px(pic_size))
                                                 .rounded_full()
                                                 .flex_shrink_0()
-                                                .object_fit(ObjectFit::Cover),
+                                                .object_fit(ObjectFit::Cover)
+                                                .with_fallback(move || {
+                                                    div()
+                                                        .size(px(pic_size))
+                                                        .rounded_full()
+                                                        .bg(muted_bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::empty()
+                                                                .path("icons/user-round.svg")
+                                                                .size(px(14.))
+                                                                .text_color(tone),
+                                                        )
+                                                        .into_any_element()
+                                                }),
                                         )
                                     })
                                     .child({
@@ -1324,13 +1381,31 @@ impl Render for Sections {
                                         )
                                     })
                                     .when_some(row["picture"].as_str(), |line, file| {
+                                        let muted_bg = cx.theme().muted;
+                                        let tone = super::body::icon_tone(cx);
                                         line.child(
                                             img(std::path::PathBuf::from(file))
                                                 .id(SharedString::from(format!("picture-{key}")))
                                                 .size(px(PICTURE))
                                                 .rounded_full()
                                                 .flex_shrink_0()
-                                                .object_fit(ObjectFit::Cover),
+                                                .object_fit(ObjectFit::Cover)
+                                                .with_fallback(move || {
+                                                    div()
+                                                        .size(px(PICTURE))
+                                                        .rounded_full()
+                                                        .bg(muted_bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::empty()
+                                                                .path("icons/user-round.svg")
+                                                                .size(px(14.))
+                                                                .text_color(tone),
+                                                        )
+                                                        .into_any_element()
+                                                }),
                                         )
                                     })
                                     .text_color(color)
@@ -1752,12 +1827,72 @@ mod tests {
                 let mode = sections.read(cx).selects.get("mode").cloned().expect("mode select");
                 assert_eq!(mode.read(cx).selected_index(cx).map(|i| i.row), Some(1));
 
+                // New option labels (another language) replace the old ones, keeping the selection.
+                let renamed = json!({
+                    "domain": "settings",
+                    "sections": [{
+                        "title": "General",
+                        "rows": [
+                            {"key": "mode", "label": "Mode", "control": {"type": "select", "options": ["Um", "Dois"], "value": 1}}
+                        ]
+                    }]
+                });
+                sections.update(cx, |s, cx| s.update_model(renamed, window, cx));
+                assert_eq!(mode.read(cx).selected_index(cx).map(|i| i.row), Some(1));
+                assert_eq!(mode.read(cx).selected_value().map(String::as_str), Some("Dois"));
+
                 // Error on dialog-view resets opening so a later refresh cannot hijack the dialog.
                 sections.update(cx, |s, cx| {
                     s.opening = true;
                     s.apply("dialog-view", json!({"status": "error", "error": "fail"}), window, cx);
                     assert!(!s.opening);
                 });
+
+                // The commit field back on screen, with something typed in it.
+                let shown = json!({
+                    "domain": "settings",
+                    "sections": [{
+                        "title": "General",
+                        "rows": [
+                            {"key": "host", "label": "Host", "control": {"type": "text", "value": "0.0.0.0", "commit": true}}
+                        ]
+                    }]
+                });
+                sections.update(cx, |s, cx| s.update_model(shown, window, cx));
+                window.render_frame(cx);
+                let host = sections.read(cx).inputs.get("host").cloned().expect("host input");
+                host.update(cx, |input, cx| input.focus(window, cx));
+                window.render_frame(cx);
+                window.input("9", cx);
+            })
+            .unwrap();
+            let press_enter = |cx: &mut TestAppContext| {
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.press("enter", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            };
+            press_enter(cx);
+
+            // A refused value is forgotten and the page read again, so Enter sends the same one again.
+            let typed = cx
+                .update_window(window.into(), |_, window, cx| {
+                    let host = sections.read(cx).inputs.get("host").cloned().expect("host input");
+                    let typed = host.read(cx).value().to_string();
+                    assert_ne!(typed, "0.0.0.0");
+                    assert_eq!(sections.read(cx).sent_text.get("host"), Some(&typed));
+                    sections.update(cx, |s, cx| {
+                        assert!(s.apply("commit:host", json!({"status": "error", "error": "fail"}), window, cx));
+                        assert!(!s.sent_text.contains_key("host"));
+                    });
+                    typed
+                })
+                .unwrap();
+            press_enter(cx);
+            cx.update_window(window.into(), |_, _, cx| {
+                assert_eq!(sections.read(cx).sent_text.get("host"), Some(&typed));
             })
             .unwrap();
         }

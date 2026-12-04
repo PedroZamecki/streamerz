@@ -63,6 +63,77 @@
 // streamerz.line(line, options) turns one into an element; the CSS above dresses it.
 let settings = streamerz.settings;
 let ignored = new Set();
+const EVENT_KINDS = new Set(["sub", "resub", "giftsub", "giftbomb", "member", "gift", "raid"]);
+const entries = [];
+
+function allowedEvent(line) {
+  if (!EVENT_KINDS.has(line.kind)) return false;
+  if (line.kind === "gift" && line.args && line.args.giftType === 1 && !line.args.repeatEnd) return false;
+  if (line.kind === "giftsub" && line.args && line.args.fromGiftBomb) return false;
+  return true;
+}
+
+function visible(entry) {
+  const { line, isEvent } = entry;
+  if (isEvent && settings.showEvents === false) return false;
+  if (Array.isArray(settings.platforms) && !settings.platforms.includes(line.platform)) return false;
+  if (ignored.has(String(line.user || "").toLowerCase())) return false;
+  if (settings.hideCommands !== false && !line.event && String(line.text || "").startsWith("!")) return false;
+  return true;
+}
+
+function render(entry, replay) {
+  const el = streamerz.line(entry.line, {
+    platform: settings.showPlatform !== false,
+    badges: settings.showBadges !== false,
+    avatar: settings.showAvatars === true,
+    time: settings.showTime === true,
+  });
+  if (replay) el.style.animation = "none";
+  if (entry.gone) el.classList.add("gone");
+  entry.el = el;
+  return el;
+}
+
+function drop(entry) {
+  if (entry.timers) entry.timers.forEach(clearTimeout);
+  entry.timers = null;
+  if (entry.el) {
+    entry.el.remove();
+    entry.el = null;
+  }
+  const idx = entries.indexOf(entry);
+  if (idx >= 0) entries.splice(idx, 1);
+}
+
+// Only as many messages as the setting says stay on the page.
+function trim() {
+  const max = Math.max(1, Number(settings.max) || 15);
+  let shown = entries.filter(e => e.el).length;
+  for (const entry of [...entries]) {
+    if (shown <= max) break;
+    if (entry.el) {
+      drop(entry);
+      shown--;
+    }
+  }
+  const cap = Math.max(max * 2, 50);
+  while (entries.length > cap) drop(entries[0]);
+}
+
+function redraw() {
+  const max = Math.max(1, Number(settings.max) || 15);
+  const matching = entries.filter(visible);
+  if (matching.length > max) {
+    for (const old of matching.slice(0, matching.length - max)) drop(old);
+  }
+  const shown = entries.filter(visible);
+  const keep = new Set(shown);
+  for (const entry of entries) {
+    if (!keep.has(entry)) entry.el = null;
+  }
+  chat.replaceChildren(...shown.map(entry => render(entry, true)));
+}
 
 streamerz.onSettings(s => {
   settings = s;
@@ -80,58 +151,49 @@ streamerz.onSettings(s => {
   root.setProperty("--font", s.font ? '"' + s.font + '"' : "system-ui");
   // The names to leave out (bots), one per line.
   ignored = new Set(String(s.ignore || "").split("\n").map(n => n.trim().toLowerCase()).filter(Boolean));
-  trim();
+  if (entries.length) redraw();
 });
 
-function drop(el) {
-  if (el._timers) el._timers.forEach(clearTimeout);
-  el.remove();
-}
-
-// Only as many messages as the setting says stay on the page.
-function trim() {
-  const max = Math.max(1, Number(settings.max) || 15);
-  while (chat.children.length > max) drop(chat.firstChild);
-}
-
-function add(line) {
-  // "From" is a platforms setting: the list of the ones ticked.
-  if (Array.isArray(settings.platforms) && !settings.platforms.includes(line.platform)) return;
-  if (ignored.has(String(line.user || "").toLowerCase())) return;
-  if (settings.hideCommands !== false && !line.event && String(line.text || "").startsWith("!")) return;
-  const el = streamerz.line(line, {
-    platform: settings.showPlatform !== false,
-    badges: settings.showBadges !== false,
-    avatar: settings.showAvatars === true,
-    time: settings.showTime === true,
-  });
-  chat.append(el);
+function add(line, isEvent = false) {
+  if (!line || line.deleted) return;
+  if (isEvent && !allowedEvent(line)) return;
+  const entry = { line, isEvent, el: null, timers: null, gone: false };
+  if (!visible(entry)) return;
+  entries.push(entry);
+  chat.append(render(entry, false));
   trim();
   const seconds = Number(settings.fadeAfter) || 0;
   if (seconds > 0) {
-    el._timers = [
-      setTimeout(() => el.classList.add("gone"), seconds * 1000),
-      setTimeout(() => drop(el), seconds * 1000 + 800),
+    entry.timers = [
+      setTimeout(() => { entry.gone = true; if (entry.el) entry.el.classList.add("gone"); }, seconds * 1000),
+      setTimeout(() => drop(entry), seconds * 1000 + 800),
     ];
   }
 }
 
 // history: the newest messages already in Streamerz, so the overlay is not empty when it opens.
-// removed: a moderator deleted one message (msgId) or all of a user's (userId).
-streamerz.chat(add, {
+// What a removal takes: one message (msgId), all of a user's (userId), or with neither the whole chat
+// of its platform (a moderator's /clear).
+function removes(r, platform, msg, user) {
+  if (r.platform && platform !== r.platform) return false;
+  if (r.msgId) return msg === r.msgId;
+  if (r.userId) return user === r.userId;
+  return !!r.platform;
+}
+
+// removed: a moderator deleted one message, all of a user's, or cleared the chat of a platform.
+streamerz.chat(line => add(line, false), {
   history: 10,
   removed: r => {
-    for (const el of [...chat.children]) {
-      const samePlatform = !r.platform || (el.dataset.user || "").startsWith(r.platform + ":");
-      if (r.msgId ? (el.dataset.msg === r.msgId && samePlatform) : (r.userId && el.dataset.user === r.platform + ":" + r.userId)) drop(el);
+    for (const entry of [...entries]) {
+      const { platform, msgId, userId } = entry.line;
+      if (removes(r, platform || "", msgId || "", userId || "")) drop(entry);
     }
   },
 });
 
-// Subs, gifts, raids and the like, in the same list (the setting turns them off).
-streamerz.alerts(line => {
-  if (settings.showEvents !== false) add(line);
-});
+// Subs, gifts and raids, in the same list (the setting turns them off).
+streamerz.alerts(line => add(line, true));
 </script>
 </body>
 </html>

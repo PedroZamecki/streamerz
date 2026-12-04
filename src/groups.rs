@@ -1371,11 +1371,28 @@ pub fn values(c: &Config, group: &str) -> Obj {
 pub fn set_values(c: &mut Config, group: &str, values: Obj) -> Result<(), String> {
     for d in settings_defs(&meta(c, group)) {
         if let Some(v) = values.get(&d.name).filter(|v| !d.accepts(v)) {
-            return Err(format!("{} must be a {}, not {v}", d.name, d.kind.name()));
+            return Err(format!(
+                "{} must be a {}, not {}",
+                d.name,
+                d.kind.name(),
+                shown_value(v)
+            ));
         }
     }
     c.action_group_variables.insert(group.into(), Value::Object(values));
     Ok(())
+}
+
+/// A value for an error message: short ones as they are, a long one or a list by what it is, so the
+/// message stays one line.
+fn shown_value(v: &Value) -> String {
+    let text = v.to_string();
+    match v {
+        Value::Array(items) => format!("a list of {}", items.len()),
+        Value::Object(_) => "an object".into(),
+        _ if text.chars().count() > 40 => format!("{}...", text.chars().take(40).collect::<String>()),
+        _ => text,
+    }
 }
 
 /// Ids of the group's commands and timers: those it lists, and commands whose group it is.
@@ -1755,6 +1772,15 @@ pub fn import_meta(c: &mut Config, groups: &Obj) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wrong_value_is_named_in_one_short_line() {
+        assert_eq!(shown_value(&json!([1, 2, 3])), "a list of 3");
+        assert_eq!(shown_value(&json!({"a": 1})), "an object");
+        assert_eq!(shown_value(&json!(12)), "12");
+        let long = shown_value(&json!("x".repeat(100)));
+        assert!(long.ends_with("...") && long.chars().count() == 43, "{long}");
+    }
+
     use super::*;
 
     #[test]
@@ -2446,10 +2472,11 @@ mod tests {
 
         // validate_import_meta checks validity without creating files on disk.
         let exported = export_meta(&c, &["Timer".to_string()]);
-        let before: usize = std::fs::read_dir(root()).map(|r| r.count()).unwrap_or(0);
+        // Only writing a group's files gives it a folder (`store`); a check must not get that far. Other
+        // tests share the groups folder, so counting its entries would race with them.
         validate_import_meta(&exported).unwrap();
-        let after: usize = std::fs::read_dir(root()).map(|r| r.count()).unwrap_or(0);
-        assert_eq!(before, after);
+        let parsed = parse_import_meta(&exported).unwrap();
+        assert!(parsed.iter().all(|(_, m)| m.store.is_empty()));
         remove(&mut c, "Timer");
     }
 }

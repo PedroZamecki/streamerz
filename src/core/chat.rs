@@ -201,6 +201,11 @@ fn split_around_brackets(word: &str, lookup: Lookup) -> Option<Vec<(String, Opti
     hit.then_some(out)
 }
 
+/// Invisible duplicate-bypass characters that 7TV/Chatterino append to repeated chat messages.
+fn is_invisible_sep(ch: char) -> bool {
+    matches!(ch, '\u{034F}' | '\u{200B}' | '\u{FEFF}' | '\u{E0000}')
+}
+
 /// What words are made of: text and pictures (emotes, emoji), in order. A part is `{"t": text}` or
 /// `{"e": name, "u": picture URL}`; `big` marks the emote drawn large (the word at `big_word`).
 fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value> {
@@ -219,6 +224,19 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
             flush(&mut plain, &mut out);
             out.push(json!({"e": word, "u": url, "big": big_word == Some(at)}));
             continue;
+        }
+        let no_start = word.trim_start_matches(is_invisible_sep);
+        let clean = no_start.trim_end_matches(is_invisible_sep);
+        if clean.len() != word.len() && !clean.is_empty() {
+            if let Some(url) = lookup(clean).filter(|url| !url.is_empty()) {
+                let prefix = &word[..word.len() - no_start.len()];
+                let suffix = &no_start[clean.len()..];
+                plain.push_str(prefix);
+                flush(&mut plain, &mut out);
+                out.push(json!({"e": clean, "u": url, "big": big_word == Some(at)}));
+                plain.push_str(suffix);
+                continue;
+            }
         }
         if let Some(pieces) = split_around_brackets(word, lookup) {
             for (piece, url) in pieces {
@@ -649,8 +667,9 @@ fn hidden(engine: &Rc<Engine>) -> Vec<String> {
     engine.config().window.chat_hidden.clone()
 }
 
-/// The platforms' bar: who is connected, who we can send to, their viewers.
-fn platforms(engine: &Rc<Engine>) -> Vec<Value> {
+/// The platforms' bar: who is connected, who we can send to, their viewers. A peek (an assistant's read)
+/// looks up no picture.
+fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
     let config = engine.config();
     let viewers = engine.chat_viewers();
     let hidden = &config.window.chat_hidden;
@@ -663,16 +682,24 @@ fn platforms(engine: &Rc<Engine>) -> Vec<Value> {
             let (sender, senders) = sender(engine, &config, platform);
             let mut sender = sender;
             if platform == "tiktok" || sender["name"].is_string() {
-                sender["picture"] = super::accounts::account_picture(engine, platform, sender["role"] == "bot").into();
+                sender["picture"] =
+                    super::accounts::account_picture_with(engine, platform, sender["role"] == "bot", peek).into();
             }
+            let (mode_text, mode_icon) = if connected && !hidden.iter().any(|shown| shown == platform) {
+                platform_mode_status(engine, platform).unwrap_or_default()
+            } else {
+                (String::new(), "")
+            };
             json!({
-                "sender": sender, "senders": senders, "room": super::accounts::room(engine, platform),
+                "sender": sender, "senders": senders, "room": super::accounts::room_with(engine, platform, peek),
                 "id": platform, "name": name(platform), "connected": connected, "send": sends && connected,
                 "present": (connected || engine.chat_has(platform)) && !hidden.iter().any(|shown| shown == platform),
                 "shown": !hidden.iter().any(|shown| shown == platform),
                 "viewers": viewers[at].map(compact_viewers),
                 "ended": engine.chat_stream_ended(platform),
                 "asBroadcaster": engine.sends_as_broadcaster(platform),
+                "modes": mode_text,
+                "modeIcon": mode_icon,
                 "tip": if sends { String::new() } else if platform == "tiktok" { tr("chat.tiktok_read_only_tip").to_owned() } else { trf("chat.nobody_logged_in_tip", &[("platform", name(platform))]) },
             })
         })
@@ -736,24 +763,44 @@ fn sender(engine: &Rc<Engine>, config: &crate::Config, platform: &str) -> (Value
     )
 }
 
+/// Active chat restrictions for a single platform (`(label, lucide icon)`), or `None` when none are on.
+fn platform_mode_status(engine: &Rc<Engine>, platform: &str) -> Option<(String, &'static str)> {
+    let modes = match platform {
+        "twitch" => engine.chat_modes()[0],
+        "kick" => engine.chat_modes()[1],
+        _ => None,
+    }?;
+    let mut labels = Vec::new();
+    if modes.emote_only {
+        labels.push(tr("chat.emote_only").to_string());
+    }
+    if let Some(seconds) = modes.slow_seconds {
+        labels.push(if seconds > 0 {
+            trf("chat.slow_mode_seconds", &[("seconds", &seconds.to_string())])
+        } else {
+            tr("chat.slow_mode").to_string()
+        });
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    let icon = match (modes.emote_only, modes.slow_seconds.is_some()) {
+        (false, true) => "timer",
+        (true, false) => "smile",
+        _ => "info",
+    };
+    Some((labels.join(", "), icon))
+}
+
 /// The chat modes worth telling the reader about, one line per platform (`Twitch: Slow mode (5s)`).
 fn modes(engine: &Rc<Engine>) -> Vec<String> {
     let hidden = hidden(engine);
-    engine
-        .chat_modes()
+    ["twitch", "kick"]
         .into_iter()
-        .zip(["twitch", "kick"])
-        .filter_map(|(modes, platform)| {
-            let modes =
-                modes.filter(|_| engine.chat_connected(platform) && !hidden.iter().any(|shown| shown == platform))?;
-            let mut labels = Vec::new();
-            if modes.emote_only {
-                labels.push(tr("chat.emote_only").to_string());
-            }
-            if let Some(seconds) = modes.slow_seconds {
-                labels.push(trf("chat.slow_mode_seconds", &[("seconds", &seconds.to_string())]));
-            }
-            (!labels.is_empty()).then(|| format!("{}: {}", name(platform), labels.join(", ")))
+        .filter(|platform| engine.chat_connected(platform) && !hidden.iter().any(|shown| shown == platform))
+        .filter_map(|platform| {
+            let (label, _) = platform_mode_status(engine, platform)?;
+            Some(format!("{}: {label}", name(platform)))
         })
         .collect()
 }
@@ -815,10 +862,12 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let visibility = PLATFORMS.iter().enumerate().fold(0, |mask, (at, p)| {
         mask | (u64::from(hidden_ids.contains(p)) << (at + 3))
     });
+    let emote_rev = crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed) as u64;
     let look = visibility
         | u64::from(!config.window.chat_no_time)
         | u64::from(!config.window.chat_no_badges) << 1
-        | u64::from(config.window.chat_youtube_tag) << 2;
+        | u64::from(config.window.chat_youtube_tag) << 2
+        | (emote_rev << 16);
     let (generation, mut reset, mut lines) = engine.chat_sync(client_gen, asked.unwrap_or(0).max(cleared));
     if !reset && asked.is_some() {
         let have = request.get("have").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -856,21 +905,29 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .last()
         .and_then(|line| line["seq"].as_u64())
         .unwrap_or(asked.unwrap_or(0));
-    let list = platforms(engine);
+    let list = platforms(engine, request["peek"] == true);
     let connected = list
         .iter()
         .any(|platform| platform["present"] == true && platform["connected"] == true);
+    let history_off = !config.window.chat.save_history || crate::memory_saver();
+    let mut texts = texts();
+    // A connected chat with nothing to show isn't missing a login: its lines just aren't kept.
+    if connected && history_off {
+        texts["empty"] = tr("chat.history_disabled_title").into();
+    }
     let now_ms = crate::fmt::now_ms();
+    let twitch_mods = crate::roles::get("twitch").0.moderates();
     let pins: Vec<Value> = engine
         .chat_pins()
         .iter()
-        .filter(|pin| pin.live(now_ms))
+        .filter(|pin| pin.live(now_ms) && !hidden_ids.contains(&pin.platform.as_str()))
         .map(|pin| {
             let when = match pin.until {
                 Some(u) => trf("chat.pin_left", &[("time", &left_clock(u.saturating_sub(now_ms)))]),
                 None if pin.platform == "youtube" => tr("chat.pin_until_unpinned").to_string(),
                 None => tr("chat.pin_until_end").to_string(),
             };
+            let can_unpin = pin.platform == "twitch" && !pin.msg_id.is_empty() && twitch_mods;
             json!({
                 "platform": pin.platform,
                 "msgId": pin.msg_id,
@@ -879,12 +936,14 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 "by": if pin.by.is_empty() { tr("chat.pinned").to_string() } else { trf("chat.pinned_by", &[("user", &pin.by)]) },
                 "when": when,
                 "until": pin.until,
+                "canUnpin": can_unpin,
             })
         })
         .collect();
     let polls: Vec<Value> = engine
         .chat_polls()
         .iter()
+        .filter(|poll| !hidden_ids.contains(&poll.platform.as_str()))
         .map(|poll| {
             let total: u64 = poll.choices.iter().map(|c| c.1).sum();
             let best = poll.choices.iter().map(|c| c.1).max().unwrap_or(0);
@@ -919,6 +978,11 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             })
         })
         .collect();
+    let held = if hidden_ids.contains(&"twitch") {
+        Vec::new()
+    } else {
+        held_of(engine)
+    };
     let viewers_raw = engine.chat_viewers();
     let any_viewers = viewers_raw.iter().any(|v| v.is_some());
     let sum_viewers: u64 = viewers_raw.iter().flatten().copied().sum();
@@ -931,10 +995,10 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     Ok(json!({"domain": "chat", "chat": {
         "gen": generation, "reset": reset, "look": look, "seq": last.max(asked.unwrap_or(0)), "lines": models,
         "platforms": list, "connected": connected, "history": config.window.chat.save_history && !crate::memory_saver(),
-        "historyDisabled": !config.window.chat.save_history || crate::memory_saver(),
+        "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
-        "pins": pins, "polls": polls, "held": held_of(engine), "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
-        "modes": modes(engine), "texts": texts(), "fadeIn": config.window.chat.fade_in, "me": my_names(&config),
+        "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
+        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
     }}))
 }
@@ -1366,10 +1430,8 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let mut sent = Vec::new();
     for platform in to {
         let bot = use_bot_override.unwrap_or_else(|| !engine.sends_as_broadcaster(platform));
+        // The list names TikTok itself when the browser took the message.
         sent.extend(engine.send_chat_list(&[platform], &text, bot, fallback, reply.as_ref()));
-        if platform == "tiktok" {
-            sent.push("tiktok");
-        }
     }
     drop(config);
     if let Some(notice) = &stale_reply_notice {
@@ -2945,5 +3007,119 @@ mod tests {
                 .iter()
                 .any(|l| l["note"] == true && l["text"] == tr("chat.reply_deleted")));
         });
+    }
+
+    #[test]
+    fn per_platform_modes_hidden_banners_pin_countdown_and_emote_rev() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine.change(|config| config.window.chat.save_history = true);
+            engine.simulate_chat_connection("twitch", Some(true));
+            engine.simulate_chat_connection("kick", Some(true));
+            engine.set_chat_modes(
+                "twitch",
+                Some(crate::engine::ChatModes {
+                    emote_only: false,
+                    slow_seconds: Some(5),
+                }),
+            );
+            engine.set_chat_modes(
+                "kick",
+                Some(crate::engine::ChatModes {
+                    emote_only: true,
+                    slow_seconds: Some(3),
+                }),
+            );
+            let now_ms = crate::fmt::now_ms();
+            engine.chat_pinned(crate::engine::chatlog::Pin {
+                platform: "kick".into(),
+                msg_id: "k1".into(),
+                user: "Psibocotom".into(),
+                text: "Pinned on Kick".into(),
+                by: "Psibocotom".into(),
+                until: Some(now_ms + 90_000),
+            });
+            engine.chat_pinned(crate::engine::chatlog::Pin {
+                platform: "twitch".into(),
+                msg_id: "t1".into(),
+                user: "Mod".into(),
+                text: "Pinned on Twitch".into(),
+                by: "Mod".into(),
+                until: None,
+            });
+            crate::roles::set("twitch", crate::roles::Role::Moderator, "");
+
+            let res = read(&engine, &json!({"peek": true})).unwrap();
+            let chat = &res["chat"];
+            let platforms = chat["platforms"].as_array().unwrap();
+            let tw = platforms.iter().find(|p| p["id"] == "twitch").unwrap();
+            let kk = platforms.iter().find(|p| p["id"] == "kick").unwrap();
+            assert_eq!(tw["modes"], trf("chat.slow_mode_seconds", &[("seconds", "5")]));
+            assert_eq!(tw["modeIcon"], "timer");
+            assert_eq!(
+                kk["modes"],
+                format!(
+                    "{}, {}",
+                    tr("chat.emote_only"),
+                    trf("chat.slow_mode_seconds", &[("seconds", "3")])
+                )
+            );
+            assert_eq!(kk["modeIcon"], "info");
+
+            let pins = chat["pins"].as_array().unwrap();
+            assert_eq!(pins.len(), 2);
+            let kick_pin = pins.iter().find(|p| p["platform"] == "kick").unwrap();
+            let kick_when = kick_pin["when"].as_str().unwrap();
+            assert!(!kick_when.contains("chat.pin_left"), "untranslated key: {kick_when}");
+            assert!(kick_when.contains("left") || kick_when.contains("restantes"));
+            assert_eq!(kick_pin["canUnpin"], false);
+            let twitch_pin = pins.iter().find(|p| p["platform"] == "twitch").unwrap();
+            assert_eq!(twitch_pin["canUnpin"], true);
+
+            // Hiding Kick hides its pin and modes everywhere.
+            engine.change(|c| c.window.chat_hidden = vec!["kick".into()]);
+            let hidden_res = read(&engine, &json!({"peek": true})).unwrap();
+            let hidden_pins = hidden_res["chat"]["pins"].as_array().unwrap();
+            assert!(hidden_pins.iter().all(|p| p["platform"] != "kick"));
+            let hidden_modes = hidden_res["chat"]["modes"].as_array().unwrap();
+            assert!(hidden_modes
+                .iter()
+                .all(|m| !m.as_str().unwrap_or_default().starts_with("Kick:")));
+
+            // Bumping emotes::REV changes look and triggers a reset so earlier lines re-render with emotes.
+            let look_before = hidden_res["chat"]["look"].as_u64().unwrap();
+            let seq = hidden_res["chat"]["seq"].as_u64().unwrap();
+            let gen_id = hidden_res["chat"]["gen"].as_u64().unwrap();
+            crate::emotes::REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let after_rev = read(
+                &engine,
+                &json!({"peek": true, "gen": gen_id, "seq": seq, "have": 0, "look": look_before}),
+            )
+            .unwrap();
+            assert_ne!(after_rev["chat"]["look"].as_u64().unwrap(), look_before);
+            assert_eq!(after_rev["chat"]["reset"], true);
+            crate::roles::clear("twitch");
+        });
+    }
+
+    #[test]
+    fn build_parts_matches_emotes_with_invisible_7tv_separators() {
+        let lookup = |w: &str| (w == "wow").then(|| "https://cdn.7tv.app/emote/abc/2x.webp".to_owned());
+        for text in ["wow\u{E0000}", "\u{034F}wow", "hi wow\u{200B} there"] {
+            let parts = build_parts(text, &lookup, None);
+            assert!(
+                parts
+                    .iter()
+                    .any(|p| p["e"] == "wow" && p["u"] == "https://cdn.7tv.app/emote/abc/2x.webp"),
+                "expected wow emote in {text:?}: {parts:?}"
+            );
+            let rebuilt: String = parts
+                .iter()
+                .map(|p| p["t"].as_str().or(p["e"].as_str()).unwrap_or_default())
+                .collect();
+            assert_eq!(rebuilt, text);
+        }
     }
 }

@@ -195,6 +195,47 @@ pub async fn public_profile(channel: &str) -> (Option<String>, Option<String>, O
     )
 }
 
+/// Resolve a YouTube channel `@handle` or `UC...` id to its canonical `UC...` channel id.
+pub async fn resolve_channel_id(channel: &str) -> Option<String> {
+    let clean = clean_youtube_channel(channel);
+    let c = clean.trim().trim_start_matches('@');
+    if c.is_empty() {
+        return None;
+    }
+    if c.starts_with("UC") && c.len() >= 20 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Some(c.to_string());
+    }
+    let headers = [
+        ("Accept-Language".to_string(), "en".to_string()),
+        ("Cookie".to_string(), "SOCS=CAI; CONSENT=YES+1".to_string()),
+        ("User-Agent".to_string(), UA.to_string()),
+    ];
+    let url = format!("https://www.youtube.com{}", channel_path(c));
+    let r = crate::http::request("GET", &url, &headers, b"").await.ok()?;
+    if r.status != 200 {
+        return None;
+    }
+    for marker in [br#""externalId":""#.as_slice(), br#""channelId":""#.as_slice()] {
+        let mut rest = r.body.as_slice();
+        while let Some(at) = rest.windows(marker.len()).position(|w| w == marker) {
+            let after = &rest[at + marker.len()..];
+            let Some(end) = after.iter().position(|b| *b == b'"') else {
+                break;
+            };
+            if let Ok(id) = std::str::from_utf8(&after[..end]) {
+                if id.starts_with("UC")
+                    && id.len() >= 20
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Some(id.to_string());
+                }
+            }
+            rest = &after[end..];
+        }
+    }
+    None
+}
+
 /// Strip URL prefixes and extract YouTube channel ID if present.
 pub fn clean_youtube_channel(input: &str) -> String {
     let s = input.trim();
@@ -2595,6 +2636,12 @@ pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
             args.insert("emotes".into(), Value::Array(list).to_string().into());
             let id = msg["authorExternalChannelId"].as_str().unwrap_or("").to_string();
             ACTIVE.with_borrow_mut(|m| {
+                if m.len() >= 512 {
+                    m.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+                    if m.len() >= 2048 {
+                        m.clear();
+                    }
+                }
                 let who = json!({"userId": id, "userName": args["userName"], "user": args["user"]});
                 m.insert(id.clone(), (who, std::time::Instant::now()));
             });
