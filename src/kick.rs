@@ -835,8 +835,8 @@ pub async fn token(
 }
 
 /// The public client ID of the Streamerz Kick app (its secret lives only in the Streamerz API).
-/// Empty until the app is registered: then only the user's own app can log in.
-const STREAMERZ_KICK_CLIENT_ID: &str = "";
+/// A user's own Kick app, when set, is used instead and never touches the Streamerz API.
+const STREAMERZ_KICK_CLIENT_ID: &str = "01M5QNEQT7HYREE6Z4A9BXDTE1";
 
 /// The Streamerz Kick app's client ID and the helper's address, when this build has both.
 fn streamerz_app() -> Option<(&'static str, String)> {
