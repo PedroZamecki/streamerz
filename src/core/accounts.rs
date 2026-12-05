@@ -948,6 +948,7 @@ fn accounts(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 "control": buttons(vec![button("unlock", tr("accounts.unlock_logins"), "lock-open")])})],
         ));
     }
+    sections.push(super::cloud::section(engine, peek));
     for (i, p) in ALL.into_iter().enumerate() {
         let slug = p.slug();
         let active = on[i] || standby[i];
@@ -1688,6 +1689,9 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
     }
     if domain == "tiktok_sending" {
         return sending(engine, action);
+    }
+    if let Some(action) = action.strip_prefix("cloud.") {
+        return super::cloud::act(engine, action);
     }
     if action == "unlock" {
         let engine = engine.clone();

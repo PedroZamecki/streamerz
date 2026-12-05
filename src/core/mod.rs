@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod actions;
 pub mod chat;
 pub mod clipboard;
+pub mod cloud;
 pub mod connections;
 pub mod frontend;
 pub mod images;

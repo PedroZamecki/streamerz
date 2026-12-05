@@ -114,6 +114,29 @@ pub fn is_locked() -> bool {
     locked_reason().is_some()
 }
 
+/// Write a separate credential with OS protection and no fallback to a plain settings value.
+pub fn save_cloud(path: &std::path::Path, value: &[u8]) -> Result<(), String> {
+    let protected = protect(value)?;
+    crate::fileio::make_parent(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(std::fs::Permissions::from_mode(0o600))
+    };
+    #[cfg(not(unix))]
+    let permissions = None;
+    crate::fileio::replace(path, permissions, |file| {
+        std::io::Write::write_all(file, protected.as_bytes())
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// Unlock the cloud credential only after an explicit request.
+pub fn load_cloud(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let protected = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    unprotect(&protected, true, 0)
+}
+
 /// Before saving: move the secrets of `v` into its `secrets` value, if they can be protected.
 pub fn seal(v: &mut Value) {
     let Value::Object(_) = v else { return };

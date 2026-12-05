@@ -385,7 +385,8 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
                 _ => tr("overlays.delete_confirm").to_owned(),
             };
             json!({"id": row_id(&group, &file), "name": overlays::page_name(&page), "enabled": true,
-                "can": {"connect": !connected, "disconnect": connected, "obs_setup": !page.dock, "add_to_obs": page.dock},
+                "can": {"connect": !connected, "disconnect": connected, "obs_setup": !page.dock, "add_to_obs": page.dock,
+                    "export": !package::is_marketplace(&meta)},
                 "confirm": {"delete": delete, "disconnect": trf("overlays.disconnect_confirm", &[("name", &group)])},
                 "detail": if meta.description.is_empty() { address.clone() } else { format!("{}\n{address}", meta.description) },
                 "detailOk": true,
@@ -463,6 +464,11 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     table["open"] = "open_page".into();
     table["detail"] = "".into();
     table["detailHeight"] = 120.into();
+    if engine.cloud.status().account.is_some() {
+        if let Some(actions) = table["actions"].as_array_mut() {
+            actions.insert(1, top(button("cloud.choose_pack", "cloud.my_packs", "download", false)));
+        }
+    }
     Ok(json!({"domain": DOMAIN, "tables": [table]}))
 }
 
@@ -554,8 +560,10 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
         button("copy_url", "overlays.btn.copy_url", "copy", true),
         button("open", "overlays.btn.open", "external-link", true),
         button("open_folder", "btn.open_folder", "folder-open", true),
-        form_button("export", "btn.export", "upload", true),
     ];
+    if !package::is_marketplace(&meta) {
+        toolbar.push(form_button("export", "btn.export", "upload", true));
+    }
     for b in &mut toolbar {
         if b["form"].is_string() {
             b["form"] = format!("{}{id}", b["form"].as_str().unwrap_or_default()).into();
@@ -923,6 +931,9 @@ pub fn press(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
 
 /// Run one of the page's operations on a row.
 pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
+    if action == "cloud.choose_pack" {
+        return super::cloud::act(engine, "choose_pack");
+    }
     let accepted = Ok(json!({"accepted": true}));
     // The Media tab's files.
     if action.starts_with("media_") {
@@ -1380,6 +1391,9 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "export" => {
             let (group, _) = row(engine, &id)?;
             let meta = groups::meta(&config, &group);
+            if package::is_marketplace(&meta) {
+                return Err(tr("cloud.pack_export_unavailable").into());
+            }
             let t = meta.template;
             let file = home().join(format!("{group}.{}", package::EXTENSION));
             Ok(form(
@@ -1698,6 +1712,9 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
         }
         "export" => {
             let (group, _) = row(engine, &id)?;
+            if package::is_marketplace(&groups::meta(&engine.config(), &group)) {
+                return Err(tr("cloud.pack_export_unavailable").into());
+            }
             if text("file").is_empty() {
                 return Err(tr("overlays.export.no_file").into());
             }
@@ -2855,7 +2872,7 @@ mod tests {
             assert_eq!(rows[0]["cells"][3], "");
             assert_eq!(
                 rows[0]["can"],
-                json!({"connect": true, "disconnect": false, "obs_setup": true, "add_to_obs":false})
+                json!({"connect": true, "disconnect": false, "obs_setup": true, "add_to_obs":false, "export": true})
             );
             let page = String::from_utf8(groups::read_file(&e.config(), "Clock", "index.html").unwrap()).unwrap();
             assert!(page.contains("streamerz.onSettings"));
@@ -2989,7 +3006,7 @@ mod tests {
             assert_eq!(rows[0]["cells"][3], json!({"text": "An empty group", "icon": "link"}));
             assert_eq!(
                 rows[0]["can"],
-                json!({"connect": false, "disconnect": true, "obs_setup":true, "add_to_obs":false})
+                json!({"connect": false, "disconnect": true, "obs_setup":true, "add_to_obs":false, "export": true})
             );
             assert!(rows[0]["confirm"]["delete"]
                 .as_str()

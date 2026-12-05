@@ -10,6 +10,7 @@ mod brand;
 mod browsers;
 mod cache;
 mod catalog;
+mod cloud;
 mod commands;
 pub mod core;
 mod crash;

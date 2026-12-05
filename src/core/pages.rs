@@ -71,7 +71,20 @@ pub fn read_with(engine: &Rc<Engine>, domain: &str, view: &Value) -> Result<Valu
         "queues" => queues(engine),
         "globals" => vec![globals(engine)],
         "history" => vec![history(engine)],
-        "backups" => vec![backups()],
+        "backups" => {
+            let mut model = backups();
+            if engine.cloud.status().account.is_some() {
+                if let Some(actions) = model["actions"].as_array_mut() {
+                    let mut upload = button("cloud.backup", "cloud.back_up", "upload", false);
+                    upload["top"] = true.into();
+                    actions.push(upload);
+                    let mut restore = button("cloud.choose_backup", "cloud.restore", "history", false);
+                    restore["top"] = true.into();
+                    actions.push(restore);
+                }
+            }
+            vec![model]
+        }
         "crashes" => vec![crashes()],
         "plugins" => vec![plugins(engine)],
         "mcp" => mcp(engine),
@@ -1598,6 +1611,11 @@ fn values(title: &str, hint: &str, values: &crate::model::Obj) -> Value {
 
 /// Run one table operation. Row ids come from the page models above.
 pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<Value, String> {
+    if domain == "backups" {
+        if let Some(action @ ("backup" | "choose_backup")) = action.strip_prefix("cloud.") {
+            return super::cloud::act(engine, action);
+        }
+    }
     let accepted = Ok(json!({"accepted": true}));
     if action == "refresh" {
         return accepted;

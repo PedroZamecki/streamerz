@@ -249,6 +249,7 @@ pub struct ChatModes {
 }
 
 pub struct Engine {
+    pub(crate) cloud: crate::cloud::Cloud,
     prompts_enabled: std::cell::Cell<bool>,
     local_spotify: RefCell<Option<tokio::task::JoinHandle<()>>>,
     music: &'static dyn crate::ports::MusicPort,
@@ -682,6 +683,7 @@ impl Engine {
         }
         let memory_saver = cfg.borrow().memory_saver;
         Rc::new(Engine {
+            cloud: Default::default(),
             prompts_enabled: std::cell::Cell::new(true),
             local_spotify: RefCell::new(None),
             music,
