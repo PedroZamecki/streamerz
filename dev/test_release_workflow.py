@@ -234,3 +234,52 @@ exec jq -r "$4" ref.json
         self.assertIn("Cache Streamerz-Voice (Windows)", build)
         self.assertIn("actions/caches?per_page=100", cleanup)
         self.assertIn("--paginate", cleanup)
+
+    def test_only_main_saves_rust_caches_and_main_keeps_them_warm(self):
+        # A pull request reads only main's caches, so a pull request saving its own just costs minutes.
+        import re
+        workflows = ROOT / ".github" / "workflows"
+        build = (workflows / "build.yml").read_text()
+        lint = (workflows / "lint.yml").read_text()
+        for name, text in (("build.yml", build), ("lint.yml", lint)):
+            for job, block in re.findall(r"\n  ([\w-]+):\n(.*?)(?=\n  [\w-]+:\n|\Z)", text, re.S):
+                for use in re.findall(r"uses: Swatinem/rust-cache@v2\n(?:\s+with:\n(?:\s{10,}.*\n?)+)", block):
+                    if not job.startswith("warm-"):
+                        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' }}", use, f"{name} {job}")
+        self.assertIn("  push:\n    branches: [main]", lint)
+        for job in ("warm-linux:", "warm-windows:"):
+            self.assertIn(job, build)
+        self.assertEqual(build.count("needs.version.outputs.reuse != '' || needs.version.outputs.tag == ''"), 2)
+        self.assertIn("cache: windows-test", build)
+
+    def test_windows_unit_tests_run_beside_the_release_build_and_gate_the_release(self):
+        build = (ROOT / ".github" / "workflows" / "build.yml").read_text()
+        windows = build.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
+        tests = build.split("\n  windows-test:\n", 1)[1].split("\n  warm-linux:\n", 1)[0]
+        self.assertNotIn("cargo test", windows)
+        self.assertIn("cargo test --profile ci-test --locked --bin Streamerz", tests)
+        self.assertNotIn("--release", tests)
+        release = build.split("\n  release:\n", 1)[1]
+        self.assertIn("needs: [version, windows, windows-test, linux]", release)
+        self.assertIn("needs.windows-test.result == 'success' || needs.windows-test.result == 'skipped'", release)
+
+    def test_cleanup_keeps_main_caches_and_drops_only_replaced_or_stale_ones(self):
+        import re
+        import sys
+        cleanup = (ROOT / ".github" / "workflows" / "cleanup.yml").read_text()
+        script = re.search(r"<<'PY'\n(.*?)\n\s*PY\n", cleanup, re.S).group(1)
+        script = "\n".join(line[10:] for line in script.splitlines())
+        caches = [
+            {"id": 1, "key": "v0-rust-linux-release-Linux-x64-env-lockA", "ref": "refs/heads/main", "created_at": "2020-01-01T00:00:00Z", "last_accessed_at": "2020-01-01T00:00:00Z"},
+            {"id": 2, "key": "v0-rust-linux-release-Linux-x64-env-lockB", "ref": "refs/heads/main", "created_at": "2020-01-02T00:00:00Z", "last_accessed_at": "2020-01-02T00:00:00Z"},
+            {"id": 3, "key": "tiktok-extension-state-h-1-1", "ref": "refs/heads/main", "created_at": "2020-01-01T00:00:00Z", "last_accessed_at": "2020-01-01T00:00:00Z"},
+            {"id": 4, "key": "tiktok-extension-state-h-2-1", "ref": "refs/heads/main", "created_at": "2020-01-02T00:00:00Z", "last_accessed_at": "2020-01-02T00:00:00Z"},
+            {"id": 5, "key": "apt-deps-lint-v1-Linux", "ref": "refs/pull/9/merge", "created_at": "2020-01-01T00:00:00Z", "last_accessed_at": "2020-01-01T00:00:00Z"},
+            {"id": 6, "key": "sccache/abc", "ref": "refs/heads/main", "created_at": "2099-01-01T00:00:00Z", "last_accessed_at": "2099-01-01T00:00:00Z"},
+            {"id": 7, "key": "apt-deps-lint-v1-Linux", "ref": "refs/pull/10/merge", "created_at": "2099-01-01T00:00:00Z", "last_accessed_at": "2099-01-01T00:00:00Z"},
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as listing:
+            listing.write("\n".join(json.dumps(c) for c in caches))
+            listing.flush()
+            out = subprocess.run([sys.executable, "-c", script, listing.name], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(sorted(int(line.split("\t")[0]) for line in out.splitlines()), [1, 5, 6])

@@ -1,0 +1,33 @@
+name: Linux build dependencies
+description: The libraries GPUI builds against and mold, plus any extra packages, kept in an apt cache.
+inputs:
+  packages:
+    description: Extra apt packages (the packaging tools, for example).
+    required: false
+    default: ""
+  cache-key:
+    description: The apt cache's key (one per package list).
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache apt packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.apt-cache
+        key: ${{ inputs.cache-key }}
+    # GPUI (the window) builds against these; the tray and the Secret Service use D-Bus without a library.
+    - name: Install dependencies
+      shell: bash
+      env:
+        EXTRA_PACKAGES: ${{ inputs.packages }}
+      run: |
+        mkdir -p ~/.apt-cache
+        sudo cp -n ~/.apt-cache/*.deb /var/cache/apt/archives/ 2>/dev/null || true
+        sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt-mirrors.txt 2>/dev/null || true
+        sudo apt-get update -qq
+        # shellcheck disable=SC2086 # the extra packages are a space-separated list
+        sudo apt-get install -y --no-install-recommends \
+          libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+          libfontconfig-dev libfreetype-dev libssl-dev mold $EXTRA_PACKAGES
+        cp -n /var/cache/apt/archives/*.deb ~/.apt-cache/ 2>/dev/null || true

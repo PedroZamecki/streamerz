@@ -10,7 +10,7 @@ Not a programmer? You can still help a lot: [report a bug](https://github.com/Pe
 
 You need [Rust](https://rustup.rs) (stable) and, on Linux, the libraries GPUI builds against
 (`libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev
-libfreetype-dev libssl-dev`: [lint.yml](.github/workflows/lint.yml) has the full list).
+libfreetype-dev libssl-dev`: [linux-deps](.github/actions/linux-deps/action.yml) has the full list).
 
 ```sh
 cargo fbuild        # a quick build, in target/fast

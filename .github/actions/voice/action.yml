@@ -1,0 +1,41 @@
+name: Streamerz-Voice
+description: >
+  Streamerz-Voice for this platform in dist/, from its cache or built once per change to voice/, with
+  the checksum and size the Streamerz build pins.
+inputs:
+  file:
+    description: The file in dist/ (Streamerz-Voice-linux-x86_64 or Streamerz-Voice-windows-x86_64.exe).
+    required: true
+outputs:
+  sha256:
+    description: SHA-256 of the file.
+    value: ${{ steps.voice.outputs.sha256 }}
+  size:
+    description: Size of the file in bytes.
+    value: ${{ steps.voice.outputs.size }}
+runs:
+  using: composite
+  steps:
+    - name: Cache Streamerz-Voice
+      uses: actions/cache@v4
+      with:
+        path: dist/${{ inputs.file }}
+        key: voice-bin-v1-${{ runner.os }}-${{ hashFiles('voice/Cargo.toml', 'voice/Cargo.lock', 'voice/src/**') }}
+    - name: Build Streamerz-Voice
+      id: voice
+      shell: bash
+      env:
+        FILE: dist/${{ inputs.file }}
+      run: |
+        mkdir -p dist
+        if [ ! -s "$FILE" ]; then
+          cargo build --release --locked --manifest-path voice/Cargo.toml
+          built=voice/target/release/Streamerz-Voice
+          [ -f "$built.exe" ] && built=$built.exe
+          cp "$built" "$FILE"
+        fi
+        test -s "$FILE"
+        sha=$(sha256sum "$FILE" | awk '{print $1}')
+        size=$(stat -c%s "$FILE" 2>/dev/null || wc -c < "$FILE")
+        echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+        echo "size=$size" >> "$GITHUB_OUTPUT"
