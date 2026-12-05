@@ -15,6 +15,12 @@ Only the latest release is supported: Streamerz updates itself, so fixes reach e
   Windows they are encrypted for your Windows user (DPAPI). On Linux they go to your keyring (GNOME
   Keyring, KWallet, KeePassXC). Without a keyring they stay in the file, which only you can read.
 - **Logout** revokes the login at Twitch, Kick and Google.
+- **Streamerz account** uses independent, revocable device sessions. The refresh credential has its own
+  encrypted file and stays in memory when OS credential protection is unavailable. Cloud snapshots
+  contain only theme, language and animation settings. A device can be revoked from the Account Hub.
+- **Marketplace pilot packs** are verified against pinned publisher keys in
+  `assets/marketplace-keys.json` before installation. Reviewed packs install for local rendering and
+  are downloaded again from My packs. The archive export command is reserved for user-authored packs.
 - **Servers**: the WebSocket and HTTP servers listen on `127.0.0.1` unless you change the address. A web
   page from another site can't reach them (its `Origin` is refused), unless you list it in Servers >
   WebSocket > Websites allowed. The UDP server (off by default) listens on every interface, like

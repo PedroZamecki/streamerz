@@ -884,3 +884,21 @@ it with `gh secret set` without showing it.
 
 Not run locally: the workflows on GitHub's runners (the first pull request run shows the timings) and
 live store calls.
+
+## Version 1.11.0 Streamerz account local verification (2026-12-04)
+
+Native Linux journey from `streamerz-web` (`npm run test:integration` with `STREAMERZ_TEST_BINARY`, `STREAMERZ_TEST_PACK_KEY` and
+`STREAMERZ_OBS_PROBE=dev/check-overlay-obs.py`) against local GoTrue, Mailpit, PostgREST and the Worker, on `DISPLAY=:99`:
+
+- Two clean installs (light and dark) sign in through the browser with a real email code and approve the device.
+- The light install backs up; the dark install restores it and reads back `light` through `core_read settings`.
+- A creator-granted signed pack installs through My packs, renders in Chromium and in an isolated OBS Browser Source
+  (pixel check on the card color), and export of the installed pack is refused.
+- Signing out one install leaves the other signed in.
+- Found and fixed: the pilot card painted its background on `body`, which OBS Browser Source CSS makes transparent. The card
+  now paints its own box (`streamerz-web` `dev/sign-pilot-pack.mjs`, covered by `tests/desktop-packs.test.mjs`). The OBS
+  probe now waits while OBS answers "not ready".
+
+Also: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (1319 passed), `cargo xwin check`
+for Windows, and `dev/ui-smoke.py` in en_US and pt_BR (hidden RSS 17356 KiB, idle CPU 0.00%). Open: packaged Windows and
+Linux builds against staging, the Secret Service locked/missing paths on a real desktop, and release signature checks.

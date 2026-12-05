@@ -78,9 +78,25 @@ signal out of arrival order.
 
 The original Windows UI shutdown remains undiagnosed. Investigate if it recurs with an exit status or a panic report.
 
-## Version 1.11.0: MCP and overlay reach (planned)
+## Version 1.11.0: MCP, overlays and Streamerz account (planned)
 
 Found by the 1.10.2 audits as missing features, not bugs. Kept out of 1.10.2 on 2026-12-04 ("None now, plan 1.11").
+
+### Streamerz account, backups and My packs
+
+- [x] Add one opt-in Streamerz account entry in Accounts. Open the existing Account Hub in the system browser for email sign-in and device approval. Reuse the browser launch, PKCE and loopback helpers in `src/oauth.rs` after validating the callback path, method, host and state on success and denial. Use the versioned desktop session API in Streamerz Web.
+- [x] Store the cloud refresh credential separately in Windows DPAPI or Linux Secret Service. Allow a memory-only session if the credential store is unavailable. Keep the cloud account separate from Twitch, Kick, YouTube, TikTok and Spotify accounts. Show connected account, last backup and device revocation state without exposing credentials through core reads or MCP. Start no task or socket while the feature is disabled.
+- [x] Add manual cloud snapshot and restore actions to Backups, using a typed portable export. Show the included data before upload and the restore summary before applying. Keep local rollback, machine-specific settings and provider credentials safe. Keep sign-in, backup and restore behavior in the core so the GPUI surface and MCP use the same operations.
+- [x] Add My packs to Overlays. Retrieve a reviewed creator-granted pack through the authenticated API, verify its signed manifest and content hash, show requested permissions, and reuse the existing format-1 importer and OBS setup. Store only pack references and supported customizations in cloud snapshots. Already installed packs keep rendering offline.
+- [ ] Preserve direct platform integrations. Add the managed Kick adapter only after a real invite-only OAuth test covers consent, scope, a chat operation, refresh and disconnect. Use named Streamerz API operations for shared confidential credentials. Keep paid checkout and per-device pack encryption outside the first release slice.
+- [ ] Test a fresh install on Windows and Linux against the real staging Account Hub, GoTrue and Worker. Sign in, make a backup, restore on another install, import a granted pack and render it in OBS, then revoke one install and verify that only that device loses cloud access. Run the MCP and UI smoke suites and record hidden-window RSS and idle CPU with the cloud feature disabled and enabled.
+- [ ] Verify release signatures and updater rejection of tampered artifacts. Keep the existing version/tree artifact reuse and signed Linux package repositories. Follow [Windows signing preparation](docs/SIGNING.md) for SignPath, trusted publisher and timestamp verification.
+
+Linux status (2026-12-04): the first four items pass a native run against local GoTrue, Mailpit and the Worker, including a real OBS Browser Source (see [testing](docs/TESTING.md#version-1110-streamerz-account-local-verification-2026-12-04)). Packaged Windows, staging and release signing remain open.
+
+The service contract, provider rollout gates and test matrix are in the [Streamerz Web 1.11.0 integration plan](https://github.com/PedroZamecki/streamerz-web/blob/main/PLAN.md#streamerz-1110-desktop-integration).
+
+### Existing MCP and overlay scope
 
 MCP:
 - [ ] Reach: MCP works with the WebSocket password on; `status` and `log` without dev mode; a catalog tool
