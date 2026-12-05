@@ -50,6 +50,8 @@ def main():
             "start_hidden": False,
             "locale": args.locale,
             "theme": args.theme,
+            # Streamerz's own colours whatever the desktop's theme (dev/theme-check.py covers following it).
+            "desktop_colors": False,
             "updates": "ignore",
             "instance_name": name,
             "websockets": {"port": smoke.PORT},
