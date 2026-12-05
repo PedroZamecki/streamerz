@@ -128,6 +128,12 @@ wat = "1"
 tray-icon = { path = "patches/tray-icon" }
 # Falls back to Direct3D's software renderer (WARP) when no GPU can draw the window.
 gpui-pre-windows = { path = "patches/gpui-pre-windows" }
+# blocking 1.7.0 keeps idle pool threads forever, each waking twice a second (the renderer's only idle
+# wakeups on Wayland): a one-character fix lets them end after half a second of no work.
+blocking = { path = "patches/blocking" }
+# An idle X11 window drew 60 frames a second (a refresh timer that never stopped): it parks the timer
+# when nothing changes and GPUI wakes it, as on Wayland.
+gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 
 
 [workspace]
