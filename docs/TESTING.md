@@ -853,3 +853,34 @@ Local verification on `ci/cache-speedup-and-decouple-extensions` (no Rust/runtim
 Unavailable / not run locally: `actionlint` (not installed locally), live GitHub Actions runner cache
 hit timings (verified on the PR run), and live Chrome Web Store, Microsoft Edge Add-ons and Mozilla
 AMO uploads.
+
+### CI: warm caches on main, parallel checks and extension credential checks (2026-12-05)
+
+Every run before this started cold: all caches were saved under the pull request that made them
+(`refs/pull/80/merge`), a pull request can read only its own caches and main's, and main never saved one
+(a merge publishes the pull request's files without building). Now only main saves Rust caches, `warm-*`
+jobs refresh them after merges that build nothing, lint runs on main too, Windows unit tests run beside
+the release build (`ci-test` profile, no LTO), clippy and the script tests run beside the unit tests, and
+the weekly cleanup keeps main's caches and the extension publish state.
+
+The two extension publish failures (2026-11-26 and 2026-12-04) were credentials, not code: Chrome's
+refresh token was refused (`invalid_grant`) and AMO asked for its distribution agreement to be accepted.
+`dev/publish-extensions.py --check` now signs in to each store without uploading, every Monday
+(scheduled), so that shows up before a release; store calls time out after 60 seconds and are tried again
+after network errors, 429 and 5xx; AMO validation may take up to 10 minutes.
+
+| Check | Result |
+| --- | --- |
+| `actionlint` 1.7.7 on every workflow | Passed. |
+| `python3 -P -m unittest discover -s dev -p 'test_*.py'` (no Rust build, as the new `scripts` job) | Passed, including new tests for main-only cache saves, the Windows test job, cache cleanup, retries, the AMO agreement hint and `--check`. |
+| `node --test` extension, stream-check and overlay tests (no Rust build) | 82 passed. |
+| Cache cleanup logic on the repository's real cache list | Keeps main's and current pull request caches; drops replaced main copies and legacy sccache entries. |
+
+Each workflow ends in one gate job (`lint-ok`, `build-ok`) that main's ruleset requires with the
+security jobs; lint runs on every pull request and checks the languages, so no required check waits on a
+path filter. The Firefox check also tries an empty upload (it creates nothing) to see whether AMO's
+agreement still waits. `dev/chrome-token.py` makes a new Chrome refresh token in the browser and stores
+it with `gh secret set` without showing it.
+
+Not run locally: the workflows on GitHub's runners (the first pull request run shows the timings) and
+live store calls.

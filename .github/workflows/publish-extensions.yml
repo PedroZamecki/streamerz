@@ -13,15 +13,32 @@ on:
         required: false
         default: false
         type: boolean
+      check:
+        description: "Only check the store credentials (upload nothing)"
+        required: false
+        default: false
+        type: boolean
+  # Every Monday: sign in to each store and read the extension, so an expired token or a store
+  # agreement waiting to be accepted fails here (GitHub emails the failure), not on release day.
+  # It also reads the publish state, which keeps its cache from expiring.
+  schedule:
+    - cron: "41 6 * * 1"
 
 # Manual only so external store APIs never fail main merges.
 # The signed Firefox add-on goes on a release of its own (dev/publish-extensions.py).
 permissions:
   contents: write
 
+# One publish at a time: two runs would upload the same version twice.
+concurrency:
+  group: publish-extensions
+  cancel-in-progress: false
+
 jobs:
   package-and-publish:
     runs-on: ubuntu-latest
+    # AMO signing can take a while (dev/publish-extensions.py waits up to 15 minutes); never hang longer.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -55,16 +72,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_STORES: ${{ inputs.stores || 'all' }}
           INPUT_FORCE: ${{ inputs.force }}
+          INPUT_CHECK: ${{ github.event_name == 'schedule' || inputs.check }}
         run: |
           args=(--stores "$INPUT_STORES")
-          if [ "$INPUT_FORCE" = "true" ]; then
+          if [ "$INPUT_CHECK" = "true" ]; then
+            args+=(--check)
+          elif [ "$INPUT_FORCE" = "true" ]; then
             args+=(--force)
           fi
           python3 dev/publish-extensions.py "${args[@]}"
 
       - name: Check saved state
         id: state
-        if: always()
+        if: always() && github.event_name != 'schedule' && inputs.check != true
         run: |
           if [ -f .cache/tiktok-extension-cache.json ]; then
             echo "cache_exists=true" >> "$GITHUB_OUTPUT"
@@ -78,7 +98,7 @@ jobs:
           key: tiktok-extension-state-${{ hashFiles('assets/tiktok-extension/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload extension artifacts
-        if: always()
+        if: always() && github.event_name != 'schedule' && inputs.check != true
         uses: actions/upload-artifact@v4
         with:
           name: streamerz-tiktok-extensions

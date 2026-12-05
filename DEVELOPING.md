@@ -17,7 +17,7 @@ git config core.hooksPath .githooks
 
 The window is GPUI (the `frontend/` crate, which the same executable starts as `Streamerz --frontend`). On
 Linux it builds against the X11/Wayland/xkbcommon/fontconfig development packages listed in
-`.github/workflows/lint.yml`; there is no C++ toolchain or CMake step.
+`.github/actions/linux-deps/action.yml`; there is no C++ toolchain or CMake step.
 
 ```
 cargo build --release

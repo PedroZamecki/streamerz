@@ -11,6 +11,8 @@
 # The release also signs the Linux repositories and puts them on GitHub Pages (dev/publish-repos.sh), where
 # Flatpak, apt, dnf, zypper and pacman update from; signatures sit beside the files, which don't change.
 # PRs are merged with merge commits (never squashed), so every commit of the history stays.
+# Caches: a pull request can read only main's caches (never another pull request's), so only main saves
+# them; the warm-* jobs keep them current when a merge builds nothing itself.
 name: build
 
 on:
@@ -87,26 +89,13 @@ jobs:
         with:
           shared-key: "windows-release"
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: needs.version.outputs.reuse == ''
         name: Cache Streamerz-Voice (Windows)
-        uses: actions/cache@v4
-        with:
-          path: dist/Streamerz-Voice-windows-x86_64.exe
-          key: voice-bin-v1-${{ runner.os }}-${{ hashFiles('voice/Cargo.toml', 'voice/Cargo.lock', 'voice/src/**') }}
-      - if: needs.version.outputs.reuse == ''
-        name: Build Streamerz-Voice (Windows)
         id: voice_win
-        run: |
-          mkdir -p dist
-          if [ ! -s dist/Streamerz-Voice-windows-x86_64.exe ]; then
-            cargo build --release --locked --manifest-path voice/Cargo.toml
-            cp voice/target/release/Streamerz-Voice.exe dist/Streamerz-Voice-windows-x86_64.exe
-          fi
-          test -s dist/Streamerz-Voice-windows-x86_64.exe
-          sha=$(sha256sum dist/Streamerz-Voice-windows-x86_64.exe | awk '{print $1}')
-          size=$(stat -c%s dist/Streamerz-Voice-windows-x86_64.exe 2>/dev/null || wc -c < dist/Streamerz-Voice-windows-x86_64.exe)
-          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          echo "size=$size" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/voice
+        with:
+          file: Streamerz-Voice-windows-x86_64.exe
       - if: needs.version.outputs.reuse == ''
         run: cargo build --release --locked --bin Streamerz
         env:
@@ -118,15 +107,6 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/Streamerz.exe dist/Streamerz-windows-x86_64.exe
-      # Every unit test on real Windows (the Windows-only ones too: DPAPI, the Run key, Toolhelp, the file
-      # watcher, Windows line endings). The same env lets Cargo reuse build.rs output.
-      - if: needs.version.outputs.reuse == ''
-        name: Run the unit tests on Windows
-        run: cargo test --release --locked --bin Streamerz
-        env:
-          STREAMERZ_VERSION: ${{ needs.version.outputs.tag || 'dev' }}
-          STREAMERZ_VOICE_SHA256: ${{ steps.voice_win.outputs.sha256 }}
-          STREAMERZ_VOICE_SIZE: ${{ steps.voice_win.outputs.size }}
       # Every scenario (tests/scenarios) on the exe just built, on real Windows.
       - if: needs.version.outputs.reuse == ''
         name: Run the scenarios on the Windows exe
@@ -206,11 +186,11 @@ jobs:
         with:
           persist-credentials: false
       - if: needs.version.outputs.reuse == ''
-        name: Cache apt packages
-        uses: actions/cache@v4
+        name: Install dependencies
+        uses: ./.github/actions/linux-deps
         with:
-          path: ~/.apt-cache
-          key: apt-deps-build-v1-${{ runner.os }}
+          cache-key: apt-deps-build-v1-${{ runner.os }}
+          packages: libfuse2 flatpak appstream appstream-compose rpm
       - if: needs.version.outputs.reuse == ''
         name: Cache packaging tools
         uses: actions/cache@v4
@@ -218,42 +198,17 @@ jobs:
           path: /tmp/appimage-tools
           key: packaging-tools-linuxdeploy-20251107-nfpm-2.48.0
       - if: needs.version.outputs.reuse == ''
-        name: Install dependencies
-        run: |
-          mkdir -p ~/.apt-cache
-          sudo cp -n ~/.apt-cache/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt-mirrors.txt 2>/dev/null || true
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfontconfig-dev libfreetype-dev libssl-dev \
-            libfuse2 mold flatpak appstream appstream-compose rpm
-          cp -n /var/cache/apt/archives/*.deb ~/.apt-cache/ 2>/dev/null || true
-      - if: needs.version.outputs.reuse == ''
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "linux-release"
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: needs.version.outputs.reuse == ''
         name: Cache Streamerz-Voice (Linux)
-        uses: actions/cache@v4
-        with:
-          path: dist/Streamerz-Voice-linux-x86_64
-          key: voice-bin-v1-${{ runner.os }}-${{ hashFiles('voice/Cargo.toml', 'voice/Cargo.lock', 'voice/src/**') }}
-      - if: needs.version.outputs.reuse == ''
-        name: Build Streamerz-Voice (Linux)
         id: voice_linux
-        run: |
-          mkdir -p dist
-          if [ ! -s dist/Streamerz-Voice-linux-x86_64 ]; then
-            cargo build --release --locked --manifest-path voice/Cargo.toml
-            cp voice/target/release/Streamerz-Voice dist/Streamerz-Voice-linux-x86_64
-          fi
-          test -s dist/Streamerz-Voice-linux-x86_64
-          sha=$(sha256sum dist/Streamerz-Voice-linux-x86_64 | awk '{print $1}')
-          size=$(stat -c%s dist/Streamerz-Voice-linux-x86_64)
-          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          echo "size=$size" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/voice
+        with:
+          file: Streamerz-Voice-linux-x86_64
       - if: needs.version.outputs.reuse == ''
         run: cargo build --release --locked
         env:
@@ -293,9 +248,114 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  # Every unit test on real Windows (the Windows-only ones too: DPAPI, the Run key, Toolhelp, the file
+  # watcher, Windows line endings), beside the release build instead of after it, and without its LTO.
+  windows-test:
+    needs: [version]
+    if: needs.version.outputs.reuse == '' && (github.event_name != 'push' || needs.version.outputs.tag != '') && !github.event.pull_request.draft
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-test"
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run the unit tests on Windows
+        run: cargo test --profile ci-test --locked --bin Streamerz
+      - name: Prune transient build artifacts before caching
+        run: |
+          rm -rf target/ci-test/incremental 2>/dev/null || true
+          find target -type f -name "*.d" -delete 2>/dev/null || true
+
+  # Pull requests start from main's caches. A merge that publishes a pull request's files, or that
+  # releases nothing, builds nothing itself, so these jobs refresh main's caches for the next pull
+  # request: with an exact cache already there they stop after restoring it.
+  warm-linux:
+    needs: [version]
+    if: github.event_name == 'push' && (needs.version.outputs.reuse != '' || needs.version.outputs.tag == '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        with:
+          cache-key: apt-deps-build-v1-${{ runner.os }}
+          packages: libfuse2 flatpak appstream appstream-compose rpm
+      - id: rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-release"
+          cache-all-crates: true
+      - uses: ./.github/actions/voice
+        with:
+          file: Streamerz-Voice-linux-x86_64
+      - if: steps.rust.outputs.cache-hit != 'true'
+        run: cargo build --release --locked
+        env:
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
+      - if: steps.rust.outputs.cache-hit != 'true'
+        name: Prune transient build artifacts before caching
+        run: find target -type f -name "*.d" -delete 2>/dev/null || true
+
+  warm-windows:
+    needs: [version]
+    if: github.event_name == 'push' && (needs.version.outputs.reuse != '' || needs.version.outputs.tag == '')
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      matrix:
+        include:
+          - cache: windows-release
+            build: cargo build --release --locked --bin Streamerz
+          - cache: windows-test
+            build: cargo test --profile ci-test --locked --bin Streamerz --no-run
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.cache }}
+          cache-all-crates: true
+      - if: matrix.cache == 'windows-release'
+        uses: ./.github/actions/voice
+        with:
+          file: Streamerz-Voice-windows-x86_64.exe
+      - if: steps.rust.outputs.cache-hit != 'true'
+        env:
+          BUILD: ${{ matrix.build }}
+        run: $BUILD
+      - if: steps.rust.outputs.cache-hit != 'true'
+        name: Prune transient build artifacts before caching
+        run: find target -type f -name "*.d" -delete 2>/dev/null || true
+
+  # The one check main's ruleset requires from this workflow: both builds and the Windows tests passed (or had nothing to do).
+  build-ok:
+    if: always()
+    needs: [version, windows, windows-test, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in success|skipped) ;; *) exit 1 ;; esac
+          done
+
   release:
-    needs: [version, windows, linux]
-    if: always() && !cancelled() && needs.version.outputs.tag != '' && github.event_name == 'push' && needs.windows.result == 'success' && needs.linux.result == 'success'
+    needs: [version, windows, windows-test, linux]
+    if: always() && !cancelled() && needs.version.outputs.tag != '' && github.event_name == 'push' && needs.windows.result == 'success' && needs.linux.result == 'success' && (needs.windows-test.result == 'success' || needs.windows-test.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       actions: read

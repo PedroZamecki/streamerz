@@ -1,5 +1,5 @@
 # Periodic maintenance workflow: purges stale GitHub Actions caches and old artifacts
-# to prevent storage limits and cache quota eviction.
+# to prevent storage limits and cache quota eviction (main's caches and the extension's publish state stay).
 name: cleanup
 
 on:
@@ -22,19 +22,41 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           echo "Scanning GitHub Actions caches..."
-          # Delete caches untouched for 7 days and any legacy sccache/* entries (paginated, so large
-          # lists are never cut off at 100 entries).
-          seven_days_ago=$(date -d "7 days ago" +%s 2>/dev/null || date -v-7d +%s)
-          gh api "repos/${{ github.repository }}/actions/caches?per_page=100" --paginate --jq '.actions_caches[] | @json' | while read -r line; do
-            id=$(echo "$line" | jq -r '.id')
-            key=$(echo "$line" | jq -r '.key')
-            accessed=$(echo "$line" | jq -r '.last_accessed_at')
-            accessed_epoch=$(date -d "$accessed" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%SZ" "$accessed" +%s)
-            if [ "$accessed_epoch" -lt "$seven_days_ago" ] || [[ "$key" == sccache/* ]]; then
-              echo "Deleting stale cache $id ($key, last accessed $accessed)..."
-              gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
-            fi
-          done
+          # Every cache, paginated, so large lists are never cut off at 100 entries.
+          gh api "repos/$GH_REPO/actions/caches?per_page=100" --paginate --jq '.actions_caches[] | @json' > caches.jsonl
+          # Pull requests start from main's caches, so those stay (GitHub drops one unused for 7 days on
+          # its own); only a copy that a newer one on main replaced goes (same key but its last part,
+          # the Cargo.lock or source hash). A pull request's own caches go after 2 days unused, and
+          # legacy sccache/* entries always.
+          python3 - caches.jsonl > stale.txt <<'PY'
+          import json, sys
+          from datetime import datetime, timedelta, timezone
+          caches = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+          when = lambda c, field: datetime.fromisoformat(c[field].replace("Z", "+00:00"))
+          old = datetime.now(timezone.utc) - timedelta(days=2)
+          newest = {}
+          for c in caches:
+              if c["ref"] == "refs/heads/main" and not c["key"].startswith("tiktok-extension-state-"):
+                  family = c["key"].rsplit("-", 1)[0]
+                  if family not in newest or when(c, "created_at") > when(newest[family], "created_at"):
+                      newest[family] = c
+          for c in caches:
+              family = c["key"].rsplit("-", 1)[0]
+              if c["key"].startswith("sccache/"):
+                  why = "legacy sccache"
+              elif c["ref"] != "refs/heads/main":
+                  why = "pull request cache unused for 2 days" if when(c, "last_accessed_at") < old else None
+              elif family in newest and newest[family]["id"] != c["id"]:
+                  why = "replaced by " + newest[family]["key"]
+              else:
+                  why = None
+              if why:
+                  print(c["id"], c["key"], why, sep="\t")
+          PY
+          while IFS=$'\t' read -r id key why; do
+            echo "Deleting cache $id ($key: $why)..."
+            gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" || true
+          done < stale.txt
 
   prune-artifacts:
     runs-on: ubuntu-latest
