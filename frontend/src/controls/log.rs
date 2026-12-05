@@ -128,11 +128,14 @@ impl Render for LogView {
                 .small()
                 .h(px(CONTROL_HEIGHT))
                 .when(!narrow, |button| button.min_w(px(140.)))
-                .child(super::body::button_body(
-                    Some("folder-open"),
-                    (!narrow).then(|| log["folder"].as_str().unwrap_or_default().to_owned()),
-                    cx,
-                ))
+                .map(|button| {
+                    super::body::with_body(
+                        button,
+                        Some("folder-open"),
+                        (!narrow).then(|| log["folder"].as_str().unwrap_or_default().to_owned()),
+                        cx,
+                    )
+                })
                 .accessibility_label(log["folder"].as_str().unwrap_or_default().to_owned())
                 .on_click(|_, _, _| send(json!({"request": "StreamerzCoreAction", "domain": "log", "action": "open_folder", "id": "log:open"}))),
         );

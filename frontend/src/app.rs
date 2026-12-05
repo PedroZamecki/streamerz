@@ -775,8 +775,8 @@ fn content_width_for(viewport_width: f32, folded: bool) -> f32 {
 /// A development build (as `src/brand.rs` decides it: debug, or built without a release version).
 const IS_DEV: bool = cfg!(debug_assertions) || option_env!("STREAMERZ_VERSION").is_none();
 /// The inside of a bottom bar button: a 14px icon and its label (the label hides when the window is small).
-fn bar_content(icon: &'static str, label: &'static str, small: bool, cx: &App) -> impl IntoElement {
-    crate::controls::body::button_body(Some(icon), (!small).then(|| label.to_owned()), cx)
+fn bar_content(button: Button, icon: &'static str, label: &'static str, small: bool, cx: &App) -> Button {
+    crate::controls::body::with_body(button, Some(icon), (!small).then(|| label.to_owned()), cx)
 }
 impl Render for Frontend {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1259,9 +1259,8 @@ impl Render for Frontend {
             .flex_shrink_0()
             .child(
                 Button::new("save")
-                    .w(px(theme::CONTROL_HEIGHT))
                     .h(px(theme::CONTROL_HEIGHT))
-                    .child(bar_content("save", tr("btn.save"), true, cx))
+                    .map(|button| bar_content(button, "save", tr("btn.save"), true, cx))
                     .accessibility_label(tr("btn.save"))
                     .tooltip(tr("ui.save_tooltip"))
                     .on_click(|_, _, _| send(json!({"request": "StreamerzCoreSave", "id": "save"}))),
@@ -1297,18 +1296,16 @@ impl Render for Frontend {
             .child(
                 Button::new("hide")
                     .h(px(theme::CONTROL_HEIGHT))
-                    .when(small, |button| button.w(px(theme::CONTROL_HEIGHT)))
                     .when(!small, |button| button.min_w(px(110.)))
-                    .child(bar_content("eye-off", tr("btn.hide"), small, cx))
+                    .map(|button| bar_content(button, "eye-off", tr("btn.hide"), small, cx))
                     .accessibility_label(tr("btn.hide"))
                     .on_click(cx.listener(|this, _, window, cx| this.hide(window, cx))),
             )
             .child(
                 Button::new("quit")
                     .h(px(theme::CONTROL_HEIGHT))
-                    .when(small, |button| button.w(px(theme::CONTROL_HEIGHT)))
                     .when(!small, |button| button.min_w(px(110.)))
-                    .child(bar_content("log-out", tr("btn.quit"), small, cx))
+                    .map(|button| bar_content(button, "log-out", tr("btn.quit"), small, cx))
                     .accessibility_label(tr("btn.quit"))
                     .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
             );
@@ -1438,6 +1435,15 @@ mod tests {
     /// A window with the whole frontend in it, under the toolkit's root (dialogs, notifications).
     #[cfg(feature = "test-support")]
     fn open(cx: &mut gpui_kit::TestAppContext) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Frontend>) {
+        open_wide(cx, 800.)
+    }
+
+    /// `open`, `width` pixels wide (under 700 the bottom bar's buttons are their icons only).
+    #[cfg(feature = "test-support")]
+    fn open_wide(
+        cx: &mut gpui_kit::TestAppContext,
+        width: f32,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Frontend>) {
         use gpui_kit::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1448,7 +1454,7 @@ mod tests {
         let window = cx.update(|cx| {
             let bounds = Bounds {
                 origin: gpui_kit::Point::default(),
-                size: size(px(800.), px(600.)),
+                size: size(px(width), px(600.)),
             };
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1464,6 +1470,25 @@ mod tests {
         });
         let frontend = slot.borrow().clone().expect("frontend created");
         (window, frontend)
+    }
+
+    /// An icon-only button shows its whole icon: the toolkit's label padding in a fixed-width button
+    /// once cut Save, and Hide and Quit in a narrow window, down to a sliver of their icons.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn an_icon_only_button_shows_its_whole_icon(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext};
+        let (window, _) = open_wide(cx, 600.);
+        cx.update_window(window, |_, window, cx| {
+            crate::controls::body::clipped_bodies();
+            window.render_frame(cx);
+            for id in ["save", "hide", "quit"] {
+                let button = window.find(id).bounds();
+                assert_eq!(button.size.width, gpui_kit::px(crate::theme::CONTROL_HEIGHT), "{id}");
+            }
+            assert_eq!(crate::controls::body::clipped_bodies(), vec![]);
+        })
+        .unwrap();
     }
 
     #[cfg(feature = "test-support")]

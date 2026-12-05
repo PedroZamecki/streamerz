@@ -506,17 +506,14 @@ impl Sections {
                 } else {
                     90.
                 }))
-                .when(icon_only, |button| button.w(px(CONTROL_HEIGHT)))
                 // A column of equal buttons, each as wide as its label needs past that.
                 .when(roomy && !compact, |button| {
                     button.min_w(px(if list.len() == 1 { 150. } else { 114. }))
                 })
                 .when(compact, |button| button.flex_1())
-                .child(super::body::button_body(
-                    spec["icon"].as_str(),
-                    (!icon_only).then(|| label.clone()),
-                    cx,
-                ))
+                .map(|button| {
+                    super::body::with_body(button, spec["icon"].as_str(), (!icon_only).then(|| label.clone()), cx)
+                })
                 .when(icon_only, |button| button.tooltip(label.clone()))
                 .disabled(spec["enabled"] == false)
                 .accessibility_label(label);
@@ -801,7 +798,7 @@ impl Sections {
                 .small()
                 .h(px(CONTROL_HEIGHT))
                 .font_weight(FontWeight::NORMAL)
-                .child(super::body::button_body(spec["icon"].as_str(), Some(label.clone()), cx))
+                .map(|button| super::body::with_body(button, spec["icon"].as_str(), Some(label.clone()), cx))
                 .disabled(spec["enabled"] == false)
                 .accessibility_label(label);
             if let Some(tooltip) = spec["tooltip"].as_str() {

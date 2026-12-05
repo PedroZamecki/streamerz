@@ -132,7 +132,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A hint or a scope warning under a heading, a toolbar or a button row | `notice::note` (12/16, quiet); a page's own guide: `page::guide` | a text styled by hand |
 | A small tag in a row (a lock, a retry time, the default star) | `pill` in `list.rs` (11/14, quiet, 4px padding) | a box drawn by hand |
 | A page's "Show" selector | `tabs.rs` (`bar`) | buttons of its own |
-| The inside of a button | `body.rs` (`button_body`: icon and label) | an icon and text placed by hand |
+| The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square) | an icon and text placed by hand, or `button_body` in a fixed-width button that keeps its label padding (it cuts the icon off) |
 | Loading remote pictures in batches | `images.rs` (`Pictures`: bounded cache, queue or computed set, `"images"` requests) | a per-control image map and request loop |
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
