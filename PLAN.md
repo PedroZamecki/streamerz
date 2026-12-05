@@ -108,6 +108,19 @@ Linux status (2026-12-04): the first four items pass a native run against local 
 
 The service contract, provider rollout gates and test matrix are in the [Streamerz Web 1.11.0 integration plan](https://github.com/PedroZamecki/streamerz-web/blob/main/PLAN.md#streamerz-1110-desktop-integration).
 
+### Desktop look and weight (Linux first)
+
+- [x] Follow the desktop's look live (2026-12-05): dark or light, accent, high contrast and reduced motion from the
+  xdg-desktop-portal (GNOME's own settings as a fallback), and the whole palette from Omarchy's current theme and
+  KDE's `kdeglobals`, read again when they change. Desktop colours (Settings, on by default) turns it off. Every
+  text colour is checked against WCAG AA (7:1 in high contrast) and fixed if a palette is too faint. The tray
+  follows the same look. KDE is tested with its file format only, not on a real Plasma desktop yet.
+- [x] An idle window sleeps (2026-12-05): X11 parks its refresh timer when nothing changes (it drew 60 frames a
+  second, 0.9% CPU), idle blocking-pool threads end, and the renderer's D-Bus runtime uses one thread. Idle
+  renderer: 0 wakeups a second on X11 and Wayland (was 62.9 and 4.1), 47 threads on Wayland (was 60).
+- [ ] Decide on fat LTO with one codegen unit for releases: binary 51.7 to 37.4 MB, open-window backend 32.3 to
+  28.3 MB RSS, Wayland renderer 276 to 252 MB, at the cost of a much longer release build.
+
 ### Existing MCP and overlay scope
 
 MCP:

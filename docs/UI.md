@@ -17,7 +17,7 @@ family and Lucide.
 | Input, confirmation and choice prompts | `controls/prompt.rs` |
 | Validation messages | `controls/notice.rs` |
 | Connection and file health | `controls/health.rs` |
-| Zinc colors and component tokens | `theme.rs` |
+| Zinc colors, the desktop's look (accent, palette, contrast) and component tokens | `theme.rs` |
 | Lucide bodies and brand assets | `assets/lucide.rs`, `frontend/src/assets.rs` |
 
 All dialogs stay inside the window. Pending core prompts belong to `src/core/prompts.rs` and are
@@ -38,7 +38,7 @@ Give each page one clear purpose. Put its main content first, with a short title
 needed. Keep related controls together and use the same order and names for the same actions across pages.
 Use the existing sidebar for navigation. Avoid adding another navigation system for a single feature.
 
-Use the shared zinc theme (`frontend/src/theme.rs`) and the controls in `frontend/src/controls/`. Use the muted
+Use the shared theme (`frontend/src/theme.rs`: zinc, or the desktop's colours when Desktop colours is on) and the controls in `frontend/src/controls/`. Read colours from its helpers, never hard-code them, so a desktop palette, its accent and high contrast reach every screen. Use the muted
 text colour for secondary text and `controls/health.rs` for connection state. Use Lucide icons from `assets/lucide.rs` and the
 existing brand assets. Don't introduce
 local colors, decorative symbols or custom widget styling for one screen.

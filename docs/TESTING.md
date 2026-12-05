@@ -62,6 +62,19 @@ Every page, narrow and wide, right-click menus, the user card, with screenshots 
 - Linux: the `dev-ui` build (`cargo build --profile fast --features dev-ui`) on Xvfb (`DISPLAY=:99`);
 - Windows: `Streamerz.exe` under Wine on the same display (`dev/ui-smoke.py EXE --wine`, or `dev/windows.sh smoke`).
 
+The smoke fixtures turn Desktop colours off, so screenshots show Streamerz's own colours whatever the
+desktop's theme is.
+
+### 4b. Desktop theme (`dev/theme-check.py`)
+
+The window follows the desktop's look, live, on X11 (Xvfb) and Wayland (headless sway), each on its own
+display, D-Bus (`dev/fake-portal.py` stands in for the portal) and folders, so the real desktop is never
+touched: an Omarchy palette, a live switch to a light Omarchy theme, the portal's accent, high contrast,
+reduced motion, Desktop colours off and a forced theme. Every colour the renderer paints with is read back
+(`ui theme`) and checked for WCAG contrast, each step is saved as a screenshot, and the idle window must stay
+asleep (at most 2 renderer wakeups a second and 0.5% CPU). Run it after `cargo build --profile fast
+--features dev-ui`: `python3 -P dev/theme-check.py` (needs Xvfb, sway, dbus-daemon and python3-gi).
+
 ### 5. Live checks (`dev/live.py`)
 
 Against the real services, with `STREAMERZ_DEV=1` (chat is kept, not sent) and through the MCP tools:
@@ -902,3 +915,14 @@ Native Linux journey from `streamerz-web` (`npm run test:integration` with `STRE
 Also: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (1319 passed), `cargo xwin check`
 for Windows, and `dev/ui-smoke.py` in en_US and pt_BR (hidden RSS 17356 KiB, idle CPU 0.00%). Open: packaged Windows and
 Linux builds against staging, the Secret Service locked/missing paths on a real desktop, and release signature checks.
+
+## Version 1.11.0 desktop theming and idle window (2026-12-05)
+
+| Check | Result |
+| --- | --- |
+| `cargo test`, frontend `cargo test --features test-support` | 1328 and 159 passed. |
+| `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (both crates) | Clean. |
+| `dev/theme-check.py` (X11 and Wayland) | Passed: Omarchy palette and live light switch, portal accent, high contrast (7:1), reduced motion, Desktop colours off, forced dark; idle renderer 0.0 wakeups/s and 0.00% CPU on both. |
+| `dev/ui-smoke.py` (`en_US` and `pt_BR`, `DISPLAY=:99`) | Passed in both; hidden backend 10,844 KiB RSS, 0.00% idle CPU. |
+| Idle open window, release build, before and after | X11 renderer 62.9 to 0.0 wakeups/s and 0.9% to 0.0% CPU; Wayland renderer 4.1 to 0.0 wakeups/s and 60 to 47 threads. |
+| Real desktop | Omarchy (Hyprland) with its current theme: the window took its palette. Live switches are covered by `dev/theme-check.py`. KDE untested on a real Plasma desktop. |
