@@ -464,10 +464,12 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     table["open"] = "open_page".into();
     table["detail"] = "".into();
     table["detailHeight"] = 120.into();
-    if engine.cloud.status().account.is_some() {
-        if let Some(actions) = table["actions"].as_array_mut() {
+    if let Some(actions) = table["actions"].as_array_mut() {
+        if engine.cloud.status().account.is_some() {
             actions.insert(1, top(button("cloud.choose_pack", "cloud.my_packs", "download", false)));
         }
+        // Free packs need no account: they are signed static files on the Streamerz site.
+        actions.insert(1, top(button("cloud.free_packs", "cloud.free_packs", "gift", false)));
     }
     Ok(json!({"domain": DOMAIN, "tables": [table]}))
 }
@@ -933,6 +935,9 @@ pub fn press(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
 pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
     if action == "cloud.choose_pack" {
         return super::cloud::act(engine, "choose_pack");
+    }
+    if action == "cloud.free_packs" {
+        return super::cloud::act(engine, "free_packs");
     }
     let accepted = Ok(json!({"accepted": true}));
     // The Media tab's files.

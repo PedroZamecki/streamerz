@@ -64,6 +64,12 @@ preferences. `cloud.snapshots` and `cloud.packs` load the rows whose buttons use
 `cloud.restore:<id>` and `cloud.install:<id>`. These operations ask for confirmation.
 Browser approval links, pairing codes and credentials stay out of MCP replies.
 
+Two account-free paths work the same way. On the `backups` domain, `folder.backup`
+and `folder.restore` write and read portable preferences in a folder the user picks
+(`folder.change` picks another). On the `overlays` domain, `cloud.free_packs` lists the
+free packs served as signed static files and installs the chosen one after checking
+its signature. All of them ask first through `prompts`.
+
 `connection` with `action: "refresh"` reads OBS Studio or Streamlabs Desktop
 connection state. Omit `itemId` to read all connections of that kind. Connect and
 disconnect require an existing connection.

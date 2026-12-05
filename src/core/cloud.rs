@@ -71,7 +71,7 @@ fn button(id: &str, key: &'static str, icon: &str) -> Value {
 pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     let allowed = match action {
         "login" | "logout" | "status" | "backup" | "snapshots" | "packs" | "choose_backup" | "choose_pack" => true,
-        "folder_backup" | "folder_restore" | "folder_change" => true,
+        "folder_backup" | "folder_restore" | "folder_change" | "free_packs" => true,
         other => other
             .split_once(':')
             .is_some_and(|(name, id)| matches!(name, "restore" | "install") && cloud::valid_id(id)),
@@ -110,6 +110,7 @@ async fn run(engine: &Rc<Engine>, what: &str) -> Result<(), String> {
         "choose_backup" => return choose_backup(engine).await,
         "choose_pack" => return choose_pack(engine).await,
         "folder_backup" => return folder_backup(engine).await,
+        "free_packs" => return choose_free_pack(engine).await,
         "folder_restore" => return folder_restore(engine).await,
         "folder_change" => return pick_folder(engine, true).await.map(drop),
         "snapshots" => {
@@ -391,6 +392,39 @@ async fn install(engine: &Rc<Engine>, id: &str) -> Result<(), String> {
         .pack(id)
         .await
         .map_err(|error| error.message().to_owned())?;
+    install_package(engine, package).await
+}
+
+/// Free packs come from signed static files on the site: no account and no API call.
+async fn choose_free_pack(engine: &Rc<Engine>) -> Result<(), String> {
+    let packs = cloud::free_packs().await.map_err(|error| error.message().to_owned())?;
+    let items: Vec<_> = packs
+        .iter()
+        .enumerate()
+        .map(|(n, pack)| {
+            let label = if pack.description.is_empty() {
+                pack.name.clone()
+            } else {
+                format!("{} · {}", pack.name, pack.description)
+            };
+            (n.to_string(), label)
+        })
+        .collect();
+    let Some(picked) = choose("cloud.free_packs", "cloud.no_free_packs", items).await else {
+        return Ok(());
+    };
+    let pack = picked
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| packs.get(n))
+        .ok_or_else(|| tr("cloud.failed").to_owned())?;
+    let package = cloud::free_pack(pack)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    install_package(engine, package).await
+}
+
+async fn install_package(engine: &Rc<Engine>, package: crate::package::Package) -> Result<(), String> {
     let detail = format!("{}\n{}", package.name, tr("cloud.pack_permissions"));
     if !confirm("cloud.confirm_install", "cloud.install", &detail).await {
         return Ok(());

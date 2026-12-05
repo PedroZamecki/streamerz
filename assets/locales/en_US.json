@@ -12,6 +12,8 @@
   "cloud.confirm_restore": "Restore these preferences? Streamerz will save a local safety backup first.",
   "cloud.denied": "Account approval was denied.",
   "cloud.failed": "Streamerz could not finish the account operation.",
+  "cloud.free_packs": "Free packs",
+  "cloud.no_free_packs": "No free packs are available yet.",
   "cloud.install": "Install",
   "cloud.last_backup": "Last backup",
   "cloud.local_backup_failed": "The local safety backup failed. Your preferences are unchanged.",

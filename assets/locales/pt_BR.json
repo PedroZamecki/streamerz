@@ -12,6 +12,8 @@
   "cloud.confirm_restore": "Restaurar estas preferências? O Streamerz salvará um backup local de segurança primeiro.",
   "cloud.denied": "A aprovação da conta foi negada.",
   "cloud.failed": "O Streamerz não conseguiu concluir a operação da conta.",
+  "cloud.free_packs": "Pacotes gratuitos",
+  "cloud.no_free_packs": "Ainda não há pacotes gratuitos.",
   "cloud.install": "Instalar",
   "cloud.last_backup": "Último backup",
   "cloud.local_backup_failed": "O backup local de segurança falhou. Suas preferências foram preservadas.",

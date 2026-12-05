@@ -525,16 +525,95 @@ impl Cloud {
             return Err(Error::Protocol);
         }
         let delivery: Delivery = self.authenticated("GET", &format!("/packs/{id}"), &Value::Null).await?;
-        let pins = if crate::brand::IS_DEV {
-            option_env!("STREAMERZ_PACK_PUBLIC_KEYS").unwrap_or(PUBLIC_PACK_KEYS)
-        } else {
-            PUBLIC_PACK_KEYS
-        };
-        let pins = serde_json::from_str::<std::collections::BTreeMap<String, String>>(pins)
-            .map_err(|_| Error::UntrustedPack)?;
-        let key = pins.get(&delivery.key_id).ok_or(Error::UntrustedPack)?;
-        verified_pack(id, key, delivery, version())
+        pinned_pack(id, delivery)
     }
+}
+
+/// Verifies a delivery with the pack key it names, which must be pinned in this build.
+fn pinned_pack(id: &str, delivery: Delivery) -> Result<crate::package::Package> {
+    let pins = if crate::brand::IS_DEV {
+        option_env!("STREAMERZ_PACK_PUBLIC_KEYS").unwrap_or(PUBLIC_PACK_KEYS)
+    } else {
+        PUBLIC_PACK_KEYS
+    };
+    let pins =
+        serde_json::from_str::<std::collections::BTreeMap<String, String>>(pins).map_err(|_| Error::UntrustedPack)?;
+    let key = pins.get(&delivery.key_id).ok_or(Error::UntrustedPack)?;
+    verified_pack(id, key, delivery, version())
+}
+
+/// A free pack the site serves as static files (`/packs/index.json`): no account, no API call.
+#[derive(Clone, Deserialize)]
+pub struct FreePack {
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+const FREE_INDEX_LIMIT: usize = 64 * 1024;
+
+/// One static file from the site, without credentials.
+async fn fetch_static(path: &str, limit: usize) -> Result<Vec<u8>> {
+    let origin = origin().ok_or(Error::Protocol)?;
+    let headers = [("User-Agent".to_string(), "Streamerz".to_string())];
+    let response = crate::http::request_once("GET", &format!("{origin}{path}"), &headers, b"")
+        .await
+        .map_err(|_| Error::Network)?;
+    if response.status != 200 {
+        return Err(Error::Api(response.status, String::new()));
+    }
+    if response.body.len() > limit {
+        return Err(Error::UntrustedPack);
+    }
+    Ok(response.body)
+}
+
+/// The free packs listed on the site.
+pub async fn free_packs() -> Result<Vec<FreePack>> {
+    #[derive(Deserialize)]
+    struct Index {
+        format: u8,
+        packs: Vec<FreePack>,
+    }
+    let index: Index = serde_json::from_slice(&fetch_static("/packs/index.json", FREE_INDEX_LIMIT).await?)
+        .map_err(|_| Error::Protocol)?;
+    if index.format != 1 {
+        return Err(Error::Protocol);
+    }
+    Ok(index
+        .packs
+        .into_iter()
+        .filter(|pack| valid_id(&pack.id) && numeric_version(&pack.version).is_some())
+        .collect())
+}
+
+/// Downloads one free pack and checks it exactly like a private delivery.
+pub async fn free_pack(pack: &FreePack) -> Result<crate::package::Package> {
+    #[derive(Deserialize)]
+    struct Descriptor {
+        key_id: String,
+        manifest: String,
+        signature: String,
+    }
+    if !valid_id(&pack.id) || numeric_version(&pack.version).is_none() {
+        return Err(Error::Protocol);
+    }
+    let folder = format!("/packs/{}/{}", pack.id, pack.version);
+    let descriptor: Descriptor =
+        serde_json::from_slice(&fetch_static(&format!("{folder}/signed-manifest.json"), 16 * 1024).await?)
+            .map_err(|_| Error::UntrustedPack)?;
+    let archive = fetch_static(&format!("{folder}/pack.streamerz"), PACK_LIMIT).await?;
+    pinned_pack(
+        &pack.id,
+        Delivery {
+            key_id: descriptor.key_id,
+            manifest: descriptor.manifest,
+            signature: descriptor.signature,
+            archive: B64.encode(archive),
+        },
+    )
 }
 
 #[derive(Serialize, Deserialize)]
