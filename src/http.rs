@@ -129,6 +129,18 @@ pub async fn request(method: &str, url: &str, headers: &[(String, String)], body
     Err(format!("{}: too many redirects", site(&url)))
 }
 
+/// One request to a trusted origin, with no redirects for credentials in headers or body.
+pub async fn request_once(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Response, String> {
+    tokio::time::timeout(TIMEOUT, once(method, url, headers, body))
+        .await
+        .map_err(|_| format!("{}: timed out", site(url)))?
+}
+
 /// Where a redirect points, if `status` is one: its Location, against `url` when it is relative.
 fn redirect(url: &str, status: u16, headers: &[(String, String)]) -> Result<Option<String>, String> {
     let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location"));

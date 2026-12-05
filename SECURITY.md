@@ -15,6 +15,12 @@ Only the latest release is supported: Streamerz updates itself, so fixes reach e
   Windows they are encrypted for your Windows user (DPAPI). On Linux they go to your keyring (GNOME
   Keyring, KWallet, KeePassXC). Without a keyring they stay in the file, which only you can read.
 - **Logout** revokes the login at Twitch, Kick and Google.
+- **Streamerz account** uses independent, revocable device sessions. The refresh credential has its own
+  encrypted file and stays in memory when OS credential protection is unavailable. Cloud snapshots
+  contain only theme, language and animation settings. A device can be revoked from the Account Hub.
+- **Marketplace pilot packs** are verified against pinned publisher keys in
+  `assets/marketplace-keys.json` before installation. Reviewed packs install for local rendering and
+  are downloaded again from My packs. The archive export command is reserved for user-authored packs.
 - **Servers**: the WebSocket and HTTP servers listen on `127.0.0.1` unless you change the address. A web
   page from another site can't reach them (its `Origin` is refused), unless you list it in Servers >
   WebSocket > Websites allowed. The UDP server (off by default) listens on every interface, like
@@ -43,5 +49,17 @@ If you find something private in the history, say so through the link above.
 ## Code signing and software integrity
 
 The release workflow supports Windows code signing through [SignPath.io](https://signpath.io) and the [SignPath Foundation](https://signpath.org). Signing runs only when the repository's signing credentials are configured. Otherwise, releases are unsigned.
+
+Every release also carries `SHA256SUMS` and `SHA256SUMS.sig`, an Ed25519 signature over the checksum list. The
+self-updater (Windows exe, AppImage and the plain Linux program) only takes a file whose checksum is in a list signed by a
+key pinned in the app (`assets/release-keys.json`: the release key and an offline backup key), so a changed release file or
+release page is refused. The deb, rpm, Arch and Flatpak repositories are signed with the packages GPG key. To check a file
+by hand:
+
+```sh
+grep -q "$(sha256sum Streamerz-linux-x86_64)" SHA256SUMS && echo listed
+base64 -d SHA256SUMS.sig > SHA256SUMS.bin
+openssl pkeyutl -verify -rawin -pubin -inkey release-1.pub.pem -in SHA256SUMS -sigfile SHA256SUMS.bin
+```
 
 Release builds run on GitHub-hosted runners. Pull request binaries are reused on merge when their version and source tree match.

@@ -425,6 +425,8 @@ impl Frontend {
             .arg("--frontend")
             .env("STREAMERZ_LOG_DIR", crate::crash::folder())
             .env("STREAMERZ_VERSION", crate::brand::VERSION)
+            // zbus's blocking calls start a tokio runtime with a worker per core in the window; one is plenty.
+            .env("TOKIO_WORKER_THREADS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -483,8 +485,7 @@ impl Frontend {
             "protocol": 1,
             "navigation": crate::core::navigation::snapshot(),
             "title": crate::version(),
-            "dark": crate::host::dark_of(&engine.config()),
-            "animations": engine.config().animations,
+            "appearance": crate::host::appearance(&engine.config()),
             "translations": crate::i18n::snapshot(),
             "window": &engine.config().window,
             "logDir": crate::crash::folder(),
@@ -549,7 +550,7 @@ impl Frontend {
                         let names = topic_names(topics, &engine.config().window.tab);
                         if !names.is_empty() {
                             let mut notification = json!({"event":"core.changed", "topics":names});
-                            if topics & 17 != 0 { notification["appearance"] = json!({"dark":crate::host::dark_of(&engine.config()), "animations":engine.config().animations}); }
+                            if topics & 17 != 0 { notification["appearance"] = crate::host::appearance(&engine.config()); }
                             if topics & 1 != 0 { notification["debugLog"] = json!(crate::debug_log()); }
                             send_frame(&mut self.input, &notification, "sending UI update").await?;
                         }

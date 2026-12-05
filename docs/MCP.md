@@ -57,6 +57,19 @@ Use `<platform>.own_channel` for the signed-in account's channel. The
 `twitch.more_permissions`. Check `prompts` for pending user steps. You can cancel a
 Twitch device login wait with `answer_prompt`. Its device code appears in the window.
 
+The Streamerz account card uses the same `accounts` domain. Use `cloud.login` to
+open browser approval, `cloud.status` to resume or refresh a session, and
+`cloud.logout` to sign out. `cloud.backup` asks before uploading the desktop
+preferences. `cloud.snapshots` and `cloud.packs` load the rows whose buttons use
+`cloud.restore:<id>` and `cloud.install:<id>`. These operations ask for confirmation.
+Browser approval links, pairing codes and credentials stay out of MCP replies.
+
+Two account-free paths work the same way. On the `backups` domain, `folder.backup`
+and `folder.restore` write and read portable preferences in a folder the user picks
+(`folder.change` picks another). On the `overlays` domain, `cloud.free_packs` lists the
+free packs served as signed static files and installs the chosen one after checking
+its signature. All of them ask first through `prompts`.
+
 `connection` with `action: "refresh"` reads OBS Studio or Streamlabs Desktop
 connection state. Omit `itemId` to read all connections of that kind. Connect and
 disconnect require an existing connection.

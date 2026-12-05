@@ -29,6 +29,7 @@ futures-util = { version = "0.3", default-features = false, features = [
     "sink",
 ] }
 sha2 = "0.11"
+ring = "0.17"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 base64 = "0.22"
 # Import/export strings are gzipped; miniz_oxide is pure Rust.
@@ -67,10 +68,13 @@ debug = false
 incremental = false
 
 
+# Fat LTO with one codegen unit: the program is 28% smaller (51.7 to 37.4 MB) and uses less memory
+# (open window: 32.3 to 28.3 MB backend, 276 to 252 MB renderer on Wayland). A release build after a
+# change takes about 2 minutes longer (273 s against 153 s on 12 cores, dependencies already built).
 [profile.release]
 opt-level = "z"
-lto = "thin"
-codegen-units = 16
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true
 
@@ -127,6 +131,12 @@ wat = "1"
 tray-icon = { path = "patches/tray-icon" }
 # Falls back to Direct3D's software renderer (WARP) when no GPU can draw the window.
 gpui-pre-windows = { path = "patches/gpui-pre-windows" }
+# blocking 1.7.0 keeps idle pool threads forever, each waking twice a second (the renderer's only idle
+# wakeups on Wayland): a one-character fix lets them end after half a second of no work.
+blocking = { path = "patches/blocking" }
+# An idle X11 window drew 60 frames a second (a refresh timer that never stopped): it parks the timer
+# when nothing changes and GPUI wakes it, as on Wayland.
+gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 
 
 [workspace]

@@ -21,6 +21,7 @@ const FORMAT: u64 = 1;
 /// The most a package may unpack to in memory (128 MiB). A file that says less and holds more is refused.
 const LIMIT: u64 = 128 << 20;
 pub const EXTENSION: &str = "streamerz";
+pub(crate) const MARKETPLACE_ID_PREFIX: &str = "streamerz-marketplace:";
 
 /// Where an export named `file` goes: with the template extension added when it doesn't end in it.
 pub fn export_path(file: &str) -> std::path::PathBuf {
@@ -65,6 +66,9 @@ pub fn pack(c: &Config, group: &str, values: bool) -> Result<Vec<u8>, String> {
         return Err(format!("no group named {group}"));
     }
     let mut meta = groups::meta(c, group);
+    if is_marketplace(&meta) {
+        return Err(crate::i18n::tr("cloud.pack_export_unavailable").into());
+    }
     meta.store.clear();
     let mut files = Vec::new();
     for f in &mut meta.files {
@@ -89,6 +93,10 @@ pub fn pack(c: &Config, group: &str, values: bool) -> Result<Vec<u8>, String> {
     ];
     all.extend(files);
     crate::zip::write(&all)
+}
+
+pub(crate) fn is_marketplace(meta: &Meta) -> bool {
+    meta.template.id.starts_with(MARKETPLACE_ID_PREFIX)
 }
 
 /// Read a `.streamerz` file and check all of it. Nothing is changed.

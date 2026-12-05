@@ -38,7 +38,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     width, height = (int(part) for part in args.size.split("x"))
     with tempfile.TemporaryDirectory() as folder:
-        config = {"start_hidden": False, "locale": "en_US", "theme": args.theme, "updates": "ignore",
+        config = {"start_hidden": False, "locale": "en_US", "theme": args.theme, "desktop_colors": False, "updates": "ignore",
                   "instance_name": "ui-shot", "websockets": {"port": smoke.PORT}}
         if args.config:
             config.update(json.loads(args.config.read_text()))

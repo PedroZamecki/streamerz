@@ -649,9 +649,8 @@ impl Frontend {
                 self.overlay_subscription = None;
             }
             if value["sections"].is_array() {
-                if let Some(appearance) = value["appearance"].as_object() {
-                    crate::theme::apply(appearance["dark"].as_bool().unwrap_or(true), cx);
-                    cx.set_reduce_motion(appearance["animations"] == false);
+                if value["appearance"].is_object() {
+                    crate::theme::follow(&value["appearance"], cx);
                 }
                 match &self.sections {
                     Some(sections) => {

@@ -10,10 +10,13 @@ mod brand;
 mod browsers;
 mod cache;
 mod catalog;
+mod cloud;
 mod commands;
 pub mod core;
 mod crash;
 pub mod decks;
+#[cfg(target_os = "linux")]
+mod desktop;
 #[cfg(not(windows))]
 mod devinput;
 mod docs;
@@ -173,6 +176,8 @@ pub struct Config {
     animations: bool,
     /// Draw the window on the processor instead of the GPU (Settings, Appearance).
     software_render: bool,
+    /// Paint with the desktop's accent and, when it has one (Omarchy, KDE), its palette (Settings, Appearance).
+    desktop_colors: bool,
     autostart: bool,
     /// Keep [DEBUG] lines in the log.
     debug_log: bool,
@@ -208,6 +213,9 @@ pub struct Config {
     udp: servers::UdpSettings,
     instance_id: String,
     instance_name: String,
+    /// Where Back up to folder writes portable snapshots (empty until the user picks one).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    backup_folder: String,
     /// Commands, in Streamer.bot's commands.json shape.
     commands: Vec<model::Obj>,
     /// Timed actions (Streamer.bot's settings.json timedActions.timers) and user groups (its
@@ -293,6 +301,7 @@ impl Default for Config {
             memory_saver: false,
             animations: true,
             software_render: false,
+            desktop_colors: true,
             autostart: false,
             debug_log: false,
             actions: model::ActionsFile::default(),
@@ -311,6 +320,7 @@ impl Default for Config {
             udp: servers::UdpSettings::default(),
             instance_id: String::new(),
             instance_name: "Streamerz".into(),
+            backup_folder: String::new(),
             commands: Vec::new(),
             timers: Vec::new(),
             groups: Vec::new(),
@@ -1597,6 +1607,9 @@ fn main() {
         })
     };
     tray::show_software(cfg.software_render);
+    // The desktop's look (dark or light, accent, contrast, motion, palette), followed for the window.
+    #[cfg(target_os = "linux")]
+    rt.spawn(desktop::follow());
     rt.spawn(tray::run(tray_sender));
     let cfg = Arc::new(watch::channel(cfg).0);
     let engine_cfg = cfg.clone();

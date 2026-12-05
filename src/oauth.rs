@@ -204,38 +204,79 @@ impl Login {
     /// Wait for the browser's redirect (5 minutes at most); the code. Other requests (favicon)
     /// are answered and ignored.
     pub async fn code(self) -> Result<String, String> {
+        self.wait(false).await
+    }
+
+    /// Streamerz Account requires the exact callback path, host, method and state on every result.
+    pub async fn checked_code(self) -> Result<String, String> {
+        self.wait(true).await
+    }
+
+    async fn wait(self, checked: bool) -> Result<String, String> {
+        let (authority, path) = self.redirect["http://".len()..]
+            .split_once('/')
+            .ok_or("the browser callback path is missing")?;
         let wait = async {
             loop {
                 let (mut s, _) = self.listener.accept().await.map_err(|e| e.to_string())?;
                 let mut buf = vec![0u8; 8192];
                 // A browser opens spare connections it may never send on: one of those must not keep
                 // the redirect, on the next, from being read.
-                let n = tokio::time::timeout(QUIET_CONNECTION, s.read(&mut buf))
+                let read = async {
+                    let mut n = s.read(&mut buf).await?;
+                    if checked {
+                        while n < buf.len() && !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                            let got = s.read(&mut buf[n..]).await?;
+                            if got == 0 {
+                                break;
+                            }
+                            n += got;
+                        }
+                    }
+                    Ok::<_, std::io::Error>(n)
+                };
+                let n = tokio::time::timeout(QUIET_CONNECTION, read)
                     .await
                     .map_or(0, |r| r.unwrap_or(0));
                 let head = String::from_utf8_lossy(&buf[..n]);
                 let target = head.split_whitespace().nth(1).unwrap_or("");
                 let q = query(target);
                 let get = |k: &str| q.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-                let (page, out) = if let Some(e) = get("error") {
+                let (status, page, out) = if checked && !valid_callback(&head, authority, path, &q, &self.state) {
+                    ("400 Bad Request", "This request did not match the sign-in.", None)
+                } else if let Some(e) = get("error") {
                     (
+                        "200 OK",
                         "Login failed, you can close this tab.",
-                        Some(Err(format!("login refused: {e}"))),
+                        Some(Err(if checked {
+                            "access_denied".into()
+                        } else {
+                            format!("login refused: {e}")
+                        })),
                     )
                 } else if let Some(code) = get("code") {
                     if get("state").as_deref() == Some(self.state.as_str()) {
-                        ("Logged in to Streamerz, you can close this tab.", Some(Ok(code)))
+                        (
+                            "200 OK",
+                            if checked {
+                                "You can return to Streamerz."
+                            } else {
+                                "Logged in to Streamerz, you can close this tab."
+                            },
+                            Some(Ok(code)),
+                        )
                     } else {
                         (
+                            "200 OK",
                             "Login failed (state), you can close this tab.",
                             Some(Err("state mismatch".into())),
                         )
                     }
                 } else {
-                    ("", None)
+                    ("200 OK", "", None)
                 };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                     page.len()
                 );
                 let _ = s.write_all(reply.as_bytes()).await;
@@ -248,6 +289,47 @@ impl Login {
             .await
             .map_err(|_| "login timed out".to_string())?
     }
+}
+
+fn valid_callback(head: &str, authority: &str, path: &str, params: &[(String, String)], state: &str) -> bool {
+    let Some((head, _)) = head.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let mut lines = head.lines();
+    let Some(line) = lines.next() else { return false };
+    let mut fields = line.split_ascii_whitespace();
+    if fields.next() != Some("GET")
+        || fields
+            .next()
+            .and_then(|target| target.split_once('?'))
+            .map(|(path, _)| path.strip_prefix('/'))
+            != Some(Some(path))
+        || fields.next() != Some("HTTP/1.1")
+        || fields.next().is_some()
+    {
+        return false;
+    }
+    let mut host = lines.filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("Host").then_some(value.trim())
+    });
+    if host.next() != Some(authority) || host.next().is_some() {
+        return false;
+    }
+    let mut states = params.iter().filter(|(key, _)| key == "state");
+    let mut results = params
+        .iter()
+        .filter(|(key, _)| matches!(key.as_str(), "code" | "error"));
+    states.next().is_some_and(|(_, value)| value == state)
+        && states.next().is_none()
+        && results.next().is_some_and(|(key, value)| {
+            if key == "error" {
+                value == "access_denied"
+            } else {
+                !value.is_empty()
+            }
+        })
+        && results.next().is_none()
 }
 
 /// How long a connection to the login listener may send nothing before the next one is taken.
@@ -275,6 +357,25 @@ pub async fn token(url: &str, form: &[(&str, &str)]) -> Result<Token, String> {
                 "application/x-www-form-urlencoded".to_string(),
             )];
             let response = crate::http::request("POST", url, &headers, body.as_bytes()).await?;
+            Ok((response.status, response.body))
+        },
+        now,
+    )
+    .await
+}
+
+/// A token from a JSON endpoint that answers like an OAuth token endpoint (the Streamerz Kick
+/// helper, which adds the app secret and stores nothing). No redirect is followed.
+pub(crate) async fn token_json(url: &str, body: &Value) -> Result<Token, String> {
+    let json = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    token_with(
+        &[],
+        |_| async move {
+            let headers = [
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Accept".to_string(), "application/json".to_string()),
+            ];
+            let response = crate::http::request_once("POST", url, &headers, &json).await?;
             Ok((response.status, response.body))
         },
         now,
@@ -454,6 +555,63 @@ mod tests {
                 assert!(page.contains("Login failed"), "{page}");
                 assert_eq!(wait.await.unwrap().unwrap_err(), want);
             }
+        });
+    }
+
+    #[test]
+    fn streamerz_callback_checks_success_and_denial_before_finishing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let login = Login::bind(0, "/callback").await.unwrap();
+            let host = login
+                .redirect
+                .trim_start_matches("http://")
+                .trim_end_matches("/callback")
+                .to_owned();
+            let state = login.state.clone();
+            let pending = tokio::spawn(login.checked_code());
+            for (method, path, header, query) in [
+                (
+                    "POST",
+                    "/callback",
+                    host.as_str(),
+                    format!("error=access_denied&state={state}"),
+                ),
+                ("GET", "/wrong", host.as_str(), format!("code=valid&state={state}")),
+                ("GET", "/callback", "evil.example", format!("code=valid&state={state}")),
+                (
+                    "GET",
+                    "/callback",
+                    host.as_str(),
+                    "error=access_denied&state=forged".into(),
+                ),
+                (
+                    "GET",
+                    "/callback",
+                    host.as_str(),
+                    format!("code=valid&state={state}&state=twice"),
+                ),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(&host).await.unwrap();
+                let request = format!("{method} {path}?{query} HTTP/1.1\r\nHost: {header}\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).await.unwrap();
+                assert!(reply.starts_with("HTTP/1.1 400"));
+                assert!(!pending.is_finished());
+            }
+            let mut stream = tokio::net::TcpStream::connect(&host).await.unwrap();
+            let first = format!("GET /callback?code=valid&state={state} HTTP/1.1\r\n");
+            stream.write_all(first.as_bytes()).await.unwrap();
+            tokio::task::yield_now().await;
+            stream
+                .write_all(format!("Host: {host}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(pending.await.unwrap().unwrap(), "valid");
         });
     }
 }

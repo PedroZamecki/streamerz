@@ -1,3 +1,18 @@
+# Release signing
+
+## Release key (in use)
+
+Streamerz signs each release's `SHA256SUMS` with its own Ed25519 release key (`dev/sign-release.sh`, in the release
+job). The updater refuses an update whose checksum isn't in a list signed by a key in `assets/release-keys.json`. This
+needs no certificate authority, and it protects updates while Windows Authenticode is unavailable.
+
+- `release-1`: private half only in the `RELEASE_SIGNING_KEY` secret of the `github-pages` environment (deployments
+  from `main` only) and in the offline backup.
+- `release-backup-1`: private half offline only. It exists to sign a release that pins a new key if `release-1` leaks.
+- To rotate: generate `release-2`, pin it next to the others, ship that release signed with the current key, switch the
+  secret, then drop the old key from the pins in a later release.
+- Fork pull requests never receive the secret; pull request builds are unsigned and are not released.
+
 # Windows signing preparation
 
 Streamerz's Windows release is currently unsigned. SignPath Foundation offers free code signing to
@@ -38,6 +53,10 @@ with the actual SignPath project and signing policy created during onboarding:
 - Store the SignPath API token as a GitHub Actions secret with the minimum available permissions. Keep
   the organization ID, project slug, policy slug and artifact configuration slug in GitHub Actions
   variables or other non-secret configuration. Do not paste the token into source code or logs.
+- Set `WINDOWS_SIGNER_SUBJECT` to the exact subject of the trusted signing certificate. After a real
+  signing run is verified, set `WINDOWS_SIGNING_REQUIRED=true` to fail releases if the SignPath
+  configuration is incomplete. The signing job checks Windows trust, the timestamp and the
+  configured publisher before staging the exact signed EXE it received.
 
 ## Release workflow design
 
@@ -60,8 +79,9 @@ version and tree hash, and reuses them on the merge when both match. Signing mus
 
 Signing changes the EXE bytes, so the signed artifact must be stored and reused, not reconstructed or
 signed again during publication. Do not change the repository tree between building and release.
-The exact SignPath slugs, policy, action version and approval timeout are onboarding decisions, so no
-live signing step is enabled yet.
+The workflow can sign the reused Windows build on the trusted merge run. SignPath onboarding and an
+actual Windows release verification are still required. The current signing step covers
+`Streamerz-windows-x86_64.exe`. Streamerz-Voice and updater enforcement need their own verification.
 
 ## Verify on Windows
 

@@ -132,6 +132,17 @@ jobs:
           rm -rf target/release/incremental target/ci-test/incremental target/debug/incremental 2>/dev/null || true
           find target -type f -name "*.d" -delete 2>/dev/null || true
       # Sign the Windows executable for releases when SignPath secrets are configured.
+      - name: Require Windows signing configuration
+        if: github.event_name == 'push' && needs.version.outputs.tag != '' && vars.WINDOWS_SIGNING_REQUIRED == 'true'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          WINDOWS_SIGNER_SUBJECT: ${{ vars.WINDOWS_SIGNER_SUBJECT }}
+        shell: pwsh
+        run: |
+          if (!$env:SIGNPATH_API_TOKEN -or !$env:SIGNPATH_ORGANIZATION_ID -or !$env:WINDOWS_SIGNER_SUBJECT) {
+            throw 'Release signing is required but the SignPath connection or expected publisher is missing.'
+          }
       - name: Upload Windows binary for SignPath signing
         id: upload-for-signpath
         if: github.event_name == 'push' && needs.version.outputs.tag != '' && env.SIGNPATH_API_TOKEN != ''
@@ -159,8 +170,19 @@ jobs:
         if: github.event_name == 'push' && needs.version.outputs.tag != '' && env.SIGNPATH_API_TOKEN != ''
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          WINDOWS_SIGNER_SUBJECT: ${{ vars.WINDOWS_SIGNER_SUBJECT }}
+        shell: pwsh
         run: |
-          cp signed-bin/Streamerz-windows-x86_64.exe dist/Streamerz-windows-x86_64.exe
+          $ErrorActionPreference = 'Stop'
+          $candidate = 'signed-bin/Streamerz-windows-x86_64.exe'
+          $signature = Get-AuthenticodeSignature -FilePath $candidate
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+            throw "Invalid or untimestamped Streamerz signature ($($signature.Status))."
+          }
+          if ($env:WINDOWS_SIGNER_SUBJECT -and $signature.SignerCertificate.Subject -cne $env:WINDOWS_SIGNER_SUBJECT) {
+            throw 'The Streamerz signature has an unexpected publisher.'
+          }
+          Copy-Item -LiteralPath $candidate -Destination 'dist/Streamerz-windows-x86_64.exe'
       - uses: actions/upload-artifact@v4
         with:
           name: streamerz-windows-${{ needs.version.outputs.tag || 'dev' }}-${{ needs.version.outputs.tree }}
@@ -390,6 +412,12 @@ jobs:
           printf '%s\n' "$PACKAGES_GPG_KEY" | gpg --batch --import
       - name: Sign the Linux repositories
         run: dev/publish-repos.sh "${{ needs.version.outputs.tag }}" artifacts
+      # Installed copies only update to files listed in a SHA256SUMS signed with a pinned release key.
+      # It runs before anything is published, after the .flatpak joins the release files.
+      - name: Sign the release checksums
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: dev/sign-release.sh artifacts
       - uses: actions/upload-pages-artifact@v5
         with:
           path: target/site

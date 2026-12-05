@@ -78,9 +78,51 @@ signal out of arrival order.
 
 The original Windows UI shutdown remains undiagnosed. Investigate if it recurs with an exit status or a panic report.
 
-## Version 1.11.0: MCP and overlay reach (planned)
+## Version 1.11.0: MCP, overlays and Streamerz account (planned)
 
 Found by the 1.10.2 audits as missing features, not bugs. Kept out of 1.10.2 on 2026-12-04 ("None now, plan 1.11").
+
+### Streamerz account, backups and My packs
+
+Every Streamerz API feature is opt-in and has a local fallback; Streamerz works fully signed out. Use the API only where a
+server secret or an ownership check is unavoidable.
+
+- [x] Add one opt-in Streamerz account entry in Accounts. Open the existing Account Hub in the system browser for email sign-in and device approval. Reuse the browser launch, PKCE and loopback helpers in `src/oauth.rs` after validating the callback path, method, host and state on success and denial. Use the versioned desktop session API in Streamerz Web.
+- [x] Store the cloud refresh credential separately in Windows DPAPI or Linux Secret Service. Allow a memory-only session if the credential store is unavailable. Keep the cloud account separate from Twitch, Kick, YouTube, TikTok and Spotify accounts. Show connected account, last backup and device revocation state without exposing credentials through core reads or MCP. Start no task or socket while the feature is disabled.
+- [x] Add manual cloud snapshot and restore actions to Backups, using a typed portable export. Show the included data before upload and the restore summary before applying. Keep local rollback, machine-specific settings and provider credentials safe. Keep sign-in, backup and restore behavior in the core so the GPUI surface and MCP use the same operations.
+- [x] Add My packs to Overlays. Retrieve a reviewed creator-granted pack through the authenticated API, verify its signed manifest and content hash, show requested permissions, and reuse the existing format-1 importer and OBS setup. Store only pack references and supported customizations in cloud snapshots. Already installed packs keep rendering offline.
+- [ ] Kick through a Streamerz app (code done 2026-12-04; app registered and its client ID pinned 2026-12-05; needs the Worker secret and a real account test): complete the PKCE login and refresh through the Worker's stateless token helper (it adds the client secret and stores nothing), keep tokens in the OS credential store and call Kick directly. Keep the user-configured app as the no-server path. Test consent, a chat send, refresh and disconnect with a real account.
+- [ ] Test a fresh Linux install against the staging Account Hub, GoTrue and Worker: sign in, back up, restore on another install, import a granted pack and render it in OBS, then revoke one install. Windows runs the Wine smoke until real Windows hardware is available (not a release blocker).
+- [ ] Sign each release's checksums with the Streamerz Ed25519 release key in CI and pin the release key and an offline backup key in the app (keys pinned and CI secret set 2026-12-05; tick after the first signed release updates cleanly). The updater refuses an update whose signature or checksum does not match. Authenticode through SignPath waits for its approval and is not a release blocker.
+- [x] Back up to a folder: the same typed snapshot written to and restored from a folder the user picks (a synced folder works as a no-server cloud). Cloud snapshots stay optional.
+- [x] Free and official packs from signed static files on the site, verified with the same pinned pack keys, with no account and no API call.
+- [x] Study an extension-free TikTok mode (2026-12-04): technically possible on Chromium through the DevTools pipe and a
+  dedicated profile (TikTok signs requests in a headless tab, cookies persist after a visible login), but risky: the
+  automation flag must be turned off or search breaks, an active headless browser costs about 430 to 490 MB against about
+  107 MB for the extension's offscreen document, and Firefox has no CDP. Keep the extension as the main path.
+- [ ] Optional, after the owner provides a consenting test TikTok account: validate signed-in chat sends and LIVE
+  center pages over CDP for 30 minutes. Only if that passes, add an opt-in Chromium "direct" backend behind the same
+  bridge API (about 7 to 9 days), with the extension kept as the fallback.
+
+Linux status (2026-12-04): the first four items pass a native run against local GoTrue, Mailpit and the Worker, including a real OBS Browser Source (see [testing](docs/TESTING.md#version-1110-streamerz-account-local-verification-2026-12-04)). Packaged Windows, staging and release signing remain open.
+
+The service contract, provider rollout gates and test matrix are in the [Streamerz Web 1.11.0 integration plan](https://github.com/PedroZamecki/streamerz-web/blob/main/PLAN.md#streamerz-1110-desktop-integration).
+
+### Desktop look and weight (Linux first)
+
+- [x] Follow the desktop's look live (2026-12-05): dark or light, accent, high contrast and reduced motion from the
+  xdg-desktop-portal (GNOME's own settings as a fallback), and the whole palette from Omarchy's current theme and
+  KDE's `kdeglobals`, read again when they change. Desktop colours (Settings, on by default) turns it off. Every
+  text colour is checked against WCAG AA (7:1 in high contrast) and fixed if a palette is too faint. The tray
+  follows the same look. KDE is tested with its file format only, not on a real Plasma desktop yet.
+- [x] An idle window sleeps (2026-12-05): X11 parks its refresh timer when nothing changes (it drew 60 frames a
+  second, 0.9% CPU), idle blocking-pool threads end, and the renderer's D-Bus runtime uses one thread. Idle
+  renderer: 0 wakeups a second on X11 and Wayland (was 62.9 and 4.1), 47 threads on Wayland (was 60).
+- [x] Fat LTO with one codegen unit for releases (2026-12-05): binary 51.7 to 37.4 MB, open-window backend 32.3 to
+  28.3 MB RSS, Wayland renderer 276 to 252 MB; a release build after a change takes about 2 minutes longer
+  (273 s against 153 s on 12 cores). CI keeps main's dependency caches warm so only Streamerz itself is rebuilt.
+
+### Existing MCP and overlay scope
 
 MCP:
 - [ ] Reach: MCP works with the WebSocket password on; `status` and `log` without dev mode; a catalog tool
@@ -157,9 +199,9 @@ version. Implement its phases on that branch, following `AGENTS.md`.
 | Editor | Native GPUI window + tray (starts hidden), with the same tabs and panes as Streamer.bot: Actions (groups tree, sub-actions list, triggers list), Commands, Platforms, Stream Apps, Integrations, Servers/Clients, Settings, Log. The zinc look, dark and light. Tools: action history (last N runs with their args, re-run), pending queue view (running/queued per queue, clear), test trigger (fire any trigger with sample args). |
 | Storage | One `streamerz.json` next to the exe: settings, actions, commands, timers, queues, globals, user data and tokens. Gitignored. Written atomically (temp file + rename) with a `.bak` of the previous version. A save after a failed load keeps the damaged settings in a separate `.damaged` copy. |
 | Twitch | EventSub WebSocket for chat and every event, Helix REST for sub-actions, no IRC. Broadcaster account plus an optional bot account (chat is sent as the bot when set, as in Streamer.bot). Device-code OAuth with our public client ID, so there's no secret in the exe. |
-| Kick | Read through Kick's public Pusher websocket (what kick.com uses): chat, follows, subs, gifts and more, with no login. The official API with OAuth is used to send chat and moderate. That needs the **user's own Kick app** (client ID + secret pasted in Settings), because Kick requires a secret even for refresh. Official webhooks are optional, through a user-run tunnel to the local HTTP server, with signatures verified (RSA-SHA256, Kick's public key). |
+| Kick | Read through Kick's public Pusher websocket (what kick.com uses): chat, follows, subs, gifts and more, with no login. The official API with OAuth is used to send chat and moderate. Kick requires a secret even for refresh, so the Streamerz Kick app logs in through the Worker's stateless token helper (it adds the secret and stores nothing). The **user's own Kick app** (client ID + secret pasted in Settings) stays the no-server path and wins when set. Official webhooks are optional, through a user-run tunnel to the local HTTP server, with signatures verified (RSA-SHA256, Kick's public key). |
 | YouTube | Read chat and events through InnerTube (what the youtube.com page uses): no quota, no login. The official Data API with Google OAuth, through **the user's own Google client** (Desktop app, pasted in Accounts > YouTube > Advanced, like Kick: nothing shared is shipped) is used to send messages, moderate and set the title/description. If InnerTube breaks, the fallback is the official gRPC `liveChatMessages.streamList`, which Streamer.bot itself uses. |
-| OAuth apps | Only Twitch has a shared app: a public client ID with no secret (device code). Kick and YouTube use the user's own app, so no secret is ever in the repo or the exe. |
+| OAuth apps | Twitch has a shared app: a public client ID with no secret (device code). Kick has a shared app whose secret lives only in the Worker, with the user's own app as the fallback. YouTube uses the user's own app. No secret is ever in the repo or the exe. |
 | Security | Tokens and cookies live in the OS keychain (Windows DPAPI, Linux Secret Service; `streamerz.json` with 0600 when there is none), are revoked on logout and never logged. The WebSocket and HTTP servers refuse browser origins other than local ones (`null`, `file://`, localhost) and an allowlist in Servers; clients without an Origin (apps) are unchanged. Importing actions that run programs asks first. Minimum scopes per account. |
 | Stream apps | OBS Studio (obs-websocket v5) and Streamlabs Desktop (its websocket API). Meld Studio and PolyPop are not supported. |
 | Integrations | Opt-in and off by default; a disabled one opens nothing. In scope: donations/shops (Ko-fi, StreamElements, Streamlabs, Patreon, Fourthwall, Throne, Tipeee, Treatstream, DonorDrive, Pally, Shopify, Streamloots) and webhooks/remote (Discord, IFTTT, pronouns, Streamer.bot remote instances). |
