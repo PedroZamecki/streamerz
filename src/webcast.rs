@@ -777,6 +777,41 @@ pub fn room_titled(title: &str) {
     ROOM.with_borrow_mut(|facts| facts.title = title.to_owned());
 }
 
+/// How long the last live's title stands before the room lookup is made again.
+const LAST_LIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+thread_local! {
+    static LAST_LIVE: std::cell::RefCell<Option<(String, std::time::Instant, Option<RoomFacts>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The ended live's title and start in a room lookup's answer: TikTok keeps them after the live.
+fn last_room(v: &Value) -> Option<RoomFacts> {
+    let live = &v["data"]["liveRoom"];
+    let title = live["title"].as_str().unwrap_or_default().trim();
+    (v["statusCode"].as_i64() == Some(0) && !title.is_empty()).then(|| RoomFacts {
+        title: title.to_owned(),
+        since: live["startTime"].as_i64().filter(|at| *at > 0),
+    })
+}
+
+/// The channel's last live (title and start), from the room lookup the chat makes, with no login.
+/// Asked at most every 10 minutes per channel.
+pub async fn last_live(channel: &str) -> Option<RoomFacts> {
+    let fresh = LAST_LIVE.with_borrow(|last| {
+        last.as_ref()
+            .filter(|(who, at, _)| who.eq_ignore_ascii_case(channel) && at.elapsed() < LAST_LIVE_EVERY)
+            .map(|(_, _, facts)| facts.clone())
+    });
+    if let Some(facts) = fresh {
+        return facts;
+    }
+    let ttwid = ttwid().await.ok()?;
+    let facts = last_room(&fetch_user_room_raw(channel, &ttwid).await.ok()?);
+    LAST_LIVE.with_borrow_mut(|last| *last = Some((channel.to_owned(), std::time::Instant::now(), facts.clone())));
+    facts
+}
+
 pub fn ws_url(room: u64) -> String {
     let rtt = 100 + crate::fmt::unix_now().subsec_millis() % 100;
     format!(
@@ -794,6 +829,22 @@ pub fn ws_url(room: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_room_still_says_its_title_and_start() {
+        let ended = json!({"statusCode": 0, "data": {"user": {"roomId": "7715890290220944149", "status": 4},
+            "liveRoom": {"title": " VOLTEI ", "status": 4, "startTime": 1796495754}}});
+        assert_eq!(
+            last_room(&ended),
+            Some(RoomFacts {
+                title: "VOLTEI".into(),
+                since: Some(1796495754)
+            })
+        );
+        let untitled = json!({"statusCode": 0, "data": {"liveRoom": {"title": "", "startTime": 0}}});
+        assert_eq!(last_room(&untitled), None);
+        assert_eq!(last_room(&json!({"statusCode": 19881007})), None);
+    }
 
     #[test]
     fn deletion_ids_accept_packed_and_unpacked_large_integers() {

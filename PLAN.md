@@ -1,5 +1,13 @@
 # Streamerz plan
 
+## Version 1.12.0
+
+- [x] Icon-only buttons show their whole icon: Save, Hide and Quit in a narrow window, the Log folder and
+  the section gear buttons had their icons cut down to a sliver by the label padding.
+- [x] Stream page off air: Kick, YouTube and TikTok show the last live's title (YouTube's next scheduled
+  one first), read with no login. TikTok keeps a title set off air for the next live and sets it through
+  the extension when the live starts; a Kick change off air shows as the next live's.
+
 ## Version 1.10.2: bug fixes
 
 - [x] Preserve the UI process exit status and final diagnostic messages when its pipe closes.

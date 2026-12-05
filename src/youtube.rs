@@ -195,6 +195,60 @@ pub async fn public_profile(channel: &str) -> (Option<String>, Option<String>, O
     )
 }
 
+/// A live of someone else's channel that isn't on now: the next one, or the last one that ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PastLive {
+    pub title: String,
+    /// When it started (Unix seconds); None for one still to come.
+    pub since: Option<i64>,
+    /// When one still to come is scheduled (Unix seconds).
+    pub scheduled: Option<i64>,
+}
+
+/// From a `videos.list` of a channel's lives, newest first: one still to come wins, else the newest
+/// that ran.
+fn pick_past_live(items: &[Value]) -> Option<PastLive> {
+    let at = |item: &Value, key: &str| {
+        item["liveStreamingDetails"][key]
+            .as_str()
+            .and_then(crate::fmt::parse_iso)
+    };
+    let title = |item: &Value| item["snippet"]["title"].as_str().unwrap_or_default().trim().to_owned();
+    let to_come = items.iter().find(|item| {
+        at(item, "actualStartTime").is_none() && at(item, "scheduledStartTime").is_some() && !title(item).is_empty()
+    });
+    if let Some(item) = to_come {
+        return Some(PastLive {
+            title: title(item),
+            since: None,
+            scheduled: at(item, "scheduledStartTime"),
+        });
+    }
+    items
+        .iter()
+        .find(|item| at(item, "actualStartTime").is_some() && !title(item).is_empty())
+        .map(|item| PastLive {
+            title: title(item),
+            since: at(item, "actualStartTime"),
+            scheduled: None,
+        })
+}
+
+thread_local! {
+    static CHANNEL_IDS: std::cell::RefCell<std::collections::HashMap<String, String>> = std::cell::RefCell::default();
+}
+
+/// `resolve_channel_id`, kept once found (a failed lookup is asked again next time).
+async fn channel_id_once(channel: &str) -> Option<String> {
+    let key = channel.trim().to_ascii_lowercase();
+    if let Some(known) = CHANNEL_IDS.with_borrow(|ids| ids.get(&key).cloned()) {
+        return Some(known);
+    }
+    let id = resolve_channel_id(channel).await?;
+    CHANNEL_IDS.with_borrow_mut(|ids| ids.insert(key, id.clone()));
+    Some(id)
+}
+
 /// Resolve a YouTube channel `@handle` or `UC...` id to its canonical `UC...` channel id.
 pub async fn resolve_channel_id(channel: &str) -> Option<String> {
     let clean = clean_youtube_channel(channel);
@@ -670,6 +724,40 @@ impl YouTubeHandle {
 
     pub async fn live_title(&self) -> Result<String, String> {
         Ok(self.live_page().await?.1)
+    }
+
+    /// Someone else's channel, not live: its next live (scheduled) or else its last one, from the
+    /// channel's lives playlist (`UULV` and the id after `UC`). 2 units of quota.
+    pub async fn last_live(&self, channel: &str) -> Result<Option<PastLive>, String> {
+        let Some(id) = channel_id_once(channel).await else {
+            return Ok(None);
+        };
+        let Some(lives) = id.strip_prefix("UC").map(|rest| format!("UULV{rest}")) else {
+            return Ok(None);
+        };
+        let list = self
+            .api(&format!(
+                "playlistItems?part=contentDetails&maxResults=5&playlistId={lives}"
+            ))
+            .await?;
+        let ids: Vec<&str> = list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["contentDetails"]["videoId"].as_str())
+            .collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let videos = self
+            .api(&format!(
+                "videos?part=snippet,liveStreamingDetails&id={}",
+                ids.join(",")
+            ))
+            .await?;
+        Ok(pick_past_live(
+            videos["items"].as_array().map_or(&[][..], Vec::as_slice),
+        ))
     }
 
     pub async fn create_poll(&self, broadcast: &str, question: &str, options: &[String]) -> Result<String, String> {
@@ -3081,6 +3169,33 @@ fn live_chat_ban_payload(live_chat_id: &str, user_id: &str, duration: Option<u64
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_live_to_come_wins_over_the_last_one_that_ran() {
+        use super::*;
+        let ran = json!({"snippet": {"title": "VOLTEI | #live"},
+            "liveStreamingDetails": {"actualStartTime": "2026-12-05T21:05:13Z", "actualEndTime": "2026-12-05T23:00:00Z"}});
+        let to_come = json!({"snippet": {"title": "Sunday"},
+            "liveStreamingDetails": {"scheduledStartTime": "2026-12-07T20:00:00Z"}});
+        let upload = json!({"snippet": {"title": "A video"}});
+        assert_eq!(
+            pick_past_live(&[upload.clone(), ran.clone()]),
+            Some(PastLive {
+                title: "VOLTEI | #live".into(),
+                since: crate::fmt::parse_iso("2026-12-05T21:05:13Z"),
+                scheduled: None
+            })
+        );
+        assert_eq!(
+            pick_past_live(&[ran, to_come]),
+            Some(PastLive {
+                title: "Sunday".into(),
+                since: None,
+                scheduled: crate::fmt::parse_iso("2026-12-07T20:00:00Z")
+            })
+        );
+        assert_eq!(pick_past_live(&[upload]), None);
+    }
+
     #[test]
     fn video_updates_preserve_writable_metadata_and_handle_publishing_schedules() {
         let current = json!({"snippet": {"title": "Old", "categoryId": "20", "tags": ["keep"],

@@ -8,12 +8,13 @@
 //! | Twitch | yes | yes | yes | yes (affiliates and partners) | marker, clip, snooze the next ad |
 //! | Kick | yes | yes | yes | yes (opted in to Kick ads) | |
 //! | YouTube | yes | yes | yes (search keywords) | yes (cue point, while live) | description, thumbnail, privacy and health |
-//! | TikTok | yes (browser extension, while live; read from the room) | no | no | no | |
+//! | TikTok | yes (browser extension; off air, set when the next live starts) | no | no | no | |
 //!
 //! Twitch and Kick let only the channel owner change these: a moderator sees them, can't change them.
 //! The page lists every platform that is set up, with whether it's live (since when, how many watch),
 //! what it says now and why it can't be changed when it can't. Ads, markers, clips and snoozes need a
-//! live and are off without one. Like the Polls page, what the platforms said last lives here and a
+//! live and are off without one. Off air a card shows the last live's title (or YouTube's next one),
+//! read with no login, and what was set here for the next live. Like the Polls page, what the platforms said last lives here and a
 //! read answers from it. Titles, categories and lives arrive by themselves (EventSub, Pusher, the chat
 //! readers); the page asks again when opened, after a change, on Refresh, when a live starts or ends,
 //! and every minute while open (YouTube every 5: it costs quota). Only platforms already running are
@@ -258,6 +259,11 @@ struct Info {
     upcoming: bool,
     /// YouTube: neither live nor anything to come, so there is nothing to change.
     nothing: bool,
+    /// Not live: the title (and category) are the last live's, which started at `last_at`.
+    last_live: bool,
+    last_at: Option<i64>,
+    /// Not live: the title is the one set here for the next live (TikTok sets it when that starts).
+    next: bool,
     /// Why it couldn't be read.
     error: String,
 }
@@ -530,12 +536,17 @@ fn access(e: &Engine) -> Access {
     } else {
         fine.clone()
     };
-    // TikTok: a title belongs to a live, set through the browser extension as the account logged in there.
+    // TikTok: a title belongs to a live, set through the browser extension as the account logged in
+    // there. Off air it is kept for the next live, and set when that starts.
     access.shown[TIKTOK] = !c.tiktok.channel.trim().is_empty() || bridge.is_connected();
-    let tiktok_state = if !e.tiktok_connected() {
-        ("stream.state_offline", tr("stream.tiktok_offline").to_string())
-    } else if !bridge.is_connected() || !bridge.ready() {
-        ("stream.state_setup", tr("stream.tiktok_bridge").to_string())
+    let tiktok_state = if !bridge.is_connected() || !bridge.ready() {
+        // Off air the card still shows the last live's title, with why it can't be changed.
+        let state = if e.tiktok_connected() {
+            "stream.state_setup"
+        } else {
+            "stream.state_offline"
+        };
+        (state, tr("stream.tiktok_bridge").to_string())
     } else if !bridge.user().is_empty()
         && !c.tiktok.channel.trim().is_empty()
         && !same(&bridge.user(), &c.tiktok.channel)
@@ -780,6 +791,16 @@ async fn run(e: &Rc<Engine>, platform: usize, job: &Job, youtube_id: &str) -> Re
             if !patch.is_empty() {
                 kick.api("PATCH", "/channels", Some(Value::Object(patch))).await?;
             }
+            // Off air Kick keeps it for the next live but says it back only then: remember it.
+            if seen().info[KICK].live != Some(true) && (title.is_some() || category.is_some()) {
+                KICK_NEXT.with_borrow_mut(|next| {
+                    let (old_title, old_category) = next.take().unwrap_or_default();
+                    *next = Some((
+                        title.clone().unwrap_or(old_title),
+                        category.clone().unwrap_or(old_category),
+                    ));
+                });
+            }
             Ok(String::new())
         }
         (KICK, Job::Ad(length)) => {
@@ -796,9 +817,15 @@ async fn run(e: &Rc<Engine>, platform: usize, job: &Job, youtube_id: &str) -> Re
             }
             .map(|()| String::new())
         }
-        (TIKTOK, Job::Title(title)) => crate::tiktok_bridge::set_stream_title(e, title)
+        (TIKTOK, Job::Title(title)) if e.tiktok_connected() => crate::tiktok_bridge::set_stream_title(e, title)
             .await
             .map(|()| String::new()),
+        // Off air: TikTok makes each live a new room, so the title waits for the next one.
+        (TIKTOK, Job::Title(title)) => {
+            let title = title.trim().to_owned();
+            e.change(|c| c.tiktok.next_title = title);
+            Ok(tr("stream.tiktok_next_saved").into())
+        }
         _ => Err(tr("stream.not_here").into()),
     }
 }
@@ -1051,6 +1078,37 @@ fn youtube_health(info: &mut Info, stream: &Value) {
     info.stream_video = parts.join(" ");
 }
 
+thread_local! {
+    /// Kick: the title and category set here off air, for the next live (Kick says them only live).
+    static KICK_NEXT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// Kick off air: what was set here for the next live, else the last live (Kick's public list).
+async fn kick_off_air(info: &mut Info, slug: &str) {
+    if let Some((title, category)) = KICK_NEXT.with_borrow(Clone::clone) {
+        info.title = title;
+        if info.category.is_empty() {
+            info.category = category;
+        }
+        info.next = !info.title.is_empty();
+        return;
+    }
+    if slug.is_empty() {
+        return;
+    }
+    if let Some(last) = crate::kick::last_live(slug).await {
+        info.title = last.title;
+        if info.category.is_empty() {
+            info.category = last.category;
+        }
+        if info.tags.is_empty() {
+            info.tags = last.tags;
+        }
+        info.last_live = true;
+        info.last_at = last.since;
+    }
+}
+
 /// What a platform says the live is now. Twitch and Kick are read for the channel read (a moderator
 /// sees the owner's); their ads only by the owner, who alone may see them. A platform's reads run
 /// side by side.
@@ -1152,6 +1210,14 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
                 let channel = channel?;
                 let data = &channel["data"][0];
                 kick_channel(&mut info, data);
+                if info.live != Some(true) && info.title.is_empty() {
+                    let slug = if slug.is_empty() {
+                        data["slug"].as_str().unwrap_or_default().to_owned()
+                    } else {
+                        slug.clone()
+                    };
+                    kick_off_air(&mut info, &slug).await;
+                }
                 // Live: its tags are on the live, not the channel.
                 if info.live == Some(true) {
                     if let Some(id) = data["broadcaster_user_id"].as_u64() {
@@ -1219,6 +1285,17 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
                     info.title = youtube.live_title().await?;
                     info.known = !info.title.is_empty();
                     info.live = Some(info.known);
+                    // Not live: the next one, else the last one, from the channel's lives (2 units).
+                    let channel = e.config().youtube.channel_id.trim().to_owned();
+                    if !info.known && !channel.is_empty() {
+                        if let Ok(Some(past)) = youtube.last_live(&channel).await {
+                            info.title = past.title;
+                            info.last_live = past.since.is_some();
+                            info.last_at = past.since;
+                            info.upcoming = past.scheduled.is_some();
+                            info.scheduled_at = past.scheduled;
+                        }
+                    }
                 }
                 info.ads = if info.live == Some(true) {
                     tr("stream.ads_ready").into()
@@ -1241,6 +1318,19 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
                 } else {
                     // The chat joins a TikTok live when there is one: not connected means not live.
                     info.live = Some(false);
+                    let next = e.config().tiktok.next_title.trim().to_owned();
+                    let channel = e.config().tiktok.channel.trim().to_owned();
+                    if !next.is_empty() {
+                        info.title = next;
+                        info.next = true;
+                    } else if e.tiktok().is_some() && !channel.is_empty() {
+                        // The room lookup the chat makes still says the last live's title (no login).
+                        if let Some(last) = crate::webcast::last_live(&channel).await {
+                            info.title = last.title;
+                            info.last_live = true;
+                            info.last_at = last.since;
+                        }
+                    }
                 }
             }
         }
@@ -1325,7 +1415,9 @@ async fn run_steps(
             Ok(made) => {
                 // TikTok never says its title back: what was set here is what it is.
                 if let (TIKTOK, Job::Title(title)) = (platform, &job) {
-                    crate::webcast::room_titled(title);
+                    if e.tiktok_connected() {
+                        crate::webcast::room_titled(title);
+                    }
                 }
                 let done = trf("stream.done", &[("what", &what)]);
                 notes.push(if made.is_empty() {
@@ -1570,6 +1662,52 @@ pub fn obs_changed() {
     }
 }
 
+/// A TikTok live started: the title saved for it off air is set now, through the browser extension.
+/// The extension may need a moment after the chat joins, so it's tried a few times, then given up.
+pub fn tiktok_live_started(e: &Rc<Engine>) {
+    let title = e.config().tiktok.next_title.trim().to_owned();
+    if title.is_empty() {
+        return;
+    }
+    let e = e.clone();
+    tokio::task::spawn_local(async move {
+        let mut error = String::new();
+        for attempt in 0..TIKTOK_TITLE_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            if !e.tiktok_connected() {
+                return;
+            }
+            if !access(&e).ready[TIKTOK] {
+                error = access(&e).why[TIKTOK].clone();
+                continue;
+            }
+            match crate::tiktok_bridge::set_stream_title(&e, &title).await {
+                Ok(()) => {
+                    crate::webcast::room_titled(&title);
+                    e.change(|c| {
+                        if c.tiktok.next_title.trim() == title {
+                            c.tiktok.next_title.clear();
+                        }
+                    });
+                    crate::say(format!("TikTok: set the live's title to the one saved for it: {title}"));
+                    ASKED.set(None);
+                    crate::host::changed();
+                    return;
+                }
+                Err(why) => error = why,
+            }
+        }
+        crate::error(format!(
+            "TikTok: couldn't set the title saved for this live ({error}). It stays saved for the next one."
+        ));
+    });
+}
+
+/// How many times the title saved for a TikTok live is tried once the live starts, 10 seconds apart.
+const TIKTOK_TITLE_TRIES: u32 = 6;
+
 /// A live started or ended on `platform`: the page says so at once (a read follows, with the rest).
 pub fn live_changed(platform: &str, live: bool) {
     let Some(i) = platform_index(platform) else {
@@ -1597,6 +1735,10 @@ pub fn live_changed(platform: &str, live: bool) {
     // The next read asks YouTube too: its live is a new broadcast.
     if i == YOUTUBE {
         YOUTUBE_ASKED.set(None);
+    }
+    // Kick's live now says the title set for it.
+    if i == KICK && live {
+        KICK_NEXT.with_borrow_mut(|next| *next = None);
     }
     if changed {
         ASKED.set(None);
@@ -1940,7 +2082,7 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
         lines.push(json!({"icon": "circle-alert", "text": trf("stream.read_failed", &[("error", &info.error)]), "muted": true}));
     } else {
         let (headline, muted) = match () {
-            _ if !info.title.is_empty() => (info.title.as_str(), false),
+            _ if !info.title.is_empty() => (info.title.as_str(), info.last_live),
             _ if i == TIKTOK && info.live == Some(true) => (tr("stream.tiktok_title_unknown"), true),
             _ if i == TIKTOK => (tr("stream.not_live"), true),
             // Kick and YouTube say a title only for a live (or a broadcast to come).
@@ -1959,11 +2101,29 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
     if info.live == Some(true) {
         lines.push(json!({"icon": "radio", "text": live_line(seen, i)}));
     }
+    if info.live != Some(true) && !info.title.is_empty() {
+        if info.next {
+            let key = if i == TIKTOK {
+                "stream.next_title_tiktok"
+            } else {
+                "stream.next_title"
+            };
+            lines.push(json!({"icon": "calendar", "text": tr(key), "muted": true}));
+        } else if info.last_live {
+            let text = match info.last_at {
+                Some(at) => trf("stream.last_live_at", &[("when", &crate::fmt::shown_when(at))]),
+                None => tr("stream.last_live").to_string(),
+            };
+            lines.push(json!({"icon": "history", "text": text, "muted": true}));
+        }
+    }
     if i == TIKTOK && info.live == Some(true) && info.paused {
         lines.push(json!({"icon": "circle-pause", "text": tr("stream.tiktok_paused"), "muted": false}));
     }
     if info.upcoming {
         let text = match info.scheduled_at {
+            // Someone else's channel: when, and nothing about edits.
+            Some(at) if !ready => trf("stream.next_live_at", &[("when", &crate::fmt::shown_when(at))]),
             Some(at) => trf("stream.youtube_scheduled", &[("when", &crate::fmt::shown_when(at))]),
             None => tr("stream.youtube_upcoming").to_string(),
         };
@@ -3436,6 +3596,119 @@ mod tests {
             assert_eq!(a.why[KICK], trf("stream.login_owner", &[("where", "Kick")]));
             crate::scenario::fakes::uninstall();
         });
+    }
+
+    #[test]
+    fn tiktok_off_air_keeps_a_title_for_the_next_live_when_the_extension_is_ready() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config: crate::Config = serde_json::from_value(json!({"tiktok": {"channel": "me"}})).unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            // No extension: listed off air with what it needs, so the last live's title still shows.
+            let a = access(&engine);
+            assert!(a.shown[TIKTOK] && !a.ready[TIKTOK]);
+            assert_eq!(a.state[TIKTOK], "stream.state_offline");
+            assert_eq!(a.why[TIKTOK], tr("stream.tiktok_bridge"));
+            // The extension is logged in as the channel: off air, a title can be changed.
+            engine.tiktok_bridge.test_state(true, true, false, "me");
+            assert!(access(&engine).ready[TIKTOK]);
+            let said = run(&engine, TIKTOK, &Job::Title(" Next one ".into()), "").await;
+            assert_eq!(said, Ok(tr("stream.tiktok_next_saved").to_string()));
+            assert_eq!(engine.config().tiktok.next_title, "Next one");
+            // The card shows it as the next live's, and the form starts from it.
+            let info = look(&engine, TIKTOK, true).await;
+            assert_eq!(
+                (info.title.as_str(), info.next, info.live),
+                ("Next one", true, Some(false))
+            );
+            let mut seen = ready([false, false, false, true]);
+            seen.access.shown[TIKTOK] = true;
+            seen.info[TIKTOK] = info;
+            let sections = model(&seen);
+            let tiktok = card(&sections, "tiktok");
+            assert_eq!(
+                (tiktok["headline"].as_str(), tiktok["headlineMuted"].as_bool()),
+                (Some("Next one"), Some(false))
+            );
+            assert!(tiktok["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| line["text"] == tr("stream.next_title_tiktok")));
+            assert!(find_button(&sections, "tiktok.edit")["enabled"].is_null());
+            // Logged in as someone else: read only, live or not.
+            engine.tiktok_bridge.test_state(true, true, false, "someone");
+            assert!(!access(&engine).ready[TIKTOK]);
+        });
+    }
+
+    #[test]
+    fn off_air_the_card_shows_the_last_live_or_the_one_to_come() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut seen = ready([false, false, false, false]);
+        seen.access.shown = [false, true, true, false];
+        seen.access.state[KICK] = "stream.state_read_only";
+        seen.access.why[KICK] = "moderator".into();
+        seen.access.state[YOUTUBE] = "stream.state_read_only";
+        seen.access.why[YOUTUBE] = "moderator".into();
+        let started = crate::fmt::parse_iso("2026-12-05T18:36:02Z");
+        let to_come = crate::fmt::parse_iso("2026-12-07T20:00:00Z").unwrap();
+        seen.info[KICK] = Info {
+            title: "VOLTEEEEEI".into(),
+            category: "League of Legends".into(),
+            live: Some(false),
+            last_live: true,
+            last_at: started,
+            ..Info::default()
+        };
+        seen.info[YOUTUBE] = Info {
+            title: "Sunday".into(),
+            live: Some(false),
+            upcoming: true,
+            scheduled_at: Some(to_come),
+            ..Info::default()
+        };
+        let sections = model(&seen);
+        // The last live's title is quiet, with when it was; its category stays a chip.
+        let kick = card(&sections, "kick");
+        assert_eq!(
+            (kick["headline"].as_str(), kick["headlineMuted"].as_bool()),
+            (Some("VOLTEEEEEI"), Some(true))
+        );
+        assert_eq!(kick["chips"][0]["text"], "League of Legends");
+        let when = crate::fmt::shown_when(started.unwrap());
+        assert_eq!(
+            kick["lines"][0],
+            json!({"icon": "history", "text": trf("stream.last_live_at", &[("when", &when)]), "muted": true})
+        );
+        // Someone else's next YouTube live: when, and nothing about edits going to it.
+        let youtube = card(&sections, "youtube");
+        assert_eq!(youtube["headline"], "Sunday");
+        let when = crate::fmt::shown_when(to_come);
+        assert_eq!(
+            youtube["lines"][0]["text"],
+            trf("stream.next_live_at", &[("when", &when)])
+        );
+    }
+
+    #[test]
+    fn a_kick_change_off_air_shows_as_the_next_lives_until_one_starts() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        KICK_NEXT.with_borrow_mut(|next| *next = Some(("Tonight".into(), "Art".into())));
+        crate::engine::tests::run(async {
+            let mut info = Info {
+                live: Some(false),
+                ..Info::default()
+            };
+            kick_off_air(&mut info, "me").await;
+            assert_eq!(
+                (info.title.as_str(), info.category.as_str(), info.next, info.last_live),
+                ("Tonight", "Art", true, false)
+            );
+        });
+        live_changed("kick", true);
+        assert_eq!(KICK_NEXT.with_borrow(Clone::clone), None);
+        live_changed("kick", false);
     }
 
     #[test]

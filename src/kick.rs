@@ -2345,8 +2345,97 @@ pub async fn kick_extras(engine: Rc<Engine>, channel: String, user_id: Option<u6
     }
 }
 
+/// What a channel's last live was called, from Kick's public list of past lives (no login): the
+/// official API says a title and category only while live.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LastLive {
+    pub title: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    /// When it started (Unix seconds).
+    pub since: Option<i64>,
+}
+
+/// The newest live in Kick's `videos` answer.
+fn last_live_from(videos: &Value) -> Option<LastLive> {
+    let live = videos.as_array()?.first()?;
+    let title = live["session_title"].as_str().unwrap_or_default().trim();
+    if title.is_empty() {
+        return None;
+    }
+    let texts = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().or_else(|| t["name"].as_str()))
+            .map(str::to_owned)
+            .collect()
+    };
+    // "2026-12-05 18:36:02", in UTC.
+    let since = live["start_time"]
+        .as_str()
+        .or_else(|| live["created_at"].as_str())
+        .and_then(|at| crate::fmt::parse_iso(&format!("{}Z", at.trim())));
+    Some(LastLive {
+        title: title.to_owned(),
+        category: texts(&live["categories"]).into_iter().next().unwrap_or_default(),
+        tags: texts(&live["tags"]),
+        since,
+    })
+}
+
+thread_local! {
+    static LAST_LIVE: std::cell::RefCell<Option<(String, std::time::Instant, Option<LastLive>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The channel's last live, asked at most every 10 minutes per channel.
+pub async fn last_live(channel: &str) -> Option<LastLive> {
+    let fresh = LAST_LIVE.with_borrow(|last| {
+        last.as_ref()
+            .filter(|(who, at, _)| {
+                who.eq_ignore_ascii_case(channel) && at.elapsed() < std::time::Duration::from_secs(600)
+            })
+            .map(|(_, _, live)| live.clone())
+    });
+    if let Some(live) = fresh {
+        return live;
+    }
+    let h = [("Accept".to_string(), "application/json".to_string())];
+    let url = format!(
+        "https://kick.com/api/v2/channels/{}/videos",
+        crate::commands::url_encode(channel)
+    );
+    let r = crate::http::request("GET", &url, &h, b"").await.ok()?;
+    let live = serde_json::from_slice::<Value>(&r.body)
+        .ok()
+        .and_then(|v| last_live_from(&v));
+    LAST_LIVE.with_borrow_mut(|last| *last = Some((channel.to_owned(), std::time::Instant::now(), live.clone())));
+    live
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_last_live_comes_from_the_newest_video() {
+        use super::*;
+        let videos = json!([{"session_title": "VOLTEEEEEI", "start_time": "2026-12-05 18:36:02",
+            "language": "Portuguese", "tags": ["lol"], "categories": [{"name": "League of Legends"}]},
+            {"session_title": "older"}]);
+        assert_eq!(
+            last_live_from(&videos),
+            Some(LastLive {
+                title: "VOLTEEEEEI".into(),
+                category: "League of Legends".into(),
+                tags: vec!["lol".into()],
+                since: crate::fmt::parse_iso("2026-12-05T18:36:02Z"),
+            })
+        );
+        assert!(last_live_from(&videos).and_then(|live| live.since).is_some());
+        assert_eq!(last_live_from(&json!([])), None);
+        assert_eq!(last_live_from(&json!({"message": "Not found"})), None);
+    }
+
     #[test]
     fn chat_modes_read_initial_settings_and_updates() {
         use super::*;

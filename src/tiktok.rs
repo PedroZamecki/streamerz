@@ -97,6 +97,10 @@ pub struct TikTokConfig {
     pub manual_connect: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub bridge_token: String,
+    /// The title for the next live, set while offline: TikTok makes each live a new room, so
+    /// Streamerz sets it through the browser extension when the live starts.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub next_title: String,
 }
 
 /// Old logins are read only to preserve the chosen channel, never their credentials.
@@ -106,6 +110,7 @@ struct StoredTikTokConfig {
     channel: String,
     manual_connect: bool,
     bridge_token: String,
+    next_title: String,
     broadcaster: Option<LegacyAccount>,
 }
 #[derive(Deserialize, Default)]
@@ -126,6 +131,7 @@ impl From<StoredTikTokConfig> for TikTokConfig {
             channel,
             manual_connect: old.manual_connect,
             bridge_token: old.bridge_token,
+            next_title: old.next_title,
         }
     }
 }
@@ -546,6 +552,7 @@ async fn live(
         );
         engine.emit("TikTok", "StreamOnline", || json!(args));
         engine.reset_first_words(Some("tiktok"));
+        crate::core::stream::tiktok_live_started(engine);
     }
     engine.fire(T_TIKTOK_CONNECTED, "TikTokConnected", "TikTok", "tiktok", &args, |_| {
         true

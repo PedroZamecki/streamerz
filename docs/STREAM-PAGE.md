@@ -43,6 +43,7 @@ Limits: title 140 characters, 10 tags of up to 25 letters and digits, delay 0 to
 |---|---|---|
 | Title, category, live, start, viewers, mature flag, language | `GET /channels` (the `stream` object) | Title and category come back **empty off air** (seen); pushed by Pusher `LivestreamUpdated`, `StreamerIsLive`, `StopStreamBroadcast` |
 | Tags | `GET /livestreams?broadcaster_user_id=` (`custom_tags`) | Only while live (to verify live) |
+| Off air: the last live (title, category, tags, start) | `GET kick.com/api/v2/channels/{slug}/videos`, public, no login | At most every 10 minutes per channel. A change made here off air shows as the next live's until one starts |
 | Ads | `GET /ads/ad-break-status` (`ads:read`) | A login from before 1.x lacks the scope: 401; `opted_in: false` disables ad controls |
 | Category lookup | `GET public/v2/categories?name=` with fallback `GET /categories?q=` | Resolves category id before one batched `PATCH /channels` |
 | Change | One `PATCH /channels` (title, category id, custom tags), `POST /ads/ad-break` (7 to 90 s) | Owner only |
@@ -67,14 +68,17 @@ address, which a desktop app doesn't have; Pusher covers the same.
 There is no push: the chat reader notices a live starting and ending. YouTube cooldown (`300s`,
 plus `30s` open cooldown) is recorded only on a successful read so transient errors retry on next view,
 and cached `broadcast_id` avoids extra lookups during updates, thumbnails, and cuepoints. Someone
-else's channel has no API access: its title and viewers come from the watch page, as before.
+else's channel has no API access: its title and viewers come from the watch page, as before. Off air,
+its next live (scheduled) or else its last one comes from the channel's lives playlist (`UULV` and the
+id after `UC`): `playlistItems.list` and `videos.list`, 2 units.
 
 ## TikTok (no public API)
 
 | | How | Notes |
 |---|---|---|
 | Title, start, viewers, paused state, likes, gift coins | `api-live/user/room` (the chat's room lookup), live event counters | Paused state updates immediately from `streamPaused`/`streamResumed` |
-| Change the title | Browser extension, `webcast/room/update_room` | Only while live, as the account logged in there |
+| Off air: the last live's title and start | The same room lookup, no login: an ended room keeps its title | At most every 10 minutes per channel |
+| Change the title | Browser extension, `webcast/room/update_room`, as the account logged in there | Off air it's saved for the next live (`tiktok.nextTitle`) and set when that live starts (tried 6 times, 10 s apart, while the extension gets ready) |
 
 Category and tags have no API at all.
 
