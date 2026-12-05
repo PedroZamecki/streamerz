@@ -10,7 +10,7 @@ Before running it: in Google Cloud, APIs & Services, OAuth consent screen, the a
 Google may warn the app isn't verified: Advanced, then Go to the app (it is your own app).
 
 The OAuth client (CHROME_CLIENT_ID) should be a "Desktop app". A "Web application" client needs
-http://127.0.0.1:PORT/ (default 8765) added to its authorized redirect URIs.
+http://127.0.0.1:8765 (or your --port) added to its authorized redirect URIs, with no trailing slash.
 
 Run: python3 -P dev/chrome-token.py [--port 8765] [--repo owner/name] [--no-save]
 It asks for the client ID and secret unless CHROME_CLIENT_ID / CHROME_CLIENT_SECRET are set, and
