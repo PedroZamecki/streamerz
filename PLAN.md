@@ -118,8 +118,9 @@ The service contract, provider rollout gates and test matrix are in the [Streame
 - [x] An idle window sleeps (2026-12-05): X11 parks its refresh timer when nothing changes (it drew 60 frames a
   second, 0.9% CPU), idle blocking-pool threads end, and the renderer's D-Bus runtime uses one thread. Idle
   renderer: 0 wakeups a second on X11 and Wayland (was 62.9 and 4.1), 47 threads on Wayland (was 60).
-- [ ] Decide on fat LTO with one codegen unit for releases: binary 51.7 to 37.4 MB, open-window backend 32.3 to
-  28.3 MB RSS, Wayland renderer 276 to 252 MB, at the cost of a much longer release build.
+- [x] Fat LTO with one codegen unit for releases (2026-12-05): binary 51.7 to 37.4 MB, open-window backend 32.3 to
+  28.3 MB RSS, Wayland renderer 276 to 252 MB; a release build after a change takes about 2 minutes longer
+  (273 s against 153 s on 12 cores). CI keeps main's dependency caches warm so only Streamerz itself is rebuilt.
 
 ### Existing MCP and overlay scope
 
