@@ -361,14 +361,22 @@ mod tests {
         assert!(p.is("ping") && p.is("PING.exe") && !p.is("obs64.exe"));
         child.kill().unwrap();
         child.wait().unwrap();
-        // Exited process is reported stopped even while `child` still holds its handle.
-        let seen = list(&mut known);
+        // Exited process is reported stopped even while `child` still holds its handle. Windows may
+        // list it with live threads for a moment after the wait returns, so look again for up to 5 s.
+        let mut stopped = Vec::new();
+        for _ in 0..50 {
+            let seen = list(&mut known);
+            assert!(!seen.started.contains(&pid));
+            stopped.extend(seen.stopped);
+            if !known.contains_key(&pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         drop(child);
         assert!(!known.contains_key(&pid));
-        assert!(seen
-            .stopped
+        assert!(stopped
             .iter()
             .any(|(stopped_pid, gone)| *stopped_pid == pid && gone.name.eq_ignore_ascii_case("ping")));
-        assert!(!seen.started.contains(&pid));
     }
 }
