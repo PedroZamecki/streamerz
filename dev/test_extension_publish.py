@@ -386,3 +386,57 @@ class StoreCallsAndCredentialsCheck(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("CHROME_REFRESH_TOKEN is expired or revoked", detail)
         self.assertNotIn("sec", detail.replace("secrets", ""))
+
+    def test_firefox_check_finds_an_agreement_waiting_without_uploading_anything(self):
+        import io
+        import json as jsonlib
+
+        class Reply(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        env = {"AMO_JWT_ISSUER": "user:1", "AMO_JWT_SECRET": "s3cret"}
+        addon = jsonlib.dumps({"latest_unlisted_version": {"version": "1.4.2"}}).encode()
+        waiting = self.http_error(403, b'{"detail":"Please read and accept our Firefox Add-on Distribution Agreement"}')
+        with patch.dict("os.environ", env), patch("urllib.request.urlopen", side_effect=[Reply(addon), waiting]) as call:
+            ok, detail = publisher.check_firefox()
+        self.assertFalse(ok)
+        self.assertIn("upload permission", detail)
+        self.assertIn("accept the Firefox Add-on Distribution Agreement", detail)
+        probe = call.call_args_list[1].args[0]
+        self.assertEqual((probe.get_method(), probe.data), ("POST", b"{}"))
+
+        allowed = self.http_error(400, b'{"upload":["This field is required."]}')
+        with patch.dict("os.environ", env), patch("urllib.request.urlopen", side_effect=[Reply(addon), allowed]):
+            ok, detail = publisher.check_firefox()
+        self.assertTrue(ok, detail)
+        self.assertIn("uploads allowed", detail)
+
+
+
+class ChromeTokenHelper(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("chrome_token", Path(__file__).with_name("chrome-token.py"))
+        self.helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.helper)
+
+    def test_sign_in_asks_for_a_lasting_store_token_with_pkce(self):
+        import urllib.parse
+        url = self.helper.auth_url("cid", "http://127.0.0.1:8765", "st", "ch")
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertEqual(query["scope"], ["https://www.googleapis.com/auth/chromewebstore"])
+        self.assertEqual(query["access_type"], ["offline"])
+        self.assertEqual(query["prompt"], ["consent"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertEqual(query["redirect_uri"], ["http://127.0.0.1:8765"])
+
+    def test_the_token_reaches_gh_on_stdin_never_on_the_command_line(self):
+        with patch("subprocess.run") as run:
+            self.helper.save_secret("owner/repo", "1//refresh-token-value")
+        args, kwargs = run.call_args
+        self.assertNotIn("1//refresh-token-value", " ".join(args[0]))
+        self.assertEqual(kwargs["input"], "1//refresh-token-value")
+        self.assertEqual(args[0][:4], ["gh", "secret", "set", "CHROME_REFRESH_TOKEN"])

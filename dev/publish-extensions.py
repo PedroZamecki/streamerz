@@ -557,15 +557,29 @@ def check_firefox() -> tuple[bool, str]:
     req = urllib.request.Request(
         f"https://addons.mozilla.org/api/v5/addons/addon/{urllib.parse.quote(addon_id)}/",
         headers={"Authorization": f"JWT {amo_token(issuer, secret)}"})
+    step = "add-on read"
     try:
         with open_url(req) as resp:
             info = json.loads(resp.read())
         latest = (info.get("latest_unlisted_version") or {}).get("version", "none")
-        return True, f"signed in; {addon_id} reachable (latest unlisted version {latest})"
+        # Reading works before AMO's agreement is accepted; uploading doesn't. An empty upload creates
+        # nothing: AMO answers 400 (no file) when uploads are allowed and 403 when they aren't.
+        step = "upload permission"
+        probe = urllib.request.Request(
+            "https://addons.mozilla.org/api/v5/addons/upload/", data=b"{}", method="POST",
+            headers={"Authorization": f"JWT {amo_token(issuer, secret)}", "Content-Type": "application/json"})
+        try:
+            with open_url(probe, retry=False):
+                pass
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                raise
+            err.close()
+        return True, f"signed in, uploads allowed; {addon_id} reachable (latest unlisted version {latest})"
     except urllib.error.HTTPError as err:
-        return False, http_problem("add-on read", err, (secret,))
+        return False, http_problem(step, err, (secret,))
     except Exception as err:
-        return False, f"add-on read: {err}"
+        return False, f"{step}: {err}"
 
 
 CHECKS = {"chrome": check_chrome, "edge": check_edge, "firefox": check_firefox}
