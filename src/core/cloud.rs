@@ -71,6 +71,7 @@ fn button(id: &str, key: &'static str, icon: &str) -> Value {
 pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     let allowed = match action {
         "login" | "logout" | "status" | "backup" | "snapshots" | "packs" | "choose_backup" | "choose_pack" => true,
+        "folder_backup" | "folder_restore" | "folder_change" => true,
         other => other
             .split_once(':')
             .is_some_and(|(name, id)| matches!(name, "restore" | "install") && cloud::valid_id(id)),
@@ -108,6 +109,9 @@ async fn run(engine: &Rc<Engine>, what: &str) -> Result<(), String> {
         "backup" => return upload(engine).await,
         "choose_backup" => return choose_backup(engine).await,
         "choose_pack" => return choose_pack(engine).await,
+        "folder_backup" => return folder_backup(engine).await,
+        "folder_restore" => return folder_restore(engine).await,
+        "folder_change" => return pick_folder(engine, true).await.map(drop),
         "snapshots" => {
             let result = engine.cloud.backups().await;
             if result.is_ok() {
@@ -276,6 +280,11 @@ async fn restore(engine: &Rc<Engine>, id: &str) -> Result<(), String> {
         .snapshot(id)
         .await
         .map_err(|error| error.message().to_owned())?;
+    apply_snapshot(engine, snapshot).await
+}
+
+/// Asks, saves a local safety backup, then applies the preferences (cloud and folder backups alike).
+async fn apply_snapshot(engine: &Rc<Engine>, snapshot: Preferences) -> Result<(), String> {
     if !confirm("cloud.confirm_restore", "cloud.restore", &description(&snapshot)).await {
         return Ok(());
     }
@@ -287,6 +296,93 @@ async fn restore(engine: &Rc<Engine>, id: &str) -> Result<(), String> {
     crate::host::system_dark(crate::host::system_is_dark());
     super::prompts::notice(tr("cloud.title").into(), tr("cloud.backup_restored").into());
     Ok(())
+}
+
+/// The backup folder, asking for one when none is set (or when `change` is asked).
+async fn pick_folder(engine: &Rc<Engine>, change: bool) -> Result<Option<std::path::PathBuf>, String> {
+    let current = engine.config().backup_folder.clone();
+    if !change && !current.is_empty() {
+        return Ok(Some(current.into()));
+    }
+    let suggested = if current.is_empty() {
+        suggested_folder()
+    } else {
+        current
+    };
+    let answer = super::prompts::input(
+        tr("backups.folder_title").into(),
+        tr("backups.folder_prompt").into(),
+        suggested,
+    );
+    crate::host::prompts_changed();
+    let Some(folder) = answer.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let folder = folder.trim().to_owned();
+    if folder.is_empty() || !std::path::Path::new(&folder).is_dir() {
+        return Err(tr("backups.folder_missing").into());
+    }
+    engine.change(|config| config.backup_folder = folder.clone());
+    Ok(Some(folder.into()))
+}
+
+/// A synced folder when one of the common ones exists, else the home folder.
+fn suggested_folder() -> String {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    ["Dropbox", "OneDrive", "Google Drive", "Sync"]
+        .iter()
+        .map(|name| home.join(name))
+        .find(|dir| dir.is_dir())
+        .unwrap_or(home)
+        .display()
+        .to_string()
+}
+
+async fn folder_backup(engine: &Rc<Engine>) -> Result<(), String> {
+    let Some(dir) = pick_folder(engine, false).await? else {
+        return Ok(());
+    };
+    let snapshot = Preferences::from_config(&engine.config());
+    let question = trf("backups.folder_confirm", &[("folder", &dir.display().to_string())]);
+    let answer = super::prompts::confirm(
+        format!("{question}\n\n{}", description(&snapshot)),
+        tr("cloud.cancel"),
+        tr("backups.folder_backup"),
+    );
+    crate::host::prompts_changed();
+    if !answer.await.unwrap_or(false) {
+        return Ok(());
+    }
+    let made = crate::fmt::now_secs() as i64;
+    cloud::folder::write(&dir, &snapshot, made)
+        .map_err(|error| trf("backups.folder_failed", &[("error", &error.to_string())]))?;
+    super::prompts::notice(tr("backups.folder_title").into(), tr("backups.folder_saved").into());
+    Ok(())
+}
+
+async fn folder_restore(engine: &Rc<Engine>) -> Result<(), String> {
+    let Some(dir) = pick_folder(engine, false).await? else {
+        return Ok(());
+    };
+    let found = cloud::folder::list(&dir);
+    let items: Vec<_> = found
+        .iter()
+        .enumerate()
+        .map(|(n, entry)| (n.to_string(), crate::fmt::shown_when(entry.made)))
+        .collect();
+    let Some(picked) = choose("backups.folder_restore", "backups.folder_empty", items).await else {
+        return Ok(());
+    };
+    let entry = picked
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| found.get(n))
+        .ok_or_else(|| tr("backups.folder_unreadable").to_owned())?;
+    let snapshot = cloud::folder::read(&entry.path).map_err(|_| tr("backups.folder_unreadable").to_owned())?;
+    apply_snapshot(engine, snapshot).await
 }
 
 async fn install(engine: &Rc<Engine>, id: &str) -> Result<(), String> {

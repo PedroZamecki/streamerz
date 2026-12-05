@@ -209,6 +209,9 @@ pub struct Config {
     udp: servers::UdpSettings,
     instance_id: String,
     instance_name: String,
+    /// Where Back up to folder writes portable snapshots (empty until the user picks one).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    backup_folder: String,
     /// Commands, in Streamer.bot's commands.json shape.
     commands: Vec<model::Obj>,
     /// Timed actions (Streamer.bot's settings.json timedActions.timers) and user groups (its
@@ -312,6 +315,7 @@ impl Default for Config {
             udp: servers::UdpSettings::default(),
             instance_id: String::new(),
             instance_name: "Streamerz".into(),
+            backup_folder: String::new(),
             commands: Vec::new(),
             timers: Vec::new(),
             groups: Vec::new(),

@@ -580,6 +580,131 @@ impl Preferences {
     }
 }
 
+/// The same typed snapshot written to a folder the user picks (a synced folder works as a cloud with
+/// no account and no server). Only files named by [`folder_name`] are read back.
+pub mod folder {
+    use super::{Backup, Preferences, SNAPSHOT_LIMIT};
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+
+    const FORMAT: &str = "streamerz-backup";
+    const PREFIX: &str = "streamerz-backup-";
+    const SUFFIX: &str = ".json";
+    /// Older Streamerz backups past this many are removed from the folder; other files never are.
+    const KEEP: usize = 10;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        format: String,
+        schema_version: u32,
+        created_at: i64,
+        desktop_version: String,
+        checksum_sha256: String,
+        payload: String,
+    }
+
+    pub struct Entry {
+        pub path: PathBuf,
+        pub made: i64,
+    }
+
+    pub fn folder_name(made: i64) -> String {
+        format!("{PREFIX}{made}{SUFFIX}")
+    }
+
+    /// The file's bytes: the exact payload string with its checksum, as the cloud format keeps it.
+    pub fn encode(snapshot: &Preferences, made: i64) -> Vec<u8> {
+        let payload = serde_json::to_string(snapshot).unwrap_or_default();
+        let file = File {
+            format: FORMAT.into(),
+            schema_version: 1,
+            created_at: made,
+            desktop_version: crate::brand::VERSION.into(),
+            checksum_sha256: crate::fmt::hex(&Sha256::digest(payload.as_bytes())),
+            payload,
+        };
+        serde_json::to_vec_pretty(&file).unwrap_or_default()
+    }
+
+    pub fn decode(bytes: &[u8]) -> super::Result<Preferences> {
+        if bytes.len() > SNAPSHOT_LIMIT * 2 {
+            return Err(super::Error::UnsupportedBackup);
+        }
+        let file: File = serde_json::from_slice(bytes).map_err(|_| super::Error::UnsupportedBackup)?;
+        if file.format != FORMAT {
+            return Err(super::Error::UnsupportedBackup);
+        }
+        let backup = Backup {
+            id: String::new(),
+            label: String::new(),
+            created_at: String::new(),
+            size_bytes: file.payload.len(),
+            checksum_sha256: file.checksum_sha256,
+            schema_version: file.schema_version,
+        };
+        Preferences::checked(&backup, &file.payload)
+    }
+
+    /// Streamerz backups in `dir`, newest first. Links and other files are skipped.
+    pub fn list(dir: &Path) -> Vec<Entry> {
+        let mut found: Vec<Entry> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let made = name
+                    .to_str()?
+                    .strip_prefix(PREFIX)?
+                    .strip_suffix(SUFFIX)?
+                    .parse()
+                    .ok()?;
+                Some(Entry {
+                    path: entry.path(),
+                    made,
+                })
+            })
+            .collect();
+        found.sort_by_key(|entry| std::cmp::Reverse(entry.made));
+        found
+    }
+
+    /// Writes the snapshot next to the others (through a temporary file), then trims the oldest.
+    pub fn write(dir: &Path, snapshot: &Preferences, made: i64) -> std::io::Result<PathBuf> {
+        if !dir.is_dir() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let path = dir.join(folder_name(made));
+        let part = dir.join(format!("{}.part", folder_name(made)));
+        std::fs::write(&part, encode(snapshot, made))?;
+        if let Err(error) = std::fs::rename(&part, &path) {
+            let _ = std::fs::remove_file(&part);
+            return Err(error);
+        }
+        for old in list(dir).into_iter().skip(KEEP) {
+            let _ = std::fs::remove_file(old.path);
+        }
+        Ok(path)
+    }
+
+    /// Reads one backup, refusing anything that isn't a small regular file.
+    pub fn read(path: &Path) -> super::Result<Preferences> {
+        use std::io::Read;
+        let meta = std::fs::symlink_metadata(path).map_err(|_| super::Error::UnsupportedBackup)?;
+        if !meta.is_file() || meta.len() > (SNAPSHOT_LIMIT * 2) as u64 {
+            return Err(super::Error::UnsupportedBackup);
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take((SNAPSHOT_LIMIT * 2) as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|_| super::Error::UnsupportedBackup)?;
+        decode(&bytes)
+    }
+}
+
 #[derive(Deserialize)]
 struct Delivery {
     key_id: String,
@@ -671,6 +796,54 @@ mod tests {
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     const PACK_ID: &str = "2d834083-5e6d-4ead-b11e-005216a47a47";
+
+    #[test]
+    fn folder_backups_round_trip_and_refuse_changes_and_strangers() {
+        let dir = std::env::temp_dir().join(format!("streamerz-folder-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = Preferences {
+            theme: crate::host::Theme::Light,
+            locale: "pt_BR".into(),
+            animations: false,
+        };
+        // Written files read back the same, newest first, and others in the folder are left alone.
+        std::fs::write(dir.join("notes.json"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join(folder::folder_name(99))).unwrap();
+        for made in 1..=12 {
+            folder::write(&dir, &prefs, made).unwrap();
+        }
+        let found = folder::list(&dir);
+        assert_eq!(
+            found.iter().map(|e| e.made).collect::<Vec<_>>(),
+            (3..=12).rev().collect::<Vec<_>>()
+        );
+        assert!(dir.join("notes.json").is_file() && dir.join(folder::folder_name(99)).is_dir());
+        let back = folder::read(&found[0].path).unwrap();
+        assert_eq!(
+            serde_json::to_string(&back).unwrap(),
+            serde_json::to_string(&prefs).unwrap()
+        );
+        // A changed payload, an unknown field, another format or an oversized file are refused.
+        let text = String::from_utf8(folder::encode(&prefs, 5)).unwrap();
+        assert!(folder::decode(text.replace("pt_BR", "en_US").as_bytes()).is_err());
+        assert!(folder::decode(text.replacen('{', "{\"extra\": 1, ", 1).as_bytes()).is_err());
+        assert!(folder::decode(text.replace("streamerz-backup", "other").as_bytes()).is_err());
+        let big = dir.join(folder::folder_name(500));
+        std::fs::write(&big, vec![b' '; SNAPSHOT_LIMIT * 2 + 1]).unwrap();
+        assert!(folder::read(&big).is_err());
+        // A missing folder is an error, not a new folder.
+        assert!(folder::write(&dir.join("missing"), &prefs, 1).is_err());
+        assert!(!dir.join("missing").exists());
+        #[cfg(unix)]
+        {
+            let link = dir.join(folder::folder_name(600));
+            std::os::unix::fs::symlink(&found[0].path, &link).unwrap();
+            assert!(folder::list(&dir).iter().all(|e| e.made != 600));
+            assert!(folder::read(&link).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn backup(payload: &str) -> Backup {
         Backup {

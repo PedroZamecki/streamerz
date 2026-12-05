@@ -449,6 +449,22 @@ fn backups() -> Value {
                 b["primary"] = true.into();
                 b
             },
+            {
+                let mut b = button("folder.backup", "backups.folder_backup", "folder-up", false);
+                b["top"] = true.into();
+                b
+            },
+            {
+                let mut b = button("folder.restore", "backups.folder_restore", "folder-down", false);
+                b["top"] = true.into();
+                b
+            },
+            {
+                let mut b = button("folder.change", "backups.folder_change", "folder-pen", false);
+                b["top"] = true.into();
+                b["iconOnly"] = true.into();
+                b
+            },
             button("restore", "backups.restore_restart", "history", true),
             {
                 let mut b = button("open_folder", "btn.open_folder", "folder-open", false);
@@ -1614,6 +1630,12 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
     if domain == "backups" {
         if let Some(action @ ("backup" | "choose_backup")) = action.strip_prefix("cloud.") {
             return super::cloud::act(engine, action);
+        }
+        match action {
+            "folder.backup" => return super::cloud::act(engine, "folder_backup"),
+            "folder.restore" => return super::cloud::act(engine, "folder_restore"),
+            "folder.change" => return super::cloud::act(engine, "folder_change"),
+            _ => {}
         }
     }
     let accepted = Ok(json!({"accepted": true}));
