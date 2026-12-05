@@ -2,6 +2,9 @@
 """
 Automated Extension Publisher for Chrome Web Store, Edge Add-ons, and Mozilla AMO.
 Uses SHA-256 content caching to only upload/publish when extension files have actually changed.
+
+--check only signs in to each store and reads the extension (nothing is packaged or uploaded), so
+expired or refused credentials show up before a release needs them (the weekly scheduled run).
 """
 
 import json
@@ -15,6 +18,7 @@ if sys.path and sys.path[0] == str(Path(__file__).resolve().parent):
 
 import argparse
 import hashlib
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +37,48 @@ WATCH_FILES = [
     "offscreen.js",
     "icon.png",
 ]
+
+
+# Every store call gives up after this long instead of hanging the job.
+TIMEOUT = 60
+# How long AMO may take to validate an upload before the run gives up (seconds).
+AMO_VALIDATION_WAIT = 600
+# Seconds to wait before trying again after a network error, a 429 or a 5xx (the stores have bad minutes).
+RETRY_WAITS = (5, 20)
+CHROME_TOKEN_HINT = ("Hint: CHROME_REFRESH_TOKEN is expired or revoked. Refresh it in repository secrets and publish "
+                     "the Google OAuth app so tokens do not expire after 7 days.")
+AMO_AGREEMENT_HINT = ("Hint: sign in to addons.mozilla.org with the account that owns the API key and accept the "
+                      "Firefox Add-on Distribution Agreement at https://addons.mozilla.org/developers/addon/api/key/ "
+                      "(AMO asks again whenever its terms change).")
+
+
+def open_url(req, retry: bool = True):
+    """urlopen with a timeout, tried again after a network error, a 429 or a 5xx when `retry` is on.
+
+    Requests that create something once (a version, a submission) pass retry=False."""
+    waits = RETRY_WAITS if retry else ()
+    for wait in (*waits, None):
+        try:
+            return urllib.request.urlopen(req, timeout=TIMEOUT)
+        except urllib.error.HTTPError as err:
+            if wait is None or not (err.code == 429 or err.code >= 500):
+                raise
+            err.close()
+            reason = f"HTTP {err.code}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+            if wait is None:
+                raise
+            reason = str(err)
+        print(f"      ({reason}; trying again in {wait}s)")
+        time.sleep(wait)
+
+
+def summary(*lines: str):
+    """Lines for the run's summary page on GitHub (nothing outside Actions)."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as out:
+            out.write("\n".join(lines) + "\n")
 
 
 def compute_hash() -> tuple[str, dict[str, str]]:
@@ -109,7 +155,7 @@ def publish_chrome(zip_path: Path):
             "grant_type": "refresh_token",
         }).encode("utf-8")
         req = urllib.request.Request(token_url, data=token_data)
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req) as resp:
             token = json.loads(resp.read())["access_token"]
 
         # 2. Upload zip
@@ -121,7 +167,7 @@ def publish_chrome(zip_path: Path):
             headers={"Authorization": f"Bearer {token}", "x-goog-api-version": "2"},
             method="PUT",
         )
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req) as resp:
             res = json.loads(resp.read())
             if res.get("uploadState") != "SUCCESS":
                 errors = res.get("itemError", [])
@@ -139,18 +185,40 @@ def publish_chrome(zip_path: Path):
             headers={"Authorization": f"Bearer {token}", "x-goog-api-version": "2"},
             method="POST",
         )
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req, retry=False) as resp:
             print("  [+] Chrome Web Store: Successfully published item", ext_id)
             return True
     except urllib.error.HTTPError as err:
         msg = format_http_error(step, err, (client_secret, refresh_token, token))
         print(f"      Chrome Web Store API error ({msg})")
         if step == "OAuth token refresh" and "invalid_grant" in msg:
-            print("      Hint: CHROME_REFRESH_TOKEN is expired or revoked. Refresh it in repository secrets and publish the Google OAuth app so tokens do not expire after 7 days.")
+            print("      " + CHROME_TOKEN_HINT)
         return False
     except Exception as err:
         print(f"      Chrome Web Store API error ({step}): {err}")
         return False
+
+
+def edge_headers(client_id: str, api_key: str, tenant_id: str | None) -> dict[str, str]:
+    """The Partner Center API key, or an Azure AD token for it when a tenant is set and gives one."""
+    headers = {"Authorization": f"ApiKey {api_key}", "X-ClientID": client_id}
+    if tenant_id:
+        try:
+            token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+            token_data = urllib.parse.urlencode({
+                "client_id": client_id,
+                "client_secret": api_key,
+                "grant_type": "client_credentials",
+                "scope": "https://api.addons.microsoftedge.microsoft.com/.default",
+            }).encode("utf-8")
+            req = urllib.request.Request(token_url, data=token_data)
+            with open_url(req) as resp:
+                token = json.loads(resp.read()).get("access_token")
+                if token:
+                    headers = {"Authorization": f"Bearer {token}"}
+        except Exception:
+            pass
+    return headers
 
 
 def publish_edge(zip_path: Path):
@@ -165,23 +233,7 @@ def publish_edge(zip_path: Path):
         return False
 
     print("  [*] Uploading to Microsoft Edge Partner Center...")
-    headers = {"Authorization": f"ApiKey {api_key}", "X-ClientID": client_id}
-    if tenant_id:
-        try:
-            token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
-            token_data = urllib.parse.urlencode({
-                "client_id": client_id,
-                "client_secret": api_key,
-                "grant_type": "client_credentials",
-                "scope": "https://api.addons.microsoftedge.microsoft.com/.default",
-            }).encode("utf-8")
-            req = urllib.request.Request(token_url, data=token_data)
-            with urllib.request.urlopen(req) as resp:
-                token = json.loads(resp.read()).get("access_token")
-                if token:
-                    headers = {"Authorization": f"Bearer {token}"}
-        except Exception:
-            pass
+    headers = edge_headers(client_id, api_key, tenant_id)
 
     step = "upload"
     try:
@@ -193,7 +245,7 @@ def publish_edge(zip_path: Path):
             headers=dict(headers, **{"Content-Type": "application/zip"}),
             method="POST",
         )
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req) as resp:
             print("  [+] Microsoft Edge: Successfully uploaded package for", product_id)
 
         # 3. Publish submission
@@ -204,7 +256,7 @@ def publish_edge(zip_path: Path):
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req, retry=False) as resp:
             print("  [+] Microsoft Edge: Successfully submitted for review!")
             return True
     except urllib.error.HTTPError as err:
@@ -287,8 +339,6 @@ def signed_xpi_ok(data: bytes, addon_id: str, version: str) -> bool:
 
 def signed_xpi(issuer: str, secret: str, addon_id: str, version: str, wait: int = 900) -> bytes:
     """Waits for AMO to sign the version, then downloads its file."""
-    import time
-
     base = f"https://addons.mozilla.org/api/v5/addons/addon/{urllib.parse.quote(addon_id)}/versions/"
     deadline = time.monotonic() + wait
     while True:
@@ -296,7 +346,7 @@ def signed_xpi(issuer: str, secret: str, addon_id: str, version: str, wait: int 
         for number in (f"v{version}", version):
             req = urllib.request.Request(base + urllib.parse.quote(number) + "/", headers={"Authorization": f"JWT {amo_token(issuer, secret)}"})
             try:
-                with urllib.request.urlopen(req) as resp:
+                with open_url(req) as resp:
                     info = json.loads(resp.read())
                     break
             except urllib.error.HTTPError as err:
@@ -305,7 +355,7 @@ def signed_xpi(issuer: str, secret: str, addon_id: str, version: str, wait: int 
         file = (info or {}).get("file") or {}
         if file.get("status") == "public" and file.get("url"):
             req = urllib.request.Request(file["url"], headers={"Authorization": f"JWT {amo_token(issuer, secret)}"})
-            with urllib.request.urlopen(req) as resp:
+            with open_url(req) as resp:
                 return resp.read()
         if time.monotonic() > deadline:
             raise RuntimeError(f"AMO has not signed {version} yet (file status {file.get('status')!r})")
@@ -359,8 +409,6 @@ def publish_firefox(zip_path: Path):
     print("  [*] Uploading to Mozilla AMO Add-on Signing API...")
     step = "upload"
     try:
-        import time
-
         addon_id, version = firefox_version()
 
         def make_token():
@@ -372,7 +420,7 @@ def publish_firefox(zip_path: Path):
                 f"https://addons.mozilla.org/api/v5/addons/addon/{urllib.parse.quote(addon_id)}/",
                 headers={"Authorization": f"JWT {make_token()}"},
             )
-            with urllib.request.urlopen(chk_req) as resp:
+            with open_url(chk_req) as resp:
                 info = json.loads(resp.read())
                 latest = (info.get("latest_unlisted_version") or {}).get("version")
                 if latest == version:
@@ -401,24 +449,28 @@ def publish_firefox(zip_path: Path):
             },
             method="POST",
         )
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req) as resp:
             upload_uuid = json.loads(resp.read())["uuid"]
 
-        # 3. Wait for validation
+        # 3. Wait for validation (it can take minutes when AMO is busy; submitting earlier fails).
         step = "validation poll"
-        for _ in range(15):
-            time.sleep(2)
+        deadline = time.monotonic() + AMO_VALIDATION_WAIT
+        while True:
+            time.sleep(5)
             poll_req = urllib.request.Request(
                 f"https://addons.mozilla.org/api/v5/addons/upload/{upload_uuid}/",
                 headers={"Authorization": f"JWT {make_token()}"},
             )
-            with urllib.request.urlopen(poll_req) as resp:
+            with open_url(poll_req) as resp:
                 poll_res = json.loads(resp.read())
-                if poll_res.get("processed"):
-                    if not poll_res.get("valid"):
-                        print(f"      Mozilla AMO validation failed: {poll_res.get('validation')}")
-                        return False
-                    break
+            if poll_res.get("processed"):
+                if not poll_res.get("valid"):
+                    print(f"      Mozilla AMO validation failed: {poll_res.get('validation')}")
+                    return False
+                break
+            if time.monotonic() > deadline:
+                print(f"      Mozilla AMO: validation did not finish in {AMO_VALIDATION_WAIT // 60} minutes; run the workflow again later.")
+                return False
 
         # 4. Create version
         step = "version submit"
@@ -429,15 +481,127 @@ def publish_firefox(zip_path: Path):
             headers={"Authorization": f"JWT {make_token()}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req, retry=False) as resp:
             print("  [+] Mozilla AMO: Uploaded and submitted version", version)
             return True
     except urllib.error.HTTPError as err:
-        print(f"      Mozilla AMO error ({format_http_error(step, err, (secret,))})")
+        msg = format_http_error(step, err, (secret,))
+        print(f"      Mozilla AMO error ({msg})")
+        if err.code == 403 and "Agreement" in msg:
+            print("      " + AMO_AGREEMENT_HINT)
         return False
     except Exception as err:
         print(f"      Mozilla AMO error ({step}): {err}")
         return False
+
+
+def http_problem(step: str, err: urllib.error.HTTPError, secrets: tuple[str, ...]) -> str:
+    msg = format_http_error(step, err, secrets)
+    if "invalid_grant" in msg:
+        msg += ". " + CHROME_TOKEN_HINT
+    if err.code == 403 and "Agreement" in msg:
+        msg += ". " + AMO_AGREEMENT_HINT
+    return msg
+
+
+def check_chrome() -> tuple[bool, str]:
+    client_id, client_secret = os.environ.get("CHROME_CLIENT_ID"), os.environ.get("CHROME_CLIENT_SECRET")
+    refresh_token, ext_id = os.environ.get("CHROME_REFRESH_TOKEN"), os.environ.get("CHROME_EXTENSION_ID")
+    if not all([client_id, client_secret, refresh_token, ext_id]):
+        return False, "credentials not set (CHROME_CLIENT_ID, CHROME_CLIENT_SECRET, CHROME_REFRESH_TOKEN, CHROME_EXTENSION_ID)"
+    step, token = "OAuth token refresh", ""
+    try:
+        data = urllib.parse.urlencode({"client_id": client_id, "client_secret": client_secret,
+                                       "refresh_token": refresh_token, "grant_type": "refresh_token"}).encode()
+        with open_url(urllib.request.Request("https://oauth2.googleapis.com/token", data=data)) as resp:
+            token = json.loads(resp.read())["access_token"]
+        step = "item read"
+        req = urllib.request.Request(
+            f"https://www.googleapis.com/chromewebstore/v1.1/items/{ext_id}?projection=DRAFT",
+            headers={"Authorization": f"Bearer {token}", "x-goog-api-version": "2"})
+        with open_url(req) as resp:
+            item = json.loads(resp.read())
+        return True, f"signed in; item {item.get('id', ext_id)} reachable (upload state {item.get('uploadState', 'unknown')})"
+    except urllib.error.HTTPError as err:
+        return False, http_problem(step, err, (client_secret, refresh_token, token))
+    except Exception as err:
+        return False, f"{step}: {err}"
+
+
+def check_edge() -> tuple[bool, str]:
+    client_id, api_key = os.environ.get("EDGE_CLIENT_ID"), os.environ.get("EDGE_API_KEY")
+    product_id = os.environ.get("EDGE_PRODUCT_ID", "98d0235c-b425-4d57-82f0-26c1f0b7dc71")
+    if not all([client_id, api_key, product_id]):
+        return False, "credentials not set (EDGE_CLIENT_ID, EDGE_API_KEY)"
+    headers = edge_headers(client_id, api_key, os.environ.get("EDGE_TENANT_ID"))
+    req = urllib.request.Request(
+        f"https://api.addons.microsoftedge.microsoft.com/v1/products/{product_id}/submissions/draft", headers=headers)
+    try:
+        with open_url(req):
+            return True, f"signed in; product {product_id} reachable"
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            # Accepted, with no draft open right now (the API answers 401 or 403 to refused credentials).
+            err.close()
+            return True, f"signed in; product {product_id} has no open draft"
+        return False, http_problem("draft read", err, (api_key,))
+    except Exception as err:
+        return False, f"draft read: {err}"
+
+
+def check_firefox() -> tuple[bool, str]:
+    issuer, secret = os.environ.get("AMO_JWT_ISSUER"), os.environ.get("AMO_JWT_SECRET")
+    if not all([issuer, secret]):
+        return False, "credentials not set (AMO_JWT_ISSUER, AMO_JWT_SECRET)"
+    addon_id, _ = firefox_version()
+    req = urllib.request.Request(
+        f"https://addons.mozilla.org/api/v5/addons/addon/{urllib.parse.quote(addon_id)}/",
+        headers={"Authorization": f"JWT {amo_token(issuer, secret)}"})
+    step = "add-on read"
+    try:
+        with open_url(req) as resp:
+            info = json.loads(resp.read())
+        latest = (info.get("latest_unlisted_version") or {}).get("version", "none")
+        # Reading works before AMO's agreement is accepted; uploading doesn't. An empty upload creates
+        # nothing: AMO answers 400 (no file) when uploads are allowed and 403 when they aren't.
+        step = "upload permission"
+        probe = urllib.request.Request(
+            "https://addons.mozilla.org/api/v5/addons/upload/", data=b"{}", method="POST",
+            headers={"Authorization": f"JWT {amo_token(issuer, secret)}", "Content-Type": "application/json"})
+        try:
+            with open_url(probe, retry=False):
+                pass
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                raise
+            err.close()
+        return True, f"signed in, uploads allowed; {addon_id} reachable (latest unlisted version {latest})"
+    except urllib.error.HTTPError as err:
+        return False, http_problem(step, err, (secret,))
+    except Exception as err:
+        return False, f"{step}: {err}"
+
+
+CHECKS = {"chrome": check_chrome, "edge": check_edge, "firefox": check_firefox}
+STORE_NAMES = {"chrome": "Chrome Web Store", "edge": "Microsoft Edge Add-ons", "firefox": "Mozilla AMO"}
+
+
+def check_stores(selected: list[str]) -> int:
+    """Signs in to each selected store and reads the extension; uploads nothing."""
+    print("[CREDENTIALS CHECK]")
+    rows = ["### Extension store credentials", "", "| Store | Result |", "| --- | --- |"]
+    failed = []
+    for store in selected:
+        ok, detail = CHECKS[store]()
+        print(f"  [{'+' if ok else '-'}] {STORE_NAMES[store]}: {detail}")
+        rows.append(f"| {STORE_NAMES[store]} | {'ok' if ok else 'FAILED'}: {detail.replace('|', '/')} |")
+        if not ok:
+            failed.append(store)
+    summary(*rows)
+    if failed:
+        print(f"Credentials check failed for {', '.join(failed)}: fix them before the next publish.")
+        return 1
+    return 0
 
 
 ALL_STORES = ("chrome", "edge", "firefox")
@@ -489,6 +653,8 @@ def main():
         default="all",
         help="Stores to publish: all, or comma-separated subset of chrome,edge,firefox",
     )
+    parser.add_argument("--check", action="store_true",
+                        help="Only sign in to the selected stores and read the extension; upload nothing")
     args = parser.parse_args()
 
     try:
@@ -496,6 +662,8 @@ def main():
     except ValueError as err:
         print(f"Invalid --stores value: {err}")
         return 1
+    if args.check:
+        return check_stores(selected)
 
     current_hash, file_hashes = compute_hash()
     cache = load_cache()
@@ -602,6 +770,12 @@ def main():
             cache["version"] = version
         save_cache(cache)
         print("\n[+] Cache updated at .cache/tiktok-extension-cache.json")
+
+    rows = [f"### TikTok extension {version}", "", "| Store | Result |", "| --- | --- |"]
+    for store, ok in store_ok.items():
+        result = "failed (see the log)" if not ok else ("published" if needs_upload[store] else "already published")
+        rows.append(f"| {STORE_NAMES[store]} | {result} |")
+    summary(*rows)
 
     failed = [s for s, ok in store_ok.items() if not ok]
     if failed:
