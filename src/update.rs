@@ -142,21 +142,99 @@ async fn newer_release() -> Option<(String, Value)> {
     (semver(&tag)? > now).then_some((tag, v))
 }
 
-/// The release newer than this build, if there is one and Streamerz replaces itself.
+/// The release newer than this build, if there is one and Streamerz replaces itself. Its file's
+/// checksum must be listed in the release's `SHA256SUMS`, signed with a pinned Streamerz release key;
+/// a release without a valid signature is never offered.
 pub async fn newer() -> Option<Release> {
     let (path, name) = installed()?;
     let (tag, v) = newer_release().await?;
-    let a = v["assets"].as_array()?.iter().find(|a| a["name"] == name)?;
+    let assets = v["assets"].as_array()?;
+    let asset = |wanted: &str| assets.iter().find(|a| a["name"] == wanted);
+    let a = asset(name)?;
+    let sha256 = match signed_checksum(asset(SUMS), asset(SUMS_SIGNATURE), name).await {
+        Some(hash) => hash,
+        None => {
+            crate::say(format!(
+                "Streamerz {tag} has no valid release signature, so it is not offered"
+            ));
+            return None;
+        }
+    };
+    // GitHub's own digest, when it lists one, must agree with the signed checksum.
+    let listed = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:"));
+    if listed.is_some_and(|listed| !listed.eq_ignore_ascii_case(&sha256)) {
+        crate::say(format!(
+            "Streamerz {tag} does not match its signed checksum, so it is not offered"
+        ));
+        return None;
+    }
     Some(Release {
         url: a["browser_download_url"].as_str()?.to_string(),
-        sha256: a["digest"]
-            .as_str()
-            .and_then(|d| d.strip_prefix("sha256:"))
-            .map(str::to_string),
+        sha256: Some(sha256),
         size: a["size"].as_u64().unwrap_or(0),
         tag,
         path,
     })
+}
+
+/// The checksum list and its signature, published with every release (`dev/sign-release.sh`).
+const SUMS: &str = "SHA256SUMS";
+const SUMS_SIGNATURE: &str = "SHA256SUMS.sig";
+/// Public halves of the release keys, by name: the CI key and an offline backup for rotation.
+const RELEASE_KEYS: &str = include_str!("../assets/release-keys.json");
+const SUMS_LIMIT: usize = 16 * 1024;
+
+/// Downloads the release's checksum list and signature and returns `name`'s signed checksum.
+async fn signed_checksum(sums: Option<&Value>, signature: Option<&Value>, name: &str) -> Option<String> {
+    let fetch = |asset: Option<&Value>| {
+        let url = asset
+            .and_then(|a| a["browser_download_url"].as_str())
+            .map(str::to_string);
+        async move {
+            let headers = [("User-Agent".to_string(), "Streamerz".to_string())];
+            let reply = crate::http::request("GET", &url?, &headers, b"").await.ok()?;
+            (reply.status == 200 && reply.body.len() <= SUMS_LIMIT).then_some(reply.body)
+        }
+    };
+    let sums = fetch(sums).await?;
+    let signature = fetch(signature).await?;
+    signed_digest(&sums, &signature, name, RELEASE_KEYS)
+}
+
+/// `name`'s SHA-256 from a `sha256sum` list, when `signature` (base64 Ed25519 over the whole list)
+/// verifies with one of `keys` (JSON: key name to base64url public key).
+fn signed_digest(sums: &[u8], signature: &[u8], name: &str, keys: &str) -> Option<String> {
+    use base64::Engine as _;
+    use ring::signature::{UnparsedPublicKey, ED25519};
+    if sums.len() > SUMS_LIMIT {
+        return None;
+    }
+    let signature = base64::engine::general_purpose::STANDARD
+        .decode(std::str::from_utf8(signature).ok()?.trim())
+        .ok()?;
+    let keys: std::collections::BTreeMap<String, String> = serde_json::from_str(keys).ok()?;
+    let trusted = keys.values().any(|key| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(key)
+            .ok()
+            .filter(|key| key.len() == 32)
+            .is_some_and(|key| UnparsedPublicKey::new(&ED25519, key).verify(sums, &signature).is_ok())
+    });
+    if !trusted {
+        return None;
+    }
+    let mut found = None;
+    for line in std::str::from_utf8(sums).ok()?.lines() {
+        let (hash, file) = line.split_once("  ").or_else(|| line.split_once(" *"))?;
+        if file != name {
+            continue;
+        }
+        if found.is_some() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        found = Some(hash.to_ascii_lowercase());
+    }
+    found
 }
 
 /// `path` with `ext` added to its whole name (Streamerz.AppImage.new).
@@ -903,7 +981,7 @@ fn launch_replacement_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{beside, elevation_script, semver, unsound};
+    use super::{beside, elevation_script, semver, signed_digest, unsound, RELEASE_KEYS};
     use std::path::Path;
 
     #[test]
@@ -939,6 +1017,90 @@ mod tests {
         assert_eq!(super::own_appimage(&own, &root.join("missing"), &image), None);
         assert_eq!(super::own_appimage(&own, &mount, &root.join("missing")), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_signed_checksums_are_trusted() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let url = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let other = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+        let keys = format!(
+            r#"{{"release-1": "{}", "release-backup-1": "{}"}}"#,
+            url.encode(other.public_key()),
+            url.encode(key.public_key())
+        );
+        let hash = "ab".repeat(32);
+        let sums = format!(
+            "{hash}  Streamerz-windows-x86_64.exe\n{}  Streamerz-linux-x86_64\n",
+            "cd".repeat(32)
+        );
+        let sign = |pair: &Ed25519KeyPair, text: &str| b64.encode(pair.sign(text.as_bytes()));
+        let signed = sign(&key, &sums);
+        let name = "Streamerz-windows-x86_64.exe";
+
+        // The backup key verifies too, and the listed line is returned.
+        assert_eq!(
+            signed_digest(sums.as_bytes(), signed.as_bytes(), name, &keys),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            signed_digest(sums.as_bytes(), format!("{signed}\n").as_bytes(), name, &keys),
+            Some(hash.clone())
+        );
+        // A file the list doesn't name, a changed list, an unknown key or no keys at all are refused.
+        assert_eq!(
+            signed_digest(sums.as_bytes(), signed.as_bytes(), "Streamerz-other", &keys),
+            None
+        );
+        let tampered = sums.replace(&hash, &"ef".repeat(32));
+        assert_eq!(signed_digest(tampered.as_bytes(), signed.as_bytes(), name, &keys), None);
+        let stranger = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        assert_eq!(
+            signed_digest(sums.as_bytes(), sign(&stranger, &sums).as_bytes(), name, &keys),
+            None
+        );
+        assert_eq!(signed_digest(sums.as_bytes(), signed.as_bytes(), name, "{}"), None);
+        assert_eq!(signed_digest(sums.as_bytes(), b"not base64", name, &keys), None);
+        // A file listed twice or a malformed line makes the whole list untrusted.
+        let twice = format!("{sums}{hash}  {name}\n");
+        assert_eq!(
+            signed_digest(twice.as_bytes(), sign(&key, &twice).as_bytes(), name, &keys),
+            None
+        );
+        let short = format!("abc  {name}\n");
+        assert_eq!(
+            signed_digest(short.as_bytes(), sign(&key, &short).as_bytes(), name, &keys),
+            None
+        );
+        let odd = format!("{sums}garbage\n");
+        assert_eq!(
+            signed_digest(odd.as_bytes(), sign(&key, &odd).as_bytes(), name, &keys),
+            None
+        );
+        // The binary-mode marker of sha256sum is read as well.
+        let binary = format!("{hash} *{name}\n");
+        assert_eq!(
+            signed_digest(binary.as_bytes(), sign(&key, &binary).as_bytes(), name, &keys),
+            Some(hash)
+        );
+    }
+
+    #[test]
+    fn pinned_release_keys_are_valid_public_keys() {
+        use base64::Engine as _;
+        let keys: std::collections::BTreeMap<String, String> = serde_json::from_str(RELEASE_KEYS).unwrap();
+        // A versioned build (CI) that pins no key could never update itself again.
+        assert!(
+            option_env!("STREAMERZ_VERSION").and_then(semver).is_none() || keys.len() >= 2,
+            "pin the release key and its offline backup in assets/release-keys.json"
+        );
+        for (name, key) in keys {
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&key).unwrap();
+            assert_eq!(raw.len(), 32, "{name} is not an Ed25519 public key");
+        }
     }
 
     #[test]

@@ -1,3 +1,18 @@
+# Release signing
+
+## Release key (in use)
+
+Streamerz signs each release's `SHA256SUMS` with its own Ed25519 release key (`dev/sign-release.sh`, in the release
+job). The updater refuses an update whose checksum isn't in a list signed by a key in `assets/release-keys.json`. This
+needs no certificate authority, and it protects updates while Windows Authenticode is unavailable.
+
+- `release-1`: private half only in the `RELEASE_SIGNING_KEY` secret of the `github-pages` environment (deployments
+  from `main` only) and in the offline backup.
+- `release-backup-1`: private half offline only. It exists to sign a release that pins a new key if `release-1` leaks.
+- To rotate: generate `release-2`, pin it next to the others, ship that release signed with the current key, switch the
+  secret, then drop the old key from the pins in a later release.
+- Fork pull requests never receive the secret; pull request builds are unsigned and are not released.
+
 # Windows signing preparation
 
 Streamerz's Windows release is currently unsigned. SignPath Foundation offers free code signing to

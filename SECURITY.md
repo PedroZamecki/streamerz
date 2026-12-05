@@ -50,4 +50,16 @@ If you find something private in the history, say so through the link above.
 
 The release workflow supports Windows code signing through [SignPath.io](https://signpath.io) and the [SignPath Foundation](https://signpath.org). Signing runs only when the repository's signing credentials are configured. Otherwise, releases are unsigned.
 
+Every release also carries `SHA256SUMS` and `SHA256SUMS.sig`, an Ed25519 signature over the checksum list. The
+self-updater (Windows exe, AppImage and the plain Linux program) only takes a file whose checksum is in a list signed by a
+key pinned in the app (`assets/release-keys.json`: the release key and an offline backup key), so a changed release file or
+release page is refused. The deb, rpm, Arch and Flatpak repositories are signed with the packages GPG key. To check a file
+by hand:
+
+```sh
+grep -q "$(sha256sum Streamerz-linux-x86_64)" SHA256SUMS && echo listed
+base64 -d SHA256SUMS.sig > SHA256SUMS.bin
+openssl pkeyutl -verify -rawin -pubin -inkey release-1.pub.pem -in SHA256SUMS -sigfile SHA256SUMS.bin
+```
+
 Release builds run on GitHub-hosted runners. Pull request binaries are reused on merge when their version and source tree match.
