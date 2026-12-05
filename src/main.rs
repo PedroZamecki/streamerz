@@ -15,6 +15,8 @@ mod commands;
 pub mod core;
 mod crash;
 pub mod decks;
+#[cfg(target_os = "linux")]
+mod desktop;
 #[cfg(not(windows))]
 mod devinput;
 mod docs;
@@ -174,6 +176,8 @@ pub struct Config {
     animations: bool,
     /// Draw the window on the processor instead of the GPU (Settings, Appearance).
     software_render: bool,
+    /// Paint with the desktop's accent and, when it has one (Omarchy, KDE), its palette (Settings, Appearance).
+    desktop_colors: bool,
     autostart: bool,
     /// Keep [DEBUG] lines in the log.
     debug_log: bool,
@@ -297,6 +301,7 @@ impl Default for Config {
             memory_saver: false,
             animations: true,
             software_render: false,
+            desktop_colors: true,
             autostart: false,
             debug_log: false,
             actions: model::ActionsFile::default(),
@@ -1602,6 +1607,9 @@ fn main() {
         })
     };
     tray::show_software(cfg.software_render);
+    // The desktop's look (dark or light, accent, contrast, motion, palette), followed for the window.
+    #[cfg(target_os = "linux")]
+    rt.spawn(desktop::follow());
     rt.spawn(tray::run(tray_sender));
     let cfg = Arc::new(watch::channel(cfg).0);
     let engine_cfg = cfg.clone();

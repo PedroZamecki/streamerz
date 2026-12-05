@@ -66,7 +66,36 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
             }
         }
         "process" => std::process::id().to_string(),
+        // The colours the window paints with now, as `#rrggbb`, and whether it moves.
+        "theme" => {
+            use gpui_kit::component::ActiveTheme;
+            let hex = |colour: Hsla| {
+                let c: Rgba = colour.into();
+                let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+                format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
+            };
+            let theme = cx.theme();
+            json!({
+                "dark": theme.is_dark(),
+                "reduceMotion": cx.reduce_motion(),
+                "background": hex(theme.background),
+                "foreground": hex(theme.foreground),
+                "sidebar": hex(theme.sidebar),
+                "border": hex(theme.border),
+                "primary": hex(theme.primary),
+                "primaryForeground": hex(theme.primary_foreground),
+                "buttonPrimary": hex(theme.button_primary),
+                "popover": hex(theme.popover),
+                "quiet": hex(crate::theme::quiet(cx)),
+                "link": hex(crate::theme::link_color(cx)),
+                "up": hex(crate::theme::health("up", cx)),
+                "down": hex(crate::theme::health("down", cx)),
+            })
+            .to_string()
+        }
         "currentpage" => view.read(cx).selected.clone(),
+        // The page's data as the window last read it (stale data shows here before it shows on screen).
+        "pagedata" => view.read(cx).data.to_string(),
         "pageready" => view.read(cx).page_ready().to_string(),
         "visiblelists" => view
             .read(cx)

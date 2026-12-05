@@ -101,150 +101,33 @@ impl ksni::Tray for Tray {
     }
 }
 
-/// The desktop's accent colour: the portal's own `accent-color` (three numbers from 0 to 1) or, from
-/// GNOME and the desktops that copy it, the name of one of its accents.
-#[cfg(target_os = "linux")]
-async fn desktop_accent(settings: &zbus::Proxy<'_>) -> Option<(u8, u8, u8)> {
-    use zbus::zvariant::{OwnedValue, Value};
-    async fn read(s: &zbus::Proxy<'_>, ns: &str, key: &str) -> Option<OwnedValue> {
-        let m = match s.call_method("ReadOne", &(ns, key)).await {
-            Ok(m) => m,
-            Err(_) => s.call_method("Read", &(ns, key)).await.ok()?,
-        };
-        m.body().deserialize().ok()
-    }
-    fn unwrap<'a>(v: &'a Value<'a>) -> &'a Value<'a> {
-        match v {
-            Value::Value(inner) => unwrap(inner),
-            _ => v,
-        }
-    }
-    if let Some(v) = read(settings, "org.freedesktop.appearance", "accent-color").await {
-        if let Value::Structure(s) = unwrap(&v) {
-            let c: Vec<f64> = s.fields().iter().filter_map(|f| f64::try_from(f).ok()).collect();
-            if let [r, g, b] = c[..] {
-                if (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b) {
-                    return Some(((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8));
-                }
-            }
-        }
-    }
-    let v = read(settings, "org.gnome.desktop.interface", "accent-color").await?;
-    let Value::Str(name) = unwrap(&v) else { return None };
-    gnome_accent(name)
-}
-
-/// GNOME's named accents.
-#[cfg(target_os = "linux")]
-fn gnome_accent(name: &str) -> Option<(u8, u8, u8)> {
-    Some(match name {
-        "blue" => (0x35, 0x84, 0xe4),
-        "teal" => (0x21, 0x90, 0xa4),
-        "green" => (0x3a, 0x94, 0x4a),
-        "yellow" => (0xc8, 0x88, 0x00),
-        "orange" => (0xed, 0x5b, 0x00),
-        "red" => (0xe6, 0x2d, 0x42),
-        "pink" => (0xd5, 0x61, 0x99),
-        "purple" => (0x91, 0x41, 0xac),
-        "slate" => (0x6f, 0x83, 0x96),
-        _ => return None,
-    })
-}
-
-/// Whether the desktop is dark, from the settings portal's `color-scheme` (1 dark, 2 light, 0 no
-/// preference: dark, as most panels are). `None` when the portal doesn't answer.
-#[cfg(target_os = "linux")]
-async fn desktop_dark(settings: &zbus::Proxy<'_>) -> Option<bool> {
-    use zbus::zvariant::{OwnedValue, Value};
-    // The variant, or (the older `Read`) a variant in a variant.
-    fn scheme(v: &Value) -> Option<u32> {
-        match v {
-            Value::U32(n) => Some(*n),
-            Value::Value(inner) => scheme(inner),
-            _ => None,
-        }
-    }
-    let args = ("org.freedesktop.appearance", "color-scheme");
-    let m = match settings.call_method("ReadOne", &args).await {
-        Ok(m) => m,
-        Err(_) => settings.call_method("Read", &args).await.ok()?,
-    };
-    let v: OwnedValue = m.body().deserialize().ok()?;
-    scheme(&v).map(|n| n != 2)
-}
-
 #[cfg(target_os = "linux")]
 pub async fn run(ui: Sender) {
-    use futures_util::StreamExt;
     use ksni::TrayMethods;
-    use zbus::{Connection, Proxy};
 
-    let connection = Connection::session().await.ok();
-    let settings = match &connection {
-        Some(c) => Proxy::new(
-            c,
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.Settings",
-        )
-        .await
-        .ok(),
-        None => None,
-    };
-    let mut dark = match &settings {
-        Some(s) => desktop_dark(s).await.unwrap_or(true),
-        None => true,
-    };
-    crate::host::system_dark(dark);
-    if let Some(s) = &settings {
-        crate::host::system_accent(desktop_accent(s).await);
-    }
+    let mut dark = crate::host::system_is_dark();
     // In Flatpak, the sandbox may not own a well-known bus name: the tray goes by its unique one.
     match (Tray(ui.clone(), dark))
         .disable_dbus_name(crate::sandbox::flatpak())
         .spawn()
         .await
     {
-        // The tray lives as long as its handle; its icon follows the desktop's colours, and its check the
-        // Software rendering setting.
+        // The tray lives as long as its handle; its icon follows the desktop's colours (`desktop.rs`
+        // reads them), and its check the Software rendering setting.
         Ok(handle) => {
-            let mut changes = match &settings {
-                Some(s) => s.receive_signal("SettingChanged").await.ok(),
-                None => None,
-            };
             let refresh = REFRESH.get_or_init(Default::default);
             loop {
-                let next = async {
-                    match changes.as_mut() {
-                        Some(changes) => changes.next().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                let m = tokio::select! {
-                    m = next => m,
+                tokio::select! {
                     () = refresh.notified() => {
                         handle.update(|_| {}).await;
-                        continue;
                     }
-                };
-                let (Some(m), Some(s)) = (m, &settings) else {
-                    changes = None;
-                    continue;
-                };
-                let Ok((space, key, _)) = m.body().deserialize::<(String, String, zbus::zvariant::OwnedValue)>() else {
-                    continue;
-                };
-                if key == "accent-color" {
-                    crate::host::system_accent(desktop_accent(s).await);
-                    continue;
-                }
-                if space != "org.freedesktop.appearance" || key != "color-scheme" {
-                    continue;
-                }
-                if let Some(now) = desktop_dark(s).await.filter(|&n| n != dark) {
-                    dark = now;
-                    crate::host::system_dark(now);
-                    handle.update(|t| t.1 = now).await;
+                    () = crate::host::LOOK_CHANGED.notified() => {
+                        let now = crate::host::system_is_dark();
+                        if now != dark {
+                            dark = now;
+                            handle.update(|t| t.1 = now).await;
+                        }
+                    }
                 }
             }
         }
@@ -474,13 +357,4 @@ pub fn show_existing() -> bool {
 #[cfg(not(any(target_os = "linux", windows)))]
 pub async fn run(ui: Sender) {
     ui.send(Msg::NoTray);
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    #[test]
-    fn gnome_accents_have_colours() {
-        assert_eq!(super::gnome_accent("blue"), Some((0x35, 0x84, 0xe4)));
-        assert_eq!(super::gnome_accent("nope"), None);
-    }
 }

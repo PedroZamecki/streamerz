@@ -240,31 +240,129 @@ pub enum Message {
     Quit,
 }
 
-/// Whether the desktop is dark, as the tray or the system settings last said.
-pub(crate) static SYSTEM_DARK: AtomicBool = AtomicBool::new(true);
+/// A colour as red, green and blue.
+pub type Rgb = [u8; 3];
 
-/// The desktop's colour scheme is `dark` now: a window following it changes too.
+/// A desktop's own palette (an Omarchy theme, a KDE colour scheme): the window paints with it when it
+/// follows the system. The optional colours are the ones a theme may name; the window derives the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Palette {
+    pub dark: bool,
+    pub background: Rgb,
+    pub foreground: Rgb,
+    /// Recessed surfaces (the sidebar, then lists) and a raised one (buttons, hovers).
+    pub sidebar: Option<Rgb>,
+    pub table: Option<Rgb>,
+    pub raised: Option<Rgb>,
+    pub accent: Option<Rgb>,
+    pub red: Option<Rgb>,
+    pub green: Option<Rgb>,
+    pub yellow: Option<Rgb>,
+    pub blue: Option<Rgb>,
+}
+
+/// What the desktop says about how windows should look.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// Dark or light; `None` when the desktop has no preference (dark, like most panels).
+    pub dark: Option<bool>,
+    pub accent: Option<Rgb>,
+    pub high_contrast: bool,
+    pub reduce_motion: bool,
+    pub palette: Option<Palette>,
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    dark: None,
+    accent: None,
+    high_contrast: false,
+    reduce_motion: false,
+    palette: None,
+});
+
+/// Wakes what follows the desktop's look besides the window (the tray's icon; one waiter).
+pub static LOOK_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The desktop's look changed: a window following it changes too.
+pub fn set_look(change: impl FnOnce(&mut Look)) {
+    let changed = {
+        let Ok(mut look) = LOOK.lock() else { return };
+        let before = look.clone();
+        change(&mut look);
+        *look != before
+    };
+    if changed {
+        emit(Event::Theme);
+        LOOK_CHANGED.notify_one();
+    }
+}
+
+/// The desktop's look now.
+pub fn look() -> Look {
+    LOOK.lock().map(|look| look.clone()).unwrap_or_default()
+}
+
+/// The desktop's colour scheme is `dark` now.
 pub fn system_dark(dark: bool) {
-    if SYSTEM_DARK.swap(dark, Ordering::Relaxed) != dark {
-        emit(Event::Theme);
-    }
+    set_look(|look| look.dark = Some(dark));
 }
 
-/// The desktop's accent colour (0x01RRGGBB; 0 when it has none).
-pub(crate) static SYSTEM_ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The desktop's accent colour changed (or it has none): a window following the system changes too.
+/// The desktop's accent colour changed (or it has none).
+#[cfg(windows)]
 pub fn system_accent(rgb: Option<(u8, u8, u8)>) {
-    let v = rgb.map_or(0, |(r, g, b)| {
-        0x0100_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
-    });
-    if SYSTEM_ACCENT.swap(v, Ordering::Relaxed) != v {
-        emit(Event::Theme);
-    }
+    set_look(|look| look.accent = rgb.map(|(r, g, b)| [r, g, b]));
 }
 
+/// Whether the desktop is dark: its palette's own, else its colour scheme, else dark.
 pub fn system_is_dark() -> bool {
-    SYSTEM_DARK.load(Ordering::Relaxed)
+    let look = look();
+    look.palette.map(|palette| palette.dark).or(look.dark).unwrap_or(true)
+}
+
+/// `#rrggbb`.
+pub fn hex([r, g, b]: Rgb) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// How the window looks with these settings, for the renderer: dark or light, whether it moves, and (with
+/// Desktop colours on) the desktop's accent and its palette when that palette is the one in use.
+pub fn appearance(config: &crate::Config) -> serde_json::Value {
+    appearance_of(config, &look())
+}
+
+fn appearance_of(config: &crate::Config, look: &Look) -> serde_json::Value {
+    let dark = dark_of(config);
+    let desktop = config.desktop_colors;
+    let palette = look.palette.as_ref().filter(|palette| desktop && palette.dark == dark);
+    let accent = if desktop {
+        palette.and_then(|palette| palette.accent).or(look.accent)
+    } else {
+        None
+    };
+    let palette = palette.map(|p| {
+        let mut colors = serde_json::json!({"background": hex(p.background), "foreground": hex(p.foreground)});
+        for (key, color) in [
+            ("sidebar", p.sidebar),
+            ("table", p.table),
+            ("raised", p.raised),
+            ("red", p.red),
+            ("green", p.green),
+            ("yellow", p.yellow),
+            ("blue", p.blue),
+        ] {
+            if let Some(color) = color {
+                colors[key] = hex(color).into();
+            }
+        }
+        colors
+    });
+    serde_json::json!({
+        "dark": dark,
+        "animations": config.animations && !look.reduce_motion,
+        "contrast": look.high_contrast,
+        "accent": accent.map(hex),
+        "palette": palette,
+    })
 }
 
 /// A native shell adapter can send messages without importing the frontend toolkit.
@@ -353,5 +451,69 @@ mod theme_tests {
         assert!(dark_of(&config));
         config.theme = None;
         assert!(!dark_of(&config));
+    }
+
+    fn omarchy(dark: bool) -> Palette {
+        Palette {
+            dark,
+            background: if dark { [0x1e, 0x1e, 0x2e] } else { [0xef, 0xf1, 0xf5] },
+            foreground: if dark { [0xcd, 0xd6, 0xf4] } else { [0x4c, 0x4f, 0x69] },
+            accent: Some([0x89, 0xb4, 0xfa]),
+            red: Some([0xf3, 0x8b, 0xa8]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_desktop_palette_and_accent_reach_the_window_only_when_they_fit() {
+        let mut config = crate::Config {
+            theme: Some(Theme::System),
+            ..Default::default()
+        };
+        let look = Look {
+            dark: Some(true),
+            accent: Some([0x35, 0x84, 0xe4]),
+            palette: Some(omarchy(true)),
+            ..Default::default()
+        };
+        // Following the system: the theme's palette, and its accent over the portal's.
+        let value = appearance_of(&config, &look);
+        assert_eq!(value["palette"]["background"], "#1e1e2e");
+        assert_eq!(value["palette"]["red"], "#f38ba8");
+        assert!(
+            value["palette"].get("green").is_none(),
+            "colours the theme doesn't name are left to derive"
+        );
+        assert_eq!(value["accent"], "#89b4fa");
+        // Forced light over a dark palette: zinc colours, the desktop's accent still.
+        config.theme = Some(Theme::Light);
+        let value = appearance_of(
+            &config,
+            &Look {
+                palette: Some(omarchy(true)),
+                accent: Some([1, 2, 3]),
+                ..Default::default()
+            },
+        );
+        assert!(value["palette"].is_null());
+        assert_eq!(value["accent"], "#010203");
+        // Desktop colours off: Streamerz's own.
+        config.desktop_colors = false;
+        let value = appearance_of(&config, &look);
+        assert!(value["palette"].is_null() && value["accent"].is_null());
+    }
+
+    #[test]
+    fn the_desktop_asking_for_less_motion_turns_animations_off_and_contrast_on() {
+        let config = crate::Config::default();
+        let look = Look {
+            reduce_motion: true,
+            high_contrast: true,
+            ..Default::default()
+        };
+        let value = appearance_of(&config, &look);
+        assert_eq!(value["animations"], false);
+        assert_eq!(value["contrast"], true);
+        assert_eq!(appearance_of(&config, &Look::default())["animations"], true);
     }
 }

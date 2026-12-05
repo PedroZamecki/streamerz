@@ -77,7 +77,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     };
     let config = engine.config();
     let mut model = json!({"domain": domain, "sections": sections,
-        "appearance": {"dark": crate::host::dark_of(&config), "animations": config.animations}});
+        "appearance": crate::host::appearance(&config)});
     if domain == "settings" {
         model["searchHint"] = tr("settings.search").into();
     }
@@ -195,6 +195,12 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
                             tr("settings.theme.light").into(),
                         ],
                     ),
+                ),
+                row(
+                    "desktop_colors",
+                    tr("settings.desktop_colors"),
+                    tr("settings.desktop_colors.about"),
+                    switch(config.desktop_colors),
                 ),
                 row(
                     "language",
@@ -587,6 +593,10 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             let value = need_bool()?;
             engine.change(|config| config.animations = value);
         }
+        ("settings", "desktop_colors") => {
+            let value = need_bool()?;
+            engine.change(|config| config.desktop_colors = value);
+        }
         ("settings", "software_render") => {
             let value = need_bool()?;
             let before = super::frontend::software_reason(engine.config().software_render).is_some();
@@ -896,6 +906,10 @@ mod tests {
             assert!(set(&engine, "settings", "animations", &json!("yes")).is_err());
             set(&engine, "settings", "animations", &json!(false)).unwrap();
             assert!(!engine.config().animations);
+            assert!(engine.config().desktop_colors, "the desktop's colours by default");
+            set(&engine, "settings", "desktop_colors", &json!(false)).unwrap();
+            assert!(!engine.config().desktop_colors);
+            assert!(set(&engine, "settings", "desktop_colors", &json!(1)).is_err());
             set(&engine, "settings", "instance_name", &json!("  Studio ")).unwrap();
             assert_eq!(engine.config().instance_name, "Studio");
             set(&engine, "notifications", "streams", &json!(false)).unwrap();

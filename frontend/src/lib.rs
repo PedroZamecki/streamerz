@@ -88,13 +88,12 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-shift-z", gpui_kit::base::input::Redo, Some("Input")),
         ]);
-        cx.set_reduce_motion(!ready["animations"].as_bool().unwrap_or(true));
         // One static sans in two weights: the system font may be a variable font that GPUI cannot make bold.
         let _ = cx.text_system().add_fonts(vec![
             std::borrow::Cow::Borrowed(include_bytes!("../../assets/fonts/StreamerzSans-Regular.ttf").as_slice()),
             std::borrow::Cow::Borrowed(include_bytes!("../../assets/fonts/StreamerzSans-Bold.ttf").as_slice()),
         ]);
-        theme::apply(ready["dark"].as_bool().unwrap_or(true), cx);
+        theme::follow(&ready["appearance"], cx);
         let win_cfg = &ready["window"];
         let w = win_cfg["w"]
             .as_f64()
@@ -222,11 +221,8 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
                         if let Some(debug) = value["debugLog"].as_bool() {
                             diag::set_debug(debug);
                         }
-                        if let Some(dark) = value["appearance"]["dark"].as_bool() {
-                            cx.update(|cx| {
-                                if gpui_kit::component::Theme::global(cx).is_dark() != dark { theme::apply(dark, cx); }
-                                cx.set_reduce_motion(!value["appearance"]["animations"].as_bool().unwrap_or(true));
-                            });
+                        if value["appearance"].is_object() {
+                            cx.update(|cx| theme::follow(&value["appearance"], cx));
                         }
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "prompts")) {
                             send(json!({"request":"StreamerzPrompts", "id":"prompts"}));
@@ -247,7 +243,7 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
                             if view.chat_changed(topics, cx) {
                                 return;
                             }
-                            let relevant = topics.is_none_or(|topics| topics.iter().any(|topic| topic == "config" || (topic == "chat" && view.selected == "Chat") || (topic == "log" && view.selected == "Log") || (topic == "images" && view.selected == "Accounts")));
+                            let relevant = topics.is_none_or(|topics| topics.iter().any(|topic| topic == "config" || (topic == "chat" && view.selected == "Chat") || (topic == "log" && view.selected == "Log") || (topic == "images" && view.selected == "Accounts") || (topic == "theme" && view.selected == "Settings")));
                             if relevant { view.request_read(); }
                         });
                     } else {
