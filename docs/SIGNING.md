@@ -38,6 +38,10 @@ with the actual SignPath project and signing policy created during onboarding:
 - Store the SignPath API token as a GitHub Actions secret with the minimum available permissions. Keep
   the organization ID, project slug, policy slug and artifact configuration slug in GitHub Actions
   variables or other non-secret configuration. Do not paste the token into source code or logs.
+- Set `WINDOWS_SIGNER_SUBJECT` to the exact subject of the trusted signing certificate. After a real
+  signing run is verified, set `WINDOWS_SIGNING_REQUIRED=true` to fail releases if the SignPath
+  configuration is incomplete. The signing job checks Windows trust, the timestamp and the
+  configured publisher before staging the exact signed EXE it received.
 
 ## Release workflow design
 
@@ -60,8 +64,9 @@ version and tree hash, and reuses them on the merge when both match. Signing mus
 
 Signing changes the EXE bytes, so the signed artifact must be stored and reused, not reconstructed or
 signed again during publication. Do not change the repository tree between building and release.
-The exact SignPath slugs, policy, action version and approval timeout are onboarding decisions, so no
-live signing step is enabled yet.
+The workflow can sign the reused Windows build on the trusted merge run. SignPath onboarding and an
+actual Windows release verification are still required. The current signing step covers
+`Streamerz-windows-x86_64.exe`. Streamerz-Voice and updater enforcement need their own verification.
 
 ## Verify on Windows
 
