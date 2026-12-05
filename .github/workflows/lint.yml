@@ -2,14 +2,9 @@
 # merge, which keeps main's caches (the ones pull requests start from) current.
 name: lint
 
+# Every pull request runs it (a path filter would leave the required lint-ok check waiting forever).
 on:
   pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.gitignore'
-      - 'LOCALIZATION.md'
-      - 'SECURITY.md'
   push:
     branches: [main]
     paths-ignore:
@@ -97,6 +92,9 @@ jobs:
           dev/overlays-client.test.mjs dev/overlays-examples.test.mjs
       - name: Test development helpers and release scripts
         run: python3 -P -m unittest discover -s dev -p 'test_*.py'
+      # Same keys as English, same {placeholders}, a name, in every language.
+      - name: Check the languages
+        run: python3 dev/locale.py check
 
   commits:
     if: github.event_name == 'pull_request'
@@ -109,3 +107,17 @@ jobs:
       - run: >
           npx --yes --package @commitlint/cli@21 --package @commitlint/config-conventional@21
           commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
+
+  # The one check main's ruleset requires from this workflow: every lint job passed (or had nothing to do).
+  lint-ok:
+    if: always()
+    needs: [rust, clippy, scripts, commits]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in success|skipped) ;; *) exit 1 ;; esac
+          done

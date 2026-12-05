@@ -283,3 +283,20 @@ exec jq -r "$4" ref.json
             listing.flush()
             out = subprocess.run([sys.executable, "-c", script, listing.name], capture_output=True, text=True, check=True).stdout
         self.assertEqual(sorted(int(line.split("\t")[0]) for line in out.splitlines()), [1, 5, 6])
+
+    def test_each_workflow_has_one_always_running_gate_for_the_ruleset(self):
+        # main's ruleset requires lint-ok and build-ok: they must run on every pull request (no path
+        # filter) and fail when any job they wait for failed or was cancelled.
+        workflows = ROOT / ".github" / "workflows"
+        lint = (workflows / "lint.yml").read_text()
+        build = (workflows / "build.yml").read_text()
+        for text in (lint, build):
+            pull_request = text.split("\n  pull_request:", 1)[1].split("\n  push:", 1)[0]
+            self.assertNotIn("paths", pull_request)
+        for text, gate, needs in ((lint, "lint-ok", "[rust, clippy, scripts, commits]"),
+                                  (build, "build-ok", "[version, windows, windows-test, linux]")):
+            job = text.split(f"\n  {gate}:\n", 1)[1].split("\n  release:\n", 1)[0]
+            self.assertIn("if: always()", job)
+            self.assertIn(f"needs: {needs}", job)
+            self.assertIn("success|skipped) ;; *) exit 1", job)
+        self.assertIn("python3 dev/locale.py check", lint)

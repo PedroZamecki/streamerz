@@ -339,6 +339,20 @@ jobs:
         name: Prune transient build artifacts before caching
         run: find target -type f -name "*.d" -delete 2>/dev/null || true
 
+  # The one check main's ruleset requires from this workflow: both builds and the Windows tests passed (or had nothing to do).
+  build-ok:
+    if: always()
+    needs: [version, windows, windows-test, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in success|skipped) ;; *) exit 1 ;; esac
+          done
+
   release:
     needs: [version, windows, windows-test, linux]
     if: always() && !cancelled() && needs.version.outputs.tag != '' && github.event_name == 'push' && needs.windows.result == 'success' && needs.linux.result == 'success' && (needs.windows-test.result == 'success' || needs.windows-test.result == 'skipped')
