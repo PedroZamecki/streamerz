@@ -876,6 +876,11 @@ after network errors, 429 and 5xx; AMO validation may take up to 10 minutes.
 | `node --test` extension, stream-check and overlay tests (no Rust build) | 82 passed. |
 | Cache cleanup logic on the repository's real cache list | Keeps main's and current pull request caches; drops replaced main copies and legacy sccache entries. |
 
+Each workflow ends in one gate job (`lint-ok`, `build-ok`) that main's ruleset requires with the
+security jobs; lint runs on every pull request and checks the languages, so no required check waits on a
+path filter. The Firefox check also tries an empty upload (it creates nothing) to see whether AMO's
+agreement still waits. `dev/chrome-token.py` makes a new Chrome refresh token in the browser and stores
+it with `gh secret set` without showing it.
+
 Not run locally: the workflows on GitHub's runners (the first pull request run shows the timings) and
 live store calls.
-
