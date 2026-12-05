@@ -364,6 +364,25 @@ pub async fn token(url: &str, form: &[(&str, &str)]) -> Result<Token, String> {
     .await
 }
 
+/// A token from a JSON endpoint that answers like an OAuth token endpoint (the Streamerz Kick
+/// helper, which adds the app secret and stores nothing). No redirect is followed.
+pub(crate) async fn token_json(url: &str, body: &Value) -> Result<Token, String> {
+    let json = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    token_with(
+        &[],
+        |_| async move {
+            let headers = [
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Accept".to_string(), "application/json".to_string()),
+            ];
+            let response = crate::http::request_once("POST", url, &headers, &json).await?;
+            Ok((response.status, response.body))
+        },
+        now,
+    )
+    .await
+}
+
 // The exchange depends on a transport and a clock, supplied by the caller. Tests can exercise
 // the same flow without a network connection or wall clock.
 async fn token_with<F, Fut, C>(form: &[(&str, &str)], send: F, clock: C) -> Result<Token, String>

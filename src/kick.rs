@@ -154,6 +154,10 @@ pub struct KickToken {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at: u64,
+    /// Issued to the Streamerz Kick app: refreshed through the Streamerz helper, which adds the app
+    /// secret. Tokens from the user's own app refresh directly with Kick.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
 }
 
 pub enum KickCmd {
@@ -824,7 +828,33 @@ pub async fn token(
         bot,
         fallback,
         crate::oauth::token,
+        managed_refresh,
         crate::secrets::is_locked,
+    )
+    .await
+}
+
+/// The public client ID of the Streamerz Kick app (its secret lives only in the Streamerz API).
+/// Empty until the app is registered: then only the user's own app can log in.
+const STREAMERZ_KICK_CLIENT_ID: &str = "";
+
+/// The Streamerz Kick app's client ID and the helper's address, when this build has both.
+fn streamerz_app() -> Option<(&'static str, String)> {
+    let id = if crate::brand::IS_DEV {
+        option_env!("STREAMERZ_KICK_CLIENT_ID").unwrap_or(STREAMERZ_KICK_CLIENT_ID)
+    } else {
+        STREAMERZ_KICK_CLIENT_ID
+    };
+    let origin = crate::cloud::origin()?;
+    (!id.is_empty()).then(|| (id, format!("{origin}/api/v1/kick")))
+}
+
+/// Refreshes a Streamerz-app token through the helper.
+async fn managed_refresh(refresh_token: &str) -> Result<crate::oauth::Token, String> {
+    let (_, helper) = streamerz_app().ok_or("Kick: the Streamerz app isn't available in this build")?;
+    crate::oauth::token_json(
+        &format!("{helper}/refresh"),
+        &serde_json::json!({"refresh_token": refresh_token}),
     )
     .await
 }
@@ -835,6 +865,7 @@ async fn token_with(
     bot: bool,
     fallback: bool,
     exchange: impl AsyncFnOnce(&str, &[(&str, &str)]) -> Result<crate::oauth::Token, String>,
+    managed: impl AsyncFnOnce(&str) -> Result<crate::oauth::Token, String>,
     locked: impl Fn() -> bool,
 ) -> Result<String, String> {
     let _one = REFRESH.lock().await;
@@ -857,18 +888,42 @@ async fn token_with(
         let c = cfg.borrow();
         (c.kick.client_id.clone(), c.kick.client_secret.clone())
     };
-    crate::oauth::Refresh {
+    let refresh = crate::oauth::Refresh {
         platform: "Kick",
         url: KICK_TOKEN_URL,
         bot,
         credentials: (&id, &secret),
+    };
+    if acc.token.managed {
+        // The helper adds the Streamerz app's secret: only the refresh token leaves this machine.
+        let through_helper = async |_: &str, form: &[(&str, &str)]| {
+            let token = form
+                .iter()
+                .find(|(key, _)| *key == "refresh_token")
+                .map_or("", |(_, value)| *value);
+            managed(token).await
+        };
+        return refresh
+            .run(
+                engine,
+                &acc.token.refresh_token,
+                through_helper,
+                kick_oauth_error,
+                |c| {
+                    c.kick
+                        .refresh_target(bot, &acc, (&id, &secret))
+                        .map(|token| (&mut token.access_token, &mut token.refresh_token, &mut token.expires_at))
+                },
+            )
+            .await;
     }
-    .run(engine, &acc.token.refresh_token, exchange, kick_oauth_error, |c| {
-        c.kick
-            .refresh_target(bot, &acc, (&id, &secret))
-            .map(|token| (&mut token.access_token, &mut token.refresh_token, &mut token.expires_at))
-    })
-    .await
+    refresh
+        .run(engine, &acc.token.refresh_token, exchange, kick_oauth_error, |c| {
+            c.kick
+                .refresh_target(bot, &acc, (&id, &secret))
+                .map(|token| (&mut token.access_token, &mut token.refresh_token, &mut token.expires_at))
+        })
+        .await
 }
 
 /// The OAuth endpoint may include request details in its error body.
@@ -893,9 +948,17 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>, bot: bool) -> Result<KickAc
             c.kick.client_secret.trim().to_string(),
         )
     };
-    if id.is_empty() || secret.is_empty() {
-        return Err("Set your Kick app's client ID and secret first (Accounts > Kick > Advanced).".into());
-    }
+    // The user's own app talks to Kick alone. Without one, the Streamerz app logs in, and only the
+    // code exchange and refreshes pass through the Streamerz helper (it stores nothing).
+    let app = if id.is_empty() || secret.is_empty() {
+        let Some((app, helper)) = streamerz_app() else {
+            return Err("Set your Kick app's client ID and secret first (Accounts > Kick > Advanced).".into());
+        };
+        Some((app.to_string(), helper))
+    } else {
+        None
+    };
+    let id = app.as_ref().map_or(id, |(app, _)| app.clone());
     let l = crate::oauth::Login::bind(45563, "/callback").await?;
     let e = crate::commands::url_encode;
     // `redirect=127.0.0.1` first: kick.com rewrites the first 127.0.0.1 in the URL to localhost
@@ -910,6 +973,25 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>, bot: bool) -> Result<KickAc
     ));
     let (redirect, verifier) = (l.redirect.clone(), l.verifier.clone());
     let code = l.code().await?;
+    if let Some((_, helper)) = &app {
+        let t = crate::oauth::token_json(
+            &format!("{helper}/token"),
+            &serde_json::json!({"code": code, "code_verifier": verifier, "redirect_uri": redirect}),
+        )
+        .await
+        .map_err(|error| kick_oauth_error(&error))?;
+        let (user_id, username) = fetch_kick_user(&t.access).await?;
+        return Ok(KickAccount {
+            user_id,
+            username,
+            token: KickToken {
+                access_token: t.access,
+                refresh_token: t.refresh,
+                expires_at: t.expires_at,
+                managed: true,
+            },
+        });
+    }
     let t = crate::oauth::token(
         KICK_TOKEN_URL,
         &[
@@ -931,6 +1013,7 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>, bot: bool) -> Result<KickAc
             access_token: t.access,
             refresh_token: t.refresh,
             expires_at: t.expires_at,
+            managed: false,
         },
     })
 }
@@ -2369,6 +2452,59 @@ mod tests {
         });
     }
 
+    async fn no_helper(_: &str) -> Result<crate::oauth::Token, String> {
+        panic!("should not use the Streamerz helper")
+    }
+
+    #[test]
+    fn streamerz_app_tokens_refresh_through_the_helper_only() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let cfg = Arc::new(watch::channel(Config::default()).0);
+            let engine = Engine::new(cfg.clone(), |_| {});
+            cfg.send_modify(|c| {
+                c.kick.broadcaster = Some(KickAccount {
+                    token: KickToken {
+                        access_token: "old".into(),
+                        refresh_token: "managed-refresh".into(),
+                        expires_at: 1,
+                        managed: true,
+                    },
+                    ..Default::default()
+                });
+            });
+            let direct = async |_: &str, _: &[(&str, &str)]| -> Result<crate::oauth::Token, String> {
+                panic!("a Streamerz app token never refreshes with Kick directly")
+            };
+            let helper = async |refresh: &str| {
+                assert_eq!(refresh, "managed-refresh");
+                Ok(crate::oauth::Token {
+                    access: "fresh".into(),
+                    refresh: "rotated".into(),
+                    expires_at: 90,
+                })
+            };
+            assert_eq!(
+                token_with(&engine, &cfg, false, false, direct, helper, || false).await,
+                Ok("fresh".into())
+            );
+            let config = cfg.borrow();
+            let token = &config.kick.broadcaster.as_ref().unwrap().token;
+            assert_eq!(
+                (
+                    token.access_token.as_str(),
+                    token.refresh_token.as_str(),
+                    token.expires_at,
+                    token.managed
+                ),
+                ("fresh", "rotated", 90, true)
+            );
+            // The flag only appears in the saved settings when it is set.
+            let saved = serde_json::to_value(KickToken::default()).unwrap();
+            assert!(saved.get("managed").is_none());
+        });
+    }
+
     #[test]
     fn oauth_selects_the_account_and_keeps_login_errors() {
         crate::engine::tests::run(async {
@@ -2376,15 +2512,15 @@ mod tests {
             let engine = Engine::new(cfg.clone(), |_| {});
             let unused = async |_: &str, _: &[(&str, &str)]| panic!("should not refresh");
             assert_eq!(
-                token_with(&engine, &cfg, true, false, unused, || false).await,
+                token_with(&engine, &cfg, true, false, unused, no_helper, || false).await,
                 Err("Kick bot isn't logged in".into())
             );
             assert_eq!(
-                token_with(&engine, &cfg, true, true, unused, || false).await,
+                token_with(&engine, &cfg, true, true, unused, no_helper, || false).await,
                 Err("No Kick account logged in".into())
             );
             assert_eq!(
-                token_with(&engine, &cfg, true, true, unused, || true).await,
+                token_with(&engine, &cfg, true, true, unused, no_helper, || true).await,
                 Err("System keyring is locked; unlock it to use saved Kick login".into())
             );
             cfg.send_modify(|c| {
@@ -2401,17 +2537,18 @@ mod tests {
                         access_token: "bot".into(),
                         expires_at: u64::MAX,
                         refresh_token: "unused".into(),
+                        managed: false,
                     },
                     ..Default::default()
                 });
             });
             assert_eq!(
-                token_with(&engine, &cfg, true, true, unused, || false).await,
+                token_with(&engine, &cfg, true, true, unused, no_helper, || false).await,
                 Ok("bot".into())
             );
             cfg.send_modify(|c| c.kick.bot.as_mut().unwrap().token.access_token.clear());
             assert_eq!(
-                token_with(&engine, &cfg, true, true, unused, || false).await,
+                token_with(&engine, &cfg, true, true, unused, no_helper, || false).await,
                 Ok("broadcaster".into())
             );
         });
@@ -2431,6 +2568,7 @@ mod tests {
                         access_token: "old".into(),
                         refresh_token: "original".into(),
                         expires_at: 1,
+                        managed: false,
                     },
                     ..Default::default()
                 });
@@ -2454,7 +2592,7 @@ mod tests {
                     })
                 };
                 assert_eq!(
-                    token_with(&engine, &cfg, true, true, exchange, || false).await,
+                    token_with(&engine, &cfg, true, true, exchange, no_helper, || false).await,
                     Ok("refreshed".into())
                 );
                 {
@@ -2473,7 +2611,7 @@ mod tests {
             }
             let exchange = async |_: &str, _: &[(&str, &str)]| Err("token request failed (HTTP 500): detail".into());
             assert_eq!(
-                token_with(&engine, &cfg, false, false, exchange, || false).await,
+                token_with(&engine, &cfg, false, false, exchange, no_helper, || false).await,
                 Err("Kick token request failed (HTTP 500)".into())
             );
             let exchange = async |_: &str, _: &[(&str, &str)]| {
@@ -2485,7 +2623,7 @@ mod tests {
                 })
             };
             assert_eq!(
-                token_with(&engine, &cfg, false, false, exchange, || false).await,
+                token_with(&engine, &cfg, false, false, exchange, no_helper, || false).await,
                 Err("Kick: login changed during token refresh".into())
             );
             let config = cfg.borrow();
@@ -3048,6 +3186,7 @@ mod tests {
                     access_token: "broadcaster_token_123".into(),
                     refresh_token: String::new(),
                     expires_at: 0,
+                    managed: false,
                 },
             }),
             ..Default::default()
@@ -3068,6 +3207,7 @@ mod tests {
                 access_token: "bot_token_456".into(),
                 refresh_token: String::new(),
                 expires_at: 0,
+                managed: false,
             },
         });
         let token_bot2 = cfg.bot.as_ref().map(|b| b.token.access_token.clone());
