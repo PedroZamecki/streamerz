@@ -29,7 +29,7 @@ pub mod prompts;
 pub mod protocol;
 pub mod read;
 #[cfg(windows)]
-mod renderer_job;
+pub(crate) mod renderer_job;
 pub mod requests;
 pub mod requirements;
 pub mod rewards;

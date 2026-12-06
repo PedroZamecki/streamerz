@@ -317,6 +317,42 @@ fn states(e: &Rc<Engine>) -> ([bool; 4], [bool; 4], String) {
     )
 }
 
+/// TikTok connected: the ways it reads the live, and the ones being reconnected.
+fn tiktok_ways(engine: &Rc<Engine>) -> (&'static str, String) {
+    use crate::tiktok::FeedState;
+    let Some(feeds) = engine.tiktok().map(|t| t.feeds()) else {
+        return ("up", tr("conns.connected").to_string());
+    };
+    let names = |want: &dyn Fn(FeedState) -> bool| {
+        feeds
+            .iter()
+            .filter(|(_, state)| want(*state))
+            .map(|(feed, _)| {
+                tr(match feed {
+                    crate::tiktok::feeds::Feed::Native => "accounts.tiktok_feed.native",
+                    crate::tiktok::feeds::Feed::Extension => "accounts.tiktok_feed.extension",
+                    crate::tiktok::feeds::Feed::Browser => "accounts.tiktok_feed.browser",
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let up = names(&|s| s == FeedState::Up);
+    let mending = names(&|s| matches!(s, FeedState::Connecting | FeedState::Retrying));
+    if up.is_empty() {
+        return ("up", tr("conns.connected").to_string());
+    }
+    let text = trf("accounts.tiktok_through", &[("ways", &up)]);
+    if mending.is_empty() {
+        ("up", text)
+    } else {
+        (
+            "up",
+            trf("accounts.tiktok_mending", &[("text", &text), ("ways", &mending)]),
+        )
+    }
+}
+
 // Pictures
 
 /// Pictures looked up this run, by key and when: a lookup that found nothing waits before the next.
@@ -954,7 +990,9 @@ fn accounts(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
         let active = on[i] || standby[i];
         let ready = can_connect(engine, p, &config);
         let unset = !ready && !active;
-        let (health, text) = if on[i] {
+        let (health, text) = if on[i] && p == P::TikTok {
+            tiktok_ways(engine)
+        } else if on[i] {
             ("up", tr("conns.connected").to_string())
         } else if standby[i] {
             match p {
@@ -996,7 +1034,7 @@ fn accounts(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
         if !unset && p != P::TikTok && p.raw_account_name(&config, true).is_none() {
             line.push(button(&format!("{slug}.bot_login"), tr("accounts.add_bot"), "plus"));
         }
-        // The rarely needed settings, behind the gear (TikTok has none).
+        // The rarely needed settings, behind the gear.
         if external_fields(&format!("account_{slug}")).is_some() {
             let mut settings = button("settings", tr("accounts.settings_tooltip"), "settings");
             settings["form"] = format!("account_{slug}").into();
@@ -1566,6 +1604,10 @@ const YOUTUBE_ADVANCED: &[F] = &[
     ("clientId", "accounts.field.google_client_id", Text),
     ("clientSecret", "accounts.field.google_client_secret", Secret),
 ];
+const TIKTOK_ADVANCED: &[F] = &[
+    ("extensionFeed", "accounts.field.tiktok_extension_feed", Bool),
+    ("browserFeed", "accounts.field.tiktok_browser_feed", Bool),
+];
 const KICK_ADVANCED: &[F] = &[
     ("clientId", "accounts.field.client_id", Text),
     ("clientSecret", "accounts.field.client_secret", Secret),
@@ -1581,7 +1623,7 @@ pub fn external_fields(kind: &str) -> Option<&'static [F]> {
         P::Twitch => TWITCH_ADVANCED,
         P::YouTube => YOUTUBE_ADVANCED,
         P::Kick => KICK_ADVANCED,
-        P::TikTok => return None,
+        P::TikTok => TIKTOK_ADVANCED,
     })
 }
 
@@ -1598,7 +1640,10 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
             item["clientId"] = config.kick.client_id.clone().into();
             item["clientSecret"] = config.kick.client_secret.clone().into();
         }
-        P::TikTok => {}
+        P::TikTok => {
+            item["extensionFeed"] = (!config.tiktok.extension_feed_off).into();
+            item["browserFeed"] = config.tiktok.browser_feed.into();
+        }
     }
     item
 }
@@ -1608,7 +1653,7 @@ fn hint(p: P) -> String {
         P::Kick => trf("accounts.kick.help", &[("url", crate::kick::KICK_REDIRECT)]),
         P::YouTube => tr("accounts.youtube.help").into(),
         P::Twitch => tr("accounts.twitch.sub_counter_help").into(),
-        P::TikTok => String::new(),
+        P::TikTok => tr("accounts.tiktok.feeds_help").into(),
     }
 }
 
@@ -1646,6 +1691,7 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             .to_owned()
     };
     let rollover = item.get("subCounterRollover").and_then(Value::as_u64).unwrap_or(0);
+    let on = |key: &str| item.get(key).and_then(Value::as_bool);
     engine.change(|config| match p {
         P::Kick => {
             config.kick.client_id = text("clientId");
@@ -1657,7 +1703,14 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             config.youtube.client_secret = text("clientSecret");
         }
         P::Twitch => config.twitch.sub_counter_rollover = rollover,
-        P::TikTok => {}
+        P::TikTok => {
+            if let Some(on) = on("extensionFeed") {
+                config.tiktok.extension_feed_off = !on;
+            }
+            if let Some(on) = on("browserFeed") {
+                config.tiktok.browser_feed = on;
+            }
+        }
     });
     Some(Ok(json!({"saved": kind})))
 }
@@ -2693,7 +2746,7 @@ mod tests {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         crate::engine::tests::run(async {
             let engine = engine();
-            for kind in ["account_twitch", "account_youtube", "account_kick"] {
+            for kind in ["account_twitch", "account_youtube", "account_kick", "account_tiktok"] {
                 let form = external_form(&engine, kind).unwrap().unwrap();
                 assert_eq!(form["json"], false, "no Edit JSON for a few plain fields");
                 let fields = form["fields"].as_array().unwrap();
@@ -2703,8 +2756,19 @@ mod tests {
                     .all(|field| field["key"] != "autoConnect"
                         && !field["label"].as_str().unwrap().starts_with("accounts.")));
             }
-            // TikTok has nothing rare to set: no gear on its card.
-            assert!(external_form(&engine, "account_tiktok").is_none());
+            // TikTok's are the extra ways to read a live: through the extension on, the hidden browser off.
+            let tiktok = external_form(&engine, "account_tiktok").unwrap().unwrap();
+            assert_eq!(tiktok["fields"][0]["value"], true);
+            assert_eq!(tiktok["fields"][1]["value"], false);
+            save_external(
+                &engine,
+                "account_tiktok",
+                json!({"extensionFeed": false, "browserFeed": true})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            assert!(engine.config().tiktok.extension_feed_off && engine.config().tiktok.browser_feed);
             assert!(external_form(&engine, "account_orkut").is_none());
             engine.change(|config| config.kick.channel = "example".into());
             let model = read(&engine, "accounts").unwrap();
@@ -2718,7 +2782,7 @@ mod tests {
                         .is_some_and(|buttons| buttons.iter().any(|button| button["icon_only"] == true))
                 })
                 .count();
-            assert_eq!(gears, 3);
+            assert_eq!(gears, 4);
             // Autostart is on by default, and its switch turns it off.
             let autostart = rows(&model)
                 .into_iter()

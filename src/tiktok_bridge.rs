@@ -23,7 +23,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.4.2";
+pub const EXTENSION_VERSION: &str = "1.5.0";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -587,6 +587,11 @@ pub fn status(e: &Engine) -> Value {
         "version": b.version(),
         "latestVersion": EXTENSION_VERSION,
         "outdated": b.is_outdated(),
+        "relays": b.relays(),
+        // The ways the live is read, while it is: native, extension, browser.
+        "feeds": e.tiktok().map(|t| t.feeds().iter().map(|(feed, state)| json!({
+            "feed": feed.id(), "state": state.id()
+        })).collect::<Vec<_>>()).unwrap_or_default(),
         "refused": b.refused(),
         "refusalKind": *b.refusal_kind.borrow(),
         "folder": folder().display().to_string(),
@@ -645,6 +650,16 @@ pub struct Bridge {
     refusal_kind: RefCell<Option<&'static str>>,
     warming: std::cell::Cell<bool>,
     refresh_pending: std::cell::Cell<bool>,
+    /// The extension can relay a live's WebSocket (it said "relay" in its hello).
+    relays: std::cell::Cell<bool>,
+    /// Where the relayed socket's frames go, while one is open.
+    relay: RefCell<Option<mpsc::UnboundedSender<Relayed>>>,
+}
+
+/// What the extension's relayed WebSocket says.
+pub enum Relayed {
+    Frame(Vec<u8>),
+    Closed(String),
 }
 
 impl Bridge {
@@ -734,6 +749,92 @@ impl Bridge {
         *self.user.borrow_mut() = user.into();
     }
 
+    /// Whether the connected extension can relay a live's WebSocket (1.5.0 and newer).
+    pub fn relays(&self) -> bool {
+        self.is_connected() && self.relays.get()
+    }
+
+    /// Opens `url` (a live's WebSocket) in the extension's TikTok frame. Its frames come on the
+    /// receiver until it closes, the extension goes, or another relay replaces it.
+    pub async fn relay_open(&self, url: &str) -> Result<mpsc::UnboundedReceiver<Relayed>, String> {
+        if !self.relays() {
+            return Err(NOT_CONNECTED.into());
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.relay.borrow_mut() = Some(tx);
+        // The frame gives the socket 20 seconds to open.
+        let opened = tokio::time::timeout(
+            Duration::from_secs(25),
+            self.call_with(json!({"op": "relay_open", "url": url}), true),
+        )
+        .await
+        .unwrap_or_else(|_| Err("the extension's TikTok frame didn't answer".into()));
+        if let Err(err) = opened {
+            self.relay.borrow_mut().take();
+            return Err(err);
+        }
+        Ok(rx)
+    }
+
+    /// Sends `bytes` on the relayed socket (a heartbeat, an ack). No answer is awaited: a socket that
+    /// stopped working shows in what it no longer receives.
+    pub fn relay_send(&self, bytes: &[u8]) {
+        use base64::Engine as _;
+        if let Some(link) = self.link.borrow().as_ref() {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let _ = link.tx.send(json!({"op": "relay_send", "data": data}).to_string());
+        }
+    }
+
+    pub fn relay_close(&self) {
+        self.relay.borrow_mut().take();
+        if let Some(link) = self.link.borrow().as_ref() {
+            let _ = link.tx.send(json!({"op": "relay_close"}).to_string());
+        }
+    }
+
+    /// The extension's frame missed what the other ways got, more than once: it starts over with a new
+    /// TikTok frame (and a new relay).
+    pub fn relay_reset(&self) {
+        self.relay.borrow_mut().take();
+        if let Some(link) = self.link.borrow().as_ref() {
+            let _ = link.tx.send(json!({"op": "relay_close", "reset": true}).to_string());
+        }
+    }
+
+    /// Ends the extension's connection: it connects again by itself within seconds, with everything
+    /// started over (for an extension whose reads keep falling behind).
+    pub fn restart(&self) {
+        if self.is_connected() {
+            self.disconnect();
+            crate::say("TikTok: the browser extension disconnected".into());
+        }
+    }
+
+    /// A pushed relay message from the extension (no request ID). False when it isn't one.
+    fn relayed(&self, v: &Value) -> bool {
+        use base64::Engine as _;
+        let message = match v["op"].as_str() {
+            Some("relay_frame") => {
+                match base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap_or("")) {
+                    Ok(bytes) => Relayed::Frame(bytes),
+                    Err(_) => return true,
+                }
+            }
+            Some("relay_closed") => {
+                let why = v["reason"].as_str().filter(|r| !r.is_empty()).unwrap_or("closed");
+                Relayed::Closed(format!("the extension's connection {why}"))
+            }
+            _ => return false,
+        };
+        let closed = matches!(message, Relayed::Closed(_));
+        let mut relay = self.relay.borrow_mut();
+        if relay.as_ref().is_some_and(|tx| tx.send(message).is_err()) || closed {
+            relay.take();
+        }
+        true
+    }
+
     /// Browser cookies stay in memory and are requested only when the reader connects.
     pub async fn session(&self) -> String {
         if !self.is_connected() {
@@ -764,12 +865,22 @@ impl Bridge {
         self.login_required.set(false);
         self.warming.set(false);
         self.refresh_pending.set(false);
+        self.relays.set(false);
+        if let Some(relay) = self.relay.borrow_mut().take() {
+            let _ = relay.send(Relayed::Closed("the extension disconnected".into()));
+        }
         self.error.borrow_mut().clear();
         crate::host::changed();
     }
 
     /// One request to the extension; its answer, or its error.
-    async fn call(&self, mut msg: Value) -> Result<Value, String> {
+    async fn call(&self, msg: Value) -> Result<Value, String> {
+        self.call_with(msg, false).await
+    }
+
+    /// `quiet`: a failure says nothing about the account or signing (a relay that didn't open), so it
+    /// leaves the extension's state alone.
+    async fn call_with(&self, mut msg: Value, quiet: bool) -> Result<Value, String> {
         let (rx, id, serial) = {
             let mut link = self.link.borrow_mut();
             let l = link.as_mut().ok_or(NOT_CONNECTED)?;
@@ -793,7 +904,7 @@ impl Bridge {
             Ok(Ok(v)) => v,
             Ok(Err(_)) => return Err(NOT_CONNECTED.into()),
             Err(_) => {
-                if self.serial.get() == serial {
+                if self.serial.get() == serial && !quiet {
                     if let Some(l) = self.link.borrow_mut().as_mut().filter(|l| l.serial == serial) {
                         l.pending.retain(|_, tx| !tx.is_closed());
                     }
@@ -805,7 +916,7 @@ impl Bridge {
         };
         match v.get("error").and_then(Value::as_str) {
             Some(err) => {
-                if self.serial.get() == serial {
+                if self.serial.get() == serial && !quiet {
                     self.ready.set(false);
                     self.login_required
                         .set(v["code"] == "login_required" || err.starts_with("Log in to TikTok"));
@@ -1228,6 +1339,11 @@ where
     b.disconnect();
     let ver = hello["version"].as_str().unwrap_or("").to_string();
     *b.version.borrow_mut() = ver;
+    b.relays.set(
+        hello["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f == "relay")),
+    );
     *b.link.borrow_mut() = Some(Link {
         tx,
         pending: HashMap::new(),
@@ -1265,6 +1381,7 @@ where
                     }
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                     if v["op"] == "session_changed" { warm(&e, serial); continue; }
+                    if b.relayed(&v) { continue; }
                     let Some(id) = v["id"].as_u64() else { continue };
                     let waiting = b
                         .link
@@ -1325,6 +1442,32 @@ mod tests {
         assert_ne!(bridge.refused(), "an unrelated connection failed");
         assert!(super::older("1.3.0", super::EXTENSION_VERSION));
         assert!(!super::older(super::EXTENSION_VERSION, super::EXTENSION_VERSION));
+    }
+
+    #[test]
+    fn a_relayed_live_passes_its_frames_and_ends_with_the_extension() {
+        let bridge = super::Bridge::default();
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        *bridge.link.borrow_mut() = Some(super::Link {
+            tx,
+            pending: Default::default(),
+            next: 0,
+            serial: 1,
+        });
+        bridge.relays.set(true);
+        let (sink, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        *bridge.relay.borrow_mut() = Some(sink);
+        assert!(bridge.relayed(&serde_json::json!({"op": "relay_frame", "data": "AP8K"})));
+        assert!(matches!(frames.try_recv(), Ok(super::Relayed::Frame(b)) if b == [0, 255, 10]));
+        assert!(!bridge.relayed(&serde_json::json!({"id": 4})), "answers aren't pushes");
+        // Heartbeats and acks go out with no answer awaited.
+        bridge.relay_send(&[1, 2]);
+        let sent: serde_json::Value = serde_json::from_str(&wire.try_recv().unwrap()).unwrap();
+        assert_eq!(sent, serde_json::json!({"op": "relay_send", "data": "AQI="}));
+        // The extension going ends the relay.
+        bridge.disconnect();
+        assert!(matches!(frames.try_recv(), Ok(super::Relayed::Closed(_))));
+        assert!(!bridge.relays());
     }
 
     #[test]

@@ -46,8 +46,43 @@
   const signed = () => !!(window.byted_acrawler || window.secsdk)
     || performance.getEntriesByType("resource").some(e => /[?&]X-(Bogus|Gnarly)=/.test(e.name))
     || !/\[native code\]/.test(Function.prototype.toString.call(window.fetch));
+  // A live's WebSocket, opened here for Streamerz: its frames go back as they come (base64), and
+  // Streamerz sends its heartbeats and acks on it. One at a time.
+  let relay = null;
+  const base64 = buffer => {
+    const bytes = new Uint8Array(buffer);
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(text);
+  };
+  function closeRelay() {
+    const old = relay;
+    relay = null;
+    if (old) { old.onclose = old.onmessage = old.onerror = null; try { old.close(); } catch {} }
+  }
+  function openRelay(url) {
+    const u = new URL(url);
+    if (u.protocol !== "wss:" || !/(^|\.)tiktok\.com$/.test(u.hostname)) throw new Error("unsupported TikTok address");
+    closeRelay();
+    const socket = new WebSocket(url);
+    socket.binaryType = "arraybuffer";
+    relay = socket;
+    socket.onmessage = e => { if (relay === socket && e.data instanceof ArrayBuffer) send({ push: { op: "relay_frame", data: base64(e.data) } }); };
+    socket.onclose = e => { if (relay === socket) { relay = null; send({ push: { op: "relay_closed", reason: "closed (" + e.code + ")" } }); } };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { if (relay === socket) closeRelay(); reject(new Error("TikTok's live didn't answer")); }, 20000);
+      socket.onopen = () => { clearTimeout(timer); resolve({ ok: true }); };
+      socket.onerror = () => { clearTimeout(timer); if (relay === socket) { closeRelay(); reject(new Error("TikTok refused the live's connection")); } };
+    });
+  }
   async function request(m) {
     if (!m || typeof m !== "object") throw new Error("invalid request");
+    if (m.op === "relay_open") return openRelay(m.url);
+    if (m.op === "relay_send") {
+      if (relay?.readyState === WebSocket.OPEN) relay.send(Uint8Array.from(atob(m.data || ""), c => c.charCodeAt(0)));
+      return {};
+    }
+    if (m.op === "relay_close") { closeRelay(); return {}; }
     if (m.op === "page") {
       const params = common();
       if (!params) throw new Error("TikTok hasn't finished loading. Try again.");

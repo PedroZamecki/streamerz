@@ -56,9 +56,26 @@ pub fn on_host(cmd: Command) -> Command {
     }
 }
 
+/// `on_host`, for a program that must not outlive Streamerz: in Flatpak the host program ends when
+/// Streamerz leaves (`--watch-bus`).
+pub fn on_host_tied(cmd: Command) -> Command {
+    if flatpak() {
+        through_spawn_tied(&cmd, true)
+    } else {
+        cmd
+    }
+}
+
 fn through_spawn(cmd: &Command) -> Command {
+    through_spawn_tied(cmd, false)
+}
+
+fn through_spawn_tied(cmd: &Command, tied: bool) -> Command {
     let mut host = Command::new("flatpak-spawn");
     host.arg("--host");
+    if tied {
+        host.arg("--watch-bus");
+    }
     if let Some(dir) = cmd.get_current_dir() {
         let mut arg = OsString::from("--directory=");
         arg.push(dir);
@@ -146,5 +163,16 @@ mod tests {
         assert!(args.contains(&"--env=K=v".to_owned()), "{args:?}");
         assert!(args.contains(&"--unset-env=LD_PRELOAD".to_owned()), "{args:?}");
         assert_eq!(args[args.len() - 3..], ["/usr/bin/chromium", "--a", "b c"]);
+        assert!(
+            !args.contains(&"--watch-bus".to_owned()),
+            "opened programs may outlive Streamerz"
+        );
+    }
+
+    #[test]
+    fn a_tied_host_command_ends_with_streamerz() {
+        let host = through_spawn_tied(&Command::new("/usr/bin/chromium"), true);
+        let args: Vec<_> = host.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..2], ["--host", "--watch-bus"]);
     }
 }

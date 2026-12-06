@@ -9,6 +9,25 @@ let creating = null;
 let generation = 0;
 let connecting = false;
 let pingTimer = null;
+// A lost connection is tried again soon, a little later each time (the minute alarm stays as the
+// backstop for when the browser had put this worker to sleep).
+const RETRY = [1000, 2000, 5000, 10000, 30000];
+let retries = 0;
+let retryTimer = null;
+function retrySoon() {
+  if (retryTimer != null) return;
+  const wait = RETRY[Math.min(retries++, RETRY.length - 1)];
+  retryTimer = setTimeout(() => { retryTimer = null; connect(); }, wait);
+}
+// A live's WebSocket the TikTok frame keeps open for Streamerz: the hidden context stays while it is.
+let relaying = false;
+function push(message) {
+  if (ws?.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify(message)); } catch {} }
+  if (message.op === "relay_closed") {
+    relaying = false;
+    if (!running && hasContext) touch();
+  }
+}
 
 function stopPing() {
   if (pingTimer != null) { clearInterval(pingTimer); pingTimer = null; }
@@ -48,12 +67,14 @@ function setupFirefoxListener() {
   window.addEventListener("message", e => {
     if (e.source !== ffFrame?.contentWindow || e.origin !== ORIGIN || e.data?.streamerz !== true) return;
     if (e.data.ready) { ffReadyResolve?.({ error: e.data.error, code: e.data.code }); return; }
+    if (e.data.push) { push(e.data.push); return; }
     const p = ffPending.get(e.data.id);
     if (p) { clearTimeout(p.timer); ffPending.delete(e.data.id); p.resolve(e.data.result); }
   });
 }
 
 async function closeContext() {
+  if (relaying) push({ op: "relay_closed", reason: "closed with the TikTok frame" });
   awake();
   if (creating) await creating.catch(() => {});
   hasContext = false;
@@ -143,17 +164,29 @@ async function handle(m) {
     const cookies = await ext.cookies.getAll({ url: "https://www.tiktok.com/" });
     return { cookie: cookies.filter(c => keep.has(c.name)).map(c => c.name + "=" + c.value).join("; ") };
   }
-  if (!["page", "fetch", "search"].includes(m.op)) throw new Error("unknown request " + m.op);
+  if (m.op === "relay_close") {
+    relaying = false;
+    if (m.reset) { await closeContext(); return {}; }
+    if (hasContext) await (hasOffscreen ? askOffscreen(m, epoch) : askFrame(m)).catch(() => {});
+    if (!running && hasContext) touch();
+    return {};
+  }
+  if (m.op === "relay_send") {
+    if (relaying && hasContext) await (hasOffscreen ? askOffscreen(m, epoch) : askFrame(m)).catch(() => {});
+    return {};
+  }
+  if (!["page", "fetch", "search", "relay_open"].includes(m.op)) throw new Error("unknown request " + m.op);
   running++;
   awake();
   try {
     await context();
     if (epoch !== generation) throw new Error("Streamerz closed");
     const result = await (hasOffscreen ? askOffscreen(m, epoch) : askFrame(m));
-    if (result?.error) await closeContext();
+    if (result?.error && m.op !== "relay_open") await closeContext();
+    if (m.op === "relay_open" && result?.ok) relaying = true;
     return result;
   } finally {
-    if (!--running && hasContext) touch();
+    if (!--running && hasContext && !relaying) touch();
   }
 }
 
@@ -272,20 +305,36 @@ async function connect() {
       }
     }, 20000);
     socket.send(JSON.stringify({ op: "hello", token: s.token, protocol: PROTOCOL,
-      version: ext.runtime.getManifest().version }));
+      version: ext.runtime.getManifest().version, features: ["relay"] }));
   };
   socket.onmessage = async e => {
     let m;
     try { m = JSON.parse(e.data); } catch { return; }
-    if (!m || typeof m !== "object" || m.id == null) return;
-    if (!paired) { paired = true; closeSetupTabs().catch(() => {}); }
+    if (!m || typeof m !== "object") return;
+    // Heartbeats and acks for the relayed live: nothing to answer.
+    if (m.id == null) {
+      if (m.op === "relay_send" || m.op === "relay_close") handle(m).catch(() => {});
+      return;
+    }
+    if (!paired) { paired = true; retries = 0; closeSetupTabs().catch(() => {}); }
     let reply;
     try { reply = await handle(m); } catch (err) { reply = { error: String(err.message || err), code: err.code }; }
     if (ws === socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id: m.id, ...reply }));
   };
   socket.onerror = () => {};
-  socket.onclose = () => { if (ws === socket) { stopPing(); generation++; ws = null; closeContext().catch(() => {}); } };
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    stopPing(); generation++; ws = null; relaying = false;
+    closeContext().catch(() => {});
+    retrySoon();
+  };
 }
+
+// The relayed live's frames, from the offscreen document (Chromium).
+ext.runtime.onMessage?.addListener((m, sender) => {
+  if (sender.id !== ext.runtime.id || m?.target !== "bridge" || !m.push) return;
+  push(m.push);
+});
 
 // Session changes invalidate identity and signing state, without polling for a login.
 let resetting = null;

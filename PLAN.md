@@ -7,6 +7,9 @@
 - [x] Stream page off air: Kick, YouTube and TikTok show the last live's title (YouTube's next scheduled
   one first), read with no login. TikTok keeps a title set off air for the next live and sets it through
   the extension when the live starts; a Kick change off air shows as the next live's.
+- [x] TikTok reads a live up to three ways at once (its own connection, the extension's and, when turned
+  on, a hidden Chromium's), each message once; a way that keeps missing what the others got is
+  reconnected, the extension harder each time, and the extension reconnects to Streamerz within seconds.
 
 ## Version 1.10.2: bug fixes
 

@@ -17,6 +17,7 @@ needed for incoming chat updates.
 | Pause and resume | Keep chat connected, show a notice and update isPaused. |
 | Background operation | One offscreen browser context; no helper tab. Recreate discarded read contexts. Never automatically replay a chat send. |
 | Recovery | Reopening account setup after a failed request rechecks identity and signing state once. |
+| Reading ways | Streamerz's own connection, the extension's (on when it is connected) and, when turned on, a hidden Chromium's. Each message fires once; a way that keeps missing what the others got is reconnected. See "Reading a live more than one way". |
 
 Messages over 150 characters, including an @mention, are rejected before sending. The composer retains
 the draft. It never posts a silently shortened message. Automation uses the same validation.
@@ -84,6 +85,43 @@ Chromium profile on DISPLAY=:99 and checks browser reuse, cold start with a stal
 persistence, pairing, automatic login and narrow/wide screenshots. No chat messages are sent.
 The 2026-11-05 check reached the login prompt with an empty profile; it did not enter credentials or
 verify Windows browser behavior. Live Twitch + OBS resource profiling remains required before release.
+
+## Reading a live more than one way
+
+A live is read on up to three connections at once, each opened to the same room:
+
+| Way | What it is | Default |
+| --- | --- | --- |
+| Direct | Streamerz's own WebSocket, with the browser's device cookie when the extension gave one. | Always |
+| Extension | The extension's TikTok frame opens the live's WebSocket and passes its frames to Streamerz (`relay_open`, `relay_frame`, `relay_send`, `relay_close`; extension 1.5.0 says `"relay"` in its hello). The frame stays open while it relays. | On when the extension is connected |
+| Hidden Chromium | A Chromium browser found on this computer, started headless with its own profile. It loads `tiktok.com/robots.txt` and opens the live's WebSocket from there: TikTok's live page hides the chat from a hidden browser, so it is never loaded. About 200 MB and 1% CPU while live. | Off |
+
+The switches are in Accounts > TikTok > settings (`tiktok.extensionFeedOff`, `tiktok.browserFeed`).
+Streamerz sends the heartbeats and acks on every way and decodes every frame itself.
+
+Every connection to a room gets the same message with the same ID, so a message fires once, from
+whichever way got it first, and the IDs say which way got what. Every 10 seconds (the heartbeat) the
+messages older than 15 seconds are judged: a way that was up before one arrived, and lacks it while
+every other way that was up has it, missed it. Five misses in a row, with no message it shared with
+another way in between, and it is reconnected. A way alone is never judged, and the few comments
+TikTok hides from a logged-in viewer don't add up to five.
+
+- Direct and hidden Chromium: reconnected at once. A way that ends by itself is tried again after
+  2, 5, 15, 30 and then 60 seconds.
+- Extension: first its socket is opened again, then its TikTok frame starts over, then its connection to
+  Streamerz is closed so it reconnects with everything new. A socket that fails to open counts the
+  same. The extension itself tries a lost connection to Streamerz again after 1, 2, 5, 10 and then 30
+  seconds, besides its minute alarm.
+- A way that sends nothing for a minute is reconnected (TikTok sends the viewer count every few
+  seconds).
+
+The first way's first seconds bring the room's recent comments: they are shown, not run. A way that
+joins later gets them too, and they are dropped. Accounts shows the ways ("Connected through: direct,
+extension") and the ones being reconnected; `tiktok_bridge` status lists them under `feeds`.
+
+The hidden Chromium ends with Streamerz, also when Streamerz is killed (a parent-death signal on Linux,
+`flatpak-spawn --watch-bus` in Flatpak, a job object on Windows). On Linux the profile folders a
+killed Streamerz left are removed the next time one starts.
 
 ## Extension installation and connection
 

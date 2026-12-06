@@ -9,7 +9,8 @@ function worker() {
   const chrome = {
     runtime: { id: "lhijoeeghjcohapolkfkacipklhbnecc", getContexts: async () => state.contexts,
       getManifest: () => ({ version: "1.1.0" }), sendMessage: async m => { state.messages.push(m); return state.reply(m); },
-      getURL: path => "chrome-extension://lhijoeeghjcohapolkfkacipklhbnecc/" + path, onStartup: { addListener() {} }, onInstalled: { addListener() {} } },
+      getURL: path => "chrome-extension://lhijoeeghjcohapolkfkacipklhbnecc/" + path, onStartup: { addListener() {} }, onInstalled: { addListener() {} },
+      onMessage: { addListener(f) { state.onMessage = f; } } },
     offscreen: { createDocument: async () => { state.creates++; state.contexts = [{}]; },
       closeDocument: async () => { state.closes++; state.contexts = []; } },
     declarativeNetRequest: { updateSessionRules: async r => { state.rules.push(r); } },
@@ -205,6 +206,90 @@ test("explicit pairing overrides stale unpacked settings without losing bundled 
   assert.equal((await vm.runInContext("settings()", context)).token, "old");
 });
 
+
+async function opened(state, context) {
+  await new Promise(resolve => setImmediate(resolve));
+  state.settings = { url: "ws://127.0.0.1:8090/streamerz/tiktok", token: "t" };
+  await vm.runInContext("connect()", context);
+  const socket = state.sockets.at(-1);
+  socket.onopen();
+  return socket;
+}
+
+test("the hello says the extension can relay a live's socket", async () => {
+  const { state, context } = worker();
+  const socket = await opened(state, context);
+  assert.deepEqual(JSON.parse(socket.sent[0]).features, ["relay"]);
+});
+
+test("a relayed live keeps the hidden context, and its frames go to Streamerz", async () => {
+  const { state, context } = worker();
+  const socket = await opened(state, context);
+  state.reply = m => m.request.op === "relay_open" ? { ok: true } : {};
+  await socket.onmessage({ data: JSON.stringify({ id: 1, op: "relay_open", url: "wss://webcast-ws.tiktok.com/x" }) });
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)), { id: 1, ok: true });
+  assert.equal([...state.timers.values()].some(t => t.ms === 90000), false, "no idle expiry while relaying");
+  // The frame's pushes reach Streamerz; another extension's don't.
+  state.onMessage({ target: "bridge", push: { op: "relay_frame", data: "AA==" } }, { id: "someone-else" });
+  state.onMessage({ target: "bridge", push: { op: "relay_frame", data: "AA==" } }, { id: chromeId(context) });
+  assert.deepEqual(socket.sent.filter(m => m.includes("relay_frame")).map(JSON.parse), [{ op: "relay_frame", data: "AA==" }]);
+  // Heartbeats go to the frame without an answer.
+  const before = socket.sent.length;
+  await socket.onmessage({ data: JSON.stringify({ op: "relay_send", data: "AQ==" }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.messages.at(-1).request.op, "relay_send");
+  assert.equal(socket.sent.length, before);
+  // Closed: the context expires as usual again.
+  await socket.onmessage({ data: JSON.stringify({ op: "relay_close" }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...state.timers.values()].map(t => t.ms).filter(ms => ms === 90000), [90000]);
+});
+
+test("a reset from Streamerz closes the TikTok frame, so the next relay gets a new one", async () => {
+  const { state, context } = worker();
+  const socket = await opened(state, context);
+  state.reply = () => ({ ok: true });
+  await socket.onmessage({ data: JSON.stringify({ id: 1, op: "relay_open", url: "wss://webcast-ws.tiktok.com/x" }) });
+  await socket.onmessage({ data: JSON.stringify({ op: "relay_close", reset: true }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.contexts.length, 0);
+  await socket.onmessage({ data: JSON.stringify({ id: 2, op: "relay_open", url: "wss://webcast-ws.tiktok.com/x" }) });
+  assert.equal(state.creates, 2);
+});
+
+test("a TikTok frame closed under a relay tells Streamerz it ended", async () => {
+  const { state, context } = worker();
+  const socket = await opened(state, context);
+  state.reply = () => ({ ok: true });
+  await socket.onmessage({ data: JSON.stringify({ id: 1, op: "relay_open", url: "wss://webcast-ws.tiktok.com/x" }) });
+  await vm.runInContext("closeContext()", context);
+  assert.ok(socket.sent.some(m => JSON.parse(m).op === "relay_closed"));
+});
+
+test("a lost connection to Streamerz is tried again within seconds, a little later each time", async () => {
+  const { state, context } = worker();
+  await opened(state, context);
+  const waits = [];
+  for (let i = 0; i < 6; i++) {
+    state.sockets.at(-1).onclose();
+    const [id, timer] = [...state.timers].find(([, t]) => t.ms < 90000);
+    waits.push(timer.ms);
+    state.timers.delete(id);
+    timer.callback();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(waits, [1000, 2000, 5000, 10000, 30000, 30000]);
+  // Once Streamerz answers, the next loss is retried quickly again.
+  const socket = state.sockets.at(-1);
+  socket.onopen();
+  await socket.onmessage({ data: JSON.stringify({ id: 1, op: "session" }) });
+  socket.onclose();
+  assert.ok([...state.timers.values()].some(t => t.ms === 1000));
+});
+
+function chromeId(context) {
+  return context.chrome.runtime.id;
+}
 
 test("activity replaces the idle timer and expiry releases the hidden context", async () => {
   const { state, call } = worker();
@@ -460,4 +545,38 @@ test("frame.js survives malformed rehydration JSON on search and rejects non-ext
   const reply = messages.find(m => m.m.id === 2);
   assert.equal(reply.m.result.status, 200);
   assert.match(fetched[0], /keyword=creator/);
+});
+
+test("frame.js relays only a TikTok socket, and passes its frames and its end to the extension", async () => {
+  const messages = [], listeners = [], sockets = [];
+  const parent = { postMessage(m) { messages.push(m); } };
+  class Socket {
+    static OPEN = 1;
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(d); }
+    close() { this.closed = true; }
+  }
+  const windowObj = { parent, byted_acrawler: {}, addEventListener(type, fn) { if (type === "message") listeners.push(fn); }, fetch() {} };
+  vm.runInNewContext(readFileSync(new URL("../assets/tiktok-extension/frame.js", import.meta.url), "utf8"), {
+    window: windowObj, parent, WebSocket: Socket, ArrayBuffer, Uint8Array, String, btoa, atob,
+    location: { pathname: "/live/history/center", hash: "", search: "" }, document: { referrer: "", cookie: "" },
+    sessionStorage: { getItem: () => null, setItem() {} }, history: { state: null, replaceState() {} }, URL, URLSearchParams,
+    performance: { setResourceTimingBufferSize() {}, getEntriesByType: () => [] },
+    setTimeout() { return 0; }, clearTimeout() {}, Function,
+  });
+  const ask = (id, request) => listeners[0]({ source: parent, origin: "chrome-extension://lhijoeeghjcohapolkfkacipklhbnecc", data: { streamerz: true, id, request } });
+  await ask(1, { op: "relay_open", url: "wss://evil.example/ws" });
+  assert.match(messages.find(m => m.id === 1).result.error, /unsupported/);
+  assert.equal(sockets.length, 0);
+
+  const opening = ask(2, { op: "relay_open", url: "wss://webcast-ws.tiktok.com/webcast/im/ws_proxy/?room_id=1" });
+  sockets[0].onopen();
+  await opening;
+  assert.deepEqual(JSON.parse(JSON.stringify(messages.find(m => m.id === 2).result)), { ok: true });
+  sockets[0].onmessage({ data: new Uint8Array([0, 255, 10]).buffer });
+  assert.deepEqual(JSON.parse(JSON.stringify(messages.at(-1).push)), { op: "relay_frame", data: "AP8K" });
+  await ask(3, { op: "relay_send", data: "AQI=" });
+  assert.deepEqual([...sockets[0].sent[0]], [1, 2]);
+  sockets[0].onclose({ code: 1006 });
+  assert.equal(messages.at(-1).push.op, "relay_closed");
 });

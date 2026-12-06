@@ -186,10 +186,27 @@ pub fn enter_room(room: u64) -> Vec<u8> {
 const MAX_DECOMPRESSED: usize = 16 << 20;
 
 /// One binary frame from TikTok: its events, and the ack to send back when it asks for one.
+#[cfg(test)]
 pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
+    let f = read_frame(data);
+    (f.events.into_iter().map(|(_, name, v)| (name, v)).collect(), f.ack)
+}
+
+/// What one frame holds: its events with the ID TikTok gave each message (0 when it gave none), the
+/// IDs of every message in it (also those Streamerz doesn't read), and the ack it asks for. Every
+/// connection to a room gets the same message with the same ID, so the IDs say which connections
+/// got what.
+#[derive(Default)]
+pub struct Frame {
+    pub events: Vec<(u64, &'static str, Value)>,
+    pub ids: Vec<u64>,
+    pub ack: Option<Vec<u8>>,
+}
+
+pub fn read_frame(data: &[u8]) -> Frame {
     let f = Msg(data);
     if f.str(7) != "msg" {
-        return (Vec::new(), None);
+        return Frame::default();
     }
     let raw = f.bytes(8);
     let mut unzipped = Vec::new();
@@ -201,7 +218,7 @@ pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
             .is_err()
             || unzipped.len() > MAX_DECOMPRESSED
         {
-            return (Vec::new(), None);
+            return Frame::default();
         }
         &unzipped[..]
     } else {
@@ -209,13 +226,18 @@ pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
     };
     let mut need_ack = false;
     let mut internal_ext: &[u8] = &[];
-    let mut events = Vec::new();
+    let mut out = Frame::default();
     for (k, v) in Msg(payload).fields() {
         match (k, v) {
             (1, V::B(m)) => {
                 let m = Msg(m);
-                if let Some(ev) = event(&m.str(1), m.msg(2)) {
-                    events.push(ev);
+                // Every message's common part (field 1) has its ID in field 2.
+                let id = m.msg(2).msg(1).int(2);
+                if id != 0 {
+                    out.ids.push(id);
+                }
+                if let Some((name, data)) = event(&m.str(1), m.msg(2)) {
+                    out.events.push((id, name, data));
                 }
             }
             (5, V::B(ext)) if internal_ext.is_empty() => internal_ext = ext,
@@ -223,8 +245,8 @@ pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
             _ => {}
         }
     }
-    let ack = (need_ack && !internal_ext.is_empty()).then(|| frame(f.int(2), "ack", internal_ext));
-    (events, ack)
+    out.ack = (need_ack && !internal_ext.is_empty()).then(|| frame(f.int(2), "ack", internal_ext));
+    out
 }
 
 fn with(mut a: Value, b: Value) -> Value {
@@ -829,6 +851,32 @@ pub fn ws_url(room: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_message_in_a_frame_gives_its_id_also_those_not_read() {
+        let message = |kind: &str, id: u64, body: &[u8]| {
+            let mut common = Vec::new();
+            put_int(&mut common, 2, id);
+            let mut payload = Vec::new();
+            put_bytes(&mut payload, 1, &common);
+            payload.extend_from_slice(body);
+            let mut m = Vec::new();
+            put_bytes(&mut m, 1, kind.as_bytes());
+            put_bytes(&mut m, 2, &payload);
+            m
+        };
+        let mut chat = Vec::new();
+        put_bytes(&mut chat, 3, b"hi");
+        let mut r = Vec::new();
+        put_bytes(&mut r, 1, &message("WebcastChatMessage", 11, &chat));
+        put_bytes(&mut r, 1, &message("WebcastLinkMicLayoutStateMessage", 12, b""));
+        put_bytes(&mut r, 1, &message("WebcastChatMessage", 0, &chat));
+        let f = read_frame(&frame(0, "msg", &r));
+        assert_eq!(f.ids, [11, 12], "a message without an ID can't be matched");
+        let ids: Vec<u64> = f.events.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, [11, 0]);
+        assert_eq!(f.events[0].2["comment"], "hi");
+    }
 
     #[test]
     fn an_ended_room_still_says_its_title_and_start() {
