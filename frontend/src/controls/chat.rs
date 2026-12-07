@@ -456,7 +456,9 @@ impl ChatView {
     }
 
     /// Fill each pane with the lines it shows, keeping its scroll: lines that came are appended, the
-    /// ones that left the front are dropped, and anything else starts the pane over.
+    /// ones that left the front are dropped, a line removed or added in between changes that place
+    /// only, and lines changed in place (a deletion struck through, a tag) are measured again. Only a
+    /// pane with nothing in common with before starts over at the newest line.
     fn sync_panes(&mut self, replaced: bool, cx: &mut Context<Self>) {
         let lines = &self.lines;
         for pane in &mut self.panes {
@@ -469,11 +471,10 @@ impl ChatView {
             let old = std::mem::replace(&mut pane.seqs, seqs);
             pane.at = at;
             let seqs = &pane.seqs;
-            if replaced {
-                pane.scroller.update(cx, |scroller, cx| scroller.reset(seqs.len(), cx));
-                continue;
-            }
             if old == *seqs {
+                if replaced {
+                    pane.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+                }
                 continue;
             }
             let dropped = old
@@ -490,8 +491,19 @@ impl ChatView {
                 if added > 0 {
                     pane.scroller.update(cx, |scroller, cx| scroller.append(added, cx));
                 }
+            } else if let Some((range, count)) = change(rest, seqs) {
+                pane.scroller.update(cx, |scroller, cx| {
+                    if dropped > 0 {
+                        scroller.splice(0..dropped, 0, cx);
+                    }
+                    scroller.splice(range, count, cx);
+                });
             } else {
                 pane.scroller.update(cx, |scroller, cx| scroller.reset(seqs.len(), cx));
+                continue;
+            }
+            if replaced {
+                pane.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             }
         }
     }
@@ -3528,10 +3540,34 @@ impl Render for ChatView {
     }
 }
 
+/// The one change that turns the rows `old` into `new`: the old rows replaced and how many come
+/// instead. None when they have no row in common at either end (the pane starts over).
+fn change(old: &[u64], new: &[u64]) -> Option<(std::ops::Range<usize>, usize)> {
+    let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let end = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (start + end > 0).then(|| (start..old.len() - end, new.len() - start - end))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{emote_spans, for_each_line_url, poll_choice_stat};
+    use super::{change, emote_spans, for_each_line_url, poll_choice_stat};
     use serde_json::json;
+
+    // A message deleted or pinned while the reader was scrolled up started the whole chat over and
+    // took them to the newest line.
+    #[test]
+    fn a_line_removed_or_added_in_between_changes_only_its_place() {
+        assert_eq!(change(&[1, 2, 3, 4], &[1, 2, 4]), Some((2..3, 0)));
+        assert_eq!(change(&[1, 2, 4], &[1, 2, 3, 4]), Some((2..2, 1)));
+        assert_eq!(change(&[1, 2, 3], &[1, 9, 3]), Some((1..2, 1)));
+        assert_eq!(change(&[1, 2], &[3, 4]), None);
+        assert_eq!(change(&[], &[1]), None);
+    }
 
     /// The live pages follow docs/UI.md: type and gaps come from the theme tokens, never from a size or
     /// a half step written in place.
