@@ -135,6 +135,21 @@ pub struct Line {
     /// A `/me` message: shown in italics, in the sender's colour.
     #[serde(skip_serializing_if = "is_false")]
     pub action: bool,
+    /// Partner channel this message came from in a Twitch Shared Chat session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_channel: Option<Box<SourceChannel>>,
+}
+
+/// The partner channel a Twitch Shared Chat message came from.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceChannel {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub msg_id: String,
 }
 
 /// The words of a `/me` message sent as an action (`/me waves` or IRC's `\x01ACTION waves\x01`).
@@ -381,6 +396,24 @@ fn live_line(c: &Chat) -> Line {
     }
     // A gigantified emote is the message's last emote, drawn big.
     line.huge = arg("messageType") == "power_ups_gigantified_emote";
+    // Shared chat: keep the partner channel the message originated in.
+    let source_id = arg("sourceBroadcasterId");
+    let source_name = arg("sourceBroadcasterDisplayName");
+    let source_login = arg("sourceBroadcasterUsername");
+    if !source_id.is_empty() || !source_name.is_empty() {
+        line.source_channel = Some(Box::new(SourceChannel {
+            id: source_id.into(),
+            login: source_login.into(),
+            name: if !source_name.is_empty() {
+                source_name.into()
+            } else if !source_login.is_empty() {
+                source_login.into()
+            } else {
+                source_id.into()
+            },
+            msg_id: arg("sourceMessageId").into(),
+        }));
+    }
     line
 }
 
@@ -1227,7 +1260,7 @@ impl Engine {
                 .chat_log
                 .lines
                 .iter_mut()
-                .filter(|l| l.platform == platform && !l.note)
+                .filter(|l| l.platform == platform && !l.note && l.source_channel.is_none())
             {
                 for (name, url) in &mut l.badges {
                     if url.is_empty() {
@@ -1762,7 +1795,8 @@ impl Engine {
                 && !l.note
                 && !l.deleted
                 && (clear
-                    || (!msg_id.is_empty() && l.msg_id == msg_id)
+                    || (!msg_id.is_empty()
+                        && (l.msg_id == msg_id || l.source_channel.as_ref().is_some_and(|s| s.msg_id == msg_id)))
                     || (!user_id.is_empty() && l.user_id == user_id))
         }) {
             l.deleted = true;

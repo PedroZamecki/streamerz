@@ -341,6 +341,7 @@
   "chat.pin_until_end": "Until stream ends",
   "chat.pin_left": "{time} left",
   "chat.pinned": "Pinned",
+  "chat.shared_from": "From {channel} (shared chat)",
   "spotify.action_about": "Requests a song for the Spotify queue, takes one back, or tells what plays. This action works only in Streamerz.",
   "spotify.action_name": "Spotify Song Request",
   "spotify.api_about": "Uses the Spotify account: the player, the library, playlists, follows or what the streamer listens to. Needs the Spotify login. The result is in spotifyResult, a short text of the names in spotifyText and how many in spotifyCount.",

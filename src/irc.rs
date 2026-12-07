@@ -209,6 +209,21 @@ pub fn event(m: &Irc, room_id: &str) -> Option<(&'static str, Value)> {
                     "parent_message_body": m.tag("reply-parent-msg-body"),
                 });
             }
+            let source_room = m.tag("source-room-id");
+            if !source_room.is_empty() && source_room != room_id {
+                e["source_broadcaster_user_id"] = source_room.into();
+                let source_id = m.tag("source-id");
+                if !source_id.is_empty() {
+                    e["source_message_id"] = source_id.into();
+                }
+                let source_badges: Vec<Value> = m
+                    .tag("source-badges")
+                    .split(',')
+                    .filter_map(|b| b.split_once('/'))
+                    .map(|(set, id)| json!({"set_id": set, "id": id, "info": ""}))
+                    .collect();
+                e["source_badges"] = source_badges.into();
+            }
             Some(("channel.chat.message", e))
         }
         // A viewer's watch streak (the one notice that is a reward: it gives channel points).
@@ -739,5 +754,22 @@ mod gif_tests {
             message_fragments("[a gif]", "", "0-99|id|https://example.com/a")[0]["type"],
             "text"
         );
+    }
+
+    #[test]
+    fn shared_chat_irc_tags_forward_source_channel_and_badges() {
+        let raw = "@badges=vip/1;display-name=Guest;id=local-1;source-room-id=2000;source-id=src-1;source-badges=moderator/1,subscriber/6;user-id=55 :guest!guest@host PRIVMSG #main :hi shared";
+        let (_, ev) = event(&parse(raw).unwrap(), "1000").unwrap();
+        assert_eq!(ev["source_broadcaster_user_id"], "2000");
+        assert_eq!(ev["source_message_id"], "src-1");
+        let sb = ev["source_badges"].as_array().unwrap();
+        assert_eq!(sb.len(), 2);
+        assert_eq!(sb[0]["set_id"], "moderator");
+        assert_eq!(sb[1]["set_id"], "subscriber");
+        assert_eq!(sb[1]["id"], "6");
+        // Same room as local room_id does not attach source fields.
+        let same = "@id=local-2;source-room-id=1000;user-id=55 :guest!guest@host PRIVMSG #main :hi local";
+        let (_, ev_local) = event(&parse(same).unwrap(), "1000").unwrap();
+        assert!(ev_local.get("source_broadcaster_user_id").is_none());
     }
 }

@@ -351,6 +351,9 @@ pub fn preview(engine: &Rc<Engine>, platform: &str, text: &str) -> Vec<Value> {
 fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
     let roles;
     let wearing = if line.badges.is_empty() {
+        if line.source_channel.is_some() {
+            return Vec::new();
+        }
         roles = [
             ("broadcaster", line.broadcaster),
             ("moderator", line.moderator && !line.broadcaster),
@@ -365,14 +368,23 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
     } else {
         &line.badges
     };
+    let shared = line.source_channel.is_some();
     wearing
         .iter()
         .take(6)
         .map(|(key, url)| {
             let url = if url.is_empty() && line.platform == "twitch" {
-                crate::twitch::badge_url(key)
-                    .or_else(|| crate::twitch::badge_url(&format!("{key}/1")))
-                    .unwrap_or_default()
+                if shared {
+                    let set = key.split('/').next().unwrap_or(key);
+                    crate::twitch::global_badge_url(key)
+                        .or_else(|| crate::twitch::global_badge_url(&format!("{set}/0")))
+                        .or_else(|| crate::twitch::global_badge_url(&format!("{key}/1")))
+                        .unwrap_or_default()
+                } else {
+                    crate::twitch::badge_url(key)
+                        .or_else(|| crate::twitch::badge_url(&format!("{key}/1")))
+                        .unwrap_or_default()
+                }
             } else {
                 url.clone()
             };
@@ -439,6 +451,7 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
             moderator: line.moderator,
         },
     );
+    let shared = line.source_channel.is_some();
     let mut list = vec!["copy"];
     // Until the platform's copy comes there is no message there to answer, pin or delete.
     if line.local {
@@ -447,10 +460,12 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
     if can_reply && may.reply && line.event.is_empty() {
         list.insert(0, "reply");
     }
-    if may.pin && !line.msg_id.is_empty() {
+    // Partner messages in Shared Chat belong to the source room: Helix cannot pin or delete them
+    // from our channel, and our moderator token is scoped to our own channel.
+    if !shared && may.pin && !line.msg_id.is_empty() {
         list.push(if line.pinned.is_some() { "unpin" } else { "pin" });
     }
-    if may.delete && !line.msg_id.is_empty() {
+    if !shared && may.delete && !line.msg_id.is_empty() {
         list.push("delete");
     }
     if may.timeout {
@@ -492,6 +507,32 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
         if !list.is_empty() {
             put("badges", list.into());
         }
+    }
+    if let Some(source) = &line.source_channel {
+        let mut ch = json!({
+            "id": source.id,
+            "name": source.name,
+            "tip": trf("chat.shared_from", &[("channel", &source.name)]),
+        });
+        if !source.login.is_empty() {
+            ch["login"] = source.login.clone().into();
+        }
+        let lookup_name = if !source.login.is_empty() {
+            source.login.as_str()
+        } else {
+            source.name.as_str()
+        };
+        let avatar = super::accounts::cached_channel_picture(&line.platform, lookup_name).or_else(|| {
+            engine
+                .chatter_cached(&line.platform, &source.id)
+                .and_then(|facts| facts.into_iter().find(|(k, _)| k == "Picture").map(|(_, v)| v))
+                .and_then(|url| super::images::lookup_on_disk(&url))
+                .map(|file| file.to_string_lossy().into_owned())
+        });
+        if let Some(avatar) = avatar {
+            ch["avatar"] = avatar.into();
+        }
+        put("sourceChannel", ch);
     }
     put("parts", parts(line).into());
     if !line.gif.is_empty() {
@@ -1560,6 +1601,7 @@ fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     // A Twitch pin can be managed from the pin banner, even after its line left the log.
     let pin = matches!(act, "pin" | "unpin")
         && line.platform == "twitch"
+        && line.source_channel.is_none()
         && !line.msg_id.is_empty()
         && !line.deleted
         && !line.local
@@ -3153,6 +3195,64 @@ mod tests {
             );
             assert_eq!(lines[0]["huge"], true);
             assert_eq!(lines[0]["icon"], "sticker");
+        });
+    }
+
+    #[test]
+    fn shared_chat_line_model_shows_source_marker_and_restricts_unsafe_moderation() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            crate::roles::set("twitch", crate::roles::Role::Broadcaster, "1000");
+            // Local moderator speaking from a partner channel with empty source badges:
+            // must NOT fall back to local moderator badge, and must disable delete/pin.
+            engine
+                .inject_chat(
+                    "twitch",
+                    "GuestMod",
+                    "5555",
+                    "moderator",
+                    "hello from partner",
+                    &json!({
+                        "badges": [],
+                        "args": {
+                            "sourceBroadcasterId": "2000",
+                            "sourceBroadcasterUsername": "partner_chan",
+                            "sourceBroadcasterDisplayName": "PartnerChan",
+                            "sourceMessageId": "src-msg-1"
+                        }
+                    }),
+                )
+                .unwrap();
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let line = &page["chat"]["lines"][0];
+            assert_eq!(line["sourceChannel"]["id"], "2000");
+            assert_eq!(line["sourceChannel"]["name"], "PartnerChan");
+            assert_eq!(line["sourceChannel"]["login"], "partner_chan");
+            assert!(
+                line["sourceChannel"]["tip"].as_str().unwrap().contains("PartnerChan"),
+                "{line}"
+            );
+            assert!(
+                line.get("badges").is_none(),
+                "empty source badges must not fall back to local role badges: {line}"
+            );
+            let acts: Vec<&str> = line["acts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(!acts.contains(&"delete"), "cannot delete partner message: {acts:?}");
+            assert!(!acts.contains(&"pin"), "cannot pin partner message: {acts:?}");
+            assert!(acts.contains(&"copy") && acts.contains(&"timeout") && acts.contains(&"ban"));
+
+            let seq = line["seq"].as_u64().unwrap();
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "delete"})).is_err());
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "pin", "secs": 60})).is_err());
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "timeout", "secs": 60})).is_ok());
+            crate::roles::clear("twitch");
         });
     }
 }

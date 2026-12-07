@@ -1938,6 +1938,27 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         let orig = format!("Deleted: {orig}");
         body = body.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
     }
+    if let Some(source) = line["sourceChannel"].as_object() {
+        let ch_name = source
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !ch_name.is_empty() {
+            let avatar = source
+                .get("avatar")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            let tip = source.get("tip").and_then(Value::as_str).unwrap_or_default().to_owned();
+            body = body.child(
+                super::list::pill_with_avatar(("shared-ch", at), avatar, Some("users"), Some(ch_name), cx)
+                    .when(!tip.is_empty(), |tag| {
+                        tag.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    }),
+            );
+        }
+    }
     for (index, badge) in line["badges"].as_array().into_iter().flatten().enumerate() {
         let file = badge["url"].as_str().and_then(|url| images.get(url));
         let uid = at.wrapping_mul(32).wrapping_add(index);

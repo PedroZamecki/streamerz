@@ -101,7 +101,20 @@ fn table_height(shown: usize, most: usize) -> f32 {
     TABLE_HEAD + CONTROL_HEIGHT * shown.clamp(FEWEST_ROWS, most.max(FEWEST_ROWS)) as f32 + 1.
 }
 /// A small rounded tag of a row (a lock, a retry time, the default star): an optional icon and a short text.
-fn pill(id: impl Into<ElementId>, icon: Option<&str>, text: Option<String>, cx: &App) -> Stateful<Div> {
+pub(super) fn pill(id: impl Into<ElementId>, icon: Option<&str>, text: Option<String>, cx: &App) -> Stateful<Div> {
+    pill_with_avatar(id, None, icon, text, cx)
+}
+
+/// A small rounded tag with an optional cached avatar image (falling back to a Lucide icon) and short text.
+pub(super) fn pill_with_avatar(
+    id: impl Into<ElementId>,
+    avatar: Option<std::path::PathBuf>,
+    icon: Option<&str>,
+    text: Option<String>,
+    cx: &App,
+) -> Stateful<Div> {
+    let fallback_icon = icon.map(str::to_owned);
+    let icon_color = crate::theme::quiet(cx);
     div()
         .id(id)
         .flex()
@@ -112,13 +125,36 @@ fn pill(id: impl Into<ElementId>, icon: Option<&str>, text: Option<String>, cx: 
         .px(px(SPACE_XS))
         .rounded(px(4.))
         .bg(crate::theme::badge_bg(cx))
-        .text_color(crate::theme::quiet(cx))
-        .when_some(icon, |tag, icon| {
+        .text_color(icon_color)
+        .when_some(avatar.clone(), |tag, file| {
+            let fallback_icon = fallback_icon.clone();
             tag.child(
-                Icon::empty()
-                    .path(format!("icons/{icon}.svg"))
-                    .size(px(crate::theme::FONT_MICRO)),
+                img(file)
+                    .size(px(crate::theme::FONT_MICRO))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(move || {
+                        if let Some(icon) = &fallback_icon {
+                            Icon::empty()
+                                .path(format!("icons/{icon}.svg"))
+                                .size(px(crate::theme::FONT_MICRO))
+                                .text_color(icon_color)
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }
+                    }),
             )
+        })
+        .when(avatar.is_none(), |tag| {
+            tag.when_some(icon, |tag, icon| {
+                tag.child(
+                    Icon::empty()
+                        .path(format!("icons/{icon}.svg"))
+                        .size(px(crate::theme::FONT_MICRO)),
+                )
+            })
         })
         .when_some(text, |tag, text| {
             tag.child(

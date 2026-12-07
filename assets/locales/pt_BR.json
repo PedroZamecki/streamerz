@@ -347,6 +347,7 @@
   "chat.pin_until_end": "Até o fim da transmissão",
   "chat.pin_left": "{time} restantes",
   "chat.pinned": "Fixada",
+  "chat.shared_from": "De {channel} (chat compartilhado)",
   "spotify.action_about": "Pede uma música para a fila do Spotify, desfaz um pedido ou diz o que está tocando. Esta ação só funciona no Streamerz.",
   "spotify.action_name": "Pedido de música do Spotify",
   "spotify.api_about": "Usa a conta do Spotify: o player, a biblioteca, playlists, seguidos ou o que o streamer ouve. Requer o login do Spotify. O resultado fica em spotifyResult, um texto curto com os nomes em spotifyText e a quantidade em spotifyCount.",
