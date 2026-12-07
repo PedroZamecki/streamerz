@@ -10,6 +10,10 @@
 - [x] TikTok reads a live up to three ways at once (its own connection, the extension's and, when turned
   on, a hidden Chromium's), each message once; a way that keeps missing what the others got is
   reconnected, the extension harder each time, and the extension reconnects to Streamerz within seconds.
+- [x] Lighter: the open window takes 39% less memory (135 to 83 MB on an Intel GPU), the hidden program
+  31% less of its own (PSS 9.1 to 6.3 MB). The window no longer loads OpenGL's driver beside Vulkan, big
+  logos are drawn from a small size, the translations are built into the program instead of read at start,
+  the relocations are packed and, hidden, library code is given back too and comes back a page at a time.
 
 ## Version 1.10.2: bug fixes
 
