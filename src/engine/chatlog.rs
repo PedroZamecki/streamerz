@@ -131,7 +131,7 @@ pub struct Line {
     pub tag: String,
     /// The browser's moderator feed identified the author of this exact message as a raider.
     #[serde(skip)]
-    pub raider: bool,
+    pub raid_source: Option<Box<str>>,
     /// Ours, shown the moment it was sent: the platform's own copy (with its id) replaces it when it comes.
     #[serde(skip)]
     pub local: bool,
@@ -1055,8 +1055,8 @@ impl Engine {
                 log.remember_emote(i, tok, e.1.clone());
             }
             let mut line = live_line(c);
-            if c.platform == "twitch" && self.moderator_bridge.take_raider(&c.msg_id) {
-                line.raider = true;
+            if c.platform == "twitch" {
+                line.raid_source = self.moderator_bridge.take_raider(&c.msg_id).map(String::into_boxed_str);
             }
             let key = (c.platform.clone(), c.user_id.clone());
             let user_cap = log.limits.total.max(256);
@@ -1217,11 +1217,9 @@ impl Engine {
         if g != client_gen {
             (g, true, st.chat_log.lines.iter().cloned().collect())
         } else {
-            (
-                g,
-                false,
-                st.chat_log.lines.iter().filter(|l| l.seq > seq).cloned().collect(),
-            )
+            let lines = &st.chat_log.lines;
+            let start = lines.partition_point(|line| line.seq <= seq);
+            (g, false, lines.range(start..).cloned().collect())
         }
     }
 
@@ -1244,16 +1242,20 @@ impl Engine {
         (total, gone)
     }
 
-    /// How many lines up to `seq` are in the log, leaving out those of the `hidden` platforms: what a
-    /// view that holds them all must have, to know it is still in step.
-    pub fn chat_count(&self, seq: u64, hidden: &[&str]) -> usize {
-        self.st
-            .borrow()
-            .chat_log
-            .lines
-            .iter()
-            .filter(|l| l.seq <= seq && !hidden.contains(&l.platform.as_str()))
-            .count()
+    /// The count a view should hold after clearing and excluding hidden platforms.
+    pub fn chat_count(&self, cleared: u64, received: u64, hidden: &[&str]) -> usize {
+        let st = self.st.borrow();
+        let lines = &st.chat_log.lines;
+        let end = lines.partition_point(|line| line.seq <= received);
+        let start = lines.partition_point(|line| line.seq <= cleared).min(end);
+        if hidden.is_empty() {
+            end - start
+        } else {
+            lines
+                .range(start..end)
+                .filter(|line| !hidden.contains(&line.platform.as_str()))
+                .count()
+        }
     }
 
     pub(crate) fn chat_has_message(&self, platform: &str, msg_id: &str) -> bool {
@@ -1266,7 +1268,7 @@ impl Engine {
             .any(|line| line.platform == platform && line.msg_id == msg_id)
     }
 
-    pub(crate) fn mark_chat_raider(&self, msg_id: &str) -> bool {
+    pub(crate) fn mark_chat_raider(&self, msg_id: &str, source: &str) -> bool {
         let updated = {
             let mut st = self.st.borrow_mut();
             let log = &mut st.chat_log;
@@ -1278,8 +1280,8 @@ impl Engine {
             else {
                 return false;
             };
-            if !line.raider {
-                line.raider = true;
+            if line.raid_source.as_deref() != Some(source) {
+                line.raid_source = Some(source.into());
                 log.reset_gen += 1;
                 true
             } else {
@@ -1294,7 +1296,12 @@ impl Engine {
 
     /// The line with this `seq`, if it is still in the log.
     pub fn chat_line(&self, seq: u64) -> Option<Line> {
-        self.st.borrow().chat_log.lines.iter().find(|l| l.seq == seq).cloned()
+        let st = self.st.borrow();
+        let lines = &st.chat_log.lines;
+        lines
+            .binary_search_by_key(&seq, |line| line.seq)
+            .ok()
+            .map(|at| lines[at].clone())
     }
 
     /// A new line, for the overlay pages that listen: `Chat.Line` for a message and `Chat.Alert` for
@@ -2456,6 +2463,11 @@ impl Engine {
 
     /// Deletes `l`, or times out or bans its sender, as the broadcaster; what failed goes in the chat.
     pub fn moderate(self: &Rc<Self>, l: &Line, act: Moderate) {
+        self.moderate_with(l, act, |_| {});
+    }
+
+    /// The result distinguishes a platform response from a local development simulation.
+    pub fn moderate_with(self: &Rc<Self>, l: &Line, act: Moderate, done: impl FnOnce(Result<bool, String>) + 'static) {
         let what = match act {
             Moderate::Delete => format!("/delete {}", l.msg_id),
             Moderate::Timeout(s) => format!("/timeout {} {s}", l.user),
@@ -2471,6 +2483,7 @@ impl Engine {
                 Moderate::Unpin => self.chat_pin(&l.platform, "", None),
                 _ => {}
             }
+            done(Ok(false));
             return;
         }
         let (e, l) = (self.clone(), l.clone());
@@ -2539,15 +2552,16 @@ impl Engine {
                 ("youtube", Moderate::Ban) => e.youtube_start().ban_user("", &l.user_id).await,
                 _ => Err("not possible on this platform".into()),
             };
-            match r {
+            match &r {
                 Ok(()) => match act {
                     Moderate::Delete => e.chat_remove(&l.platform, &l.msg_id, ""),
                     Moderate::Pin(s) => e.chat_pin(&l.platform, &l.msg_id, s),
                     Moderate::Unpin => e.chat_pin(&l.platform, "", None),
                     _ => e.chat_remove(&l.platform, "", &l.user_id),
                 },
-                Err(err) => e.chat_note(&l.platform, format!("{what}: {}", plain_error(&err))),
+                Err(err) => e.chat_note(&l.platform, format!("{what}: {}", plain_error(err))),
             }
+            done(r.map(|_| true));
         });
     }
 

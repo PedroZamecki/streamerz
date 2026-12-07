@@ -188,24 +188,21 @@ const MAX_DECOMPRESSED: usize = 16 << 20;
 /// One binary frame from TikTok: its events, and the ack to send back when it asks for one.
 #[cfg(test)]
 pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
-    let f = read_frame(data);
-    (f.events.into_iter().map(|(_, name, v)| (name, v)).collect(), f.ack)
+    let f = read_frame(data, |_| true);
+    (f.events, f.ack)
 }
 
-/// What one frame holds: its events with the ID TikTok gave each message (0 when it gave none), the
-/// IDs of every message in it (also those Streamerz doesn't read), and the ack it asks for. Every
-/// connection to a room gets the same message with the same ID, so the IDs say which connections
-/// got what.
 #[derive(Default)]
 pub struct Frame {
-    pub events: Vec<(u64, &'static str, Value)>,
-    pub ids: Vec<u64>,
+    pub events: Vec<(&'static str, Value)>,
     pub ack: Option<Vec<u8>>,
 }
 
-pub fn read_frame(data: &[u8]) -> Frame {
+/// Report every message's ID (zero if absent), even for ignored methods. Construct the event
+/// only if the caller accepts that ID. The frame's ACK is independent of which IDs it accepts.
+pub fn read_frame(data: &[u8], mut accept: impl FnMut(u64) -> bool) -> Frame {
     let f = Msg(data);
-    if f.str(7) != "msg" {
+    if f.bytes(7) != b"msg" {
         return Frame::default();
     }
     let raw = f.bytes(8);
@@ -232,12 +229,13 @@ pub fn read_frame(data: &[u8]) -> Frame {
             (1, V::B(m)) => {
                 let m = Msg(m);
                 // Every message's common part (field 1) has its ID in field 2.
-                let id = m.msg(2).msg(1).int(2);
-                if id != 0 {
-                    out.ids.push(id);
+                let body = m.msg(2);
+                if !accept(body.msg(1).int(2)) {
+                    continue;
                 }
-                if let Some((name, data)) = event(&m.str(1), m.msg(2)) {
-                    out.events.push((id, name, data));
+                let method = std::str::from_utf8(m.bytes(1)).unwrap_or_default();
+                if let Some(decoded) = event(method, body) {
+                    out.events.push(decoded);
                 }
             }
             (5, V::B(ext)) if internal_ext.is_empty() => internal_ext = ext,
@@ -853,7 +851,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_message_in_a_frame_gives_its_id_also_those_not_read() {
+    fn repeated_and_unknown_messages_still_report_their_ids_and_get_an_ack() {
+        use crate::tiktok::feeds::{Check, Feed};
+        let now = std::time::Instant::now();
+        let mut check = Check::default();
         let message = |kind: &str, id: u64, body: &[u8]| {
             let mut common = Vec::new();
             put_int(&mut common, 2, id);
@@ -870,12 +871,23 @@ mod tests {
         let mut r = Vec::new();
         put_bytes(&mut r, 1, &message("WebcastChatMessage", 11, &chat));
         put_bytes(&mut r, 1, &message("WebcastLinkMicLayoutStateMessage", 12, b""));
+        put_bytes(&mut r, 1, &message("WebcastChatMessage", 11, &chat));
         put_bytes(&mut r, 1, &message("WebcastChatMessage", 0, &chat));
-        let f = read_frame(&frame(0, "msg", &r));
-        assert_eq!(f.ids, [11, 12], "a message without an ID can't be matched");
-        let ids: Vec<u64> = f.events.iter().map(|(id, _, _)| *id).collect();
-        assert_eq!(ids, [11, 0]);
-        assert_eq!(f.events[0].2["comment"], "hi");
+        put_bytes(&mut r, 5, b"ext");
+        put_int(&mut r, 9, 1);
+        let bytes = frame(7, "msg", &r);
+        let first = read_frame(&bytes, |id| check.saw(Feed::Native, id, now));
+        assert_eq!(first.events.len(), 2, "only the new and ID-less chats reach the lead");
+        assert_eq!(first.events[0].1["comment"], "hi");
+        let mut ids = Vec::new();
+        let second = read_frame(&bytes, |id| {
+            ids.push(id);
+            check.saw(Feed::Extension, id, now) && id != 0
+        });
+        assert_eq!(ids, [11, 12, 11, 0]);
+        assert!(second.events.is_empty());
+        assert_eq!(second.ack, first.ack);
+        assert_eq!(Msg(second.ack.as_deref().unwrap()).int(2), 7);
     }
 
     #[test]

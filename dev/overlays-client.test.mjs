@@ -598,8 +598,27 @@ test("line renders tags and costs on messages and alerts", () => {
     assert.equal(line.children.find(e => e.className === "sz-tag").textContent, "First");
     const cost = line.children.find(e => e.className === "sz-cost");
     assert.equal(cost.children[0].className, "sz-icon");
-    assert.equal(cost.children[1], "500");
+    assert.equal(cost.children[1].className, "sz-count");
+    assert.equal(cost.children[1].textContent, "500");
   }
+});
+
+test("offEvent keeps other listeners and removes the topic from the connection after the last one", () => {
+  const { streamerz, state, flushNextTimer } = loadClient();
+  const a = () => assert.fail("removed likes listener called");
+  let count = 0;
+  const b = () => count++;
+  streamerz.event("TikTok.Like", a).event("TikTok.Like", b);
+  flushNextTimer();
+  const ws = state.sockets.at(-1);
+  streamerz.offEvent("TikTok.Like", a);
+  assert.equal(state.timers.size, 0);
+  ws.onmessage({data: JSON.stringify({event: {source:"TikTok", type:"Like"}, data: {likeCount:1}})});
+  assert.equal(count, 1);
+  streamerz.offEvent("TikTok.Like", b);
+  flushNextTimer();
+  assert.equal(ws.closed, true);
+  assert.ok(!new URL(state.sockets.at(-1).url).searchParams.getAll("event").includes("TikTok.Like"));
 });
 
 test("Play preserves exit direction and reveals hidden elements", () => {

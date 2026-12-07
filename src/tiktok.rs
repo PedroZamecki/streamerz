@@ -496,6 +496,7 @@ struct Way {
     last_rx: tokio::time::Instant,
     /// When this way joined, in unix seconds: comments older than this are the room's recent ones.
     joined_sec: u64,
+    generation: u64,
 }
 
 /// The ways one live is read, each its own connection.
@@ -505,7 +506,8 @@ struct Ways {
     url: String,
     cookie: String,
     ttwid: String,
-    tx: feeds::Tx,
+    queue: feeds::Queue,
+    generation: u64,
     open: [Option<Way>; 3],
     fails: [u32; 3],
     retry_at: [Option<tokio::time::Instant>; 3],
@@ -527,7 +529,8 @@ impl Ways {
     fn open(&mut self, feed: Feed) {
         self.close(feed);
         let (out, rx) = mpsc::unbounded_channel();
-        let tx = self.tx.clone();
+        self.generation += 1;
+        let tx = self.queue.way(feed, self.generation);
         let (engine, url, cookie, ttwid) = (
             self.engine.clone(),
             self.url.clone(),
@@ -536,11 +539,11 @@ impl Ways {
         );
         let task = tokio::task::spawn_local(async move {
             let why = match feed {
-                Feed::Native => native_way(url, cookie, tx.clone(), rx).await,
-                Feed::Extension => extension_way(engine, url, tx.clone(), rx).await,
-                Feed::Browser => browser_feed::run(url, ttwid, tx.clone(), rx).await,
+                Feed::Native => native_way(url, cookie, &tx, rx).await,
+                Feed::Extension => extension_way(engine, url, &tx, rx).await,
+                Feed::Browser => browser_feed::run(url, ttwid, &tx, rx).await,
             };
-            let _ = tx.send(feeds::Event::Down(feed, why));
+            tx.down(why).await;
         });
         self.open[feed as usize] = Some(Way {
             out,
@@ -548,6 +551,7 @@ impl Ways {
             up_at: None,
             last_rx: tokio::time::Instant::now(),
             joined_sec: 0,
+            generation: self.generation,
         });
         self.retry_at[feed as usize] = None;
         self.show();
@@ -682,7 +686,7 @@ impl Drop for Ways {
 }
 
 /// Streamerz's own WebSocket to the live.
-async fn native_way(url: String, cookie: String, tx: feeds::Tx, mut out: mpsc::UnboundedReceiver<Vec<u8>>) -> String {
+async fn native_way(url: String, cookie: String, tx: &feeds::Tx, mut out: mpsc::UnboundedReceiver<Vec<u8>>) -> String {
     let mut req = match url.into_client_request() {
         Ok(req) => req,
         Err(e) => return e.to_string(),
@@ -711,7 +715,9 @@ async fn native_way(url: String, cookie: String, tx: feeds::Tx, mut out: mpsc::U
         Ok(Ok((ws, _))) => ws,
     };
     let (mut w, mut r) = ws.split();
-    let _ = tx.send(feeds::Event::Up(Feed::Native));
+    if let Err(why) = tx.up().await {
+        return why;
+    }
     loop {
         tokio::select! {
             bytes = out.recv() => {
@@ -724,7 +730,9 @@ async fn native_way(url: String, cookie: String, tx: feeds::Tx, mut out: mpsc::U
             }
             m = r.next() => match m {
                 Some(Ok(Message::Binary(d))) => {
-                    let _ = tx.send(feeds::Event::Frame(Feed::Native, d.to_vec()));
+                    if let Err(why) = tx.frame(d.to_vec()) {
+                        return why;
+                    }
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return format!("connection lost ({e})"),
@@ -738,21 +746,26 @@ async fn native_way(url: String, cookie: String, tx: feeds::Tx, mut out: mpsc::U
 async fn extension_way(
     engine: Rc<Engine>,
     url: String,
-    tx: feeds::Tx,
+    tx: &feeds::Tx,
     mut out: mpsc::UnboundedReceiver<Vec<u8>>,
 ) -> String {
     let mut relayed = match engine.tiktok_bridge.relay_open(&url).await {
         Ok(rx) => rx,
         Err(e) => return e,
     };
-    let _ = tx.send(feeds::Event::Up(Feed::Extension));
+    if let Err(why) = tx.up().await {
+        return why;
+    }
     loop {
         tokio::select! {
             // Sending goes straight to the bridge (`Ways::send`); this only ends with the way.
             bytes = out.recv() => if bytes.is_none() { return "closed".into() },
             m = relayed.recv() => match m {
                 Some(crate::tiktok_bridge::Relayed::Frame(d)) => {
-                    let _ = tx.send(feeds::Event::Frame(Feed::Extension, d));
+                    if let Err(why) = tx.frame(d) {
+                        engine.tiktok_bridge.relay_close();
+                        return why;
+                    }
                 }
                 Some(crate::tiktok_bridge::Relayed::Closed(why)) => return why,
                 None => return "the extension's connection closed".into(),
@@ -808,14 +821,15 @@ async fn live(
         }
         cookie
     };
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (queue, mut rx) = feeds::channel();
     let mut ways = Ways {
         engine: engine.clone(),
         room,
         url: crate::webcast::ws_url(room),
         cookie,
         ttwid,
-        tx,
+        queue,
+        generation: 0,
         open: [None, None, None],
         fails: [0; 3],
         retry_at: [None; 3],
@@ -865,13 +879,15 @@ async fn live(
                 }
             }
             event = rx.recv() => {
-                let Some(event) = event else { return Err(LiveEnd::Error("TikTok closed the connection".into(), 2)) };
+                let Some(feeds::Update { feed, generation, event }) = event else {
+                    return Err(LiveEnd::Error("TikTok closed the connection".into(), 2));
+                };
+                let Some(way) = ways.open[feed as usize].as_mut().filter(|w| w.generation == generation) else {
+                    continue;
+                };
                 let now = tokio::time::Instant::now();
                 match event {
-                    feeds::Event::Up(feed) => {
-                        if ways.open[feed as usize].is_none() {
-                            continue;
-                        }
+                    feeds::Event::Up => {
                         check.up(feed, now.into_std());
                         ways.up(feed, now);
                         if !started {
@@ -883,10 +899,7 @@ async fn live(
                             crate::say(format!("TikTok: reading @{channel}'s live through {} too", feed.name()));
                         }
                     }
-                    feeds::Event::Down(feed, why) => {
-                        if ways.open[feed as usize].is_none() {
-                            continue;
-                        }
+                    feeds::Event::Down(why) => {
                         let was_up = check.is_up(feed);
                         check.down(feed);
                         ways.ended(feed, now);
@@ -903,26 +916,23 @@ async fn live(
                             return Err(LiveEnd::Error(format!("{what} @{channel}'s live ({last_why})"), wait));
                         }
                     }
-                    feeds::Event::Frame(feed, data) => {
-                        let Some(way) = ways.open[feed as usize].as_mut() else { continue };
+                    feeds::Event::Frame(data, _bytes, _frame) => {
                         way.last_rx = now;
                         let (way_joined, way_up) = (way.joined_sec, way.up_at.unwrap_or(now));
-                        let frame = crate::webcast::read_frame(&data);
+                        let lead = feeds::ALL.into_iter().find(|f| check.is_up(*f));
+                        let frame = crate::webcast::read_frame(&data, |id| {
+                            check.saw(feed, id, now.into_std()) && (id != 0 || lead == Some(feed))
+                        });
                         if let Some(ack) = frame.ack {
                             ways.send(feed, ack);
                         }
-                        let lead = feeds::ALL.into_iter().find(|f| check.is_up(*f));
                         // A way's first seconds bring the room's recent comments: the first way's are
                         // shown, not run, and a later way's are old news (only then: a clock off by
                         // a few seconds would otherwise drop real ones).
                         let joining = now.duration_since(way_up) < Duration::from_secs(4);
                         let welcome = joining && first_way == Some(feed);
                         let mut prejoin_batch = Vec::new();
-                        for (id, name, data) in frame.events {
-                            let fresh = check.saw(feed, id, now.into_std());
-                            if !fresh || (id == 0 && lead != Some(feed)) {
-                                continue;
-                            }
+                        for (name, data) in frame.events {
                             if name == "streamEnd" {
                                 crate::say(format!("TikTok: @{channel}'s live stream ended"));
                                 if !engine.chat_stream_ended("tiktok") {
@@ -944,9 +954,6 @@ async fn live(
                                 continue;
                             }
                             handle_tiktok_event(engine, channel, name, &data);
-                        }
-                        for id in frame.ids {
-                            check.saw(feed, id, now.into_std());
                         }
                         if !prejoin_batch.is_empty() {
                             engine.chat_welcome("tiktok", prejoin_batch);

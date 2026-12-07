@@ -4,7 +4,7 @@
 //! server-sent events on the same port). Nothing listens until an overlay page asks.
 
 use crate::commands::uri_component;
-use crate::engine::events::Subs;
+use crate::engine::events::{EventQueue, Subs};
 use crate::engine::Engine;
 use crate::groups;
 use crate::Config;
@@ -719,7 +719,14 @@ pub fn settings_with(c: &Config, group: &str, draft: &serde_json::Map<String, Va
         (!file.is_empty() && !file.starts_with("https://") && !file.starts_with("http://"))
             .then(|| url_at("", group, file))
     };
-    for d in groups::meta(c, group).variables {
+    let meta = groups::meta(c, group);
+    if meta.template.id == "streamerz.example.chat" {
+        values.insert(
+            "likeSummaryDefault".into(),
+            crate::i18n::tr("overlay.likes.summary_default").into(),
+        );
+    }
+    for d in meta.variables {
         match d.kind {
             groups::Kind::File => {
                 if let Some(at) = values.get(&d.name).and_then(Value::as_str).and_then(address) {
@@ -1396,11 +1403,11 @@ pub fn permitted(c: &Config, mut subs: Subs, query: &str) -> Subs {
 }
 
 /// Stops a page's listening however its feed ends, also when the server is stopped mid-way.
-struct Listening<'a>(&'a Engine, u64, tokio::sync::mpsc::UnboundedSender<Arc<str>>);
+struct Listening<'a>(&'a Engine, u64);
 
 impl Drop for Listening<'_> {
     fn drop(&mut self) {
-        self.0.listen(self.1, &Subs::new(), &self.2);
+        self.0.unlisten(self.1);
         self.0.spotify_local_idle();
     }
 }
@@ -1409,7 +1416,7 @@ impl Drop for Listening<'_> {
 /// `replay` so a page that only acts on a change tells it apart), then every event as it happens.
 struct Feed<'a> {
     first: Vec<String>,
-    rx: tokio::sync::mpsc::UnboundedReceiver<Arc<str>>,
+    queue: Rc<EventQueue>,
     open: Option<Open>,
     _listening: Listening<'a>,
 }
@@ -1470,17 +1477,17 @@ fn feed<'a>(e: &'a Rc<Engine>, query: &str) -> Feed<'a> {
             .filter_map(|t| Some(replay("Overlay", &t, e.overlay_value(&t)?))),
     );
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
-    e.listen(id, &subs, &tx);
+    let queue = Rc::new(EventQueue::default());
+    e.listen_external(id, &subs, &queue);
     // A page that shows the song has the player watched for as long as it is open.
     if e.listening("Overlay", "song") || e.listening("Overlay", "songrequests.queue") {
         e.spotify_local_start();
     }
     Feed {
         first,
-        rx,
+        queue,
         open,
-        _listening: Listening(e, id, tx),
+        _listening: Listening(e, id),
     }
 }
 
@@ -1493,40 +1500,44 @@ const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
 /// seventh page would wait forever. This one stays for tools that read a plain stream.
 pub async fn events(e: &Rc<Engine>, mut tcp: TcpStream, query: &str) -> std::io::Result<()> {
     let mut feed = feed(e, query);
-    tcp.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\
+    let session = async {
+        tcp.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\
           Access-Control-Allow-Origin: *\r\n\r\n",
-    )
-    .await?;
-    // What the page missed goes first, in one write that may take as long as any other.
-    let mut first = String::new();
-    for m in std::mem::take(&mut feed.first) {
-        first.push_str("data: ");
-        first.push_str(&m);
-        first.push_str("\n\n");
-    }
-    tokio::time::timeout(STALLED, tcp.write_all(first.as_bytes()))
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    let mut buf = [0u8; 256];
-    let mut lag = crate::engine::events::Lag::default();
-    loop {
-        tokio::select! {
-            m = feed.rx.recv() => {
-                let Some(m) = m else { break Ok(()) };
-                if lag.too_far(&feed.rx) { break Err(std::io::ErrorKind::TimedOut.into()) }
-                if let Some(open) = &feed.open { sent(&open.0, &m); }
-                let wrote = tokio::time::timeout(STALLED, tcp.write_all(format!("data: {m}\n\n").as_bytes())).await;
-                match wrote {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => break Err(err),
-                    Err(_) => break Err(std::io::ErrorKind::TimedOut.into()),
+        )
+        .await?;
+        // What the page missed goes first, in one write that may take as long as any other.
+        let mut first = String::new();
+        for m in std::mem::take(&mut feed.first) {
+            first.push_str("data: ");
+            first.push_str(&m);
+            first.push_str("\n\n");
+        }
+        tokio::time::timeout(STALLED, tcp.write_all(first.as_bytes()))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        let mut buf = [0u8; 256];
+        loop {
+            tokio::select! {
+                m = feed.queue.front() => {
+                    if let Some(open) = &feed.open { sent(&open.0, &m); }
+                    let wrote = tokio::time::timeout(STALLED, tcp.write_all(format!("data: {m}\n\n").as_bytes())).await;
+                    match wrote {
+                        Ok(Ok(())) => feed.queue.sent(),
+                        Ok(Err(err)) => break Err(err),
+                        Err(_) => break Err(std::io::ErrorKind::TimedOut.into()),
+                    }
+                }
+                n = tcp.read(&mut buf) => {
+                    if !matches!(n, Ok(x) if x > 0) { break Ok(()) }
                 }
             }
-            n = tcp.read(&mut buf) => {
-                if !matches!(n, Ok(x) if x > 0) { break Ok(()) }
-            }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = feed.queue.overloaded() => Err(std::io::ErrorKind::TimedOut.into()),
+        result = session => result,
     }
 }
 
@@ -1548,35 +1559,42 @@ pub async fn events_ws(e: &Rc<Engine>, mut tcp: TcpStream, query: &str, key: &st
     let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
     let mut feed = feed(e, query);
     let gone = |_| std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-    // What the page missed goes first, and may take as long as any other message: events wait meanwhile.
-    let first = std::mem::take(&mut feed.first);
-    tokio::time::timeout(STALLED, async {
-        for m in first {
-            ws.feed(Message::text(m)).await?;
-        }
-        ws.flush().await
-    })
-    .await
-    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
-    .map_err(gone)?;
-    let mut lag = crate::engine::events::Lag::default();
-    loop {
-        tokio::select! {
-            m = feed.rx.recv() => {
-                let Some(m) = m else { break Ok(()) };
-                if lag.too_far(&feed.rx) { break Err(std::io::ErrorKind::TimedOut.into()) }
-                if let Some(open) = &feed.open { sent(&open.0, &m); }
-                tokio::time::timeout(STALLED, ws.send(Message::text(m.to_string())))
-                    .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
-                    .map_err(gone)?;
+    let session = async {
+        // What the page missed goes first, and may take as long as any other message: events wait meanwhile.
+        let first = std::mem::take(&mut feed.first);
+        tokio::time::timeout(STALLED, async {
+            for m in first {
+                ws.feed(Message::text(m)).await?;
             }
-            // Reading also answers the browser's pings; a close or an error ends the feed.
-            m = ws.next() => {
-                if !matches!(m, Some(Ok(m)) if !m.is_close()) { break Ok(()) }
+            ws.flush().await
+        })
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+        .map_err(gone)?;
+        loop {
+            tokio::select! {
+                m = feed.queue.front() => {
+                    if let Some(open) = &feed.open { sent(&open.0, &m); }
+                    tokio::time::timeout(STALLED, ws.send(Message::text(m.to_string())))
+                        .await
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                        .map_err(gone)?;
+                    feed.queue.sent();
+                }
+                // Reading also answers the browser's pings; a close or an error ends the feed.
+                m = ws.next() => {
+                    if !matches!(m, Some(Ok(m)) if !m.is_close()) { break Ok(()) }
+                }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = feed.queue.overloaded() => {}
+        result = session => return result,
     }
+    crate::servers::close_overloaded(&mut ws).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1939,17 +1957,18 @@ mod tests {
         run(async {
             let e = engine(json!({"actions": []}));
             e.overlay_publish("score", json!({"home": 1}));
-            let mut page = feed(&e, "topics=score,none");
+            let page = feed(&e, "topics=score,none");
             assert_eq!(page.first.len(), 1);
             let first: Value = serde_json::from_str(&page.first[0]).unwrap();
             assert_eq!(
                 (&first["replay"], &first["event"]["type"], &first["data"]["home"]),
                 (&json!(true), &json!("score"), &json!(1))
             );
-            // What happens after is not marked.
             e.overlay_publish("score", json!({"home": 2}));
-            let next: Value = serde_json::from_str(&page.rx.try_recv().unwrap()).unwrap();
+            let event = tokio::time::timeout(STALLED, page.queue.front()).await.unwrap();
+            let next: Value = serde_json::from_str(&event).unwrap();
             assert!(next.get("replay").is_none() && next["data"]["home"] == 2, "{next}");
+            page.queue.sent();
             drop(page);
             assert!(!e.listening("Overlay", "score"), "a closed page listens no more");
 
@@ -1991,6 +2010,36 @@ mod tests {
     }
 
     #[test]
+    fn an_overloaded_overlay_replays_the_latest_topic_value_on_reconnect() {
+        use crate::engine::{
+            events::MAX_PENDING_EVENTS,
+            tests::{engine, run},
+        };
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            let stalled = feed(&e, "topics=score");
+            for score in 0..=MAX_PENDING_EVENTS {
+                e.overlay_publish("score", json!(score));
+            }
+            assert!(!e.listening("Overlay", "score"));
+            tokio::time::timeout(STALLED, stalled.queue.overloaded()).await.unwrap();
+            drop(stalled);
+
+            let page = feed(&e, "topics=score");
+            assert_eq!(page.first.len(), 1);
+            let replay: Value = serde_json::from_str(&page.first[0]).unwrap();
+            assert_eq!(replay["replay"], true);
+            assert_eq!(replay["data"], json!(MAX_PENDING_EVENTS));
+            e.overlay_publish("score", json!("live"));
+            let event = tokio::time::timeout(STALLED, page.queue.front()).await.unwrap();
+            let live: Value = serde_json::from_str(&event).unwrap();
+            assert_eq!(live["data"], "live");
+            assert!(live.get("replay").is_none());
+        });
+    }
+
+    #[test]
     fn a_saved_file_tells_the_groups_open_pages_to_load_again() {
         use crate::engine::tests::{engine, run};
         use crate::fswatch::Change;
@@ -2024,7 +2073,7 @@ mod tests {
             });
             let path = groups::file_path(&e.config(), "Live edit", "index.html").expect("the file is on disk");
             let who = format!("group=Live%20edit&token={}", token(&e.config(), "Live edit"));
-            let mut page = feed(&e, &format!("topics=score&{who}"));
+            let page = feed(&e, &format!("topics=score&{who}"));
             assert!(
                 WATCHED.with_borrow(|w| w.contains_key("Live edit")),
                 "its folder is watched"
@@ -2032,10 +2081,9 @@ mod tests {
             // The watch needs a moment to start; then a save reaches the page once it has settled.
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             std::fs::write(&path, "<p>two</p>").unwrap();
-            let told = tokio::time::timeout(std::time::Duration::from_secs(5), page.rx.recv())
+            let told = tokio::time::timeout(std::time::Duration::from_secs(5), page.queue.front())
                 .await
-                .expect("the page is told")
-                .unwrap();
+                .expect("the page is told");
             let told: Value = serde_json::from_str(&told).unwrap();
             assert_eq!(
                 (&told["event"]["source"], &told["event"]["type"]),

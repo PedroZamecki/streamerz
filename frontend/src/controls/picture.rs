@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 const BUDGET: usize = 48 << 20;
 /// Pictures kept, at most, whatever their size (one that can't be read costs nothing but its place).
 const MOST: usize = 4096;
-/// Decoded bytes kept for pixel-modified emotes (flipped, sepia, cursed, hyperRed).
+/// Decoded pixels and frame storage kept for modified emotes (flipped, sepia, cursed, hyperRed).
 const MOD_BUDGET: usize = 4 << 20;
 /// Pixel-modified emote variants kept, at most.
 const MOD_MOST: usize = 64;
+/// Work submitted to the shared background executor at once.
+const MOD_JOBS: usize = 4;
 /// A picture drawn this recently counts as on screen.
 const IN_USE: Duration = Duration::from_secs(2);
 /// Every so many loads, pictures decoded since they were last drawn are counted too.
@@ -93,7 +95,7 @@ struct Entry {
 
 struct ModEntry {
     base_id: ImageId,
-    image: Arc<RenderImage>,
+    image: Option<Arc<RenderImage>>,
     used: Instant,
     bytes: usize,
 }
@@ -106,7 +108,9 @@ pub struct PictureCache {
     budget: usize,
     /// Bounded cache of pixel-transformed variants (flipped, sepia, cursed, hyperRed) for on-screen emotes.
     modified: HashMap<(u64, u8), ModEntry>,
+    /// Includes reserved output bytes for transforms still in progress.
     mod_bytes: usize,
+    mod_jobs: usize,
     loads: u32,
     /// Pictures asked for and still being decoded: counted once they're done.
     uncounted: Vec<u64>,
@@ -141,7 +145,9 @@ pub fn cache(cx: &mut App) -> Entity<PictureCache> {
             }
         }
         for (_, entry) in cache.modified.drain() {
-            cx.drop_image(entry.image, None);
+            if let Some(image) = entry.image {
+                cx.drop_image(image, None);
+            }
         }
     })
     .detach();
@@ -190,8 +196,8 @@ impl PictureCache {
         self.bytes > self.budget || self.items.len() > MOST
     }
 
-    fn mod_over(&self) -> bool {
-        self.mod_bytes > MOD_BUDGET || self.modified.len() > MOD_MOST
+    fn mod_fits(&self, bytes: usize) -> bool {
+        bytes <= MOD_BUDGET - self.mod_bytes && self.modified.len() < MOD_MOST
     }
 
     /// Counts the pictures decoded since they were last asked for (they finish in the background, and
@@ -213,8 +219,7 @@ impl PictureCache {
         });
     }
 
-    /// Transforms every frame of a decoded BGRA `RenderImage` once according to `pixel_bits`,
-    /// preserving per-frame delays so animated emotes keep playing on the shared clock.
+    /// Shows the base while its transform is in progress or the cache is full.
     fn load_modified(
         &mut self,
         resource: &Resource,
@@ -222,76 +227,101 @@ impl PictureCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Arc<RenderImage>> {
-        let now = Instant::now();
-        // Capture the previous frame's timestamp before `self.load` updates `self.last` to `now`.
-        let drawn = self.last.unwrap_or(now);
+        let previous = self.last;
         let base = self.load(resource, window, cx).and_then(Result::ok)?;
         if pixel_bits == 0 || base.frame_count() == 0 {
             return Some(base);
         }
-        let mod_key = (key(resource), pixel_bits);
+        let now = self.last.unwrap_or_else(Instant::now);
+        let resource_key = key(resource);
+        let mod_key = (resource_key, pixel_bits);
         if let Some(entry) = self.modified.get_mut(&mod_key) {
             if entry.base_id == base.id {
                 entry.used = now;
-                return Some(entry.image.clone());
+                return Some(entry.image.clone().unwrap_or(base));
+            }
+            if entry.image.is_none() {
+                return Some(base);
             }
             let old = self.modified.remove(&mod_key).unwrap();
             self.mod_bytes -= old.bytes;
-            cx.drop_image(old.image, Some(window));
+            cx.drop_image(old.image.unwrap(), Some(window));
         }
-        let image = transform_image(&base, pixel_bits);
-        let bytes = decoded_bytes(&image).max(1);
+        let bytes = self
+            .items
+            .get(&resource_key)
+            .map_or_else(|| decoded_bytes(&base).max(1), |entry| entry.bytes)
+            .saturating_add(base.frame_count().saturating_mul(std::mem::size_of::<image::Frame>()));
+        if bytes > MOD_BUDGET || self.mod_jobs == MOD_JOBS {
+            return Some(base);
+        }
+        for image in self.make_room_for_modified(previous.unwrap_or(now), bytes) {
+            cx.drop_image(image, Some(window));
+        }
+        if !self.mod_fits(bytes) {
+            return Some(base);
+        }
+        let cache = cx.global::<Shared>().0.downgrade();
         self.mod_bytes += bytes;
+        self.mod_jobs += 1;
         self.modified.insert(
             mod_key,
             ModEntry {
                 base_id: base.id,
-                image: image.clone(),
+                image: None,
                 used: now,
                 bytes,
             },
         );
-        self.trim(drawn, window, cx);
-        Some(image)
+        let source = base.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { transform_image(&source, pixel_bits) });
+        cx.spawn(async move |cx| {
+            let image = task.await;
+            if cache
+                .update(cx, |cache, _| {
+                    cache.mod_jobs -= 1;
+                    cache.modified.get_mut(&mod_key).unwrap().image = Some(image);
+                })
+                .is_ok()
+            {
+                cx.refresh();
+            }
+        })
+        .detach();
+        Some(base)
     }
 
-    /// Removes off-screen modified variants, oldest first, until the modified cache fits its budget.
-    /// Never removes an on-screen or just-inserted image (which `paint_image` is about to upload).
-    fn take_off_screen_modified(&mut self, drawn: Instant) -> Vec<Arc<RenderImage>> {
-        if !self.mod_over() {
+    /// Removes finished off-screen variants, oldest first, to fit a new reservation.
+    fn make_room_for_modified(&mut self, drawn: Instant, bytes: usize) -> Vec<Arc<RenderImage>> {
+        if self.mod_fits(bytes) {
             return Vec::new();
         }
         let mut old: Vec<(Instant, (u64, u8))> = self
             .modified
             .iter()
-            .filter(|(_, entry)| off_screen(self.left, drawn, entry.used))
+            .filter(|(_, entry)| entry.image.is_some() && off_screen(self.left, drawn, entry.used))
             .map(|(k, entry)| (entry.used, *k))
             .collect();
         old.sort_unstable();
         let mut dropped = Vec::new();
         for (_, mod_key) in old {
-            if !self.mod_over() {
+            if self.mod_fits(bytes) {
                 break;
             }
             if let Some(entry) = self.modified.remove(&mod_key) {
                 self.mod_bytes -= entry.bytes;
-                dropped.push(entry.image);
+                dropped.push(entry.image.unwrap());
             }
         }
         dropped
-    }
-
-    fn trim_modified(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
-        for image in self.take_off_screen_modified(drawn) {
-            cx.drop_image(image, Some(window));
-        }
     }
 
     /// Lets go of the pictures not drawn lately, oldest first, until the rest fits the budget. Over it
     /// still (everything held was on screen), it tries again once they've had time to leave it, so the
     /// cache shrinks back even when no new picture comes.
     fn trim(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
-        self.trim_modified(drawn, window, cx);
         if self.over() {
             let mut old: Vec<(Instant, u64)> = self
                 .items
@@ -312,7 +342,7 @@ impl PictureCache {
                 }
             }
         }
-        if (self.over() || self.mod_over()) && !self.retrim && self.retried != self.last {
+        if self.over() && !self.retrim && self.retried != self.last {
             self.retrim = true;
             let Some(shared) = cx.try_global::<Shared>() else {
                 return;
@@ -852,7 +882,7 @@ mod tests {
         let now = Instant::now();
         let old = now - Duration::from_secs(10);
         let mut cache = PictureCache::default();
-        let half = (MOD_BUDGET / 2) + 1;
+        let half = MOD_BUDGET / 2;
         let put = |cache: &mut PictureCache, key: u64, used: Instant| {
             let image = Arc::new(gif(&[50]));
             cache.mod_bytes += half;
@@ -860,7 +890,7 @@ mod tests {
                 (key, Mods::FLIP_X),
                 ModEntry {
                     base_id: image.id,
-                    image,
+                    image: Some(image),
                     used,
                     bytes: half,
                 },
@@ -868,18 +898,25 @@ mod tests {
         };
         put(&mut cache, 1, old);
         put(&mut cache, 2, now);
-        assert!(cache.mod_over());
+        assert!(!cache.mod_fits(half));
 
-        let dropped = cache.take_off_screen_modified(now);
+        let dropped = cache.make_room_for_modified(now, half);
         assert_eq!(dropped.len(), 1);
         assert!(!cache.modified.contains_key(&(1, Mods::FLIP_X)));
         assert!(cache.modified.contains_key(&(2, Mods::FLIP_X)));
         assert_eq!(cache.mod_bytes, half);
 
-        // Two on-screen variants over budget stay kept until they go off-screen.
+        // Both places are in use, so a third transform cannot reserve space.
         put(&mut cache, 3, now);
-        assert!(cache.mod_over());
-        assert!(cache.take_off_screen_modified(now).is_empty());
+        assert!(cache.make_room_for_modified(now, half).is_empty());
+        assert!(!cache.mod_fits(half));
+
+        // A pending job keeps its reservation after scrolling, until the transform completes.
+        let pending = cache.modified.get_mut(&(3, Mods::FLIP_X)).unwrap();
+        pending.image = None;
+        pending.used = old;
+        assert!(cache.make_room_for_modified(now, half).is_empty());
+        assert!(!cache.mod_fits(half));
         assert_eq!(cache.modified.len(), 2);
     }
 }

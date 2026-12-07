@@ -8,8 +8,8 @@
   ... --no-stall                                             (every subscriber reads: no client stays behind)
 
 Streamerz runs in dev mode (its own isolated settings, port 8097; nothing of the real install is touched).
-BINARY is a release build with the dev-ui feature: a debug or fast build turns the HTTP server off and the
-window on at start, so the HTTP load and --hidden would measure nothing. Pages are switched with the dev
+BINARY is a release build with the dev-ui feature: a debug or fast build forces the window on at start.
+The harness enables HTTP before starting the load. Pages are switched with the dev
 `page` command, so the press that reads a page ahead isn't part of the page switch timed here.
 The load comes in cycles, each a burst of every kind of work followed by a quiet minute; the memory left
 after each quiet minute should stay level from cycle to cycle. A leak shows as a slope.
@@ -29,7 +29,7 @@ Each burst, all at once:
 Sampled every second: RSS, PSS, anonymous memory, peak, threads, open files and CPU of the program and of its
 window process, and the latency of what was asked. Written to --out as samples.json and summary.json.
 """
-import base64, http.server, json, os, random, shutil, signal, socket, statistics, struct, subprocess, sys
+import base64, http.server, json, os, random, select, shutil, signal, socket, statistics, struct, subprocess, sys
 import tempfile, threading, time, urllib.request, zlib
 
 A = sys.argv[1:]
@@ -451,6 +451,10 @@ def subscriber(reads):
                                              "Raw": ["Action", "SubAction", "ActionCompleted"], "Command": ["Triggered"]})
         return ws
     ws = connect()
+    hangups = select.POLLRDHUP | select.POLLHUP | select.POLLERR
+    if not reads:
+        closed = select.poll()
+        closed.register(ws.s, hangups)
     while not stop_all.is_set():
         if reads:
             try:
@@ -464,28 +468,18 @@ def subscriber(reads):
                     failed("subscriber", e)
                     return
         else:
-            # Never reads, but notices when it's let go (the socket closes) and comes back to stall again.
-            time.sleep(1)
-            try:
-                ws.s.setblocking(False)
-                gone = ws.s.recv(1, socket.MSG_PEEK) == b""
-            except BlockingIOError:
-                gone = False
-            except OSError:
-                gone = True
-            finally:
-                try:
-                    ws.s.setblocking(True)
-                except OSError:
-                    pass
-            if gone:
+            # A half-close is visible even while the socket still has unread event bytes.
+            if closed.poll(1000):
                 count("stalled subscribers let go")
+                closed.unregister(ws.s)
+                ws.close()
                 try:
-                    ws.s.close()
                     ws = connect()
+                    closed.register(ws.s, hangups)
                 except (OSError, EOFError, RuntimeError) as e:
                     failed("subscriber", e)
                     return
+    ws.close()
 
 
 def churn():
@@ -713,6 +707,37 @@ def slope(points):
     return round(3600 * sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den, 2) if den else None
 
 
+def wait_http(action_id=None):
+    deadline = time.monotonic() + 15
+    url = f"http://127.0.0.1:{HTTP_PORT}/GetActions"
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as response:
+                reply = json.load(response)
+                actions = reply.get("actions") if isinstance(reply, dict) else None
+                if isinstance(actions, list) and (action_id is None or any(
+                        isinstance(action, dict) and action.get("id") == action_id for action in actions)):
+                    return
+                why = "unexpected GetActions reply"
+        except (OSError, ValueError) as e:
+            why = str(e)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"HTTP server at {url} is not ready: {why}")
+        time.sleep(0.1)
+
+
+def stop_app(app):
+    if app and app.poll() is None:
+        try:
+            os.killpg(app.pid, signal.SIGTERM)
+            app.wait(15)
+        except subprocess.TimeoutExpired:
+            os.killpg(app.pid, signal.SIGKILL)
+            app.wait()
+        except ProcessLookupError:
+            app.wait()
+
+
 def main():
     home = tempfile.mkdtemp(prefix="torture-home-")
     env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "STREAMERZ_CONFIG")}
@@ -738,25 +763,39 @@ def main():
         app = subprocess.Popen([BIN] + (["--hidden"] if HIDDEN else []), env=env, stdout=log, stderr=log,
                                start_new_session=True)
         root = app.pid
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", IMG_PORT), Pictures)
+    try:
+        for _ in range(300):
+            try:
+                ws = Ws(timeout=1)
+                break
+            except (OSError, EOFError):
+                time.sleep(0.1)
+        else:
+            raise RuntimeError(f"no WebSocket server on port {PORT}")
+        ws.s.settimeout(30)
+        if not SB:
+            http = ws.ask(request="StreamerzSave", what="server_http",
+                          item={"address": "127.0.0.1", "port": HTTP_PORT, "autoStart": True})
+            if http.get("status") != "ok":
+                raise RuntimeError(f"cannot enable the HTTP server: {http}")
+            for p in PLATFORMS:
+                ws.ask(request="SimulateChatConnection", platform=p, connected=True)
+            actions = install(ws)
+            reply = next(action for action in actions if action["name"] == "torture reply")
+            wait_http(reply["id"])
+        else:
+            wait_http()
+        ws.close()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", IMG_PORT), Pictures)
+    except (OSError, EOFError, RuntimeError, ValueError) as e:
+        stop_app(app)
+        shutil.rmtree(home, ignore_errors=True)
+        sys.exit(str(e))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    ws = None
-    for _ in range(300):
-        try:
-            ws = Ws()
-            break
-        except OSError:
-            time.sleep(0.1)
-    if not ws:
-        sys.exit("no WebSocket server")
     t0 = time.monotonic()
     threads = [threading.Thread(target=sampler, args=(root, t0), daemon=True)]
     page_names = []
     if not SB:
-        for p in PLATFORMS:
-            ws.ask(request="SimulateChatConnection", platform=p, connected=True)
-        # The HTTP server may take the settings a moment later.
-        install(ws)
         if not HIDDEN:
             page_names = ["Chat", "Stream", "Accounts", "Community", "Moderation", "Polls", "Rewards", "Actions",
                           "Commands", "Timers", "Files", "Overlays", "Sounds", "Queues", "Groups", "Plugins",
@@ -807,12 +846,7 @@ def main():
     queue.put(None)
     threads[-1].join(5)
     alive = app is None or app.poll() is None
-    if app:
-        try:
-            os.killpg(app.pid, signal.SIGTERM)
-            app.wait(15)
-        except (subprocess.TimeoutExpired, ProcessLookupError):
-            os.killpg(app.pid, signal.SIGKILL)
+    stop_app(app)
     server.shutdown()
     summary = {"target": "Streamer.bot" if SB else BIN, "alive": alive, "minutes": MINUTES, "cycles": CYCLES,
                "rate": RATE, "hidden": HIDDEN, "counts": counts, "errors": errors,

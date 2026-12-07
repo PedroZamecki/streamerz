@@ -8,7 +8,9 @@
 //! messages every other way got is broken, even when its socket looks alive: it is reconnected.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feed {
@@ -45,12 +47,92 @@ impl Feed {
 
 /// What a way says to the live's reader.
 pub enum Event {
-    Up(Feed),
-    Frame(Feed, Vec<u8>),
-    Down(Feed, String),
+    Up,
+    Frame(Vec<u8>, OwnedSemaphorePermit, OwnedSemaphorePermit),
+    Down(String),
 }
 
-pub type Tx = tokio::sync::mpsc::UnboundedSender<Event>;
+const FRAMES_PER_FEED: usize = 20;
+const BYTES_PER_FEED: usize = 5 << 20;
+
+pub struct Update {
+    pub feed: Feed,
+    pub generation: u64,
+    pub event: Event,
+}
+
+pub struct Queue {
+    tx: mpsc::Sender<Update>,
+    bytes: [Arc<Semaphore>; ALL.len()],
+    frames: [Arc<Semaphore>; ALL.len()],
+}
+
+pub fn channel() -> (Queue, mpsc::Receiver<Update>) {
+    let (tx, rx) = mpsc::channel((FRAMES_PER_FEED + 2) * ALL.len());
+    let bytes = std::array::from_fn(|_| Arc::new(Semaphore::new(BYTES_PER_FEED)));
+    let frames = std::array::from_fn(|_| Arc::new(Semaphore::new(FRAMES_PER_FEED)));
+    (Queue { tx, bytes, frames }, rx)
+}
+
+impl Queue {
+    pub fn way(&self, feed: Feed, generation: u64) -> Tx {
+        Tx {
+            tx: self.tx.clone(),
+            bytes: self.bytes[feed as usize].clone(),
+            frames: self.frames[feed as usize].clone(),
+            feed,
+            generation,
+        }
+    }
+}
+
+pub struct Tx {
+    tx: mpsc::Sender<Update>,
+    bytes: Arc<Semaphore>,
+    frames: Arc<Semaphore>,
+    feed: Feed,
+    generation: u64,
+}
+
+impl Tx {
+    fn update(&self, event: Event) -> Update {
+        Update {
+            feed: self.feed,
+            generation: self.generation,
+            event,
+        }
+    }
+
+    pub async fn up(&self) -> Result<(), String> {
+        self.tx.send(self.update(Event::Up)).await.map_err(|_| "closed".into())
+    }
+
+    pub async fn down(&self, why: String) {
+        let _ = self.tx.send(self.update(Event::Down(why))).await;
+    }
+
+    /// End the way on overload so it reconnects. Backpressure here would queue the same frames
+    /// upstream in the relay. The permit accounts for the bytes until the reader processes them.
+    pub fn frame(&self, data: Vec<u8>) -> Result<(), String> {
+        let permits = u32::try_from(data.capacity()).map_err(|_| "frame queue overloaded")?;
+        let frame = self
+            .frames
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "frame queue overloaded")?;
+        let bytes = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(permits)
+            .map_err(|_| "frame queue overloaded")?;
+        self.tx
+            .try_send(self.update(Event::Frame(data, bytes, frame)))
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => "frame queue overloaded".into(),
+                mpsc::error::TrySendError::Closed(_) => "closed".into(),
+            })
+    }
+}
 
 /// How long a message has to reach every way before one that hasn't got it counts as missing it.
 pub const GRACE: Duration = Duration::from_secs(15);
@@ -132,7 +214,8 @@ impl Check {
     }
 
     /// Whether `id` was already seen (by any way).
-    pub fn knows(&self, id: u64) -> bool {
+    #[cfg(test)]
+    fn knows(&self, id: u64) -> bool {
         self.seen.contains_key(&id)
     }
 
@@ -200,6 +283,22 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flooded_feed_has_its_own_frame_and_byte_limits() {
+        let (queue, mut rx) = channel();
+        let native = queue.way(Feed::Native, 1);
+        let browser = queue.way(Feed::Browser, 2);
+        for _ in 0..FRAMES_PER_FEED {
+            native.frame(vec![0]).unwrap();
+        }
+        assert!(native.frame(vec![0]).is_err());
+        assert!(queue.way(Feed::Native, 3).frame(vec![0]).is_err());
+        browser.frame(vec![0; BYTES_PER_FEED]).unwrap();
+        assert!(browser.frame(vec![0]).is_err());
+        drop(rx.try_recv().unwrap());
+        native.frame(vec![0]).unwrap();
+    }
 
     fn at(start: Instant, secs: u64) -> Instant {
         start + Duration::from_secs(secs)

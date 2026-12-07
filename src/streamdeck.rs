@@ -10,7 +10,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -98,11 +97,7 @@ struct Gone(Rc<Engine>, u64);
 impl Drop for Gone {
     fn drop(&mut self) {
         self.0.stream_deck_remove(self.1);
-        self.0.listen(
-            self.1,
-            &crate::engine::events::Subs::new(),
-            &tokio::sync::mpsc::unbounded_channel().0,
-        );
+        self.0.unlisten(self.1);
         self.0.fire(
             T_DISCONNECTED,
             "Disconnected",
@@ -123,7 +118,7 @@ async fn connection(e: &Rc<Engine>, tcp: tokio::net::TcpStream, id: u64) -> Resu
     let (mut sink, mut stream) = ws.split();
     // What the sub-actions push, and the events it subscribed to.
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
+    let queue = Rc::new(crate::engine::events::EventQueue::default());
     e.stream_deck_add(id, push_tx);
     let _gone = Gone(e.clone(), id);
     e.fire(
@@ -136,45 +131,58 @@ async fn connection(e: &Rc<Engine>, tcp: tokio::net::TcpStream, id: u64) -> Resu
     );
     e.emit("StreamDeck", "Connected", || json!({}));
     let mut subs = crate::engine::events::Subs::new();
-    loop {
-        let out: String = tokio::select! {
-            m = stream.next() => {
-                let t = match m {
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Ping(data))) => {
-                        sink.send(Message::Pong(data)).await.map_err(|x| x.to_string())?;
-                        continue;
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
-                    _ => continue,
-                };
-                let Ok(mut req) = serde_json::from_str::<Value>(&t) else { continue };
-                let rid = req.get("id").cloned().unwrap_or(Value::Null);
-                match req["request"].as_str().unwrap_or("") {
-                    "Subscribe" | "UnSubscribe" => {
-                        let ev = req.get("events").cloned().unwrap_or(json!({}));
-                        crate::engine::events::update(&mut subs, &ev, req["request"] == "Subscribe");
-                        e.listen(id, &subs, &ev_tx);
-                        json!({"id": rid, "events": ev, "status": "ok"}).to_string()
-                    }
-                    // A button: the action runs with where it came from, as Streamer.bot's does.
-                    "DoAction" => {
-                        if let Some(a) = req["args"].as_object_mut() {
-                            a.insert("__source".into(), T_ACTION.into());
-                            a.insert("eventSource".into(), "streamdeck".into());
-                        } else {
-                            req["args"] = json!({"__source": T_ACTION, "eventSource": "streamdeck"});
+    let session = async {
+        loop {
+            let out: String = tokio::select! {
+                m = stream.next() => {
+                    let t = match m {
+                        Some(Ok(Message::Text(t))) => t,
+                        Some(Ok(Message::Ping(data))) => {
+                            sink.send(Message::Pong(data)).await.map_err(|x| x.to_string())?;
+                            continue;
                         }
-                        crate::servers::answer(e, &req, false).unwrap_or(json!({"id": rid})).to_string()
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
+                        _ => continue,
+                    };
+                    let Ok(mut req) = serde_json::from_str::<Value>(&t) else { continue };
+                    let rid = req.get("id").cloned().unwrap_or(Value::Null);
+                    match req["request"].as_str().unwrap_or("") {
+                        "Subscribe" | "UnSubscribe" => {
+                            let ev = req.get("events").cloned().unwrap_or(json!({}));
+                            crate::engine::events::update(&mut subs, &ev, req["request"] == "Subscribe");
+                            e.listen_external(id, &subs, &queue);
+                            json!({"id": rid, "events": ev, "status": "ok"}).to_string()
+                        }
+                        // A button: the action runs with where it came from, as Streamer.bot's does.
+                        "DoAction" => {
+                            if let Some(a) = req["args"].as_object_mut() {
+                                a.insert("__source".into(), T_ACTION.into());
+                                a.insert("eventSource".into(), "streamdeck".into());
+                            } else {
+                                req["args"] = json!({"__source": T_ACTION, "eventSource": "streamdeck"});
+                            }
+                            crate::servers::answer(e, &req, false).unwrap_or(json!({"id": rid})).to_string()
+                        }
+                        _ => crate::servers::answer(e, &req, false).unwrap_or(json!({"id": rid})).to_string(),
                     }
-                    _ => crate::servers::answer(e, &req, false).unwrap_or(json!({"id": rid})).to_string(),
                 }
-            }
-            p = push_rx.recv() => match p { Some(p) => p, None => return Ok(()) },
-            v = ev_rx.recv() => match v { Some(v) => v.to_string(), None => continue },
-        };
-        sink.send(Message::Text(out.into())).await.map_err(|x| x.to_string())?;
+                p = push_rx.recv() => match p { Some(p) => p, None => return Ok(()) },
+                event = queue.front() => {
+                    sink.send(Message::Text(event.to_string().into())).await.map_err(|x| x.to_string())?;
+                    queue.sent();
+                    continue;
+                }
+            };
+            sink.send(Message::Text(out.into())).await.map_err(|x| x.to_string())?;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = queue.overloaded() => {}
+        result = session => return result,
     }
+    crate::servers::close_overloaded(&mut sink).await;
+    Ok(())
 }
 
 /// What a Stream Deck sub-action pushes to the plugin, by its code and fields (already expanded).

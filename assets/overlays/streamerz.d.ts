@@ -275,6 +275,7 @@ declare namespace Streamerz {
      * names ("ObsStudio.SceneChanged") still work; the handler is given the current one.
      */
     event(name: string, fn: (data: any, name: string) => void): Api;
+    offEvent(name: string, fn: (data: any, name: string) => void): Api;
 
     /** Every chat message of every connected platform. Needs `chat.read`. */
     chat(fn: (line: Line) => void, options?: { history?: number; removed?: (removed: Removed) => void }): Api;

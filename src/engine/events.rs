@@ -5,34 +5,73 @@
 use super::globals::iso_now;
 use super::Engine;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{mpsc::UnboundedSender, Notify};
 
-/// Events an outside reader may leave waiting for a while. A client that reads slower than events
-/// come (a stuck script, a page in a frozen browser) is let go once it stays this far behind for
-/// `PATIENCE`, or at once past `LIMIT`; otherwise what waits for it would grow for as long as it
-/// stays connected. A short pause under a flood is let through.
-pub const BACKLOG: usize = 4096;
-pub const LIMIT: usize = 32768;
-pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const MAX_PENDING_EVENTS: usize = 4096;
+pub const MAX_PENDING_BYTES: usize = 8 << 20;
 
-/// How far behind one outside reader is, and since when.
 #[derive(Default)]
-pub struct Lag(Option<std::time::Instant>);
+struct Pending {
+    events: VecDeque<Arc<str>>,
+    bytes: usize,
+    overloaded: bool,
+}
 
-impl Lag {
-    /// The reader has fallen too far behind, for too long (see `BACKLOG`).
-    pub fn too_far(&mut self, rx: &UnboundedReceiver<Arc<str>>) -> bool {
-        let waiting = rx.len();
-        if waiting >= LIMIT {
-            return true;
-        }
-        if waiting < BACKLOG {
-            self.0 = None;
+/// One external reader's live events. The front stays charged until the socket accepts the write.
+#[derive(Default)]
+pub struct EventQueue {
+    pending: RefCell<Pending>,
+    ready: Notify,
+    overflow: Notify,
+}
+
+impl EventQueue {
+    fn enqueue(&self, event: &Arc<str>) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        if pending.overloaded {
             return false;
         }
-        self.0.get_or_insert_with(std::time::Instant::now).elapsed() >= PATIENCE
+        if pending.events.len() == MAX_PENDING_EVENTS || event.len() > MAX_PENDING_BYTES - pending.bytes {
+            *pending = Pending {
+                overloaded: true,
+                ..Pending::default()
+            };
+            self.overflow.notify_one();
+            return false;
+        }
+        if pending.events.is_empty() {
+            self.ready.notify_one();
+        }
+        pending.bytes += event.len();
+        pending.events.push_back(event.clone());
+        true
+    }
+
+    pub async fn front(&self) -> Arc<str> {
+        loop {
+            if let Some(event) = self.pending.borrow().events.front() {
+                return event.clone();
+            }
+            self.ready.notified().await;
+        }
+    }
+
+    pub fn sent(&self) {
+        let mut pending = self.pending.borrow_mut();
+        if let Some(event) = pending.events.pop_front() {
+            pending.bytes -= event.len();
+        }
+    }
+
+    /// Race this against the whole session, including writes and requests that await other services.
+    pub async fn overloaded(&self) {
+        if !self.pending.borrow().overloaded {
+            self.overflow.notified().await;
+        }
     }
 }
 
@@ -40,9 +79,23 @@ impl Lag {
 pub type Subs = HashMap<String, HashSet<String>>;
 
 pub struct Listener {
-    pub id: u64,
-    pub subs: Subs,
-    pub tx: UnboundedSender<Arc<str>>,
+    id: u64,
+    subs: Subs,
+    target: Target,
+}
+
+enum Target {
+    Internal(UnboundedSender<Arc<str>>),
+    External(Weak<EventQueue>),
+}
+
+impl Target {
+    fn enqueue(&self, event: &Arc<str>) -> bool {
+        match self {
+            Self::Internal(tx) => tx.send(event.clone()).is_ok(),
+            Self::External(queue) => queue.upgrade().is_some_and(|queue| queue.enqueue(event)),
+        }
+    }
 }
 
 fn wants(subs: &Subs, source: &str, kind: &str) -> bool {
@@ -101,10 +154,10 @@ impl Engine {
         let msg: Arc<str> = json!({"timeStamp": iso_now(), "event": {"source": source, "type": kind}, "data": payload})
             .to_string()
             .into();
-        // Closed connections drop out here.
+        // Closed and overloaded connections drop out at admission.
         self.hub
             .borrow_mut()
-            .retain(|l| !wants(&l.subs, source, kind) || l.tx.send(msg.clone()).is_ok());
+            .retain(|l| !wants(&l.subs, source, kind) || l.target.enqueue(&msg));
     }
 
     /// Whether anyone listens to this event (to skip work for Raw events).
@@ -120,15 +173,30 @@ impl Engine {
             .any(|l| l.subs.get(source).is_some_and(|t| !t.is_empty()))
     }
 
-    /// A connection's current subscriptions changed (an empty set removes it).
+    /// A temporary subscription used inside the engine.
     pub fn listen(&self, id: u64, subs: &Subs, tx: &UnboundedSender<Arc<str>>) {
+        self.set_listener(id, subs, Target::Internal(tx.clone()));
+    }
+
+    /// An external event feed's subscriptions changed (an empty set removes it).
+    pub fn listen_external(&self, id: u64, subs: &Subs, queue: &Rc<EventQueue>) {
+        if !queue.pending.borrow().overloaded {
+            self.set_listener(id, subs, Target::External(Rc::downgrade(queue)));
+        }
+    }
+
+    pub fn unlisten(&self, id: u64) {
+        self.hub.borrow_mut().retain(|listener| listener.id != id);
+    }
+
+    fn set_listener(&self, id: u64, subs: &Subs, target: Target) {
         let mut hub = self.hub.borrow_mut();
         hub.retain(|l| l.id != id);
         if !subs.is_empty() {
             hub.push(Listener {
                 id,
                 subs: subs.clone(),
-                tx: tx.clone(),
+                target,
             });
         }
     }
@@ -156,29 +224,27 @@ mod tests {
         assert!(wants(&subs, "Kick", "Kind1000"));
     }
 
-    // Under a flood of events a client that kept reading, only slower, made the backlog for it grow
-    // without end.
-    #[test]
-    fn a_reader_that_stays_behind_is_let_go_and_a_short_pause_is_not() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
-        let event: Arc<str> = "{}".into();
-        let mut lag = Lag::default();
-        for _ in 0..BACKLOG {
-            tx.send(event.clone()).unwrap();
+    #[tokio::test]
+    async fn admission_enforces_count_and_bytes_including_the_frame_being_written() {
+        for (one, count) in [
+            ("{}".into(), MAX_PENDING_EVENTS),
+            ("a".repeat(MAX_PENDING_BYTES / 2), 2),
+        ] {
+            let queue = EventQueue::default();
+            let event: Arc<str> = one.into();
+            assert!(queue.enqueue(&event));
+            assert!(Arc::ptr_eq(&queue.front().await, &event));
+            for _ in 1..count {
+                assert!(queue.enqueue(&event));
+            }
+            queue.sent();
+            assert!(queue.enqueue(&event), "a completed write returns its capacity");
+            assert!(!queue.enqueue(&event));
+            queue.overloaded().await;
+            assert!(queue.pending.borrow().events.is_empty());
+            assert_eq!(queue.pending.borrow().bytes, 0);
+            assert!(!queue.enqueue(&event), "the old listener cannot resume");
         }
-        assert!(!lag.too_far(&rx));
-        // Behind since longer than the patience.
-        lag.0 = Some(std::time::Instant::now() - PATIENCE);
-        assert!(lag.too_far(&rx));
-        // Caught up: forgiven.
-        let mut rx = rx;
-        while rx.try_recv().is_ok() {}
-        assert!(!lag.too_far(&rx));
-        assert!(lag.0.is_none());
-        for _ in 0..LIMIT {
-            tx.send(event.clone()).unwrap();
-        }
-        assert!(lag.too_far(&rx));
     }
 
     #[test]

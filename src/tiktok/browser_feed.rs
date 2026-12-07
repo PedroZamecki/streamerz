@@ -6,7 +6,7 @@
 //!
 //! The browser runs only while the live is read, with a profile of its own that goes with it.
 
-use super::feeds::{Event, Feed, Tx};
+use super::feeds::Tx;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -28,12 +28,12 @@ const LIGHT: [&str; 7] = [
 ];
 
 /// Reads `url` (the live's WebSocket) until it ends; the reason it ended.
-pub async fn run(url: String, ttwid: String, tx: Tx, out: mpsc::UnboundedReceiver<Vec<u8>>) -> String {
+pub async fn run(url: String, ttwid: String, tx: &Tx, out: mpsc::UnboundedReceiver<Vec<u8>>) -> String {
     let browser = match crate::overlay_shot::launch_with(800, 600, true, &LIGHT) {
         Ok(browser) => browser,
         Err(err) => return err,
     };
-    let why = read(&browser.profile, &url, &ttwid, &tx, out)
+    let why = read(&browser.profile, &url, &ttwid, tx, out)
         .await
         .err()
         .unwrap_or_else(|| "closed".into());
@@ -142,7 +142,7 @@ async fn read(
             .to_owned();
         return Err(format!("TikTok's live {why}"));
     }
-    let _ = tx.send(Event::Up(Feed::Browser));
+    tx.up().await?;
     loop {
         tokio::select! {
             bytes = out.recv() => {
@@ -165,7 +165,7 @@ async fn read(
                         use base64::Engine as _;
                         let data = message["params"]["response"]["payloadData"].as_str().unwrap_or_default();
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                            let _ = tx.send(Event::Frame(Feed::Browser, bytes));
+                            tx.frame(bytes)?;
                         }
                     }
                     "Network.webSocketClosed" => return Err("TikTok closed the hidden browser's connection".into()),

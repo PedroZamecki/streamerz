@@ -436,7 +436,7 @@
       if (line.cost != null) {
         const cost = make("span", "sz-cost");
         if (line.costIcon) cost.append(picture("sz-icon", streamerz.icon(line.costIcon, line.accent)));
-        cost.append(String(line.cost));
+        cost.append(make("span", "sz-count", String(line.cost)));
         el.append(cost);
       }
       if (line.text || (line.parts || []).length) {
@@ -605,8 +605,22 @@
     event(name, fn) {
       name = current(name);
       (handlers["event:" + name] ||= []).push(fn);
+      const added = !events.has(name);
       events.add(name);
-      connect();
+      if (added || !source) connect();
+      return streamerz;
+    },
+    // Remove this listener. Reconnect only when the last listener for the event is gone.
+    offEvent(name, fn) {
+      name = current(name);
+      const key = "event:" + name;
+      const listeners = handlers[key];
+      if (!listeners) return streamerz;
+      handlers[key] = listeners.filter(listener => listener !== fn);
+      if (!handlers[key].length) {
+        delete handlers[key];
+        if (events.delete(name)) connect();
+      }
       return streamerz;
     },
   };
