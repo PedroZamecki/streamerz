@@ -2582,6 +2582,15 @@ pub fn parse_irc_recent_message(raw: &str, broadcaster_id: &str) -> Option<crate
             }
         }
     }
+    if m.tag("bits").parse::<u64>().unwrap_or(0) > 0 {
+        for word in text.split(' ') {
+            if let Some((_, _, url)) = crate::emotes::match_cheermote(word) {
+                if !emotes.iter().any(|(n, _): &(String, String)| n == word) {
+                    emotes.push((word.to_string(), url));
+                }
+            }
+        }
+    }
 
     let gif_event = json!({"message": {"fragments": crate::irc::message_fragments(&text, emotes_raw, gifs_raw)}});
     let gif = standalone_gif(&gif_event, &text).unwrap_or("").to_string();
@@ -2834,13 +2843,24 @@ pub(crate) fn handle_notification(
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter(|f| f["type"] == "emote")
-                    .filter_map(|f| {
-                        let url = format!(
-                            "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/2.0",
-                            f.pointer("/emote/id")?.as_str()?
-                        );
-                        Some((f["text"].as_str()?.to_string(), url))
+                    .filter_map(|f| match f["type"].as_str() {
+                        Some("emote") => {
+                            let url = format!(
+                                "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/2.0",
+                                f.pointer("/emote/id")?.as_str()?
+                            );
+                            Some((f["text"].as_str()?.to_string(), url))
+                        }
+                        Some("cheermote") => {
+                            let prefix = f.pointer("/cheermote/prefix")?.as_str()?;
+                            let bits = f
+                                .pointer("/cheermote/bits")
+                                .and_then(Value::as_u64)
+                                .or_else(|| f.pointer("/cheermote/tier").and_then(Value::as_u64))
+                                .unwrap_or(1);
+                            Some((f["text"].as_str()?.to_string(), crate::emotes::cheermote(prefix, bits)))
+                        }
+                        _ => None,
                     })
                     .collect(),
                 args: args.clone(),
@@ -6851,6 +6871,75 @@ mod gif_message_tests {
             let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
             assert!(lines[0].deleted);
             assert!(!lines[1].deleted);
+        });
+    }
+
+    #[test]
+    fn modified_twitch_emote_ids_and_cheermote_fragments_keep_their_pictures() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|c| c.window.chat.save_history = true);
+            let cfg = engine.cfg_tx();
+            let broadcaster = TwitchAccount {
+                user_id: "1000".into(),
+                login: "mainstreamer".into(),
+                display_name: "MainStreamer".into(),
+                token: Default::default(),
+            };
+            let msg = json!({
+                "broadcaster_user_id": "1000",
+                "chatter_user_id": "55",
+                "chatter_user_login": "ana",
+                "chatter_user_name": "Ana",
+                "message_id": "mod-cheer-1",
+                "message": {
+                    "text": "Kappa PogChamp Cheer100",
+                    "fragments": [
+                        {"type": "emote", "text": "Kappa", "emote": {"id": "25_HF"}},
+                        {"type": "text", "text": " "},
+                        {"type": "emote", "text": "PogChamp", "emote": {"id": "emotesv2_abc123_BW"}},
+                        {"type": "text", "text": " "},
+                        {"type": "cheermote", "text": "Cheer100", "cheermote": {"prefix": "Cheer", "bits": 100, "tier": 100}}
+                    ]
+                },
+                "cheer": {"bits": 100},
+                "badges": []
+            });
+            handle_notification(&engine, &broadcaster, cfg, "channel.chat.message", &msg);
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            let line = lines.iter().find(|l| l.msg_id == "mod-cheer-1").expect("chat line");
+            assert_eq!(
+                line.emotes[0],
+                (
+                    "Kappa".into(),
+                    "https://static-cdn.jtvnw.net/emoticons/v2/25_HF/default/dark/2.0".into()
+                )
+            );
+            assert_eq!(
+                line.emotes[1],
+                (
+                    "PogChamp".into(),
+                    "https://static-cdn.jtvnw.net/emoticons/v2/emotesv2_abc123_BW/default/dark/2.0".into()
+                )
+            );
+            assert_eq!(line.emotes[2].0, "Cheer100");
+            assert!(line.emotes[2].1.contains("cheer") && line.emotes[2].1.contains("100"));
+
+            for suffix in ["_HF", "_BW", "_SG", "_SQ", "_TK"] {
+                let raw = format!(
+                    "@badges=;color=#FF0000;display-name=Ana;emotes=25{suffix}:0-4;id=rec-{suffix};tmi-sent-ts=1700000000000;user-id=55;bits=100 :ana!ana@ana.tmi.twitch.tv PRIVMSG #mainstreamer :Kappa Cheer100"
+                );
+                let line = parse_irc_recent_message(&raw, "1000").expect("recent line");
+                assert_eq!(
+                    line.emotes[0],
+                    (
+                        "Kappa".into(),
+                        format!("https://static-cdn.jtvnw.net/emoticons/v2/25{suffix}/default/dark/2.0")
+                    )
+                );
+                assert_eq!(line.emotes[1].0, "Cheer100");
+            }
         });
     }
 }

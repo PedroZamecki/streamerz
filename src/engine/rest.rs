@@ -494,9 +494,24 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                // A test can say which words are emotes and where their pictures are: "emotes": [[name, url]].
+                // A test can say which words are emotes and where their pictures are: "emotes": [[name, url, kind?]].
                 for pair in extra.get("emotes").and_then(Value::as_array).into_iter().flatten() {
                     if let (Some(name), Some(url)) = (pair[0].as_str(), pair[1].as_str()) {
+                        if let Some(kind) = pair[2].as_str() {
+                            let bits = match kind {
+                                "zeroWidth" => crate::emotes::ZERO_WIDTH,
+                                "flipX" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 1),
+                                "flipY" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 2),
+                                "wide" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 3),
+                                "grey" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 9),
+                                "sepia" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 10),
+                                "hyperRed" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 12),
+                                "cursed" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 14),
+                                "cheer" => crate::emotes::CHEER,
+                                _ => 0,
+                            };
+                            crate::emotes::note_kind(url, bits);
+                        }
                         emotes.push((name.to_owned(), url.to_owned()));
                     }
                 }

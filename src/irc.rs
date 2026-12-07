@@ -148,6 +148,43 @@ pub(crate) fn message_fragments(text: &str, emotes: &str, gifs: &str) -> Vec<Val
     fragments(text, emotes)
 }
 
+/// Splits recognized cheermote words out of text fragments for IRC messages carrying `bits > 0`.
+fn cheer_fragments(list: Vec<Value>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(list.len());
+    for fragment in list {
+        if fragment["type"] != "text" {
+            out.push(fragment);
+            continue;
+        }
+        let Some(text) = fragment["text"].as_str() else {
+            out.push(fragment);
+            continue;
+        };
+        let mut plain = String::new();
+        for (i, word) in text.split(' ').enumerate() {
+            if i > 0 {
+                plain.push(' ');
+            }
+            if let Some((prefix, bits, _)) = crate::emotes::match_cheermote(word) {
+                if !plain.is_empty() {
+                    out.push(json!({"type": "text", "text": std::mem::take(&mut plain)}));
+                }
+                out.push(json!({
+                    "type": "cheermote",
+                    "text": word,
+                    "cheermote": {"prefix": prefix, "bits": bits, "tier": bits}
+                }));
+            } else {
+                plain.push_str(word);
+            }
+        }
+        if !plain.is_empty() {
+            out.push(json!({"type": "text", "text": plain}));
+        }
+    }
+    out
+}
+
 /// What sets a message apart, as EventSub says it: from IRC's `msg-id` tag ("text" for a plain one).
 fn message_type(msg_id: &str) -> &'static str {
     match msg_id {
@@ -185,19 +222,24 @@ pub fn event(m: &Irc, room_id: &str) -> Option<(&'static str, Value)> {
                 .filter_map(|b| b.split_once('/'))
                 .map(|(set, id)| json!({"set_id": set, "id": id, "info": ""}))
                 .collect();
+            let bits = m.tag("bits").parse::<u64>().ok().filter(|&b| b > 0);
+            let mut frags = message_fragments(&text, m.tag("emotes"), m.tag("gifs"));
+            if bits.is_some() {
+                frags = cheer_fragments(frags);
+            }
             let mut e = with(json!({
                 "chatter_user_id": m.tag("user-id"),
                 "chatter_user_login": m.login,
                 "chatter_user_name": if name.is_empty() { m.login.as_str() } else { name },
                 "message_id": m.tag("id"),
-                "message": {"text": text, "fragments": message_fragments(&text, m.tag("emotes"), m.tag("gifs"))},
+                "message": {"text": text, "fragments": frags},
                 "color": m.tag("color"),
                 "badges": badges,
                 "is_action": is_action,
                 "message_type": message_type(m.tag("msg-id")),
                 "channel_points_custom_reward_id": m.tag("custom-reward-id"),
             }));
-            if let Ok(bits) = m.tag("bits").parse::<u64>() {
+            if let Some(bits) = bits {
                 e["cheer"] = json!({ "bits": bits });
             }
             if !m.tag("reply-parent-msg-id").is_empty() {
@@ -833,5 +875,23 @@ mod gif_tests {
         assert_eq!(m2.follower_minutes, None);
         assert!(m2.emote_only && m2.subscriber_only && m2.unique_chat);
         assert_eq!(m2.slow_seconds, Some(5));
+    }
+
+    #[test]
+    fn irc_keeps_modified_emote_suffixes_and_extracts_cheermotes() {
+        let raw = "@badges=;color=#00FF00;display-name=Ana;emotes=25_HF:0-4;id=c1;user-id=42;bits=100 :ana!ana@ana.tmi.twitch.tv PRIVMSG #chan :Kappa Cheer100 hype";
+        let (kind, e) = event(&parse(raw).unwrap(), "1").unwrap();
+        assert_eq!(kind, "channel.chat.message");
+        let frags = e["message"]["fragments"].as_array().unwrap();
+        assert_eq!(
+            frags[0],
+            json!({"type": "emote", "text": "Kappa", "emote": {"id": "25_HF"}})
+        );
+        assert_eq!(frags[1], json!({"type": "text", "text": " "}));
+        assert_eq!(
+            frags[2],
+            json!({"type": "cheermote", "text": "Cheer100", "cheermote": {"prefix": "Cheer", "bits": 100, "tier": 100}})
+        );
+        assert_eq!(frags[3], json!({"type": "text", "text": " hype"}));
     }
 }

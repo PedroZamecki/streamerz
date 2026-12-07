@@ -91,6 +91,14 @@ pub struct EmoteSection {
     pub emotes: Vec<(String, String)>,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(default)]
+struct CheerTier {
+    min_bits: u64,
+    url: String,
+    color: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Catalog {
@@ -109,6 +117,12 @@ struct Catalog {
     kick_7tv: Vec<EmoteSection>,
     youtube_7tv: Vec<EmoteSection>,
     youtube_bttv: Vec<EmoteSection>,
+    /// What the catalog's zero-width and modifier emotes do, by picture URL (see `kind`).
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    kinds: HashMap<String, u32>,
+    /// Twitch's cheermotes for the channel read: prefix (lowercase) to each tier's bits, picture and colour.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    cheermotes: HashMap<String, Vec<CheerTier>>,
 }
 
 impl Catalog {
@@ -125,6 +139,8 @@ impl Catalog {
             kick_7tv,
             youtube_7tv,
             youtube_bttv,
+            kinds: _,
+            cheermotes: _,
         } = self;
         twitch_native
             .iter()
@@ -324,6 +340,314 @@ fn catalog(s: &Store, platform: &str, word: &str) -> Option<String> {
     s.lookup[i].get(word).cloned()
 }
 
+/// A `kind` bit: the emote is drawn on top of the one before it (7TV's and BTTV's zero-width emotes).
+pub const ZERO_WIDTH: u32 = 1 << 31;
+/// A `kind` bit: an FFZ modifier, which changes how the emote before it is drawn. FFZ's own
+/// `modifier_flags` are the low bits (see `modifier_names`).
+pub const MODIFIER: u32 = 1 << 30;
+/// A `kind` bit: one of Twitch's cheermotes (a cheer's picture).
+pub const CHEER: u32 = 1 << 29;
+/// FFZ's `Hidden` modifier bit: when set, the modifier emote hides its own picture after modifying
+/// the emote before it.
+pub const FFZ_HIDDEN: u32 = 1 << 0;
+
+/// FFZ's modifier flags (`MODIFIER_FLAGS` in its source) the window draws, and what it calls them.
+/// Moving modifiers (slide, spin, shake, jam, bounce, rainbow...) leave the emote still.
+const FFZ_EFFECTS: [(u32, &str); 7] = [
+    (1 << 1, "flipX"),
+    (1 << 2, "flipY"),
+    (1 << 3, "wide"),
+    (1 << 9, "grey"),
+    (1 << 10, "sepia"),
+    (1 << 12, "hyperRed"),
+    (1 << 14, "cursed"),
+];
+
+/// BTTV's global emotes drawn on top of the one before them: BTTV's API doesn't expose a flag for
+/// them (Chatterino keeps the same list).
+const BTTV_ZERO_WIDTH: [&str; 8] = [
+    "SoSnowy",
+    "IceCold",
+    "SantaHat",
+    "TopHat",
+    "ReinDeer",
+    "CandyCane",
+    "cvMask",
+    "cvHazmat",
+];
+
+/// Standard Twitch global cheermote prefixes for IRC/history messages before Helix loads.
+const TWITCH_GLOBAL_CHEERS: [&str; 33] = [
+    "cheer",
+    "biblethump",
+    "cheerwhal",
+    "corgo",
+    "uni",
+    "showlove",
+    "party",
+    "seemsgood",
+    "pride",
+    "kappa",
+    "frankerz",
+    "heyguys",
+    "dansgame",
+    "elegiggle",
+    "trihard",
+    "kreygasm",
+    "4head",
+    "swiftrage",
+    "notlikethis",
+    "failfish",
+    "vohiyo",
+    "pjsalt",
+    "mrdestructoid",
+    "bday",
+    "ripcheer",
+    "shamrock",
+    "bitboss",
+    "streamlabs",
+    "muxy",
+    "holidaycheer",
+    "goal",
+    "anon",
+    "charity",
+];
+
+/// Zero-width, modifier and cheermote kinds known by picture URL: the catalog's and the ones in
+/// chatters' own 7TV sets.
+fn kinds() -> &'static Mutex<HashMap<String, u32>> {
+    static K: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    K.get_or_init(Mutex::default)
+}
+
+/// Kinds kept before new ones are left out (the catalog's go in first).
+const KINDS_MAX: usize = 8192;
+
+pub(crate) fn note_kind(url: &str, kind: u32) {
+    if kind == 0 || url.is_empty() {
+        return;
+    }
+    if let Ok(mut known) = kinds().lock() {
+        if known.len() < KINDS_MAX || known.contains_key(url) {
+            known.insert(url.to_string(), kind);
+        }
+    }
+}
+
+/// Twitch's cheermote pictures, global and channel ones (`/actions/` and `/partner-actions/`).
+fn is_cheermote(url: &str) -> bool {
+    url.strip_prefix("https://d3aqoihi2n8ty8.cloudfront.net/")
+        .is_some_and(|path| path.starts_with("actions/") || path.starts_with("partner-actions/"))
+}
+
+/// What the emote drawn from `url` does besides being a picture: `ZERO_WIDTH`, `MODIFIER` with FFZ's
+/// flags, `CHEER`, or 0 for a plain emote.
+pub fn kind(url: &str) -> u32 {
+    if is_cheermote(url) {
+        return CHEER;
+    }
+    kinds()
+        .lock()
+        .ok()
+        .and_then(|known| known.get(url).copied())
+        .unwrap_or(0)
+}
+
+/// The effects of an FFZ modifier the window draws, by the names it knows them by.
+pub fn modifier_names(kind: u32) -> impl Iterator<Item = &'static str> {
+    FFZ_EFFECTS
+        .into_iter()
+        .filter(move |(bit, _)| kind & MODIFIER != 0 && kind & bit != 0)
+        .map(|(_, name)| name)
+}
+
+/// Splits a cheer token (`Cheer100`) into its prefix and bit count (`("Cheer", 100)`).
+pub fn parse_cheer_word(word: &str) -> Option<(&str, u64)> {
+    let split = word
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_digit())
+        .last()
+        .map(|(i, _)| i)?;
+    if split == 0 {
+        return None;
+    }
+    let (prefix, digits) = word.split_at(split);
+    if !prefix.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let bits = digits.parse::<u64>().ok().filter(|bits| *bits > 0)?;
+    Some((prefix, bits))
+}
+
+fn cheer_tier(tiers: &[CheerTier], bits: u64) -> Option<&CheerTier> {
+    tiers
+        .iter()
+        .filter(|tier| tier.min_bits <= bits.max(1))
+        .max_by_key(|tier| tier.min_bits)
+        .or_else(|| tiers.iter().min_by_key(|tier| tier.min_bits))
+}
+
+/// The picture of a cheer: Twitch's cheermote `prefix` at the tier of `bits`, from the channel's list
+/// when loaded, else Twitch's address for its global ones.
+pub fn cheermote(prefix: &str, bits: u64) -> String {
+    let lower = prefix.to_lowercase();
+    let known = store().lock().ok().and_then(|st| {
+        st.cat
+            .cheermotes
+            .get(&lower)
+            .and_then(|tiers| cheer_tier(tiers, bits))
+            .map(|tier| tier.url.clone())
+    });
+    known.unwrap_or_else(|| {
+        let tier = [10000, 5000, 1000, 100, 1]
+            .into_iter()
+            .find(|least| bits >= *least)
+            .unwrap_or(1);
+        let scale = cheer_scale(crate::host::image_scale());
+        format!("https://d3aqoihi2n8ty8.cloudfront.net/actions/{lower}/dark/animated/{tier}/{scale}.gif")
+    })
+}
+
+/// The colour of a cheer tier (`#rrggbb`): from Helix when loaded, else Twitch's default tier palette.
+pub fn cheermote_color(prefix: &str, bits: u64) -> String {
+    let lower = prefix.to_lowercase();
+    let known = store().lock().ok().and_then(|st| {
+        st.cat
+            .cheermotes
+            .get(&lower)
+            .and_then(|tiers| cheer_tier(tiers, bits))
+            .filter(|tier| !tier.color.is_empty())
+            .map(|tier| tier.color.clone())
+    });
+    known.unwrap_or_else(|| {
+        if bits >= 100_000 {
+            "#f3a71a"
+        } else if bits >= 10_000 {
+            "#f43021"
+        } else if bits >= 5_000 {
+            "#0099fe"
+        } else if bits >= 1_000 {
+            "#1db2a5"
+        } else if bits >= 100 {
+            "#9c3ee8"
+        } else {
+            "#979797"
+        }
+        .to_string()
+    })
+}
+
+/// Recognizes a cheer word (`Cheer100`) in an IRC or history message that carried `bits > 0`.
+pub fn match_cheermote(word: &str) -> Option<(String, u64, String)> {
+    let (prefix, bits) = parse_cheer_word(word)?;
+    let lower = prefix.to_lowercase();
+    let known = store()
+        .lock()
+        .ok()
+        .is_some_and(|st| st.cat.cheermotes.contains_key(&lower));
+    if !known && !TWITCH_GLOBAL_CHEERS.contains(&lower.as_str()) {
+        return None;
+    }
+    Some((prefix.to_string(), bits, cheermote(prefix, bits)))
+}
+
+/// The size of Twitch's cheermote pictures for the screen's scale.
+fn cheer_scale(x: u8) -> &'static str {
+    match x {
+        0 | 1 => "1",
+        2 => "2",
+        _ => "3",
+    }
+}
+
+/// The cheermotes of Helix `GET /bits/cheermotes`: prefix (lowercase) to each tier's least bits,
+/// animated dark picture and hex colour.
+fn parse_cheermotes(v: &Value, x: u8) -> HashMap<String, Vec<CheerTier>> {
+    let scale = cheer_scale(x);
+    v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let prefix = c["prefix"].as_str().filter(|p| !p.is_empty())?.to_lowercase();
+            let tiers: Vec<CheerTier> = c["tiers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| {
+                    let pics = t
+                        .pointer("/images/dark/animated")
+                        .or_else(|| t.pointer("/images/dark/static"))?;
+                    let url = pics[scale]
+                        .as_str()
+                        .or_else(|| pics["2"].as_str())
+                        .or_else(|| pics["1"].as_str())?;
+                    note_kind(url, CHEER);
+                    Some(CheerTier {
+                        min_bits: t["min_bits"].as_u64()?,
+                        url: url.to_string(),
+                        color: t["color"].as_str().unwrap_or_default().to_string(),
+                    })
+                })
+                .collect();
+            (!tiers.is_empty()).then_some((prefix, tiers))
+        })
+        .collect()
+}
+
+async fn fetch_twitch_cheermotes(
+    chan_id: &str,
+    acct: Option<&(String, String)>,
+    x: u8,
+) -> HashMap<String, Vec<CheerTier>> {
+    let Some((_, token)) = acct.filter(|(_, t)| !t.is_empty()) else {
+        return HashMap::new();
+    };
+    let headers = vec![
+        ("Client-Id".to_string(), crate::twitch::CLIENT_ID.to_string()),
+        ("Authorization".to_string(), format!("Bearer {token}")),
+    ];
+    let mut url = format!("{}/bits/cheermotes", crate::twitch::HELIX_URL);
+    if !chan_id.is_empty() {
+        url.push_str(&format!("?broadcaster_id={}", crate::commands::url_encode(chan_id)));
+    }
+    let (status, body) = get_json(&url, &headers).await;
+    if status != 200 {
+        return HashMap::new();
+    }
+    parse_cheermotes(&body, x)
+}
+
+/// The zero-width and modifier emotes of `cat`, so a catalog read from disk still knows them.
+fn catalog_kinds(cat: &Catalog) -> HashMap<String, u32> {
+    let Ok(known) = kinds().lock() else {
+        return HashMap::new();
+    };
+    all_sections(cat)
+        .flatten()
+        .flat_map(|section| &section.emotes)
+        .filter_map(|(_, url)| known.get(url).map(|kind| (url.clone(), *kind)))
+        .collect()
+}
+
+/// Every set of a catalog.
+fn all_sections(cat: &Catalog) -> impl Iterator<Item = &Vec<EmoteSection>> {
+    [
+        &cat.twitch_native[0],
+        &cat.twitch_native[1],
+        &cat.twitch_7tv[0],
+        &cat.twitch_7tv[1],
+        &cat.twitch_bttv,
+        &cat.twitch_ffz,
+        &cat.kick_native,
+        &cat.kick_7tv,
+        &cat.youtube_7tv,
+        &cat.youtube_bttv,
+    ]
+    .into_iter()
+}
+
 /// What a chatter's own 7TV emotes are: ready map once confirmed, loading while in flight, or
 /// failed with a retry timestamp on network/API errors (never permanently poisoned).
 enum Personal {
@@ -427,12 +751,12 @@ async fn fetch_7tv_personal(platform: &str, uid: &str, x: u8) -> Option<Vec<(Str
     let mut out = Vec::new();
     for page in 1..=5 {
         let special = if page == 1 {
-            " specialEmoteSets { emotes(perPage: 1000) { items { alias emote { id defaultName } } } }"
+            " specialEmoteSets { emotes(perPage: 1000) { items { alias flags { zeroWidth } emote { id defaultName flags { defaultZeroWidth } } } } }"
         } else {
             ""
         };
         let v = gql_7tv(&format!(
-            "{{ users {{ userByConnection(platform: {platform}, platformId: {}) {{ personalEmoteSet {{ emotes(page: {page}, perPage: 1000) {{ items {{ alias emote {{ id defaultName }} }} pageCount }} }}{special} }} }} }}",
+            "{{ users {{ userByConnection(platform: {platform}, platformId: {}) {{ personalEmoteSet {{ emotes(page: {page}, perPage: 1000) {{ items {{ alias flags {{ zeroWidth }} emote {{ id defaultName flags {{ defaultZeroWidth }} }} }} pageCount }} }}{special} }} }} }}",
             json!(uid)
         ))
         .await?;
@@ -660,7 +984,7 @@ fn picture_provider(platform: &str, url: &str) -> &'static str {
         Some("cdn.7tv.app" | "cdn.7tv.io") => "7TV",
         Some("cdn.betterttv.net") => "BTTV",
         Some("cdn.frankerfacez.com") => "FFZ",
-        Some("static-cdn.jtvnw.net") => "Twitch",
+        Some("static-cdn.jtvnw.net" | "d3aqoihi2n8ty8.cloudfront.net") => "Twitch",
         Some("files.kick.com") => "Kick",
         Some(host) if host.ends_with(".tiktokcdn.com") => "TikTok",
         _ if youtube_image(url) => "YouTube",
@@ -828,6 +1152,14 @@ fn warm(cat: &Catalog) {
 }
 
 fn apply_catalog(cat: Catalog) {
+    for (url, kind) in &cat.kinds {
+        note_kind(url, *kind);
+    }
+    for tiers in cat.cheermotes.values() {
+        for tier in tiers {
+            note_kind(&tier.url, CHEER);
+        }
+    }
     warm(&cat);
     let lookup = rebuild_lookups(&cat);
     if let Ok(mut st) = store().lock() {
@@ -961,7 +1293,7 @@ impl LoadParams {
             .collect::<String>();
         Self {
             cache_key,
-            file_name: format!("emote-catalog-v2-{file_id}"),
+            file_name: format!("emote-catalog-v3-{file_id}"),
             x,
             tw_chan_id,
             tw_broadcaster,
@@ -1002,7 +1334,7 @@ async fn fetch_and_keep(p: LoadParams) {
     if complete {
         if let Ok(val) = serde_json::to_value(&cat) {
             crate::cache::save(&p.file_name, &val);
-            crate::cache::prune_prefix("emote-catalog-", "emote-catalog-v2-", KEEP_CATALOG_FILES);
+            crate::cache::prune_prefix("emote-catalog-", "emote-catalog-v3-", KEEP_CATALOG_FILES);
         }
     }
     let apply = {
@@ -1102,7 +1434,11 @@ fn parse_bttv_vec(list: &Value, x: u8) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for e in list.as_array().into_iter().flatten() {
         if let (Some(code), Some(id)) = (e["code"].as_str(), e["id"].as_str()) {
-            out.push((code.into(), format!("https://cdn.betterttv.net/emote/{id}/{x}x.webp")));
+            let url = format!("https://cdn.betterttv.net/emote/{id}/{x}x.webp");
+            if BTTV_ZERO_WIDTH.contains(&code) {
+                note_kind(&url, ZERO_WIDTH);
+            }
+            out.push((code.into(), url));
         }
     }
     out
@@ -1124,6 +1460,10 @@ fn parse_ffz_vec(sets: &Value, x: u8, scales: &mut HashMap<String, u8>) -> Vec<(
                 } else {
                     url.to_string()
                 };
+                if e["modifier"].as_bool() == Some(true) {
+                    let flags = e["modifier_flags"].as_u64().unwrap_or(0) as u32;
+                    note_kind(&full, MODIFIER | (flags & 0x0FFF_FFFF));
+                }
                 if !urls["4"].is_string() {
                     let scale = if urls["2"].is_string() { 2 } else { 1 };
                     scales.insert(full.clone(), scale);
@@ -1144,7 +1484,13 @@ fn parse_7tv_vec(set: &Value, x: u8) -> Vec<(String, String)> {
             } else {
                 format!("https:{host}")
             };
-            out.push((name.into(), format!("{base}/{x}x.webp")));
+            let url = format!("{base}/{x}x.webp");
+            let item_zw = (e["flags"].as_u64().unwrap_or(0) & 1) != 0;
+            let data_zw = (e.pointer("/data/flags").and_then(Value::as_u64).unwrap_or(0) & 256) != 0;
+            if item_zw || data_zw {
+                note_kind(&url, ZERO_WIDTH);
+            }
+            out.push((name.into(), url));
         }
     }
     out
@@ -1552,7 +1898,13 @@ fn parse_7tv_items(items: &Value, x: u8) -> Vec<(String, String)> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .or_else(|| e.pointer("/emote/defaultName")?.as_str().filter(|s| !s.is_empty()))?;
-            Some((name.to_string(), format!("https://cdn.7tv.app/emote/{id}/{x}x.webp")))
+            let url = format!("https://cdn.7tv.app/emote/{id}/{x}x.webp");
+            let set_zw = e.pointer("/flags/zeroWidth").and_then(Value::as_bool) == Some(true);
+            let default_zw = e.pointer("/emote/flags/defaultZeroWidth").and_then(Value::as_bool) == Some(true);
+            if set_zw || default_zw {
+                note_kind(&url, ZERO_WIDTH);
+            }
+            Some((name.to_string(), url))
         })
         .collect()
 }
@@ -1566,7 +1918,7 @@ async fn fetch_7tv_user_set(platform: &str, uid: &str, x: u8) -> (String, Vec<(S
     let (mut name, mut out, mut gql_failed) = (String::new(), Vec::new(), false);
     for page in 1..=10 {
         let Some(v) = gql_7tv(&format!(
-            "{{ users {{ userByConnection(platform: {}, platformId: {}) {{ style {{ activeEmoteSet {{ name emotes(page: {page}, perPage: 1000) {{ items {{ alias emote {{ id defaultName }} }} pageCount }} }} }} }} }} }}",
+            "{{ users {{ userByConnection(platform: {}, platformId: {}) {{ style {{ activeEmoteSet {{ name emotes(page: {page}, perPage: 1000) {{ items {{ alias flags {{ zeroWidth }} emote {{ id defaultName flags {{ defaultZeroWidth }} }} }} pageCount }} }} }} }} }} }}",
             platform.to_uppercase(),
             json!(uid)
         ))
@@ -1712,12 +2064,14 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
         }
     };
 
+    let tw_cheer_acct = p.tw_broadcaster.as_ref().or(p.tw_bot.as_ref());
     let (
         (_, ffz_global_v),
         (_, bttv_global_v),
         (seven_global_status, seven_global_v),
         tw_broad_native,
         tw_bot_native,
+        cheermotes,
         (kick_native, kick_tags),
         (ffz_room, bttv_room, tw_chan_7tv, tw_7tv_ok),
         (broad_7tv_personal, bot_7tv_extra),
@@ -1729,6 +2083,7 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
         get_json("https://7tv.io/v3/emote-sets/global", &[]),
         fetch_twitch_account_emotes(&p.tw_chan_id, p.tw_broadcaster.as_ref(), false, x),
         fetch_twitch_account_emotes(&p.tw_chan_id, p.tw_bot.as_ref(), true, x),
+        fetch_twitch_cheermotes(&p.tw_chan_id, tw_cheer_acct, x),
         fetch_kick_native(&p.kick_slug, p.kick_user_slug.as_deref(), p.kick_token.as_deref()),
         tw_third_fut,
         tw_personal_fut,
@@ -1869,21 +2224,22 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
         });
     }
 
-    (
-        Catalog {
-            twitch_native: [tw_broad_native, tw_bot_native],
-            twitch_7tv,
-            twitch_bttv,
-            twitch_ffz,
-            ffz_scales,
-            kick_native,
-            kick_tags,
-            kick_7tv,
-            youtube_7tv,
-            youtube_bttv,
-        },
-        all_ok,
-    )
+    let mut cat = Catalog {
+        twitch_native: [tw_broad_native, tw_bot_native],
+        twitch_7tv,
+        twitch_bttv,
+        twitch_ffz,
+        ffz_scales,
+        kick_native,
+        kick_tags,
+        kick_7tv,
+        youtube_7tv,
+        youtube_bttv,
+        kinds: HashMap::new(),
+        cheermotes,
+    };
+    cat.kinds = catalog_kinds(&cat);
+    (cat, all_ok)
 }
 
 #[cfg(test)]
@@ -2343,7 +2699,7 @@ mod tests {
         let p = LoadParams::with_scale(&cfg, 2);
         assert_eq!(p.kick_chan_uid, "65393138");
         assert_eq!(p.kick_acct_uid, "999");
-        assert!(p.file_name.starts_with("emote-catalog-v2-"));
+        assert!(p.file_name.starts_with("emote-catalog-v3-"));
         assert!(p.file_name.contains("65393138"));
 
         // Without channel_user_id on someone else's channel, never substitute broadcaster.user_id or channel_id.
@@ -2415,5 +2771,88 @@ mod tests {
             ..Default::default()
         };
         assert!(full.complete_for(&p));
+    }
+
+    #[test]
+    fn parses_zero_width_and_ffz_modifier_flags_from_api_payloads() {
+        let s7_v3 = json!({"emotes": [
+            {"name": "PETPET", "flags": 1, "data": {"flags": 256, "host": {"url": "//cdn.7tv.app/emote/zw-v3"}}},
+            {"name": "Plain", "flags": 0, "data": {"flags": 0, "host": {"url": "//cdn.7tv.app/emote/plain-v3"}}}
+        ]});
+        let v3 = parse_7tv_vec(&s7_v3, 2);
+        assert_eq!(kind(&v3[0].1) & ZERO_WIDTH, ZERO_WIDTH);
+        assert_eq!(kind(&v3[1].1), 0);
+
+        let s7_v4 = json!([
+            {"alias": "SnowTime", "flags": {"zeroWidth": true}, "emote": {"id": "zw-v4-set", "defaultName": "SnowTime", "flags": {"defaultZeroWidth": false}}},
+            {"alias": "", "flags": {"zeroWidth": false}, "emote": {"id": "zw-v4-def", "defaultName": "SteerR", "flags": {"defaultZeroWidth": true}}},
+            {"alias": "Normal", "flags": {"zeroWidth": false}, "emote": {"id": "plain-v4", "defaultName": "Normal", "flags": {"defaultZeroWidth": false}}}
+        ]);
+        let v4 = parse_7tv_items(&s7_v4, 2);
+        assert_eq!(kind(&v4[0].1) & ZERO_WIDTH, ZERO_WIDTH);
+        assert_eq!(kind(&v4[1].1) & ZERO_WIDTH, ZERO_WIDTH);
+        assert_eq!(kind(&v4[2].1), 0);
+
+        let bttv = json!([
+            {"code": "SantaHat", "id": "bttv-hat"},
+            {"code": "KEKW", "id": "bttv-plain"}
+        ]);
+        let b = parse_bttv_vec(&bttv, 2);
+        assert_eq!(kind(&b[0].1) & ZERO_WIDTH, ZERO_WIDTH);
+        assert_eq!(kind(&b[1].1), 0);
+
+        let ffz = json!({"1539687": {"emoticons": [
+            {"name": "ffzX", "modifier": true, "modifier_flags": 3, "urls": {"1": "https://cdn.frankerfacez.com/emote/mod-x/1"}},
+            {"name": "ffzY", "modifier": true, "modifier_flags": 5, "urls": {"1": "https://cdn.frankerfacez.com/emote/mod-y/1"}},
+            {"name": "ffzW", "modifier": true, "modifier_flags": 9, "urls": {"1": "https://cdn.frankerfacez.com/emote/mod-w/1"}},
+            {"name": "ffzCursed", "modifier": true, "modifier_flags": 16385, "urls": {"1": "https://cdn.frankerfacez.com/emote/mod-c/1"}},
+            {"name": "ffzHyper", "modifier": true, "modifier_flags": 12289, "urls": {"1": "https://cdn.frankerfacez.com/emote/mod-h/1"}},
+            {"name": "ffzSpin", "modifier": true, "modifier_flags": 129, "urls": {"1": "https://cdn.frankerfacez.com/emote/mod-s/1"}}
+        ]}});
+        let parsed = parse_ffz_vec(&ffz, 1, &mut HashMap::new());
+        let mods_of = |i: usize| modifier_names(kind(&parsed[i].1)).collect::<Vec<_>>();
+        assert_eq!(mods_of(0), ["flipX"]);
+        assert_eq!(mods_of(1), ["flipY"]);
+        assert_eq!(mods_of(2), ["wide"]);
+        assert_eq!(mods_of(3), ["cursed"]);
+        assert_eq!(mods_of(4), ["hyperRed"]);
+        assert!(mods_of(5).is_empty());
+        assert_ne!(kind(&parsed[5].1) & MODIFIER, 0);
+        assert_ne!(kind(&parsed[5].1) & FFZ_HIDDEN, 0);
+    }
+
+    #[test]
+    fn parses_helix_cheermotes_and_matches_cheer_tokens() {
+        let payload = json!({"data": [{
+            "prefix": "Cheer",
+            "tiers": [
+                {"min_bits": 1, "color": "#979797", "images": {"dark": {"animated": {"1": "https://cdn.example/cheer/1.gif", "2": "https://cdn.example/cheer/1-2x.gif"}}}},
+                {"min_bits": 100, "color": "#9c3ee8", "images": {"dark": {"animated": {"1": "https://cdn.example/cheer/100.gif", "2": "https://cdn.example/cheer/100-2x.gif"}}}}
+            ]
+        }]});
+        let map = parse_cheermotes(&payload, 2);
+        assert_eq!(map["cheer"].len(), 2);
+        assert_eq!(map["cheer"][1].url, "https://cdn.example/cheer/100-2x.gif");
+        assert_eq!(map["cheer"][1].color, "#9c3ee8");
+        assert_eq!(kind("https://cdn.example/cheer/100-2x.gif") & CHEER, CHEER);
+        assert_eq!(
+            kind("https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif") & CHEER,
+            CHEER
+        );
+        assert_eq!(
+            picture_provider(
+                "twitch",
+                "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif"
+            ),
+            "Twitch"
+        );
+        assert_eq!(parse_cheer_word("Cheer250"), Some(("Cheer", 250)));
+        assert_eq!(parse_cheer_word("Cheer0"), None);
+        assert_eq!(parse_cheer_word("100"), None);
+        assert_eq!(parse_cheer_word("Cheer"), None);
+        let matched = match_cheermote("Cheer500").unwrap();
+        assert_eq!((matched.0.as_str(), matched.1), ("Cheer", 500));
+        assert!(matched.2.contains("cheer") && matched.2.contains("100"));
+        assert!(match_cheermote("NotACheer100").is_none());
     }
 }

@@ -206,8 +206,83 @@ fn is_invisible_sep(ch: char) -> bool {
     matches!(ch, '\u{034F}' | '\u{200B}' | '\u{FEFF}' | '\u{E0000}')
 }
 
+/// Maximum zero-width overlays stacked onto a single base emote.
+const MAX_OVERLAYS: usize = 6;
+
+fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String, big: bool) {
+    let kind = crate::emotes::kind(&url);
+    let can_attach = plain.chars().all(|c| c == ' ' || is_invisible_sep(c))
+        && out
+            .last()
+            .is_some_and(|part| part["e"].is_string() && part["bits"].is_null());
+    if kind & crate::emotes::MODIFIER != 0 {
+        if can_attach {
+            plain.clear();
+            let last = out.last_mut().unwrap();
+            let names: Vec<&str> = crate::emotes::modifier_names(kind).collect();
+            if !names.is_empty() {
+                let mods = last
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("mods")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .unwrap();
+                for name in names {
+                    if !mods.iter().any(|existing| existing == name) {
+                        mods.push(name.into());
+                    }
+                }
+            }
+            if kind & crate::emotes::FFZ_HIDDEN == 0 {
+                let over = last
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("over")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .unwrap();
+                if over.len() < MAX_OVERLAYS {
+                    over.push(json!({"e": word, "u": url}));
+                }
+            }
+        } else {
+            plain.push_str(word);
+        }
+        return;
+    }
+    if kind & crate::emotes::ZERO_WIDTH != 0 && can_attach {
+        plain.clear();
+        let over = out
+            .last_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .entry("over")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .unwrap();
+        if over.len() < MAX_OVERLAYS {
+            over.push(json!({"e": word, "u": url}));
+        }
+        return;
+    }
+    if !plain.is_empty() {
+        out.push(json!({"t": std::mem::take(plain)}));
+    }
+    if kind & crate::emotes::CHEER != 0 {
+        if let Some((prefix, bits)) = crate::emotes::parse_cheer_word(word) {
+            let color = crate::emotes::cheermote_color(prefix, bits);
+            out.push(json!({"e": word, "u": url, "bits": bits, "color": color, "big": big}));
+            return;
+        }
+    }
+    out.push(json!({"e": word, "u": url, "big": big}));
+}
+
 /// What words are made of: text and pictures (emotes, emoji), in order. A part is `{"t": text}` or
-/// `{"e": name, "u": picture URL}`; `big` marks the emote drawn large (the word at `big_word`).
+/// `{"e": name, "u": picture URL}` (with optional `mods`, `over`, `bits`, `color`); `big` marks the
+/// emote drawn large (the word at `big_word`).
 fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut plain = String::new();
@@ -221,8 +296,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
             plain.push(' ');
         }
         if let Some(url) = lookup(word).filter(|url| !url.is_empty()) {
-            flush(&mut plain, &mut out);
-            out.push(json!({"e": word, "u": url, "big": big_word == Some(at)}));
+            fold_emote(&mut out, &mut plain, word, url, big_word == Some(at));
             continue;
         }
         let no_start = word.trim_start_matches(is_invisible_sep);
@@ -232,8 +306,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
                 let prefix = &word[..word.len() - no_start.len()];
                 let suffix = &no_start[clean.len()..];
                 plain.push_str(prefix);
-                flush(&mut plain, &mut out);
-                out.push(json!({"e": clean, "u": url, "big": big_word == Some(at)}));
+                fold_emote(&mut out, &mut plain, clean, url, big_word == Some(at));
                 plain.push_str(suffix);
                 continue;
             }
@@ -241,10 +314,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
         if let Some(pieces) = split_around_brackets(word, lookup) {
             for (piece, url) in pieces {
                 match url {
-                    Some(url) => {
-                        flush(&mut plain, &mut out);
-                        out.push(json!({"e": piece, "u": url}));
-                    }
+                    Some(url) => fold_emote(&mut out, &mut plain, &piece, url, false),
                     None => plain.push_str(&piece),
                 }
             }
@@ -637,6 +707,9 @@ struct Show {
 fn emote_only(parts: &[Value]) -> bool {
     let mut count = 0;
     for part in parts {
+        if part["bits"].is_u64() {
+            return false;
+        }
         if part["e"].is_string() {
             count += 1;
             if count > 3 {
@@ -4055,5 +4128,66 @@ mod tests {
             assert_eq!(engine.chat_modes()[0].unwrap().delay_seconds, None);
             crate::roles::clear("twitch");
         });
+    }
+
+    #[test]
+    fn build_parts_folds_modifiers_overlays_and_cheermotes() {
+        let base = "https://cdn.example/base/2x.webp";
+        let zw = "https://cdn.example/zw-petpet/2x.webp";
+        let zw2 = "https://cdn.example/zw-hat/2x.webp";
+        let mod_x = "https://cdn.example/ffz-x/1";
+        let mod_w = "https://cdn.example/ffz-w/1";
+        let mod_spin = "https://cdn.example/ffz-spin/1";
+        let cheer = "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif";
+        crate::emotes::note_kind(zw, crate::emotes::ZERO_WIDTH);
+        crate::emotes::note_kind(zw2, crate::emotes::ZERO_WIDTH);
+        crate::emotes::note_kind(mod_x, crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 1));
+        crate::emotes::note_kind(mod_w, crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 3));
+        crate::emotes::note_kind(mod_spin, crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 7));
+        let lookup = |word: &str| match word {
+            "Kappa" => Some(base.to_string()),
+            "PETPET" => Some(zw.to_string()),
+            "SantaHat" => Some(zw2.to_string()),
+            "ffzX" => Some(mod_x.to_string()),
+            "ffzW" => Some(mod_w.to_string()),
+            "ffzSpin" => Some(mod_spin.to_string()),
+            "Cheer100" => Some(cheer.to_string()),
+            _ => None,
+        };
+
+        // Modifiers and zero-width overlays fold into the preceding emote.
+        let parts = build_parts("Kappa ffzX ffzW PETPET SantaHat", &lookup, None);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["e"], "Kappa");
+        assert_eq!(parts[0]["mods"], json!(["flipX", "wide"]));
+        assert_eq!(
+            parts[0]["over"],
+            json!([{"e": "PETPET", "u": zw}, {"e": "SantaHat", "u": zw2}])
+        );
+        assert!(emote_only(&parts));
+
+        // Moving hidden FFZ modifiers are consumed without adding a placeholder picture.
+        let spin = build_parts("Kappa ffzSpin", &lookup, None);
+        assert_eq!(spin.len(), 1);
+        assert_eq!(spin[0]["e"], "Kappa");
+        assert!(spin[0]["mods"].is_null());
+
+        // A modifier with no emote before it stays plain text.
+        let orphan_mod = build_parts("ffzX hello ffzW", &lookup, None);
+        assert_eq!(orphan_mod, vec![json!({"t": "ffzX hello ffzW"})]);
+
+        // A zero-width emote with no emote before it renders as a normal emote.
+        let solo_zw = build_parts("PETPET", &lookup, None);
+        assert_eq!(solo_zw.len(), 1);
+        assert_eq!(solo_zw[0]["e"], "PETPET");
+        assert!(solo_zw[0]["over"].is_null());
+
+        // A cheermote carries its bits count and colour, does not accept modifiers, and is not emote-only.
+        let cheered = build_parts("Cheer100 ffzX hype", &lookup, None);
+        assert_eq!(cheered[0]["e"], "Cheer100");
+        assert_eq!(cheered[0]["bits"], 100);
+        assert_eq!(cheered[0]["color"], "#9c3ee8");
+        assert_eq!(cheered[1]["t"], " ffzX hype");
+        assert!(!emote_only(&build_parts("Cheer100", &lookup, None)));
     }
 }

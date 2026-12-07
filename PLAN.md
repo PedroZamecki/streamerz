@@ -606,6 +606,10 @@ platform handles through channels, never through shared locks held across awaits
   the large animated picture on demand and show the provider and channel when known.
 - [x] Chat emote completion after a colon or with Tab, using the sending account's catalog.
 - [x] Messages of one to three emotes use double-size pictures by default, with a switch in Chat options.
+- [x] Emote modifiers, zero-width overlays and cheermotes: 7TV and BTTV zero-width emotes stack on the emote
+  before them, FFZ modifiers (`ffzX`, `ffzY`, `ffzW`, `ffzCursed`, `ffzHyper`, greyscale and sepia) transform
+  on-screen frames in a bounded cache while keeping animated emotes on the shared clock, Twitch modified emote
+  ids keep their suffix, and Twitch cheermotes render animated with their tier bits and colour.
 - [x] Pinned messages over the chat, with who pinned them and the time left (Twitch, Kick, YouTube).
 - [x] TikTok without a webview: the user's Chromium browser supplies the account through the extension.
   The older DevTools login driver is retired; wry, tao, WebKitGTK and the helper binary remain removed.
