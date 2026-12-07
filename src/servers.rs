@@ -430,6 +430,8 @@ async fn ws_client(e: Rc<Engine>, c: Obj) {
 
 const WEBSOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WEBSOCKET_CLIENTS: usize = 128;
+/// Every overlay in OBS holds one HTTP connection open for its live feed, beside the short requests.
+const MAX_HTTP_CLIENTS: usize = 256;
 const MAX_WEBSOCKET_PAYLOAD_BYTES: usize = 16 << 20;
 
 /// A custom WebSocket server: each connection gets a sessionId; fires Opened / Message (data) /
@@ -2179,6 +2181,7 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
     let _subscription = Subscription(e, conn);
     let mut subs = events::Subs::new();
+    let mut lag = events::Lag::default();
     let mut authed = false;
     loop {
         tokio::select! {
@@ -2234,6 +2237,10 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
                 send_websocket(&mut sink, text(reply)).await?;
             }
             Some(event) = rx.recv() => {
+                if lag.too_far(&rx) {
+                    let _ = send_websocket(&mut sink, close("Too slow to read the events")).await;
+                    return Ok(());
+                }
                 send_websocket(&mut sink, Message::Text(event.to_string().into())).await?;
             }
         }
@@ -2335,11 +2342,12 @@ async fn http_server(e: Rc<Engine>, s: HttpSettings) {
     crate::core::status::clear_failure("http");
     crate::error::clear_active("server.http");
     crate::say(format!("HTTP server on http://{}:{}/", s.address, s.port));
-    // The open connections (an overlay's live feed stays open) end with the server.
+    // The open connections (an overlay's live feed stays open) end with the server. Past the cap the
+    // next ones wait in the system's queue until one ends, as the WebSocket server's do.
     let mut open = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept() => {
+            accepted = l.accept(), if open.len() < MAX_HTTP_CLIENTS => {
                 let Ok((tcp, _)) = accepted else { continue };
                 let e = e.clone();
                 open.spawn_local(async move {

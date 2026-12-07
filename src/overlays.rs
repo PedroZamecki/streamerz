@@ -1502,10 +1502,12 @@ pub async fn events(e: &Rc<Engine>, mut tcp: TcpStream, query: &str) -> std::io:
         tcp.write_all(format!("data: {m}\n\n").as_bytes()).await?;
     }
     let mut buf = [0u8; 256];
+    let mut lag = crate::engine::events::Lag::default();
     loop {
         tokio::select! {
             m = feed.rx.recv() => {
                 let Some(m) = m else { break Ok(()) };
+                if lag.too_far(&feed.rx) { break Err(std::io::ErrorKind::TimedOut.into()) }
                 if let Some(open) = &feed.open { sent(&open.0, &m); }
                 let wrote = tokio::time::timeout(STALLED, tcp.write_all(format!("data: {m}\n\n").as_bytes())).await;
                 match wrote {
@@ -1542,10 +1544,12 @@ pub async fn events_ws(e: &Rc<Engine>, mut tcp: TcpStream, query: &str, key: &st
     for m in std::mem::take(&mut feed.first) {
         ws.send(Message::text(m)).await.map_err(gone)?;
     }
+    let mut lag = crate::engine::events::Lag::default();
     loop {
         tokio::select! {
             m = feed.rx.recv() => {
                 let Some(m) = m else { break Ok(()) };
+                if lag.too_far(&feed.rx) { break Err(std::io::ErrorKind::TimedOut.into()) }
                 if let Some(open) = &feed.open { sent(&open.0, &m); }
                 tokio::time::timeout(STALLED, ws.send(Message::text(m.to_string())))
                     .await
