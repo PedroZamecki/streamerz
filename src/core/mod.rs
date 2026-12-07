@@ -13,6 +13,7 @@ pub mod login;
 pub mod moderation;
 pub mod moderation_activity;
 pub mod moderation_chat;
+pub mod moderation_rules;
 pub mod moderation_settings;
 pub mod moderation_suspicious;
 pub mod navigation;

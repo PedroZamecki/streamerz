@@ -736,6 +736,19 @@ fn channel_key(p: P, name: &str) -> String {
     )
 }
 
+/// A channel's cached avatar file on disk, if both its URL and file are already cached.
+/// Never starts a network lookup or download.
+pub fn cached_channel_picture(platform: &str, channel: &str) -> Option<String> {
+    let p = P::from_slug(platform)?;
+    let norm = channel.trim().trim_start_matches('@').to_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    let entry = kept(&channel_key(p, &norm));
+    let url = entry[0].as_str().filter(|u| !u.is_empty())?;
+    super::images::lookup_on_disk(url).map(|file| file.to_string_lossy().into_owned())
+}
+
 /// A channel's display name and picture file: kept on disk (a day), looked up in the background when
 /// missing, old or about to stop working. The frontend is told when either arrives.
 fn channel_card(engine: &Rc<Engine>, p: P, name: &str, peek: bool) -> (Option<String>, Option<String>) {

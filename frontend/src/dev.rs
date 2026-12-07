@@ -105,6 +105,49 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
             .collect::<Vec<_>>()
             .join(","),
         "renderer" => format!("{:?}", window.gpu_specs()),
+        // A mouse button going down or up at window coordinates, through the window's input like a
+        // real one (a test can hold it, as a person does between pressing and letting go).
+        "press" | "release" => {
+            let mut xy = argument.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
+            let (Some(x), Some(y)) = (xy.next(), xy.next()) else {
+                return "usage: press X Y".into();
+            };
+            // The same screen coordinates `find` gives: inside the window from its corner.
+            let origin = window.bounds().origin;
+            let position = point(px(x) - origin.x, px(y) - origin.y);
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: (name == "release").then_some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+            let event = if name == "press" {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                })
+            } else {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                })
+            };
+            window.dispatch_event(event, cx);
+            "ok".into()
+        }
+        // The picture cache: how many decoded pictures it holds and their bytes.
+        "pictures" => {
+            let cache = crate::controls::picture::cache(cx);
+            let cache = cache.read(cx);
+            json!({"count": cache.len(), "bytes": cache.bytes()}).to_string()
+        }
         "shot" => {
             let path = argument.trim();
             match window.render_to_image() {

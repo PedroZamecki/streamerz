@@ -1780,7 +1780,7 @@ fn situation(e: &Engine) -> u64 {
 /// Asks the platforms again when the page is opened, when what it depends on changed (a connection,
 /// a login, a live starting or ending), or when it's been a while: titles and lives arrive by
 /// themselves, and the rest (viewers, ads) changes slowly.
-fn refresh_if_due(engine: &Rc<Engine>) {
+pub fn refresh_if_due(engine: &Rc<Engine>) {
     let now = situation(engine);
     let changed = SITUATION.get() != Some(now);
     let just_opened = OPENED.get();
@@ -1805,8 +1805,11 @@ pub fn opened() {
     ASKED.set(None);
 }
 
-pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
-    refresh_if_due(engine);
+/// The page; `refresh` asks the platforms again when it's due (not on a read ahead of a click).
+pub fn read(engine: &Rc<Engine>, refresh: bool) -> Result<Value, String> {
+    if refresh {
+        refresh_if_due(engine);
+    }
     let mut now = seen();
     now.viewers = engine.chat_viewers();
     Ok(json!({"domain": DOMAIN, "sections": model(&now)}))
@@ -4913,6 +4916,22 @@ mod tests {
             }
             assert!(seen().note.is_empty());
             assert!(!seen().trouble);
+        });
+    }
+
+    // A press on Stream in the navigation reads the page ahead of the click: the platforms were asked
+    // then, and their answer read the page on screen again for nothing.
+    #[test]
+    fn a_read_ahead_of_the_stream_page_asks_the_platforms_nothing() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            reset(ready([false; 4]));
+            opened();
+            let _ = read(&engine, false).unwrap();
+            assert!(OPENED.get());
+            let _ = read(&engine, true).unwrap();
+            assert!(!OPENED.get());
         });
     }
 

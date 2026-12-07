@@ -382,7 +382,7 @@ pub(crate) fn installed(c: &crate::Config) -> Option<(String, String)> {
                 a.group == group
                     && a.sub_actions
                         .first()
-                        .is_some_and(|sub| sub["type"] == 99802 && sub["reply"] == "%group.msgAdded%")
+                        .is_some_and(|sub| sub["type"] == 99802 && sub["operation"] == "request")
             })
         {
             legacy = Some((group, "1.0.0".into()));
@@ -527,6 +527,20 @@ mod tests {
         assert_eq!((config.actions.actions.len(), config.commands.len()), before);
     }
 
+    #[test]
+    fn song_recipe_migrates_unmodified_v1_added_reply_to_v2_default() {
+        let mut config = installed();
+        let mut meta = crate::groups::meta(&config, GROUP);
+        meta.template = Default::default();
+        crate::groups::set_meta(&mut config, GROUP, meta).unwrap();
+        for action in &mut config.actions.actions {
+            action.rest.remove(ITEM_KEY);
+        }
+        config.action_group_variables[GROUP]["msgAdded"] = json!(ADDED_REPLY_V1);
+        install(&mut config, made()).unwrap();
+        assert_eq!(crate::groups::values(&config, GROUP)["msgAdded"], REPLIES[0].2);
+    }
+
     /// What the chat saw after these messages: (platform, user, role, text).
     fn chat(c: crate::Config, music: &'static FakeMusic, messages: &[(&str, &str, &str, &str)]) -> Vec<String> {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -612,8 +626,8 @@ mod tests {
             assert_eq!(
                 said,
                 [
-                    "Fake Artist - firework requested by @ana has been added to the queue (#1, plays in 0m 0s).",
-                    "Fake Artist - roar requested by @bia has been added to the queue (#2, plays in 3m 0s)."
+                    "@ana added Fake Artist - firework to the queue (#1, plays in 0m 0s).",
+                    "@bia added Fake Artist - roar to the queue (#2, plays in 3m 0s)."
                 ],
                 "{platform}"
             );
@@ -675,8 +689,8 @@ mod tests {
             said,
             [
                 "@ana Sorry, only subscribers or higher can do that.",
-                "Fake Artist - one requested by @bia has been added to the queue (#1, plays in 0m 0s).",
-                "Fake Artist - two requested by @bia has been added to the queue (#2, plays in 3m 0s).",
+                "@bia added Fake Artist - one to the queue (#1, plays in 0m 0s).",
+                "@bia added Fake Artist - two to the queue (#2, plays in 3m 0s).",
                 "@bia maximum number of songs in queue reached (2).",
             ]
         );
@@ -711,8 +725,8 @@ mod tests {
         assert_eq!(
             said,
             [
-                "Fake Artist - one requested by @ana has been added to the queue (#1, plays in 3m 0s).",
-                "Fake Artist - two requested by @bia has been added to the queue (#2, plays in 6m 0s).",
+                "@ana added Fake Artist - one to the queue (#1, plays in 3m 0s).",
+                "@bia added Fake Artist - two to the queue (#2, plays in 6m 0s).",
                 "@ana Fake Artist - playing",
                 "@ana Fake Artist - one (requested by @ana)",
                 "#1 Fake Artist - one (@ana) | #2 Fake Artist - two (@bia)",

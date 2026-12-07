@@ -139,6 +139,11 @@ pub fn lookup(key: &str) -> Option<&'static str> {
     catalog(i).get(key).or_else(|| catalog(0).get(key))
 }
 
+/// All translations of a key, for reading a cached label written under a different locale.
+pub fn translations(key: &str) -> impl Iterator<Item = &'static str> + '_ {
+    LOCALES.iter().filter_map(move |locale| locale.get(key))
+}
+
 /// The text of `key` with each `{name}` in it replaced by its value in `args`.
 pub fn trf(key: &'static str, args: &[(&str, &str)]) -> String {
     fill(tr(key), args)

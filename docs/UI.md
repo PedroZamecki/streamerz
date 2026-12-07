@@ -36,7 +36,9 @@ No page may add a refresh timer or start an integration merely to display its st
 
 Give each page one clear purpose. Put its main content first, with a short title or column headings where
 needed. Keep related controls together and use the same order and names for the same actions across pages.
-Use the existing sidebar for navigation. Avoid adding another navigation system for a single feature.
+Use the existing sidebar for navigation. Avoid adding another navigation system for a single feature. A
+sidebar item, like a tab, is chosen when the mouse button goes down (the page is read and shown while the
+click is still held); buttons that do something act on the click.
 
 Use the shared theme (`frontend/src/theme.rs`: zinc, or the desktop's colours when Desktop colours is on) and the controls in `frontend/src/controls/`. Read colours from its helpers, never hard-code them, so a desktop palette, its accent and high contrast reach every screen. Use the muted
 text colour for secondary text and `controls/health.rs` for connection state. Use Lucide icons from `assets/lucide.rs` and the
@@ -404,6 +406,10 @@ extension reads and shows how to load it into Chrome or Edge and connect a signe
 Twitch raid highlights belong on their exact message. YouTube held messages belong with the other
 moderator cards at the top of chat, in the YouTube column or combined view. Approve uses the connected
 tab. Ban asks for confirmation and uses the YouTube account connected in Streamerz.
+
+Chat emote suggestions reuse the composer popup and show a thumbnail beside each name. A colon
+followed by at least two letters opens the popup. Tab completes a bare emote name and cycles through
+matches. An emote's hover preview shows its name and source under the picture.
 
 Active chat restrictions appear above the composer. Name the platform when more than one chat is shown,
 and include the slow mode interval when it is known. Hide the indicator when the mode is off or its chat

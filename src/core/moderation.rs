@@ -1360,6 +1360,7 @@ fn shield(engine: &Rc<Engine>, update: Option<bool>) -> Result<Value, String> {
                     .as_bool()
                     .ok_or_else(|| tr("moderation.shield_invalid").to_string())
             });
+        let mut synced = None;
         SHIELD.with_borrow_mut(|s| {
             if s.account != key || s.generation != generation || account(&engine) != key {
                 return;
@@ -1369,6 +1370,7 @@ fn shield(engine: &Rc<Engine>, update: Option<bool>) -> Result<Value, String> {
                 Ok(active) => {
                     s.active = Some(active);
                     s.error.clear();
+                    synced = Some(active);
                 }
                 Err(error) => {
                     s.active = None;
@@ -1376,6 +1378,9 @@ fn shield(engine: &Rc<Engine>, update: Option<bool>) -> Result<Value, String> {
                 }
             }
         });
+        if let Some(active) = synced {
+            engine.set_twitch_shield_mode(active);
+        }
         crate::host::changed();
     });
     Ok(json!({"accepted": true}))
@@ -1862,6 +1867,9 @@ fn refresh(engine: &Rc<Engine>) -> Result<Value, String> {
 }
 
 pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str) -> Result<Value, String> {
+    if let Some(done) = super::moderation_rules::act(engine, action, item_id) {
+        return done;
+    }
     match action {
         "refresh" => refresh(engine),
         "kick_open" | "tiktok_open" => {
@@ -2077,6 +2085,7 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
             s.error.clear();
         });
     }
+    let [rules, rule_log] = super::moderation_rules::tables(engine);
     let mut model = SNAPSHOT.with_borrow(|s| {
         let rows: Vec<_> = s.rows.iter().filter_map(|row| {
             let id = row["user_id"].as_str()?;
@@ -2187,7 +2196,7 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
             "columns": [column("user", "moderation.user", 180), column("type", "moderation.type", 110), column("expires", "moderation.expires", 160), column("reason", "moderation.reason", 220), column("moderator", "moderation.moderator", 140)],
             "rows": rows, "empty": tr("moderation.empty"), "search": true,
             "actions": [{"entity": "moderation_twitch_ban", "id": "ban", "label": tr("moderation.ban_title"), "icon": "plus", "needs": "none", "top": true, "enabled": !s.busy}, refresh_button, button_if(button("unban", "moderation.unban", "user", true), s.loaded && !s.busy)]
-        }, kick, youtube, linked, results, requests, automod, terms, shield, super::moderation_settings::table(engine), super::moderation_chat::table(engine), super::moderation_suspicious::table(engine), super::moderation_activity::table(engine), tiktok]})
+        }, kick, youtube, linked, results, requests, automod, terms, shield, super::moderation_settings::table(engine), super::moderation_chat::table(engine), super::moderation_suspicious::table(engine), super::moderation_activity::table(engine), tiktok, rules, rule_log]})
     });
     let options: Vec<_> = model["tables"]
         .as_array()
@@ -2199,9 +2208,55 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
     Ok(model)
 }
 
+/// The page as the window shows it: every tab named, and only the chosen tab's table in the answer (the
+/// window builds a table for each one it gets, and shows one).
+pub fn read_tab(engine: &Rc<Engine>, view: &Value) -> Result<Value, String> {
+    let mut model = read(engine)?;
+    let chosen = view["tab"]
+        .as_str()
+        .filter(|tab| {
+            model["tabs"]["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|option| option["id"] == *tab)
+        })
+        .unwrap_or("moderation_twitch")
+        .to_owned();
+    if let Some(tables) = model["tables"].as_array_mut() {
+        tables.retain(|table| table["kind"] == chosen.as_str());
+    }
+    model["tabs"]["selected"] = chosen.into();
+    Ok(model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The window got all seventeen tables on every read and built each one to show one.
+    #[test]
+    fn the_window_gets_only_the_chosen_tabs_table() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let all = read(&engine).unwrap();
+            let mcp = crate::core::view::read_request(&engine, &json!({"domain": "moderation", "peek": true})).unwrap();
+            assert_eq!(mcp["tables"], all["tables"]);
+            let first = read_tab(&engine, &json!({})).unwrap();
+            assert_eq!(first["tables"].as_array().unwrap().len(), 1);
+            assert_eq!(first["tables"][0]["kind"], "moderation_twitch");
+            assert_eq!(
+                first["tabs"]["options"], all["tabs"]["options"],
+                "every tab is still named"
+            );
+            let rules = read_tab(&engine, &json!({"tab": "moderation_rules"})).unwrap();
+            assert_eq!(rules["tables"][0]["kind"], "moderation_rules");
+            assert_eq!(rules["tabs"]["selected"], "moderation_rules");
+            let unknown = read_tab(&engine, &json!({"tab": "nothing"})).unwrap();
+            assert_eq!(unknown["tables"][0]["kind"], "moderation_twitch");
+        });
+    }
 
     #[test]
     fn a_platform_id_matches_only_that_platforms_link() {

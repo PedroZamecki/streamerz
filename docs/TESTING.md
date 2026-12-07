@@ -87,6 +87,16 @@ predictions, title) runs only on the test account, by hand, from a checklist in 
 Hidden RSS and idle CPU before and after, in the PR. Fakes and scenarios are never part of a normal start:
 they cost nothing when the app runs.
 
+`dev/torture.py BINARY` (a release build with `--features dev-ui`) runs everything at once in cycles of load and a quiet minute: chat on the four
+platforms with emotes and a growing community, 200 commands, timers, queues, events, clients that subscribe
+(two never read), connect and leave, DoAction over WebSocket and HTTP, and the window switching pages and
+closing. It samples memory and CPU of the program and the window every second and writes `summary.json`:
+memory left after each quiet minute should stay level, and a slope is a leak. `--regulars` keeps the same
+4000 viewers (500 for each of the 8 chatters: what still grows is a leak, not the community), `--hidden` leaves the window closed,
+`--server-only` gives only what Streamer.bot can take too, `--streamerbot` gives that load to the real
+one for comparison, and `--no-stall` makes every subscriber read. The quiet minute still runs five timers
+a second: the window should stay near 0% CPU then on any page but Globals.
+
 ## Version 1.5.0 local verification
 
 Linux, 2026-11-04: formatting and clippy passed, with 420 unit and scenario tests passed and 10 ignored.
@@ -926,3 +936,16 @@ Linux builds against staging, the Secret Service locked/missing paths on a real 
 | `dev/ui-smoke.py` (`en_US` and `pt_BR`, `DISPLAY=:99`) | Passed in both; hidden backend 10,844 KiB RSS, 0.00% idle CPU. |
 | Idle open window, release build, before and after | X11 renderer 62.9 to 0.0 wakeups/s and 0.9% to 0.0% CPU; Wayland renderer 4.1 to 0.0 wakeups/s and 60 to 47 threads. |
 | Real desktop | Omarchy (Hyprland) with its current theme: the window took its palette. Live switches are covered by `dev/theme-check.py`. KDE untested on a real Plasma desktop. |
+
+## Version 1.12.0 chat and template integration
+
+| Check | Result |
+| --- | --- |
+| `node --test dev/tiktok-extension.test.mjs dev/moderation-extension.test.mjs dev/stream-check.test.mjs dev/overlays-client.test.mjs dev/overlays-examples.test.mjs` | 91 passed. Covers native raid and YouTube review fixtures, capped TikTok likes and the existing overlay client. |
+| `python3 -P -m unittest discover -s dev -p 'test_*.py'` | 61 passed, including duplicate locale keys and missing source keys. |
+| `python3 -P dev/locale.py check`, `git diff --check`, and `git diff --cached --check` | Passed. |
+| `actionlint` (1.7.12) and `python3 -P dev/scan_secrets.py` | Passed. |
+
+Signed-in Twitch and YouTube moderator sessions need live verification. The release build also needs
+the hidden window memory and CPU measurement with Twitch and OBS connected, Windows runtime and
+signing checks, store publishing, and GitHub artifact reuse verification before release.

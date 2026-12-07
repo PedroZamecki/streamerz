@@ -54,6 +54,8 @@ fn open(
     requests: mpsc::Sender<super::requests::Call>,
     recovered_crash: Option<serde_json::Value>,
 ) -> Option<Renderer> {
+    // The window is about to need the code given back while hidden: read it back in whole blocks again.
+    crate::wake_code_pages();
     match super::frontend::Frontend::spawn() {
         Ok(frontend) => {
             crate::host::set_attached(true);
@@ -108,7 +110,10 @@ pub async fn run(
         // Hidden from the start: once, after startup settles, let the kernel take back the idle code pages.
         tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-            crate::release_code_pages();
+            // Not if the window was opened meanwhile.
+            if !crate::host::attached() {
+                crate::release_code_pages();
+            }
         });
         None
     };
@@ -242,7 +247,10 @@ pub async fn run(
                     }
                 }
                 crate::trim_memory();
-                crate::release_code_pages();
+                // Not when a window opened again (in software, or after a crash): it needs that code now.
+                if renderer.is_none() {
+                    crate::release_code_pages();
+                }
             }
         }
     }

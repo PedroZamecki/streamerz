@@ -90,16 +90,22 @@ fn value_me(model: &Value) -> Vec<String> {
         .collect()
 }
 
-/// What is listed above a send box while a command or a name is being typed.
+/// The completion choices for a command, mention or emote.
 struct Suggest {
     draft: Draft,
-    /// Typing a name (an `@`), not a command.
+    /// Typing a mention after `@`.
     mention: bool,
+    emote_end: Option<usize>,
     header: String,
     /// Where the word being typed starts, in characters.
     start: usize,
     rows: Vec<Value>,
     at: usize,
+}
+
+struct EmoteCycle {
+    choices: Suggest,
+    applied: Draft,
 }
 
 /// A suggestion is only valid for the exact text and caret position the core saw.
@@ -145,6 +151,11 @@ struct Pane {
     seqs: Vec<u64>,
     at: Vec<usize>,
     input: Entity<InputState>,
+    /// The mouse is over it while it follows the newest line: it holds still, and lines newer than this
+    /// one (the newest when the mouse came, kept even if those shown are trimmed) wait below.
+    paused: Option<u64>,
+    /// Lines that came while it was paused.
+    held: usize,
 }
 
 /// Draft held across a `"send"` round trip so a validation error restores what the user typed.
@@ -162,6 +173,8 @@ pub struct ChatView {
     asking: Option<usize>,
     generation: u64,
     seq: u64,
+    /// How many lines the core had trimmed off for its limits at the last read: it says which went since.
+    trimmed: u64,
     model: Value,
     /// The box of "Message all".
     all_input: Entity<InputState>,
@@ -178,7 +191,8 @@ pub struct ChatView {
     me: Vec<String>,
     /// The list open above a send box: what the core suggested for what is typed.
     suggest: Option<Suggest>,
-    suggest_request: Option<(u64, Draft)>,
+    suggest_request: Option<(u64, Draft, bool)>,
+    emote_cycle: Option<EmoteCycle>,
     /// When each line that came while the page was open appeared, for its fade in (lines are dropped
     /// from here once they are fully in).
     born: HashMap<u64, std::time::Instant>,
@@ -225,6 +239,8 @@ impl ChatView {
                 seqs: Vec::new(),
                 at: Vec::new(),
                 input,
+                paused: None,
+                held: 0,
             });
         }
         let all_input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -235,12 +251,31 @@ impl ChatView {
                 }
             }),
         );
+        let owner = cx.entity().downgrade();
+        // Input and window key bindings run before element key handlers.
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if !matches!(event.input_preference, InputPreference::KeyBindings)
+                || !matches!(event.keystroke.key.as_str(), "tab" | "escape" | "up" | "down" | "enter")
+            {
+                return;
+            }
+            let Some(view) = owner.upgrade() else { return };
+            let pane = view
+                .read(cx)
+                .panes
+                .iter()
+                .position(|pane| pane.input.read(cx).focus_handle(cx).is_focused(window));
+            if let Some(pane) = pane {
+                view.update(cx, |view, cx| view.suggest_key(pane, &event.keystroke, window, cx));
+            }
+        }));
         let mut view = Self {
             lines: Vec::new(),
             panes,
             asking: None,
             generation: 0,
             seq: 0,
+            trimmed: 0,
             model: Value::Null,
             all_input,
             reply: None,
@@ -254,6 +289,7 @@ impl ChatView {
             me: Vec::new(),
             suggest: None,
             suggest_request: None,
+            emote_cycle: None,
             born: HashMap::new(),
             fading: false,
             view_ids: Vec::new(),
@@ -281,7 +317,7 @@ impl ChatView {
         self.reading = true;
         send(
             json!({"request": "StreamerzCoreView", "domain": "chat", "gen": self.generation, "seq": self.seq,
-            "have": self.lines.len(), "look": self.model["chat"]["look"], "id": "chat:read"}),
+            "have": self.lines.len(), "look": self.model["chat"]["look"], "trimmed": self.trimmed, "id": "chat:read"}),
         );
     }
 
@@ -363,6 +399,12 @@ impl ChatView {
             self.born.clear();
         }
         let fade = chat["fadeIn"].as_u64().unwrap_or(0);
+        super::picture::set_still(chat["stillEmotes"] == true);
+        if chat["hoverPause"] == false {
+            for pane in &mut self.panes {
+                pane.paused = None;
+            }
+        }
         let now = std::time::Instant::now();
         for line in &fresh {
             self.want(line);
@@ -373,6 +415,14 @@ impl ChatView {
                 }
             }
         }
+        // The lines the core trimmed off for its limits since the last read go here too.
+        let before = self.lines.len();
+        if let Some(gone) = chat["gone"].as_array().filter(|gone| !gone.is_empty()) {
+            let gone: HashSet<u64> = gone.iter().filter_map(Value::as_u64).collect();
+            self.lines
+                .retain(|line| !line["seq"].as_u64().is_some_and(|seq| gone.contains(&seq)));
+        }
+        let trimmed = self.lines.len() != before;
         self.lines.extend(fresh);
         if !self.born.is_empty() && !self.fading {
             self.fade_on(fade, cx);
@@ -381,9 +431,10 @@ impl ChatView {
         if over > 0 {
             self.lines.drain(..over);
         }
-        if replaced || !fresh_empty || over > 0 {
+        if replaced || !fresh_empty || over > 0 || trimmed {
             self.sync_panes(replaced, cx);
         }
+        self.trimmed = chat["trimmed"].as_u64().unwrap_or(0);
         self.generation = chat["gen"].as_u64().unwrap_or(0);
         self.seq = chat["seq"].as_u64().unwrap_or(0);
         self.model = value;
@@ -455,24 +506,33 @@ impl ChatView {
     }
 
     /// Fill each pane with the lines it shows, keeping its scroll: lines that came are appended, the
-    /// ones that left the front are dropped, and anything else starts the pane over.
+    /// ones that left the front are dropped, a line removed or added in between changes that place
+    /// only, and lines changed in place (a deletion struck through, a tag) are measured again. Only a
+    /// pane with nothing in common with before starts over at the newest line.
     fn sync_panes(&mut self, replaced: bool, cx: &mut Context<Self>) {
         let lines = &self.lines;
         for pane in &mut self.panes {
-            let (at, seqs): (Vec<usize>, Vec<u64>) = lines
+            let (mut at, mut seqs): (Vec<usize>, Vec<u64>) = lines
                 .iter()
                 .enumerate()
                 .filter(|(_, line)| pane.platform.is_none_or(|platform| line["platform"] == platform))
                 .map(|(at, line)| (at, line["seq"].as_u64().unwrap_or(0)))
                 .unzip();
+            // Paused: the lines newer than the ones shown wait (lines are in the order they came).
+            pane.held = 0;
+            if let Some(last) = pane.paused {
+                let shown = seqs.partition_point(|seq| *seq <= last);
+                pane.held = seqs.len() - shown;
+                seqs.truncate(shown);
+                at.truncate(shown);
+            }
             let old = std::mem::replace(&mut pane.seqs, seqs);
             pane.at = at;
             let seqs = &pane.seqs;
-            if replaced {
-                pane.scroller.update(cx, |scroller, cx| scroller.reset(seqs.len(), cx));
-                continue;
-            }
             if old == *seqs {
+                if replaced {
+                    pane.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+                }
                 continue;
             }
             let dropped = old
@@ -480,6 +540,11 @@ impl ChatView {
                 .take_while(|seq| seqs.first().is_none_or(|first| *seq < first))
                 .count();
             let rest = &old[dropped..];
+            // Every line shown went (a clear, or more new lines than are kept): start over at the newest.
+            if rest.is_empty() && !old.is_empty() {
+                pane.scroller.update(cx, |scroller, cx| scroller.reset(seqs.len(), cx));
+                continue;
+            }
             if seqs.len() >= rest.len() && seqs[..rest.len()] == *rest {
                 if dropped > 0 {
                     pane.scroller
@@ -489,9 +554,40 @@ impl ChatView {
                 if added > 0 {
                     pane.scroller.update(cx, |scroller, cx| scroller.append(added, cx));
                 }
+            } else if let Some((range, count)) = change(rest, seqs) {
+                pane.scroller.update(cx, |scroller, cx| {
+                    if dropped > 0 {
+                        scroller.splice(0..dropped, 0, cx);
+                    }
+                    scroller.splice(range, count, cx);
+                });
             } else {
                 pane.scroller.update(cx, |scroller, cx| scroller.reset(seqs.len(), cx));
+                continue;
             }
+            if replaced {
+                pane.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+            }
+        }
+    }
+
+    /// The mouse came over a pane or left it: one following the newest line holds still while it's
+    /// there, so a line can be read and clicked in a busy chat, and catches up when it leaves.
+    fn hover_pane(&mut self, pane: usize, hovered: bool, cx: &mut Context<Self>) {
+        let Some(shown) = self.panes.get_mut(pane) else { return };
+        if hovered {
+            // Off in the chat options: it goes on under the mouse too.
+            let newest = shown.seqs.last().copied().unwrap_or(self.seq);
+            shown.paused = (self.model["chat"]["hoverPause"] != false && shown.scroller.read(cx).is_following_tail())
+                .then_some(newest);
+            return;
+        }
+        if shown.paused.take().is_some() {
+            let held = std::mem::take(&mut shown.held);
+            if held > 0 {
+                self.sync_panes(false, cx);
+            }
+            cx.notify();
         }
     }
 
@@ -530,18 +626,26 @@ impl ChatView {
         send(request);
     }
 
-    /// Ask the core what fits what is typed: Twitch's and Kick's commands after a `/`, names after an `@`.
+    /// Ask the core for the composer preview and matching commands, mentions or emotes.
     fn ask_suggest(&mut self, pane: usize, cx: &mut Context<Self>) {
-        let Some(shown) = self.panes.get(pane) else {
-            return;
-        };
-        let platform = shown.platform.unwrap_or("all");
-        let input = shown.input.read(cx);
-        let draft = Draft {
+        self.request_suggest(pane, false, cx);
+    }
+
+    fn draft(&self, pane: usize, cx: &App) -> Draft {
+        let input = self.panes[pane].input.read(cx);
+        Draft {
             pane,
             text: input.text().to_string(),
             cursor: input.cursor_position().character as usize,
-        };
+        }
+    }
+
+    fn request_suggest(&mut self, pane: usize, tab: bool, cx: &mut Context<Self>) {
+        let platform = self.panes[pane].platform.unwrap_or("all");
+        let draft = self.draft(pane, cx);
+        if self.emote_cycle.as_ref().is_some_and(|cycle| cycle.applied != draft) {
+            self.emote_cycle = None;
+        }
         if draft.text.is_empty() {
             if self.close_suggest(pane) {
                 cx.notify();
@@ -551,7 +655,7 @@ impl ChatView {
         if self
             .suggest_request
             .as_ref()
-            .is_some_and(|(_, pending)| pending == &draft)
+            .is_some_and(|(_, pending, requested_tab)| pending == &draft && (*requested_tab || !tab))
             || self.suggest.as_ref().is_some_and(|open| open.draft == draft)
         {
             return;
@@ -562,16 +666,17 @@ impl ChatView {
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         send(
             json!({"request": "StreamerzChat", "op": "suggest", "platform": platform, "text": draft.text,
-            "cursor": draft.cursor, "id": format!("chat:suggest:{id}")}),
+            "cursor": draft.cursor, "tab": tab, "id": format!("chat:suggest:{id}")}),
         );
-        self.suggest_request = Some((id, draft));
+        self.suggest_request = Some((id, draft, tab));
     }
 
     fn close_suggest(&mut self, pane: usize) -> bool {
+        let cycle = self.emote_cycle.take_if(|cycle| cycle.applied.pane == pane).is_some();
         let pending = self
             .suggest_request
             .as_ref()
-            .is_some_and(|(_, draft)| draft.pane == pane);
+            .is_some_and(|(_, draft, _)| draft.pane == pane);
         if pending {
             self.suggest_request = None;
         }
@@ -579,7 +684,7 @@ impl ChatView {
         if open {
             self.suggest = None;
         }
-        pending || open
+        pending || open || cycle
     }
 
     /// Draw the emotes the core found in what is typed as pictures inside the box: each one is an inline
@@ -627,25 +732,33 @@ impl ChatView {
     /// Put the picked row in the box: a name replaces the word being typed, a command is the whole text.
     fn complete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.suggest.take() else { return };
+        if open.draft.matches(self.panes[open.draft.pane].input.read(cx)) {
+            self.insert_suggestion(&open, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn insert_suggestion(&mut self, open: &Suggest, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = open.rows.get(open.at) else { return };
         let Some(shown) = self.panes.get(open.draft.pane) else {
             return;
         };
-        if !open.draft.matches(shown.input.read(cx)) {
-            cx.notify();
-            return;
-        }
         let fill = row["fill"].as_str().unwrap_or_default().to_owned();
         let more = row["more"] == true;
         let input = shown.input.clone();
         let cursor = open.draft.cursor;
         let chars: Vec<char> = open.draft.text.chars().collect();
         let cursor = cursor.min(chars.len());
-        let (new, at) = if open.mention {
+        let (new, at) = if open.mention || open.emote_end.is_some() {
             let before: String = chars[..open.start.min(cursor)].iter().collect();
-            let after: String = chars[cursor..].iter().collect();
+            let end = open.emote_end.unwrap_or(cursor).clamp(cursor, chars.len());
+            let after: String = chars[end..].iter().collect();
             let inserted = before.chars().count() + fill.chars().count() + 1;
-            (format!("{before}{fill} {after}"), inserted)
+            if open.emote_end.is_some() && after.starts_with(char::is_whitespace) {
+                (format!("{before}{fill}{after}"), inserted)
+            } else {
+                (format!("{before}{fill} {after}"), inserted)
+            }
         } else {
             let done = if more { format!("{fill} ") } else { fill };
             let length = done.chars().count();
@@ -666,15 +779,60 @@ impl ChatView {
         cx.notify();
     }
 
+    fn cycle_emote(&mut self, choices: Suggest, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = choices.draft.pane;
+        self.insert_suggestion(&choices, window, cx);
+        self.emote_cycle = Some(EmoteCycle {
+            choices,
+            applied: self.draft(pane, cx),
+        });
+    }
+
     /// Keys while the list is up: the arrows pick, Tab finishes, Escape closes, and Enter finishes a
     /// command that is not typed in full (a finished one is sent).
-    fn suggest_key(&mut self, pane: usize, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
+    fn suggest_key(&mut self, pane: usize, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let key = stroke.key.as_str();
         if key == "escape" {
             if self.close_suggest(pane) {
                 cx.stop_propagation();
                 cx.notify();
             }
+            return;
+        }
+        if key == "tab"
+            && (stroke.modifiers.shift || stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform)
+        {
+            return;
+        }
+        if key == "tab"
+            && !self
+                .suggest
+                .as_ref()
+                .is_some_and(|open| open.draft.pane == pane && open.draft.matches(self.panes[pane].input.read(cx)))
+        {
+            if let Some(mut cycle) = self
+                .emote_cycle
+                .take_if(|cycle| cycle.applied.pane == pane && cycle.applied.matches(self.panes[pane].input.read(cx)))
+            {
+                cycle.choices.at = (cycle.choices.at + 1) % cycle.choices.rows.len();
+                self.cycle_emote(cycle.choices, window, cx);
+            } else {
+                let draft = self.draft(pane, cx);
+                let end = draft
+                    .text
+                    .char_indices()
+                    .nth(draft.cursor)
+                    .map_or(draft.text.len(), |(at, _)| at);
+                let word = draft.text[..end].rsplit(char::is_whitespace).next().unwrap_or_default();
+                if word.chars().count() < 2
+                    || !word.chars().any(char::is_alphabetic)
+                    || !word.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                {
+                    return;
+                }
+                self.request_suggest(pane, true, cx);
+            }
+            cx.stop_propagation();
             return;
         }
         let Some(open) = self.suggest.as_mut().filter(|open| open.draft.pane == pane) else {
@@ -927,6 +1085,7 @@ impl ChatView {
             "images" => {
                 let open_card = self.card.as_ref().map(|open| open.read(cx).card.clone());
                 let lines = &self.lines;
+                let suggestions = self.suggest.as_ref();
                 self.images.apply(&value, || {
                     let mut keep = HashSet::new();
                     for line in lines {
@@ -936,6 +1095,13 @@ impl ChatView {
                     }
                     if let Some(card) = &open_card {
                         keep.extend(Self::card_urls(card));
+                    }
+                    if let Some(open) = suggestions {
+                        keep.extend(
+                            open.rows
+                                .iter()
+                                .filter_map(|row| row["url"].as_str().map(str::to_owned)),
+                        );
                     }
                     keep
                 });
@@ -1013,31 +1179,43 @@ impl ChatView {
                 let Ok(id) = operation["suggest:".len()..].parse::<u64>() else {
                     return;
                 };
-                let Some((_, draft)) = self.suggest_request.take_if(|(pending, _)| *pending == id) else {
+                let Some((_, draft, tab)) = self.suggest_request.take_if(|(pending, _, _)| *pending == id) else {
                     return;
                 };
-                if failed || !draft.matches(self.panes[draft.pane].input.read(cx)) {
+                let input = self.panes[draft.pane].input.read(cx);
+                if failed || !draft.matches(input) || (tab && !input.focus_handle(cx).is_focused(window)) {
                     return;
                 }
-                // The words typed, with their emotes drawn as pictures in the box (their pictures asked for).
-                let parts = value["preview"].as_array().cloned().unwrap_or_default();
-                for part in &parts {
-                    if let Some(url) = part["u"].as_str() {
-                        self.images.want(url);
-                    }
+                if tab && value["suggest"]["rows"].as_array().is_none_or(Vec::is_empty) {
+                    window.focus_next(cx);
+                    return;
                 }
-                self.images.ask();
-                self.inline_emotes(draft.pane, &parts, window, cx);
                 let found = &value["suggest"];
                 let rows = found["rows"].as_array().cloned().unwrap_or_default();
-                self.suggest = (!rows.is_empty()).then(|| Suggest {
+                if !tab {
+                    // Draw emotes already typed in the box and thumbnails for the open popup.
+                    let parts = value["preview"].as_array().map_or(&[][..], Vec::as_slice);
+                    self.images.want_all(parts.iter().filter_map(|part| part["u"].as_str()));
+                    self.images.want_all(rows.iter().filter_map(|row| row["url"].as_str()));
+                    self.images.ask();
+                    self.inline_emotes(draft.pane, parts, window, cx);
+                }
+                let open = (!rows.is_empty()).then(|| Suggest {
                     draft,
                     mention: found["mention"] == true,
+                    emote_end: found["end"].as_u64().map(|end| end as usize),
                     header: found["header"].as_str().unwrap_or_default().to_owned(),
                     start: found["start"].as_u64().unwrap_or(0) as usize,
                     at: 0,
                     rows,
                 });
+                if tab {
+                    if let Some(open) = open {
+                        self.cycle_emote(open, window, cx);
+                    }
+                } else {
+                    self.suggest = open;
+                }
                 cx.notify();
             }
             "card-act" => {
@@ -1088,8 +1266,8 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "act" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender" | "card-open" | "prefetch"
-            | "reconnect" => {
+            "act" | "mode" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender" | "card-open"
+            | "prefetch" | "reconnect" => {
                 self.error = if failed { err } else { None };
                 cx.notify();
             }
@@ -1125,6 +1303,7 @@ impl ChatView {
                             .filter_map(|badge| badge["url"].as_str()),
                     )
                     .chain(line["gif"].as_str())
+                    .chain(line["picture"].as_str())
                     .map(str::to_owned),
             );
         }
@@ -1376,24 +1555,15 @@ fn emote_token(token: &InlineTokenContext, owner: &WeakEntity<ChatView>, cx: &Ap
         .when(token.is_selected(), |shown| shown.bg(theme.selection))
         .when(token.is_disabled(), |shown| shown.opacity(0.5))
         .child(match file {
-            Some(file) => img(file)
-                .h(height)
-                .flex_shrink_0()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element(),
+            Some(file) => super::picture::picture(file, height).into_any_element(),
             None => div().child(token.token().label().clone()).into_any_element(),
         })
         .into_any_element()
 }
 
-fn picture(file: Option<&PathBuf>, height: f32, id: impl Into<ElementId>) -> AnyElement {
+fn picture(file: Option<&PathBuf>, height: f32) -> AnyElement {
     match file {
-        Some(file) => img(file.clone())
-            .id(id)
-            .h(px(height))
-            .flex_shrink_0()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
+        Some(file) => super::picture::picture(file.clone(), px(height)).into_any_element(),
         None => div().w(px(height)).h(px(height)).flex_shrink_0().into_any_element(),
     }
 }
@@ -1613,11 +1783,10 @@ pub(super) fn card_body(
         .items_center()
         .gap(px(SPACE_XS))
         .min_h(px(HEADER_ROW_HEIGHT));
-    for (at, badge) in card["badges"].as_array().into_iter().flatten().enumerate() {
+    for badge in card["badges"].as_array().into_iter().flatten() {
         badges = badges.child(badge_icon(
             badge,
             images.get(badge["url"].as_str().unwrap_or_default()),
-            at,
             22.,
         ));
     }
@@ -1856,20 +2025,15 @@ pub(super) fn card_body(
         )
 }
 
-fn badge_icon(badge: &Value, file: Option<&PathBuf>, at: usize, size: f32) -> AnyElement {
+fn badge_icon(badge: &Value, file: Option<&PathBuf>, size: f32) -> AnyElement {
     match file {
-        Some(file) => img(file.clone())
-            .id(("badge", at))
-            .w(px(size))
-            .h(px(size))
-            .flex_shrink_0()
-            .object_fit(ObjectFit::Contain)
+        Some(file) => super::picture::picture(file.clone(), px(size))
+            .square()
             .into_any_element(),
         None if badge["url"].as_str().is_some_and(|url| !url.is_empty()) => {
             div().w(px(size)).h(px(size)).flex_shrink_0().into_any_element()
         }
         None if badge["art"].is_string() => img(format!("badges/{}.svg", badge["art"].as_str().unwrap_or_default()))
-            .id(("badge", at))
             .w(px(size))
             .h(px(size))
             .flex_shrink_0()
@@ -1882,17 +2046,106 @@ fn badge_icon(badge: &Value, file: Option<&PathBuf>, at: usize, size: f32) -> An
     }
 }
 
-/// What the pointer shows over an emote or a badge: the picture large, and its name.
-#[derive(Clone)]
+/// The one open picture preview. The tooltip owns it, so a closed preview cannot request more files.
+struct ActivePictureTip {
+    id: u64,
+    tip: WeakEntity<PictureTip>,
+}
+impl Global for ActivePictureTip {}
+
+pub(crate) fn picture_tip_reply(id: &str, value: &Value, cx: &mut App) -> bool {
+    let Some((kind, id)) = id.split_once(':') else {
+        return false;
+    };
+    if !matches!(kind, "picture-tip" | "picture-tip-image") {
+        return false;
+    }
+    if let Some(active) = cx
+        .try_global::<ActivePictureTip>()
+        .filter(|active| id.parse() == Ok(active.id))
+    {
+        let tip = active.tip.clone();
+        let _ = tip.update(cx, |tip, cx| {
+            if kind == "picture-tip" {
+                tip.caption = value["caption"].as_str().unwrap_or_default().to_owned();
+                if let Some(url) = value["large"].as_str() {
+                    if let Some(images) = &mut tip.images {
+                        images.want(url);
+                        images.ask();
+                    }
+                    tip.large = Some(url.to_owned());
+                }
+            } else if let Some(images) = &mut tip.images {
+                images.apply(value, HashSet::new);
+            }
+            cx.notify();
+        });
+    }
+    true
+}
+
+pub(crate) fn picture_tip_images_arrived(cx: &mut App) {
+    if let Some(active) = cx.try_global::<ActivePictureTip>() {
+        let tip = active.tip.clone();
+        let _ = tip.update(cx, |tip, _| {
+            if let Some(images) = &mut tip.images {
+                images.arrived();
+            }
+        });
+    }
+}
+
 struct PictureTip {
     file: Option<PathBuf>,
     /// A badge drawn by the app (a file of `assets/badges`), when it has no picture file.
     art: Option<String>,
     name: String,
     height: f32,
+    caption: String,
+    large: Option<String>,
+    images: Option<Pictures>,
+    cache: Option<Entity<RetainAllImageCache>>,
 }
+impl PictureTip {
+    fn new(file: Option<PathBuf>, art: Option<String>, name: String, height: f32) -> Self {
+        Self {
+            file,
+            art,
+            name,
+            height,
+            caption: String::new(),
+            large: None,
+            images: None,
+            cache: None,
+        }
+    }
+
+    fn emote(file: PathBuf, name: String, platform: &str, url: &str, cx: &mut App) -> AnyView {
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        let mut tip = Self::new(Some(file), None, name, 112.);
+        tip.images = Some(Pictures::new(format!("picture-tip-image:{id}"), 1, 1, 1));
+        send(
+            json!({"request": "StreamerzChat", "op": "emote_preview", "platform": platform,
+            "name": tip.name, "url": url, "id": format!("picture-tip:{id}")}),
+        );
+        let tip = cx.new(|_| tip);
+        cx.set_global(ActivePictureTip {
+            id,
+            tip: tip.downgrade(),
+        });
+        tip.into()
+    }
+}
+
 impl Render for PictureTip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let large = self.large.as_deref().and_then(|url| self.images.as_ref()?.get(url));
+        let large = large.and_then(|path| {
+            let cache = self.cache.get_or_insert_with(|| RetainAllImageCache::new(cx));
+            cache
+                .update(cx, |cache, cx| cache.load(&Resource::from(path.clone()), window, cx))
+                .and_then(Result::ok)
+        });
         let theme = cx.theme();
         div()
             .flex()
@@ -1905,13 +2158,32 @@ impl Render for PictureTip {
             .border_color(theme.border)
             .bg(theme.popover)
             .text_color(theme.foreground)
-            .when_some(self.file.clone(), |tip, file| {
-                tip.child(img(file).h(px(self.height)).object_fit(ObjectFit::Contain))
+            .when_some(large.clone(), |tip, image| {
+                tip.child(
+                    img(image)
+                        .id("preview-picture")
+                        .h(px(self.height))
+                        .max_w(px(224.))
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .when(large.is_none(), |tip| {
+                tip.when_some(self.file.clone(), |tip, file| {
+                    tip.child(super::picture::picture(file, px(self.height)))
+                })
             })
             .when_some(self.art.clone(), |tip, art| {
                 tip.child(img(format!("badges/{art}.svg")).size(px(self.height)))
             })
             .child(div().caption().child(self.name.clone()))
+            .when(!self.caption.is_empty(), |tip| {
+                tip.child(
+                    div()
+                        .caption()
+                        .text_color(theme.muted_foreground)
+                        .child(self.caption.clone()),
+                )
+            })
     }
 }
 
@@ -1938,25 +2210,46 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         let orig = format!("Deleted: {orig}");
         body = body.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
     }
+    if let Some(source) = line["sourceChannel"].as_object() {
+        let ch_name = source
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !ch_name.is_empty() {
+            let avatar = source
+                .get("avatar")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            let tip = source.get("tip").and_then(Value::as_str).unwrap_or_default().to_owned();
+            body = body.child(
+                super::list::pill_with_avatar(("shared-ch", at), avatar, Some("users"), Some(ch_name), cx)
+                    .when(!tip.is_empty(), |tag| {
+                        tag.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    }),
+            );
+        }
+    }
     for (index, badge) in line["badges"].as_array().into_iter().flatten().enumerate() {
         let file = badge["url"].as_str().and_then(|url| images.get(url));
         let uid = at.wrapping_mul(32).wrapping_add(index);
-        let tip = PictureTip {
-            file: file.cloned(),
-            art: badge["art"].as_str().filter(|_| file.is_none()).map(str::to_owned),
-            name: badge["label"]
-                .as_str()
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| badge["key"].as_str().unwrap_or_default())
-                .to_owned(),
-            height: 48.,
-        };
+        let art = badge["art"].as_str().filter(|_| file.is_none()).map(str::to_owned);
+        let label = badge["label"]
+            .as_str()
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| badge["key"].as_str().unwrap_or_default())
+            .to_owned();
+        let tip_file = file.cloned();
         body = body.child(
             div()
                 .id(("badge-tip", uid))
                 .flex_shrink_0()
-                .child(badge_icon(badge, file, uid, 16.))
-                .tooltip(move |_, cx| cx.new(|_| tip.clone()).into()),
+                .child(badge_icon(badge, file, 16.))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| PictureTip::new(tip_file.clone(), art.clone(), label.clone(), 48.))
+                        .into()
+                }),
         );
     }
     let name = line["user"].as_str().unwrap_or_default().to_owned();
@@ -2011,7 +2304,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             .font_weight(FontWeight::BOLD);
         match line["costIcon"].as_str().filter(|icon| !icon.is_empty()) {
             Some(url) if url.starts_with("http") => {
-                price = price.child(picture(images.get(url), 16., ("cost", at)));
+                price = price.child(picture(images.get(url), 16.));
             }
             Some(icon) => {
                 price = price.child(Icon::empty().path(format!("icons/{icon}.svg")).size(px(14.)));
@@ -2023,7 +2316,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     // The picture an event brings (a reward's emote, a giant one drawn big).
     if let Some(file) = line["picture"].as_str().and_then(|url| images.get(url)) {
         let height = if line["huge"] == true { 72. } else { 28. };
-        body = body.child(picture(Some(file), height, ("event-picture", at)));
+        body = body.child(picture(Some(file), height));
     }
     let action = line["action"] == true;
     let mut emotes = 0;
@@ -2078,41 +2371,44 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 }
             }
         } else if let Some(emote) = part["e"].as_str() {
-            let size = if part["big"] == true { 72. } else { 24. };
-            let file = part["u"].as_str().and_then(|url| images.get(url));
+            let size = if part["big"] == true {
+                72.
+            } else if line["emoteOnly"] == true {
+                48.
+            } else {
+                24.
+            };
+            let url = part["u"].as_str().unwrap_or_default();
+            let file = images.get(url);
             emotes += 1;
-            body = body.child(match file {
-                Some(file) => {
-                    let tip = PictureTip {
-                        file: Some(file.clone()),
-                        art: None,
-                        name: emote.to_owned(),
-                        height: 112.,
-                    };
-                    let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
-                    let fallback_name = emote.to_owned();
-                    div()
-                        .id(("emote-tip", emote_uid))
-                        .flex_shrink_0()
-                        .child(
-                            img(file.clone())
-                                .id(("emote", emote_uid))
-                                .h(px(size))
-                                .flex_shrink_0()
-                                .object_fit(ObjectFit::Contain)
-                                .with_fallback(move || {
-                                    div().text_color(muted).child(fallback_name.clone()).into_any_element()
-                                }),
-                        )
-                        .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
-                        .into_any_element()
-                }
-                None => div().text_color(muted).child(emote.to_owned()).into_any_element(),
-            });
+            body =
+                body.child(match file {
+                    Some(file) => {
+                        let tip_file = file.clone();
+                        let tip_name = emote.to_owned();
+                        let tip_platform = line["platform"].as_str().unwrap_or_default().to_owned();
+                        let tip_url = url.to_owned();
+                        let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
+                        let fallback_name = emote.to_owned();
+                        div()
+                            .id(("emote-tip", emote_uid))
+                            .aria_label(emote.to_owned())
+                            .flex_shrink_0()
+                            .child(super::picture::picture(file.clone(), px(size)).fallback(move || {
+                                div().text_color(muted).child(fallback_name.clone()).into_any_element()
+                            }))
+                            .tooltip(move |_, cx| {
+                                PictureTip::emote(tip_file.clone(), tip_name.clone(), &tip_platform, &tip_url, cx)
+                            })
+                            .test_support()
+                            .into_any_element()
+                    }
+                    None => div().text_color(muted).child(emote.to_owned()).into_any_element(),
+                });
         }
     }
     if let Some(file) = line["gif"].as_str().and_then(|url| images.get(url)) {
-        body = body.child(picture(Some(file), 96., ("gif", at)));
+        body = body.child(picture(Some(file), 96.));
     }
     body.into_any_element()
 }
@@ -2431,9 +2727,18 @@ impl ChatView {
                         PopupMenuItem::new(label)
                             .checked(choice["current"] == true)
                             .disabled(name.is_none())
-                            .on_click(move |_, _, _| {
-                                send(json!({"request": "StreamerzChat", "op": "sender", "platform": platform,
-                                    "broadcaster": role == "broadcaster", "id": "chat:sender"}));
+                            .on_click({
+                                let view = view.clone();
+                                move |_, _, cx| {
+                                    view.update(cx, |view, cx| {
+                                        view.suggest = None;
+                                        view.suggest_request = None;
+                                        view.emote_cycle = None;
+                                        cx.notify();
+                                    });
+                                    send(json!({"request": "StreamerzChat", "op": "sender", "platform": platform,
+                                        "broadcaster": role == "broadcaster", "id": "chat:sender"}));
+                                }
                             }),
                     );
                 }
@@ -2934,25 +3239,209 @@ impl ChatView {
         (out, clearance)
     }
 
-    /// Quiet status strip shown at the bottom of a chat column, directly above its composer.
-    fn mode_strip(id: SharedString, icon: &str, label: String, theme: &gpui_kit::component::Theme) -> AnyElement {
-        let tip = label.clone();
-        div()
-            .id(id)
+    /// Build a duration submenu (`Off` + presets) for a Twitch chat mode (`slow`, `follower`, `delay`).
+    fn mode_duration_menu(
+        mut menu: gpui_kit::component::menu::PopupMenu,
+        platform: String,
+        mode: &'static str,
+        current: Option<u64>,
+        off_label: String,
+        presets: &Value,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let p_off = platform.clone();
+        menu = menu.item(
+            PopupMenuItem::new(off_label)
+                .checked(current.is_none())
+                .on_click(move |_, _, _| {
+                    send(json!({
+                        "request": "StreamerzChat",
+                        "op": "mode",
+                        "platform": p_off,
+                        "mode": mode,
+                        "enabled": false,
+                        "id": "chat:mode",
+                    }));
+                }),
+        );
+        for choice in presets.as_array().into_iter().flatten() {
+            let Some(val) = choice[0].as_u64() else {
+                continue;
+            };
+            let label = choice[1].as_str().unwrap_or_default().to_owned();
+            let p_val = platform.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked(current == Some(val))
+                    .on_click(move |_, _, _| {
+                        send(json!({
+                            "request": "StreamerzChat",
+                            "op": "mode",
+                            "platform": p_val,
+                            "mode": mode,
+                            "enabled": true,
+                            "value": val,
+                            "id": "chat:mode",
+                        }));
+                    }),
+            );
+        }
+        menu
+    }
+
+    /// Active chat restrictions strip above a composer (or at the bottom of the combined view),
+    /// using shared pills when display-only and compact buttons + a mode menu when moderating.
+    fn mode_strip(
+        scope: &str,
+        platform: &Value,
+        texts: &Value,
+        show_platform_name: bool,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let items = platform["modeItems"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let can_moderate = platform["canModerateModes"] == true;
+        if items.is_empty() && !can_moderate {
+            return None;
+        }
+        let theme = cx.theme();
+        let plat_id = platform["id"].as_str().unwrap_or("twitch").to_owned();
+        let plat_name = platform["name"].as_str().unwrap_or_default().to_owned();
+        let mut strip = div()
+            .id(SharedString::from(format!("chat-mode-{scope}-{plat_id}")))
             .test_support()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(SPACE_XS))
             .px(px(SPACE_SM))
-            .flex_shrink_0()
-            .caption()
-            .text_color(theme.muted_foreground)
-            .child(Icon::empty().path(format!("icons/{icon}.svg")).size_3().flex_shrink_0())
-            .child(div().min_w_0().truncate().child(label))
-            .when(!tip.is_empty(), |el| {
-                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
-            .into_any_element()
+            .flex_shrink_0();
+        if show_platform_name {
+            strip = strip.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .flex_shrink_0()
+                    .caption()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        img(format!("brands/{plat_id}.svg"))
+                            .id(SharedString::from(format!("chat-mode-brand-{scope}-{plat_id}")))
+                            .size(px(14.))
+                            .flex_shrink_0(),
+                    )
+                    .child(format!("{plat_name}:")),
+            );
+        }
+        let off_label = texts["modesOff"].as_str().unwrap_or("Off").to_owned();
+        for (idx, item) in items.iter().enumerate() {
+            let mode_id = item["id"].as_str().unwrap_or_default();
+            let icon = item["icon"].as_str().filter(|s| !s.is_empty()).unwrap_or("info");
+            let label = item["label"].as_str().unwrap_or_default().to_owned();
+            let el_id = SharedString::from(format!("chat-mode-item-{scope}-{plat_id}-{mode_id}-{idx}"));
+            if !can_moderate {
+                let tip = label.clone();
+                strip = strip.child(
+                    super::list::pill(el_id, Some(icon), Some(label), cx)
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                );
+                continue;
+            }
+            let button = Button::new(el_id)
+                .xsmall()
+                .ghost()
+                .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                .label(label.clone());
+            let duration_cfg = match mode_id {
+                "slow" => Some(("slow", texts["slowPresets"].clone())),
+                "follower" => Some(("follower", texts["followerPresets"].clone())),
+                "delay" => Some(("delay", texts["delayPresets"].clone())),
+                _ => None,
+            };
+            if let Some((mode_key, presets)) = duration_cfg {
+                let current = item["value"].as_u64();
+                let p = plat_id.clone();
+                let off = off_label.clone();
+                strip = strip.child(button.tooltip(label).dropdown_menu(move |menu, _, _| {
+                    Self::mode_duration_menu(menu, p.clone(), mode_key, current, off.clone(), &presets)
+                }));
+            } else {
+                let tip = item["disableTip"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&label)
+                    .to_owned();
+                let p = plat_id.clone();
+                let m = mode_id.to_owned();
+                strip = strip.child(button.tooltip(tip).on_click(move |_, _, _| {
+                    send(json!({
+                        "request": "StreamerzChat",
+                        "op": "mode",
+                        "platform": p,
+                        "mode": m,
+                        "enabled": false,
+                        "id": "chat:mode",
+                    }));
+                }));
+            }
+        }
+        if can_moderate {
+            let manage = texts["modesManage"].as_str().unwrap_or("Chat modes").to_owned();
+            let state = platform["modeState"].clone();
+            let texts_menu = texts.clone();
+            let p_menu = plat_id.clone();
+            let mut manage_btn = Button::new(SharedString::from(format!("chat-mode-manage-{scope}-{plat_id}")))
+                .xsmall()
+                .ghost()
+                .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                .tooltip(manage.clone())
+                .accessibility_label(manage.clone());
+            if items.is_empty() {
+                manage_btn = manage_btn.label(manage);
+            }
+            strip = strip.child(manage_btn.dropdown_menu(move |mut menu, window, cx| {
+                let t = |key: &str| texts_menu[key].as_str().unwrap_or_default().to_owned();
+                for (mode_key, label_key, icon) in [
+                    ("shield", "modeShield", "shield"),
+                    ("emote", "modeEmote", "smile"),
+                    ("subscriber", "modeSubscriber", "star"),
+                    ("unique", "modeUnique", "filter"),
+                ] {
+                    let active = state[mode_key] == true;
+                    let p = p_menu.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t(label_key))
+                            .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                            .checked(active)
+                            .on_click(move |_, _, _| {
+                                send(json!({
+                                    "request": "StreamerzChat",
+                                    "op": "mode",
+                                    "platform": p,
+                                    "mode": mode_key,
+                                    "enabled": !active,
+                                    "id": "chat:mode",
+                                }));
+                            }),
+                    );
+                }
+                menu = menu.item(PopupMenuItem::separator());
+                for (mode_key, label_key, presets_key) in [
+                    ("follower", "modeFollower", "followerPresets"),
+                    ("slow", "modeSlow", "slowPresets"),
+                    ("delay", "modeDelay", "delayPresets"),
+                ] {
+                    let current = state[mode_key].as_u64();
+                    let presets = texts_menu[presets_key].clone();
+                    let off = t("modesOff");
+                    let p = p_menu.clone();
+                    menu = menu.submenu(t(label_key), window, cx, move |sub, _, _| {
+                        Self::mode_duration_menu(sub, p.clone(), mode_key, current, off.clone(), &presets)
+                    });
+                }
+                menu
+            }));
+        }
+        Some(strip.into_any_element())
     }
 
     /// One column: its header, its banners, its lines, its active restrictions, and its send box.
@@ -3062,6 +3551,33 @@ impl ChatView {
             if banner_clearance > 0. {
                 scroller_el = scroller_el.with_list_style(StyleRefinement::default().pt(px(banner_clearance)));
             }
+            let held = self.panes[pane].held;
+            let paused = (self.panes[pane].paused.is_some() && held > 0).then(|| {
+                div()
+                    .absolute()
+                    .bottom(px(SPACE_SM))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-paused-{pane}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .px(px(SPACE_MD))
+                            .py(px(SPACE_XS))
+                            .rounded_full()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_size(px(FONT_CAPTION))
+                            .line_height(px(LINE_CAPTION))
+                            .child(Icon::empty().path("icons/pause.svg").size_3())
+                            .child(text("paused").replace("{count}", &held.to_string())),
+                    )
+            });
             framed(div())
                 .id(SharedString::from(format!("chat-list-{pane}")))
                 .test_support()
@@ -3069,35 +3585,24 @@ impl ChatView {
                 .overflow_hidden()
                 .flex_1()
                 .min_h_0()
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| view.hover_pane(pane, *hovered, cx)))
                 .child(scroller_el)
+                .when_some(paused, |el, paused| el.child(paused))
                 .when_some(overlay, |el, overlay| el.child(overlay))
                 .into_any_element()
         };
         column = column.child(list);
         let Some(platform) = platform else {
-            // Combined view has no inline send box: show active restrictions at the bottom, named by platform.
-            let platforms = chat["platforms"].as_array();
-            for (idx, line) in chat["modes"].as_array().into_iter().flatten().enumerate() {
-                let Some(label) = line.as_str().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let icon = platforms
-                    .into_iter()
-                    .flatten()
-                    .find(|p| {
-                        p["name"]
-                            .as_str()
-                            .is_some_and(|n| label.starts_with(n) && label[n.len()..].starts_with(':'))
-                    })
-                    .and_then(|p| p["modeIcon"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("info");
-                column = column.child(Self::mode_strip(
-                    SharedString::from(format!("chat-mode-all-{idx}")),
-                    icon,
-                    label.to_owned(),
-                    &theme,
-                ));
+            // Combined view has no inline send box: show active restrictions (and moderator controls) at the bottom.
+            let platforms = chat["platforms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let present_count = platforms.iter().filter(|p| p["present"] == true).count();
+            for p in platforms
+                .iter()
+                .filter(|p| p["connected"] == true && p["shown"] == true)
+            {
+                if let Some(strip) = Self::mode_strip("all", p, texts, present_count > 1, cx) {
+                    column = column.child(strip);
+                }
             }
             return column;
         };
@@ -3138,18 +3643,10 @@ impl ChatView {
                     ),
             );
         }
-        // Active chat restrictions sit directly above this chat's send box.
-        if let Some(modes) = platform["modes"].as_str().filter(|s| !s.is_empty()) {
-            let icon = platform["modeIcon"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("info");
-            column = column.child(Self::mode_strip(
-                SharedString::from(format!("chat-mode-{pane}")),
-                icon,
-                modes.to_owned(),
-                &theme,
-            ));
+        // Active chat restrictions (and moderator controls) sit directly above this chat's send box.
+        let scope = format!("pane-{pane}");
+        if let Some(strip) = Self::mode_strip(&scope, platform, texts, false, cx) {
+            column = column.child(strip);
         }
         // The send box: who sends, what, the emotes and Send.
         if let Some((seq, who, said)) = self.reply.clone().filter(|(seq, _, _)| {
@@ -3214,23 +3711,16 @@ impl ChatView {
             .flex_shrink_0()
             .child(self.sender_button(platform, texts, cx))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    // Before the box sees them: the arrows, Tab, Escape and Enter belong to the list while it is up.
-                    .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                        view.suggest_key(pane, event, window, cx)
-                    }))
-                    .child(
-                        Input::new(&input)
-                            .small()
-                            .disabled(!can_send)
-                            .aria_label(text("sendPlaceholder"))
-                            .token({
-                                let owner = cx.entity().downgrade();
-                                move |token, _, cx| emote_token(token, &owner, cx)
-                            }),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Input::new(&input)
+                        .small()
+                        .disabled(!can_send)
+                        .aria_label(text("sendPlaceholder"))
+                        .token({
+                            let owner = cx.entity().downgrade();
+                            move |token, _, cx| emote_token(token, &owner, cx)
+                        }),
+                ),
             );
         if let Some((max_chars, _)) = limit.filter(|&(_, warn_at)| char_count >= warn_at) {
             composer = composer.child(
@@ -3343,6 +3833,10 @@ impl ChatView {
                             div()
                                 .flex()
                                 .gap(px(SPACE_SM))
+                                .items_center()
+                                .when_some(row["url"].as_str(), |item, url| {
+                                    item.child(picture(self.images.get(url), 20.))
+                                })
                                 .child(
                                     div()
                                         .font_weight(FontWeight::BOLD)
@@ -3354,11 +3848,16 @@ impl ChatView {
                                         .child(row["args"].as_str().unwrap_or_default().to_owned()),
                                 ),
                         )
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(theme.muted_foreground)
-                                .child(row["about"].as_str().unwrap_or_default().to_owned()),
+                        .when_some(
+                            row["about"].as_str().filter(|about| !about.is_empty()),
+                            |item, about| {
+                                item.child(
+                                    div()
+                                        .caption()
+                                        .text_color(theme.muted_foreground)
+                                        .child(about.to_owned()),
+                                )
+                            },
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if let Some(open) = view.suggest.as_mut().filter(|open| open.draft.pane == pane) {
@@ -3565,10 +4064,34 @@ impl Render for ChatView {
     }
 }
 
+/// The one change that turns the rows `old` into `new`: the old rows replaced and how many come
+/// instead. None when they have no row in common at either end (the pane starts over).
+fn change(old: &[u64], new: &[u64]) -> Option<(std::ops::Range<usize>, usize)> {
+    let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let end = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (start + end > 0).then(|| (start..old.len() - end, new.len() - start - end))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{emote_spans, for_each_line_url, poll_choice_stat};
+    use super::{change, emote_spans, for_each_line_url, poll_choice_stat};
     use serde_json::json;
+
+    // A message deleted or pinned while the reader was scrolled up started the whole chat over and
+    // took them to the newest line.
+    #[test]
+    fn a_line_removed_or_added_in_between_changes_only_its_place() {
+        assert_eq!(change(&[1, 2, 3, 4], &[1, 2, 4]), Some((2..3, 0)));
+        assert_eq!(change(&[1, 2, 4], &[1, 2, 3, 4]), Some((2..2, 1)));
+        assert_eq!(change(&[1, 2, 3], &[1, 9, 3]), Some((1..2, 1)));
+        assert_eq!(change(&[1, 2], &[3, 4]), None);
+        assert_eq!(change(&[], &[1]), None);
+    }
 
     /// The live pages follow docs/UI.md: type and gaps come from the theme tokens, never from a size or
     /// a half step written in place.
@@ -3738,8 +4261,8 @@ mod tests {
         use gpui_kit::component::WindowExt;
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
-            div, px, size, AppContext, Bounds, Entity, IntoElement, KeyDownEvent, Keystroke, ParentElement, Render,
-            Styled, TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
+            div, px, size, AppContext, Bounds, Entity, IntoElement, Keystroke, ParentElement, Render, Styled,
+            TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
         };
         use serde_json::json;
 
@@ -3799,6 +4322,94 @@ mod tests {
             });
             let chat = slot.borrow().clone().expect("chat created");
             (window, chat)
+        }
+
+        // A busy chat moved under the mouse: a line couldn't be read or clicked before the next pushed it.
+        #[gpui_kit::test]
+        fn a_pane_holds_still_under_the_mouse_and_catches_up_when_it_leaves(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(base_chat((1..=3).map(line).collect(), true, 3), window, cx);
+                    view.hover_pane(0, true, cx);
+                    assert!(view.panes[0].paused.is_some(), "it followed the newest line");
+                    view.update_model(base_chat((4..=5).map(line).collect(), false, 5), window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3]);
+                    assert_eq!(view.panes[0].held, 2);
+                    // The other panes go on.
+                    assert!(view.panes[1..]
+                        .iter()
+                        .all(|pane| pane.platform != Some("twitch") || pane.seqs.len() == 5));
+                    view.hover_pane(0, false, cx);
+                    assert!(view.panes[0].paused.is_none());
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3, 4, 5]);
+                    assert_eq!(view.panes[0].held, 0);
+                });
+            })
+            .unwrap();
+        }
+
+        // A pane paused while empty let the first line through, and one whose shown lines were all trimmed
+        // jumped to the newest with the mouse still on it.
+        #[gpui_kit::test]
+        fn a_pane_paused_empty_holds_the_lines_that_come(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(base_chat(vec![], true, 0), window, cx);
+                    view.hover_pane(0, true, cx);
+                    assert_eq!(view.panes[0].paused, Some(0));
+                    view.update_model(base_chat((1..=2).map(line).collect(), false, 2), window, cx);
+                    assert!(view.panes[0].seqs.is_empty());
+                    assert_eq!(view.panes[0].held, 2);
+                    view.hover_pane(0, false, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2]);
+                });
+            })
+            .unwrap();
+        }
+
+        // Holding still under the mouse can be turned off in the chat options.
+        #[gpui_kit::test]
+        fn a_pane_goes_on_under_the_mouse_when_the_option_is_off(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let mut model = base_chat((1..=3).map(line).collect(), true, 3);
+                    model["chat"]["hoverPause"] = false.into();
+                    view.update_model(model, window, cx);
+                    view.hover_pane(0, true, cx);
+                    assert!(view.panes[0].paused.is_none());
+                    let mut model = base_chat((4..=5).map(line).collect(), false, 5);
+                    model["chat"]["hoverPause"] = false.into();
+                    view.update_model(model, window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3, 4, 5]);
+                });
+            })
+            .unwrap();
+        }
+
+        // Scrolled up when the chat was cleared: the pane stayed at the top of the new lines.
+        #[gpui_kit::test]
+        fn a_pane_whose_lines_all_went_starts_over_at_the_newest(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(base_chat((1..=3).map(line).collect(), true, 3), window, cx);
+                    view.panes[0]
+                        .scroller
+                        .update(cx, |scroller, cx| scroller.scroll_to_item(0, cx));
+                    assert!(!view.panes[0].scroller.read(cx).is_following_tail());
+                    view.update_model(base_chat((10..=12).map(line).collect(), true, 12), window, cx);
+                    assert_eq!(view.panes[0].seqs, [10, 11, 12]);
+                    assert!(view.panes[0].scroller.read(cx).is_following_tail());
+                });
+            })
+            .unwrap();
         }
 
         #[gpui_kit::test]
@@ -3981,6 +4592,48 @@ mod tests {
         }
 
         #[gpui_kit::test]
+        fn tab_completes_a_bare_emote_and_cycles_the_same_word(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let mut model = base_chat(Vec::new(), true, 0);
+                    model["chat"]["view"] = "twitch".into();
+                    view.update_model(model, window, cx);
+                });
+                window.render_frame(cx);
+                let input = chat.read(cx).panes[1].input.clone();
+                input.update(cx, |input, cx| {
+                    input.set_value("hi Katxyz friend", window, cx);
+                    input.set_cursor_position(gpui_kit::component::input::Position::new(0, 6), window, cx);
+                });
+            })
+            .unwrap();
+            cx.simulate_keystrokes(window.into(), "tab");
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let (id, _, tab) = view.suggest_request.as_ref().unwrap();
+                    assert!(tab);
+                    view.apply(
+                        &format!("suggest:{id}"),
+                        json!({"status": "ok", "suggest": {
+                            "start": 3, "end": 9, "rows": [{"fill": "KatOne"}, {"fill": "KatTwo"}]
+                        }}),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(view.panes[1].input.read(cx).value(), "hi KatOne friend");
+                    assert!(view.suggest.is_none());
+                });
+            })
+            .unwrap();
+            cx.simulate_keystrokes(window.into(), "tab");
+            cx.update_window(window.into(), |_, _, cx| {
+                assert_eq!(chat.read(cx).panes[1].input.read(cx).value(), "hi KatTwo friend");
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
         fn chat_suggestions_ignore_superseded_dismissed_and_moved_drafts(cx: &mut TestAppContext) {
             let (window, chat) = new_chat(cx);
             cx.update_window(window.into(), |_, window, cx| {
@@ -4011,16 +4664,7 @@ mod tests {
 
                     view.ask_suggest(1, cx);
                     let dismissed = view.suggest_request.as_ref().unwrap().0;
-                    view.suggest_key(
-                        1,
-                        &KeyDownEvent {
-                            keystroke: Keystroke::parse("escape").unwrap(),
-                            is_held: false,
-                            prefer_character_input: false,
-                        },
-                        window,
-                        cx,
-                    );
+                    view.suggest_key(1, &Keystroke::parse("escape").unwrap(), window, cx);
                     view.apply(&format!("suggest:{dismissed}"), response("/timeout"), window, cx);
                     assert!(view.suggest.is_none());
                     assert!(view.suggest_request.is_none());
@@ -4044,14 +4688,16 @@ mod tests {
                         ],
                         "platforms": [
                             {
-                                "id": "twitch", "name": "Twitch", "present": true, "connected": true, "send": true,
+                                "id": "twitch", "name": "Twitch", "present": true, "connected": true, "shown": true, "send": true,
                                 "modes": "Slow mode (5s)", "modeIcon": "timer",
+                                "modeItems": [{"id": "slow", "label": "Slow mode (5s)", "icon": "timer"}],
                                 "room": {"name": "alanzoka", "picture": ""},
                                 "sender": {"name": "me", "picture": ""}
                             },
                             {
-                                "id": "kick", "name": "Kick", "present": true, "connected": true, "send": true,
+                                "id": "kick", "name": "Kick", "present": true, "connected": true, "shown": true, "send": true,
                                 "modes": "Slow mode (3s)", "modeIcon": "timer",
+                                "modeItems": [{"id": "slow", "label": "Slow mode (3s)", "icon": "timer"}],
                                 "room": {"name": "YoDa", "picture": ""},
                                 "sender": {"name": "me", "picture": ""}
                             }
@@ -4100,11 +4746,11 @@ mod tests {
                     "AutoMod held must not render in Kick pane"
                 );
                 assert!(
-                    window.try_find("chat-mode-1").is_some(),
+                    window.try_find("chat-mode-pane-1-twitch").is_some(),
                     "Twitch mode should render in Twitch pane"
                 );
                 assert!(
-                    window.try_find("chat-mode-3").is_some(),
+                    window.try_find("chat-mode-pane-3-kick").is_some(),
                     "Kick mode should render in Kick pane"
                 );
 
@@ -4112,8 +4758,8 @@ mod tests {
                 let kk_list = window.find("chat-list-3").bounds();
                 let tw_held = window.find("held-card-1-0").bounds();
                 let kk_pin = window.find("pin-card-3-0").bounds();
-                let tw_mode = window.find("chat-mode-1").bounds();
-                let kk_mode = window.find("chat-mode-3").bounds();
+                let tw_mode = window.find("chat-mode-pane-1-twitch").bounds();
+                let kk_mode = window.find("chat-mode-pane-3-kick").bounds();
                 let tw_send = window.find("chat-send-1").bounds();
                 let kk_send = window.find("chat-send-3").bounds();
 
@@ -4168,17 +4814,17 @@ mod tests {
                 assert!(window.try_find("pin-card-3-0").is_none());
                 assert!(window.try_find("pin-card-1-0").is_none());
                 assert!(window.try_find("held-card-1-0").is_some());
-                assert!(window.try_find("chat-mode-1").is_some());
-                assert!(window.try_find("chat-mode-3").is_none());
+                assert!(window.try_find("chat-mode-pane-1-twitch").is_some());
+                assert!(window.try_find("chat-mode-pane-3-kick").is_none());
 
                 // 3. Combined view shows banners in pane 0 and platform-named modes at the bottom.
                 chat.update(cx, |view, cx| view.update_model(side_model("all"), window, cx));
                 window.render_frame(cx);
                 assert!(window.try_find("pin-card-0-0").is_some());
-                assert!(window.try_find("chat-mode-all-0").is_some());
-                assert!(window.try_find("chat-mode-all-1").is_some());
+                assert!(window.try_find("chat-mode-all-twitch").is_some());
+                assert!(window.try_find("chat-mode-all-kick").is_some());
                 let all_list = window.find("chat-list-0").bounds();
-                let all_mode = window.find("chat-mode-all-0").bounds();
+                let all_mode = window.find("chat-mode-all-twitch").bounds();
                 assert!(all_mode.origin.y >= all_list.bottom() - px(1.));
             })
             .unwrap();

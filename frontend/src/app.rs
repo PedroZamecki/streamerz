@@ -1,4 +1,5 @@
 //! Page composition. Reusable controls render models supplied by the core.
+use crate::sidebar::Sidebar;
 use crate::{
     controls::{
         actions::{ActionsPage, Opened},
@@ -12,11 +13,10 @@ use crate::{
     i18n::{tr, trf},
     send, theme, CoreRedo, CoreSave, CoreUndo,
 };
-use gpui_kit::base::Selectable;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     scroll::ScrollableElement,
-    ActiveTheme, Disableable, Icon, Sizable, WindowExt,
+    ActiveTheme, Icon, Sizable, WindowExt,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -27,7 +27,7 @@ pub struct Frontend {
     /// "Streamerz vX": the app name and its version, for the sidebar footer.
     version: String,
     status: Value,
-    folded: bool,
+    pub(crate) folded: bool,
     status_error: Option<crate::error::StreamerzError>,
     pub selected: String,
     history: History,
@@ -54,12 +54,29 @@ pub struct Frontend {
     prompt: Option<Entity<Prompt>>,
     prompt_id: Option<u64>,
     generation: u64,
+    /// The page shown is the one before `selected`, kept on screen until the next one's answer.
+    leaving: bool,
     read_pending: bool,
     read_again: bool,
+    /// When the page was last read for a change the core told of, and whether a read waits for its turn.
+    changed_read: Option<std::time::Instant>,
+    changed_waiting: bool,
     /// The window state last sent to the core.
     last_window: Option<Value>,
     window_save_task: Option<Task<()>>,
+    /// The navigation, drawn again only when it changes (not on every frame of the page).
+    sidebar: Option<Entity<Sidebar>>,
 }
+
+/// Reads for changes the core tells of come at most this often (see `page_changed`).
+const CHANGED_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long a read for a change waits: none if the last one was long enough ago.
+fn changed_wait(last: Option<std::time::Instant>, now: std::time::Instant) -> Option<std::time::Duration> {
+    let since = now.saturating_duration_since(last?);
+    (since < CHANGED_EVERY).then(|| CHANGED_EVERY - since)
+}
+
 impl Frontend {
     #[cfg(feature = "test-support")]
     pub fn page_ready(&self) -> bool {
@@ -113,10 +130,44 @@ impl Frontend {
             prompt: None,
             prompt_id: None,
             generation: 0,
+            leaving: false,
             read_pending: false,
             read_again: false,
+            changed_read: None,
+            changed_waiting: false,
             last_window: None,
             window_save_task: None,
+            sidebar: None,
+        }
+    }
+    /// Something the page shows may have changed (the core said so): read now, but under a stream of
+    /// changes (a flood of chat moving counters and lists) at most every `CHANGED_EVERY`, the last change
+    /// always read.
+    pub fn page_changed(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        match changed_wait(self.changed_read, now) {
+            None => {
+                self.changed_read = Some(now);
+                self.request_read();
+            }
+            Some(_) if self.changed_waiting => {}
+            Some(wait) => {
+                self.changed_waiting = true;
+                let generation = self.generation;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |this, _| {
+                        // Another page was chosen meanwhile: it was read when it opened, and waits on its
+                        // own changes.
+                        if this.generation == generation {
+                            this.changed_waiting = false;
+                            this.changed_read = Some(std::time::Instant::now());
+                            this.request_read();
+                        }
+                    });
+                })
+                .detach();
+            }
         }
     }
     pub fn request_read(&mut self) {
@@ -125,22 +176,26 @@ impl Frontend {
             return;
         }
         self.read_pending = true;
-        let modelled = self
-            .navigation
+        send(self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone()));
+    }
+    /// The request that reads `page` (its model when the core has one).
+    /// The page is read as a view model (the rest are plain reads, with nothing started on open).
+    fn modelled(&self, page: &str) -> bool {
+        self.navigation
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|section| section["pages"].as_array().into_iter().flatten())
-            .any(|page| page["id"] == self.selected.as_str() && page["view"] == true);
-        let request = if modelled {
+            .any(|item| item["id"] == page && item["view"] == true)
+    }
+    fn read_for(&self, page: &str, id: String, view: Value) -> Value {
+        let request = if self.modelled(page) {
             "StreamerzCoreView"
         } else {
             "StreamerzCoreRead"
         };
-        send(
-            json!({"request": request, "domain": self.selected.to_lowercase().replace(' ', "_"), "id": format!("page:{}", self.generation),
-                "level": self.log_filter.0, "search": self.log_filter.1.clone(), "view": self.view.clone()}),
-        );
+        json!({"request": request, "domain": page.to_lowercase().replace(' ', "_"), "id": id,
+            "level": self.log_filter.0, "search": self.log_filter.1.clone(), "view": view})
     }
     /// Remembers a table's sort or hidden filter options, or the shown tab, for the next read.
     fn change_view(&mut self, change: &ViewChange) {
@@ -194,6 +249,7 @@ impl Frontend {
     /// page read).
     pub fn images_for_forms(&mut self, topics: Option<&Vec<Value>>, cx: &mut Context<Self>) {
         if topics.is_some_and(|topics| topics.iter().any(|topic| topic == "images")) {
+            crate::controls::chat::picture_tip_images_arrived(cx);
             if let Some(actions) = self.actions.clone() {
                 actions.update(cx, |actions, cx| actions.images_arrived(cx));
             }
@@ -352,12 +408,67 @@ impl Frontend {
                 .footer(footer)
         });
     }
+    /// The navigation view, told the chosen page and fold (it draws again only when they change).
+    fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.entity().downgrade();
+        let sidebar = self.sidebar.get_or_insert_with(|| {
+            cx.new(|_| Sidebar {
+                owner,
+                navigation: self.navigation.clone(),
+                version: self.version.clone(),
+                selected: self.selected.clone(),
+                folded: self.folded,
+                small: false,
+            })
+        });
+        let small = sidebar_small(f32::from(window.viewport_size().width));
+        if sidebar.read(cx).small != small {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.small = small;
+                cx.notify();
+            });
+        }
+        // A cached view is laid out from this style alone: it carries the sidebar's width.
+        let width = sidebar_width(f32::from(window.viewport_size().width), self.folded);
+        sidebar
+            .clone()
+            .cached(StyleRefinement::default().w(px(width)).flex_shrink_0().h_full())
+            .into_any_element()
+    }
     pub fn select(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate_to(page, true, window, cx);
+    }
+    /// The workspace changed: its pages take the navigation's place, and a page no longer in it gives way
+    /// to the chat. Back and Forward start over (they could lead to a page that's gone).
+    pub fn set_navigation(&mut self, navigation: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation = navigation.clone();
+        if let Some(sidebar) = self.sidebar.clone() {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.navigation = navigation;
+                cx.notify();
+            });
+        }
+        if page_title(&self.navigation, &self.selected).1.is_none() {
+            self.navigate_to("Chat", false, window, cx);
+        }
+        self.history = History::new(self.selected.clone());
+        cx.notify();
     }
     fn navigate_to(&mut self, page: &str, record_history: bool, window: &mut Window, cx: &mut Context<Self>) {
         if page != self.selected {
             self.selected = page.to_owned();
+            // Deferred: the click that chose the page may come from the sidebar itself.
+            if let Some(sidebar) = self.sidebar.clone() {
+                let page = page.to_owned();
+                cx.defer(move |cx| {
+                    sidebar.update(cx, |sidebar, cx| {
+                        if sidebar.selected != page {
+                            sidebar.selected = page;
+                            cx.notify();
+                        }
+                    })
+                });
+            }
             crate::diag::fact("UI page", &self.selected);
             crate::diag::step(format!("navigated to {}", self.selected));
             send(json!({
@@ -367,27 +478,50 @@ impl Frontend {
             if record_history {
                 self.history.push(page);
             }
-            self.lists.clear();
-            self.list_subscriptions.clear();
             self.view = json!({});
-            self.sections = None;
-            self.sections_subscription = None;
-            self.overlay = None;
-            self.overlay_subscription = None;
-            self.log = None;
-            self.log_subscription = None;
-            self.chat = None;
-            self.chat_subscription = None;
-            self.actions = None;
-            self.actions_subscription = None;
             self.generation += 1;
             self.read_pending = false;
             self.read_again = false;
+            // The old page's spaced read is left to lapse: this page spaces its own.
+            self.changed_waiting = false;
             self.error = None;
             window.close_dialog(cx);
+            // The page on screen stays until the next one is ready: no empty frame in between. Only a
+            // slow answer shows the empty page first, so the click is seen to have done something.
+            self.leaving = true;
+            let generation = self.generation;
+            self.request_read();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(LEAVE_AFTER).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.leaving && this.generation == generation {
+                        this.drop_page();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
         }
         self.request_read();
         cx.notify();
+    }
+    /// Lets go of the page shown, before the next one is built.
+    fn drop_page(&mut self) {
+        self.leaving = false;
+        crate::controls::picture::page_left();
+        self.lists.clear();
+        self.list_subscriptions.clear();
+        self.sections = None;
+        self.sections_subscription = None;
+        self.overlay = None;
+        self.overlay_subscription = None;
+        self.log = None;
+        self.log_subscription = None;
+        self.chat = None;
+        self.chat_subscription = None;
+        self.actions = None;
+        self.actions_subscription = None;
     }
     pub fn window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = window_state(window.window_bounds()) else {
@@ -452,6 +586,9 @@ impl Frontend {
     }
     pub fn apply(&mut self, value: Value, window: &mut Window, cx: &mut Context<Self>) {
         let id = value["id"].as_str().unwrap_or_default().to_owned();
+        if crate::controls::chat::picture_tip_reply(&id, &value, cx) {
+            return;
+        }
         if id == "status" {
             if self.take_status(value) {
                 cx.notify();
@@ -574,6 +711,16 @@ impl Frontend {
             return;
         }
         self.read_pending = false;
+        // The same answer again (a change somewhere the page doesn't show): nothing to draw.
+        if !self.leaving && self.error.is_none() && value == self.data {
+            if std::mem::take(&mut self.read_again) {
+                self.request_read();
+            }
+            return;
+        }
+        if self.leaving {
+            self.drop_page();
+        }
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
             self.error = Some(err);
         } else if value["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str()) {
@@ -670,6 +817,11 @@ impl Frontend {
                 }
             }
             let content_width = self.content_width(window);
+            // A table the answer no longer has goes (a tabbed page sends only its shown tab's).
+            if let Some(tables) = value["tables"].as_array() {
+                self.lists
+                    .retain(|list| tables.iter().any(|table| table["kind"] == list.read(cx).kind()));
+            }
             for model in value["tables"].as_array().into_iter().flatten() {
                 let kind = model["kind"].as_str().unwrap_or_default();
                 if let Some(list) = self.lists.iter().find(|list| list.read(cx).kind() == kind) {
@@ -694,6 +846,10 @@ impl Frontend {
                     self.list_subscriptions
                         .push(cx.subscribe(&list, |this, _, change: &ViewChange, cx| {
                             this.change_view(change);
+                            // The tab chosen shows at once (its answer may be the same as before).
+                            if matches!(change, ViewChange::Tab(_)) {
+                                this.show_tabs(cx);
+                            }
                             this.request_read();
                             cx.notify();
                         }));
@@ -720,6 +876,8 @@ struct History {
     index: usize,
 }
 const HISTORY_MAX: usize = 50;
+/// How long a page change keeps the old page on screen while it waits for the next one.
+const LEAVE_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
 impl History {
     fn new(page: String) -> Self {
         Self {
@@ -764,16 +922,39 @@ pub(crate) fn window_state(bounds: WindowBounds) -> Option<Value> {
 }
 
 fn content_width_for(viewport_width: f32, folded: bool) -> f32 {
-    let narrow = viewport_width < 700. || folded;
-    let sidebar = if narrow {
+    (viewport_width - sidebar_width(viewport_width, folded) - 2. * theme::PAGE_PAD_X).max(1.)
+}
+/// A window this narrow shows the navigation folded, whatever the user chose.
+pub(crate) fn sidebar_small(viewport_width: f32) -> bool {
+    viewport_width < 700.
+}
+/// The navigation's width: folded to its icons in a narrow window or when the user folded it.
+pub(crate) fn sidebar_width(viewport_width: f32, folded: bool) -> f32 {
+    if sidebar_small(viewport_width) || folded {
         theme::SIDEBAR_FOLDED_WIDTH
     } else {
         theme::SIDEBAR_WIDTH
-    };
-    (viewport_width - sidebar - 2. * theme::PAGE_PAD_X).max(1.)
+    }
 }
 /// A development build (as `src/brand.rs` decides it: debug, or built without a release version).
-const IS_DEV: bool = cfg!(debug_assertions) || option_env!("STREAMERZ_VERSION").is_none();
+pub(crate) const IS_DEV: bool = cfg!(debug_assertions) || option_env!("STREAMERZ_VERSION").is_none();
+/// The chosen page's name and icon, from the navigation.
+fn page_title(navigation: &Value, selected: &str) -> (String, Option<String>) {
+    navigation
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|section| section["pages"].as_array().into_iter().flatten())
+        .find(|page| page["id"] == selected)
+        .map(|page| {
+            (
+                page["label"].as_str().unwrap_or_default().to_owned(),
+                page["icon"].as_str().map(str::to_owned),
+            )
+        })
+        .unwrap_or_else(|| (selected.to_owned(), None))
+}
+
 /// The inside of a bottom bar button: a 14px icon and its label (the label hides when the window is small).
 fn bar_content(button: Button, icon: &'static str, label: &'static str, small: bool, cx: &App) -> Button {
     crate::controls::body::with_body(button, Some(icon), (!small).then(|| label.to_owned()), cx)
@@ -782,186 +963,10 @@ impl Render for Frontend {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The toolkit sets the rem to the 13px text size; sizes are designed for 16px.
         window.set_rem_size(px(16.));
+        crate::controls::picture::trim_after_page_left(window, cx);
         let small = f32::from(window.viewport_size().width) < 700.;
-        let narrow = small || self.folded;
-        let mut navigation = div()
-            .id("navigation")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_0()
-            .overflow_y_scrollbar();
-        // Fixed above the list: it stays in view while the pages scroll.
-        let fold_button = div().flex().flex_shrink_0().child(
-            Button::new("fold")
-                .text_color(theme::nav_foreground(cx))
-                .small()
-                .ghost()
-                .w(px(theme::CONTROL_HEIGHT))
-                .h(px(theme::CONTROL_HEIGHT))
-                .px(px(0.))
-                .child(
-                    Icon::empty()
-                        .path(if narrow {
-                            "icons/panel-left-open.svg"
-                        } else {
-                            "icons/panel-left-close.svg"
-                        })
-                        .size_4(),
-                )
-                .accessibility_label(if narrow { tr("nav.unfold") } else { tr("nav.fold") })
-                .tooltip(if narrow { tr("nav.unfold") } else { tr("nav.fold") })
-                .disabled(small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.folded = !this.folded;
-                    cx.notify();
-                })),
-        );
-        let mut title = self.selected.clone();
-        let mut page_icon: Option<String> = None;
-        let selected_bg = theme::nav_selected_bg(cx);
-        for (group, section) in self.navigation.as_array().into_iter().flatten().enumerate() {
-            navigation = navigation.child(if narrow {
-                // Folded: a line above each group in place of its label (the first one too).
-                div()
-                    .flex()
-                    .justify_center()
-                    .py(px(theme::SPACE_SM))
-                    .child(div().w(px(24.)).h(px(1.)).bg(theme::nav_divider(cx)))
-            } else {
-                div()
-                    .px(px(theme::SPACE_MD))
-                    .pt(px(if group == 0 { theme::SPACE_XS } else { theme::SPACE_MD }))
-                    .pb(px(theme::SPACE_XS))
-                    .text_size(px(theme::FONT_MICRO))
-                    .line_height(px(theme::LINE_MICRO))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme::quiet(cx))
-                    .child(section["label"].as_str().unwrap_or_default().to_uppercase())
-            });
-            for page in section["pages"].as_array().into_iter().flatten() {
-                let id = page["id"].as_str().unwrap_or_default().to_owned();
-                let selected = self.selected == id;
-                let label = page["label"].as_str().unwrap_or_default().to_owned();
-                if selected {
-                    title = label.clone();
-                    page_icon = page["icon"].as_str().map(str::to_owned);
-                }
-                navigation = navigation.child(
-                    Button::new(SharedString::from(id.clone()))
-                        .small()
-                        .h(px(theme::NAV_ITEM_HEIGHT))
-                        .px(px(if narrow { 0. } else { theme::SPACE_MD }))
-                        .w_full()
-                        .ghost()
-                        .when(selected, |button| button.bg(selected_bg).font_weight(FontWeight::BOLD))
-                        .justify_start()
-                        .accessibility_label(label.clone())
-                        .tooltip(label.clone())
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .when(narrow, |row| row.justify_center())
-                                .gap(px(theme::SPACE_SM))
-                                .text_size(px(theme::FONT_BODY))
-                                .line_height(px(theme::LINE_BODY))
-                                .text_color(if selected {
-                                    cx.theme().foreground
-                                } else {
-                                    theme::nav_foreground(cx)
-                                })
-                                .when(selected, |row| row.font_weight(FontWeight::BOLD))
-                                .child(
-                                    Icon::empty()
-                                        .path(format!("icons/{}.svg", page["icon"].as_str().unwrap_or_default()))
-                                        .size_4(),
-                                )
-                                .when(!narrow, |row| {
-                                    row.min_w_0().child(div().min_w_0().truncate().child(label))
-                                }),
-                        )
-                        .selected(selected)
-                        .on_click(cx.listener(move |this, _, window, cx| this.select(&id, window, cx))),
-                );
-            }
-        }
-        let (name, version) = self.version.split_once(' ').unwrap_or((self.version.as_str(), ""));
-        let footer = div()
-            .id("about")
-            .flex()
-            .items_center()
-            .gap(px(theme::SPACE_SM))
-            .flex_shrink_0()
-            .py(px(theme::SPACE_XS))
-            .when(narrow, |footer| footer.justify_center())
-            .border_t_1()
-            .border_color(theme::nav_divider(cx))
-            .child(
-                // The logo of the look: the dark one on the dark theme; a development
-                // build has its own (the tray's), so it is never taken for the installed app.
-                img(if IS_DEV {
-                    "brands/streamerz-dev.svg"
-                } else if cx.theme().is_dark() {
-                    "brands/streamerz-dark.svg"
-                } else {
-                    "brands/streamerz.svg"
-                })
-                .id("sidebar-logo")
-                .size(px(24.))
-                .flex_shrink_0(),
-            )
-            .when(!narrow, |footer| {
-                footer.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(theme::FONT_BODY))
-                                .line_height(px(theme::LINE_BODY))
-                                .child(name.to_owned()),
-                        )
-                        .child({
-                            let ver = version.to_owned();
-                            let ver_tip = ver.clone();
-                            div()
-                                .id("app-version")
-                                .text_size(px(theme::FONT_CAPTION))
-                                .line_height(px(theme::LINE_CAPTION))
-                                .text_color(theme::quiet(cx))
-                                .truncate()
-                                .child(ver)
-                                .when(!ver_tip.is_empty(), |el| {
-                                    el.tooltip(move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(ver_tip.clone()).build(window, cx)
-                                    })
-                                })
-                        }),
-                )
-            });
-        let navigation = div()
-            .flex()
-            .flex_col()
-            .w(px(if narrow {
-                theme::SIDEBAR_FOLDED_WIDTH
-            } else {
-                theme::SIDEBAR_WIDTH
-            }))
-            .flex_shrink_0()
-            .h_full()
-            .px(px(theme::SPACE_SM))
-            .pt(px(theme::SPACE_SM))
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(theme::sidebar_border(cx))
-            .child(fold_button)
-            .child(navigation)
-            .child(footer);
+        let (title, page_icon) = page_title(&self.navigation, &self.selected);
+        let navigation = self.sidebar(window, cx);
         // The page frame (docs/UI.md): 16 left, 16 top, 12 bottom, 12 between its parts. It has no
         // right padding: the parts above the body take it themselves (`head`) and the body takes it
         // inside its own box, so a scrollbar sits within the 16px right gutter.
@@ -1309,7 +1314,10 @@ impl Render for Frontend {
                     .accessibility_label(tr("btn.quit"))
                     .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
             );
+        // Every downloaded picture in the window comes from one cache with a budget.
+        let pictures = crate::controls::picture::cache(cx);
         div()
+            .image_cache(pictures)
             .size_full()
             .flex()
             .flex_col()
@@ -1353,6 +1361,20 @@ impl Render for Frontend {
 mod tests {
     use super::Frontend;
     use serde_json::json;
+
+    // Under a flood of chat every counter and list change read the open page again, about a hundred
+    // times a second, and kept the program and the window busy.
+    #[test]
+    fn a_stream_of_changes_reads_the_page_a_few_times_a_second() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert_eq!(super::changed_wait(None, now), None);
+        assert_eq!(
+            super::changed_wait(Some(now - Duration::from_millis(100)), now),
+            Some(super::CHANGED_EVERY - Duration::from_millis(100))
+        );
+        assert_eq!(super::changed_wait(Some(now - super::CHANGED_EVERY), now), None);
+    }
 
     #[test]
     fn history_goes_back_and_forward_and_a_new_page_drops_what_was_ahead() {
@@ -1444,6 +1466,15 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
         width: f32,
     ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Frontend>) {
+        open_with(cx, width, json!([]))
+    }
+
+    #[cfg(feature = "test-support")]
+    fn open_with(
+        cx: &mut gpui_kit::TestAppContext,
+        width: f32,
+        navigation: serde_json::Value,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Frontend>) {
         use gpui_kit::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1461,7 +1492,7 @@ mod tests {
                 ..Default::default()
             };
             let (window, _) = gpui_kit::open_window(options, cx, move |_, cx| {
-                let frontend = cx.new(|_| Frontend::new(json!([]), "Streamerz".into(), "Chat".into(), None, vec![]));
+                let frontend = cx.new(|_| Frontend::new(navigation, "Streamerz".into(), "Chat".into(), None, vec![]));
                 *keep.borrow_mut() = Some(frontend.clone());
                 frontend
             })
@@ -1489,6 +1520,201 @@ mod tests {
             assert_eq!(crate::controls::body::clipped_bodies(), vec![]);
         })
         .unwrap();
+    }
+
+    // The navigation is a cached view, laid out from the style it's given: given no width it took none,
+    // and the page was drawn under it from the window's edge.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn the_navigation_keeps_its_width_beside_the_page(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext};
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"}]}]);
+        for (width, expected) in [
+            (1100., crate::theme::SIDEBAR_WIDTH),
+            (540., crate::theme::SIDEBAR_FOLDED_WIDTH),
+        ] {
+            let (window, _) = open_with(cx, width, navigation.clone());
+            let shown = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    f32::from(window.find("page-title").bounds().origin.x)
+                })
+                .unwrap();
+            assert!(
+                shown >= expected,
+                "at {width} the page starts at {shown}, under the navigation"
+            );
+        }
+    }
+
+    // A change spaced out on the page left behind kept the next page from reading its own changes.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_change_spaced_on_the_old_page_doesnt_hold_the_new_ones(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Commands", "label": "Commands", "icon": "terminal", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.page_changed(cx);
+                frontend.read_pending = false;
+                frontend.page_changed(cx);
+                assert!(frontend.changed_waiting, "the second change waits its turn");
+                frontend.select("Commands", window, cx);
+                assert!(!frontend.changed_waiting, "the new page spaces its own");
+            })
+        })
+        .unwrap();
+    }
+
+    // A tab whose answer came back the same as before showed its table under the old tab's name.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_tab_chosen_shows_at_once_whatever_its_answer(cx: &mut gpui_kit::TestAppContext) {
+        use crate::controls::list::ViewChange;
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Moderation", "label": "Moderation", "icon": "shield", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        let answer = |generation: u64| {
+            let table = |kind: &str| json!({"kind": kind, "columns": [{"key": "name", "label": "Name"}], "rows": []});
+            json!({"id": format!("page:{generation}"), "domain": "moderation",
+                "tabs": {"options": [{"id": "bans", "label": "Bans"}, {"id": "rules", "label": "Rules"}], "selected": "bans"},
+                "tables": [table("bans"), table("rules")]})
+        };
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.select("Moderation", window, cx);
+                let generation = frontend.generation;
+                frontend.apply(answer(generation), window, cx);
+            })
+        })
+        .unwrap();
+        let list = frontend.read_with(cx, |frontend, _| frontend.lists[0].clone());
+        list.update(cx, |_, cx| cx.emit(ViewChange::Tab("rules".into())));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                let generation = frontend.generation;
+                frontend.apply(answer(generation), window, cx);
+            })
+        })
+        .unwrap();
+        let selected = list.read_with(cx, |list, _| list.shown_tabs().map(|tabs| tabs["selected"].clone()));
+        assert_eq!(selected, Some(json!("rules")));
+    }
+
+    // Five timers a second changed a counter: every page was read again and drawn again, unchanged
+    // (a quarter of a core on a software renderer).
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_page_read_again_the_same_is_not_drawn_again(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        use std::{cell::Cell, rc::Rc};
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Commands", "label": "Commands", "icon": "terminal", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        let drawn = Rc::new(Cell::new(0));
+        let count = drawn.clone();
+        cx.update(|cx| cx.observe(&frontend, move |_, _| count.set(count.get() + 1)).detach());
+        let answer = |generation: u64, name: &str| {
+            json!({"id": format!("page:{generation}"), "domain": "commands", "tables": [{"kind": "commands",
+                "columns": [{"key": "name", "label": "Name"}], "rows": [{"id": "a", "cells": [name]}]}]})
+        };
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.select("Commands", window, cx);
+                let generation = frontend.generation;
+                frontend.apply(answer(generation, "hello"), window, cx);
+                frontend.request_read();
+                frontend.apply(answer(generation, "hello"), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let first = drawn.get();
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.request_read();
+                let generation = frontend.generation;
+                frontend.apply(answer(generation, "hello"), window, cx);
+                assert!(!frontend.read_pending);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(drawn.get(), first, "the same answer isn't drawn again");
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.request_read();
+                let generation = frontend.generation;
+                frontend.apply(answer(generation, "changed"), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(drawn.get() > first, "a new answer is");
+    }
+
+    // A click in the navigation once updated the navigation from inside its own click and closed the
+    // window; now the page is chosen and the old page stays until the new one comes.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn choosing_a_page_in_the_navigation_shows_it(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext, Modifiers, VisualTestContext};
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Actions", "label": "Actions", "icon": "zap"}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        let at = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("Actions").bounds().center()
+            })
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.simulate_click(at, Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            frontend.read_with(cx, |frontend, _| frontend.selected.clone()),
+            "Actions"
+        );
+        let shown = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("Actions").bounds().size.width
+            })
+            .unwrap();
+        assert!(shown > gpui_kit::px(0.));
+    }
+
+    // A page showed only once the button came up: a click is held a tenth of a second or more.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_page_is_chosen_as_the_mouse_button_goes_down(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext, Modifiers, MouseButton, VisualTestContext};
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Actions", "label": "Actions", "icon": "zap"}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        let at = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("Actions").bounds().center()
+            })
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            frontend.read_with(cx, |frontend, _| frontend.selected.clone()),
+            "Actions"
+        );
     }
 
     #[cfg(feature = "test-support")]

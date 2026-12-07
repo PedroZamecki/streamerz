@@ -8,6 +8,7 @@ mod dev;
 mod diag;
 pub mod error;
 mod i18n;
+mod sidebar;
 mod theme;
 
 // Presentation process. It exchanges data with the core through inherited pipes only.
@@ -239,6 +240,12 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "raise")) {
                             let _ = window_handle.update(cx, |_, window, _| window.activate_window());
                         }
+                        if value["navigation"].is_array() {
+                            let navigation = value["navigation"].clone();
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.set_navigation(navigation, window, cx))
+                            });
+                        }
                         view.update(cx, |view, cx| {
                             let topics = value["topics"].as_array();
                             if status_may_change(topics.map(Vec::as_slice)) {
@@ -252,7 +259,7 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                                 return;
                             }
                             let relevant = topics.is_none_or(|topics| topics.iter().any(|topic| topic == "config" || (topic == "chat" && view.selected == "Chat") || (topic == "log" && view.selected == "Log") || (topic == "images" && view.selected == "Accounts") || (topic == "theme" && view.selected == "Settings")));
-                            if relevant { view.request_read(); }
+                            if relevant { view.page_changed(cx); }
                         });
                     } else {
                         if value["status"] == "error" && value["id"].as_str().is_some_and(|id| id.starts_with("page:")) {

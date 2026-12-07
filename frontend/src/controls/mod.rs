@@ -17,6 +17,7 @@ pub mod notice;
 pub mod overlay;
 pub mod page;
 pub mod picker;
+pub mod picture;
 pub mod prompt;
 pub mod rows;
 pub mod sections;

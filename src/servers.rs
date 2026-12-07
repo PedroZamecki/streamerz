@@ -430,6 +430,8 @@ async fn ws_client(e: Rc<Engine>, c: Obj) {
 
 const WEBSOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WEBSOCKET_CLIENTS: usize = 128;
+/// Every overlay in OBS holds one HTTP connection open for its live feed, beside the short requests.
+const MAX_HTTP_CLIENTS: usize = 256;
 const MAX_WEBSOCKET_PAYLOAD_BYTES: usize = 16 << 20;
 
 /// A custom WebSocket server: each connection gets a sessionId; fires Opened / Message (data) /
@@ -620,17 +622,15 @@ fn find_action(e: &Engine, a: &Value) -> Option<String> {
 
 /// Prefix `id`, then the fields, then status ok. A field named `id` never replaces the request's: the
 /// caller matches the answer by it.
+/// An answer: the request's id first, then `fields` (moved, not copied: a page can be large).
 fn ok(id: &Value, fields: Value) -> Value {
-    let mut out = json!({"id": id});
-    if let (Some(o), Some(f)) = (out.as_object_mut(), fields.as_object()) {
-        o.extend(
-            f.iter()
-                .filter(|(k, _)| *k != "id")
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
-        o.insert("status".into(), "ok".into());
+    let mut out = serde_json::Map::new();
+    out.insert("id".into(), id.clone());
+    if let Value::Object(fields) = fields {
+        out.extend(fields.into_iter().filter(|(k, _)| k != "id"));
+        out.insert("status".into(), "ok".into());
     }
-    out
+    Value::Object(out)
 }
 
 fn error(id: &Value, msg: &str) -> Value {
@@ -930,6 +930,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
         },
+        "StreamerzPageOpened" => {
+            crate::core::view::open_page(e, get("domain"));
+            ok(&id, json!({}))
+        }
         "StreamerzCoreRead" => match crate::core::read::read(e, get("domain")) {
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
@@ -1362,11 +1366,29 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             if !["twitch", "kick"].contains(&platform) {
                 error(&id, "Unknown platform")
             } else {
+                if let Some(role) = req.get("role").and_then(Value::as_str) {
+                    let parsed = match role {
+                        "broadcaster" => crate::roles::Role::Broadcaster,
+                        "lead_moderator" => crate::roles::Role::LeadModerator,
+                        "moderator" => crate::roles::Role::Moderator,
+                        "vip" => crate::roles::Role::Vip,
+                        "viewer" => crate::roles::Role::Viewer,
+                        _ => crate::roles::Role::Anonymous,
+                    };
+                    if crate::roles::set(platform, parsed, "") {
+                        crate::host::changed();
+                    }
+                }
                 e.set_chat_modes(
                     platform,
                     Some(crate::engine::ChatModes {
                         emote_only: req.get("emote_only").and_then(Value::as_bool).unwrap_or(false),
                         slow_seconds: req.get("slow_seconds").and_then(Value::as_u64),
+                        follower_minutes: req.get("follower_minutes").and_then(Value::as_u64),
+                        subscriber_only: req.get("subscriber_only").and_then(Value::as_bool).unwrap_or(false),
+                        unique_chat: req.get("unique_chat").and_then(Value::as_bool).unwrap_or(false),
+                        delay_seconds: req.get("delay_seconds").and_then(Value::as_u64),
+                        shield_mode: req.get("shield_mode").and_then(Value::as_bool).unwrap_or(false),
                     }),
                 );
                 ok(&id, json!({}))
@@ -2195,6 +2217,7 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
     let _subscription = Subscription(e, conn);
     let mut subs = events::Subs::new();
+    let mut lag = events::Lag::default();
     let mut authed = false;
     loop {
         tokio::select! {
@@ -2266,6 +2289,13 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
                 send_websocket(&mut sink, text(reply)).await?;
             }
             Some(event) = rx.recv() => {
+                if lag.too_far(&rx) {
+                    // Unsubscribed before the goodbye: a client that doesn't read may take its time.
+                    drop(_subscription);
+                    drop(rx);
+                    let _ = send_websocket(&mut sink, close("Too slow to read the events")).await;
+                    return Ok(());
+                }
                 send_websocket(&mut sink, Message::Text(event.to_string().into())).await?;
             }
         }
@@ -2367,18 +2397,51 @@ async fn http_server(e: Rc<Engine>, s: HttpSettings) {
     crate::core::status::clear_failure("http");
     crate::error::clear_active("server.http");
     crate::say(format!("HTTP server on http://{}:{}/", s.address, s.port));
-    // The open connections (an overlay's live feed stays open) end with the server.
+    http_accept(&e, l, MAX_HTTP_CLIENTS).await;
+}
+
+/// The answer past the cap: at once, so a caller isn't left waiting with no word.
+/// Connections told at once that the server is busy (each for a second at most).
+const REFUSING: usize = 64;
+const TOO_BUSY: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Serves connections, at most `most` at once (an overlay's live feed stays open); they end with the
+/// server. Past that a new one is told the server is busy and closed, never left waiting in a queue.
+async fn http_accept(e: &Rc<Engine>, l: TcpListener, most: usize) {
     let mut open = tokio::task::JoinSet::new();
+    // Connections being told the server is busy, also capped: past that a flood is simply closed. Ended
+    // with the server.
+    let mut refusing = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = l.accept() => {
-                let Ok((tcp, _)) = accepted else { continue };
+                let Ok((mut tcp, _)) = accepted else { continue };
+                if open.len() >= most {
+                    if refusing.len() >= REFUSING {
+                        continue;
+                    }
+                    // Told, then what it sent is read and dropped: closed with it unread, the system would
+                    // reset the connection and the answer could be lost.
+                    refusing.spawn_local(async move {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                            tcp.write_all(TOO_BUSY).await?;
+                            tcp.shutdown().await?;
+                            let mut rest = [0u8; 512];
+                            while tcp.read(&mut rest).await? > 0 {}
+                            Ok::<_, std::io::Error>(())
+                        })
+                        .await;
+                    });
+                    continue;
+                }
                 let e = e.clone();
                 open.spawn_local(async move {
                     let _ = http_one(&e, tcp).await;
                 });
             }
             Some(_) = open.join_next(), if !open.is_empty() => {}
+            Some(_) = refusing.join_next(), if !refusing.is_empty() => {}
         }
     }
 }
@@ -2735,6 +2798,34 @@ async fn udp_server(e: Rc<Engine>, s: UdpSettings) {
 
 #[cfg(test)]
 mod tests {
+    // Past the cap a new connection waited in the system's queue with no answer for as long as the
+    // overlays' feeds stayed open: every page load and DoAction over HTTP hung.
+    #[test]
+    fn past_the_http_cap_a_connection_is_told_at_once_the_server_is_busy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::task::spawn_local(async move { http_accept(&e, listener, 2).await });
+            // Two connections that say nothing yet hold both places.
+            let _a = tokio::net::TcpStream::connect(address).await.unwrap();
+            let _b = tokio::net::TcpStream::connect(address).await.unwrap();
+            // Both taken in before the third comes (a third let in would be kept alive, not closed).
+            crate::engine::tests::settle().await;
+            let mut third = tokio::net::TcpStream::connect(address).await.unwrap();
+            third.write_all(b"GET /GetActions HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut answer = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), third.read_to_string(&mut answer))
+                .await
+                .expect("an answer, not a wait")
+                .unwrap();
+            assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+            server.abort();
+        });
+    }
+
     #[test]
     fn external_entities_hide_credentials_and_keep_them_on_round_trip() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3414,6 +3505,10 @@ mod tests {
     fn an_answer_keeps_the_requests_id() {
         let answer = ok(&json!("r7"), json!({"id": 3, "durationMs": 10}));
         assert_eq!(answer, json!({"id": "r7", "durationMs": 10, "status": "ok"}));
+        assert_eq!(
+            answer.as_object().unwrap().keys().next().map(String::as_str),
+            Some("id")
+        );
     }
 
     #[test]

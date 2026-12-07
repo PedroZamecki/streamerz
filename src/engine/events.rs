@@ -7,7 +7,34 @@ use super::Engine;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+/// Events an outside reader may leave waiting for a while. A client that reads slower than events
+/// come (a stuck script, a page in a frozen browser) is let go once it stays this far behind for
+/// `PATIENCE`, or at once past `LIMIT`; otherwise what waits for it would grow for as long as it
+/// stays connected. A short pause under a flood is let through.
+pub const BACKLOG: usize = 4096;
+pub const LIMIT: usize = 32768;
+pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How far behind one outside reader is, and since when.
+#[derive(Default)]
+pub struct Lag(Option<std::time::Instant>);
+
+impl Lag {
+    /// The reader has fallen too far behind, for too long (see `BACKLOG`).
+    pub fn too_far(&mut self, rx: &UnboundedReceiver<Arc<str>>) -> bool {
+        let waiting = rx.len();
+        if waiting >= LIMIT {
+            return true;
+        }
+        if waiting < BACKLOG {
+            self.0 = None;
+            return false;
+        }
+        self.0.get_or_insert_with(std::time::Instant::now).elapsed() >= PATIENCE
+    }
+}
 
 /// A connection's subscriptions: source -> types ("*" for all).
 pub type Subs = HashMap<String, HashSet<String>>;
@@ -22,9 +49,14 @@ fn wants(subs: &Subs, source: &str, kind: &str) -> bool {
     subs.get(source).is_some_and(|t| t.contains(kind) || t.contains("*"))
 }
 
+/// Kinds of event one connection may subscribe to, all sources together (Streamer.bot has about 900; a
+/// client asking for more names than that is making them up, and each would be kept and copied).
+pub const MOST_SUBSCRIBED: usize = 2048;
+
 /// Merge (or remove) a Subscribe/UnSubscribe request's `events` object.
 pub fn update(subs: &mut Subs, events: &Value, add: bool) {
     let Some(m) = events.as_object() else { return };
+    let mut count: usize = subs.values().map(HashSet::len).sum();
     for (source, kinds) in m {
         let kinds = kinds
             .as_array()
@@ -32,11 +64,14 @@ pub fn update(subs: &mut Subs, events: &Value, add: bool) {
         let set = subs.entry(source.clone()).or_default();
         for k in kinds.unwrap_or_default() {
             if add {
-                set.insert(k.into());
+                if count < MOST_SUBSCRIBED && set.insert(k.into()) {
+                    count += 1;
+                }
             } else if k == "*" {
+                count -= set.len();
                 set.clear();
-            } else {
-                set.remove(k);
+            } else if set.remove(k) {
+                count -= 1;
             }
         }
         if set.is_empty() {
@@ -102,6 +137,49 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Each Subscribe could add names without end, all kept for the connection and copied on every change.
+    #[test]
+    fn a_connection_subscribes_to_so_many_kinds_at_most() {
+        let mut subs = Subs::new();
+        let many: Vec<String> = (0..MOST_SUBSCRIBED + 100).map(|n| format!("Kind{n}")).collect();
+        update(&mut subs, &json!({"Twitch": many[..1000], "Kick": many[1000..]}), true);
+        assert_eq!(subs.values().map(HashSet::len).sum::<usize>(), MOST_SUBSCRIBED);
+        update(&mut subs, &json!({"Twitch": ["*"]}), false);
+        update(&mut subs, &json!({"Twitch": ["ChatMessage", "Kind0"]}), true);
+        assert!(
+            wants(&subs, "Twitch", "ChatMessage"),
+            "what was given back may be asked for again"
+        );
+        update(&mut subs, &json!({"Kick": ["Kind1000"]}), false);
+        update(&mut subs, &json!({"Kick": ["Kind1000"]}), true);
+        assert!(wants(&subs, "Kick", "Kind1000"));
+    }
+
+    // Under a flood of events a client that kept reading, only slower, made the backlog for it grow
+    // without end.
+    #[test]
+    fn a_reader_that_stays_behind_is_let_go_and_a_short_pause_is_not() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
+        let event: Arc<str> = "{}".into();
+        let mut lag = Lag::default();
+        for _ in 0..BACKLOG {
+            tx.send(event.clone()).unwrap();
+        }
+        assert!(!lag.too_far(&rx));
+        // Behind since longer than the patience.
+        lag.0 = Some(std::time::Instant::now() - PATIENCE);
+        assert!(lag.too_far(&rx));
+        // Caught up: forgiven.
+        let mut rx = rx;
+        while rx.try_recv().is_ok() {}
+        assert!(!lag.too_far(&rx));
+        assert!(lag.0.is_none());
+        for _ in 0..LIMIT {
+            tx.send(event.clone()).unwrap();
+        }
+        assert!(lag.too_far(&rx));
+    }
 
     #[test]
     fn subscriptions() {

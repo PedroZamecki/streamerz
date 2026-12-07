@@ -238,12 +238,7 @@ impl EmotePicker {
             )
             .child(match self.images.get(url) {
                 // An element id lets an animated picture play.
-                Some(file) => img(file.clone())
-                    .id("picture")
-                    .w(px(PICTURE))
-                    .h(px(PICTURE))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
+                Some(file) => super::picture::picture(file.clone(), px(PICTURE)).square().into_any_element(),
                 None => div()
                     .text_size(px(FONT_CAPTION))
                     .line_height(px(LINE_CAPTION))

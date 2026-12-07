@@ -197,6 +197,22 @@ pub fn set_viewers_visible(visible: bool) {
     VIEWERS_VISIBLE.store(visible, Ordering::Relaxed);
 }
 
+static CHAT_VISIBLE: AtomicBool = AtomicBool::new(false);
+static WINDOWS_CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the window is showing the Chat page (a Twitch pin is asked about again only then).
+pub fn chat_visible() -> bool {
+    CHAT_VISIBLE.load(Ordering::Relaxed)
+}
+pub fn set_chat_visible(visible: bool) {
+    CHAT_VISIBLE.store(visible, Ordering::Relaxed);
+}
+/// How many windows have closed: the first page of the next one is opened again, even if it's the
+/// page the last one showed.
+pub fn windows_closed() -> u64 {
+    WINDOWS_CLOSED.load(Ordering::Relaxed)
+}
+
 /// The pixel density emote and avatar pictures are asked for (the renderer scales them).
 pub fn image_scale() -> u8 {
     1
@@ -396,12 +412,18 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 pub fn set_attached(attached: bool) {
     ATTACHED.store(attached, Ordering::Relaxed);
 }
+/// Whether a window is open.
+pub fn attached() -> bool {
+    ATTACHED.load(Ordering::Relaxed)
+}
 
 /// The frontend is gone: dev commands still queued for it get no answer, so their callers
 /// (a WebSocket connection answers one request at a time) stop waiting instead of hanging.
 pub fn detach() {
     set_attached(false);
     set_viewers_visible(false);
+    set_chat_visible(false);
+    WINDOWS_CLOSED.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut commands) = DEV.lock() {
         commands.clear();
     }

@@ -121,6 +121,21 @@ pub fn release_code_pages() {
     }
 }
 
+/// Undoes the one-page-at-a-time reading `release_code_pages` asked for, when the window opens: what
+/// the window's pages need comes back in whole blocks again instead of a disk read per page.
+#[cfg(target_os = "linux")]
+pub fn wake_code_pages() {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    for (start, end) in idle_ranges(&maps) {
+        // SAFETY: a range the kernel listed as mapped; the advice only changes how it is read ahead.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_NORMAL);
+        }
+    }
+}
+
 /// The read-only file mappings in `/proc/self/maps` (code, constants): what `release_code_pages` gives
 /// back. Anonymous and shared memory, the stack and the kernel's own pages ([vdso]) are never listed.
 #[cfg(any(target_os = "linux", test))]
@@ -145,6 +160,9 @@ fn idle_ranges(maps: &str) -> Vec<(usize, usize)> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn release_code_pages() {}
+
+#[cfg(not(target_os = "linux"))]
+pub fn wake_code_pages() {}
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -272,6 +290,9 @@ pub struct Config {
     /// Accounts explicitly linked by the user for cross-platform moderation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moderation_links: Vec<core::moderation::LinkedPerson>,
+    /// Phrases that delete, time out or ban by themselves, and whether that's off, previewed or done.
+    #[serde(default, skip_serializing_if = "core::moderation_rules::Rules::is_empty")]
+    pub moderation_rules: core::moderation_rules::Rules,
     /// Spotify is opt-in and makes requests only when used.
     #[serde(default)]
     pub spotify: spotify::SpotifyConfig,
@@ -287,6 +308,9 @@ pub struct Config {
     /// The window as it was left.
     #[serde(default)]
     pub window: WindowState,
+    /// The pages the window shows: all of them, or only the ones for moderating.
+    #[serde(default, skip_serializing_if = "core::navigation::Workspace::is_automation")]
+    pub workspace: core::navigation::Workspace,
     /// What a new release does: ask first, install in the background, or nothing.
     pub updates: update::Updates,
     pub notifications: notify::Settings,
@@ -353,6 +377,8 @@ impl Default for Config {
             youtube: youtube::YouTubeConfig::default(),
             youtube_moderation_bans: Vec::new(),
             moderation_links: Vec::new(),
+            moderation_rules: Default::default(),
+            workspace: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
             donations: donations::DonationsConfig::default(),
@@ -388,6 +414,11 @@ pub struct WindowState {
     pub chat_no_badges: bool,
     /// Emotes keep still (their first frame) in the chat and the user card.
     pub chat_still_emotes: bool,
+    /// The chat doesn't hold still under the mouse (it does by default, as on Twitch).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_no_hover_pause: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chat_small_emotes: bool,
     /// YouTube chat: show user tag (@handle) instead of plain display name.
     #[serde(default = "chat_youtube_tag_default")]
     pub chat_youtube_tag: bool,
@@ -441,6 +472,8 @@ impl Default for WindowState {
             chat_no_time: false,
             chat_no_badges: false,
             chat_still_emotes: false,
+            chat_no_hover_pause: false,
+            chat_small_emotes: false,
             chat_youtube_tag: true,
             chat_as_broadcaster: Vec::new(),
             chat_hidden: Vec::new(),

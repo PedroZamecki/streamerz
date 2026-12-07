@@ -138,6 +138,21 @@ pub struct Line {
     /// A `/me` message: shown in italics, in the sender's colour.
     #[serde(skip_serializing_if = "is_false")]
     pub action: bool,
+    /// Partner channel this message came from in a Twitch Shared Chat session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_channel: Option<Box<SourceChannel>>,
+}
+
+/// The partner channel a Twitch Shared Chat message came from.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceChannel {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub msg_id: String,
 }
 
 /// The words of a `/me` message sent as an action (`/me waves` or IRC's `\x01ACTION waves\x01`).
@@ -283,7 +298,11 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
             "chat.ev.superchat",
             Some("message"),
         ),
-        4007 => ev("youtube", "sticker", YOUTUBE, "chat.ev.supersticker", None),
+        4007 => Ev {
+            picture: Some("stickerImageUrl"),
+            huge: true,
+            ..ev("youtube", "sticker", YOUTUBE, "chat.ev.supersticker", None)
+        },
         4008 => ev("youtube", "star", MEMBERS, "chat.ev.member", None),
         4009 => ev("youtube", "star", MEMBERS, "chat.ev.milestone", Some("message")),
         4014 => ev("youtube", "gift", MEMBERS, "chat.ev.member_gift", None),
@@ -380,6 +399,24 @@ fn live_line(c: &Chat) -> Line {
     }
     // A gigantified emote is the message's last emote, drawn big.
     line.huge = arg("messageType") == "power_ups_gigantified_emote";
+    // Shared chat: keep the partner channel the message originated in.
+    let source_id = arg("sourceBroadcasterId");
+    let source_name = arg("sourceBroadcasterDisplayName");
+    let source_login = arg("sourceBroadcasterUsername");
+    if !source_id.is_empty() || !source_name.is_empty() {
+        line.source_channel = Some(Box::new(SourceChannel {
+            id: source_id.into(),
+            login: source_login.into(),
+            name: if !source_name.is_empty() {
+                source_name.into()
+            } else if !source_login.is_empty() {
+                source_login.into()
+            } else {
+                source_id.into()
+            },
+            msg_id: arg("sourceMessageId").into(),
+        }));
+    }
     line
 }
 
@@ -468,7 +505,18 @@ pub struct Log {
     twitch_pin_asked: Option<std::time::Instant>,
     /// A 5-second follow-up poll for an active Twitch pin is already scheduled.
     twitch_pin_polling: bool,
+    /// The last lines trimmed off for the limits (seq, platform index or none), and how many ever were: a
+    /// view in step drops just those instead of reading the whole log again.
+    trimmed: VecDeque<(u64, Option<u8>)>,
+    trimmed_total: u64,
 }
+
+/// A line trimmed off for the limits: its seq and platform.
+pub type Trimmed = (u64, Option<&'static str>);
+/// Trimmed lines remembered for the views (one that missed more reads the whole log again).
+const TRIMMED: usize = 2048;
+#[cfg(test)]
+pub const TRIMMED_FOR_TESTS: usize = TRIMMED;
 
 /// A poll or a prediction at the top of a chat: what is asked, and how the choices stand.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -624,11 +672,13 @@ pub fn for_platform(text: &str, platform: &str, kick_known: &[String]) -> String
 }
 
 fn same_msg(a: &Line, b: &Line) -> bool {
+    if a.platform != b.platform {
+        return false;
+    }
     if !a.msg_id.is_empty() && !b.msg_id.is_empty() {
         return a.msg_id == b.msg_id;
     }
-    a.platform == b.platform
-        && a.user.eq_ignore_ascii_case(&b.user)
+    a.user.eq_ignore_ascii_case(&b.user)
         && a.text == b.text
         && (a.time == b.time || a.time.is_empty() || b.time.is_empty())
 }
@@ -666,6 +716,15 @@ impl Log {
         }
         let gone = limits.excess(self.lines.iter().map(|l| index(&l.platform)));
         let n = gone.len();
+        for &at in &gone {
+            let line = &self.lines[at];
+            let noted = (line.seq, index(&line.platform).map(|p| p as u8));
+            if self.trimmed.len() >= TRIMMED {
+                self.trimmed.pop_front();
+            }
+            self.trimmed.push_back(noted);
+            self.trimmed_total += 1;
+        }
         if n == 1 && gone[0] == 0 {
             self.lines.pop_front();
         } else if n > 0 {
@@ -1166,6 +1225,25 @@ impl Engine {
         }
     }
 
+    /// How many lines were ever trimmed off for the limits, and the ones trimmed since a view counted
+    /// `since`: None when more went than are remembered, or the view didn't count.
+    pub fn chat_trimmed(&self, since: Option<u64>) -> (u64, Option<Vec<Trimmed>>) {
+        let st = self.st.borrow();
+        let log = &st.chat_log;
+        let total = log.trimmed_total;
+        let gone = since.filter(|since| *since <= total).and_then(|since| {
+            let missed = (total - since) as usize;
+            (missed <= log.trimmed.len()).then(|| {
+                log.trimmed
+                    .iter()
+                    .skip(log.trimmed.len() - missed)
+                    .map(|(seq, platform)| (*seq, platform.map(|p| PLATFORMS[p as usize])))
+                    .collect()
+            })
+        });
+        (total, gone)
+    }
+
     /// How many lines up to `seq` are in the log, leaving out those of the `hidden` platforms: what a
     /// view that holds them all must have, to know it is still in step.
     pub fn chat_count(&self, seq: u64, hidden: &[&str]) -> usize {
@@ -1265,7 +1343,7 @@ impl Engine {
                 .chat_log
                 .lines
                 .iter_mut()
-                .filter(|l| l.platform == platform && !l.note)
+                .filter(|l| l.platform == platform && !l.note && l.source_channel.is_none())
             {
                 for (name, url) in &mut l.badges {
                     if url.is_empty() {
@@ -1800,7 +1878,8 @@ impl Engine {
                 && !l.note
                 && !l.deleted
                 && (clear
-                    || (!msg_id.is_empty() && l.msg_id == msg_id)
+                    || (!msg_id.is_empty()
+                        && (l.msg_id == msg_id || l.source_channel.as_ref().is_some_and(|s| s.msg_id == msg_id)))
                     || (!user_id.is_empty() && l.user_id == user_id))
         }) {
             l.deleted = true;
@@ -2033,7 +2112,8 @@ impl Engine {
     }
 
     /// Asks Twitch what's pinned (it has no event for pins made on its site): on connecting, when the
-    /// chat is looked at, and polled every 5s while a pin is active so unpinning reflects promptly.
+    /// chat is opened, and every 5s while a pin is active and the chat is on screen, so unpinning shows
+    /// promptly (pins show only in the window: hidden, nothing is asked).
     pub fn twitch_check_pin(self: &Rc<Self>) {
         if !self.twitch_connected() {
             return;
@@ -2080,7 +2160,7 @@ impl Engine {
                         tokio::task::spawn_local(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             e2.st.borrow_mut().chat_log.twitch_pin_polling = false;
-                            if e2.twitch_connected() {
+                            if pin_poll_due(e2.twitch_connected(), crate::host::chat_visible()) {
                                 e2.twitch_check_pin();
                             }
                         });
@@ -2844,9 +2924,38 @@ fn avatar_of(args: &Obj) -> String {
     .to_string()
 }
 
+/// Whether a pin seen on Twitch is asked about again (see `twitch_check_pin`).
+fn pin_poll_due(connected: bool, chat_shown: bool) -> bool {
+    connected && chat_shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A pin on Twitch was asked about every 5 seconds for as long as it stayed, with the window hidden.
+    #[test]
+    fn a_twitch_pin_is_asked_about_again_only_while_the_chat_shows() {
+        assert!(pin_poll_due(true, true));
+        assert!(!pin_poll_due(true, false));
+        assert!(!pin_poll_due(false, true));
+    }
+
+    #[test]
+    fn same_msg_never_deduplicates_across_platforms() {
+        let yt = Line {
+            platform: "youtube".into(),
+            msg_id: "same-id".into(),
+            ..Default::default()
+        };
+        let tw = Line {
+            platform: "twitch".into(),
+            msg_id: "same-id".into(),
+            ..Default::default()
+        };
+        assert!(!same_msg(&yt, &tw));
+        assert!(same_msg(&tw, &tw));
+    }
 
     /// What an overlay page hears: every event sent to a listener of the chat, as (type, data).
     fn heard(rx: &mut tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<str>>) -> Vec<(String, Value)> {
@@ -3218,6 +3327,18 @@ mod tests {
         assert_eq!(reward.text, "drink!");
         let ev = event_of(112, &a(serde_json::json!({"rawInput": "", "rewardImage": "i"}))).unwrap();
         assert_eq!((ev.picture, ev.color), (Some("rewardImage"), Some("rewardColor")));
+        let sticker = event_line(
+            4007,
+            &a(serde_json::json!({
+                "user": "Mia",
+                "amount": "$5.00",
+                "stickerImageUrl": "https://lh3.googleusercontent.com/sticker=s144-rwa"
+            })),
+        )
+        .unwrap();
+        assert_eq!(sticker.picture, "https://lh3.googleusercontent.com/sticker=s144-rwa");
+        assert!(sticker.huge);
+        assert!(sticker.event.contains("$5.00"));
     }
 
     #[test]

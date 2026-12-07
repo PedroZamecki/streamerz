@@ -27,6 +27,33 @@
   31% less of its own (PSS 9.1 to 6.3 MB). The window no longer loads OpenGL's driver beside Vulkan, big
   logos are drawn from a small size, the translations are built into the program instead of read at start,
   the relocations are packed and, hidden, library code is given back too and comes back a page at a time.
+- [x] Faster pages: a page shows in the first frame after the click (read when the button goes down, the
+  old page kept until the new one is ready), and under a flood of changes the open page is read a few times
+  a second instead of about a hundred. Under 400 chat messages a second a page switch took up to 24 s, now
+  about 0.2 s.
+- [x] Lighter under load: a client that stays far behind on events is let go (one that never read kept
+  every event: 422 MB after 12 minutes, now 132 MB), HTTP connections are capped, downloaded pictures are
+  kept within a budget and animated ones played by one clock, and Twitch pins are asked about only while
+  the chat shows. The chat keeps its scroll when a line is removed or changed.
+- [x] `dev/torture.py`: a stress test that drives everything at once and watches for leaks.
+- [x] Against Streamer.bot 1.0.7 (under Wine), the same server load for 10 minutes (20 subscribers, 2 that
+  never read, clients coming and going, DoAction over WebSocket and HTTP): Streamer.bot grew from 415 MB to
+  9 GB and kept it, used 5 cores and answered DoAction in 28 ms (WebSocket) and 62 ms (HTTP) at p95.
+  Streamerz peaked at 62 MB (250 MB with its window open), used a third of a core (1.4 cores with the
+  window, drawn in software) and answered in 1 and 2.6 ms; its memory after each quiet minute stayed level
+  (0.06 MB an hour). With every client reading, Streamer.bot still reached 2.9 GB and 5 cores (16 and 21 ms
+  at p95): the clients that never read cost it 6 GB, the rest is its own.
+- [x] The window draws only what changed: a page read again the same (a timer moving a counter the page
+  doesn't show) is not drawn again (25% of a core to 0.3% on a software renderer). A chat trimmed for its
+  limits sends the lines that went instead of the whole chat again, the narrow navigation follows the
+  window's width while folded, and pictures off screen are let go even when no new one comes.
+- [x] Moderation mode: the shield beside the fold button (or Settings, Appearance) keeps only Chat,
+  Moderation, Accounts, Community and Settings.
+- [x] Moderation rules (Moderation page): words or phrases that delete the message, time out or ban, per
+  platform, sparing VIPs or subscribers if asked. They start Off; Preview lists what they would do, Enforce
+  does it, at most 20 at once and 2 a second per platform and once a minute per person.
+- [x] The chat holds still under the mouse and shows how many new lines wait; they come in when it leaves.
+
 - [ ] Verify Twitch and YouTube moderation in signed-in moderator tabs on live test channels.
 - [ ] Run the full release checks and measure a hidden window with Twitch and OBS connected.
 
@@ -575,8 +602,10 @@ platform handles through channels, never through shared locks held across awaits
   card); badges as pictures, named when pointed at; the chatter's messages live in the chat's own view,
   with its actions (no box to write in); animated emotes (and an option to keep them still). Banners
   without a login for Twitch, Kick (kick.com's channel page) and YouTube (the channel's public page).
-- [x] Hover details: pointing at an emote or a badge in any chat shows its picture big, its name, where it
-  comes from (the source's icon: 7TV, BTTV, FFZ, the platform) and its id (`ui/tip.rs`).
+- [x] Hover details: pointing at an emote or a badge shows its picture and name. Emote previews load
+  the large animated picture on demand and show the provider and channel when known.
+- [x] Chat emote completion after a colon or with Tab, using the sending account's catalog.
+- [x] Messages of one to three emotes use double-size pictures by default, with a switch in Chat options.
 - [x] Pinned messages over the chat, with who pinned them and the time left (Twitch, Kick, YouTube).
 - [x] TikTok without a webview: the user's Chromium browser supplies the account through the extension.
   The older DevTools login driver is retired; wry, tao, WebKitGTK and the helper binary remain removed.
