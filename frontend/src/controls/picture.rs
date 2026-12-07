@@ -390,6 +390,7 @@ pub fn trim_after_page_left(window: &mut Window, cx: &mut App) {
     };
     shared.0.clone().update(cx, |cache, cx| {
         cache.left = Some(at);
+        cache.recount();
         let drawn = cache.last.unwrap_or(at);
         cache.trim(drawn, window, cx);
     });
@@ -536,16 +537,27 @@ pub fn picture(file: impl Into<PathBuf>, height: Pixels) -> Picture {
         resource: Resource::Path(Arc::from(file.into())),
         height,
         width: None,
+        max_width: None,
         still: STILL.get(),
         mods: Mods::default(),
         fallback: None,
     }
 }
 
+/// Starts loading `file` into the shared picture cache and reports whether its decoded frames are ready.
+pub fn ready(file: impl Into<PathBuf>, window: &mut Window, cx: &mut App) -> bool {
+    let resource = Resource::Path(Arc::from(file.into()));
+    let cache = cache(cx);
+    cache
+        .update(cx, |cache, cx| cache.load(&resource, window, cx))
+        .is_some_and(|result| result.is_ok())
+}
+
 pub struct Picture {
     resource: Resource,
     height: Pixels,
     width: Option<Pixels>,
+    max_width: Option<Pixels>,
     still: bool,
     mods: Mods,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
@@ -555,6 +567,12 @@ impl Picture {
     /// A fixed box (the picture fits inside it, keeping its shape).
     pub fn square(mut self) -> Self {
         self.width = Some(self.height);
+        self
+    }
+
+    /// Caps the laid-out width (the picture still fits inside with `ObjectFit::Contain`).
+    pub fn max_width(mut self, width: Pixels) -> Self {
+        self.max_width = Some(width);
         self
     }
 
@@ -629,6 +647,9 @@ impl Element for Picture {
         });
         if self.mods.is_wide() {
             width = px(f32::from(width) * 2.0);
+        }
+        if let Some(max_width) = self.max_width {
+            width = width.min(max_width);
         }
         let mut style = Style::default();
         style.size.width = width.into();

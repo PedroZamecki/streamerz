@@ -21,6 +21,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub struct Frontend {
     pub navigation: Value,
@@ -33,7 +34,7 @@ pub struct Frontend {
     history: History,
     pub data: Value,
     lists: Vec<Entity<List>>,
-    list_subscriptions: Vec<Subscription>,
+    list_subscriptions: HashMap<String, [Subscription; 2]>,
     /// The page's view state sent with every read: the shown tab and each table's sort and filter.
     view: Value,
     log: Option<Entity<LogView>>,
@@ -111,7 +112,7 @@ impl Frontend {
             history: History::new(selected),
             data: Value::Null,
             lists: Vec::new(),
-            list_subscriptions: Vec::new(),
+            list_subscriptions: HashMap::new(),
             view: json!({}),
             log: None,
             log_filter: (1, String::new()),
@@ -239,11 +240,18 @@ impl Frontend {
                     .map(str::to_owned);
                 wanted.filter(|kind| kinds.contains(kind))
             });
-        self.lists
+        let shown_lists: Vec<Entity<List>> = self
+            .lists
             .iter()
             .filter(|list| shown.as_deref().is_none_or(|kind| list.read(cx).kind() == kind))
             .cloned()
-            .collect()
+            .collect();
+        // While a newly picked tab's table is still in flight, keep the previous tab on screen so there
+        // is no blank flash between tabs.
+        if shown_lists.is_empty() && !self.lists.is_empty() {
+            return self.lists.clone();
+        }
+        shown_lists
     }
     /// Pictures the core downloaded reach an open card, form picture picker or channel finder (no
     /// page read).
@@ -419,6 +427,7 @@ impl Frontend {
                 selected: self.selected.clone(),
                 folded: self.folded,
                 small: false,
+                pressed: None,
             })
         });
         let small = sidebar_small(f32::from(window.viewport_size().width));
@@ -821,6 +830,8 @@ impl Frontend {
             if let Some(tables) = value["tables"].as_array() {
                 self.lists
                     .retain(|list| tables.iter().any(|table| table["kind"] == list.read(cx).kind()));
+                self.list_subscriptions
+                    .retain(|kind, _| tables.iter().any(|table| table["kind"] == kind.as_str()));
             }
             for model in value["tables"].as_array().into_iter().flatten() {
                 let kind = model["kind"].as_str().unwrap_or_default();
@@ -836,23 +847,19 @@ impl Frontend {
                         list.set_fit(content_width, cx);
                         list
                     });
-                    self.list_subscriptions.push(cx.subscribe_in(
-                        &list,
-                        window,
-                        |this, _, event: &Navigate, window, cx| {
-                            this.select(&event.0, window, cx);
-                        },
-                    ));
-                    self.list_subscriptions
-                        .push(cx.subscribe(&list, |this, _, change: &ViewChange, cx| {
-                            this.change_view(change);
-                            // The tab chosen shows at once (its answer may be the same as before).
-                            if matches!(change, ViewChange::Tab(_)) {
-                                this.show_tabs(cx);
-                            }
-                            this.request_read();
-                            cx.notify();
-                        }));
+                    let nav_sub = cx.subscribe_in(&list, window, |this, _, event: &Navigate, window, cx| {
+                        this.select(&event.0, window, cx);
+                    });
+                    let view_sub = cx.subscribe(&list, |this, _, change: &ViewChange, cx| {
+                        this.change_view(change);
+                        // The tab chosen shows at once (its answer may be the same as before).
+                        if matches!(change, ViewChange::Tab(_)) {
+                            this.show_tabs(cx);
+                        }
+                        this.request_read();
+                        cx.notify();
+                    });
+                    self.list_subscriptions.insert(kind.to_owned(), [nav_sub, view_sub]);
                     self.lists.push(list);
                 }
             }
@@ -1715,6 +1722,67 @@ mod tests {
             frontend.read_with(cx, |frontend, _| frontend.selected.clone()),
             "Actions"
         );
+        // Completing the click on mouse-up must not queue a duplicate page read.
+        visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            frontend.read_with(cx, |frontend, _| !frontend.read_again),
+            "mouse-up after mouse-down must not trigger a second read"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn switching_single_table_tabs_prunes_old_subscriptions_and_avoids_blank_flash(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let (window, frontend) = open(cx);
+        let page = |selected: &str, kind: &str| {
+            json!({
+                "id": format!("read:1"),
+                "domain": "moderation",
+                "tabs": {
+                    "selected": selected,
+                    "items": [
+                        {"kind": "moderation_ban", "label": "Bans"},
+                        {"kind": "moderation_rule", "label": "Rules"}
+                    ]
+                },
+                "tables": [{
+                    "kind": kind,
+                    "title": selected,
+                    "columns": [],
+                    "rows": []
+                }]
+            })
+        };
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |this, cx| {
+                this.select("Moderation", window, cx);
+                let gen = this.generation;
+                let mut first = page("moderation_ban", "moderation_ban");
+                first["id"] = format!("page:{gen}").into();
+                this.apply(first, window, cx);
+                assert_eq!(this.list_subscriptions.len(), 1);
+                assert_eq!(this.visible_lists(cx).len(), 1);
+
+                // While the Rules tab's table is still in flight, the previous list stays visible (no blank flash).
+                this.change_view(&crate::controls::list::ViewChange::Tab("moderation_rule".into()));
+                assert_eq!(
+                    this.visible_lists(cx).len(),
+                    1,
+                    "previous tab must stay visible until the new tab arrives"
+                );
+
+                // Once Rules arrives, the dropped Bans subscription is pruned instead of leaking.
+                let mut second = page("moderation_rule", "moderation_rule");
+                second["id"] = format!("page:{gen}").into();
+                this.apply(second, window, cx);
+                assert_eq!(this.lists.len(), 1);
+                assert_eq!(this.list_subscriptions.len(), 1);
+                assert!(this.list_subscriptions.contains_key("moderation_rule"));
+            });
+        })
+        .unwrap();
     }
 
     #[cfg(feature = "test-support")]

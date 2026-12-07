@@ -21,6 +21,8 @@ pub struct Sidebar {
     /// The window is too narrow for the full navigation (told by the window: a cached view isn't drawn
     /// again for a width that doesn't change its own).
     pub small: bool,
+    /// Page already selected on mouse-down, so the matching mouse-up `on_click` skips a duplicate read.
+    pub pressed: Option<String>,
 }
 
 impl Render for Sidebar {
@@ -136,6 +138,7 @@ impl Render for Sidebar {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this: &mut Sidebar, _, window, cx| {
+                                this.pressed = Some(pressed.clone());
                                 if let Some(owner) = this.owner.upgrade() {
                                     owner.update(cx, |owner, cx| owner.select(&pressed, window, cx));
                                 }
@@ -181,6 +184,9 @@ impl Render for Sidebar {
                                 )
                                 .selected(selected)
                                 .on_click(cx.listener(move |this: &mut Sidebar, _, window, cx| {
+                                    if this.pressed.take().as_deref() == Some(id.as_str()) {
+                                        return;
+                                    }
                                     if let Some(owner) = this.owner.upgrade() {
                                         owner.update(cx, |owner, cx| owner.select(&id, window, cx));
                                     }

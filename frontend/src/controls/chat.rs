@@ -187,6 +187,8 @@ pub struct ChatView {
     images: Pictures,
     reading: bool,
     read_again: bool,
+    /// Bumped whenever a reset/full read supersedes an older in-flight incremental `chat:read`.
+    read_token: u64,
     error: Option<crate::error::StreamerzError>,
     notice: Option<String>,
     pending_sends: HashMap<u64, PendingSend>,
@@ -287,6 +289,7 @@ impl ChatView {
             images: Pictures::new("chat:images", BATCH, REMEMBERED, MAX_PENDING),
             reading: false,
             read_again: false,
+            read_token: 0,
             error: None,
             notice: None,
             pending_sends: HashMap::new(),
@@ -322,7 +325,8 @@ impl ChatView {
         self.reading = true;
         send(
             json!({"request": "StreamerzCoreView", "domain": "chat", "gen": self.generation, "seq": self.seq,
-            "have": self.lines.len(), "look": self.model["chat"]["look"], "trimmed": self.trimmed, "id": "chat:read"}),
+            "have": self.lines.len(), "look": self.model["chat"]["look"], "trimmed": self.trimmed,
+            "id": format!("chat:read:{}", self.read_token)}),
         );
     }
 
@@ -388,7 +392,7 @@ impl ChatView {
     }
 
     pub fn update_model(&mut self, mut value: Value, window: &mut Window, cx: &mut Context<Self>) {
-        let fresh = match value
+        let mut fresh = match value
             .get_mut("chat")
             .and_then(|chat| chat.get_mut("lines"))
             .map(Value::take)
@@ -397,17 +401,25 @@ impl ChatView {
             _ => Vec::new(),
         };
         let chat = &value["chat"];
-        let fresh_empty = fresh.is_empty();
         let replaced = chat["reset"] == true;
         if replaced {
+            self.read_token = self.read_token.wrapping_add(1);
             self.lines.clear();
             self.born.clear();
+        } else {
+            let last = self.seq;
+            fresh.retain(|line| line["seq"].as_u64().is_none_or(|seq| seq == 0 || seq > last));
         }
+        let fresh_empty = fresh.is_empty();
         let fade = chat["fadeIn"].as_u64().unwrap_or(0);
         super::picture::set_still(chat["stillEmotes"] == true);
+        let mut unpaused = false;
         if chat["hoverPause"] == false {
             for pane in &mut self.panes {
-                pane.paused = None;
+                if pane.paused.take().is_some() || pane.held > 0 {
+                    pane.held = 0;
+                    unpaused = true;
+                }
             }
         }
         let now = std::time::Instant::now();
@@ -436,12 +448,13 @@ impl ChatView {
         if over > 0 {
             self.lines.drain(..over);
         }
-        if replaced || !fresh_empty || over > 0 || trimmed {
+        if replaced || !fresh_empty || over > 0 || trimmed || unpaused {
             self.sync_panes(replaced, cx);
         }
         self.trimmed = chat["trimmed"].as_u64().unwrap_or(0);
         self.generation = chat["gen"].as_u64().unwrap_or(0);
-        self.seq = chat["seq"].as_u64().unwrap_or(0);
+        let next_seq = chat["seq"].as_u64().unwrap_or(0);
+        self.seq = if replaced { next_seq } else { self.seq.max(next_seq) };
         self.model = value;
         self.me = value_me(&self.model);
         self.wants_pictures = self.platforms_wait();
@@ -1078,6 +1091,22 @@ impl ChatView {
         let err = crate::error::StreamerzError::from_response(&value);
         match operation {
             "read" => {
+                if failed {
+                    self.error = err;
+                    self.finish_read();
+                    cx.notify();
+                } else {
+                    self.error = None;
+                    self.update_model(value, window, cx);
+                }
+            }
+            _ if operation.starts_with("read:") => {
+                let Ok(token) = operation["read:".len()..].parse::<u64>() else {
+                    return;
+                };
+                if token != self.read_token {
+                    return;
+                }
                 if failed {
                     self.error = err;
                     self.finish_read();
@@ -2093,7 +2122,6 @@ struct PictureTip {
     caption: String,
     large: Option<String>,
     images: Option<Pictures>,
-    cache: Option<Entity<RetainAllImageCache>>,
 }
 impl PictureTip {
     fn new(file: Option<PathBuf>, art: Option<String>, name: String, height: f32) -> Self {
@@ -2105,7 +2133,6 @@ impl PictureTip {
             caption: String::new(),
             large: None,
             images: None,
-            cache: None,
         }
     }
 
@@ -2128,13 +2155,12 @@ impl PictureTip {
 
 impl Render for PictureTip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let large = self.large.as_deref().and_then(|url| self.images.as_ref()?.get(url));
-        let large = large.and_then(|path| {
-            let cache = self.cache.get_or_insert_with(|| RetainAllImageCache::new(cx));
-            cache
-                .update(cx, |cache, cx| cache.load(&Resource::from(path.clone()), window, cx))
-                .and_then(Result::ok)
-        });
+        let large = self
+            .large
+            .as_deref()
+            .and_then(|url| self.images.as_ref()?.get(url))
+            .filter(|path| super::picture::ready((*path).clone(), window, cx))
+            .cloned();
         let theme = cx.theme();
         div()
             .flex()
@@ -2147,18 +2173,16 @@ impl Render for PictureTip {
             .border_color(theme.border)
             .bg(theme.popover)
             .text_color(theme.foreground)
-            .when_some(large.clone(), |tip, image| {
+            .when_some(large.clone(), |tip, path| {
                 tip.child(
-                    img(image)
+                    div()
                         .id("preview-picture")
-                        .h(px(self.height))
-                        .max_w(px(224.))
-                        .object_fit(ObjectFit::Contain),
+                        .child(super::picture::picture(path, px(self.height)).max_width(px(224.))),
                 )
             })
             .when(large.is_none(), |tip| {
                 tip.when_some(self.file.clone(), |tip, file| {
-                    tip.child(super::picture::picture(file, px(self.height)))
+                    tip.child(super::picture::picture(file, px(self.height)).max_width(px(224.)))
                 })
             })
             .when_some(self.art.clone(), |tip, art| {
@@ -2190,7 +2214,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         .id(("line-content", at))
         .flex()
         .flex_wrap()
-        .items_center()
+        .items_start()
         .body()
         .gap_x(px(SPACE_XS))
         .flex_1()
@@ -2213,10 +2237,12 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 .map(PathBuf::from);
             let tip = source.get("tip").and_then(Value::as_str).unwrap_or_default().to_owned();
             body = body.child(
-                super::list::pill_with_avatar(("shared-ch", at), avatar, Some("users"), Some(ch_name), cx)
-                    .when(!tip.is_empty(), |tag| {
-                        tag.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    }),
+                div().h(px(LINE_BODY)).flex().items_center().flex_shrink_0().child(
+                    super::list::pill_with_avatar(("shared-ch", at), avatar, Some("users"), Some(ch_name), cx)
+                        .when(!tip.is_empty(), |tag| {
+                            tag.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        }),
+                ),
             );
         }
     }
@@ -2233,6 +2259,9 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         body = body.child(
             div()
                 .id(("badge-tip", uid))
+                .h(px(LINE_BODY))
+                .flex()
+                .items_center()
                 .flex_shrink_0()
                 .child(badge_icon(badge, file, 16.))
                 .tooltip(move |_, cx| {
@@ -2249,6 +2278,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         .text_color(name_color)
         .when(clickable, |name| name.cursor_pointer())
         .child(format!("{name}:"))
+        .test_support()
         .when(clickable, |name| {
             name.on_click(move |_, _, _| {
                 send(json!({"request": "StreamerzChat", "op": "card", "seq": seq, "id": "chat:card"}));
@@ -2274,10 +2304,12 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     let tint = accent.unwrap_or(theme.primary);
     if let Some(icon) = line["icon"].as_str().filter(|icon| !icon.is_empty()) {
         body = body.child(
-            Icon::empty()
-                .path(format!("icons/{icon}.svg"))
-                .size(px(14.))
-                .text_color(tint),
+            div().h(px(LINE_BODY)).flex().items_center().flex_shrink_0().child(
+                Icon::empty()
+                    .path(format!("icons/{icon}.svg"))
+                    .size(px(14.))
+                    .text_color(tint),
+            ),
         );
     }
     if let Some(event) = line["event"].as_str() {
@@ -2286,6 +2318,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     // What it cost (bits, points), with its picture or its icon.
     if let Some(cost) = line["cost"].as_u64() {
         let mut price = div()
+            .h(px(LINE_BODY))
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
@@ -2394,7 +2427,13 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                         base.into_any_element()
                     } else {
                         let over_mods = mods.without_wide();
-                        let mut stack = div().relative().flex().items_center().justify_center().child(base);
+                        let mut stack = div()
+                            .relative()
+                            .min_w(px(size))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(base);
                         for over_file in overlays {
                             stack = stack.child(
                                 div()
@@ -2412,7 +2451,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                         .id(("emote-tip", emote_uid))
                         .aria_label(emote.to_owned())
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(SPACE_XS))
                         .flex_shrink_0()
                         .child(visual)
@@ -2504,7 +2543,42 @@ impl ChatView {
         let accent = line["accent"].as_str().map(|hex| color(hex, theme.border));
         let line_id = if seq > 0 { seq as usize } else { at };
         let body = line_content(line, self.images.files(), line_id, &self.me, cx);
-        let mut column = div().flex().flex_col().flex_1().min_w_0().gap(px(SPACE_XS));
+        // A column of one chat has its logo in the header; the chats together tell them apart by it.
+        // The logo sits centred on the first body line alongside the timestamp and name.
+        let logo = self.panes[pane].platform.is_none().then(|| {
+            div()
+                .id(("logo", at))
+                .h(px(LINE_BODY))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    img(format!("brands/{}.svg", line["platform"].as_str().unwrap_or("twitch")))
+                        .size_4()
+                        .flex_shrink_0(),
+                )
+                .test_support()
+        });
+        let main_row = div()
+            .flex()
+            .items_start()
+            .gap(px(SPACE_SM))
+            .when_some(line["time"].as_str(), |row, time| {
+                // A caption centred on the first body line.
+                row.child(
+                    div()
+                        .id(("time", line_id))
+                        .flex_shrink_0()
+                        .caption()
+                        .line_height(px(LINE_BODY))
+                        .text_color(muted)
+                        .child(time.to_owned())
+                        .test_support(),
+                )
+            })
+            .children(logo)
+            .child(body);
+        let mut column = div().flex().flex_col().w_full().min_w_0().gap(px(SPACE_XS));
         if let Some(tag) = line["raidTag"].as_str().or_else(|| line["tag"].as_str()) {
             column = column.child(
                 div()
@@ -2529,17 +2603,7 @@ impl ChatView {
                     ))),
             );
         }
-        column = column.child(body);
-        // A column of one chat has its logo in the header; the chats together tell them apart by it.
-        // The logo sits centred on the first body line.
-        let logo = self.panes[pane].platform.is_none().then(|| {
-            div().h(px(LINE_BODY)).flex().items_center().flex_shrink_0().child(
-                img(format!("brands/{}.svg", line["platform"].as_str().unwrap_or("twitch")))
-                    .id(("logo", at))
-                    .size_4()
-                    .flex_shrink_0(),
-            )
-        });
+        column = column.child(main_row);
         let acts: Vec<String> = line["acts"]
             .as_array()
             .into_iter()
@@ -2643,23 +2707,11 @@ impl ChatView {
             .group(group)
             .hover(move |style| style.bg(hover))
             .flex()
-            .gap(px(SPACE_SM))
+            .flex_col()
             .px(px(SPACE_SM))
             .py(px(SPACE_XS))
             .body()
             .when_some(accent, |row, accent| row.border_l_2().border_color(accent))
-            .when_some(line["time"].as_str(), |row, time| {
-                // A caption centred on the first body line.
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .caption()
-                        .line_height(px(LINE_BODY))
-                        .text_color(muted)
-                        .child(time.to_owned()),
-                )
-            })
-            .children(logo)
             .child(column)
             .when(has_bar, |row| row.child(bar))
             .context_menu(move |mut menu, window, cx| {
@@ -4441,6 +4493,58 @@ mod tests {
             .unwrap();
         }
 
+        #[gpui_kit::test]
+        fn turning_off_hover_pause_flushes_held_lines_without_new_messages(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(base_chat((1..=2).map(line).collect(), true, 2), window, cx);
+                    view.hover_pane(0, true, cx);
+                    view.update_model(base_chat((3..=4).map(line).collect(), false, 4), window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2]);
+                    assert_eq!(view.panes[0].held, 2);
+                    // Disabling hoverPause with no fresh messages must immediately release held lines.
+                    let mut off = base_chat(vec![], false, 4);
+                    off["chat"]["hoverPause"] = false.into();
+                    view.update_model(off, window, cx);
+                    assert!(view.panes[0].paused.is_none());
+                    assert_eq!(view.panes[0].held, 0);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3, 4]);
+                });
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn stale_incremental_read_after_reset_never_duplicates_chat_lines(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let old_token = view.read_token;
+                    // Full page read arrives with lines 1..=3.
+                    view.update_model(base_chat((1..=3).map(line).collect(), true, 3), window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3]);
+                    assert_ne!(view.read_token, old_token);
+
+                    // A stale incremental reply tagged with the older token is ignored.
+                    view.apply(
+                        &format!("read:{old_token}"),
+                        base_chat((1..=3).map(line).collect(), false, 3),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3]);
+
+                    // Even an untagged incremental reply with overlapping seqs deduplicates cleanly.
+                    view.apply("read", base_chat((2..=4).map(line).collect(), false, 4), window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3, 4]);
+                });
+            })
+            .unwrap();
+        }
+
         // Scrolled up when the chat was cleared: the pane stayed at the top of the new lines.
         #[gpui_kit::test]
         fn a_pane_whose_lines_all_went_starts_over_at_the_newest(cx: &mut TestAppContext) {
@@ -4889,23 +4993,44 @@ mod tests {
             let png_str = png.to_string_lossy().into_owned();
             let (window, chat) = new_chat(cx);
             let model = base_chat(
-                vec![json!({
-                    "seq": 1,
-                    "platform": "twitch",
-                    "user": "Ana",
-                    "color": "#a855f7",
-                    "parts": [
-                        {"e": "Plain", "u": "https://e/plain"},
-                        {"t": " "},
-                        {"e": "Wide", "u": "https://e/wide", "mods": ["wide"]},
-                        {"t": " "},
-                        {"e": "Flipped", "u": "https://e/flip", "mods": ["flipX"], "over": [{"e": "Hat", "u": "https://e/hat"}]},
-                        {"t": " "},
-                        {"e": "Cheer100", "u": "https://e/cheer", "bits": 100, "color": "#9c3ee8"}
-                    ]
-                })],
+                vec![
+                    json!({
+                        "seq": 1,
+                        "platform": "twitch",
+                        "time": "17:16",
+                        "user": "Ana",
+                        "color": "#a855f7",
+                        "parts": [
+                            {"e": "Plain", "u": "https://e/plain"},
+                            {"t": " "},
+                            {"e": "Wide", "u": "https://e/wide", "mods": ["wide"]},
+                            {"t": " "},
+                            {"e": "Flipped", "u": "https://e/flip", "mods": ["flipX"], "over": [{"e": "Hat", "u": "https://e/hat"}]},
+                            {"t": " "},
+                            {"e": "Cheer100", "u": "https://e/cheer", "bits": 100, "color": "#9c3ee8"}
+                        ]
+                    }),
+                    json!({
+                        "seq": 2,
+                        "platform": "twitch",
+                        "time": "17:16",
+                        "user": "Dani",
+                        "color": "#22c55e",
+                        "emoteOnly": true,
+                        "parts": [{"e": "Big", "u": "https://e/plain"}]
+                    }),
+                    json!({
+                        "seq": 3,
+                        "platform": "twitch",
+                        "time": "17:16",
+                        "user": "Eva",
+                        "color": "#3b82f6",
+                        "reply": {"user": "Ana", "text": "hello"},
+                        "parts": [{"t": "replied"}]
+                    }),
+                ],
                 true,
-                1,
+                3,
             );
             let files = json!({"files": {
                 "https://e/plain": png_str,
@@ -4933,6 +5058,24 @@ mod tests {
                     cheer_w > plain_w,
                     "cheermote ({cheer_w:?}) should include bits label beside picture ({plain_w:?})"
                 );
+                // Name stays aligned with timestamp (and platform logo) even beside 24px/48px emotes and replies.
+                for (seq, at) in [(1usize, 0usize), (2usize, 1usize), (3usize, 2usize)] {
+                    let time_b = window.find(("time", seq)).bounds();
+                    let name_b = window.find(("name", seq)).bounds();
+                    let logo_b = window.find(("logo", at)).bounds();
+                    assert!(
+                        (f32::from(name_b.origin.y) - f32::from(time_b.origin.y)).abs() <= 0.5,
+                        "seq {seq}: name y ({:?}) must match timestamp y ({:?})",
+                        name_b.origin.y,
+                        time_b.origin.y
+                    );
+                    assert!(
+                        (f32::from(logo_b.center().y) - f32::from(name_b.center().y)).abs() <= 1.0,
+                        "seq {seq}: logo center ({:?}) must match name center ({:?})",
+                        logo_b.center().y,
+                        name_b.center().y
+                    );
+                }
             })
             .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
