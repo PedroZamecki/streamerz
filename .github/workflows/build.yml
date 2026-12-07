@@ -237,7 +237,7 @@ jobs:
           STREAMERZ_VERSION: ${{ needs.version.outputs.tag || 'dev' }}
           STREAMERZ_VOICE_SHA256: ${{ steps.voice_linux.outputs.sha256 }}
           STREAMERZ_VOICE_SIZE: ${{ steps.voice_linux.outputs.size }}
-          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold -C link-arg=-Wl,-z,pack-relative-relocs"
       - if: needs.version.outputs.reuse == ''
         name: Run the scenarios on the Linux binary
         run: target/release/Streamerz --scenario tests/scenarios
@@ -321,7 +321,7 @@ jobs:
       - if: steps.rust.outputs.cache-hit != 'true'
         run: cargo build --release --locked
         env:
-          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold -C link-arg=-Wl,-z,pack-relative-relocs"
       - if: steps.rust.outputs.cache-hit != 'true'
         name: Prune transient build artifacts before caching
         run: find target -type f -name "*.d" -delete 2>/dev/null || true

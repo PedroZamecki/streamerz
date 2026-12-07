@@ -8,3 +8,8 @@ ftest = "test --bin Streamerz"
 # Put the C runtime inside Streamerz.exe, so it runs without the Visual C++ redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]
+
+# Packed relative relocations (glibc 2.36+; the build needs 2.39 already): the 2.3 MB relocation table
+# the loader reads at every start shrinks to a few KB. CI sets the same in its RUSTFLAGS (build.yml).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-z,pack-relative-relocs"]
