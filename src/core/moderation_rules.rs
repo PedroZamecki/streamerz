@@ -361,6 +361,14 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
             if !options.is_empty() {
                 field["widget"]["options"] = json!(options.iter().map(|key| tr(key)).collect::<Vec<_>>());
             }
+            // How long only matters to a timeout.
+            if *key == "duration" {
+                let action = FIELDS
+                    .iter()
+                    .position(|(key, _, _)| *key == "action")
+                    .unwrap_or_default();
+                field["showIf"] = json!({"field": action, "equals": TIMEOUT});
+            }
             field
         })
         .collect();
@@ -715,6 +723,19 @@ mod tests {
             remember(&mut state, n.to_string(), t0);
         }
         assert!(state.acted.len() <= REMEMBERED);
+    }
+
+    #[test]
+    fn the_rule_form_asks_how_long_only_for_a_timeout() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let form = external_form(&engine, "moderation_rule:").unwrap().unwrap();
+            let fields = form["fields"].as_array().unwrap();
+            let action = fields.iter().position(|field| field["key"] == "action").unwrap();
+            let duration = fields.iter().find(|field| field["key"] == "duration").unwrap();
+            assert_eq!(duration["showIf"], json!({"field": action, "equals": TIMEOUT}));
+        });
     }
 
     #[test]
