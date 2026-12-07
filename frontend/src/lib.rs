@@ -8,6 +8,7 @@ mod dev;
 mod diag;
 pub mod error;
 mod i18n;
+mod sidebar;
 mod theme;
 
 // Presentation process. It exchanges data with the core through inherited pipes only.
@@ -252,7 +253,7 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                                 return;
                             }
                             let relevant = topics.is_none_or(|topics| topics.iter().any(|topic| topic == "config" || (topic == "chat" && view.selected == "Chat") || (topic == "log" && view.selected == "Log") || (topic == "images" && view.selected == "Accounts") || (topic == "theme" && view.selected == "Settings")));
-                            if relevant { view.request_read(); }
+                            if relevant { view.page_changed(cx); }
                         });
                     } else {
                         if value["status"] == "error" && value["id"].as_str().is_some_and(|id| id.starts_with("page:")) {

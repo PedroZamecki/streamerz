@@ -106,11 +106,23 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
     let domain = request["domain"].as_str().unwrap_or_default();
     // An assistant's read (`peek`, from MCP) only looks: the window's tab, the viewer polling and what a
     // page starts when it opens stay as the window left them.
-    if request["peek"] == true {
-        return read_model(engine, domain, request);
+    // The window's look ahead (`ahead`) builds the same page but starts nothing yet.
+    if request["peek"] != true && request["ahead"] != true {
+        open_page(engine, domain);
     }
-    if note_page(domain) && domain == "rewards" {
-        super::rewards::opened(engine);
+    read_model(engine, domain, request)
+}
+
+/// What opening a page starts: viewer counts, a reload of the platforms' rewards or stream, the sound
+/// watcher and the tab the next window opens on. After a look ahead (a press that may not become a
+/// click) the window sends this once the page is chosen.
+pub fn open_page(engine: &Rc<Engine>, domain: &str) {
+    if note_page(domain) {
+        match domain {
+            "rewards" => super::rewards::opened(engine),
+            "stream" => super::stream::refresh_if_due(engine),
+            _ => {}
+        }
     }
     super::sounds::opened(domain);
     // Remembered for the next window, quietly: a "config" change here would make this page read again.
@@ -122,7 +134,6 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
             }
         });
     }
-    read_model(engine, domain, request)
 }
 
 /// The model a request asks for, with no page-open effects.
@@ -170,6 +181,9 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
         // A peek (an assistant's read) starts no profile lookup and writes no file.
         return super::accounts::read_with(engine, domain, request["peek"] == true);
     }
+    if super::stream::supports(domain) {
+        return super::stream::read(engine, request["ahead"] != true);
+    }
     read(engine, domain)
 }
 
@@ -184,7 +198,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         return super::polls::read(engine);
     }
     if super::stream::supports(domain) {
-        return super::stream::read(engine);
+        return super::stream::read(engine, true);
     }
     if super::chat::supports(domain) {
         return super::chat::read(engine, &serde_json::json!({}));
@@ -578,6 +592,26 @@ mod tests {
             let _ = read_request(&engine, &json!({"domain": "community"})).unwrap();
             assert_eq!(engine.config().window.tab, "Community");
             assert!(!crate::host::viewers_visible());
+        });
+    }
+
+    // A press on a page in the navigation reads it ahead; once read ahead, Chat looked opened (its
+    // viewer polling went on, the next window's tab moved) before the click, and the page on screen was
+    // read again for nothing.
+    #[test]
+    fn a_page_read_ahead_opens_only_when_chosen() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let _ = read_request(&engine, &json!({"domain": "community"})).unwrap();
+            let model = read_request(&engine, &json!({"domain": "chat", "ahead": true})).unwrap();
+            assert_eq!(model["domain"], "chat");
+            assert_eq!(engine.config().window.tab, "Community");
+            assert!(!crate::host::viewers_visible());
+
+            open_page(&engine, "chat");
+            assert_eq!(engine.config().window.tab, "Chat");
+            assert!(crate::host::viewers_visible());
         });
     }
 }

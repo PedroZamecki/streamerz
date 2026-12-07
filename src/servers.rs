@@ -915,6 +915,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
         },
+        "StreamerzPageOpened" => {
+            crate::core::view::open_page(e, get("domain"));
+            ok(&id, json!({}))
+        }
         "StreamerzCoreRead" => match crate::core::read::read(e, get("domain")) {
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
