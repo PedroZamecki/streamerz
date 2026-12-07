@@ -692,6 +692,10 @@ const ACTION_FIELDS: &[F] = &[
     ("alwaysRun", "dialogs.action.always_run", W::Bool),
     ("excludeFromHistory", "dialogs.action.exclude_from_history", W::Bool),
     ("excludeFromPending", "dialogs.action.exclude_from_pending", W::Bool),
+    ("chatQuickGlobal", "chat.quick_global", W::Bool),
+    ("chatQuickUser", "chat.quick_user", W::Bool),
+    ("chatQuickMessage", "chat.quick_message", W::Bool),
+    ("chatQuickEvent", "chat.quick_event", W::Bool),
 ];
 const NAME_FIELDS: &[F] = &[("name", "dialogs.name", W::Text)];
 const IMPORT_FIELDS: &[F] = &[
@@ -724,6 +728,11 @@ const TEMPLATE_FIELDS: &[F] = &[
     ("scene", "automation.scene", W::Suggest("obs.scenes")),
     ("source", "automation.source", W::Suggest("obs.sources")),
     ("connectionId", "automation.recipe_obs", W::ObsConnection),
+];
+const SONG_UPDATE_FIELDS: &[F] = &[
+    ("replaceChanged", "automation.recipe_song_replace_steps", W::Bool),
+    ("activateNew", "automation.recipe_song_activate_new", W::Bool),
+    ("allowDowngrade", "automation.recipe_song_allow_older", W::Bool),
 ];
 
 fn template_by_name(name: &str) -> Result<&'static crate::templates::Template, String> {
@@ -764,6 +773,28 @@ pub(crate) fn add_template(
     template: &crate::templates::Template,
     options: Option<&Obj>,
 ) -> Result<Value, String> {
+    add_template_with(
+        engine,
+        template,
+        options,
+        crate::package::Options::from_request(options),
+        false,
+    )
+}
+
+/// [`add_template`], choosing what an update of Song requests may do; with `preview` only says
+/// what it would do (`plan`).
+pub(crate) fn add_template_with(
+    engine: &Rc<Engine>,
+    template: &crate::templates::Template,
+    options: Option<&Obj>,
+    update: crate::package::Options,
+    preview: bool,
+) -> Result<Value, String> {
+    if template.name == "Song requests (Spotify)" && preview {
+        let plan = crate::templates::songs::preview(&engine.config(), update)?;
+        return Ok(json!({"accepted": false, "plan": plan.to_value(), "notes": plan.lines()}));
+    }
     let mut made = (template.make)();
     let updating_songs =
         template.name == "Song requests (Spotify)" && crate::templates::songs::installed(&engine.config()).is_some();
@@ -844,9 +875,12 @@ pub(crate) fn add_template(
         }
     }
     if template.name == "Song requests (Spotify)" {
-        let mut result = Ok(String::new());
-        engine.change(|config| result = crate::templates::songs::install(config, made));
-        return Ok(json!({"accepted": true, "saved": format!("a:{}", result?)}));
+        let mut result = Err(String::new());
+        engine.change(|config| result = crate::templates::songs::install_with(config, made, update));
+        let (first, plan) = result?;
+        return Ok(
+            json!({"accepted": true, "saved": format!("a:{first}"), "plan": plan.to_value(), "notes": plan.lines()}),
+        );
     }
     let first = made.actions.first().map(|a| format!("a:{}", a.id)).unwrap_or_default();
     let timers = !made.timers.is_empty();
@@ -1107,7 +1141,11 @@ fn action_item(action: &Action) -> Obj {
         "enabled": action.enabled, "randomAction": action.random_action, "concurrent": action.concurrent,
         "alwaysRun": action.always_run, "excludeFromHistory": action.exclude_from_history,
         "excludeFromPending": action.exclude_from_pending});
-    value.as_object().cloned().unwrap_or_default()
+    let mut item = value.as_object().cloned().unwrap_or_default();
+    for key in super::chat::QUICK_SCOPES {
+        item.insert(key.into(), (action.rest.get(key) == Some(&Value::Bool(true))).into());
+    }
+    item
 }
 
 fn obj(value: Value) -> Obj {
@@ -1382,14 +1420,25 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             }
             if template.name == "Song requests (Spotify)" {
                 if let Some((group, version)) = crate::templates::songs::installed(&config) {
+                    let mut form = simple(
+                        &parts,
+                        template.title().into(),
+                        SONG_UPDATE_FIELDS,
+                        Obj::new(),
+                        template.description(),
+                    );
+                    form["songUpdate"] = true.into();
                     form["okLabel"] = tr("automation.recipe_song_update").into();
-                    form["notes"] = json!([trf(
+                    let mut notes = vec![trf(
                         "automation.recipe_song_update_note",
-                        &[("group", &group), ("version", &version)]
-                    )]);
-                    if let Some(fields) = form["fields"].as_array_mut() {
-                        fields.clear();
+                        &[("group", &group), ("version", &version)],
+                    )];
+                    // What the update does to each action, before anything changes.
+                    match crate::templates::songs::preview(&config, crate::package::Options::default()) {
+                        Ok(plan) => notes.extend(plan.lines()),
+                        Err(blocked) => notes = vec![blocked],
                     }
+                    form["notes"] = json!(notes);
                     return Ok(form);
                 }
             }
@@ -1615,6 +1664,7 @@ fn fields_of(engine: &Rc<Engine>, parts: &[String], form: &Value) -> Result<&'st
         "import" => IMPORT_FIELDS,
         "export" => EXPORT_FIELDS,
         "trigger_test" => TEST_FIELDS,
+        "template_add" if form["songUpdate"] == true => SONG_UPDATE_FIELDS,
         "template_add" => TEMPLATE_FIELDS,
         "trigger_add" | "trigger_edit" => automation_fields(engine, true, &item).unwrap_or(&[]),
         "sub_add" | "sub_edit" => automation_fields(engine, false, &item).unwrap_or(&[]),
@@ -1724,6 +1774,17 @@ fn save_form(engine: &Rc<Engine>, parts: &[String], item: Obj) -> Result<Value, 
                     ("excludeFromPending", &mut action.exclude_from_pending),
                 ] {
                     *field = value.get(key).and_then(Value::as_bool).unwrap_or(*field);
+                }
+                for key in super::chat::QUICK_SCOPES {
+                    match value.get(key).and_then(Value::as_bool) {
+                        Some(true) => {
+                            action.rest.insert(key.into(), true.into());
+                        }
+                        Some(false) => {
+                            action.rest.remove(key);
+                        }
+                        None => {}
+                    }
                 }
                 Ok(())
             })?;
@@ -1888,6 +1949,20 @@ pub(super) fn group_settings_form(config: &crate::Config, group: &str) -> Value 
     group_settings_form_with(config, group, &Obj::new())
 }
 
+fn chat_like_field(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "showLikes" => (tr("overlay.likes.show"), tr("overlay.likes.show_tip")),
+        "likeRows" => (tr("overlay.likes.rows"), tr("overlay.likes.rows_tip")),
+        "likeColumns" => (tr("overlay.likes.columns"), tr("overlay.likes.columns_tip")),
+        "likeSeconds" => (tr("overlay.likes.seconds"), tr("overlay.likes.seconds_tip")),
+        "likeAvatars" => (tr("overlay.likes.avatars"), ""),
+        "likeSummary" => (tr("overlay.likes.summary"), tr("overlay.likes.summary_tip")),
+        "likeReserveRows" => (tr("overlay.likes.reserve"), tr("overlay.likes.reserve_tip")),
+        "likeSummaryText" => (tr("overlay.likes.summary_text"), tr("overlay.likes.summary_text_tip")),
+        _ => return None,
+    })
+}
+
 /// The settings form with some values shown in place of the saved ones (an overlay's draft).
 pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over: &Obj) -> Value {
     let (meta, mut warnings) = crate::groups::inspect_meta(config, group);
@@ -1899,11 +1974,19 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
         "widget": {"kind": "multi"}, "holds": "text", "value": meta.description})];
     let defs = crate::groups::settings_defs(&meta);
     for def in &defs {
-        let label = if def.label.trim().is_empty() {
-            def.name.clone()
-        } else {
-            def.label.clone()
-        };
+        let like = (meta.template.id == "streamerz.example.chat")
+            .then(|| chat_like_field(&def.name))
+            .flatten();
+        let label = like.map_or_else(
+            || {
+                if def.label.trim().is_empty() {
+                    def.name.clone()
+                } else {
+                    def.label.clone()
+                }
+            },
+            |(label, _)| label.to_owned(),
+        );
         if let Some(raw) = stored.and_then(|obj| obj.get(&def.name)) {
             if !def.accepts(raw) {
                 warnings.push(trf(
@@ -2054,13 +2137,19 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
         };
         // The heading it starts and what its creator says about it (shown over the label).
         if !def.section.is_empty() {
-            field["section"] = def.section.clone().into();
+            field["section"] = if like.is_some() {
+                tr("overlay.likes.section")
+            } else {
+                &def.section
+            }
+            .into();
         }
-        if !def.description.is_empty() {
+        let description = like.map_or(def.description.as_str(), |(_, description)| description);
+        if !description.is_empty() {
             // A list also says how its rows are typed.
             field["tip"] = match field["tip"].as_str() {
-                Some(how) => format!("{}\n{how}", def.description).into(),
-                None => def.description.clone().into(),
+                Some(how) => format!("{description}\n{how}").into(),
+                None => description.into(),
             };
         }
         // Shown only while another field has a value: that field's place in the form, and the value
@@ -2813,6 +2902,45 @@ pub fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_chat_like_fields_use_catalog_labels_and_keep_custom_settings() {
+        let package = crate::examples::package("chat").unwrap();
+        let mut config = crate::Config::default();
+        let mut meta = package.meta;
+        meta.files.clear();
+        meta.template.pages.clear();
+        crate::groups::set_meta(&mut config, "Renamed Chat", meta).unwrap();
+        let form = group_settings_form(&config, "Renamed Chat");
+        for def in crate::groups::meta(&config, "Renamed Chat")
+            .variables
+            .into_iter()
+            .filter(|def| def.name == "showLikes" || def.name.starts_with("like"))
+        {
+            let (label, _) = chat_like_field(&def.name).expect("catalog label for each built-in like setting");
+            let field = form["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|field| field["key"] == def.name)
+                .unwrap();
+            assert_eq!(field["label"], label);
+        }
+        assert_eq!(
+            crate::overlays::settings(&config, "Renamed Chat")["likeSummaryDefault"],
+            tr("overlay.likes.summary_default")
+        );
+        crate::groups::set_values(
+            &mut config,
+            "Renamed Chat",
+            obj(json!({"likeSummaryText":"gostou da live!"})),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::overlays::settings(&config, "Renamed Chat")["likeSummaryText"],
+            "gostou da live!"
+        );
+    }
 
     #[test]
     fn group_filters_and_clear_group_forms_save_the_selected_id() {
@@ -4239,7 +4367,7 @@ mod tree_tests {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             let template = template_by_name("Song requests (Spotify)").unwrap();
             add_template(&engine, template, None).unwrap();
-            // Remove one action to simulate an older install gaining a new action on update.
+            // A forward update can add a missing operation without activating it.
             let removed_key =
                 engine.config().actions.actions.last().unwrap().rest["streamerzSongRequestOperation"].clone();
             engine.change(|c| {
@@ -4248,13 +4376,17 @@ mod tree_tests {
             });
             // Empty options (JSON/MCP) must succeed on update without failing platform validation.
             add_template(&engine, template, Some(&obj(json!({})))).unwrap();
-            // Even when form defaults pass enable=false and tiktok=true, newly added update items keep
-            // the template's own enabled state and platform sources (no TikTok bit 4_194_304).
+            assert!(!engine
+                .config()
+                .actions
+                .actions
+                .iter()
+                .any(|a| a.rest.get("streamerzSongRequestOperation") == Some(&removed_key)));
             engine.change(|c| {
-                c.actions
-                    .actions
-                    .retain(|a| a.rest.get("streamerzSongRequestOperation") != Some(&removed_key));
-                c.commands.pop();
+                let (group, _) = crate::templates::songs::installed(c).unwrap();
+                let mut meta = crate::groups::meta(c, &group);
+                meta.template.version = "1.5.0".into();
+                crate::groups::set_meta(c, &group, meta).unwrap();
             });
             add_template(
                 &engine,
@@ -4270,8 +4402,8 @@ mod tree_tests {
                 .find(|a| a.rest.get("streamerzSongRequestOperation") == Some(&removed_key))
                 .expect("restored action");
             assert!(
-                restored.enabled,
-                "update must not disable newly added song request actions"
+                !restored.enabled,
+                "update must leave newly added song request actions off"
             );
             assert!(
                 config

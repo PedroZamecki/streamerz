@@ -652,6 +652,10 @@ pub struct Template {
     /// defaults, never with the values they have now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
+    /// Each file as the template last put it here (its digest, `package::digest`): a file that no
+    /// longer matches was changed here, and an update keeps it. Never shared in a package.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub installed: std::collections::BTreeMap<String, String>,
 }
 
 /// A live control of an overlay: `{"name": "show", "label": "Show", "kind": "toggle", "default": true}`.
@@ -1008,6 +1012,13 @@ impl Meta {
         }
         if [&t.id, &t.version, &t.author, &t.link].iter().any(|s| s.len() > 300) {
             return Err("a template's id, version, author and link are short texts".into());
+        }
+        if t.installed.len() > self.files.len()
+            || t.installed
+                .iter()
+                .any(|(file, digest)| !valid_file_path(file) || digest.len() > 64)
+        {
+            return Err("the template's record of installed files is damaged".into());
         }
         Ok(())
     }

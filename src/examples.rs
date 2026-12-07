@@ -61,6 +61,15 @@ pub const ALL: &[Example] = &[
     example!("chat-aloud", "index.html"),
 ];
 
+/// The last bundled Chat pages shipped before package imports recorded file digests.
+pub(crate) fn prior_file_digest(id: &str, version: &str, file: &str) -> Option<&'static str> {
+    match (id, version, file) {
+        ("streamerz.example.chat", "2.1.0", "index.html") => Some("56521e7b87461c9d090caa11"),
+        ("streamerz.example.chat", "2.2.0", "index.html") => Some("c7ec6f5eeccae5cfe5ae1098"),
+        _ => None,
+    }
+}
+
 /// An example as a template, ready to describe or install.
 pub fn package(slug: &str) -> Result<Package, String> {
     let example = ALL

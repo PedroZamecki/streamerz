@@ -6,6 +6,7 @@ use super::{action, command, say, with, Made};
 use crate::edit::{new_sub, new_trigger};
 use crate::groups::{Def, Kind, Meta};
 use crate::model::Obj;
+use crate::package::{Options, Plan, Step, ORIGIN};
 use serde_json::{json, Value};
 
 pub const GROUP: &str = "Song requests";
@@ -391,88 +392,310 @@ pub(crate) fn installed(c: &crate::Config) -> Option<(String, String)> {
     legacy
 }
 
-/// Update the generated steps while retaining the existing action IDs and command configuration.
-/// Old installations identify their actions by their Spotify operation instead of a localized name.
-pub(crate) fn install(c: &mut crate::Config, mut made: Made) -> Result<String, String> {
+/// Add the template, or bring the one here up to this version (see [`install_with`]).
+#[cfg(test)]
+pub(crate) fn install(c: &mut crate::Config, made: Made) -> Result<String, String> {
+    install_with(c, made, Options::default()).map(|(first, _)| first)
+}
+
+/// What [`install`] would do here, changing nothing. Err: it would not run, and why.
+pub(crate) fn preview(c: &crate::Config, options: Options) -> Result<Plan, String> {
+    decide(c, &made(), options).map(|d| d.plan)
+}
+
+/// What becomes of one of the template's actions here.
+enum Fate {
+    /// Same version: left as it is.
+    Keep,
+    /// Nothing was changed here: the new steps replace the old.
+    Update,
+    /// Changed here: the steps stay, the generated one gets the new settings and missing replies.
+    Merge,
+    /// Missing here: added, turned off unless `activate_new`, on the platforms the others answer.
+    Add,
+}
+
+/// What installing `made` here will do, and to which actions.
+struct Decision {
+    plan: Plan,
+    /// The group and version here, unless it is new.
+    installed: Option<(String, String)>,
+    /// For each of the template's actions: the one here, and what becomes of it.
+    matches: Vec<(Option<String>, Fate)>,
+    /// Actions copied from the template's (they lose its marks).
+    copies: Vec<String>,
+}
+
+fn decide(c: &crate::Config, made: &Made, options: Options) -> Result<Decision, String> {
     let Some((group, version)) = installed(c) else {
-        let first = made.actions.first().map(|a| a.id.clone()).unwrap_or_default();
         if crate::groups::exists(c, GROUP) {
             return Err(crate::i18n::tr("automation.recipe_song_group_exists").into());
         }
-        made.add_to(c)?;
-        return Ok(first);
-    };
-    let (_, mut next) = made.groups.pop().expect("Song requests has a settings group");
-    let prev = crate::groups::meta(c, &group);
-    let mut matches = Vec::new();
-    for a in &made.actions {
-        let key = &a.rest[ITEM_KEY];
-        let mut same = c.actions.actions.iter().filter(|old| {
-            old.group == group
-                && (old.rest.get(ITEM_KEY).is_some_and(|op| op == key)
-                    || (version == "1.0.0"
-                        && old
-                            .sub_actions
-                            .first()
-                            .is_some_and(|sub| sub["type"] == 99802 && sub["operation"] == *key)
-                        && old.triggers.iter().any(|trigger| trigger["type"] == 401)))
+        return Ok(Decision {
+            plan: Plan {
+                state: "new".into(),
+                group: GROUP.into(),
+                version: VERSION.into(),
+                added: made.actions.iter().map(|a| a.name.clone()).collect(),
+                ..Plan::default()
+            },
+            installed: None,
+            matches: Vec::new(),
+            copies: Vec::new(),
         });
-        let found = same.next().map(|old| old.id.clone());
-        if same.next().is_some() {
-            return Err(crate::i18n::tr("automation.recipe_song_duplicates").into());
-        }
-        matches.push(found);
+    };
+    let step = crate::package::classify(&version, VERSION);
+    let mut plan = Plan {
+        state: step.name().into(),
+        group: group.clone(),
+        have: version.clone(),
+        version: VERSION.into(),
+        ..Plan::default()
+    };
+    if step == Step::Same && !options.replace_changed && !options.activate_new {
+        return Ok(Decision {
+            plan,
+            installed: Some((group, version)),
+            matches: Vec::new(),
+            copies: Vec::new(),
+        });
+    }
+    if step == Step::Downgrade && !options.allow_downgrade {
+        return Err(crate::i18n::trf(
+            "templates.plan.newer_here",
+            &[("group", &group), ("have", &version), ("version", VERSION)],
+        ));
     }
 
-    // Preserve extra settings and group metadata such as pages and permissions.
-    let mut merged = prev;
-    for def in next.variables {
-        if let Some(old) = merged.variables.iter_mut().find(|old| old.name == def.name) {
-            *old = def;
-        } else {
-            merged.variables.push(def);
+    // Each generated action here: the one marked with its operation (an install before the marks:
+    // the one whose song request step does it). A second one is a copy (Duplicate kept the mark).
+    let mut matches = Vec::new();
+    let mut copies = Vec::new();
+    for a in &made.actions {
+        let key = &a.rest[ITEM_KEY];
+        let same: Vec<&crate::model::Action> = c
+            .actions
+            .actions
+            .iter()
+            .filter(|old| {
+                old.group == group
+                    && (old.rest.get(ITEM_KEY).is_some_and(|op| op == key)
+                        || (!old.rest.contains_key(ITEM_KEY)
+                            && version == "1.0.0"
+                            && old
+                                .sub_actions
+                                .first()
+                                .is_some_and(|sub| sub["type"] == 99802 && sub["operation"] == *key)
+                            && old.triggers.iter().any(|trigger| trigger["type"] == 401)))
+            })
+            .collect();
+        // The template's own is the one it marked, else the first.
+        let own = same.iter().position(|old| old.rest.contains_key(ORIGIN)).unwrap_or(0);
+        for (i, old) in same.iter().enumerate() {
+            if i != own {
+                copies.push(old.id.clone());
+                plan.copies.push(old.name.clone());
+            }
+        }
+        let fate = match same.get(own) {
+            None => {
+                if options.activate_new {
+                    plan.added.push(a.name.clone());
+                } else {
+                    plan.added_off.push(a.name.clone());
+                }
+                Fate::Add
+            }
+            Some(_) if step == Step::Same && !options.replace_changed => Fate::Keep,
+            Some(old) => {
+                let untouched = old.rest.get(ORIGIN).and_then(Value::as_str)
+                    == Some(crate::package::action_fingerprint(old).as_str());
+                if untouched || options.replace_changed {
+                    plan.updated.push(old.name.clone());
+                    Fate::Update
+                } else {
+                    plan.merged.push(old.name.clone());
+                    Fate::Merge
+                }
+            }
+        };
+        matches.push((same.get(own).map(|old| old.id.clone()), fate));
+    }
+    Ok(Decision {
+        plan,
+        installed: Some((group, version)),
+        matches,
+        copies,
+    })
+}
+
+/// Add the template, or update the one here, found by its id or (older installs) by its settings,
+/// whatever it is named now. Each action is known by its Spotify operation (`ITEM_KEY`), never by
+/// its name. An older version here gets the new steps where nothing was changed, and only the new
+/// settings where something was (translated replies, extra sub-actions, aliases, who can use it and
+/// whether it is on stay). The same version changes nothing unless an override was requested.
+/// A newer version here is left alone unless `allow_downgrade`. Gives the first action and the plan.
+pub(crate) fn install_with(c: &mut crate::Config, mut made: Made, options: Options) -> Result<(String, Plan), String> {
+    let Decision {
+        plan,
+        installed: here,
+        matches,
+        copies,
+    } = decide(c, &made, options)?;
+    let Some((group, version)) = here else {
+        let first = made.actions.first().map(|a| a.id.clone()).unwrap_or_default();
+        made.add_to(c)?;
+        for a in c.actions.actions.iter_mut().filter(|a| a.group == GROUP) {
+            let origin = crate::package::action_fingerprint(a);
+            a.rest.insert(ORIGIN.into(), origin.into());
+        }
+        return Ok((first, plan));
+    };
+    let step = crate::package::classify(&version, VERSION);
+    if matches.is_empty() {
+        let first = c
+            .actions
+            .actions
+            .iter()
+            .find(|a| a.group == group && a.rest.contains_key(ITEM_KEY))
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
+        return Ok((first, plan));
+    }
+    let (_, mut next) = made.groups.pop().expect("Song requests has a settings group");
+
+    if step != Step::Same {
+        // Preserve extra settings and group metadata such as pages and permissions.
+        let mut merged = crate::groups::meta(c, &group);
+        for def in next.variables {
+            if let Some(old) = merged.variables.iter_mut().find(|old| old.name == def.name) {
+                *old = def;
+            } else {
+                merged.variables.push(def);
+            }
+        }
+        merged.template.id = std::mem::take(&mut next.template.id);
+        merged.template.version = std::mem::take(&mut next.template.version);
+        if merged.template.author.is_empty() {
+            merged.template.author = next.template.author;
+        }
+        for require in next.template.requires {
+            if !merged.template.requires.contains(&require) {
+                merged.template.requires.push(require);
+            }
+        }
+        // These are the existing file descriptors, which avoid touching any overlay files on disk.
+        let use_new_default = version == "1.0.0"
+            && c.action_group_variables
+                .get(&group)
+                .is_some_and(|values| values["msgAdded"] == ADDED_REPLY_V1);
+        crate::groups::set_meta(c, &group, merged)?;
+        if use_new_default {
+            if let Some(values) = c.action_group_variables.get_mut(&group).and_then(Value::as_object_mut) {
+                values.remove("msgAdded");
+            }
         }
     }
-    merged.template.id = std::mem::take(&mut next.template.id);
-    merged.template.version = std::mem::take(&mut next.template.version);
-    if merged.template.author.is_empty() {
-        merged.template.author = next.template.author;
+    for a in c.actions.actions.iter_mut().filter(|a| copies.contains(&a.id)) {
+        a.rest.remove(ITEM_KEY);
+        a.rest.remove(ORIGIN);
     }
-    for require in next.template.requires {
-        if !merged.template.requires.contains(&require) {
-            merged.template.requires.push(require);
-        }
-    }
-    // These are the existing file descriptors, which avoid touching any overlay files on disk.
-    let use_new_default = version == "1.0.0"
-        && c.action_group_variables
-            .get(&group)
-            .is_some_and(|values| values["msgAdded"] == ADDED_REPLY_V1);
-    crate::groups::set_meta(c, &group, merged)?;
-    if use_new_default {
-        if let Some(values) = c.action_group_variables.get_mut(&group).and_then(Value::as_object_mut) {
-            values.remove("msgAdded");
-        }
-    }
+    let scope = inherited_scope(c, &group);
     let mut first = String::new();
-    for ((mut action, mut command), matched) in made.actions.into_iter().zip(made.commands).zip(matches) {
-        if let Some(existing) = matched.and_then(|id| c.actions.actions.iter_mut().find(|a| a.id == id)) {
-            existing.rest.insert(ITEM_KEY.into(), action.rest[ITEM_KEY].clone());
-            existing.sub_actions = action.sub_actions;
-            if first.is_empty() {
-                first.clone_from(&existing.id);
+    for ((mut action, mut command), (matched, fate)) in made.actions.into_iter().zip(made.commands).zip(matches) {
+        let existing = matched.and_then(|id| c.actions.actions.iter_mut().find(|a| a.id == id));
+        match (existing, fate) {
+            (Some(existing), fate) => {
+                existing.rest.insert(ITEM_KEY.into(), action.rest[ITEM_KEY].clone());
+                match fate {
+                    Fate::Update => {
+                        existing.sub_actions = action.sub_actions;
+                        let origin = crate::package::action_fingerprint(existing);
+                        existing.rest.insert(ORIGIN.into(), origin.into());
+                    }
+                    Fate::Merge => merge_steps(&mut existing.sub_actions, &action.sub_actions),
+                    Fate::Keep | Fate::Add => {}
+                }
+                if first.is_empty() {
+                    first.clone_from(&existing.id);
+                }
             }
-        } else {
-            action.group.clone_from(&group);
-            command.insert("group".into(), group.clone().into());
-            if first.is_empty() {
-                first.clone_from(&action.id);
+            (None, _) => {
+                action.group.clone_from(&group);
+                action.enabled = options.activate_new;
+                command.insert("group".into(), group.clone().into());
+                command.insert("enabled".into(), options.activate_new.into());
+                if let Some(scope) = scope {
+                    command.insert("sources".into(), scope.into());
+                }
+                let origin = crate::package::action_fingerprint(&action);
+                action.rest.insert(ORIGIN.into(), origin.into());
+                if first.is_empty() {
+                    first.clone_from(&action.id);
+                }
+                c.actions.actions.push(action);
+                c.commands.push(command);
             }
-            c.actions.actions.push(action);
-            c.commands.push(command);
         }
     }
-    Ok(first)
+    Ok((first, plan))
+}
+
+/// The platforms the group's commands answer on (what the template offers, on no more platforms
+/// than those here), so a command put back never answers where the others were turned off.
+fn inherited_scope(c: &crate::Config, group: &str) -> Option<u64> {
+    let offered: u64 = 1 | 1024 | 2_097_152;
+    let here = c
+        .commands
+        .iter()
+        .filter(|x| x.get("group").and_then(Value::as_str) == Some(group))
+        .filter_map(|x| x.get("sources").and_then(Value::as_u64))
+        .reduce(|a, b| a | b)?;
+    Some(offered & here)
+}
+
+/// A placeholder of the group's settings (`%group.msgAdded%`), which the template owns: anything
+/// else in a field (a reply typed in, translated) was set here.
+fn generated(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.starts_with("%group.") && s.ends_with('%') && s.matches('%').count() == 2)
+}
+
+/// Bring changed steps up to date without losing what was changed: the song request step gets the
+/// fields it lacks and the new settings in place of the old ones, a field typed in stays, and the
+/// replies are added when none of the steps says `%spotifyReply%`. Nothing is removed or reordered.
+fn merge_steps(old: &mut Vec<crate::model::Obj>, new: &[crate::model::Obj]) {
+    let Some(want) = new.first() else { return };
+    if let Some(item) = old
+        .iter_mut()
+        .find(|s| s["type"] == 99802 && s.get("operation") == want.get("operation"))
+    {
+        for (key, value) in want {
+            if ["id", "parentId", "index"].contains(&key.as_str()) {
+                continue;
+            }
+            match item.get(key) {
+                None => {
+                    item.insert(key.clone(), value.clone());
+                }
+                Some(here) if generated(here) && generated(value) && here != value => {
+                    item.insert(key.clone(), value.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut replies = false;
+    crate::edit::walk(old, &mut |o| {
+        replies |= o
+            .values()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("%spotifyReply%")));
+    });
+    if !replies {
+        old.extend(new.iter().skip(1).cloned());
+        crate::edit::renumber(old);
+    }
 }
 
 fn with_reply_done(mut fields: Value, done: &str) -> Value {
@@ -508,7 +731,7 @@ mod tests {
         }
         let first_id = config.actions.actions[0].id.clone();
         config.actions.actions[0].name = "My request action".into();
-        config.actions.actions[0].sub_actions[0].insert("reply".into(), "old steps".into());
+        config.actions.actions[0].sub_actions[0].insert("reply".into(), "%group.msgOld%".into());
         config.commands[0].insert("command".into(), "!pedido".into());
         config.action_group_variables[GROUP]["msgAdded"] = json!("Pedido aprovado. Toca em %spotifyTimeToPlay%.");
         assert!(crate::groups::rename(&mut config, GROUP, "My requests"));
@@ -539,6 +762,202 @@ mod tests {
         config.action_group_variables[GROUP]["msgAdded"] = json!(ADDED_REPLY_V1);
         install(&mut config, made()).unwrap();
         assert_eq!(crate::groups::values(&config, GROUP)["msgAdded"], REPLIES[0].2);
+    }
+
+    /// The installed group made to look like an older version.
+    fn older(config: &mut crate::Config) {
+        let mut meta = crate::groups::meta(config, GROUP);
+        meta.template.version = "1.5.0".into();
+        crate::groups::set_meta(config, GROUP, meta).unwrap();
+    }
+
+    fn request(config: &crate::Config) -> &crate::model::Action {
+        config
+            .actions
+            .actions
+            .iter()
+            .find(|a| a.rest[ITEM_KEY] == "request")
+            .unwrap()
+    }
+
+    #[test]
+    fn the_same_version_keeps_custom_steps_and_a_reply_typed_in() {
+        let mut config = installed();
+        let a = config
+            .actions
+            .actions
+            .iter_mut()
+            .find(|a| a.rest[ITEM_KEY] == "request")
+            .unwrap();
+        a.sub_actions[0].insert("reply".into(), "Pedido aprovado, @%user%!".into());
+        a.sub_actions.push(new_sub(1));
+        let before = request(&config).clone();
+        let plan = preview(&config, Options::default()).unwrap();
+        assert_eq!(plan.state, "same");
+        assert!(plan.updated.is_empty() && plan.merged.is_empty() && plan.added_off.is_empty());
+        install(&mut config, made()).unwrap();
+        assert_eq!(request(&config), &before);
+    }
+
+    /// Installed the way the Templates page does it: each action marked as the template made it.
+    fn installed_marked() -> crate::Config {
+        let mut c = crate::Config::default();
+        install(&mut c, made()).unwrap();
+        c
+    }
+
+    #[test]
+    fn an_older_version_updates_untouched_actions_and_merges_changed_ones() {
+        let mut config = installed_marked();
+        older(&mut config);
+        // Changed here: the request has a reply typed in, an old setting and a step of its own.
+        let a = config
+            .actions
+            .actions
+            .iter_mut()
+            .find(|a| a.rest[ITEM_KEY] == "request")
+            .unwrap();
+        a.sub_actions[0].insert("reply".into(), "Pedido aprovado, @%user%!".into());
+        a.sub_actions[0].insert("who".into(), "%group.oldWho%".into());
+        a.sub_actions[0].remove("blockedSongs");
+        a.sub_actions.push(new_sub(1));
+        let custom = a.sub_actions.len();
+        // Untouched but turned off and translated: the current song.
+        let now = config
+            .actions
+            .actions
+            .iter_mut()
+            .find(|a| a.rest[ITEM_KEY] == "current")
+            .unwrap();
+        now.enabled = false;
+        now.name = "Musica atual".into();
+        now.sub_actions[0].insert("operation".into(), "current".into());
+        let plan = preview(&config, Options::default()).unwrap();
+        assert_eq!(plan.state, "update");
+        assert_eq!(plan.merged, ["Song requests: request"]);
+        assert!(plan.updated.contains(&"Musica atual".to_owned()));
+        install(&mut config, made()).unwrap();
+        let a = request(&config);
+        assert_eq!(a.sub_actions.len(), custom, "nothing is removed or added twice");
+        assert_eq!(a.sub_actions[0]["reply"], "Pedido aprovado, @%user%!");
+        assert_eq!(a.sub_actions[0]["who"], "%group.who%", "the new setting is wired in");
+        assert_eq!(a.sub_actions[0]["blockedSongs"], "%group.blockedSongs%");
+        assert_eq!(a.sub_actions[custom - 1]["type"], 1);
+        let now = config
+            .actions
+            .actions
+            .iter()
+            .find(|a| a.rest[ITEM_KEY] == "current")
+            .unwrap();
+        assert_eq!((now.name.as_str(), now.enabled), ("Musica atual", false));
+        assert_eq!(crate::groups::meta(&config, GROUP).template.version, VERSION);
+    }
+
+    #[test]
+    fn a_missing_command_comes_back_off_on_the_platforms_the_others_use() {
+        let mut config = installed();
+        // Twitch only, the skip command turned off, and the queue command deleted.
+        for c in &mut config.commands {
+            c.insert("sources".into(), 1.into());
+        }
+        let skip = config
+            .actions
+            .actions
+            .iter()
+            .find(|a| a.rest[ITEM_KEY] == "skip")
+            .unwrap();
+        let skip_command = skip.triggers[0]["commandId"].as_str().unwrap().to_owned();
+        let skip_cmd = config
+            .commands
+            .iter_mut()
+            .find(|c| c["id"] == skip_command.as_str())
+            .unwrap();
+        skip_cmd.insert("enabled".into(), false.into());
+        let queue = config
+            .actions
+            .actions
+            .iter()
+            .position(|a| a.rest[ITEM_KEY] == "queue")
+            .unwrap();
+        let queue_command = config.actions.actions[queue].triggers[0]["commandId"].clone();
+        config.actions.actions.remove(queue);
+        config.commands.retain(|c| c["id"] != queue_command);
+        assert!(preview(&config, Options::default()).unwrap().added_off.is_empty());
+        install(&mut config, made()).unwrap();
+        assert!(!config.actions.actions.iter().any(|a| a.rest[ITEM_KEY] == "queue"));
+        older(&mut config);
+        let plan = preview(&config, Options::default()).unwrap();
+        assert_eq!(plan.added_off, ["Song requests: queue"]);
+        install(&mut config, made()).unwrap();
+        let back = config
+            .actions
+            .actions
+            .iter()
+            .find(|a| a.rest[ITEM_KEY] == "queue")
+            .unwrap();
+        assert!(!back.enabled);
+        let id = back.triggers[0]["commandId"].as_str().unwrap();
+        let command = config.commands.iter().find(|c| c["id"] == id).unwrap();
+        assert_eq!(
+            (command["enabled"].clone(), command["sources"].clone()),
+            (json!(false), json!(1))
+        );
+        let skip_cmd = config
+            .commands
+            .iter()
+            .find(|c| c["id"] == skip_command.as_str())
+            .unwrap();
+        assert_eq!(skip_cmd["enabled"], false, "a command turned off stays off");
+        assert_eq!(config.commands.len(), made().commands.len());
+    }
+
+    #[test]
+    fn a_newer_version_here_is_left_alone_unless_allowed() {
+        let mut config = installed();
+        let mut meta = crate::groups::meta(&config, GROUP);
+        meta.template.version = "9.0.0".into();
+        crate::groups::set_meta(&mut config, GROUP, meta).unwrap();
+        let before = config.actions.actions.clone();
+        assert!(preview(&config, Options::default()).unwrap_err().contains("9.0.0"));
+        assert!(install(&mut config, made()).is_err());
+        assert_eq!(config.actions.actions, before);
+        let back = Options {
+            allow_downgrade: true,
+            ..Default::default()
+        };
+        install_with(&mut config, made(), back).unwrap();
+        assert_eq!(crate::groups::meta(&config, GROUP).template.version, VERSION);
+    }
+
+    #[test]
+    fn a_duplicate_never_stands_for_the_templates_action() {
+        let mut config = installed();
+        let copy = crate::edit::duplicate_action(request(&config), "My request");
+        assert!(!copy.rest.contains_key(ITEM_KEY) && !copy.rest.contains_key(ORIGIN));
+        // A copy made before Duplicate dropped the marks.
+        let mut old_copy = request(&config).clone();
+        old_copy.id = crate::engine::uuid();
+        old_copy.name = "Old copy".into();
+        old_copy.rest.remove(ORIGIN);
+        old_copy.sub_actions.push(new_sub(1));
+        config.actions.actions.push(copy);
+        config.actions.actions.push(old_copy.clone());
+        older(&mut config);
+        let plan = preview(&config, Options::default()).unwrap();
+        assert_eq!(plan.copies, ["Old copy"]);
+        install(&mut config, made()).unwrap();
+        let kept = config.actions.actions.iter().find(|a| a.id == old_copy.id).unwrap();
+        assert_eq!(kept.sub_actions, old_copy.sub_actions, "a copy is left as it is");
+        assert!(!kept.rest.contains_key(ITEM_KEY));
+        assert_eq!(
+            config
+                .actions
+                .actions
+                .iter()
+                .filter(|a| a.rest.get(ITEM_KEY) == Some(&json!("request")))
+                .count(),
+            1
+        );
     }
 
     /// What the chat saw after these messages: (platform, user, role, text).

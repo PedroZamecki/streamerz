@@ -70,6 +70,7 @@ pub fn pack(c: &Config, group: &str, values: bool) -> Result<Vec<u8>, String> {
         return Err(crate::i18n::tr("cloud.pack_export_unavailable").into());
     }
     meta.store.clear();
+    meta.template.installed.clear();
     let mut files = Vec::new();
     for f in &mut meta.files {
         let bytes = groups::read_file(c, group, &f.name).ok_or_else(|| format!("cannot read {}", f.name))?;
@@ -128,6 +129,7 @@ pub fn unpacked(entries: &[(String, Vec<u8>)]) -> Result<Package, String> {
     let mut meta: Meta =
         serde_json::from_value(about["meta"].clone()).map_err(|e| format!("its template.json is damaged ({e})"))?;
     meta.store.clear();
+    meta.template.installed.clear();
     let mut size = 0u64;
     let mut seen_files = std::collections::HashSet::with_capacity(meta.files.len());
     for f in &mut meta.files {
@@ -197,17 +199,24 @@ pub fn target(c: &Config, p: &Package) -> String {
 /// assistant): its name and author, what is inside, what its pages may do, what it needs, the
 /// programs it would run, and whether it is new here, an update, or replaces a group of the same name.
 pub fn describe(c: &Config, p: &Package) -> Value {
+    describe_with(c, p, Options::default())
+}
+
+/// [`describe`], with what importing it with `options` would do (`plan`).
+pub fn describe_with(c: &Config, p: &Package, options: Options) -> Value {
     let count = |k: &str| p.export["data"][k].as_array().map_or(0, Vec::len);
     let t = &p.meta.template;
     let target = target(c, p);
     let state = match installed(c, p) {
         Some(group) => {
             let have = groups::meta(c, &group).template.version;
-            json!({"state": if have == t.version { "same" } else { "update" }, "group": group, "version": have})
+            json!({"state": classify(&have, &t.version).name(), "group": group, "version": have})
         }
         None if groups::exists(c, &p.name) => json!({"state": "replaces", "group": p.name}),
         None => json!({"state": "new", "group": p.name}),
     };
+    let (plan, lines) = prepare(c, p, &target, false, options)
+        .map_or((Value::Null, Vec::new()), |(_, plan)| (plan.to_value(), plan.lines()));
     let granted = groups::meta(c, &target).permissions;
     let permissions: Vec<Value> = crate::overlays::PERMISSIONS
         .iter()
@@ -225,6 +234,8 @@ pub fn describe(c: &Config, p: &Package) -> Value {
         "permissions": permissions, "requires": t.requires,
         "programs": crate::edit::programs(&p.export),
         "installed": state,
+        "plan": plan,
+        "planLines": lines,
     })
 }
 
@@ -253,9 +264,20 @@ fn renamed(mut export: Obj, from: &str, to: &str) -> Obj {
 /// Bring a package in: into the group it updates (kept under the name it has here) or a group of
 /// its own name. The values set here stay; new settings start at their defaults. Gives the group
 /// and the names of the sub-action types that won't run here.
+#[cfg(test)]
 pub fn install(c: &mut Config, p: &Package) -> Result<(String, Vec<&'static str>), String> {
+    install_with(c, p, Options::default())
+}
+
+/// [`install`], choosing what an update may do.
+pub fn install_with(c: &mut Config, p: &Package, options: Options) -> Result<(String, Vec<&'static str>), String> {
     let target = target(c, p);
-    install_as(c, p, &target)
+    install_to(c, p, &target, false, options)
+}
+
+/// What installing `p` with `options` would do, changing nothing.
+pub fn plan(c: &Config, p: &Package, options: Options) -> Result<Plan, String> {
+    prepare(c, p, &target(c, p), false, options).map(|(_, plan)| plan)
 }
 
 /// Name an independent copy without claiming the original template's update ID.
@@ -268,7 +290,7 @@ pub fn copy_name(c: &Config, p: &Package) -> Result<String, String> {
 
 pub fn install_copy(c: &mut Config, p: &Package) -> Result<(String, Vec<&'static str>), String> {
     let group = copy_name(c, p)?;
-    install_to(c, p, &group, true)
+    install_to(c, p, &group, true, Options::default())
 }
 
 /// Give incoming items fresh IDs and names whenever they collide with items belonging to another
@@ -437,19 +459,71 @@ fn isolate_conflicts(c: &Config, export: &mut Obj, group: &str) {
 
 /// Bring a package in under this group name, whatever it is called in the file.
 pub fn install_as(c: &mut Config, p: &Package, group: &str) -> Result<(String, Vec<&'static str>), String> {
-    install_to(c, p, group, false)
+    install_to(c, p, group, false, Options::default())
 }
 
-fn install_to(c: &mut Config, p: &Package, group: &str, copy: bool) -> Result<(String, Vec<&'static str>), String> {
+fn install_to(
+    c: &mut Config,
+    p: &Package,
+    group: &str,
+    copy: bool,
+    options: Options,
+) -> Result<(String, Vec<&'static str>), String> {
+    let (export, plan) = prepare(c, p, group, copy, options)?;
+    if !plan.blocked.is_empty() {
+        return Err(plan.blocked);
+    }
+    let group = plan.group.as_str();
+    let unsupported = crate::edit::import(c, &export)?;
+    record_origins(c, group, &export);
+    // What comes with actions, commands or timers is a group of actions, connected to its overlay.
+    let count = |k: &str| p.export["data"][k].as_array().map_or(0, Vec::len);
+    if count("actions") + count("commands") + count("timers") > 0 && !groups::listed(c, group) {
+        c.actions.groups.push(group.into());
+    }
+    Ok((group.to_owned(), unsupported))
+}
+
+/// The export to import into `group` and what it will do there, changing nothing. An update of the
+/// same template keeps what was changed here (items, files, values), adds what is new turned off,
+/// and is blocked when it would go back to an older version unless `options` allow it.
+fn prepare(c: &Config, p: &Package, group: &str, copy: bool, options: Options) -> Result<(Obj, Plan), String> {
     let group = group.trim();
     if group.is_empty() {
         return Err("the group name cannot be empty".into());
     }
     let mut export = renamed(p.export.clone(), &p.name, group);
     let previous = groups::meta(c, group);
+    let upgrade = !copy && !p.meta.template.id.is_empty() && previous.template.id == p.meta.template.id;
+    let state = if copy {
+        "copy"
+    } else if upgrade {
+        classify(&previous.template.version, &p.meta.template.version).name()
+    } else if groups::exists(c, group) {
+        "replaces"
+    } else {
+        "new"
+    };
+    let mut plan = Plan {
+        state: state.into(),
+        group: group.into(),
+        have: if upgrade {
+            previous.template.version.clone()
+        } else {
+            String::new()
+        },
+        version: p.meta.template.version.clone(),
+        ..Plan::default()
+    };
+    if state == "downgrade" && !options.allow_downgrade {
+        plan.blocked = crate::i18n::trf(
+            "templates.plan.newer_here",
+            &[("group", group), ("have", &plan.have), ("version", &plan.version)],
+        );
+    }
     if copy {
         export["streamerz"]["groups"][group]["template"]["id"] = crate::engine::uuid().into();
-    } else if !p.meta.template.id.is_empty() && previous.template.id == p.meta.template.id {
+    } else if upgrade {
         // Import metadata will supply defaults. An exported value must never take the place of a
         // compatible value already here, including a translated reply.
         let stored = c.action_group_variables.get(group).and_then(Value::as_object);
@@ -483,13 +557,428 @@ fn install_to(c: &mut Config, p: &Package, group: &str, copy: bool) -> Result<(S
         }
     }
     isolate_conflicts(c, &mut export, group);
-    let unsupported = crate::edit::import(c, &export)?;
-    // What comes with actions, commands or timers is a group of actions, connected to its overlay.
-    let count = |k: &str| p.export["data"][k].as_array().map_or(0, Vec::len);
-    if count("actions") + count("commands") + count("timers") > 0 && !groups::listed(c, group) {
-        c.actions.groups.push(group.into());
+    if upgrade {
+        reconcile_items(c, &mut export, group, options, &mut plan);
     }
-    Ok((group.to_owned(), unsupported))
+    reconcile_files(c, &mut export, group, upgrade.then_some(&previous), options, &mut plan);
+    Ok((export, plan))
+}
+
+/// What an update may do besides the safe default (keep what was changed here, add new items turned
+/// off, never go back to an older version).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Install an older version over a newer one.
+    pub allow_downgrade: bool,
+    /// Put the template's own version over items and files changed here.
+    pub replace_changed: bool,
+    /// Leave what the update adds turned on, as the template has it.
+    pub activate_new: bool,
+}
+
+impl Options {
+    /// From a request or a form: `allowDowngrade`, `replaceChanged`, `activateNew`.
+    pub fn from_request(v: Option<&Obj>) -> Self {
+        let on = |k: &str| v.and_then(|v| v.get(k)).and_then(Value::as_bool) == Some(true);
+        Self {
+            allow_downgrade: on("allowDowngrade"),
+            replace_changed: on("replaceChanged"),
+            activate_new: on("activateNew"),
+        }
+    }
+}
+
+/// How the version offered compares with the one here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Same,
+    Update,
+    Downgrade,
+}
+
+impl Step {
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::Same => "same",
+            Step::Update => "update",
+            Step::Downgrade => "downgrade",
+        }
+    }
+}
+
+/// Compare numeric version parts, then prerelease identifiers. Build metadata has no effect.
+pub fn classify(have: &str, offered: &str) -> Step {
+    use std::cmp::Ordering;
+    fn version(text: &str) -> (&str, Option<&str>) {
+        let text = text.trim().trim_start_matches(['v', 'V']);
+        let text = text.split_once('+').map_or(text, |(version, _)| version);
+        text.split_once('-')
+            .map_or((text, None), |(main, pre)| (main, Some(pre)))
+    }
+    fn identifier(a: &str, b: &str) -> Ordering {
+        match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(a), Ok(b)) => a.cmp(&b),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            _ => a.cmp(b),
+        }
+    }
+    let ((a, pre_a), (b, pre_b)) = (version(have), version(offered));
+    let (a, b): (Vec<_>, Vec<_>) = (
+        a.split('.').filter(|part| !part.is_empty()).collect(),
+        b.split('.').filter(|part| !part.is_empty()).collect(),
+    );
+    let order = a
+        .is_empty()
+        .cmp(&b.is_empty())
+        .reverse()
+        .then_with(|| {
+            (0..a.len().max(b.len()))
+                .map(|i| identifier(a.get(i).copied().unwrap_or("0"), b.get(i).copied().unwrap_or("0")))
+                .find(|order| *order != Ordering::Equal)
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| match (pre_a, pre_b) {
+            (None, None) => Ordering::Equal,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(a), Some(b)) => a
+                .split('.')
+                .zip(b.split('.'))
+                .map(|(a, b)| identifier(a, b))
+                .find(|order| *order != Ordering::Equal)
+                .unwrap_or_else(|| a.split('.').count().cmp(&b.split('.').count())),
+        });
+    match order {
+        Ordering::Equal => Step::Same,
+        Ordering::Less => Step::Update,
+        Ordering::Greater => Step::Downgrade,
+    }
+}
+
+/// What an install or update does, item by item, by name. `blocked` says why it would not run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    /// new, same, update, downgrade, replaces or copy.
+    pub state: String,
+    pub group: String,
+    /// The version here (an update), and the one offered.
+    pub have: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub blocked: String,
+    /// The template's own version replaces them (nothing was changed here).
+    pub updated: Vec<String>,
+    /// Changed here: what was changed stays, and the new settings are wired in.
+    pub merged: Vec<String>,
+    /// Changed here, kept as they are.
+    pub kept: Vec<String>,
+    /// New (or missing here), added as the template has them.
+    pub added: Vec<String>,
+    /// New (or missing here), added turned off until someone turns them on.
+    pub added_off: Vec<String>,
+    /// Copies of the template's items (Duplicate), left as they are.
+    pub copies: Vec<String>,
+    pub files_updated: Vec<String>,
+    /// Files changed here, kept.
+    pub files_kept: Vec<String>,
+    /// Files of this group the template doesn't have, kept.
+    pub files_local: Vec<String>,
+}
+
+impl Plan {
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_default()
+    }
+
+    /// The plan in sentences, for a dialog or a form.
+    pub fn lines(&self) -> Vec<String> {
+        use crate::i18n::trf;
+        let mut out = Vec::new();
+        if !self.blocked.is_empty() {
+            out.push(self.blocked.clone());
+        }
+        for (key, list) in [
+            ("templates.plan.updated", &self.updated),
+            ("templates.plan.merged", &self.merged),
+            ("templates.plan.kept", &self.kept),
+            ("templates.plan.added", &self.added),
+            ("templates.plan.added_off", &self.added_off),
+            ("templates.plan.copies", &self.copies),
+            ("templates.plan.files_updated", &self.files_updated),
+            ("templates.plan.files_kept", &self.files_kept),
+            ("templates.plan.files_local", &self.files_local),
+        ] {
+            if !list.is_empty() {
+                out.push(trf(key, &[("list", &list.join(", "))]));
+            }
+        }
+        out
+    }
+}
+
+/// Where an action, command or timer came from: its [`fingerprint`] as a template last put it here.
+/// One that no longer matches was changed here.
+pub(crate) const ORIGIN: &str = "streamerzTemplateHash";
+
+/// A short digest of some bytes, to tell whether they changed.
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What an action, command or timer does, as a digest: without what is this computer's own (its
+/// ids, name, whether it is on, its group, queue and counters, Streamerz's marks) so that turning it
+/// off or renaming it is not a change to what it does.
+pub(crate) fn fingerprint(item: &Value) -> String {
+    fn clean(v: &Value, top: bool) -> Value {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m
+                    .keys()
+                    .filter(|k| {
+                        let k = k.as_str();
+                        k != "id"
+                            && k != "parentId"
+                            && !(top
+                                && (["name", "enabled", "group", "queue", "counter", "collapsedGroups"].contains(&k)
+                                    || k.starts_with("streamerz")))
+                    })
+                    .collect();
+                keys.sort();
+                Value::Object(keys.into_iter().map(|k| (k.clone(), clean(&m[k], false))).collect())
+            }
+            Value::Array(list) => Value::Array(list.iter().map(|x| clean(x, false)).collect()),
+            _ => v.clone(),
+        }
+    }
+    digest(&serde_json::to_vec(&clean(item, true)).unwrap_or_default())
+}
+
+/// The [`fingerprint`] of an action, as it is kept here (every field filled in).
+pub(crate) fn action_fingerprint(a: &crate::model::Action) -> String {
+    fingerprint(&serde_json::to_value(a).unwrap_or_default())
+}
+
+/// An incoming action's [`fingerprint`], read the way it will be kept.
+fn incoming_fingerprint(list: &str, item: &Value) -> String {
+    if list == "actions" {
+        if let Ok(a) = serde_json::from_value::<crate::model::Action>(item.clone()) {
+            return action_fingerprint(&a);
+        }
+    }
+    fingerprint(item)
+}
+
+/// An update meets what is here, item by item (by id, in this group): what nothing changed here
+/// takes the new version, keeping its name and whether it is on; what was changed here stays
+/// (`kept`) unless `replace_changed`; what is new (or was deleted here) comes in turned off, unless
+/// it only runs when called (an action without triggers) or `activate_new`.
+fn reconcile_items(c: &Config, export: &mut Obj, group: &str, options: Options, plan: &mut Plan) {
+    let (own_commands, own_timers) = groups::members(c, group);
+    for list in ["actions", "commands", "timers"] {
+        let Some(items) = export
+            .get_mut("data")
+            .and_then(|d| d.get_mut(list))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let mut keep = Vec::with_capacity(items.len());
+        for mut item in items.drain(..) {
+            let id = item["id"].as_str().unwrap_or_default().to_owned();
+            let named = |o: &Obj| o.get("id").and_then(Value::as_str) == Some(id.as_str());
+            let existing = match list {
+                "actions" => c
+                    .actions
+                    .actions
+                    .iter()
+                    .find(|a| a.group == group && a.id == id)
+                    .and_then(|a| serde_json::to_value(a).ok()),
+                "commands" if own_commands.contains(&id) => {
+                    c.commands.iter().find(|o| named(o)).cloned().map(Value::Object)
+                }
+                "timers" if own_timers.contains(&id) => c.timers.iter().find(|o| named(o)).cloned().map(Value::Object),
+                _ => None,
+            };
+            let name = item["name"].as_str().unwrap_or_default().to_owned();
+            if id.is_empty() || !item.is_object() {
+                keep.push(item);
+                continue;
+            }
+            match existing {
+                Some(old) => {
+                    let label = old["name"]
+                        .as_str()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(&name)
+                        .to_owned();
+                    let now = fingerprint(&old);
+                    if now != incoming_fingerprint(list, &item) {
+                        let untouched = old.get(ORIGIN).and_then(Value::as_str) == Some(now.as_str());
+                        if !untouched && !options.replace_changed {
+                            plan.kept.push(label);
+                            continue;
+                        }
+                        plan.updated.push(label);
+                    }
+                    // What is set here stays: its name and whether it is on.
+                    for key in ["name", "enabled"] {
+                        if let Some(v) = old.get(key) {
+                            item[key] = v.clone();
+                        }
+                    }
+                    keep.push(item);
+                }
+                None => {
+                    let runs_alone = list != "actions" || item["triggers"].as_array().is_some_and(|t| !t.is_empty());
+                    if runs_alone && !options.activate_new && item["enabled"] != false {
+                        item["enabled"] = false.into();
+                        plan.added_off.push(name);
+                    } else {
+                        plan.added.push(name);
+                    }
+                    keep.push(item);
+                }
+            }
+        }
+        *items = keep;
+    }
+}
+
+/// The files of an update: one changed here stays (`files_kept`) unless `replace_changed`, the
+/// group's own files and their pages stay (one the template put here untouched and no longer has
+/// goes), and every file written is recorded as the template put it. `previous` is the group's meta when this updates it.
+fn reconcile_files(
+    c: &Config,
+    export: &mut Obj,
+    group: &str,
+    previous: Option<&Meta>,
+    options: Options,
+    plan: &mut Plan,
+) {
+    let Some(meta) = export
+        .get_mut("streamerz")
+        .and_then(|s| s.get_mut("groups"))
+        .and_then(|g| g.get_mut(group))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut record = serde_json::Map::new();
+    let mut names = Vec::new();
+    for f in meta
+        .get_mut("files")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let name = f["name"].as_str().unwrap_or_default().to_owned();
+        let Ok(bytes) = b64().decode(f["content"].as_str().unwrap_or_default()) else {
+            continue;
+        };
+        names.push(name.clone());
+        let new = digest(&bytes);
+        if let Some(previous) = previous.filter(|m| m.files.iter().any(|x| x.name == name)) {
+            if let Some(here) = groups::read_file(c, group, &name) {
+                let recorded = previous.template.installed.get(&name);
+                if here != bytes {
+                    let digest = digest(&here);
+                    let shipped =
+                        crate::examples::prior_file_digest(&previous.template.id, &previous.template.version, &name);
+                    let untouched = recorded.map(String::as_str).or(shipped) == Some(digest.as_str());
+                    if !untouched && !options.replace_changed {
+                        // Changed here: it stays on disk, with what was recorded of it.
+                        f["content"] = "".into();
+                        if let Some(recorded) = recorded {
+                            record.insert(name.clone(), recorded.clone().into());
+                        }
+                        plan.files_kept.push(name);
+                        continue;
+                    }
+                    plan.files_updated.push(name.clone());
+                }
+            }
+        }
+        record.insert(name, new.into());
+    }
+    if let Some(previous) = previous {
+        let mut pages = meta
+            .get("template")
+            .and_then(|t| t["pages"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let files = meta.entry("files").or_insert_with(|| json!([]));
+        for local in previous.files.iter().filter(|f| !names.contains(&f.name)) {
+            let recorded = previous.template.installed.get(&local.name);
+            let here = groups::read_file(c, group, &local.name);
+            if here.is_some_and(|here| recorded == Some(&digest(&here))) {
+                // The template's own, as it put it: the new version dropped it.
+                continue;
+            }
+            if let Some(files) = files.as_array_mut() {
+                files.push(json!({"name": local.name}));
+            }
+            if let Some(recorded) = recorded {
+                record.insert(local.name.clone(), recorded.clone().into());
+            }
+            for page in previous.template.pages.iter().filter(|p| p.file == local.name) {
+                if !pages.iter().any(|p| p["file"] == page.file.as_str()) {
+                    pages.push(serde_json::to_value(page).unwrap_or_default());
+                }
+            }
+            plan.files_local.push(local.name.clone());
+        }
+        let template = meta.entry("template").or_insert_with(|| json!({}));
+        if !template.is_object() {
+            *template = json!({});
+        }
+        if !pages.is_empty() {
+            template["pages"] = pages.into();
+        }
+    }
+    if !record.is_empty() {
+        let template = meta.entry("template").or_insert_with(|| json!({}));
+        if !template.is_object() {
+            *template = json!({});
+        }
+        template["installed"] = Value::Object(record);
+    }
+}
+
+/// Mark every action, command and timer an import brought into `group` with its [`ORIGIN`].
+fn record_origins(c: &mut Config, group: &str, export: &Obj) {
+    let ids = |list: &str| -> std::collections::HashSet<String> {
+        export["data"][list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let actions = ids("actions");
+    for a in c
+        .actions
+        .actions
+        .iter_mut()
+        .filter(|a| a.group == group && actions.contains(&a.id))
+    {
+        let origin = action_fingerprint(a);
+        a.rest.insert(ORIGIN.into(), origin.into());
+    }
+    for (list, items) in [("commands", &mut c.commands), ("timers", &mut c.timers)] {
+        let wanted = ids(list);
+        for o in items.iter_mut() {
+            if o.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| wanted.contains(id))
+            {
+                let origin = fingerprint(&Value::Object(o.clone()));
+                o.insert(ORIGIN.into(), origin.into());
+            }
+        }
+    }
 }
 
 /// The links of a page to other files of its group: what `src=`, `href=` and `url()` name, without
@@ -654,8 +1143,12 @@ async fn source(req: &Value) -> Result<Vec<u8>, String> {
 /// |---|---|
 /// | `StreamerzTemplateCheck` `{group}` | what to look at before sharing the group: `{checks}` |
 /// | `StreamerzTemplateExport` `{group, path?, values?}` | packs the group into a `.streamerz` file at `path` (or gives it as base64 `content`), with `{size, checks}` |
-/// | `StreamerzTemplateInspect` `{path \| content \| url}` | what a file holds and what importing it would do, changing nothing: `{template}` |
-/// | `StreamerzTemplateImport` `{path \| content \| url, allowPrograms?}` | installs it: `{group, unsupported, template}` |
+/// | `StreamerzTemplateInspect` `{path \| content \| url, ...options}` | what a file holds and what importing it would do (`template.plan`), changing nothing: `{template}` |
+/// | `StreamerzTemplateImport` `{path \| content \| url, allowPrograms?, ...options}` | installs it: `{group, unsupported, template}` |
+///
+/// The options of an update ([`Options`]): `allowDowngrade` (install an older version over a newer
+/// one), `replaceChanged` (the template's version over items and files changed here), `activateNew`
+/// (what it adds stays on).
 pub(crate) async fn request(e: &std::rc::Rc<crate::engine::Engine>, req: &Value) -> Result<Value, String> {
     let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("");
     let group = text("group");
@@ -691,11 +1184,12 @@ pub(crate) async fn request(e: &std::rc::Rc<crate::engine::Engine>, req: &Value)
         }
         "StreamerzTemplateInspect" => {
             let p = open(&source(req).await?)?;
-            Ok(json!({"template": describe(&e.config(), &p)}))
+            Ok(json!({"template": describe_with(&e.config(), &p, Options::from_request(req.as_object()))}))
         }
         "StreamerzTemplateImport" => {
             let p = open(&source(req).await?)?;
-            let about = describe(&e.config(), &p);
+            let options = Options::from_request(req.as_object());
+            let about = describe_with(&e.config(), &p, options);
             if about["programs"].as_array().is_some_and(|a| !a.is_empty()) && req["allowPrograms"] != true {
                 return Err("The template runs programs; confirm them before setting allowPrograms".into());
             }
@@ -704,7 +1198,7 @@ pub(crate) async fn request(e: &std::rc::Rc<crate::engine::Engine>, req: &Value)
                 result = if req["keepBoth"] == true {
                     install_copy(c, &p)
                 } else {
-                    install(c, &p)
+                    install_with(c, &p, options)
                 }
             });
             let (group, unsupported) = result?;
@@ -853,10 +1347,15 @@ mod tests {
         assert_eq!(about["pages"][0]["width"], 800);
         let (group, unsupported) = install(&mut d, &p).unwrap();
         assert!(group == "Wheel" && unsupported.is_empty());
+        let mut installed = groups::meta_with_files(&d, "Wheel");
         assert_eq!(
-            groups::meta_with_files(&d, "Wheel"),
-            groups::meta_with_files(&c, "Wheel")
+            installed.template.installed.len(),
+            3,
+            "every file is recorded as it came"
         );
+        installed.template.installed.clear();
+        assert_eq!(installed, groups::meta_with_files(&c, "Wheel"));
+        assert!(d.actions.actions[0].rest.contains_key(ORIGIN));
         assert_eq!(
             groups::read_file(&d, "Wheel", "css/look.css").unwrap(),
             b"body{background:url(../img/wheel.png)}"
@@ -962,6 +1461,143 @@ mod tests {
         );
         groups::remove(&mut maker, "Wheel");
         groups::remove(&mut user, "My wheel");
+    }
+
+    #[test]
+    fn an_update_keeps_what_was_changed_here_and_adds_new_items_turned_off() {
+        let mut maker = wheel();
+        let mut b = crate::edit::new_action("Reset", "Wheel");
+        b.sub_actions.push(crate::edit::new_sub(1020));
+        maker.actions.actions.push(b);
+        let v1 = pack(&maker, "Wheel", false).unwrap();
+        let mut user = Config::default();
+        install(&mut user, &open(&v1).unwrap()).unwrap();
+        // Here: Spin gets a step of the user's own and is renamed, Reset is turned off, the page is
+        // changed, and a file of the user's own is added.
+        let spin = user.actions.actions.iter_mut().find(|a| a.name == "Spin").unwrap();
+        spin.name = "Girar".into();
+        spin.sub_actions.push(crate::edit::new_sub(1));
+        user.actions
+            .actions
+            .iter_mut()
+            .find(|a| a.name == "Reset")
+            .unwrap()
+            .enabled = false;
+        let mut m = groups::meta(&user, "Wheel");
+        m.files.push(text_file("wheel.html", "<p>mine</p>"));
+        m.files.remove(0);
+        m.files.push(text_file("notes.txt", "my notes"));
+        groups::set_meta(&mut user, "Wheel", m).unwrap();
+
+        // Version 2 changes both actions and the page, and adds a command and the look.
+        let v2 = &mut maker;
+        for a in &mut v2.actions.actions {
+            a.sub_actions.push(crate::edit::new_sub(2));
+        }
+        let mut cmd = Obj::new();
+        cmd.insert("id".into(), crate::engine::uuid().into());
+        cmd.insert("name".into(), "!spin".into());
+        cmd.insert("enabled".into(), true.into());
+        cmd.insert("group".into(), "Wheel".into());
+        cmd.insert("command".into(), "!spin".into());
+        v2.commands.push(cmd);
+        let mut m = groups::meta(v2, "Wheel");
+        m.template.version = "2.0.0".into();
+        m.files.retain(|f| f.name != "wheel.html" && f.name != "css/look.css");
+        m.files.push(text_file("wheel.html", "<p>v2</p>"));
+        m.files.push(text_file("css/look.css", "body{color:red}"));
+        groups::set_meta(v2, "Wheel", m).unwrap();
+        let p = open(&pack(v2, "Wheel", false).unwrap()).unwrap();
+
+        // The plan says it all before anything changes.
+        let before = user.actions.actions.clone();
+        let plan = plan(&user, &p, Options::default()).unwrap();
+        assert_eq!(user.actions.actions, before);
+        assert_eq!(plan.state, "update");
+        assert_eq!(plan.kept, ["Girar"]);
+        assert_eq!(plan.updated, ["Reset"]);
+        assert_eq!(plan.added_off, ["!spin"]);
+        assert_eq!(plan.files_kept, ["wheel.html"]);
+        assert_eq!(plan.files_updated, ["css/look.css"]);
+        assert_eq!(plan.files_local, ["notes.txt"]);
+        assert!(!plan.lines().is_empty());
+
+        install(&mut user, &p).unwrap();
+        let spin = user.actions.actions.iter().find(|a| a.name == "Girar").unwrap();
+        assert_eq!(spin.sub_actions.len(), 2, "the user's own step stays");
+        assert_eq!(spin.sub_actions[1]["type"], 1);
+        let reset = user.actions.actions.iter().find(|a| a.name == "Reset").unwrap();
+        assert_eq!(reset.sub_actions.len(), 2, "untouched: it gets the new steps");
+        assert!(!reset.enabled, "and stays off");
+        let added = user.commands.iter().find(|c| c["name"] == "!spin").unwrap();
+        assert_eq!(added["enabled"], false, "what is new waits to be turned on");
+        assert_eq!(groups::read_file(&user, "Wheel", "wheel.html").unwrap(), b"<p>mine</p>");
+        assert_eq!(
+            groups::read_file(&user, "Wheel", "css/look.css").unwrap(),
+            b"body{color:red}"
+        );
+        assert_eq!(groups::read_file(&user, "Wheel", "notes.txt").unwrap(), b"my notes");
+        assert_eq!(groups::meta(&user, "Wheel").template.version, "2.0.0");
+
+        // Recovery: the template's own version over what was changed, on request.
+        let replace = Options {
+            replace_changed: true,
+            ..Default::default()
+        };
+        install_with(&mut user, &p, replace).unwrap();
+        let spin = user.actions.actions.iter().find(|a| a.name == "Girar").unwrap();
+        assert_eq!(spin.sub_actions.len(), 2);
+        assert_eq!(
+            spin.sub_actions[1]["type"], 2,
+            "the template's steps, under the user's name"
+        );
+        assert_eq!(groups::read_file(&user, "Wheel", "wheel.html").unwrap(), b"<p>v2</p>");
+        assert_eq!(groups::read_file(&user, "Wheel", "notes.txt").unwrap(), b"my notes");
+
+        // A deleted item comes back off on the same version; a turned-off one is never turned on.
+        user.commands.retain(|c| c["name"] != "!spin");
+        let plan = super::plan(&user, &p, Options::default()).unwrap();
+        assert_eq!(
+            (plan.state.as_str(), plan.added_off.clone()),
+            ("same", vec!["!spin".to_owned()])
+        );
+        install(&mut user, &p).unwrap();
+        assert_eq!(
+            user.commands.iter().find(|c| c["name"] == "!spin").unwrap()["enabled"],
+            false
+        );
+        assert!(!user.actions.actions.iter().find(|a| a.name == "Reset").unwrap().enabled);
+
+        // Version 1 over version 2 is refused unless asked for.
+        let old = open(&v1).unwrap();
+        assert_eq!(describe(&user, &old)["installed"]["state"], "downgrade");
+        assert!(!plan_blocked(&user, &old).is_empty());
+        let err = install(&mut user, &old).unwrap_err();
+        assert!(err.contains("2.0.0"), "{err}");
+        assert_eq!(groups::meta(&user, "Wheel").template.version, "2.0.0");
+        let back = Options {
+            allow_downgrade: true,
+            ..Default::default()
+        };
+        install_with(&mut user, &old, back).unwrap();
+        assert_eq!(groups::meta(&user, "Wheel").template.version, "1.0.0");
+        groups::remove(&mut maker, "Wheel");
+        groups::remove(&mut user, "Wheel");
+    }
+
+    fn plan_blocked(c: &Config, p: &Package) -> String {
+        plan(c, p, Options::default()).unwrap().blocked
+    }
+
+    #[test]
+    fn versions_compare_part_by_part() {
+        assert_eq!(classify("1.9.2", "1.10.0"), Step::Update);
+        assert_eq!(classify("2.0", "2.0.0"), Step::Same);
+        assert_eq!(classify("v3.0.0", "2.9.9"), Step::Downgrade);
+        assert_eq!(classify("", "1.0.0"), Step::Update);
+        assert_eq!(classify("2.0.0-beta.2", "2.0.0"), Step::Update);
+        assert_eq!(classify("2.0.0-beta.10", "2.0.0-beta.2"), Step::Downgrade);
+        assert_eq!(classify("2.0.0+first", "2.0.0+second"), Step::Same);
     }
 
     #[test]
