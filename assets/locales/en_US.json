@@ -520,6 +520,7 @@
   "chat.tiktok_sending_as_tip": "Sending on TikTok through your browser, as {name}",
   "chat.opt_animated": "Animated emotes",
   "chat.opt_bigger_emotes": "Bigger emotes when a message is only emotes",
+  "chat.emote_suggestions": "Emotes",
   "chat.opt_badges": "Badges",
   "chat.opt_time": "Time",
   "chat.opt_yt_tag": "Show YouTube handles (@)",

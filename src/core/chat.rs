@@ -602,13 +602,91 @@ fn emote_only(parts: &[Value]) -> bool {
     count > 0
 }
 
+fn word_start(text: &str) -> usize {
+    text.len() - text.rsplit(char::is_whitespace).next().unwrap_or_default().len()
+}
+
+fn emote_suggestions(
+    candidates: impl IntoIterator<Item = (String, String)>,
+    config: &crate::Config,
+    platform: &str,
+    query: &str,
+) -> Vec<Value> {
+    use std::cmp::Reverse;
+    let query = query.to_lowercase();
+    let mut best = Vec::with_capacity(9);
+    for (name, url) in candidates {
+        let folded = name.to_lowercase();
+        if !folded.contains(&query) || best.iter().any(|(_, shown, _)| shown == &name) {
+            continue;
+        }
+        let favorite = config.window.favorite_emotes.iter().any(|(fav, _)| fav == &name);
+        let used = config
+            .window
+            .emote_use
+            .iter()
+            .filter(|used| used.name == name && (platform == "all" || used.platform == platform))
+            .map(|used| u64::from(used.count))
+            .sum::<u64>();
+        let rank = (!favorite, Reverse(used), !folded.starts_with(&query), folded);
+        let at = best.partition_point(|(key, _, _)| key <= &rank);
+        if at < 8 {
+            best.insert(at, (rank, name, url));
+            best.truncate(8);
+        }
+    }
+    best.into_iter()
+        .map(|(_, name, url)| json!({"fill": name, "title": name, "url": url}))
+        .collect()
+}
+
+fn suggest_emotes(engine: &Rc<Engine>, platform: &str, text: &str, cursor: usize, tab: bool) -> Option<Value> {
+    if platform != "all" && !PLATFORMS.contains(&platform) {
+        return None;
+    }
+    let end = text.char_indices().nth(cursor).map_or(text.len(), |(index, _)| index);
+    let before = &text[..end];
+    let start = word_start(before);
+    let token = &before[start..];
+    let query = if tab { token } else { token.strip_prefix(':')? };
+    if query.chars().count() < 2
+        || !query.chars().any(char::is_alphabetic)
+        || !query.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    let config = engine.config();
+    crate::emotes::load_local(&config);
+    let platforms: &[&str] = if platform == "all" {
+        &PLATFORMS
+    } else {
+        std::slice::from_ref(&platform)
+    };
+    let candidates = platforms
+        .iter()
+        .filter(|target| platform != "all" || engine.chat_connected(target) && crate::engine::can_send(&config, target))
+        .flat_map(|platform| {
+            let [broadcaster, bot] = super::accounts::account_names(&config, platform);
+            let broadcaster =
+                broadcaster.is_some() && !uses_bot(engine, platform, broadcaster.is_some(), bot.is_some());
+            crate::emotes::completion_candidates(platform, broadcaster, query)
+        });
+    let rows = emote_suggestions(candidates, &config, platform, query);
+    let suffix = text[end..].split(char::is_whitespace).next().unwrap_or_default();
+    Some(
+        json!({"emote": true, "tab": tab, "start": before[..start].chars().count(),
+        "end": before.chars().count() + suffix.chars().count(), "rows": rows,
+        "header": tr("chat.emote_suggestions").to_uppercase()}),
+    )
+}
+
 /// The list that opens above a chat box: Twitch's and Kick's chat commands while a `/` is typed, and the
 /// names of who chatted while an `@` is. `start` is where the word being typed begins (in characters), so
 /// a pick replaces it; `more` means typing goes on after the pick.
 pub fn suggest(users: &[String], platform: &str, text: &str, cursor: usize, commercials: bool) -> Value {
     let end = text.char_indices().nth(cursor).map_or(text.len(), |(index, _)| index);
     let before = &text[..end];
-    let start = before.len() - before.rsplit(char::is_whitespace).next().unwrap_or_default().len();
+    let start = word_start(before);
     let token = &before[start..];
     let mention = token.starts_with('@');
     let rows: Vec<Value> = if let Some(prefix) = token.strip_prefix('@') {
@@ -730,6 +808,14 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
         .collect()
 }
 
+fn uses_bot(engine: &Rc<Engine>, platform: &str, broadcaster: bool, bot: bool) -> bool {
+    if engine.sends_as_broadcaster(platform) {
+        !broadcaster && bot
+    } else {
+        bot || !broadcaster
+    }
+}
+
 /// Who the chat sends as on `platform`: the current account (name and role) and the ones to pick from.
 /// A platform with both a broadcaster and a bot sends as the one picked in the chat; with one, as it.
 /// TikTok sends as whoever is logged in to the browser, with nothing to pick.
@@ -748,12 +834,7 @@ fn sender(engine: &Rc<Engine>, config: &crate::Config, platform: &str) -> (Value
         );
     }
     let [broadcaster, bot] = super::accounts::account_names(config, platform);
-    let want_broadcaster = engine.sends_as_broadcaster(platform);
-    let use_bot = if want_broadcaster {
-        broadcaster.is_none() && bot.is_some()
-    } else {
-        bot.is_some() || broadcaster.is_none()
-    };
+    let use_bot = uses_bot(engine, platform, broadcaster.is_some(), bot.is_some());
     let role = if use_bot { "bot" } else { "broadcaster" };
     let account = if use_bot { bot.clone() } else { broadcaster.clone() };
     let choices = [
@@ -1144,7 +1225,18 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
             let platform = request["platform"].as_str().unwrap_or_default();
             let text = request["text"].as_str().unwrap_or_default();
             let cursor = request["cursor"].as_u64().unwrap_or(u64::MAX) as usize;
-            let users: Vec<String> = if PLATFORMS.contains(&platform) {
+            let tab = request["tab"] == true;
+            if let Some(found) = suggest_emotes(engine, platform, text, cursor, tab) {
+                return Ok(if tab {
+                    json!({"suggest": found})
+                } else {
+                    json!({"suggest": found, "preview": preview(engine, platform, text)})
+                });
+            }
+            if tab {
+                return Ok(json!({"suggest": {"tab": true, "rows": []}}));
+            }
+            let users: Vec<String> = if text.contains('@') && PLATFORMS.contains(&platform) {
                 engine.chatters(platform).into_iter().map(|(name, _)| name).collect()
             } else {
                 Vec::new()
@@ -2011,6 +2103,42 @@ mod tests {
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ranks_only_available_matching_emotes_and_limits_the_result() {
+        let mut config = crate::Config::default();
+        config.window.favorite_emotes = vec![
+            ("WowCat".into(), "unused".into()),
+            ("CatUnavailable".into(), "unused".into()),
+        ];
+        config.window.emote_use = vec![
+            crate::EmoteUse {
+                platform: "twitch".into(),
+                name: "BigCat".into(),
+                count: 5,
+                ..Default::default()
+            },
+            crate::EmoteUse {
+                platform: "kick".into(),
+                name: "CatTwo".into(),
+                count: 99,
+                ..Default::default()
+            },
+        ];
+        let candidates = [
+            "CatOne", "CatTwo", "BigCat", "WowCat", "ZCat", "CatThree", "CatFour", "CatFive", "CatSix", "CatSeven",
+            "Dog", "CatOne",
+        ]
+        .into_iter()
+        .map(|name| (name.to_owned(), format!("https://example.test/{name}")));
+        let rows = emote_suggestions(candidates, &config, "twitch", "CAT");
+        let titles: Vec<_> = rows.iter().filter_map(|row| row["title"].as_str()).collect();
+        assert_eq!(
+            titles,
+            ["WowCat", "BigCat", "CatFive", "CatFour", "CatOne", "CatSeven", "CatSix", "CatThree"]
+        );
+        assert_eq!(rows[4]["url"], "https://example.test/CatOne");
     }
 
     #[test]

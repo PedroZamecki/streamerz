@@ -90,16 +90,22 @@ fn value_me(model: &Value) -> Vec<String> {
         .collect()
 }
 
-/// What is listed above a send box while a command or a name is being typed.
+/// The completion choices for a command, mention or emote.
 struct Suggest {
     draft: Draft,
-    /// Typing a name (an `@`), not a command.
+    /// Typing a mention after `@`.
     mention: bool,
+    emote_end: Option<usize>,
     header: String,
     /// Where the word being typed starts, in characters.
     start: usize,
     rows: Vec<Value>,
     at: usize,
+}
+
+struct EmoteCycle {
+    choices: Suggest,
+    applied: Draft,
 }
 
 /// A suggestion is only valid for the exact text and caret position the core saw.
@@ -178,7 +184,8 @@ pub struct ChatView {
     me: Vec<String>,
     /// The list open above a send box: what the core suggested for what is typed.
     suggest: Option<Suggest>,
-    suggest_request: Option<(u64, Draft)>,
+    suggest_request: Option<(u64, Draft, bool)>,
+    emote_cycle: Option<EmoteCycle>,
     /// When each line that came while the page was open appeared, for its fade in (lines are dropped
     /// from here once they are fully in).
     born: HashMap<u64, std::time::Instant>,
@@ -235,6 +242,24 @@ impl ChatView {
                 }
             }),
         );
+        let owner = cx.entity().downgrade();
+        // Input and window key bindings run before element key handlers.
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if !matches!(event.input_preference, InputPreference::KeyBindings)
+                || !matches!(event.keystroke.key.as_str(), "tab" | "escape" | "up" | "down" | "enter")
+            {
+                return;
+            }
+            let Some(view) = owner.upgrade() else { return };
+            let pane = view
+                .read(cx)
+                .panes
+                .iter()
+                .position(|pane| pane.input.read(cx).focus_handle(cx).is_focused(window));
+            if let Some(pane) = pane {
+                view.update(cx, |view, cx| view.suggest_key(pane, &event.keystroke, window, cx));
+            }
+        }));
         let mut view = Self {
             lines: Vec::new(),
             panes,
@@ -254,6 +279,7 @@ impl ChatView {
             me: Vec::new(),
             suggest: None,
             suggest_request: None,
+            emote_cycle: None,
             born: HashMap::new(),
             fading: false,
             view_ids: Vec::new(),
@@ -530,18 +556,26 @@ impl ChatView {
         send(request);
     }
 
-    /// Ask the core what fits what is typed: Twitch's and Kick's commands after a `/`, names after an `@`.
+    /// Ask the core for the composer preview and matching commands, mentions or emotes.
     fn ask_suggest(&mut self, pane: usize, cx: &mut Context<Self>) {
-        let Some(shown) = self.panes.get(pane) else {
-            return;
-        };
-        let platform = shown.platform.unwrap_or("all");
-        let input = shown.input.read(cx);
-        let draft = Draft {
+        self.request_suggest(pane, false, cx);
+    }
+
+    fn draft(&self, pane: usize, cx: &App) -> Draft {
+        let input = self.panes[pane].input.read(cx);
+        Draft {
             pane,
             text: input.text().to_string(),
             cursor: input.cursor_position().character as usize,
-        };
+        }
+    }
+
+    fn request_suggest(&mut self, pane: usize, tab: bool, cx: &mut Context<Self>) {
+        let platform = self.panes[pane].platform.unwrap_or("all");
+        let draft = self.draft(pane, cx);
+        if self.emote_cycle.as_ref().is_some_and(|cycle| cycle.applied != draft) {
+            self.emote_cycle = None;
+        }
         if draft.text.is_empty() {
             if self.close_suggest(pane) {
                 cx.notify();
@@ -551,7 +585,7 @@ impl ChatView {
         if self
             .suggest_request
             .as_ref()
-            .is_some_and(|(_, pending)| pending == &draft)
+            .is_some_and(|(_, pending, requested_tab)| pending == &draft && (*requested_tab || !tab))
             || self.suggest.as_ref().is_some_and(|open| open.draft == draft)
         {
             return;
@@ -562,16 +596,17 @@ impl ChatView {
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         send(
             json!({"request": "StreamerzChat", "op": "suggest", "platform": platform, "text": draft.text,
-            "cursor": draft.cursor, "id": format!("chat:suggest:{id}")}),
+            "cursor": draft.cursor, "tab": tab, "id": format!("chat:suggest:{id}")}),
         );
-        self.suggest_request = Some((id, draft));
+        self.suggest_request = Some((id, draft, tab));
     }
 
     fn close_suggest(&mut self, pane: usize) -> bool {
+        let cycle = self.emote_cycle.take_if(|cycle| cycle.applied.pane == pane).is_some();
         let pending = self
             .suggest_request
             .as_ref()
-            .is_some_and(|(_, draft)| draft.pane == pane);
+            .is_some_and(|(_, draft, _)| draft.pane == pane);
         if pending {
             self.suggest_request = None;
         }
@@ -579,7 +614,7 @@ impl ChatView {
         if open {
             self.suggest = None;
         }
-        pending || open
+        pending || open || cycle
     }
 
     /// Draw the emotes the core found in what is typed as pictures inside the box: each one is an inline
@@ -627,25 +662,33 @@ impl ChatView {
     /// Put the picked row in the box: a name replaces the word being typed, a command is the whole text.
     fn complete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.suggest.take() else { return };
+        if open.draft.matches(self.panes[open.draft.pane].input.read(cx)) {
+            self.insert_suggestion(&open, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn insert_suggestion(&mut self, open: &Suggest, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = open.rows.get(open.at) else { return };
         let Some(shown) = self.panes.get(open.draft.pane) else {
             return;
         };
-        if !open.draft.matches(shown.input.read(cx)) {
-            cx.notify();
-            return;
-        }
         let fill = row["fill"].as_str().unwrap_or_default().to_owned();
         let more = row["more"] == true;
         let input = shown.input.clone();
         let cursor = open.draft.cursor;
         let chars: Vec<char> = open.draft.text.chars().collect();
         let cursor = cursor.min(chars.len());
-        let (new, at) = if open.mention {
+        let (new, at) = if open.mention || open.emote_end.is_some() {
             let before: String = chars[..open.start.min(cursor)].iter().collect();
-            let after: String = chars[cursor..].iter().collect();
+            let end = open.emote_end.unwrap_or(cursor).clamp(cursor, chars.len());
+            let after: String = chars[end..].iter().collect();
             let inserted = before.chars().count() + fill.chars().count() + 1;
-            (format!("{before}{fill} {after}"), inserted)
+            if open.emote_end.is_some() && after.starts_with(char::is_whitespace) {
+                (format!("{before}{fill}{after}"), inserted)
+            } else {
+                (format!("{before}{fill} {after}"), inserted)
+            }
         } else {
             let done = if more { format!("{fill} ") } else { fill };
             let length = done.chars().count();
@@ -666,15 +709,60 @@ impl ChatView {
         cx.notify();
     }
 
+    fn cycle_emote(&mut self, choices: Suggest, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = choices.draft.pane;
+        self.insert_suggestion(&choices, window, cx);
+        self.emote_cycle = Some(EmoteCycle {
+            choices,
+            applied: self.draft(pane, cx),
+        });
+    }
+
     /// Keys while the list is up: the arrows pick, Tab finishes, Escape closes, and Enter finishes a
     /// command that is not typed in full (a finished one is sent).
-    fn suggest_key(&mut self, pane: usize, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
+    fn suggest_key(&mut self, pane: usize, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let key = stroke.key.as_str();
         if key == "escape" {
             if self.close_suggest(pane) {
                 cx.stop_propagation();
                 cx.notify();
             }
+            return;
+        }
+        if key == "tab"
+            && (stroke.modifiers.shift || stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform)
+        {
+            return;
+        }
+        if key == "tab"
+            && !self
+                .suggest
+                .as_ref()
+                .is_some_and(|open| open.draft.pane == pane && open.draft.matches(self.panes[pane].input.read(cx)))
+        {
+            if let Some(mut cycle) = self
+                .emote_cycle
+                .take_if(|cycle| cycle.applied.pane == pane && cycle.applied.matches(self.panes[pane].input.read(cx)))
+            {
+                cycle.choices.at = (cycle.choices.at + 1) % cycle.choices.rows.len();
+                self.cycle_emote(cycle.choices, window, cx);
+            } else {
+                let draft = self.draft(pane, cx);
+                let end = draft
+                    .text
+                    .char_indices()
+                    .nth(draft.cursor)
+                    .map_or(draft.text.len(), |(at, _)| at);
+                let word = draft.text[..end].rsplit(char::is_whitespace).next().unwrap_or_default();
+                if word.chars().count() < 2
+                    || !word.chars().any(char::is_alphabetic)
+                    || !word.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                {
+                    return;
+                }
+                self.request_suggest(pane, true, cx);
+            }
+            cx.stop_propagation();
             return;
         }
         let Some(open) = self.suggest.as_mut().filter(|open| open.draft.pane == pane) else {
@@ -927,6 +1015,7 @@ impl ChatView {
             "images" => {
                 let open_card = self.card.as_ref().map(|open| open.read(cx).card.clone());
                 let lines = &self.lines;
+                let suggestions = self.suggest.as_ref();
                 self.images.apply(&value, || {
                     let mut keep = HashSet::new();
                     for line in lines {
@@ -936,6 +1025,13 @@ impl ChatView {
                     }
                     if let Some(card) = &open_card {
                         keep.extend(Self::card_urls(card));
+                    }
+                    if let Some(open) = suggestions {
+                        keep.extend(
+                            open.rows
+                                .iter()
+                                .filter_map(|row| row["url"].as_str().map(str::to_owned)),
+                        );
                     }
                     keep
                 });
@@ -1013,31 +1109,43 @@ impl ChatView {
                 let Ok(id) = operation["suggest:".len()..].parse::<u64>() else {
                     return;
                 };
-                let Some((_, draft)) = self.suggest_request.take_if(|(pending, _)| *pending == id) else {
+                let Some((_, draft, tab)) = self.suggest_request.take_if(|(pending, _, _)| *pending == id) else {
                     return;
                 };
-                if failed || !draft.matches(self.panes[draft.pane].input.read(cx)) {
+                let input = self.panes[draft.pane].input.read(cx);
+                if failed || !draft.matches(input) || (tab && !input.focus_handle(cx).is_focused(window)) {
                     return;
                 }
-                // The words typed, with their emotes drawn as pictures in the box (their pictures asked for).
-                let parts = value["preview"].as_array().cloned().unwrap_or_default();
-                for part in &parts {
-                    if let Some(url) = part["u"].as_str() {
-                        self.images.want(url);
-                    }
+                if tab && value["suggest"]["rows"].as_array().is_none_or(Vec::is_empty) {
+                    window.focus_next(cx);
+                    return;
                 }
-                self.images.ask();
-                self.inline_emotes(draft.pane, &parts, window, cx);
                 let found = &value["suggest"];
                 let rows = found["rows"].as_array().cloned().unwrap_or_default();
-                self.suggest = (!rows.is_empty()).then(|| Suggest {
+                if !tab {
+                    // Draw emotes already typed in the box and thumbnails for the open popup.
+                    let parts = value["preview"].as_array().map_or(&[][..], Vec::as_slice);
+                    self.images.want_all(parts.iter().filter_map(|part| part["u"].as_str()));
+                    self.images.want_all(rows.iter().filter_map(|row| row["url"].as_str()));
+                    self.images.ask();
+                    self.inline_emotes(draft.pane, parts, window, cx);
+                }
+                let open = (!rows.is_empty()).then(|| Suggest {
                     draft,
                     mention: found["mention"] == true,
+                    emote_end: found["end"].as_u64().map(|end| end as usize),
                     header: found["header"].as_str().unwrap_or_default().to_owned(),
                     start: found["start"].as_u64().unwrap_or(0) as usize,
                     at: 0,
                     rows,
                 });
+                if tab {
+                    if let Some(open) = open {
+                        self.cycle_emote(open, window, cx);
+                    }
+                } else {
+                    self.suggest = open;
+                }
                 cx.notify();
             }
             "card-act" => {
@@ -2436,9 +2544,18 @@ impl ChatView {
                         PopupMenuItem::new(label)
                             .checked(choice["current"] == true)
                             .disabled(name.is_none())
-                            .on_click(move |_, _, _| {
-                                send(json!({"request": "StreamerzChat", "op": "sender", "platform": platform,
-                                    "broadcaster": role == "broadcaster", "id": "chat:sender"}));
+                            .on_click({
+                                let view = view.clone();
+                                move |_, _, cx| {
+                                    view.update(cx, |view, cx| {
+                                        view.suggest = None;
+                                        view.suggest_request = None;
+                                        view.emote_cycle = None;
+                                        cx.notify();
+                                    });
+                                    send(json!({"request": "StreamerzChat", "op": "sender", "platform": platform,
+                                        "broadcaster": role == "broadcaster", "id": "chat:sender"}));
+                                }
                             }),
                     );
                 }
@@ -3216,23 +3333,16 @@ impl ChatView {
             .flex_shrink_0()
             .child(self.sender_button(platform, texts, cx))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    // Before the box sees them: the arrows, Tab, Escape and Enter belong to the list while it is up.
-                    .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                        view.suggest_key(pane, event, window, cx)
-                    }))
-                    .child(
-                        Input::new(&input)
-                            .small()
-                            .disabled(!can_send)
-                            .aria_label(text("sendPlaceholder"))
-                            .token({
-                                let owner = cx.entity().downgrade();
-                                move |token, _, cx| emote_token(token, &owner, cx)
-                            }),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Input::new(&input)
+                        .small()
+                        .disabled(!can_send)
+                        .aria_label(text("sendPlaceholder"))
+                        .token({
+                            let owner = cx.entity().downgrade();
+                            move |token, _, cx| emote_token(token, &owner, cx)
+                        }),
+                ),
             );
         if let Some((max_chars, _)) = limit.filter(|&(_, warn_at)| char_count >= warn_at) {
             composer = composer.child(
@@ -3345,6 +3455,10 @@ impl ChatView {
                             div()
                                 .flex()
                                 .gap(px(SPACE_SM))
+                                .items_center()
+                                .when_some(row["url"].as_str(), |item, url| {
+                                    item.child(picture(self.images.get(url), 20., ("suggest-emote", pane * 16 + index)))
+                                })
                                 .child(
                                     div()
                                         .font_weight(FontWeight::BOLD)
@@ -3356,11 +3470,16 @@ impl ChatView {
                                         .child(row["args"].as_str().unwrap_or_default().to_owned()),
                                 ),
                         )
-                        .child(
-                            div()
-                                .caption()
-                                .text_color(theme.muted_foreground)
-                                .child(row["about"].as_str().unwrap_or_default().to_owned()),
+                        .when_some(
+                            row["about"].as_str().filter(|about| !about.is_empty()),
+                            |item, about| {
+                                item.child(
+                                    div()
+                                        .caption()
+                                        .text_color(theme.muted_foreground)
+                                        .child(about.to_owned()),
+                                )
+                            },
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if let Some(open) = view.suggest.as_mut().filter(|open| open.draft.pane == pane) {
@@ -3727,8 +3846,8 @@ mod tests {
         use gpui_kit::component::WindowExt;
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
-            div, px, size, AppContext, Bounds, Entity, IntoElement, KeyDownEvent, Keystroke, ParentElement, Render,
-            Styled, TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
+            div, px, size, AppContext, Bounds, Entity, IntoElement, Keystroke, ParentElement, Render, Styled,
+            TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
         };
         use serde_json::json;
 
@@ -3970,6 +4089,48 @@ mod tests {
         }
 
         #[gpui_kit::test]
+        fn tab_completes_a_bare_emote_and_cycles_the_same_word(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let mut model = base_chat(Vec::new(), true, 0);
+                    model["chat"]["view"] = "twitch".into();
+                    view.update_model(model, window, cx);
+                });
+                window.render_frame(cx);
+                let input = chat.read(cx).panes[1].input.clone();
+                input.update(cx, |input, cx| {
+                    input.set_value("hi Katxyz friend", window, cx);
+                    input.set_cursor_position(gpui_kit::component::input::Position::new(0, 6), window, cx);
+                });
+            })
+            .unwrap();
+            cx.simulate_keystrokes(window.into(), "tab");
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let (id, _, tab) = view.suggest_request.as_ref().unwrap();
+                    assert!(tab);
+                    view.apply(
+                        &format!("suggest:{id}"),
+                        json!({"status": "ok", "suggest": {
+                            "start": 3, "end": 9, "rows": [{"fill": "KatOne"}, {"fill": "KatTwo"}]
+                        }}),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(view.panes[1].input.read(cx).value(), "hi KatOne friend");
+                    assert!(view.suggest.is_none());
+                });
+            })
+            .unwrap();
+            cx.simulate_keystrokes(window.into(), "tab");
+            cx.update_window(window.into(), |_, _, cx| {
+                assert_eq!(chat.read(cx).panes[1].input.read(cx).value(), "hi KatTwo friend");
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
         fn chat_suggestions_ignore_superseded_dismissed_and_moved_drafts(cx: &mut TestAppContext) {
             let (window, chat) = new_chat(cx);
             cx.update_window(window.into(), |_, window, cx| {
@@ -4000,16 +4161,7 @@ mod tests {
 
                     view.ask_suggest(1, cx);
                     let dismissed = view.suggest_request.as_ref().unwrap().0;
-                    view.suggest_key(
-                        1,
-                        &KeyDownEvent {
-                            keystroke: Keystroke::parse("escape").unwrap(),
-                            is_held: false,
-                            prefer_character_input: false,
-                        },
-                        window,
-                        cx,
-                    );
+                    view.suggest_key(1, &Keystroke::parse("escape").unwrap(), window, cx);
                     view.apply(&format!("suggest:{dismissed}"), response("/timeout"), window, cx);
                     assert!(view.suggest.is_none());
                     assert!(view.suggest_request.is_none());

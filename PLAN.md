@@ -562,6 +562,7 @@ platform handles through channels, never through shared locks held across awaits
   without a login for Twitch, Kick (kick.com's channel page) and YouTube (the channel's public page).
 - [x] Hover details: pointing at an emote or a badge in any chat shows its picture big, its name, where it
   comes from (the source's icon: 7TV, BTTV, FFZ, the platform) and its id (`ui/tip.rs`).
+- [x] Chat emote completion after a colon or with Tab, using the sending account's catalog.
 - [x] Messages of one to three emotes use double-size pictures by default, with a switch in Chat options.
 - [x] Pinned messages over the chat, with who pinned them and the time left (Twitch, Kick, YouTube).
 - [x] TikTok without a webview: the user's Chromium browser supplies the account through the extension.

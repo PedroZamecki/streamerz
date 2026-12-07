@@ -399,6 +399,10 @@ and leaves an available chat usable. For a disconnected chat, hide its messages 
 with a compact disconnected state and reconnect and hide actions; keep its history in memory. In a combined chat, keep other chats
 usable and identify disconnected platforms in the notice.
 
+Chat emote suggestions reuse the composer popup and show a thumbnail beside each name. A colon
+followed by at least two letters opens the popup. Tab completes a bare emote name and cycles through
+matches.
+
 Active chat restrictions appear above the composer. Name the platform when more than one chat is shown,
 and include the slow mode interval when it is known. Hide the indicator when the mode is off or its chat
 is disconnected.

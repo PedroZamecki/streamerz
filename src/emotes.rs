@@ -503,6 +503,68 @@ pub fn remember_kick_tag(name: &str, id: &str) {
     }
 }
 
+fn catalog_sections<'a>(cat: &'a Catalog, platform: &str, provider: Provider, broadcaster: bool) -> &'a [EmoteSection] {
+    let slot = usize::from(!broadcaster);
+    match (provider, platform) {
+        (Provider::Platform, "twitch") => &cat.twitch_native[slot],
+        (Provider::Platform, "kick") => &cat.kick_native,
+        (Provider::SevenTv, "kick") => &cat.kick_7tv,
+        (Provider::SevenTv, "youtube") => &cat.youtube_7tv,
+        (Provider::SevenTv, _) => {
+            if cat.twitch_7tv[slot].is_empty() {
+                &cat.twitch_7tv[0]
+            } else {
+                &cat.twitch_7tv[slot]
+            }
+        }
+        (Provider::Bttv, "youtube") => &cat.youtube_bttv,
+        (Provider::Bttv, _) => &cat.twitch_bttv,
+        (Provider::Ffz, _) => &cat.twitch_ffz,
+        _ => &[],
+    }
+}
+
+fn allowed_section(
+    cat: &Catalog,
+    platform: &str,
+    provider: Provider,
+    broadcaster: bool,
+    section: &EmoteSection,
+) -> bool {
+    if broadcaster {
+        return true;
+    }
+    let restricted = match (platform, provider) {
+        ("kick", Provider::Platform) => "emotes.kick_subscriber_emotes",
+        ("kick", Provider::SevenTv) => "emotes.account_7tv",
+        ("twitch", Provider::SevenTv) if cat.twitch_7tv[1].is_empty() => "emotes.account_7tv",
+        _ => return true,
+    };
+    !crate::i18n::translations(restricted).any(|title| title == section.title)
+}
+
+pub fn completion_candidates(platform: &str, broadcaster: bool, query: &str) -> Vec<(String, String)> {
+    let Ok(st) = store().lock() else { return Vec::new() };
+    matching_emotes(&st.cat, platform, broadcaster, query)
+}
+
+fn matching_emotes(cat: &Catalog, platform: &str, broadcaster: bool, query: &str) -> Vec<(String, String)> {
+    let query = query.to_lowercase();
+    providers_for(platform)
+        .iter()
+        .copied()
+        .filter(|provider| !matches!(provider, Provider::Favorites | Provider::Emoji))
+        .flat_map(|provider| {
+            catalog_sections(cat, platform, provider, broadcaster)
+                .iter()
+                .filter(move |section| allowed_section(cat, platform, provider, broadcaster, section))
+        })
+        .flat_map(|section| &section.emotes)
+        .filter(|(name, _)| name.to_lowercase().contains(&query))
+        .cloned()
+        .collect()
+}
+
 /// Sections for `(platform, provider, as_broadcaster)`: what the account sending can use. Emotes only
 /// seen in chat (another channel's subscriber emotes, say) are left out: the user may not have them.
 pub fn sections(
@@ -511,7 +573,6 @@ pub fn sections(
     as_broadcaster: bool,
     favorites: &[(String, String)],
 ) -> Vec<EmoteSection> {
-    let slot = usize::from(!as_broadcaster);
     match provider {
         Provider::Favorites => vec![EmoteSection {
             title: tr("emotes.favorite_emotes").into(),
@@ -539,7 +600,11 @@ pub fn sections(
             match platform {
                 // The sending account's own (the bot's are not the broadcaster's).
                 "twitch" => {
-                    out.extend(st.cat.twitch_native[slot].iter().cloned());
+                    out.extend(
+                        catalog_sections(&st.cat, platform, provider, as_broadcaster)
+                            .iter()
+                            .cloned(),
+                    );
                     if out.is_empty() {
                         out.push(EmoteSection {
                             title: tr("emotes.twitch_emotes").into(),
@@ -552,10 +617,9 @@ pub fn sections(
                     // The channel's subscriber emotes are the broadcaster's; the bot is not known to
                     // be subscribed.
                     out.extend(
-                        st.cat
-                            .kick_native
+                        catalog_sections(&st.cat, platform, provider, as_broadcaster)
                             .iter()
-                            .filter(|sec| as_broadcaster || sec.title != tr("emotes.kick_subscriber_emotes"))
+                            .filter(|sec| allowed_section(&st.cat, platform, provider, as_broadcaster, sec))
                             .cloned(),
                     );
                     if out.is_empty() {
@@ -575,33 +639,16 @@ pub fn sections(
             }
             out
         }
-        Provider::SevenTv => {
-            let Ok(st) = store().lock() else {
-                return Vec::new();
-            };
-            match platform {
-                "kick" => st.cat.kick_7tv.clone(),
-                "youtube" => st.cat.youtube_7tv.clone(),
-                _ => {
-                    let secs = &st.cat.twitch_7tv[slot];
-                    if !secs.is_empty() {
-                        secs.clone()
-                    } else {
-                        st.cat.twitch_7tv[0].clone()
-                    }
-                }
-            }
-        }
-        Provider::Bttv => {
-            let Ok(st) = store().lock() else {
-                return Vec::new();
-            };
-            match platform {
-                "youtube" => st.cat.youtube_bttv.clone(),
-                _ => st.cat.twitch_bttv.clone(),
-            }
-        }
-        Provider::Ffz => store().lock().map(|s| s.cat.twitch_ffz.clone()).unwrap_or_default(),
+        Provider::SevenTv | Provider::Bttv | Provider::Ffz => store()
+            .lock()
+            .map(|st| {
+                catalog_sections(&st.cat, platform, provider, as_broadcaster)
+                    .iter()
+                    .filter(|section| allowed_section(&st.cat, platform, provider, as_broadcaster, section))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -1722,6 +1769,45 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_uses_the_senders_catalog_and_omits_unavailable_emotes() {
+        let section = |title: &str, name: &str| EmoteSection {
+            title: title.to_owned(),
+            emotes: vec![(name.to_owned(), "https://example.test/emote".to_owned())],
+            ..Default::default()
+        };
+        let cat = Catalog {
+            twitch_native: [
+                vec![section("Broadcaster", "CatBroadcaster")],
+                vec![section("Bot", "CatBot")],
+            ],
+            twitch_bttv: vec![section("Global", "CatBttv")],
+            kick_native: vec![
+                section(tr("emotes.kick_subscriber_emotes"), "CatSubscriber"),
+                section(tr("emotes.kick_global_emotes"), "CatKick"),
+            ],
+            kick_7tv: vec![
+                section(tr("emotes.account_7tv"), "CatPersonal"),
+                section(tr("emotes.channel_7tv"), "CatChannel"),
+            ],
+            ..Default::default()
+        };
+        let names = |platform, broadcaster| {
+            matching_emotes(&cat, platform, broadcaster, "ca")
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("twitch", false), ["CatBot", "CatBttv"]);
+        assert_eq!(names("twitch", true), ["CatBroadcaster", "CatBttv"]);
+        assert_eq!(names("kick", false), ["CatKick", "CatChannel"]);
+        assert_eq!(
+            names("kick", true),
+            ["CatSubscriber", "CatKick", "CatPersonal", "CatChannel"]
+        );
+        assert!(names("tiktok", true).is_empty());
+    }
 
     #[test]
     fn tiktok_only_offers_sendable_emoji_and_favorites() {
