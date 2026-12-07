@@ -23,6 +23,22 @@
   kept within a budget and animated ones played by one clock, and Twitch pins are asked about only while
   the chat shows. The chat keeps its scroll when a line is removed or changed.
 - [x] `dev/torture.py`: a stress test that drives everything at once and watches for leaks.
+- [x] Against Streamer.bot 1.0.7 (under Wine), the same server load for 10 minutes (20 subscribers, 2 that
+  never read, clients coming and going, DoAction over WebSocket and HTTP): Streamer.bot grew from 415 MB to
+  9 GB and kept it, used 5 cores and answered DoAction in 28 ms (WebSocket) and 62 ms (HTTP) at p95.
+  Streamerz peaked at 62 MB (250 MB with its window open), used a third of a core (1.4 cores with the
+  window, drawn in software) and answered in 1 and 2.6 ms; its memory after each quiet minute stayed level
+  (0.06 MB an hour).
+- [x] The window draws only what changed: a page read again the same (a timer moving a counter the page
+  doesn't show) is not drawn again (25% of a core to 0.3% on a software renderer). A chat trimmed for its
+  limits sends the lines that went instead of the whole chat again, the narrow navigation follows the
+  window's width while folded, and pictures off screen are let go even when no new one comes.
+- [x] Moderation mode: the shield beside the fold button (or Settings, Appearance) keeps only Chat,
+  Moderation, Accounts, Community and Settings.
+- [x] Moderation rules (Moderation page): words or phrases that delete the message, time out or ban, per
+  platform, sparing VIPs or subscribers if asked. They start Off; Preview lists what they would do, Enforce
+  does it, at most 20 at once and 2 a second per platform and once a minute per person.
+- [x] The chat holds still under the mouse and shows how many new lines wait; they come in when it leaves.
 
 ## Version 1.10.2: bug fixes
 
