@@ -104,6 +104,65 @@ struct State {
 }
 thread_local! { static STATE: RefCell<State> = RefCell::default(); }
 
+fn record(platform: &str, user: &str, text: &str, rule: &str, outcome: &str) -> u64 {
+    let id = STATE.with_borrow_mut(|state| {
+        state.next_id = state.next_id.wrapping_add(1);
+        if state.log.len() >= LOG {
+            state.log.pop_back();
+        }
+        state
+            .log
+            .push_front(json!({"id": state.next_id.to_string(), "when": crate::fmt::now_secs(),
+            "platform": platform, "user": user, "text": text, "rule": rule, "outcome": outcome}));
+        state.next_id
+    });
+    crate::host::changed();
+    id
+}
+
+pub(crate) fn browser_review(ban: bool) -> u64 {
+    record(
+        "youtube",
+        "",
+        "",
+        tr(if ban { "chat.held_ban" } else { "chat.held_approve" }),
+        "moderation.result_pending",
+    )
+}
+
+pub(crate) fn browser_resolved_elsewhere() {
+    record("youtube", "", "", tr("chat.held_approve"), "moderation.result_external");
+}
+
+pub(crate) fn complete(id: u64, result: Result<bool, &str>) {
+    match result {
+        Ok(true) => set_result(id, "moderation.result_succeeded", None),
+        Ok(false) => set_result(id, "moderation.result_simulated", None),
+        Err(error) => set_result(id, "moderation.result_failed", Some(error)),
+    }
+}
+
+pub(crate) fn unknown(id: u64) {
+    set_result(id, "moderation.result_unknown", None);
+}
+
+fn set_result(id: u64, outcome: &str, detail: Option<&str>) {
+    let id = id.to_string();
+    let changed = STATE.with_borrow_mut(|state| {
+        let Some(row) = state.log.iter_mut().find(|row| row["id"] == id) else {
+            return false;
+        };
+        row["outcome"] = outcome.into();
+        if let Some(error) = detail {
+            row["detail"] = error.chars().take(200).collect::<String>().into();
+        }
+        true
+    });
+    if changed {
+        crate::host::changed();
+    }
+}
+
 /// The words of a message as rules compare them: split on spaces, without the punctuation around them
 /// (an emoji or a letter of any script stays).
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -229,17 +288,8 @@ pub fn check(engine: &Rc<Engine>, chat: &Chat) {
     let Some(outcome) = outcome else {
         return;
     };
-    STATE.with_borrow_mut(|state| {
-        state.next_id = state.next_id.wrapping_add(1);
-        if state.log.len() >= LOG {
-            state.log.pop_back();
-        }
-        let text: String = chat.text.chars().take(200).collect();
-        state.log.push_front(
-            json!({"id": state.next_id.to_string(), "when": crate::fmt::now_secs(), "platform": chat.platform,
-            "user": chat.user, "text": text, "rule": rule.name, "outcome": outcome}),
-        );
-    });
+    let text: String = chat.text.chars().take(200).collect();
+    let id = record(&chat.platform, &chat.user, &text, &rule.name, outcome);
     if outcome.starts_with("moderation.rule_sent") {
         let line = Line {
             platform: chat.platform.clone(),
@@ -248,9 +298,10 @@ pub fn check(engine: &Rc<Engine>, chat: &Chat) {
             user_id: chat.user_id.clone(),
             ..Line::default()
         };
-        engine.moderate(&line, act);
+        engine.moderate_with(&line, act, move |result| {
+            complete(id, result.as_ref().copied().map_err(String::as_str))
+        });
     }
-    crate::host::changed();
 }
 
 fn most(platform: &str) -> u64 {
@@ -588,7 +639,7 @@ pub fn tables(engine: &Rc<Engine>) -> [Value; 2] {
                 let when = crate::fmt::shown_when(row["when"].as_u64().unwrap_or_default().min(i64::MAX as u64) as i64);
                 let key = row["outcome"].as_str().unwrap_or_default();
                 let outcome = crate::i18n::lookup(key).unwrap_or(key);
-                json!({"id": row["id"], "name": row["user"], "enabled": true,
+                json!({"id": row["id"], "name": row["user"], "enabled": true, "detail": row["detail"],
                     "cells": [when, platform_name(row["platform"].as_str().unwrap_or_default()), row["user"], row["text"], row["rule"], outcome]})
             })
             .collect();
@@ -632,6 +683,29 @@ mod tests {
 
     fn obj(value: Value) -> Obj {
         value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn results_replace_pending_rows_and_external_approval_keeps_held_text_private() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        STATE.with_borrow_mut(|state| *state = State::default());
+        let id = browser_review(false);
+        assert_eq!(
+            STATE.with_borrow(|state| state.log[0]["outcome"].clone()),
+            "moderation.result_pending"
+        );
+        complete(id, Err("Approval unavailable"));
+        assert_eq!(
+            STATE.with_borrow(|state| state.log[0]["outcome"].clone()),
+            "moderation.result_failed"
+        );
+        browser_resolved_elsewhere();
+        STATE.with_borrow_mut(|state| {
+            assert_eq!(state.log[0]["outcome"], "moderation.result_external");
+            assert_eq!(state.log[0]["text"], "");
+            assert_eq!(state.log[0]["user"], "");
+            *state = State::default();
+        });
     }
 
     fn hits(rule: &Rule, text: &str) -> bool {

@@ -24,15 +24,18 @@ const FILES: &[(&str, &[u8])] = &[
 #[derive(Default)]
 pub struct Bridge {
     links: RefCell<HashMap<&'static str, Link>>,
-    raiders: RefCell<VecDeque<(String, std::time::Instant)>>,
+    raiders: RefCell<VecDeque<(String, String, std::time::Instant)>>,
+    raid_channels: RefCell<VecDeque<(String, String)>>,
 }
 
 struct Link {
     session: String,
     video: String,
     tx: mpsc::Sender<String>,
+    ready: bool,
     held: Vec<Value>,
-    pending: HashMap<String, oneshot::Sender<bool>>,
+    seen_holds: VecDeque<String>,
+    pending: HashMap<String, (u64, oneshot::Sender<bool>)>,
 }
 
 // Shutdown can cancel the server task without reaching the end of its socket loop.
@@ -40,6 +43,39 @@ struct Session<'a> {
     bridge: &'a Bridge,
     platform: &'static str,
     id: String,
+}
+
+struct Review<'a> {
+    pending: Option<(&'a Bridge, &'a str, &'a str)>,
+    audit: u64,
+    finished: bool,
+}
+
+impl Review<'_> {
+    fn finish(mut self, result: Result<bool, &str>) {
+        self.finished = true;
+        crate::core::moderation_rules::complete(self.audit, result);
+    }
+}
+
+impl Drop for Review<'_> {
+    fn drop(&mut self) {
+        if let Some((bridge, session, message)) = self.pending {
+            if let Some(link) = bridge
+                .links
+                .borrow_mut()
+                .get_mut("youtube")
+                .filter(|link| link.session == session)
+            {
+                if link.pending.get(message).is_some_and(|(audit, _)| *audit == self.audit) {
+                    link.pending.remove(message);
+                }
+            }
+        }
+        if !self.finished {
+            crate::core::moderation_rules::unknown(self.audit);
+        }
+    }
 }
 
 impl Drop for Session<'_> {
@@ -70,6 +106,41 @@ fn id(value: &Value) -> Option<&str> {
 }
 
 impl Bridge {
+    pub fn feed(&self, platform: &str) -> Option<bool> {
+        self.links.borrow().get(platform).map(|link| link.ready)
+    }
+
+    fn set_feed(&self, platform: &str, ready: bool) {
+        let changed = self
+            .links
+            .borrow_mut()
+            .get_mut(platform)
+            .is_some_and(|link| std::mem::replace(&mut link.ready, ready) != ready);
+        if changed {
+            crate::host::chat();
+        }
+    }
+
+    pub fn remember_raid_channel(&self, id: &str, name: &str) {
+        if id.is_empty() || name.is_empty() || !self.links.borrow().contains_key("twitch") {
+            return;
+        }
+        let mut channels = self.raid_channels.borrow_mut();
+        channels.retain(|(previous, _)| previous != id);
+        if channels.len() == 16 {
+            channels.pop_front();
+        }
+        channels.push_back((id.into(), name.into()));
+    }
+
+    pub fn raid_channel(&self, id: &str) -> Option<String> {
+        self.raid_channels
+            .borrow()
+            .iter()
+            .find(|(channel, _)| channel == id)
+            .map(|(_, name)| name.clone())
+    }
+
     pub fn held(&self) -> Vec<Value> {
         self.links
             .borrow()
@@ -78,44 +149,60 @@ impl Bridge {
             .unwrap_or_default()
     }
 
+    pub fn known_hold(&self, video: &str, message: &str) -> bool {
+        self.links
+            .borrow()
+            .get("youtube")
+            .is_some_and(|link| link.video == video && link.seen_holds.iter().any(|id| id == message))
+    }
+
     pub fn forget_youtube(&self, message: &str, approved: bool) {
+        let mut external = false;
         let removed = self.links.borrow_mut().get_mut("youtube").is_some_and(|link| {
             let before = link.held.len();
             link.held.retain(|h| h["msgId"] != message);
             if approved {
-                if let Some(reply) = link.pending.remove(message) {
+                let was_held = link
+                    .seen_holds
+                    .iter()
+                    .position(|id| id == message)
+                    .and_then(|index| link.seen_holds.remove(index))
+                    .is_some();
+                if let Some((_, reply)) = link.pending.remove(message) {
                     let _ = reply.send(true);
+                } else {
+                    external = was_held;
                 }
             }
             before != link.held.len()
         });
+        if external {
+            crate::core::moderation_rules::browser_resolved_elsewhere();
+        }
         if removed {
             crate::host::chat();
         }
     }
 
-    pub fn take_raider(&self, message: &str) -> bool {
+    pub fn take_raider(&self, message: &str) -> Option<String> {
         let mut pending = self.raiders.borrow_mut();
-        pending.retain(|(_, at)| at.elapsed() < Duration::from_secs(15));
-        let Some(at) = pending.iter().position(|(id, _)| id == message) else {
-            return false;
-        };
-        pending.remove(at);
-        true
+        pending.retain(|(_, _, at)| at.elapsed() < Duration::from_secs(15));
+        let index = pending.iter().position(|(id, _, _)| id == message)?;
+        pending.remove(index).map(|(_, source, _)| source)
     }
 
-    fn raid(&self, engine: &Engine, message: &str) {
-        if engine.mark_chat_raider(message) {
+    fn raid(&self, engine: &Engine, message: &str, source: &str) {
+        if engine.mark_chat_raider(message, source) {
             return;
         }
         let mut waiting = self.raiders.borrow_mut();
-        if waiting.iter().any(|(id, _)| id == message) {
+        if waiting.iter().any(|(id, _, _)| id == message) {
             return;
         }
         if waiting.len() >= 64 {
             waiting.pop_front();
         }
-        waiting.push_back((message.into(), std::time::Instant::now()));
+        waiting.push_back((message.into(), source.into(), std::time::Instant::now()));
     }
 }
 
@@ -197,17 +284,29 @@ pub async fn decide(engine: &Rc<Engine>, message: &str, allow: bool, confirmed: 
         {
             return Err(tr("chat.browser_gone").into());
         }
-        engine.youtube_start().ban_user(&video, &user).await?;
+        let review = Review {
+            pending: None,
+            audit: crate::core::moderation_rules::browser_review(true),
+            finished: false,
+        };
+        let result = engine.youtube_start().ban_user(&video, &user).await;
+        review.finish(result.as_ref().map(|_| true).map_err(String::as_str));
+        result?;
         engine.moderator_bridge.forget_youtube(message, false);
         return Ok(());
     }
-    let (session, rx) = {
+    let (session, audit, rx) = {
         let mut links = engine.moderator_bridge.links.borrow_mut();
         let link = links
             .get_mut("youtube")
             .ok_or_else(|| tr("chat.browser_disconnected").to_owned())?;
-        if !link.held.iter().any(|h| h["msgId"] == message) {
-            return Err(tr("chat.browser_gone").into());
+        let held = link
+            .held
+            .iter()
+            .find(|held| held["msgId"] == message)
+            .ok_or_else(|| tr("chat.browser_gone").to_owned())?;
+        if held["canApprove"] == false {
+            return Err(tr("chat.browser_cannot_approve").into());
         }
         if link.pending.contains_key(message) {
             return Err(tr("chat.browser_waiting").into());
@@ -216,22 +315,27 @@ pub async fn decide(engine: &Rc<Engine>, message: &str, allow: bool, confirmed: 
             .try_send(json!({"op": "approve", "id": message}).to_string())
             .map_err(|_| tr("chat.browser_disconnected").to_owned())?;
         let (tx, rx) = oneshot::channel();
-        link.pending.insert(message.into(), tx);
-        (link.session.clone(), rx)
+        let audit = crate::core::moderation_rules::browser_review(false);
+        link.pending.insert(message.into(), (audit, tx));
+        (link.session.clone(), audit, rx)
     };
-    if matches!(tokio::time::timeout(Duration::from_secs(6), rx).await, Ok(Ok(true))) {
-        return Ok(());
+    let review = Review {
+        pending: Some((&engine.moderator_bridge, &session, message)),
+        audit,
+        finished: false,
+    };
+    let error = tr("chat.browser_review_failed");
+    match tokio::time::timeout(Duration::from_secs(6), rx).await {
+        Ok(Ok(true)) => {
+            review.finish(Ok(true));
+            Ok(())
+        }
+        Ok(Ok(false)) => {
+            review.finish(Err(error));
+            Err(error.into())
+        }
+        _ => Err(error.into()),
     }
-    if let Some(link) = engine
-        .moderator_bridge
-        .links
-        .borrow_mut()
-        .get_mut("youtube")
-        .filter(|l| l.session == session)
-    {
-        link.pending.remove(message);
-    }
-    Err(tr("chat.browser_review_failed").into())
 }
 
 pub async fn serve<S>(engine: &Rc<Engine>, ws: tokio_tungstenite::WebSocketStream<S>)
@@ -271,7 +375,9 @@ where
             session: session.clone(),
             video: video.into(),
             tx,
+            ready: false,
             held: Vec::new(),
+            seen_holds: VecDeque::new(),
             pending: HashMap::new(),
         },
     );
@@ -319,13 +425,20 @@ where
 }
 
 fn incoming(engine: &Rc<Engine>, platform: &str, data: &Value) {
-    let Some(message) = id(&data["id"]) else { return };
     let bridge = &engine.moderator_bridge;
+    if data["op"] == "feed" {
+        if let Some(ready) = data["ready"].as_bool() {
+            bridge.set_feed(platform, ready);
+        }
+        return;
+    }
+    let Some(message) = id(&data["id"]) else { return };
     match (platform, data["op"].as_str()) {
-        ("twitch", Some("raid"))
-            if id(&data["source"]).is_some_and(|source| source.bytes().all(|b| b.is_ascii_digit())) =>
-        {
-            bridge.raid(engine, message);
+        ("twitch", Some("raid")) => {
+            if let Some(source) = id(&data["source"]).filter(|source| source.bytes().all(|b| b.is_ascii_digit())) {
+                bridge.set_feed(platform, true);
+                bridge.raid(engine, message, source);
+            }
         }
         ("youtube", Some("held")) => {
             let Some(user) = data["user"].as_str().filter(|s| !s.trim().is_empty() && s.len() <= 300) else {
@@ -340,8 +453,15 @@ fn incoming(engine: &Rc<Engine>, platform: &str, data: &Value) {
             if engine.chat_has_message("youtube", message) {
                 return;
             }
+            bridge.set_feed(platform, true);
             if let Some(link) = bridge.links.borrow_mut().get_mut("youtube") {
-                if link.held.iter().any(|h| h["msgId"] == message) {
+                let entry = json!({"platform": "youtube", "msgId": message, "user": user, "text": text,
+                    "userId": id(&data["userId"]).unwrap_or_default(), "canApprove": data["canApprove"] != false});
+                if let Some(held) = link.held.iter_mut().find(|held| held["msgId"] == message) {
+                    if *held != entry {
+                        *held = entry;
+                        crate::host::chat();
+                    }
                     return;
                 }
                 if link.held.len() >= 20 {
@@ -350,17 +470,20 @@ fn incoming(engine: &Rc<Engine>, platform: &str, data: &Value) {
                         link.pending.remove(id);
                     }
                 }
-                link.held.push(
-                    json!({"platform": "youtube", "msgId": message, "user": user, "text": text,
-                    "userId": id(&data["userId"]).unwrap_or_default()}),
-                );
+                if !link.seen_holds.iter().any(|id| id == message) {
+                    if link.seen_holds.len() == 64 {
+                        link.seen_holds.pop_front();
+                    }
+                    link.seen_holds.push_back(message.into());
+                }
+                link.held.push(entry);
             }
             crate::host::chat();
         }
         ("youtube", Some("removed")) => bridge.forget_youtube(message, false),
         ("youtube", Some("approved")) => bridge.forget_youtube(message, true),
         ("youtube", Some("reviewFailed")) => {
-            if let Some(tx) = bridge
+            if let Some((_, tx)) = bridge
                 .links
                 .borrow_mut()
                 .get_mut("youtube")
@@ -403,11 +526,18 @@ mod tests {
             assert_eq!(
                 lines
                     .iter()
-                    .filter(|line| line.raider)
-                    .map(|line| (line.platform.as_str(), line.msg_id.as_str()))
+                    .filter_map(|line| Some((
+                        line.platform.as_str(),
+                        line.msg_id.as_str(),
+                        line.raid_source.as_deref()?
+                    )))
                     .collect::<Vec<_>>(),
-                [("twitch", "before"), ("twitch", "after")]
+                [("twitch", "before", "987"), ("twitch", "after", "987")]
             );
+            let line = lines.iter().find(|line| line.raid_source.is_some()).unwrap();
+            assert!(crate::core::chat::overlay_line(&e, line, "")
+                .get("raidSource")
+                .is_none());
         });
     }
 
@@ -423,7 +553,9 @@ mod tests {
                     session: "local-test-session".into(),
                     video: "12345678901".into(),
                     tx,
+                    ready: true,
                     held: Vec::new(),
+                    seen_holds: VecDeque::new(),
                     pending: HashMap::new(),
                 },
             );
@@ -433,7 +565,19 @@ mod tests {
                 &json!({"op":"held","id":"review","user":"Ana","text":"held message"}),
             );
             assert_eq!(e.moderator_bridge.held()[0]["text"], "held message");
+            assert!(e.moderator_bridge.known_hold("12345678901", "review"));
+            assert!(!e.moderator_bridge.known_hold("abcdef12345", "review"));
             assert!(!e.chat_has_message("youtube", "review"));
+            let cancelled = tokio::task::spawn_local({
+                let e = e.clone();
+                async move { decide(&e, "review", true, false).await }
+            });
+            assert!(rx.recv().await.is_some());
+            cancelled.abort();
+            assert!(cancelled.await.unwrap_err().is_cancelled());
+            assert!(!e.moderator_bridge.links.borrow()["youtube"]
+                .pending
+                .contains_key("review"));
             let (result, ()) = tokio::join!(decide(&e, "review", true, false), async {
                 let command: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
                 assert_eq!(command, json!({"op":"approve","id":"review"}));
@@ -446,6 +590,7 @@ mod tests {
             });
             assert!(result.is_ok());
             assert!(e.moderator_bridge.held().is_empty());
+            assert!(!e.moderator_bridge.known_hold("12345678901", "review"));
             assert!(!e.chat_has_message("youtube", "review"));
         });
     }
@@ -462,7 +607,9 @@ mod tests {
                     session: "local-test-session".into(),
                     video: "12345678901".into(),
                     tx,
+                    ready: true,
                     held: Vec::new(),
+                    seen_holds: VecDeque::new(),
                     pending: HashMap::new(),
                 },
             );

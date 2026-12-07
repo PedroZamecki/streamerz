@@ -3113,6 +3113,9 @@ pub(crate) fn handle_notification(
                     );
                 }
                 "raid" => {
+                    engine
+                        .moderator_bridge
+                        .remember_raid_channel(es(d, "/user_id"), es(d, "/user_name"));
                     populate_user_vars(
                         &mut args,
                         es(d, "/user_id"),

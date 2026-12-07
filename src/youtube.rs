@@ -2230,7 +2230,11 @@ pub async fn read_chat_with_standby(
                 let mut live_actions = Vec::new();
                 if let Some(actions) = c["actions"].as_array() {
                     for act in actions.iter().filter(|a| recent.first(a)) {
-                        if is_history_item(act, joined_usec) {
+                        let id = act
+                            .pointer("/addChatItemAction/item/liveChatTextMessageRenderer/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if is_history_item(act, joined_usec) && !engine.moderator_bridge.known_hold(&video, id) {
                             if let Some(l) = innertube_action_to_line(act) {
                                 initial_hist.push(l);
                             }
@@ -2736,6 +2740,12 @@ pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
         }
         let item = chat_item(act).unwrap_or(&Value::Null);
         if let Some(msg) = item.get("liveChatTextMessageRenderer") {
+            if let Some(target) = act
+                .pointer("/replaceChatItemAction/targetItemId")
+                .and_then(Value::as_str)
+            {
+                engine.moderator_bridge.forget_youtube(target, true);
+            }
             if let Some(id) = msg["id"].as_str() {
                 engine.moderator_bridge.forget_youtube(id, true);
             }

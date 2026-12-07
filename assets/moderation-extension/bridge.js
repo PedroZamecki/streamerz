@@ -47,11 +47,17 @@ chrome.action.onClicked.addListener(async tab => {
             if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount < 32_768) {
               socket.send(JSON.stringify(data));
             }
+            if (data.op === "feed") {
+              badge(tabId, data.ready ? "ON" : "...", data.ready ?
+                "Disconnect this moderator chat from Streamerz" : "Waiting for this tab's moderator feed");
+            }
           });
           active = true;
-          badge(tabId, "ON", "Disconnect this moderator chat from Streamerz");
+          badge(tabId, "...", "Waiting for this tab's moderator feed");
         } else if (message.op === "approve") {
           tabPort?.postMessage(message);
+        } else if (message.op === "idle") {
+          tabPort?.postMessage({ op: "refresh" });
         }
       } catch {
         socket.close();

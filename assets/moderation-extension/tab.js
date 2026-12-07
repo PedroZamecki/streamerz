@@ -16,6 +16,7 @@ if (!globalThis.streamerzModerationTab) {
     window.addEventListener("message", read);
     port.onMessage.addListener(({ op, id }) => {
       if (op === "approve") post("approve", { id });
+      if (op === "refresh") post("refresh");
     });
     port.onDisconnect.addListener(() => {
       window.removeEventListener("message", read);
