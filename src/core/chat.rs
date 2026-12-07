@@ -1011,7 +1011,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
-        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "me": my_names(&config),
+        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "hoverPause": !config.window.chat_no_hover_pause, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
     }}))
 }
@@ -1841,6 +1841,12 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
             json!({"type": "switch", "value": !window.chat_still_emotes}),
         ),
         row(
+            "chat_hover_pause",
+            tr("chat.opt_hover_pause"),
+            "",
+            json!({"type": "switch", "value": !window.chat_no_hover_pause}),
+        ),
+        row(
             "chat_youtube_tag",
             tr("chat.opt_yt_tag"),
             "",
@@ -1933,6 +1939,10 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
         "chat_animated" => {
             let on = on()?;
             engine.change(|config| config.window.chat_still_emotes = !on);
+        }
+        "chat_hover_pause" => {
+            let on = on()?;
+            engine.change(|config| config.window.chat_no_hover_pause = !on);
         }
         "chat_youtube_tag" => {
             let on = on()?;
@@ -2127,6 +2137,28 @@ mod tests {
 
     // With the history full, every line trimmed off for the limits made the next read fill the view again:
     // a busy chat sent and drew the whole log at every read.
+    #[test]
+    fn holding_still_under_the_mouse_is_an_option_the_window_is_told() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            assert_eq!(
+                read(&engine, &json!({})).unwrap()["chat"]["hoverPause"],
+                true,
+                "on by default"
+            );
+            set_option(&engine, "chat_hover_pause", &json!(false)).unwrap();
+            assert!(engine.config().window.chat_no_hover_pause);
+            assert_eq!(read(&engine, &json!({})).unwrap()["chat"]["hoverPause"], false);
+            let row = options(&engine)
+                .iter()
+                .flat_map(|section| section["rows"].as_array().cloned().unwrap_or_default())
+                .find(|row| row["key"] == "chat_hover_pause")
+                .unwrap();
+            assert_eq!(row["control"]["value"], false);
+        });
+    }
+
     #[test]
     fn a_chat_trimmed_for_its_limits_sends_only_the_lines_that_went() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());

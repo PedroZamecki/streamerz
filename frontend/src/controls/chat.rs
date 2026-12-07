@@ -373,6 +373,11 @@ impl ChatView {
         }
         let fade = chat["fadeIn"].as_u64().unwrap_or(0);
         super::picture::set_still(chat["stillEmotes"] == true);
+        if chat["hoverPause"] == false {
+            for pane in &mut self.panes {
+                pane.paused = false;
+            }
+        }
         let now = std::time::Instant::now();
         for line in &fresh {
             self.want(line);
@@ -544,7 +549,8 @@ impl ChatView {
     fn hover_pane(&mut self, pane: usize, hovered: bool, cx: &mut Context<Self>) {
         let Some(shown) = self.panes.get_mut(pane) else { return };
         if hovered {
-            shown.paused = shown.scroller.read(cx).is_following_tail();
+            // Off in the chat options: it goes on under the mouse too.
+            shown.paused = self.model["chat"]["hoverPause"] != false && shown.scroller.read(cx).is_following_tail();
             return;
         }
         if std::mem::take(&mut shown.paused) {
@@ -3898,6 +3904,27 @@ mod tests {
                     assert!(!view.panes[0].paused);
                     assert_eq!(view.panes[0].seqs, [1, 2, 3, 4, 5]);
                     assert_eq!(view.panes[0].held, 0);
+                });
+            })
+            .unwrap();
+        }
+
+        // Holding still under the mouse can be turned off in the chat options.
+        #[gpui_kit::test]
+        fn a_pane_goes_on_under_the_mouse_when_the_option_is_off(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    let mut model = base_chat((1..=3).map(line).collect(), true, 3);
+                    model["chat"]["hoverPause"] = false.into();
+                    view.update_model(model, window, cx);
+                    view.hover_pane(0, true, cx);
+                    assert!(!view.panes[0].paused);
+                    let mut model = base_chat((4..=5).map(line).collect(), false, 5);
+                    model["chat"]["hoverPause"] = false.into();
+                    view.update_model(model, window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3, 4, 5]);
                 });
             })
             .unwrap();
