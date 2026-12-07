@@ -14,6 +14,15 @@
   31% less of its own (PSS 9.1 to 6.3 MB). The window no longer loads OpenGL's driver beside Vulkan, big
   logos are drawn from a small size, the translations are built into the program instead of read at start,
   the relocations are packed and, hidden, library code is given back too and comes back a page at a time.
+- [x] Faster pages: a page shows in the first frame after the click (read when the button goes down, the
+  old page kept until the new one is ready), and under a flood of changes the open page is read a few times
+  a second instead of about a hundred. Under 400 chat messages a second a page switch took up to 24 s, now
+  about 0.2 s.
+- [x] Lighter under load: a client that stays far behind on events is let go (one that never read kept
+  every event: 422 MB after 12 minutes, now 132 MB), HTTP connections are capped, downloaded pictures are
+  kept within a budget and animated ones played by one clock, and Twitch pins are asked about only while
+  the chat shows. The chat keeps its scroll when a line is removed or changed.
+- [x] `dev/torture.py`: a stress test that drives everything at once and watches for leaks.
 
 ## Version 1.10.2: bug fixes
 

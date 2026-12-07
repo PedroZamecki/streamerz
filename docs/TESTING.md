@@ -87,6 +87,15 @@ predictions, title) runs only on the test account, by hand, from a checklist in 
 Hidden RSS and idle CPU before and after, in the PR. Fakes and scenarios are never part of a normal start:
 they cost nothing when the app runs.
 
+`dev/torture.py BINARY` runs everything at once in cycles of load and a quiet minute: chat on the four
+platforms with emotes and a growing community, 200 commands, timers, queues, events, clients that subscribe
+(two never read), connect and leave, DoAction over WebSocket and HTTP, and the window switching pages and
+closing. It samples memory and CPU of the program and the window every second and writes `summary.json`:
+memory left after each quiet minute should stay level, and a slope is a leak. `--regulars` keeps the same
+500 viewers (what still grows is a leak, not the community), `--hidden` leaves the window closed,
+`--server-only` gives only what Streamer.bot can take too, and `--streamerbot` gives that load to the real
+one for comparison.
+
 ## Version 1.5.0 local verification
 
 Linux, 2026-11-04: formatting and clippy passed, with 420 unit and scenario tests passed and 10 ignored.
