@@ -240,7 +240,14 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "raise")) {
                             let _ = window_handle.update(cx, |_, window, _| window.activate_window());
                         }
+                        if value["navigation"].is_array() {
+                            let navigation = value["navigation"].clone();
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.set_navigation(navigation, window, cx))
+                            });
+                        }
                         view.update(cx, |view, cx| {
+                            view.core_changed();
                             let topics = value["topics"].as_array();
                             if status_may_change(topics.map(Vec::as_slice)) {
                                 view.request_status();

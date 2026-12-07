@@ -64,6 +64,29 @@ pub const NAV: &[Section] = &[
     ),
 ];
 
+/// What the window is for: everything, or only moderating a chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Workspace {
+    #[default]
+    Automation,
+    Moderation,
+}
+
+impl Workspace {
+    pub fn is_automation(&self) -> bool {
+        *self == Workspace::Automation
+    }
+}
+
+/// The pages the moderation workspace keeps: the rest are for building and running a stream.
+const MODERATION: &[&str] = &["Chat", "Moderation", "Accounts", "Community", "Settings"];
+
+/// Whether `page` is in the window's navigation in this workspace.
+pub fn shows(workspace: Workspace, page: &str) -> bool {
+    workspace.is_automation() || MODERATION.contains(&page)
+}
+
 /// A page's domain: its id in lower case with underscores (`Stream Apps` is `stream_apps`).
 pub fn domain(page: &str) -> String {
     page.to_lowercase().replace(' ', "_")
@@ -77,11 +100,12 @@ pub fn page_of(domain: &str) -> Option<&'static str> {
         .find(|id| self::domain(id) == domain)
 }
 
-pub fn snapshot() -> serde_json::Value {
-    serde_json::json!(NAV.iter().map(|(id, label, pages)| {
-        serde_json::json!({"id": id, "label": crate::i18n::tr(label), "pages": pages.iter().map(|(id, label, icon)| {
+pub fn snapshot(workspace: Workspace) -> serde_json::Value {
+    serde_json::json!(NAV.iter().filter_map(|(id, label, pages)| {
+        let pages: Vec<_> = pages.iter().filter(|(id, _, _)| shows(workspace, id)).map(|(id, label, icon)| {
             serde_json::json!({"id": id, "label": crate::i18n::tr(label), "icon": icon, "view": crate::core::view::supports(&domain(id))})
-        }).collect::<Vec<_>>()})
+        }).collect();
+        (!pages.is_empty()).then(|| serde_json::json!({"id": id, "label": crate::i18n::tr(label), "pages": pages}))
     }).collect::<Vec<_>>())
 }
 
@@ -108,5 +132,29 @@ mod tests {
         assert_eq!(page_of("stream_apps"), Some("Stream Apps"));
         assert_eq!(page_of("user_card"), None);
         assert_eq!(page_of(""), None);
+    }
+
+    #[test]
+    fn the_moderation_workspace_keeps_only_its_pages_and_drops_empty_sections() {
+        let all = snapshot(Workspace::Automation);
+        assert_eq!(all.as_array().unwrap().len(), NAV.len());
+        let moderation = snapshot(Workspace::Moderation);
+        let pages: Vec<&str> = moderation
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|section| section["pages"].as_array().unwrap())
+            .map(|page| page["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(pages, ["Chat", "Accounts", "Community", "Moderation", "Settings"]);
+        let sections: Vec<&str> = moderation
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(sections, ["Live", "App"]);
+        assert!(shows(Workspace::Moderation, "Chat") && !shows(Workspace::Moderation, "Actions"));
+        assert!(shows(Workspace::Automation, "Actions"));
     }
 }

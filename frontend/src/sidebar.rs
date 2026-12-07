@@ -18,11 +18,14 @@ pub struct Sidebar {
     pub version: String,
     pub selected: String,
     pub folded: bool,
+    /// The window is too narrow for the full navigation (told by the window: a cached view isn't drawn
+    /// again for a width that doesn't change its own).
+    pub small: bool,
 }
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let small = f32::from(window.viewport_size().width) < 700.;
+        let small = self.small;
         let narrow = small || self.folded;
         let mut navigation = div()
             .id("navigation")
@@ -64,6 +67,40 @@ impl Render for Sidebar {
                         });
                     }
                 })),
+        );
+        // The workspace: everything, or only what moderating a chat needs (it has no Actions page).
+        let moderating = !self
+            .navigation
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|section| section["pages"].as_array().into_iter().flatten())
+            .any(|page| page["id"] == "Actions");
+        let workspace_tip = if moderating {
+            tr("nav.workspace.all")
+        } else {
+            tr("nav.workspace.moderation")
+        };
+        // Beside the fold button, or under it while the navigation is folded.
+        let fold_button = fold_button.map(|row| if narrow { row.flex_col() } else { row.justify_between() });
+        let fold_button = fold_button.child(
+            Button::new("workspace")
+                .text_color(theme::nav_foreground(cx))
+                .small()
+                .ghost()
+                .w(px(theme::CONTROL_HEIGHT))
+                .h(px(theme::CONTROL_HEIGHT))
+                .px(px(0.))
+                .selected(moderating)
+                .child(Icon::empty().path("icons/shield.svg").size_4())
+                .accessibility_label(workspace_tip)
+                .tooltip(workspace_tip)
+                .on_click(move |_, _, _| {
+                    crate::send(
+                        serde_json::json!({"request": "StreamerzCoreSetting", "domain": "settings",
+                            "key": "workspace", "value": u64::from(!moderating), "id": "workspace:set"}),
+                    );
+                }),
         );
         let selected_bg = theme::nav_selected_bg(cx);
         for (group, section) in self.navigation.as_array().into_iter().flatten().enumerate() {

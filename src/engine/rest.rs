@@ -258,6 +258,7 @@ impl Engine {
         }
         self.log_chat(chat);
         self.spoke(chat);
+        crate::core::moderation_rules::check(self, chat);
         // Keep a snapshot of matching commands only. Ordinary messages must not clone every
         // command and all of its fields; release the config borrow before any command can edit it.
         let cmds: Vec<Obj> = {

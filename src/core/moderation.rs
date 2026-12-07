@@ -1862,6 +1862,9 @@ fn refresh(engine: &Rc<Engine>) -> Result<Value, String> {
 }
 
 pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str) -> Result<Value, String> {
+    if let Some(done) = super::moderation_rules::act(engine, action, item_id) {
+        return done;
+    }
     match action {
         "refresh" => refresh(engine),
         "kick_open" | "tiktok_open" => {
@@ -2077,6 +2080,7 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
             s.error.clear();
         });
     }
+    let [rules, rule_log] = super::moderation_rules::tables(engine);
     let mut model = SNAPSHOT.with_borrow(|s| {
         let rows: Vec<_> = s.rows.iter().filter_map(|row| {
             let id = row["user_id"].as_str()?;
@@ -2187,7 +2191,7 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
             "columns": [column("user", "moderation.user", 180), column("type", "moderation.type", 110), column("expires", "moderation.expires", 160), column("reason", "moderation.reason", 220), column("moderator", "moderation.moderator", 140)],
             "rows": rows, "empty": tr("moderation.empty"), "search": true,
             "actions": [{"entity": "moderation_twitch_ban", "id": "ban", "label": tr("moderation.ban_title"), "icon": "plus", "needs": "none", "top": true, "enabled": !s.busy}, refresh_button, button_if(button("unban", "moderation.unban", "user", true), s.loaded && !s.busy)]
-        }, kick, youtube, linked, results, requests, automod, terms, shield, super::moderation_settings::table(engine), super::moderation_chat::table(engine), super::moderation_suspicious::table(engine), super::moderation_activity::table(engine), tiktok]})
+        }, kick, youtube, linked, results, requests, automod, terms, shield, super::moderation_settings::table(engine), super::moderation_chat::table(engine), super::moderation_suspicious::table(engine), super::moderation_activity::table(engine), tiktok, rules, rule_log]})
     });
     let options: Vec<_> = model["tables"]
         .as_array()

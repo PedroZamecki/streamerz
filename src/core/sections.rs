@@ -180,6 +180,18 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
             "sun",
             vec![
                 row(
+                    "workspace",
+                    tr("settings.workspace"),
+                    tr("settings.workspace.about"),
+                    choice(
+                        usize::from(!config.workspace.is_automation()),
+                        vec![
+                            tr("settings.workspace.automation").into(),
+                            tr("settings.workspace.moderation").into(),
+                        ],
+                    ),
+                ),
+                row(
                     "theme",
                     tr("settings.theme"),
                     tr("settings.theme.about"),
@@ -589,6 +601,17 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             engine.change(|config| config.locale = code.into());
             i18n::set(code);
         }
+        ("settings", "workspace") => {
+            use super::navigation::{shows, Workspace};
+            let workspace = [Workspace::Automation, Workspace::Moderation][need_index(2)?];
+            engine.change(|config| {
+                config.workspace = workspace;
+                // The page left open may not be in this workspace: it opens on the chat.
+                if !shows(workspace, &config.window.tab) {
+                    config.window.tab = "Chat".into();
+                }
+            });
+        }
         ("settings", "animations") => {
             let value = need_bool()?;
             engine.change(|config| config.animations = value);
@@ -917,8 +940,17 @@ mod tests {
             assert!(set(&engine, "settings", "nonsense", &json!(true)).is_err());
             assert!(act(&engine, "settings", "nonsense").is_err());
             let model = read(&engine, "settings").unwrap();
-            let theme = model["sections"][1]["rows"][0].clone();
+            let theme = model["sections"][1]["rows"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["key"] == "theme"))
+                .cloned()
+                .unwrap_or_default();
             assert_eq!(theme["control"]["value"], 2);
+            set(&engine, "settings", "workspace", &json!(1)).unwrap();
+            assert!(!engine.config().workspace.is_automation(), "moderation");
+            assert!(set(&engine, "settings", "workspace", &json!(2)).is_err());
+            set(&engine, "settings", "workspace", &json!(0)).unwrap();
+            assert!(engine.config().workspace.is_automation());
             // Spotify: connecting needs a client ID, and a new ID forgets any saved login.
             assert!(act(&engine, "spotify", "connect").is_err());
             engine.change(|config| {

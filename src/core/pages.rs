@@ -1426,6 +1426,9 @@ pub fn external_fields(engine: &Rc<Engine>, kind: &str) -> Option<&'static [crat
     if let Some(fields) = super::moderation_chat::external_fields(kind) {
         return Some(fields);
     }
+    if let Some(fields) = super::moderation_rules::external_fields(kind) {
+        return Some(fields);
+    }
     if let Some(fields) = super::moderation_settings::external_fields(kind) {
         return Some(fields);
     }
@@ -1470,6 +1473,9 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str, item_id: &str) -> Option<R
         return Some(form);
     }
     if let Some(form) = super::moderation_chat::external_form(engine, kind) {
+        return Some(form);
+    }
+    if let Some(form) = super::moderation_rules::external_form(engine, kind) {
         return Some(form);
     }
     if let Some(form) = super::moderation_settings::external_form(engine, kind) {
@@ -1567,6 +1573,9 @@ pub fn save_external(
         return Some(saved);
     }
     if let Some(saved) = super::moderation_chat::save_external(engine, kind, item.clone()) {
+        return Some(saved);
+    }
+    if let Some(saved) = super::moderation_rules::save_external(engine, kind, item.clone()) {
         return Some(saved);
     }
     if let Some(saved) = super::moderation_settings::save_external(engine, kind, item.clone()) {

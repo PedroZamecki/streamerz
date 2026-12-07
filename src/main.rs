@@ -287,6 +287,9 @@ pub struct Config {
     /// Accounts explicitly linked by the user for cross-platform moderation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moderation_links: Vec<core::moderation::LinkedPerson>,
+    /// Phrases that delete, time out or ban by themselves, and whether that's off, previewed or done.
+    #[serde(default, skip_serializing_if = "core::moderation_rules::Rules::is_empty")]
+    pub moderation_rules: core::moderation_rules::Rules,
     /// Spotify is opt-in and makes requests only when used.
     #[serde(default)]
     pub spotify: spotify::SpotifyConfig,
@@ -302,6 +305,9 @@ pub struct Config {
     /// The window as it was left.
     #[serde(default)]
     pub window: WindowState,
+    /// The pages the window shows: all of them, or only the ones for moderating.
+    #[serde(default, skip_serializing_if = "core::navigation::Workspace::is_automation")]
+    pub workspace: core::navigation::Workspace,
     /// What a new release does: ask first, install in the background, or nothing.
     pub updates: update::Updates,
     pub notifications: notify::Settings,
@@ -367,6 +373,8 @@ impl Default for Config {
             youtube: youtube::YouTubeConfig::default(),
             youtube_moderation_bans: Vec::new(),
             moderation_links: Vec::new(),
+            moderation_rules: Default::default(),
+            workspace: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
             donations: donations::DonationsConfig::default(),
