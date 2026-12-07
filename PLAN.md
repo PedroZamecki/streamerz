@@ -53,6 +53,14 @@
   platform, sparing VIPs or subscribers if asked. They start Off; Preview lists what they would do, Enforce
   does it, at most 20 at once and 2 a second per platform and once a minute per person.
 - [x] The chat holds still under the mouse and shows how many new lines wait; they come in when it leaves.
+- [x] Attach to late and replaced moderator feeds. Keep Twitch raid sources in private chat and show
+  YouTube holds independently of the available approval controls. Report moderation results in the workspace.
+- [x] Let actions opt into Chat, user card, message and event quick actions. Use the selected line or user
+  for contextual arguments and give desktop and MCP the same operation.
+- [x] Localize the bundled Chat overlay's like settings and summary default. Update liker rows by user
+  and unsubscribe while the feature is off.
+- [x] Bound pending external events by count and bytes, bound TikTok frame ingress, and skip creating
+  duplicate payloads. Keep modified emotes within their cache budget and transform them off the UI thread.
 
 - [ ] Verify Twitch and YouTube moderation in signed-in moderator tabs on live test channels.
 - [ ] Run the full release checks and measure a hidden window with Twitch and OBS connected.
