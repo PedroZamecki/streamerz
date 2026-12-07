@@ -28,7 +28,8 @@
   9 GB and kept it, used 5 cores and answered DoAction in 28 ms (WebSocket) and 62 ms (HTTP) at p95.
   Streamerz peaked at 62 MB (250 MB with its window open), used a third of a core (1.4 cores with the
   window, drawn in software) and answered in 1 and 2.6 ms; its memory after each quiet minute stayed level
-  (0.06 MB an hour).
+  (0.06 MB an hour). With every client reading, Streamer.bot still reached 2.9 GB and 5 cores (16 and 21 ms
+  at p95): the clients that never read cost it 6 GB, the rest is its own.
 - [x] The window draws only what changed: a page read again the same (a timer moving a counter the page
   doesn't show) is not drawn again (25% of a core to 0.3% on a software renderer). A chat trimmed for its
   limits sends the lines that went instead of the whole chat again, the narrow navigation follows the
