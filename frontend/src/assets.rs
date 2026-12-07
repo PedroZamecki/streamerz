@@ -199,6 +199,75 @@ const BUNDLED: &[(&str, &[u8])] = &[
 ];
 
 pub struct Assets;
+/// The largest side a bundled picture is drawn from. GPUI rasterizes an `img` SVG at twice its own size
+/// whatever size it's shown at, so the 1080-wide logo shown at 24 px became a 2160 x 2160 image (about
+/// 19 MB, copied once more on its way to the GPU). No picture is shown larger than 66 px.
+const LARGEST: f32 = 64.0;
+
+/// `bytes`, or for an SVG whose own size is larger than `LARGEST` (and that has a viewBox, so the drawing
+/// scales with it) the same SVG with a smaller width and height.
+fn fitted(bytes: &'static [u8]) -> Cow<'static, [u8]> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Cow::Borrowed(bytes);
+    };
+    let Some(start) = text.find("<svg") else {
+        return Cow::Borrowed(bytes);
+    };
+    let Some(end) = text[start..].find('>').map(|end| start + end) else {
+        return Cow::Borrowed(bytes);
+    };
+    let tag = &text[start..end];
+    let attribute = |name: &str| {
+        let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        let len = tag[at..].find('"')?;
+        Some((at - name.len() - 3, at + len + 1, &tag[at..at + len]))
+    };
+    let Some((_, _, view)) = attribute("viewBox") else {
+        return Cow::Borrowed(bytes);
+    };
+    let numbers: Vec<f32> = view
+        .split([' ', ','])
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [_, _, view_width, view_height] = numbers[..] else {
+        return Cow::Borrowed(bytes);
+    };
+    let size = |name| attribute(name).and_then(|(_, _, v)| v.trim_end_matches("px").parse::<f32>().ok());
+    let (width, height) = (
+        size("width").unwrap_or(view_width),
+        size("height").unwrap_or(view_height),
+    );
+    let side = width.max(height);
+    // Also a size that is no number (NaN) or not above zero: left as it is.
+    if side.partial_cmp(&LARGEST) != Some(std::cmp::Ordering::Greater) || width <= 0.0 || height <= 0.0 {
+        return Cow::Borrowed(bytes);
+    }
+    // The tag without its own width and height, then the smaller ones.
+    let mut cut: Vec<(usize, usize)> = ["width", "height"]
+        .iter()
+        .filter_map(|n| attribute(n))
+        .map(|(a, b, _)| (a, b))
+        .collect();
+    cut.sort_unstable();
+    let mut out = String::with_capacity(text.len() + 32);
+    out.push_str(&text[..start]);
+    let mut at = 0;
+    for (from, to) in cut {
+        out.push_str(&tag[at..from]);
+        at = to;
+    }
+    out.push_str(&tag[at..]);
+    let scale = LARGEST / side;
+    out.push_str(&format!(
+        r#" width="{}" height="{}""#,
+        (width * scale).round(),
+        (height * scale).round()
+    ));
+    out.push_str(&text[end..]);
+    Cow::Owned(out.into_bytes())
+}
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         if let Some(name) = path.strip_prefix("icons/").and_then(|name| name.strip_suffix(".svg")) {
@@ -207,7 +276,7 @@ impl AssetSource for Assets {
             }
         }
         if let Some((_, bytes)) = BUNDLED.iter().find(|(name, _)| *name == path) {
-            return Ok(Some(Cow::Borrowed(bytes)));
+            return Ok(Some(fitted(bytes)));
         }
         gpui_kit::assets::AllAssets.load(path)
     }
@@ -228,6 +297,7 @@ impl AssetSource for Assets {
 mod tests {
     use super::{Assets, BUNDLED};
     use gpui_kit::AssetSource;
+    use std::borrow::Cow;
 
     #[test]
     fn every_bundled_picture_loads_and_is_listed_once() {
@@ -238,7 +308,7 @@ mod tests {
         assert_eq!(names.len(), count, "a path is in the table twice");
         for (name, bytes) in BUNDLED {
             assert!(!bytes.is_empty(), "{name}");
-            assert_eq!(Assets.load(name).unwrap().as_deref(), Some(*bytes), "{name}");
+            assert_eq!(Assets.load(name).unwrap(), Some(super::fitted(bytes)), "{name}");
         }
         let brands = Assets.list("brands/").unwrap();
         assert!(brands.iter().any(|name| name == "brands/streamerz-dev.svg"));
@@ -248,6 +318,29 @@ mod tests {
             .unwrap()
             .iter()
             .any(|name| name == "badges/kick-vip.svg"));
+    }
+
+    #[test]
+    fn a_large_picture_is_drawn_from_a_small_size_and_keeps_its_shape() {
+        // The logo: 1080 square, no width or height of its own.
+        let logo = Assets.load("brands/streamerz.svg").unwrap().unwrap();
+        let text = std::str::from_utf8(&logo).unwrap();
+        let tag = &text[text.find("<svg").unwrap()..];
+        let tag = &tag[..tag.find('>').unwrap()];
+        assert!(tag.contains(r#" width="64" height="64""#), "{tag}");
+        assert!(tag.contains(r#"viewBox="0 0 1080 1080""#), "{tag}");
+        // Its own width and height are replaced, the aspect kept; small pictures are left as they are.
+        let wide: &'static [u8] =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" height="175" width="350" viewBox="0 0 350 175"><g/></svg>"#;
+        assert_eq!(
+            std::str::from_utf8(&super::fitted(wide)).unwrap(),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 350 175" width="64" height="32"><g/></svg>"#
+        );
+        let small: &'static [u8] = br#"<svg viewBox="0 0 24 24"><g/></svg>"#;
+        assert!(matches!(super::fitted(small), Cow::Borrowed(_)));
+        // Without a viewBox a smaller size would cut the drawing: left alone.
+        let fixed: &'static [u8] = br#"<svg width="300" height="300"><g/></svg>"#;
+        assert!(matches!(super::fitted(fixed), Cow::Borrowed(_)));
     }
 
     #[test]
