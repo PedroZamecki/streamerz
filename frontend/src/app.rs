@@ -435,7 +435,7 @@ impl Frontend {
         });
     }
     /// The navigation view, told the chosen page and fold (it draws again only when they change).
-    fn sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.entity().downgrade();
         let sidebar = self.sidebar.get_or_insert_with(|| {
             cx.new(|_| Sidebar {
@@ -446,9 +446,11 @@ impl Frontend {
                 folded: self.folded,
             })
         });
+        // A cached view is laid out from this style alone: it carries the sidebar's width.
+        let width = sidebar_width(f32::from(window.viewport_size().width), self.folded);
         sidebar
             .clone()
-            .cached(StyleRefinement::default().flex_shrink_0().h_full())
+            .cached(StyleRefinement::default().w(px(width)).flex_shrink_0().h_full())
             .into_any_element()
     }
     pub fn select(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -944,13 +946,15 @@ pub(crate) fn window_state(bounds: WindowBounds) -> Option<Value> {
 }
 
 fn content_width_for(viewport_width: f32, folded: bool) -> f32 {
-    let narrow = viewport_width < 700. || folded;
-    let sidebar = if narrow {
+    (viewport_width - sidebar_width(viewport_width, folded) - 2. * theme::PAGE_PAD_X).max(1.)
+}
+/// The navigation's width: folded to its icons in a narrow window or when the user folded it.
+pub(crate) fn sidebar_width(viewport_width: f32, folded: bool) -> f32 {
+    if viewport_width < 700. || folded {
         theme::SIDEBAR_FOLDED_WIDTH
     } else {
         theme::SIDEBAR_WIDTH
-    };
-    (viewport_width - sidebar - 2. * theme::PAGE_PAD_X).max(1.)
+    }
 }
 /// A development build (as `src/brand.rs` decides it: debug, or built without a release version).
 pub(crate) const IS_DEV: bool = cfg!(debug_assertions) || option_env!("STREAMERZ_VERSION").is_none();
@@ -981,7 +985,7 @@ impl Render for Frontend {
         window.set_rem_size(px(16.));
         let small = f32::from(window.viewport_size().width) < 700.;
         let (title, page_icon) = page_title(&self.navigation, &self.selected);
-        let navigation = self.sidebar(cx);
+        let navigation = self.sidebar(window, cx);
         // The page frame (docs/UI.md): 16 left, 16 top, 12 bottom, 12 between its parts. It has no
         // right padding: the parts above the body take it themselves (`head`) and the body takes it
         // inside its own box, so a scrollbar sits within the 16px right gutter.
@@ -1535,6 +1539,32 @@ mod tests {
             assert_eq!(crate::controls::body::clipped_bodies(), vec![]);
         })
         .unwrap();
+    }
+
+    // The navigation is a cached view, laid out from the style it's given: given no width it took none,
+    // and the page was drawn under it from the window's edge.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn the_navigation_keeps_its_width_beside_the_page(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext};
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"}]}]);
+        for (width, expected) in [
+            (1100., crate::theme::SIDEBAR_WIDTH),
+            (540., crate::theme::SIDEBAR_FOLDED_WIDTH),
+        ] {
+            let (window, _) = open_with(cx, width, navigation.clone());
+            let shown = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    f32::from(window.find("page-title").bounds().origin.x)
+                })
+                .unwrap();
+            assert!(
+                shown >= expected,
+                "at {width} the page starts at {shown}, under the navigation"
+            );
+        }
     }
 
     // A click in the navigation once updated the navigation from inside its own click and closed the

@@ -208,11 +208,10 @@ impl Render for Sidebar {
         div()
             .flex()
             .flex_col()
-            .w(px(if narrow {
-                theme::SIDEBAR_FOLDED_WIDTH
-            } else {
-                theme::SIDEBAR_WIDTH
-            }))
+            .w(px(crate::app::sidebar_width(
+                f32::from(window.viewport_size().width),
+                self.folded,
+            )))
             .flex_shrink_0()
             .h_full()
             .px(px(theme::SPACE_SM))
