@@ -17,21 +17,43 @@ fn main() {
         .collect();
     // en_US first: it is the default and the fallback.
     codes.sort_by_key(|c| (c != "en_US", c.clone()));
-    let mut out = String::from("const LOCALES: &[(&str, &str)] = &[\n");
+    // Each language's texts as one string (every key, sorted, then every text) and an index of where each
+    // starts: nothing to parse or copy at run time (i18n.rs).
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let mut out = String::from("const LOCALES: &[Catalog] = &[\n");
     for c in codes {
-        writeln!(
+        let json = std::fs::read_to_string(dir.join(format!("{c}.json"))).unwrap();
+        let mut pairs = flat_json(&json).unwrap_or_else(|e| panic!("assets/locales/{c}.json: {e}"));
+        // A key written twice: the last one counts, as with any JSON reader.
+        pairs.reverse();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs.dedup_by(|a, b| a.0 == b.0);
+        let mut text = String::new();
+        let mut index = Vec::with_capacity(pairs.len());
+        for (key, _) in &pairs {
+            index.push([text.len(), key.len(), 0, 0]);
+            text.push_str(key);
+        }
+        for (entry, (_, value)) in index.iter_mut().zip(&pairs) {
+            entry[2] = text.len();
+            entry[3] = value.len();
+            text.push_str(value);
+        }
+        let file = out_dir.join(format!("locale-{c}.txt"));
+        std::fs::write(&file, &text).unwrap();
+        write!(
             out,
-            "    ({c:?}, include_str!({:?})),",
-            dir.join(format!("{c}.json")).display()
+            "    Catalog {{ code: {c:?}, text: include_str!({:?}), index: &[",
+            file.display()
         )
         .unwrap();
+        for [a, b, c, d] in index {
+            write!(out, "[{a},{b},{c},{d}],").unwrap();
+        }
+        out.push_str("] },\n");
     }
     out.push_str("];\n");
-    std::fs::write(
-        std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("locales.rs"),
-        out,
-    )
-    .unwrap();
+    std::fs::write(out_dir.join("locales.rs"), out).unwrap();
     docs();
 }
 
@@ -235,4 +257,108 @@ fn dev_version() {
         hash,
         if dirty { "-dirty" } else { "" }
     );
+}
+
+/// A flat `{"key": "text", ...}` JSON object (the locale files), as its pairs in file order.
+fn flat_json(json: &str) -> Result<Vec<(String, String)>, String> {
+    let mut p = Json {
+        s: json.as_bytes(),
+        at: 0,
+    };
+    p.eat(b'{')?;
+    let mut pairs = Vec::new();
+    p.space();
+    if p.s.get(p.at) == Some(&b'}') {
+        p.at += 1;
+    } else {
+        loop {
+            let key = p.string()?;
+            p.eat(b':')?;
+            pairs.push((key, p.string()?));
+            p.space();
+            match p.s.get(p.at) {
+                Some(b',') => p.at += 1,
+                Some(b'}') => {
+                    p.at += 1;
+                    break;
+                }
+                _ => return Err(format!("expected , or }} at byte {}", p.at)),
+            }
+        }
+    }
+    p.space();
+    if p.at != p.s.len() {
+        return Err(format!("text after the object at byte {}", p.at));
+    }
+    Ok(pairs)
+}
+
+struct Json<'a> {
+    s: &'a [u8],
+    at: usize,
+}
+
+impl Json<'_> {
+    fn space(&mut self) {
+        while matches!(self.s.get(self.at), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, c: u8) -> Result<(), String> {
+        self.space();
+        if self.s.get(self.at) != Some(&c) {
+            return Err(format!("expected {} at byte {}", c as char, self.at));
+        }
+        self.at += 1;
+        Ok(())
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let digits = self
+            .s
+            .get(self.at..self.at + 4)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        let n = digits
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .ok_or(format!("bad \\u at byte {}", self.at))?;
+        self.at += 4;
+        Ok(n)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.eat(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            let c = *self.s.get(self.at).ok_or("a string never ends")?;
+            self.at += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let e = *self.s.get(self.at).ok_or("a string never ends")?;
+                    self.at += 1;
+                    match e {
+                        b'"' | b'\\' | b'/' => out.push(e),
+                        b'b' => out.push(8),
+                        b'f' => out.push(12),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let mut code = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&code) && self.s.get(self.at..self.at + 2) == Some(b"\\u") {
+                                self.at += 2;
+                                code = 0x10000 + ((code - 0xD800) << 10) + (self.hex4()?.wrapping_sub(0xDC00) & 0x3FF);
+                            }
+                            let c = char::from_u32(code).ok_or(format!("bad \\u at byte {}", self.at))?;
+                            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
+                        _ => return Err(format!("bad escape at byte {}", self.at)),
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        String::from_utf8(out).map_err(|e| e.to_string())
+    }
 }

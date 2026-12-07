@@ -1410,7 +1410,11 @@ fn main() {
     // In Flatpak, settings and caches stay in the host's folders, shared with every other copy.
     sandbox::use_host_folders();
     if std::env::args_os().any(|arg| arg == "--frontend") {
-        if let Err(error) = streamerz_frontend::run() {
+        let texts = streamerz_frontend::Texts {
+            choose: i18n::set,
+            lookup: i18n::lookup,
+        };
+        if let Err(error) = streamerz_frontend::run(texts) {
             eprintln!("Streamerz frontend: {error}");
             std::process::exit(1);
         }

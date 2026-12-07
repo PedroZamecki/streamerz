@@ -1,22 +1,21 @@
-//! The core supplies the active translation catalog once at renderer startup.
+//! Texts are the core's own tables, in the same program file: the handshake names the language, and
+//! `tr` looks a key up in place, nothing copied into the window.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
-static CATALOG: OnceLock<HashMap<String, String>> = OnceLock::new();
+/// A key's text in the language the core picked (English when that language lacks it).
+pub type Lookup = fn(&str) -> Option<&'static str>;
 
-pub fn init(value: serde_json::Value) -> Result<(), String> {
-    let catalog = serde_json::from_value(value).map_err(|error| format!("invalid translation catalog: {error}"))?;
-    CATALOG
-        .set(catalog)
+static LOOKUP: OnceLock<Lookup> = OnceLock::new();
+
+pub fn init(lookup: Lookup) -> Result<(), String> {
+    LOOKUP
+        .set(lookup)
         .map_err(|_| "translation catalog already installed".into())
 }
 
 pub fn tr(key: &'static str) -> &'static str {
-    CATALOG
-        .get()
-        .and_then(|catalog| catalog.get(key))
-        .map_or(key, String::as_str)
+    LOOKUP.get().and_then(|lookup| lookup(key)).unwrap_or(key)
 }
 
 pub fn trf(key: &'static str, vars: &[(&str, &str)]) -> String {

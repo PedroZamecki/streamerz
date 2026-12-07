@@ -3,29 +3,57 @@
 //! back to `en_US`, and a key nobody has shows as itself. To add a language, make its file with
 //! `dev/locale.py new <code> "<name>"`: it's found at build time (build.rs), with nothing to register.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 
 /// The language the keys are written in, and the fallback of all others (the first of `LOCALES`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub const DEFAULT: &str = "en_US";
 
-// `LOCALES`: every `assets/locales/<code>.json` as (code, its text), en_US first (made by build.rs).
+// `LOCALES`: every `assets/locales/<code>.json` as a `Catalog`, en_US first (made by build.rs).
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
+
+/// A language's texts, laid out at build time: `text` holds every key (sorted) and then every text, and
+/// `index` where each key and its text start and how long they are. Nothing is parsed or copied at run
+/// time: the texts stay in the program file, read from it only when shown.
+struct Catalog {
+    code: &'static str,
+    text: &'static str,
+    index: &'static [[u32; 4]],
+}
+
+impl Catalog {
+    fn at(&self, start: u32, len: u32) -> &'static str {
+        let text: &'static str = self.text;
+        &text[start as usize..(start + len) as usize]
+    }
+
+    fn get(&self, key: &str) -> Option<&'static str> {
+        let i = self
+            .index
+            .binary_search_by(|[k, n, _, _]| self.at(*k, *n).cmp(key))
+            .ok()?;
+        let [_, _, v, n] = self.index[i];
+        Some(self.at(v, n))
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.index
+            .iter()
+            .map(|&[k, kn, v, vn]| (self.at(k, kn), self.at(v, vn)))
+    }
+}
 
 /// A language's name in itself, the `locale.name` of its file.
 fn name(i: usize) -> &'static str {
-    catalog(i).get("locale.name").map_or(LOCALES[i].0, String::as_str)
+    catalog(i).get("locale.name").unwrap_or(LOCALES[i].code)
 }
 
 /// The language in use (an index of `LOCALES`).
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-/// Each language's texts, read the first time they're needed.
-static CATALOGS: [OnceLock<HashMap<String, String>>; LOCALES.len()] = [const { OnceLock::new() }; LOCALES.len()];
 
-fn catalog(i: usize) -> &'static HashMap<String, String> {
-    CATALOGS[i].get_or_init(|| serde_json::from_str(LOCALES[i].1).unwrap_or_default())
+fn catalog(i: usize) -> &'static Catalog {
+    &LOCALES[i]
 }
 
 /// Picks the language by its code; one this build doesn't have means `en_US`.
@@ -34,14 +62,14 @@ pub fn set(code: &str) {
     let i = if code.is_empty() {
         pick(&system_languages())
     } else {
-        LOCALES.iter().position(|l| l.0 == code).unwrap_or(0)
+        LOCALES.iter().position(|l| l.code == code).unwrap_or(0)
     };
     ACTIVE.store(i, Ordering::Relaxed);
 }
 
 /// The language the system asks for, as the one of this build (en_US when it has none).
 pub fn detect() -> &'static str {
-    LOCALES[pick(&system_languages())].0
+    LOCALES[pick(&system_languages())].code
 }
 
 /// The system's languages, best first, as "pt_BR" or "pt".
@@ -78,11 +106,11 @@ fn system_languages() -> Vec<String> {
 /// of the same language, for each in turn; English when none.
 fn pick(wanted: &[String]) -> usize {
     for w in wanted {
-        if let Some(i) = LOCALES.iter().position(|l| l.0 == w) {
+        if let Some(i) = LOCALES.iter().position(|l| l.code == w) {
             return i;
         }
         let lang = w.split('_').next().unwrap_or("");
-        if let Some(i) = LOCALES.iter().position(|l| l.0.split('_').next() == Some(lang)) {
+        if let Some(i) = LOCALES.iter().position(|l| l.code.split('_').next() == Some(lang)) {
             return i;
         }
     }
@@ -91,28 +119,24 @@ fn pick(wanted: &[String]) -> usize {
 
 /// The languages to choose from: code and name.
 pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
-    (0..LOCALES.len()).map(|i| (LOCALES[i].0, name(i)))
+    (0..LOCALES.len()).map(|i| (LOCALES[i].code, name(i)))
 }
 
 /// The code of the language in use (`en_US`, `pt_BR`).
 pub fn active() -> &'static str {
-    LOCALES[ACTIVE.load(Ordering::Relaxed)].0
+    LOCALES[ACTIVE.load(Ordering::Relaxed)].code
 }
 
 /// The text of `key` in the language in use.
 pub fn tr(key: &'static str) -> &'static str {
-    let i = ACTIVE.load(Ordering::Relaxed);
-    catalog(i)
-        .get(key)
-        .or_else(|| catalog(0).get(key))
-        .map_or(key, String::as_str)
+    lookup(key).unwrap_or(key)
 }
 
-/// Send the effective catalog to a separate presentation process, including fallback entries.
-pub fn snapshot() -> serde_json::Value {
-    let mut messages = catalog(0).clone();
-    messages.extend(catalog(ACTIVE.load(Ordering::Relaxed)).clone());
-    serde_json::to_value(messages).expect("translation strings serialize")
+/// The text of `key` in the language in use, English when that language lacks it, none when nobody has it.
+/// The window reads its texts with it too.
+pub fn lookup(key: &str) -> Option<&'static str> {
+    let i = ACTIVE.load(Ordering::Relaxed);
+    catalog(i).get(key).or_else(|| catalog(0).get(key))
 }
 
 /// The text of `key` with each `{name}` in it replaced by its value in `args`.
@@ -149,7 +173,7 @@ fn fill(text: &str, args: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
     use std::path::Path;
 
     fn sources(dir: &Path, out: &mut Vec<String>) {
@@ -165,25 +189,35 @@ mod tests {
 
     #[test]
     fn every_language_is_valid_and_has_every_key_of_the_english_one() {
-        assert_eq!(LOCALES[0].0, DEFAULT);
-        let keys = |i| catalog(i).keys().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(LOCALES[0].code, DEFAULT);
+        let keys = |i| catalog(i).iter().map(|(k, _)| k).collect::<BTreeSet<_>>();
         for (i, l) in LOCALES.iter().enumerate() {
-            let parsed = serde_json::from_str::<HashMap<String, String>>(l.1);
-            assert!(parsed.is_ok(), "{}.json is not a flat key to text object", l.0);
-            assert_eq!(keys(i), keys(0), "{}.json and en_US.json differ in keys", l.0);
-            assert!(!name(i).is_empty() && name(i) != l.0, "{}.json has no locale.name", l.0);
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("assets/locales/{}.json", l.code));
+            let parsed = serde_json::from_str::<HashMap<String, String>>(&std::fs::read_to_string(file).unwrap());
+            let parsed = parsed.unwrap_or_else(|e| panic!("{}.json is not a flat key to text object: {e}", l.code));
+            // The build's own reading of the file is the same as a JSON reader's.
+            assert_eq!(l.iter().count(), parsed.len(), "{}.json", l.code);
+            for (k, v) in &parsed {
+                assert_eq!(l.get(k), Some(v.as_str()), "{}.json: {k}", l.code);
+            }
+            assert_eq!(keys(i), keys(0), "{}.json and en_US.json differ in keys", l.code);
+            assert!(
+                !name(i).is_empty() && name(i) != l.code,
+                "{}.json has no locale.name",
+                l.code
+            );
             // The same {placeholders} as the English text, or a text fills in wrong.
             fn holes(t: &str) -> Vec<&str> {
                 let mut h: Vec<&str> = t.split('{').skip(1).filter_map(|r| r.split('}').next()).collect();
                 h.sort_unstable();
                 h
             }
-            for (k, v) in catalog(i) {
+            for (k, v) in catalog(i).iter() {
                 assert_eq!(
                     holes(v),
-                    holes(&catalog(0)[k]),
+                    holes(catalog(0).get(k).unwrap()),
                     "{}.json: {k} has other {{placeholders}}",
-                    l.0
+                    l.code
                 );
             }
         }
@@ -201,9 +235,9 @@ mod tests {
                 continue;
             }
             let key = code[at + 4..].split('"').next().unwrap();
-            assert!(catalog(0).contains_key(key), "tr(\"{key}\") is not in en_US.json");
+            assert!(catalog(0).get(key).is_some(), "tr(\"{key}\") is not in en_US.json");
         }
-        for key in catalog(0).keys() {
+        for (key, _) in catalog(0).iter() {
             if key != "locale.name" {
                 assert!(
                     code.contains(&format!("\"{key}\"")),
@@ -216,7 +250,7 @@ mod tests {
     #[test]
     fn the_system_language_picks_a_locale_or_english() {
         let w = |l: &[&str]| pick(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        let code = |i: usize| LOCALES[i].0;
+        let code = |i: usize| LOCALES[i].code;
         assert_eq!(code(w(&["pt_BR"])), "pt_BR");
         // Another country of a language we have: that language.
         assert_eq!(code(w(&["pt_PT"])), "pt_BR");
@@ -253,7 +287,7 @@ mod tests {
     #[test]
     fn unknown_things_fall_back() {
         set("pt_BR");
-        assert_eq!(LOCALES[ACTIVE.load(Ordering::Relaxed)].0, "pt_BR");
+        assert_eq!(LOCALES[ACTIVE.load(Ordering::Relaxed)].code, "pt_BR");
         assert_eq!(tr("tray.quit"), "Encerrar");
 
         set("xx_XX");

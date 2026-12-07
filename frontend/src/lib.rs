@@ -39,7 +39,14 @@ fn send(value: Value) {
 }
 
 /// Enter only in the renderer child. Stdout is reserved for the private core protocol.
-pub fn run() -> Result<(), Box<StreamerzError>> {
+/// What the window reads its texts with: the core's translation tables, in the same program file.
+pub struct Texts {
+    /// Picks the language by its code (the handshake's `locale`).
+    pub choose: fn(&str),
+    pub lookup: i18n::Lookup,
+}
+
+pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
     diag::init();
     let mut input = std::io::BufReader::new(std::io::stdin());
     let mut line = String::new();
@@ -48,7 +55,7 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
             "Core handshake read failed: {error}"
         )))
     })?;
-    let mut ready: Value = serde_json::from_str(&line)
+    let ready: Value = serde_json::from_str(&line)
         .map_err(|error| Box::new(StreamerzError::validation(format!("Invalid core handshake: {error}"))))?;
     if ready["event"] != "core.ready" || ready["protocol"] != 1 {
         return Err(Box::new(StreamerzError::unexpected("incompatible core protocol")));
@@ -60,7 +67,8 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
         }
     }
     diag::forward_gpui_log();
-    i18n::init(ready["translations"].take()).map_err(|error| Box::new(StreamerzError::from(error)))?;
+    (texts.choose)(ready["locale"].as_str().unwrap_or_default());
+    i18n::init(texts.lookup).map_err(|error| Box::new(StreamerzError::from(error)))?;
     diag::mark_ready(
         ready["logDir"].as_str(),
         ready["version"].as_str(),
