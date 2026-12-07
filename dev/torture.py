@@ -5,8 +5,12 @@
   python3 -P dev/torture.py --streamerbot [--minutes 3]      (the same server load on the real Streamer.bot)
   python3 -P dev/torture.py BINARY --server-only [...]       (Streamerz under that load alone, to compare)
   python3 -P dev/torture.py BINARY --regulars [...]          (no new viewers: what still grows is a leak)
+  ... --no-stall                                             (every subscriber reads: no client stays behind)
 
 Streamerz runs in dev mode (its own isolated settings, port 8097; nothing of the real install is touched).
+BINARY is a release build with the dev-ui feature: a debug or fast build turns the HTTP server off and the
+window on at start, so the HTTP load and --hidden would measure nothing. Pages are switched with the dev
+`page` command, so the press that reads a page ahead isn't part of the page switch timed here.
 The load comes in cycles, each a burst of every kind of work followed by a quiet minute; the memory left
 after each quiet minute should stay level from cycle to cycle. A leak shows as a slope.
 
@@ -460,7 +464,28 @@ def subscriber(reads):
                     failed("subscriber", e)
                     return
         else:
+            # Never reads, but notices when it's let go (the socket closes) and comes back to stall again.
             time.sleep(1)
+            try:
+                ws.s.setblocking(False)
+                gone = ws.s.recv(1, socket.MSG_PEEK) == b""
+            except BlockingIOError:
+                gone = False
+            except OSError:
+                gone = True
+            finally:
+                try:
+                    ws.s.setblocking(True)
+                except OSError:
+                    pass
+            if gone:
+                count("stalled subscribers let go")
+                try:
+                    ws.s.close()
+                    ws = connect()
+                except (OSError, EOFError, RuntimeError) as e:
+                    failed("subscriber", e)
+                    return
 
 
 def churn():
@@ -624,6 +649,7 @@ def proc(pid):
             if k == "Pss":
                 s["Pss"] = int(v.split()[0]) / 1024
         s["fds"] = len(os.listdir(f"/proc/{pid}/fd"))
+        s["pid"] = pid
         s["cmd"] = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
     except (OSError, ValueError):
         return None
@@ -709,7 +735,8 @@ def main():
         env.update(XDG_CONFIG_HOME=home, XDG_DATA_HOME=f"{home}/data", XDG_CACHE_HOME=f"{home}/cache",
                    XDG_STATE_HOME=f"{home}/state", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(PORT))
         log = open(f"{OUT}/streamerz.log", "wb")
-        app = subprocess.Popen([BIN], env=env, stdout=log, stderr=log, start_new_session=True)
+        app = subprocess.Popen([BIN] + (["--hidden"] if HIDDEN else []), env=env, stdout=log, stderr=log,
+                               start_new_session=True)
         root = app.pid
     server = http.server.ThreadingHTTPServer(("127.0.0.1", IMG_PORT), Pictures)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -741,7 +768,8 @@ def main():
     print(f"out: {OUT}", flush=True)
     per = RATE / 8
     queue = mp.Queue()
-    jobs = [(subscribers, (20, 18))]
+    # Two subscribers never read (a frozen page, a stuck script), unless --no-stall.
+    jobs = [(subscribers, (20, 20 if "--no-stall" in A else 18))]
     if not SERVER_ONLY:
         jobs += [(chatter, (i, per)) for i in range(8)]
         jobs += [(events, ())]
@@ -797,10 +825,14 @@ def main():
         after = [(s["t"], s[role]["VmRSS"]) for s in settled if role in s]
         anon = [(s["t"], s[role].get("RssAnon", 0)) for s in settled if role in s]
         burst_cpu = [b for a, b in zip(series, series[1:]) if b["burst"] and a["burst"]]
+        # CPU is counted per process: a window closed and opened again starts its count over.
         cpu = [100 * (b[role]["cpu"] - a[role]["cpu"]) / max(0.1, b["t"] - a["t"])
-               for a, b in zip(series, series[1:]) if a["burst"] and b["burst"] and role in a]
+               for a, b in zip(series, series[1:]) if a["burst"] and b["burst"] and role in a
+               and a[role].get("pid") == b[role].get("pid")]
         summary[role] = {
-            "rss_first": series[0][role]["VmRSS"], "rss_peak": peak[role]["VmRSS"], "hwm": series[-1][role]["VmHWM"],
+            "rss_first": series[0][role]["VmRSS"], "rss_peak": peak[role]["VmRSS"],
+            "hwm": max(s[role].get("VmHWM", 0) for s in series),
+            "processes": len({s[role].get("pid") for s in series}),
             "rss_after_each_quiet": [round(v, 1) for _, v in after],
             "anon_after_each_quiet": [round(v, 1) for _, v in anon],
             "leak_mb_per_hour_rss": slope(after), "leak_mb_per_hour_anon": slope(anon),
@@ -809,7 +841,7 @@ def main():
             "cpu_burst_mean_pct": round(statistics.mean(cpu), 1) if cpu else None,
             "cpu_burst_max_pct": round(max(cpu), 1) if cpu else None,
             "cpu_idle_pct": round(100 * (s1[role]["cpu"] - s0[role]["cpu"]) / max(0.1, s1["t"] - s0["t"]), 2)
-            if role in s0 and role in s1 else None,
+            if role in s0 and role in s1 and s0[role].get("pid") == s1[role].get("pid") else None,
         }
     json.dump(samples, open(f"{OUT}/samples.json", "w"))
     json.dump(summary, open(f"{OUT}/summary.json", "w"), indent=1)
