@@ -216,10 +216,67 @@ async function opened(state, context) {
   return socket;
 }
 
-test("the hello says the extension can relay a live's socket", async () => {
+test("the hello says the extension can relay a live's socket and hand off moderation", async () => {
   const { state, context } = worker();
   const socket = await opened(state, context);
-  assert.deepEqual(JSON.parse(socket.sent[0]).features, ["relay"]);
+  assert.deepEqual(JSON.parse(socket.sent[0]).features, ["relay", "moderation_handoff"]);
+});
+
+test("moderation_handoff opens or reuses a non-incognito TikTok tab without touching cookies or offscreen", async () => {
+  const { state, context, call } = worker();
+  let cookieReads = 0;
+  context.chrome.cookies.getAll = async () => { cookieReads++; return state.cookies; };
+  state.tabs = [
+    { id: 1, windowId: 1, url: "https://www.tiktok.com/@creator/live", incognito: true },
+    { id: 2, windowId: 1, url: "https://www.tiktok.com/@other/live", incognito: false },
+  ];
+  const created = structuredClone(await call({ op: "moderation_handoff", channel: "@Creator", target: "live" }));
+  assert.deepEqual(created, {
+    ok: true,
+    reused: false,
+    target: "live",
+    url: "https://www.tiktok.com/@Creator/live",
+  });
+  assert.equal(cookieReads, 0, "handoff must not read or export cookies");
+  assert.equal(state.creates, 0, "handoff must not create an offscreen context");
+  assert.equal(state.tabs.length, 3);
+
+  let focusedWindow = null;
+  context.chrome.windows.update = async (id, changes) => { focusedWindow = { id, ...changes }; };
+  const reused = structuredClone(await call({ op: "moderation_handoff", channel: "creator", target: "live" }));
+  assert.deepEqual(reused, {
+    ok: true,
+    reused: true,
+    target: "live",
+    url: "https://www.tiktok.com/@creator/live",
+  });
+  assert.equal(state.tabs.length, 3, "existing non-incognito tab is reused");
+  assert.equal(focusedWindow?.focused, true);
+
+  const profile = structuredClone(await call({ op: "moderation_handoff", channel: "creator", target: "user_profile", user: "@viewer.1" }));
+  assert.deepEqual(profile, {
+    ok: true,
+    reused: false,
+    target: "user_profile",
+    url: "https://www.tiktok.com/@viewer.1",
+  });
+});
+
+test("moderation_handoff rejects invalid targets and stale disconnects mid-flight", async () => {
+  const { state, context, call } = worker();
+  await assert.rejects(call({ op: "moderation_handoff", channel: "../evil", target: "live" }), err => err.code === "invalid_target");
+  await assert.rejects(call({ op: "moderation_handoff", channel: "creator", target: "user_profile", user: "bad user" }), err => err.code === "invalid_target");
+  await assert.rejects(call({ op: "moderation_handoff", channel: "creator", target: "user_profile", user: "" }), err => err.code === "invalid_target");
+  assert.equal(state.tabs.length, 0);
+
+  let finishQuery;
+  context.chrome.tabs.query = () => new Promise(resolve => { finishQuery = () => resolve([]); });
+  const pending = call({ op: "moderation_handoff", channel: "creator", target: "live" });
+  await new Promise(resolve => setImmediate(resolve));
+  vm.runInContext("generation++", context);
+  finishQuery();
+  await assert.rejects(pending, err => err.code === "stale_session");
+  assert.equal(state.tabs.length, 0);
 });
 
 test("a relayed live keeps the hidden context, and its frames go to Streamerz", async () => {

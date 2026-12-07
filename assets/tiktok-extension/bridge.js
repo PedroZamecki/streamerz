@@ -146,6 +146,34 @@ async function context() {
   try { await creating; } finally { creating = null; }
 }
 
+const TIKTOK_HANDLE_RE = /^[a-zA-Z0-9._]{1,64}$/;
+function moderationHandoffUrl(m) {
+  const target = m.target === "user_profile" ? "user_profile" : "live";
+  const clean = value => String(value || "").trim().replace(/^@+/, "");
+  const channel = clean(m.channel);
+  if (!TIKTOK_HANDLE_RE.test(channel) || channel === "." || channel === "..") {
+    throw Object.assign(new Error("Invalid TikTok channel handle."), { code: "invalid_target" });
+  }
+  if (target === "user_profile") {
+    const user = clean(m.user);
+    if (!TIKTOK_HANDLE_RE.test(user) || user === "." || user === "..") {
+      throw Object.assign(new Error("Invalid TikTok username."), { code: "invalid_target" });
+    }
+    return { target, url: `${ORIGIN}/@${user}` };
+  }
+  return { target, url: `${ORIGIN}/@${channel}/live` };
+}
+
+function sameTikTokPath(tabUrl, expectedUrl) {
+  try {
+    const a = new URL(tabUrl || "");
+    const b = new URL(expectedUrl);
+    return a.origin === b.origin && a.pathname.replace(/\/+$/, "").toLowerCase() === b.pathname.replace(/\/+$/, "").toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 async function handle(m) {
   const epoch = generation;
   if (m.op === "close") { await closeContext(); return {}; }
@@ -158,6 +186,22 @@ async function handle(m) {
     }
     await ext.tabs.create({ url: "https://www.tiktok.com/login", active: true });
     return {};
+  }
+  if (m.op === "moderation_handoff") {
+    const { target, url } = moderationHandoffUrl(m);
+    const tabs = await ext.tabs.query({ url: `${ORIGIN}/*` });
+    if (epoch !== generation) throw Object.assign(new Error("Streamerz closed"), { code: "stale_session" });
+    const existing = tabs.find(t => !t.incognito && sameTikTokPath(t.url, url));
+    if (existing) {
+      await ext.tabs.update(existing.id, { active: true });
+      if (epoch !== generation) throw Object.assign(new Error("Streamerz closed"), { code: "stale_session" });
+      await ext.windows.update(existing.windowId, { focused: true });
+      if (epoch !== generation) throw Object.assign(new Error("Streamerz closed"), { code: "stale_session" });
+      return { ok: true, reused: true, target, url };
+    }
+    await ext.tabs.create({ url, active: true });
+    if (epoch !== generation) throw Object.assign(new Error("Streamerz closed"), { code: "stale_session" });
+    return { ok: true, reused: false, target, url };
   }
   if (m.op === "session") {
     const keep = new Set(["ttwid", "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "tt-target-idc"]);
@@ -305,7 +349,7 @@ async function connect() {
       }
     }, 20000);
     socket.send(JSON.stringify({ op: "hello", token: s.token, protocol: PROTOCOL,
-      version: ext.runtime.getManifest().version, features: ["relay"] }));
+      version: ext.runtime.getManifest().version, features: ["relay", "moderation_handoff"] }));
   };
   socket.onmessage = async e => {
     let m;

@@ -1811,6 +1811,9 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
         "ChatroomUpdatedEvent" => {
             let modes = kick_chat_modes(data);
             engine.set_chat_modes("kick", modes);
+            if let Some(m) = modes {
+                crate::core::moderation_kick::chat_modes_event(engine, channel, &m);
+            }
             let enabled = |key: &str| data[key].as_bool().or_else(|| data[key]["enabled"].as_bool());
             if let Some(m) = modes {
                 args.insert("emoteMode".into(), m.emote_only.into());
@@ -2142,7 +2145,8 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 {
                     args.insert("duration".into(), dur.into());
                 }
-                engine.chat_pinned(p);
+                engine.chat_pinned(p.clone());
+                crate::core::moderation_kick::pin_event(engine, channel, true, &p.msg_id, &p.by);
                 kick(
                     engine,
                     T_KICK_MESSAGE_PINNED,
@@ -2154,9 +2158,11 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
         }
         "PinnedMessageDeletedEvent" => {
             engine.chat_unpinned("kick", "");
-            if let Some(id) = data.pointer("/message/id").and_then(Value::as_str) {
-                args.insert("messageId".into(), id.into());
+            let msg_id = data.pointer("/message/id").and_then(Value::as_str).unwrap_or("");
+            if !msg_id.is_empty() {
+                args.insert("messageId".into(), msg_id.into());
             }
+            crate::core::moderation_kick::pin_event(engine, channel, false, msg_id, "");
             kick(
                 engine,
                 T_KICK_MESSAGE_UNPINNED,
@@ -2166,6 +2172,7 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
             );
         }
         "MessageDeletedEvent" => {
+            crate::core::moderation_kick::message_deleted_event(engine, channel, data);
             let msg_id = data.pointer("/message/id").and_then(Value::as_str).unwrap_or("");
             engine.chat_remove("kick", msg_id, "");
             args.insert("messageId".into(), msg_id.into());

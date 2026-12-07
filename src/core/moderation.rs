@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::{cell::RefCell, rc::Rc};
 
 pub const DOMAIN: &str = "moderation";
+pub use super::moderation_kick::ban_event as kick_ban_event;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct YouTubeBan {
@@ -308,7 +309,7 @@ fn link_fingerprint(engine: &Engine, link: &LinkedPerson) -> String {
     let owner = youtube_account(engine);
     let bans = youtube_ban_ids(engine, &link.youtube);
     let twitch = account(engine);
-    let kick = kick_account(engine);
+    let kick = super::moderation_kick::account(engine);
     let config = engine.config();
     let bytes = serde_json::to_vec(&(
         &link.twitch,
@@ -328,9 +329,7 @@ fn link_fingerprint(engine: &Engine, link: &LinkedPerson) -> String {
 
 fn form_fingerprint(engine: &Engine, kind: &str) -> String {
     use sha2::{Digest, Sha256};
-    let key = if kind.starts_with("moderation_kick_") {
-        kick_account(engine)
-    } else if kind == "moderation_youtube_ban" {
+    let key = if kind == "moderation_youtube_ban" {
         youtube_target(engine)
     } else {
         account(engine)
@@ -408,6 +407,12 @@ const BAN_FIELDS: &[F] = &[
 ];
 
 pub fn external_fields(kind: &str) -> Option<&'static [F]> {
+    if let Some(fields) = super::moderation_kick::external_fields(kind) {
+        return Some(fields);
+    }
+    if let Some(fields) = super::moderation_tiktok::external_fields(kind) {
+        return Some(fields);
+    }
     if kind == "moderation_term" || kind.starts_with("moderation_term:") {
         return Some(TERM_FIELDS);
     }
@@ -422,24 +427,25 @@ pub fn external_fields(kind: &str) -> Option<&'static [F]> {
     }
     let kind = kind.split_once(':').map_or(kind, |(base, _)| base);
     match kind {
-        "moderation_twitch_ban" | "moderation_kick_ban" => Some(BAN_FIELDS),
-        "moderation_kick_unban" => Some(&BAN_FIELDS[..1]),
+        "moderation_twitch_ban" => Some(BAN_FIELDS),
         "moderation_youtube_ban" => Some(&BAN_FIELDS[..2]),
         _ => None,
     }
 }
 
 pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, String>> {
+    if let Some(form) = super::moderation_kick::external_form(engine, kind) {
+        return Some(form);
+    }
+    if let Some(form) = super::moderation_tiktok::external_form(engine, kind) {
+        return Some(form);
+    }
     let (base, expected) = kind
         .split_once(':')
         .map_or((kind, None), |(base, hash)| (base, Some(hash)));
     let guarded = matches!(
         base,
-        "moderation_term"
-            | "moderation_twitch_ban"
-            | "moderation_kick_ban"
-            | "moderation_kick_unban"
-            | "moderation_youtube_ban"
+        "moderation_term" | "moderation_twitch_ban" | "moderation_youtube_ban"
     );
     let form_kind = if guarded {
         let hash = form_fingerprint(engine, base);
@@ -567,15 +573,11 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
         ));
     }
     let schema = external_fields(kind)?;
-    let kick = base.starts_with("moderation_kick_");
     let youtube = base == "moderation_youtube_ban";
-    let unban = base == "moderation_kick_unban";
     let item = json!({"user": "", "duration": 0, "reason": ""});
     let labels = [
         if youtube {
             tr("moderation.youtube_user")
-        } else if kick {
-            tr("moderation.kick_login")
         } else {
             tr("moderation.login")
         },
@@ -591,22 +593,24 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
         })
         .collect();
     Some(Ok(
-        json!({"kind": form_kind, "title": if unban { tr("moderation.unban") } else { tr("moderation.ban_title") }, "okLabel": tr("moderation.apply"),
-        "json": false, "notes": if unban { vec![] } else if youtube { vec![tr("moderation.youtube_duration_note")] } else if kick { vec![tr("moderation.kick_duration_note")] } else { vec![tr("moderation.duration_note")] }, "new": item, "item": item, "fields": fields}),
+        json!({"kind": form_kind, "title": tr("moderation.ban_title"), "okLabel": tr("moderation.apply"),
+        "json": false, "notes": if youtube { vec![tr("moderation.youtube_duration_note")] } else { vec![tr("moderation.duration_note")] }, "new": item, "item": item, "fields": fields}),
     ))
 }
 
 pub fn save_external(engine: &Rc<Engine>, kind: &str, item: Obj) -> Option<Result<Value, String>> {
+    if let Some(saved) = super::moderation_kick::save_external(engine, kind, item.clone()) {
+        return Some(saved);
+    }
+    if let Some(saved) = super::moderation_tiktok::save_external(engine, kind, item.clone()) {
+        return Some(saved);
+    }
     let (base, hash) = kind
         .split_once(':')
         .map_or((kind, None), |(base, hash)| (base, Some(hash)));
     if matches!(
         base,
-        "moderation_term"
-            | "moderation_twitch_ban"
-            | "moderation_kick_ban"
-            | "moderation_kick_unban"
-            | "moderation_youtube_ban"
+        "moderation_term" | "moderation_twitch_ban" | "moderation_youtube_ban"
     ) {
         if hash != Some(form_fingerprint(engine, base).as_str()) {
             return Some(Err(tr("moderation.account_changed").into()));
@@ -654,9 +658,6 @@ fn save_direct(engine: &Rc<Engine>, kind: &str, item: Obj) -> Option<Result<Valu
     }
     if kind == "moderation_youtube_ban" {
         return Some(youtube_ban(engine, &item));
-    }
-    if kind == "moderation_kick_ban" || kind == "moderation_kick_unban" {
-        return Some(kick_action(engine, kind == "moderation_kick_unban", &item));
     }
     if kind != "moderation_twitch_ban" {
         return None;
@@ -855,7 +856,11 @@ fn apply_link(engine: &Rc<Engine>, id: &str, item: &Obj) -> Result<Value, String
     let twitch = engine.twitch();
     let kick = engine.kick();
     let youtube = engine.youtube();
-    let accounts = [account(engine), kick_account(engine), youtube_target(engine)];
+    let accounts = [
+        account(engine),
+        super::moderation_kick::account(engine),
+        youtube_target(engine),
+    ];
     let youtube_bans = youtube_ban_ids(engine, &link.youtube);
     let engine = engine.clone();
     crate::host::changed();
@@ -917,7 +922,7 @@ fn apply_link(engine: &Rc<Engine>, id: &str, item: &Obj) -> Result<Value, String
             rows.push(cross_result("twitch", &link.twitch, result));
         }
         if on[1] {
-            let result = if kick_account(&engine) != accounts[1] {
+            let result = if super::moderation_kick::account(&engine) != accounts[1] {
                 Err(tr("moderation.account_changed").into())
             } else if let Some(kick) = kick {
                 if unban {
@@ -934,6 +939,31 @@ fn apply_link(engine: &Rc<Engine>, id: &str, item: &Obj) -> Result<Value, String
                 Err(tr("moderation.kick_disconnected").into())
             };
             if result.is_ok() {
+                let detail = if unban {
+                    format!("ID {}", link.kick)
+                } else if duration == 0 {
+                    reason.clone()
+                } else {
+                    let mins = duration.div_ceil(60).clamp(1, 10_080);
+                    let dur = crate::i18n::trf("moderation.kick_minutes", &[("minutes", &mins.to_string())]);
+                    if reason.is_empty() {
+                        dur
+                    } else {
+                        format!("{dur}: {reason}")
+                    }
+                };
+                super::moderation_kick::record_local_action(
+                    &engine,
+                    if unban {
+                        "unban"
+                    } else if duration == 0 {
+                        "ban"
+                    } else {
+                        "timeout"
+                    },
+                    &link.kick,
+                    &detail,
+                );
                 succeeded.push("kick".into());
             } else {
                 failed.push("kick".into());
@@ -1002,125 +1032,14 @@ fn cross_result(platform: &str, id: &str, result: Result<(), String>) -> Value {
 }
 
 #[derive(Default)]
-struct KickState {
+struct ActionState {
     account: String,
     generation: u64,
     busy: bool,
     message: String,
     error: bool,
 }
-thread_local! { static KICK: RefCell<KickState> = RefCell::default(); }
-thread_local! { static YOUTUBE: RefCell<KickState> = RefCell::default(); }
-
-#[derive(Default)]
-struct KickObserved {
-    account: String,
-    generation: u64,
-    rows: Vec<Value>,
-}
-thread_local! { static KICK_OBSERVED: RefCell<KickObserved> = RefCell::default(); }
-
-/// Kick's chat feed can report new bans, but cannot establish the complete current list.
-pub fn kick_ban_event(engine: &Rc<Engine>, channel: &str, data: &Value) {
-    let configured = crate::kick::clean_kick_channel(&engine.config().kick.channel);
-    if configured.is_empty() || !configured.eq_ignore_ascii_case(channel) {
-        return;
-    }
-    let id = data["user"]["id"]
-        .as_u64()
-        .or_else(|| data["user"]["id"].as_str().and_then(|s| s.parse().ok()))
-        .filter(|id| *id != 0);
-    let Some(id) = id else {
-        return;
-    };
-    let key = kick_account(engine);
-    KICK_OBSERVED.with_borrow_mut(|s| {
-        if s.account != key {
-            *s = KickObserved {
-                account: key,
-                ..KickObserved::default()
-            };
-        }
-        s.generation = s.generation.wrapping_add(1);
-        s.rows.retain(|row| row["id"].as_u64() != Some(id));
-        if s.rows.len() >= 100 {
-            s.rows.remove(0);
-        }
-        s.rows.push(
-            json!({"id": id, "generation": s.generation, "name": data["user"]["username"], "permanent": data["permanent"],
-            "reason": data["reason"], "moderator": data["banned_by"]["username"], "expires": data["expires_at"]}),
-        );
-    });
-    crate::host::changed();
-}
-
-fn kick_unban_observed(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
-    let user_id = id
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id != 0)
-        .ok_or_else(|| tr("moderation.kick_select").to_string())?;
-    let key = kick_account(engine);
-    let observed_generation = KICK_OBSERVED.with_borrow(|s| {
-        if s.account != key {
-            return None;
-        }
-        s.rows
-            .iter()
-            .find(|row| row["id"] == user_id)?
-            .get("generation")?
-            .as_u64()
-    });
-    let Some(observed_generation) = observed_generation else {
-        return Err(tr("moderation.kick_select").into());
-    };
-    let kick = engine
-        .kick()
-        .ok_or_else(|| tr("moderation.kick_disconnected").to_string())?;
-    if KICK.with_borrow(|s| s.busy && s.account == key) {
-        return Err(tr("moderation.working").into());
-    }
-    let generation = KICK.with_borrow_mut(|s| {
-        s.generation = s.generation.wrapping_add(1);
-        s.account = key.clone();
-        s.busy = true;
-        s.error = false;
-        s.message.clear();
-        s.generation
-    });
-    let engine = engine.clone();
-    crate::host::changed();
-    tokio::task::spawn_local(async move {
-        let result = kick.unban_user_id(user_id).await;
-        if kick_account(&engine) != key {
-            return;
-        }
-        let ok = result.is_ok();
-        KICK.with_borrow_mut(|s| {
-            if s.account != key || s.generation != generation {
-                return;
-            }
-            s.busy = false;
-            match result {
-                Ok(()) => s.message = tr("moderation.action_done").into(),
-                Err(error) => {
-                    s.error = true;
-                    s.message = error;
-                }
-            }
-        });
-        if ok && KICK.with_borrow(|s| s.account == key && s.generation == generation) {
-            KICK_OBSERVED.with_borrow_mut(|s| {
-                if s.account == key {
-                    s.rows
-                        .retain(|row| row["id"] != user_id || row["generation"] != observed_generation);
-                }
-            });
-        }
-        crate::host::changed();
-    });
-    Ok(json!({"accepted": true}))
-}
+thread_local! { static YOUTUBE: RefCell<ActionState> = RefCell::default(); }
 
 fn youtube_account(engine: &Engine) -> String {
     engine
@@ -1197,76 +1116,6 @@ fn finish_youtube(account: &str, generation: u64, result: Result<(), String>) {
         }
     });
     crate::host::changed();
-}
-
-fn kick_account(engine: &Engine) -> String {
-    let config = engine.config();
-    format!(
-        "{}|{}",
-        config.kick.channel,
-        config.kick.broadcaster.as_ref().map_or(0, |a| a.user_id)
-    )
-}
-
-fn kick_action(engine: &Rc<Engine>, unban: bool, item: &Obj) -> Result<Value, String> {
-    let user = item
-        .get("user")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .trim_start_matches('@')
-        .to_string();
-    let duration = item.get("duration").and_then(Value::as_u64);
-    let reason = item
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if user.is_empty() || (!unban && (duration.is_none_or(|d| d > 604_800) || reason.chars().count() > 100)) {
-        return Err(tr("moderation.kick_invalid").into());
-    }
-    let duration = duration.unwrap_or_default();
-    let kick = engine
-        .kick()
-        .ok_or_else(|| tr("moderation.kick_disconnected").to_string())?;
-    let account = kick_account(engine);
-    if KICK.with_borrow(|s| s.busy && s.account == account) {
-        return Err(tr("moderation.working").into());
-    }
-    let generation = KICK.with_borrow_mut(|s| {
-        s.generation = s.generation.wrapping_add(1);
-        s.account = account.clone();
-        s.busy = true;
-        s.message.clear();
-        s.error = false;
-        s.generation
-    });
-    crate::host::changed();
-    tokio::task::spawn_local(async move {
-        let result = if unban {
-            kick.unban_user(&user).await
-        } else if duration == 0 {
-            kick.ban_user(&user, &reason).await
-        } else {
-            kick.timeout_user(&user, duration, &reason).await
-        };
-        KICK.with_borrow_mut(|s| {
-            if s.account != account || s.generation != generation {
-                return;
-            }
-            s.busy = false;
-            match result {
-                Ok(()) => s.message = tr("moderation.action_done").into(),
-                Err(error) => {
-                    s.error = true;
-                    s.message = error;
-                }
-            }
-        });
-        crate::host::changed();
-    });
-    Ok(json!({"accepted": true}))
 }
 
 #[derive(Default)]
@@ -1870,27 +1719,14 @@ pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str) -> Result<Value, St
     if let Some(done) = super::moderation_rules::act(engine, action, item_id) {
         return done;
     }
+    if let Some(done) = super::moderation_kick::act(engine, action, item_id) {
+        return done;
+    }
+    if let Some(done) = super::moderation_tiktok::act(engine, action, item_id) {
+        return done;
+    }
     match action {
         "refresh" => refresh(engine),
-        "kick_open" | "tiktok_open" => {
-            let channel = if action == "kick_open" {
-                crate::kick::clean_kick_channel(&engine.config().kick.channel)
-            } else {
-                crate::tiktok::clean_tiktok_channel(&engine.config().tiktok.channel)
-            };
-            if channel.is_empty() {
-                return Err(tr("moderation.channel_missing").into());
-            }
-            let channel = crate::commands::url_encode(&channel);
-            let url = if action == "kick_open" {
-                format!("https://kick.com/{channel}")
-            } else {
-                format!("https://www.tiktok.com/@{channel}/live")
-            };
-            crate::oauth::open_browser(&url);
-            Ok(json!({"opened": true}))
-        }
-        "kick_unban_observed" => kick_unban_observed(engine, item_id),
         "requests_refresh" => refresh_requests(engine),
         "terms_refresh" => refresh_terms(engine),
         "term_remove" => remove_term(engine, item_id),
@@ -2042,10 +1878,10 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
     YOUTUBE.with_borrow_mut(|s| {
         if s.account != youtube_key {
             let generation = s.generation.wrapping_add(1);
-            *s = KickState {
+            *s = ActionState {
                 account: youtube_key.clone(),
                 generation,
-                ..KickState::default()
+                ..ActionState::default()
             };
         }
     });
@@ -2054,25 +1890,6 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
         json!({"id": ban.id, "name": ban.user_id, "enabled": true, "cells": [ban.user_id, ban.live_chat_id,
             ban.expires_at.map_or_else(|| tr("moderation.banned").to_string(), |expires| crate::fmt::shown_when(expires.min(i64::MAX as u64) as i64))]})
     }).collect();
-    let kick_key = kick_account(engine);
-    KICK_OBSERVED.with_borrow_mut(|s| {
-        if s.account != kick_key {
-            *s = KickObserved {
-                account: kick_key.clone(),
-                ..KickObserved::default()
-            };
-        }
-    });
-    KICK.with_borrow_mut(|s| {
-        if s.account != kick_key {
-            let generation = s.generation.wrapping_add(1);
-            *s = KickState {
-                account: kick_key,
-                generation,
-                ..KickState::default()
-            };
-        }
-    });
     let key = account(engine);
     let needs_reset = SNAPSHOT.with_borrow(|s| s.account != key);
     if needs_reset {
@@ -2099,19 +1916,8 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
             else if s.loaded { tr("moderation.loaded").to_string() } else { tr("moderation.refresh_prompt").to_string() };
         let mut refresh_button = button_if(button("refresh", "btn.refresh", "refresh-cw", false), !s.busy);
         refresh_button["top"] = true.into();
-        let kick_rows = KICK_OBSERVED.with_borrow(|seen| seen.rows.iter().rev().map(|row| json!({"id": row["id"].as_u64().unwrap_or_default().to_string(), "name": row["name"], "enabled": true,
-            "cells": [row["name"], match row["permanent"].as_bool() { Some(true) => tr("moderation.banned"), Some(false) => tr("moderation.timeout"), None => tr("actions.unknown") },
-                crate::fmt::shown_iso(row["expires"].as_str().unwrap_or_default(), true), row["reason"], row["moderator"]]})).collect::<Vec<_>>());
-        let kick = KICK.with_borrow(|kick| json!({"kind": "moderation_kick", "domain": DOMAIN,
-            "title": "Kick", "showTitle": true, "icon": "shield", "intro": tr("moderation.kick_partial"),
-            "status": if kick.busy || !kick.message.is_empty() { json!({"health": if kick.busy { "busy" } else if kick.error { "down" } else { "up" },
-                "text": if kick.busy { tr("moderation.working") } else { &kick.message }}) } else { Value::Null },
-            "columns": [column("user", "moderation.user", 180), column("type", "moderation.type", 110), column("expires", "moderation.expires", 160), column("reason", "moderation.reason", 220), column("moderator", "moderation.moderator", 140)], "rows": kick_rows, "empty": tr("moderation.kick_empty"), "search": true,
-            "actions": [{"entity": "moderation_kick_ban", "id": "kick_ban", "label": tr("moderation.ban_title"), "icon": "plus", "needs": "none", "top": true, "enabled": !kick.busy},
-                {"entity": "moderation_kick_unban", "id": "kick_unban", "label": tr("moderation.unban"), "icon": "user", "needs": "none", "top": true, "enabled": !kick.busy},
-                {"id": "kick_open", "label": tr("moderation.kick_open"), "icon": "external-link", "needs": "none", "top": true, "enabled": !engine.config().kick.channel.trim().is_empty(), "tip": engine.config().kick.channel.trim().is_empty().then(|| tr("moderation.channel_missing"))},
-                button_if(button("kick_unban_observed", "moderation.unban", "user", true), !kick.busy)]
-        }));
+        let kick = super::moderation_kick::table(engine);
+        let kick_activity = super::moderation_kick::activity_table(engine);
         let youtube = YOUTUBE.with_borrow(|state| json!({"kind": "moderation_youtube", "domain": DOMAIN,
             "title": "YouTube", "showTitle": true, "icon": "shield", "intro": tr("moderation.youtube_partial"),
             "status": if state.busy || !state.message.is_empty() { json!({"health": if state.busy { "busy" } else if state.error { "down" } else { "up" },
@@ -2186,17 +1992,14 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
                     {"id": "request_deny", "form": "moderation_resolve:denied:", "label": tr("moderation.deny"), "icon": "x", "needs": "row", "enabled": requests.loaded && !requests.busy}]
             })
         });
-        let tiktok = json!({"kind": "moderation_tiktok", "domain": DOMAIN, "title": "TikTok", "showTitle": true, "icon": "shield",
-            "intro": tr("moderation.tiktok_note"), "columns": [column("user", "moderation.user", 180)], "rows": [],
-            "empty": tr("moderation.tiktok_empty"), "search": false,
-            "actions": [{"id": "tiktok_open", "label": tr("moderation.tiktok_open"), "icon": "external-link", "needs": "none", "top": true, "enabled": !engine.config().tiktok.channel.trim().is_empty(), "tip": engine.config().tiktok.channel.trim().is_empty().then(|| tr("moderation.channel_missing"))} ]});
+        let tiktok = super::moderation_tiktok::table(engine);
         json!({"domain": DOMAIN, "tables": [{"kind": "moderation_twitch", "domain": DOMAIN,
             "title": "Twitch", "showTitle": true, "icon": "shield", "intro": tr("moderation.intro"),
             "status": {"health": if s.busy { "busy" } else if !s.error.is_empty() { "down" } else if s.loaded { "up" } else { "off" }, "text": status},
             "columns": [column("user", "moderation.user", 180), column("type", "moderation.type", 110), column("expires", "moderation.expires", 160), column("reason", "moderation.reason", 220), column("moderator", "moderation.moderator", 140)],
             "rows": rows, "empty": tr("moderation.empty"), "search": true,
             "actions": [{"entity": "moderation_twitch_ban", "id": "ban", "label": tr("moderation.ban_title"), "icon": "plus", "needs": "none", "top": true, "enabled": !s.busy}, refresh_button, button_if(button("unban", "moderation.unban", "user", true), s.loaded && !s.busy)]
-        }, kick, youtube, linked, results, requests, automod, terms, shield, super::moderation_settings::table(engine), super::moderation_chat::table(engine), super::moderation_suspicious::table(engine), super::moderation_activity::table(engine), tiktok, rules, rule_log]})
+        }, kick, youtube, linked, results, requests, automod, terms, shield, super::moderation_settings::table(engine), super::moderation_chat::table(engine), super::moderation_suspicious::table(engine), super::moderation_activity::table(engine), tiktok, rules, rule_log, kick_activity]})
     });
     let options: Vec<_> = model["tables"]
         .as_array()
@@ -2298,15 +2101,17 @@ mod tests {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             engine.change(|c| c.kick.channel = "owner".into());
             let fakes = crate::scenario::fakes::install(&engine, &json!({"kick": {}}), None);
-            KICK.with_borrow_mut(|s| *s = KickState::default());
-            KICK_OBSERVED.with_borrow_mut(|s| *s = KickObserved::default());
+            crate::core::moderation_kick::reset_test_state();
             let ban = json!({"user": {"id": 42, "username": "Viewer"}, "banned_by": {"username": "Mod"}, "reason": "Spam", "permanent": true});
             kick_ban_event(&engine, "different", &ban);
-            assert!(KICK_OBSERVED.with_borrow(|s| s.rows.is_empty()));
+            assert!(read(&engine).unwrap()["tables"][1]["rows"]
+                .as_array()
+                .unwrap()
+                .is_empty());
             kick_ban_event(&engine, "owner", &ban);
             let view = read(&engine).unwrap();
             assert_eq!(view["tables"][1]["rows"][0]["id"], "42");
-            kick_unban_observed(&engine, "42").unwrap();
+            act(&engine, "kick_unban_observed", "42").unwrap();
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
@@ -2315,10 +2120,12 @@ mod tests {
                 .borrow()
                 .iter()
                 .any(|c| c["call"] == "unbanId" && c["userId"] == 42));
-            assert!(KICK_OBSERVED.with_borrow(|s| s.rows.is_empty()));
+            assert!(read(&engine).unwrap()["tables"][1]["rows"]
+                .as_array()
+                .unwrap()
+                .is_empty());
             crate::scenario::fakes::uninstall();
-            KICK.with_borrow_mut(|s| *s = KickState::default());
-            KICK_OBSERVED.with_borrow_mut(|s| *s = KickObserved::default());
+            crate::core::moderation_kick::reset_test_state();
         });
     }
 
@@ -2329,21 +2136,27 @@ mod tests {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             engine.change(|config| config.kick.channel = "owner".into());
             crate::scenario::fakes::install(&engine, &json!({"kick":{}}), None);
+            crate::core::moderation_kick::reset_test_state();
             let ban = |id, reason| kick_ban_event(&engine, "owner", &json!({"user":{"id":id},"reason":reason}));
             ban(42, "original");
-            kick_unban_observed(&engine, "42").unwrap();
+            act(&engine, "kick_unban_observed", "42").unwrap();
             ban(43, "unrelated");
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
-            assert!(!KICK_OBSERVED.with_borrow(|s| s.rows.iter().any(|row| row["id"] == 42)));
-            kick_unban_observed(&engine, "43").unwrap();
+            assert!(!read(&engine).unwrap()["tables"][1]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == "42"));
+            act(&engine, "kick_unban_observed", "43").unwrap();
             ban(43, "new ban");
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
-            assert_eq!(KICK_OBSERVED.with_borrow(|s| s.rows[0]["reason"].clone()), "new ban");
+            assert_eq!(read(&engine).unwrap()["tables"][1]["rows"][0]["cells"][3], "new ban");
             crate::scenario::fakes::uninstall();
+            crate::core::moderation_kick::reset_test_state();
         });
     }
 
@@ -2754,7 +2567,7 @@ mod tests {
                 .is_empty());
             assert!(act(&engine, "youtube_unban", "ban-id").is_err());
             crate::scenario::fakes::uninstall();
-            YOUTUBE.with_borrow_mut(|s| *s = KickState::default());
+            YOUTUBE.with_borrow_mut(|s| *s = ActionState::default());
         });
     }
 
@@ -2893,7 +2706,7 @@ mod tests {
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             let fakes = crate::scenario::fakes::install(&engine, &json!({"kick": {}}), None);
-            KICK.with_borrow_mut(|s| *s = KickState::default());
+            crate::core::moderation_kick::reset_test_state();
             let kind = external_form(&engine, "moderation_kick_ban").unwrap().unwrap()["kind"]
                 .as_str()
                 .unwrap()
@@ -2915,7 +2728,7 @@ mod tests {
             assert_eq!(view["tables"][1]["intro"], tr("moderation.kick_partial"));
             assert_eq!(view["tables"][1]["status"]["text"], tr("moderation.action_done"));
             crate::scenario::fakes::uninstall();
-            KICK.with_borrow_mut(|s| *s = KickState::default());
+            crate::core::moderation_kick::reset_test_state();
         });
     }
 
