@@ -15,8 +15,12 @@ use std::time::{Duration, Instant};
 
 /// Decoded bytes kept for pictures not on screen (what's on screen always stays).
 const BUDGET: usize = 48 << 20;
+/// Pictures kept, at most, whatever their size (one that can't be read costs nothing but its place).
+const MOST: usize = 4096;
 /// A picture drawn this recently counts as on screen.
 const IN_USE: Duration = Duration::from_secs(2);
+/// Every so many loads, pictures decoded since they were last drawn are counted too.
+const RECOUNT: u32 = 64;
 /// GIFs ask for 0 or 10 ms between frames meaning "as fast as you like"; browsers play those at 100 ms.
 const FASTEST: Duration = Duration::from_millis(20);
 const DEFAULT_DELAY: Duration = Duration::from_millis(100);
@@ -25,6 +29,9 @@ struct Entry {
     item: ImageCacheItem,
     used: Instant,
     bytes: usize,
+    /// One of the program's own pictures (the logo, a brand): small, and drawn by views that may not
+    /// draw again soon, so never let go.
+    keep: bool,
 }
 
 /// The window's picture cache (see the module).
@@ -33,6 +40,17 @@ pub struct PictureCache {
     items: HashMap<u64, Entry>,
     bytes: usize,
     budget: usize,
+    loads: u32,
+    /// Pictures asked for and still being decoded: counted once they're done.
+    uncounted: Vec<u64>,
+    /// The last picture asked for: what was drawn lately counts from the last frame, not from now (after
+    /// a quiet while, the pictures later in this frame haven't been asked for yet).
+    last: Option<Instant>,
+    /// A trim is due once the pictures held now are no longer on screen.
+    retrim: bool,
+    /// The last picture asked for when a trim was last tried again: with none asked for since (the
+    /// window stays as it is), trying once more would let go of nothing.
+    retried: Option<Instant>,
 }
 
 struct Shared(Entity<PictureCache>);
@@ -74,6 +92,11 @@ fn decoded_bytes(image: &RenderImage) -> usize {
         .sum()
 }
 
+/// A picture last drawn at `used` is off screen, when the window last drew pictures at `drawn`.
+fn stale(drawn: Instant, used: Instant) -> bool {
+    drawn.saturating_duration_since(used) > IN_USE
+}
+
 impl PictureCache {
     /// Decoded bytes held now (the dev `pictures` command).
     #[cfg(feature = "test-support")]
@@ -86,20 +109,45 @@ impl PictureCache {
         self.items.len()
     }
 
-    /// Lets go of the pictures not drawn lately, oldest first, until the rest fits the budget.
-    fn trim(&mut self, now: Instant, window: &mut Window, cx: &mut App) {
-        if self.bytes <= self.budget {
+    fn over(&self) -> bool {
+        self.bytes > self.budget || self.items.len() > MOST
+    }
+
+    /// Counts the pictures decoded since they were last asked for (they finish in the background, and
+    /// may not be drawn again before they're let go).
+    fn recount(&mut self) {
+        let items = &mut self.items;
+        let bytes = &mut self.bytes;
+        self.uncounted.retain(|key| {
+            let Some(entry) = items.get_mut(key).filter(|entry| entry.bytes == 0) else {
+                return false;
+            };
+            entry.bytes = match entry.item.get() {
+                Some(Ok(image)) => decoded_bytes(&image).max(1),
+                Some(Err(_)) => 1,
+                None => return true,
+            };
+            *bytes += entry.bytes;
+            false
+        });
+    }
+
+    /// Lets go of the pictures not drawn lately, oldest first, until the rest fits the budget. Over it
+    /// still (everything held was on screen), it tries again once they've had time to leave it, so the
+    /// cache shrinks back even when no new picture comes.
+    fn trim(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
+        if !self.over() {
             return;
         }
         let mut old: Vec<(Instant, u64)> = self
             .items
             .iter()
-            .filter(|(_, entry)| now.duration_since(entry.used) > IN_USE)
+            .filter(|(_, entry)| !entry.keep && stale(drawn, entry.used))
             .map(|(key, entry)| (entry.used, *key))
             .collect();
         old.sort_unstable();
         for (_, key) in old {
-            if self.bytes <= self.budget {
+            if !self.over() {
                 break;
             }
             if let Some(entry) = self.items.remove(&key) {
@@ -108,6 +156,26 @@ impl PictureCache {
                     cx.drop_image(image, Some(window));
                 }
             }
+        }
+        if self.over() && !self.retrim && self.retried != self.last {
+            self.retrim = true;
+            let Some(shared) = cx.try_global::<Shared>() else {
+                return;
+            };
+            let cache = shared.0.downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(IN_USE * 2).await;
+                    let _ = cx.update(|window, cx| {
+                        let _ = cache.update(cx, |cache, cx| {
+                            cache.retrim = false;
+                            cache.retried = cache.last;
+                            let drawn = cache.last.unwrap_or_else(Instant::now);
+                            cache.trim(drawn, window, cx);
+                        });
+                    });
+                })
+                .detach();
         }
     }
 }
@@ -120,19 +188,34 @@ impl ImageCache for PictureCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let now = Instant::now();
-        let entry = self.items.entry(key(resource)).or_insert_with(|| Entry {
+        let drawn = self.last.replace(now).unwrap_or(now);
+        let key = key(resource);
+        let entry = self.items.entry(key).or_insert_with(|| Entry {
             item: ImageCacheItem::new(resource, cx),
             used: now,
             bytes: 0,
+            keep: matches!(resource, Resource::Embedded(_)),
         });
         entry.used = now;
         let result = entry.item.use_image(window);
+        let mut grew = false;
         if entry.bytes == 0 {
-            if let Some(Ok(image)) = &result {
-                entry.bytes = decoded_bytes(image).max(1);
-                self.bytes += entry.bytes;
-                self.trim(now, window, cx);
+            match &result {
+                Some(Ok(image)) => entry.bytes = decoded_bytes(image).max(1),
+                Some(Err(_)) => entry.bytes = 1,
+                None if !self.uncounted.contains(&key) => self.uncounted.push(key),
+                None => {}
             }
+            self.bytes += entry.bytes;
+            grew = entry.bytes > 0;
+        }
+        self.loads = self.loads.wrapping_add(1);
+        if self.loads.is_multiple_of(RECOUNT) {
+            self.recount();
+            grew = true;
+        }
+        if grew {
+            self.trim(drawn, window, cx);
         }
         result
     }
@@ -141,6 +224,9 @@ impl ImageCache for PictureCache {
 thread_local! {
     /// When the window has already been asked to draw again for an animation.
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The views that drew a moving picture since the last wake: only they draw again (a cached view
+    /// beside them, the navigation, stays as it is).
+    static MOVING: std::cell::RefCell<Vec<EntityId>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The clock every animated picture plays by, so copies of one emote move together.
     static EPOCH: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Animated pictures show their first frame only (the user's choice in the chat options).
@@ -190,10 +276,17 @@ fn wake_at(due: Instant, window: &mut Window, cx: &mut App) {
             cx.background_executor()
                 .timer(due.saturating_duration_since(Instant::now()))
                 .await;
-            if WAKE.get() == Some(due) {
-                WAKE.set(None);
+            // An earlier frame took this wake's place: that one draws.
+            if WAKE.get() != Some(due) {
+                return;
             }
-            let _ = cx.update(|window, _| window.refresh());
+            WAKE.set(None);
+            let views = MOVING.take();
+            let _ = cx.update(|_, cx| {
+                for view in views {
+                    cx.notify(view);
+                }
+            });
         })
         .detach();
 }
@@ -337,6 +430,12 @@ impl Element for Picture {
             frame_at(&data, now - epoch)
         };
         if next != Duration::MAX {
+            let view = window.current_view();
+            MOVING.with_borrow_mut(|views| {
+                if !views.contains(&view) {
+                    views.push(view);
+                }
+            });
             wake_at(now + next, window, cx);
         }
         let fitted = ObjectFit::Contain.get_bounds(bounds, data.size(frame));
@@ -347,9 +446,9 @@ impl Element for Picture {
 // The `image` crate comes with the test support feature (how CI runs these tests).
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
-    use super::{decoded_bytes, frame_at};
+    use super::{decoded_bytes, frame_at, stale};
     use gpui_kit::RenderImage;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn gif(delays_ms: &[u64]) -> RenderImage {
         let frames: Vec<image::Frame> = delays_ms
@@ -384,6 +483,17 @@ mod tests {
             (0, Duration::from_millis(50))
         );
         assert_eq!(frame_at(&gif(&[40]), Duration::from_secs(3)).1, Duration::MAX);
+    }
+
+    #[test]
+    fn after_a_quiet_while_the_pictures_of_the_last_frame_still_count_as_on_screen() {
+        let last_frame = Instant::now();
+        let earlier = last_frame - Duration::from_secs(5);
+        // Ten seconds of nothing drawn: the first picture of the next frame counts from the last frame.
+        assert!(!stale(last_frame, last_frame));
+        assert!(stale(last_frame, earlier));
+        // A picture asked for after the frame it's measured from is on screen too.
+        assert!(!stale(earlier, last_frame));
     }
 
     #[test]

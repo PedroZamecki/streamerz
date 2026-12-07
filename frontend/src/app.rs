@@ -87,6 +87,8 @@ struct Prefetch {
     value: Option<Value>,
     /// The page was chosen before its answer came: the generation that answer is for.
     waiting: Option<u64>,
+    /// The core told of a change after it was asked: the page is read again once shown.
+    stale: bool,
 }
 impl Frontend {
     #[cfg(feature = "test-support")]
@@ -166,12 +168,16 @@ impl Frontend {
             Some(_) if self.changed_waiting => {}
             Some(wait) => {
                 self.changed_waiting = true;
+                let generation = self.generation;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(wait).await;
                     let _ = this.update(cx, |this, _| {
                         this.changed_waiting = false;
-                        this.changed_read = Some(std::time::Instant::now());
-                        this.request_read();
+                        // Another page was chosen meanwhile: it was read when it opened.
+                        if this.generation == generation {
+                            this.changed_read = Some(std::time::Instant::now());
+                            this.request_read();
+                        }
                     });
                 })
                 .detach();
@@ -208,7 +214,13 @@ impl Frontend {
     /// A page about to be chosen (the mouse went down on it): read now, so it's here when the button is
     /// let go and the page shows in the first frame after the click.
     pub fn prefetch(&mut self, page: &str) {
-        if page == self.selected || self.prefetched.as_ref().is_some_and(|p| p.page == page) {
+        // A page chosen and still on its way stays this page's answer: another press doesn't take its place.
+        if page == self.selected
+            || self
+                .prefetched
+                .as_ref()
+                .is_some_and(|p| (p.page == page && p.asked.elapsed() < PREFETCH_FRESH) || p.waiting.is_some())
+        {
             return;
         }
         self.prefetch_serial += 1;
@@ -222,7 +234,14 @@ impl Frontend {
             asked: std::time::Instant::now(),
             value: None,
             waiting: None,
+            stale: false,
         });
+    }
+    /// The core told of a change: a page read ahead may be out of date by the time it's chosen.
+    pub fn core_changed(&mut self) {
+        if let Some(prefetched) = &mut self.prefetched {
+            prefetched.stale = true;
+        }
     }
     /// Remembers a table's sort or hidden filter options, or the shown tab, for the next read.
     fn change_view(&mut self, change: &ViewChange) {
@@ -444,8 +463,16 @@ impl Frontend {
                 version: self.version.clone(),
                 selected: self.selected.clone(),
                 folded: self.folded,
+                small: false,
             })
         });
+        let small = sidebar_small(f32::from(window.viewport_size().width));
+        if sidebar.read(cx).small != small {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.small = small;
+                cx.notify();
+            });
+        }
         // A cached view is laid out from this style alone: it carries the sidebar's width.
         let width = sidebar_width(f32::from(window.viewport_size().width), self.folded);
         sidebar
@@ -455,6 +482,22 @@ impl Frontend {
     }
     pub fn select(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate_to(page, true, window, cx);
+    }
+    /// The workspace changed: its pages take the navigation's place, and a page no longer in it gives way
+    /// to the chat. Back and Forward start over (they could lead to a page that's gone).
+    pub fn set_navigation(&mut self, navigation: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation = navigation.clone();
+        if let Some(sidebar) = self.sidebar.clone() {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.navigation = navigation;
+                cx.notify();
+            });
+        }
+        if page_title(&self.navigation, &self.selected).1.is_none() {
+            self.navigate_to("Chat", false, window, cx);
+        }
+        self.history = History::new(self.selected.clone());
+        cx.notify();
     }
     fn navigate_to(&mut self, page: &str, record_history: bool, window: &mut Window, cx: &mut Context<Self>) {
         if page != self.selected {
@@ -500,11 +543,16 @@ impl Frontend {
             }
             match prefetched {
                 Some(Prefetch {
-                    value: Some(mut value), ..
+                    value: Some(mut value),
+                    stale,
+                    ..
                 }) => {
                     value["id"] = format!("page:{generation}").into();
                     self.read_pending = true;
                     self.apply(value, window, cx);
+                    if stale {
+                        self.request_read();
+                    }
                     cx.notify();
                     return;
                 }
@@ -616,10 +664,14 @@ impl Frontend {
             };
             match prefetched.waiting {
                 Some(generation) if generation == self.generation => {
+                    let stale = prefetched.stale;
                     self.prefetched = None;
                     let mut value = value;
                     value["id"] = format!("page:{generation}").into();
                     self.apply(value, window, cx);
+                    if stale {
+                        self.request_read();
+                    }
                     cx.notify();
                 }
                 Some(_) => self.prefetched = None,
@@ -749,6 +801,13 @@ impl Frontend {
             return;
         }
         self.read_pending = false;
+        // The same answer again (a change somewhere the page doesn't show): nothing to draw.
+        if !self.leaving && self.error.is_none() && value == self.data {
+            if std::mem::take(&mut self.read_again) {
+                self.request_read();
+            }
+            return;
+        }
         if self.leaving {
             self.drop_page();
         }
@@ -872,6 +931,10 @@ impl Frontend {
                     self.list_subscriptions
                         .push(cx.subscribe(&list, |this, _, change: &ViewChange, cx| {
                             this.change_view(change);
+                            // The tab chosen shows at once (its answer may be the same as before).
+                            if matches!(change, ViewChange::Tab(_)) {
+                                this.show_tabs(cx);
+                            }
                             this.request_read();
                             cx.notify();
                         }));
@@ -948,9 +1011,13 @@ pub(crate) fn window_state(bounds: WindowBounds) -> Option<Value> {
 fn content_width_for(viewport_width: f32, folded: bool) -> f32 {
     (viewport_width - sidebar_width(viewport_width, folded) - 2. * theme::PAGE_PAD_X).max(1.)
 }
+/// A window this narrow shows the navigation folded, whatever the user chose.
+pub(crate) fn sidebar_small(viewport_width: f32) -> bool {
+    viewport_width < 700.
+}
 /// The navigation's width: folded to its icons in a narrow window or when the user folded it.
 pub(crate) fn sidebar_width(viewport_width: f32, folded: bool) -> f32 {
-    if viewport_width < 700. || folded {
+    if sidebar_small(viewport_width) || folded {
         theme::SIDEBAR_FOLDED_WIDTH
     } else {
         theme::SIDEBAR_WIDTH
@@ -1565,6 +1632,174 @@ mod tests {
                 "at {width} the page starts at {shown}, under the navigation"
             );
         }
+    }
+
+    // A press on a second page while the chosen one was still on its way took its place: the chosen
+    // page's answer was then thrown away and the window stayed on an empty page.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_press_while_the_chosen_page_loads_leaves_it_to_come(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Actions", "label": "Actions", "icon": "zap", "view": true},
+            {"id": "Commands", "label": "Commands", "icon": "terminal", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.prefetch("Actions");
+                frontend.select("Actions", window, cx);
+                frontend.prefetch("Commands");
+                frontend.apply(json!({"id": "prefetch:1", "domain": "actions"}), window, cx);
+                assert_eq!(frontend.data["domain"], "actions");
+                assert!(!frontend.read_pending);
+            })
+        })
+        .unwrap();
+    }
+
+    // A page read ahead and shown at the click lacked what changed between the press and the release
+    // (a chat line, a saved item) until something else changed.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_page_read_ahead_is_read_again_when_the_core_changed_meanwhile(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Actions", "label": "Actions", "icon": "zap", "view": true},
+            {"id": "Commands", "label": "Commands", "icon": "terminal", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.prefetch("Actions");
+                frontend.apply(json!({"id": "prefetch:1", "domain": "actions"}), window, cx);
+                frontend.select("Actions", window, cx);
+                assert_eq!(frontend.data["domain"], "actions");
+                assert!(!frontend.read_pending, "nothing changed: shown as read");
+                frontend.prefetch("Commands");
+                frontend.apply(json!({"id": "prefetch:2", "domain": "commands"}), window, cx);
+                frontend.core_changed();
+                frontend.select("Commands", window, cx);
+                assert_eq!(frontend.data["domain"], "commands");
+                assert!(frontend.read_pending, "read again for what changed");
+            })
+        })
+        .unwrap();
+    }
+
+    // A tab whose answer came back the same as before showed its table under the old tab's name.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_tab_chosen_shows_at_once_whatever_its_answer(cx: &mut gpui_kit::TestAppContext) {
+        use crate::controls::list::ViewChange;
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Moderation", "label": "Moderation", "icon": "shield", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        let answer = |generation: u64| {
+            let table = |kind: &str| json!({"kind": kind, "columns": [{"key": "name", "label": "Name"}], "rows": []});
+            json!({"id": format!("page:{generation}"), "domain": "moderation",
+                "tabs": {"options": [{"id": "bans", "label": "Bans"}, {"id": "rules", "label": "Rules"}], "selected": "bans"},
+                "tables": [table("bans"), table("rules")]})
+        };
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.select("Moderation", window, cx);
+                let generation = frontend.generation;
+                frontend.apply(answer(generation), window, cx);
+            })
+        })
+        .unwrap();
+        let list = frontend.read_with(cx, |frontend, _| frontend.lists[0].clone());
+        list.update(cx, |_, cx| cx.emit(ViewChange::Tab("rules".into())));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                let generation = frontend.generation;
+                frontend.apply(answer(generation), window, cx);
+            })
+        })
+        .unwrap();
+        let selected = list.read_with(cx, |list, _| list.shown_tabs().map(|tabs| tabs["selected"].clone()));
+        assert_eq!(selected, Some(json!("rules")));
+    }
+
+    // A press held on a page and let go elsewhere left an old read that the next press didn't renew.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_page_read_ahead_long_ago_is_read_again_on_the_next_press(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Actions", "label": "Actions", "icon": "zap", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        cx.update_window(window, |_, _, cx| {
+            frontend.update(cx, |frontend, _| {
+                frontend.prefetch("Actions");
+                frontend.prefetch("Actions");
+                assert_eq!(frontend.prefetch_serial, 1, "a fresh read stays");
+                if let Some(p) = frontend.prefetched.as_mut() {
+                    p.asked -= super::PREFETCH_FRESH * 2;
+                }
+                frontend.prefetch("Actions");
+                assert_eq!(frontend.prefetch_serial, 2, "an old one is read again");
+            })
+        })
+        .unwrap();
+    }
+
+    // Five timers a second changed a counter: every page was read again and drawn again, unchanged
+    // (a quarter of a core on a software renderer).
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_page_read_again_the_same_is_not_drawn_again(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        use std::{cell::Cell, rc::Rc};
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Commands", "label": "Commands", "icon": "terminal", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 900., navigation);
+        let drawn = Rc::new(Cell::new(0));
+        let count = drawn.clone();
+        cx.update(|cx| cx.observe(&frontend, move |_, _| count.set(count.get() + 1)).detach());
+        let answer = |generation: u64, name: &str| {
+            json!({"id": format!("page:{generation}"), "domain": "commands", "tables": [{"kind": "commands",
+                "columns": [{"key": "name", "label": "Name"}], "rows": [{"id": "a", "cells": [name]}]}]})
+        };
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.select("Commands", window, cx);
+                let generation = frontend.generation;
+                frontend.apply(answer(generation, "hello"), window, cx);
+                frontend.request_read();
+                frontend.apply(answer(generation, "hello"), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let first = drawn.get();
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.request_read();
+                let generation = frontend.generation;
+                frontend.apply(answer(generation, "hello"), window, cx);
+                assert!(!frontend.read_pending);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(drawn.get(), first, "the same answer isn't drawn again");
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.request_read();
+                let generation = frontend.generation;
+                frontend.apply(answer(generation, "changed"), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(drawn.get() > first, "a new answer is");
     }
 
     // A click in the navigation once updated the navigation from inside its own click and closed the

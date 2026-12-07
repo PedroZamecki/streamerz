@@ -544,6 +544,11 @@ impl List {
     pub fn header_actions_view(&self) -> Entity<Slot<Self>> {
         self.actions_view.clone()
     }
+    /// The tabs this list shows above its search, if any (tests).
+    #[cfg(test)]
+    pub fn shown_tabs(&self) -> Option<&Value> {
+        self.show.as_ref()
+    }
     pub fn set_show(&mut self, tabs: Option<Value>, cx: &mut Context<Self>) {
         if self.show != tabs {
             self.show = tabs;

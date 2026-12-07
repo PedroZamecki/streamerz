@@ -80,11 +80,14 @@ fn note_page(domain: &str) -> bool {
     }
     // The Chat and Stream pages show viewer counts: the platforms are asked for them while one is open.
     crate::host::set_viewers_visible(matches!(domain, "chat" | "stream"));
+    crate::host::set_chat_visible(domain == "chat");
     thread_local! {
-        static SHOWN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        static SHOWN: std::cell::RefCell<(u64, String)> = const { std::cell::RefCell::new((0, String::new())) };
     }
-    // Opening the Stream page reads the platforms again (re-reads while it stays open don't).
-    let opened = SHOWN.with_borrow_mut(|shown| std::mem::replace(shown, domain.to_owned()) != domain);
+    // Opening the Stream page reads the platforms again (re-reads while it stays open don't). A new
+    // window opens its first page again, though the last one closed on it.
+    let now = (crate::host::windows_closed(), domain.to_owned());
+    let opened = SHOWN.with_borrow_mut(|shown| std::mem::replace(shown, now.clone()) != now);
     if opened && domain == "stream" {
         super::stream::opened();
     }
@@ -614,5 +617,23 @@ mod tests {
             assert_eq!(engine.config().window.tab, "Chat");
             assert!(crate::host::viewers_visible());
         });
+    }
+
+    // Closing the window on Chat and opening it again on Chat once skipped what opening Chat starts (the
+    // Twitch pin check, which had stopped with the window), so a pin taken down meanwhile stayed shown.
+    #[test]
+    fn a_new_window_opens_its_first_page_again_and_only_the_chat_counts_as_the_chat() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        note_page("chat");
+        assert!(!note_page("chat"), "a re-read of the page shown isn't an opening");
+        assert!(crate::host::chat_visible());
+        crate::host::detach();
+        assert!(!crate::host::chat_visible() && !crate::host::viewers_visible());
+        assert!(note_page("chat"), "the next window's first page opens again");
+        assert!(note_page("stream"));
+        assert!(
+            crate::host::viewers_visible() && !crate::host::chat_visible(),
+            "Stream shows no pins"
+        );
     }
 }
