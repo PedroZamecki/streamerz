@@ -195,6 +195,12 @@ function harness({ settings = {}, ids = [], speak, say, actions, run, set, previ
       el.dataset.user = line.platform + ":" + (line.userId || "");
       el.textContent = (line.user || "") + ": " + (line.text || "");
       el._options = { ...options };
+      if (line.cost != null) {
+        const count = makeEl("span");
+        count.className = "sz-count";
+        count.textContent = String(line.cost);
+        el.append(count);
+      }
       return el;
     },
     onSettings(fn) { listeners.settings.push(fn); fn(this.settings); return this; },
@@ -220,6 +226,10 @@ function harness({ settings = {}, ids = [], speak, say, actions, run, set, previ
       const list = listeners.events.get(name) || [];
       list.push(fn);
       listeners.events.set(name, list);
+      return this;
+    },
+    offEvent(name, fn) {
+      listeners.events.set(name, (listeners.events.get(name) || []).filter(listener => listener !== fn));
       return this;
     },
     control(name, fn) {
@@ -588,6 +598,11 @@ test("chat: bounds TikTok likers, coalesces updates and emits one line per finis
   assert.equal(lane.children.length, 10);
   assert.equal(lane.firstChild.dataset.user, "tiktok:2");
   assert.equal(lane.lastElementChild.dataset.cost, 1017);
+  const lastTile = lane.lastElementChild;
+  like(11, 1);
+  h.rafs.values().next().value();
+  assert.equal(lane.lastElementChild, lastTile);
+  assert.equal(lastTile.querySelector(".sz-count").textContent, "1018");
   assert.equal(h.timers.size, 1);
   assert.equal(h.byId.chat.children.length, 0);
   assert.equal(h.document.documentElement.style.getPropertyValue("--likes-height"), "4.25em");
@@ -596,7 +611,7 @@ test("chat: bounds TikTok likers, coalesces updates and emits one line per finis
   h.runDueTimers();
   assert.equal(lane.hidden, true);
   assert.equal(h.byId.chat.children.length, 10);
-  assert.equal(h.byId.chat.lastElementChild.dataset.cost, 1017);
+  assert.equal(h.byId.chat.lastElementChild.dataset.cost, 1018);
   assert.equal(h.timers.size, 0);
   // Expired combos still in the map when a new burst hits capacity flush summaries instead of dropping silently.
   for (let i = 20; i < 30; ++i) like(i, 50);
@@ -609,6 +624,7 @@ test("chat: bounds TikTok likers, coalesces updates and emits one line per finis
   assert.equal(h.rafs.size, 0);
   assert.equal(h.timers.size, 0);
   assert.equal(lane.children.length, 0);
+  assert.equal(h.listeners.events.get("TikTok.Like").length, 0);
 });
 
 test("danmaku and emote-wall: handle zero-width sources, fallback cleanup, and moderation", () => {

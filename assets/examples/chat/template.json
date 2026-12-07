@@ -209,7 +209,7 @@
         "name": "likeSummaryText",
         "label": "Completed combo text",
         "kind": "text",
-        "default": "liked the stream"
+        "default": ""
       }
     ],
     "files": [
@@ -223,7 +223,7 @@
     ],
     "template": {
       "id": "streamerz.example.chat",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "author": "Streamerz",
       "pages": [
         {

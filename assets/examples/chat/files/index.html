@@ -77,6 +77,7 @@ const EVENT_KINDS = new Set(["sub", "resub", "giftsub", "giftbomb", "member", "g
 const entries = [];
 const likeLane = document.getElementById("likers");
 const likers = new Map();
+const likerRows = new Map();
 let likeTimer = null;
 let likeFrame = null;
 let subscribedToLikes = false;
@@ -115,13 +116,29 @@ function updateLikes() {
   const root = document.documentElement.style;
   root.setProperty("--like-columns", columns);
   root.setProperty("--likes-height", usedRows ? (usedRows * 2 + .25) + "em" : "0px");
-  likeLane.replaceChildren(...Array.from(likers.values(), ({ line }) => streamerz.line({
-    ...line, event: "", icon: "",
-  }, {
-    platform: settings.showPlatform !== false,
-    avatar: settings.likeAvatars !== false,
-    badges: false,
-  })));
+  for (const [id, entry] of likerRows) {
+    if (!likers.has(id)) {
+      entry.row.remove();
+      likerRows.delete(id);
+    }
+  }
+  const platform = settings.showPlatform !== false;
+  const avatar = settings.likeAvatars !== false;
+  for (const [id, { line }] of likers) {
+    const old = likerRows.get(id);
+    if (old && old.name === line.user && old.picture === line.avatar && old.platform === platform && old.avatar === avatar) {
+      if (old.cost !== line.cost) {
+        old.count.textContent = String(line.cost);
+        old.cost = line.cost;
+      }
+      continue;
+    }
+    const row = streamerz.line({ ...line, event: "", icon: "" }, { platform, avatar, badges: false });
+    const count = row.querySelector(".sz-count");
+    old?.row.remove();
+    likeLane.append(row);
+    likerRows.set(id, { row, count, cost: line.cost, name: line.user, picture: line.avatar, platform, avatar });
+  }
   if (likers.size) likeTimer = setTimeout(updateLikes, likers.values().next().value.at + timeout - now);
 }
 
@@ -132,7 +149,7 @@ function like(event) {
   const line = {
     platform: "tiktok", user: event.user, userId: id, kind: "like",
     avatar: /^https:\/\//.test(event.profilePictureUrl || "") ? event.profilePictureUrl : "",
-    event: String(settings.likeSummaryText || "liked the stream"),
+    event: String(settings.likeSummaryText || settings.likeSummaryDefault || ""),
   };
   if (!id || !Number.isSafeInteger(count) || count < 1) return;
   const at = Date.now();
@@ -245,9 +262,11 @@ streamerz.onSettings(s => {
   // The names to leave out (bots), one per line.
   ignored = new Set(String(s.ignore || "").split("\n").map(n => n.trim().toLowerCase()).filter(Boolean));
   if (entries.length) redraw();
-  if (!subscribedToLikes && likesEnabled()) {
-    subscribedToLikes = true;
-    streamerz.event("TikTok.Like", like);
+  const useLikes = likesEnabled();
+  if (subscribedToLikes !== useLikes) {
+    subscribedToLikes = useLikes;
+    if (useLikes) streamerz.event("TikTok.Like", like);
+    else streamerz.offEvent("TikTok.Like", like);
   }
   updateLikes();
 });
