@@ -1309,6 +1309,12 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
             });
             accepted()
         }
+        "emote_preview" => {
+            let platform = request["platform"].as_str().unwrap_or_default();
+            let name = request["name"].as_str().unwrap_or_default();
+            let url = request["url"].as_str().unwrap_or_default();
+            Ok(crate::emotes::picture_details(&engine.config(), platform, name, url))
+        }
         "images" => {
             let urls: Vec<&str> = request["urls"]
                 .as_array()

@@ -194,6 +194,7 @@ impl Frontend {
     /// page read).
     pub fn images_for_forms(&mut self, topics: Option<&Vec<Value>>, cx: &mut Context<Self>) {
         if topics.is_some_and(|topics| topics.iter().any(|topic| topic == "images")) {
+            crate::controls::chat::picture_tip_images_arrived(cx);
             if let Some(actions) = self.actions.clone() {
                 actions.update(cx, |actions, cx| actions.images_arrived(cx));
             }
@@ -452,6 +453,9 @@ impl Frontend {
     }
     pub fn apply(&mut self, value: Value, window: &mut Window, cx: &mut Context<Self>) {
         let id = value["id"].as_str().unwrap_or_default().to_owned();
+        if crate::controls::chat::picture_tip_reply(&id, &value, cx) {
+            return;
+        }
         if id == "status" {
             if self.take_status(value) {
                 cx.notify();

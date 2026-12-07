@@ -401,7 +401,7 @@ usable and identify disconnected platforms in the notice.
 
 Chat emote suggestions reuse the composer popup and show a thumbnail beside each name. A colon
 followed by at least two letters opens the popup. Tab completes a bare emote name and cycles through
-matches.
+matches. An emote's hover preview shows its name and source under the picture.
 
 Active chat restrictions appear above the composer. Name the platform when more than one chat is shown,
 and include the slow mode interval when it is known. Hide the indicator when the mode is off or its chat

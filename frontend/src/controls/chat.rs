@@ -1989,17 +1989,106 @@ fn badge_icon(badge: &Value, file: Option<&PathBuf>, at: usize, size: f32) -> An
     }
 }
 
-/// What the pointer shows over an emote or a badge: the picture large, and its name.
-#[derive(Clone)]
+/// The one open picture preview. The tooltip owns it, so a closed preview cannot request more files.
+struct ActivePictureTip {
+    id: u64,
+    tip: WeakEntity<PictureTip>,
+}
+impl Global for ActivePictureTip {}
+
+pub(crate) fn picture_tip_reply(id: &str, value: &Value, cx: &mut App) -> bool {
+    let Some((kind, id)) = id.split_once(':') else {
+        return false;
+    };
+    if !matches!(kind, "picture-tip" | "picture-tip-image") {
+        return false;
+    }
+    if let Some(active) = cx
+        .try_global::<ActivePictureTip>()
+        .filter(|active| id.parse() == Ok(active.id))
+    {
+        let tip = active.tip.clone();
+        let _ = tip.update(cx, |tip, cx| {
+            if kind == "picture-tip" {
+                tip.caption = value["caption"].as_str().unwrap_or_default().to_owned();
+                if let Some(url) = value["large"].as_str() {
+                    if let Some(images) = &mut tip.images {
+                        images.want(url);
+                        images.ask();
+                    }
+                    tip.large = Some(url.to_owned());
+                }
+            } else if let Some(images) = &mut tip.images {
+                images.apply(value, HashSet::new);
+            }
+            cx.notify();
+        });
+    }
+    true
+}
+
+pub(crate) fn picture_tip_images_arrived(cx: &mut App) {
+    if let Some(active) = cx.try_global::<ActivePictureTip>() {
+        let tip = active.tip.clone();
+        let _ = tip.update(cx, |tip, _| {
+            if let Some(images) = &mut tip.images {
+                images.arrived();
+            }
+        });
+    }
+}
+
 struct PictureTip {
     file: Option<PathBuf>,
     /// A badge drawn by the app (a file of `assets/badges`), when it has no picture file.
     art: Option<String>,
     name: String,
     height: f32,
+    caption: String,
+    large: Option<String>,
+    images: Option<Pictures>,
+    cache: Option<Entity<RetainAllImageCache>>,
 }
+impl PictureTip {
+    fn new(file: Option<PathBuf>, art: Option<String>, name: String, height: f32) -> Self {
+        Self {
+            file,
+            art,
+            name,
+            height,
+            caption: String::new(),
+            large: None,
+            images: None,
+            cache: None,
+        }
+    }
+
+    fn emote(file: PathBuf, name: String, platform: &str, url: &str, cx: &mut App) -> AnyView {
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        let mut tip = Self::new(Some(file), None, name, 112.);
+        tip.images = Some(Pictures::new(format!("picture-tip-image:{id}"), 1, 1, 1));
+        send(
+            json!({"request": "StreamerzChat", "op": "emote_preview", "platform": platform,
+            "name": tip.name, "url": url, "id": format!("picture-tip:{id}")}),
+        );
+        let tip = cx.new(|_| tip);
+        cx.set_global(ActivePictureTip {
+            id,
+            tip: tip.downgrade(),
+        });
+        tip.into()
+    }
+}
+
 impl Render for PictureTip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let large = self.large.as_deref().and_then(|url| self.images.as_ref()?.get(url));
+        let large = large.and_then(|path| {
+            let cache = self.cache.get_or_insert_with(|| RetainAllImageCache::new(cx));
+            cache
+                .update(cx, |cache, cx| cache.load(&Resource::from(path.clone()), window, cx))
+                .and_then(Result::ok)
+        });
         let theme = cx.theme();
         div()
             .flex()
@@ -2012,13 +2101,32 @@ impl Render for PictureTip {
             .border_color(theme.border)
             .bg(theme.popover)
             .text_color(theme.foreground)
-            .when_some(self.file.clone(), |tip, file| {
-                tip.child(img(file).h(px(self.height)).object_fit(ObjectFit::Contain))
-            })
+            .when_some(
+                large
+                    .map(ImageSource::from)
+                    .or_else(|| self.file.clone().map(ImageSource::from)),
+                |tip, source| {
+                    tip.child(
+                        img(source)
+                            .id("preview-picture")
+                            .h(px(self.height))
+                            .max_w(px(224.))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                },
+            )
             .when_some(self.art.clone(), |tip, art| {
                 tip.child(img(format!("badges/{art}.svg")).size(px(self.height)))
             })
             .child(div().caption().child(self.name.clone()))
+            .when(!self.caption.is_empty(), |tip| {
+                tip.child(
+                    div()
+                        .caption()
+                        .text_color(theme.muted_foreground)
+                        .child(self.caption.clone()),
+                )
+            })
     }
 }
 
@@ -2048,22 +2156,22 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     for (index, badge) in line["badges"].as_array().into_iter().flatten().enumerate() {
         let file = badge["url"].as_str().and_then(|url| images.get(url));
         let uid = at.wrapping_mul(32).wrapping_add(index);
-        let tip = PictureTip {
-            file: file.cloned(),
-            art: badge["art"].as_str().filter(|_| file.is_none()).map(str::to_owned),
-            name: badge["label"]
-                .as_str()
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| badge["key"].as_str().unwrap_or_default())
-                .to_owned(),
-            height: 48.,
-        };
+        let art = badge["art"].as_str().filter(|_| file.is_none()).map(str::to_owned);
+        let label = badge["label"]
+            .as_str()
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| badge["key"].as_str().unwrap_or_default())
+            .to_owned();
+        let tip_file = file.cloned();
         body = body.child(
             div()
                 .id(("badge-tip", uid))
                 .flex_shrink_0()
                 .child(badge_icon(badge, file, uid, 16.))
-                .tooltip(move |_, cx| cx.new(|_| tip.clone()).into()),
+                .tooltip(move |_, cx| {
+                    cx.new(|_| PictureTip::new(tip_file.clone(), art.clone(), label.clone(), 48.))
+                        .into()
+                }),
         );
     }
     let name = line["user"].as_str().unwrap_or_default().to_owned();
@@ -2192,20 +2300,20 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             } else {
                 24.
             };
-            let file = part["u"].as_str().and_then(|url| images.get(url));
+            let url = part["u"].as_str().unwrap_or_default();
+            let file = images.get(url);
             emotes += 1;
             body = body.child(match file {
                 Some(file) => {
-                    let tip = PictureTip {
-                        file: Some(file.clone()),
-                        art: None,
-                        name: emote.to_owned(),
-                        height: 112.,
-                    };
+                    let tip_file = file.clone();
+                    let tip_name = emote.to_owned();
+                    let tip_platform = line["platform"].as_str().unwrap_or_default().to_owned();
+                    let tip_url = url.to_owned();
                     let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
                     let fallback_name = emote.to_owned();
                     div()
                         .id(("emote-tip", emote_uid))
+                        .aria_label(emote.to_owned())
                         .flex_shrink_0()
                         .child(
                             img(file.clone())
@@ -2217,7 +2325,10 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                                     div().text_color(muted).child(fallback_name.clone()).into_any_element()
                                 }),
                         )
-                        .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+                        .tooltip(move |_, cx| {
+                            PictureTip::emote(tip_file.clone(), tip_name.clone(), &tip_platform, &tip_url, cx)
+                        })
+                        .test_support()
                         .into_any_element()
                 }
                 None => div().text_color(muted).child(emote.to_owned()).into_any_element(),

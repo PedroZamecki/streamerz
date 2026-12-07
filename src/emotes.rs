@@ -100,6 +100,8 @@ struct Catalog {
     twitch_7tv: [Vec<EmoteSection>; 2],
     twitch_bttv: Vec<EmoteSection>,
     twitch_ffz: Vec<EmoteSection>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    ffz_scales: HashMap<String, u8>,
     /// Kick native channel/sub/global emotes.
     kick_native: Vec<EmoteSection>,
     /// Kick native `name -> [emote:id:name]` tags for outgoing messages.
@@ -119,6 +121,7 @@ impl Catalog {
             twitch_ffz,
             kick_native,
             kick_tags: _,
+            ffz_scales: _,
             kick_7tv,
             youtube_7tv,
             youtube_bttv,
@@ -652,6 +655,117 @@ pub fn sections(
     }
 }
 
+fn picture_provider(platform: &str, url: &str) -> &'static str {
+    match url.split('/').nth(2) {
+        Some("cdn.7tv.app" | "cdn.7tv.io") => "7TV",
+        Some("cdn.betterttv.net") => "BTTV",
+        Some("cdn.frankerfacez.com") => "FFZ",
+        Some("static-cdn.jtvnw.net") => "Twitch",
+        Some("files.kick.com") => "Kick",
+        Some(host) if host.ends_with(".tiktokcdn.com") => "TikTok",
+        _ if youtube_image(url) => "YouTube",
+        _ if platform == "tiktok" && !url.contains("twemoji") => "TikTok",
+        _ => "",
+    }
+}
+
+fn large_picture(provider: &str, url: &str, ffz_scale: Option<u8>) -> Option<String> {
+    let (base, scale) = url.rsplit_once('/')?;
+    let large = match provider {
+        "7TV" if matches!(scale, "1x.webp" | "2x.webp" | "3x.webp") => "4x.webp",
+        "BTTV" if matches!(scale, "1x.webp" | "2x.webp") => "3x.webp",
+        "Twitch" if matches!(scale, "1.0" | "2.0") => "3.0",
+        "FFZ" if matches!(scale, "1" | "2" | "4") => match ffz_scale.unwrap_or(4) {
+            1 => "1",
+            2 => "2",
+            _ => "4",
+        },
+        _ => return None,
+    };
+    (large != scale).then(|| format!("{base}/{large}"))
+}
+
+/// The catalog is inspected only when a preview opens.
+pub fn picture_details(cfg: &Config, platform: &str, name: &str, url: &str) -> Value {
+    let provider = picture_provider(platform, url);
+    let st = store().lock().ok();
+    let scale = st.as_ref().and_then(|st| st.cat.ffz_scales.get(url).copied());
+    let label = st.as_ref().and_then(|st| {
+        let provider_tab = match provider {
+            "Twitch" | "Kick" => Provider::Platform,
+            "7TV" => Provider::SevenTv,
+            "BTTV" => Provider::Bttv,
+            "FFZ" => Provider::Ffz,
+            _ => return None,
+        };
+        let is_picture = |picture: &str| {
+            picture == url
+                || picture
+                    .rsplit_once('/')
+                    .zip(url.rsplit_once('/'))
+                    .is_some_and(|((catalog, _), (line, _))| catalog == line)
+        };
+        for section in [true, false]
+            .into_iter()
+            .flat_map(|broadcaster| catalog_sections(&st.cat, platform, provider_tab, broadcaster))
+            .filter(|section| {
+                section
+                    .emotes
+                    .iter()
+                    .any(|(emote, picture)| emote == name && is_picture(picture))
+            })
+        {
+            if provider == "Twitch" {
+                let owner = crate::i18n::translations("emotes.from_channel")
+                    .filter_map(|title| title.split_once("{channel}"))
+                    .find_map(|(prefix, suffix)| section.title.strip_prefix(prefix)?.strip_suffix(suffix));
+                if let Some(owner) = owner {
+                    return Some(owner.to_owned());
+                }
+            }
+            if [
+                "emotes.channel_emotes",
+                "emotes.channel_7tv",
+                "emotes.channel_ffz",
+                "emotes.kick_channel_emotes",
+                "emotes.kick_subscriber_emotes",
+            ]
+            .iter()
+            .flat_map(|key| crate::i18n::translations(key))
+            .any(|title| section.title == title)
+            {
+                return Some(match platform {
+                    "twitch" if !cfg.twitch.channel.is_empty() => cfg.twitch.channel.clone(),
+                    "twitch" => cfg
+                        .twitch
+                        .broadcaster
+                        .as_ref()
+                        .map(|account| account.login.clone())
+                        .unwrap_or_default(),
+                    "kick"
+                        if provider == "7TV"
+                            || cfg.kick.channel.is_empty()
+                            || cfg
+                                .kick
+                                .broadcaster
+                                .as_ref()
+                                .is_none_or(|account| account.username.eq_ignore_ascii_case(&kick_slug(cfg))) =>
+                    {
+                        kick_slug(cfg)
+                    }
+                    "youtube" if cfg.youtube.channel_id.starts_with('@') => cfg.youtube.channel_id.clone(),
+                    _ => String::new(),
+                });
+            }
+        }
+        None
+    });
+    let caption = label
+        .filter(|label| !label.is_empty())
+        .map_or_else(|| provider.to_owned(), |owner| format!("{provider} ({owner})"));
+    json!({"caption": caption, "large": large_picture(provider, url, scale)})
+}
+
 // YouTube's native emoji cannot be sent through the text-only Data API.
 fn youtube_image(url: &str) -> bool {
     url.split('/')
@@ -994,7 +1108,7 @@ fn parse_bttv_vec(list: &Value, x: u8) -> Vec<(String, String)> {
     out
 }
 
-fn parse_ffz_vec(sets: &Value, x: u8) -> Vec<(String, String)> {
+fn parse_ffz_vec(sets: &Value, x: u8, scales: &mut HashMap<String, u8>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for set in sets.as_object().into_iter().flat_map(|o| o.values()) {
         for e in set["emoticons"].as_array().into_iter().flatten() {
@@ -1010,6 +1124,10 @@ fn parse_ffz_vec(sets: &Value, x: u8) -> Vec<(String, String)> {
                 } else {
                     url.to_string()
                 };
+                if !urls["4"].is_string() {
+                    let scale = if urls["2"].is_string() { 2 } else { 1 };
+                    scales.insert(full.clone(), scale);
+                }
                 out.push((name.into(), full));
             }
         }
@@ -1622,7 +1740,8 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
     }
     let all_ok = seven_global_status == 200 && tw_7tv_ok && kick_7tv_ok && yt_7tv_ok;
 
-    let ffz_global = parse_ffz_vec(&ffz_global_v["sets"], x);
+    let mut ffz_scales = HashMap::new();
+    let ffz_global = parse_ffz_vec(&ffz_global_v["sets"], x, &mut ffz_scales);
     let bttv_global = parse_bttv_vec(&bttv_global_v, x);
     let seven_global_title = seven_global_v["name"]
         .as_str()
@@ -1634,7 +1753,7 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
     let mut twitch_bttv = Vec::new();
     let mut twitch_ffz = Vec::new();
     if !p.tw_chan_id.is_empty() {
-        let ffz_ch = parse_ffz_vec(&ffz_room["sets"], x);
+        let ffz_ch = parse_ffz_vec(&ffz_room["sets"], x, &mut ffz_scales);
         if !ffz_ch.is_empty() {
             twitch_ffz.push(EmoteSection {
                 title: tr("emotes.channel_ffz").into(),
@@ -1756,6 +1875,7 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
             twitch_7tv,
             twitch_bttv,
             twitch_ffz,
+            ffz_scales,
             kick_native,
             kick_tags,
             kick_7tv,
@@ -1807,6 +1927,48 @@ mod tests {
             ["CatSubscriber", "CatKick", "CatPersonal", "CatChannel"]
         );
         assert!(names("tiktok", true).is_empty());
+    }
+
+    #[test]
+    fn preview_uses_the_largest_available_provider_picture() {
+        for (provider, url, scale, large) in [
+            (
+                "7TV",
+                "https://cdn.7tv.app/emote/id/1x.webp",
+                None,
+                Some("https://cdn.7tv.app/emote/id/4x.webp"),
+            ),
+            (
+                "BTTV",
+                "https://cdn.betterttv.net/emote/id/1x.webp",
+                None,
+                Some("https://cdn.betterttv.net/emote/id/3x.webp"),
+            ),
+            (
+                "Twitch",
+                "https://static-cdn.jtvnw.net/emoticons/v2/id/default/dark/1.0",
+                None,
+                Some("https://static-cdn.jtvnw.net/emoticons/v2/id/default/dark/3.0"),
+            ),
+            (
+                "FFZ",
+                "https://cdn.frankerfacez.com/emoticon/42/1",
+                Some(4),
+                Some("https://cdn.frankerfacez.com/emoticon/42/4"),
+            ),
+            (
+                "FFZ",
+                "https://cdn.frankerfacez.com/emoticon/42/animated/1",
+                Some(2),
+                Some("https://cdn.frankerfacez.com/emoticon/42/animated/2"),
+            ),
+            ("FFZ", "https://cdn.frankerfacez.com/emoticon/42/1", Some(1), None),
+            ("Kick", "https://files.kick.com/emotes/id/fullsize", None, None),
+            ("TikTok", "https://p16-webcast.tiktokcdn.com/emote.png", None, None),
+        ] {
+            assert_eq!(picture_provider("twitch", url), provider);
+            assert_eq!(large_picture(provider, url, scale).as_deref(), large);
+        }
     }
 
     #[test]
@@ -1996,15 +2158,21 @@ mod tests {
             {"name": "Anim", "urls": {"1": "x"}, "animated": {"1": "https://a/1"}},
             {"name": "NoUrl", "urls": {}}
         ]}});
+        let mut scales = HashMap::new();
         assert_eq!(
-            parse_ffz_vec(&ffz, 1),
+            parse_ffz_vec(&ffz, 1, &mut scales),
             [
                 ("LilZ".to_string(), "https://cdn.frankerfacez.com/1".to_string()),
                 ("Anim".to_string(), "https://a/1".to_string())
             ]
         );
-        // Asked for 4x where only 1x exists: the 1x picture.
-        assert_eq!(parse_ffz_vec(&ffz, 4)[0].1, "https://cdn.frankerfacez.com/1");
+        assert_eq!(scales["https://cdn.frankerfacez.com/1"], 2);
+        assert_eq!(scales["https://a/1"], 1);
+        // Asked for 4x where the requested scale is absent: the 1x picture.
+        assert_eq!(
+            parse_ffz_vec(&ffz, 4, &mut HashMap::new())[0].1,
+            "https://cdn.frankerfacez.com/1"
+        );
         let seven = json!({"emotes": [
             {"name": "EZ", "data": {"host": {"url": "//cdn.7tv.app/emote/1"}}},
             {"name": "Abs", "data": {"host": {"url": "https://cdn.7tv.app/emote/2"}}},
@@ -2017,7 +2185,10 @@ mod tests {
                 ("Abs".to_string(), "https://cdn.7tv.app/emote/2/2x.webp".to_string())
             ]
         );
-        assert!(parse_bttv_vec(&Value::Null, 1).is_empty() && parse_ffz_vec(&Value::Null, 1).is_empty());
+        assert!(
+            parse_bttv_vec(&Value::Null, 1).is_empty()
+                && parse_ffz_vec(&Value::Null, 1, &mut HashMap::new()).is_empty()
+        );
         assert_eq!(
             twitch_emote_url("25", 1),
             "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0"
