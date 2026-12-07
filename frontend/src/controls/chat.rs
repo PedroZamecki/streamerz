@@ -2077,7 +2077,13 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 }
             }
         } else if let Some(emote) = part["e"].as_str() {
-            let size = if part["big"] == true { 72. } else { 24. };
+            let size = if part["big"] == true {
+                72.
+            } else if line["emoteOnly"] == true {
+                48.
+            } else {
+                24.
+            };
             let file = part["u"].as_str().and_then(|url| images.get(url));
             emotes += 1;
             body = body.child(match file {

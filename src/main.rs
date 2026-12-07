@@ -384,6 +384,8 @@ pub struct WindowState {
     pub chat_no_badges: bool,
     /// Emotes keep still (their first frame) in the chat and the user card.
     pub chat_still_emotes: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chat_small_emotes: bool,
     /// YouTube chat: show user tag (@handle) instead of plain display name.
     #[serde(default = "chat_youtube_tag_default")]
     pub chat_youtube_tag: bool,
@@ -437,6 +439,7 @@ impl Default for WindowState {
             chat_no_time: false,
             chat_no_badges: false,
             chat_still_emotes: false,
+            chat_small_emotes: false,
             chat_youtube_tag: true,
             chat_as_broadcaster: Vec::new(),
             chat_hidden: Vec::new(),

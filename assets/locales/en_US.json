@@ -519,6 +519,7 @@
   "chat.tiktok_read_only_tip": "Streamerz reads TikTok LIVE chat. To send too, set up sending through your browser in Accounts > TikTok.",
   "chat.tiktok_sending_as_tip": "Sending on TikTok through your browser, as {name}",
   "chat.opt_animated": "Animated emotes",
+  "chat.opt_bigger_emotes": "Bigger emotes when a message is only emotes",
   "chat.opt_badges": "Badges",
   "chat.opt_time": "Time",
   "chat.opt_yt_tag": "Show YouTube handles (@)",
