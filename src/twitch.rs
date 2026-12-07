@@ -3781,6 +3781,7 @@ pub(crate) fn handle_notification(
             engine.emit("Twitch", "VipRemoved", || json!(args));
         }
         "channel.shield_mode.begin" => {
+            engine.set_twitch_shield_mode(true);
             crate::core::moderation::shield_event(engine, event, true);
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
@@ -3795,6 +3796,7 @@ pub(crate) fn handle_notification(
             engine.emit("Twitch", "ShieldModeBegin", || json!(args));
         }
         "channel.shield_mode.end" => {
+            engine.set_twitch_shield_mode(false);
             crate::core::moderation::shield_event(engine, event, false);
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
@@ -3884,7 +3886,10 @@ pub(crate) fn handle_notification(
             engine.emit("Twitch", "ChatCleared", || json!(args));
         }
         "channel.chat_settings.update" => {
-            engine.set_chat_modes("twitch", twitch_chat_modes(event));
+            if let Some(modes) = twitch_chat_modes(event) {
+                let has_delay = event["non_moderator_chat_delay"].as_bool().is_some();
+                engine.update_twitch_chat_settings(modes, has_delay);
+            }
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             let f = |k: &str| event[k].as_bool().unwrap_or(false);
@@ -5194,16 +5199,37 @@ fn publish_rewards() {
 }
 
 /// Remember what later events compare against (chat settings, title and game, the custom rewards).
-fn twitch_chat_modes(settings: &Value) -> Option<crate::engine::ChatModes> {
+pub fn twitch_chat_modes(settings: &Value) -> Option<crate::engine::ChatModes> {
     Some(crate::engine::ChatModes {
         emote_only: settings["emote_mode"].as_bool()?,
         slow_seconds: if settings["slow_mode"].as_bool()? {
-            settings["slow_mode_wait_time_seconds"]
-                .as_u64()
-                .or_else(|| settings["slow_mode_wait_time"].as_u64())
+            Some(
+                settings["slow_mode_wait_time_seconds"]
+                    .as_u64()
+                    .or_else(|| settings["slow_mode_wait_time"].as_u64())
+                    .unwrap_or(0),
+            )
         } else {
             None
         },
+        follower_minutes: if settings["follower_mode"].as_bool().unwrap_or(false) {
+            Some(
+                settings["follower_mode_duration_minutes"]
+                    .as_u64()
+                    .or_else(|| settings["follower_mode_duration"].as_u64())
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        },
+        subscriber_only: settings["subscriber_mode"].as_bool().unwrap_or(false),
+        unique_chat: settings["unique_chat_mode"].as_bool().unwrap_or(false),
+        delay_seconds: if settings["non_moderator_chat_delay"].as_bool().unwrap_or(false) {
+            Some(settings["non_moderator_chat_delay_duration"].as_u64().unwrap_or(0))
+        } else {
+            None
+        },
+        shield_mode: false,
     })
 }
 
@@ -5213,10 +5239,43 @@ async fn seed(engine: &Rc<Engine>) {
     let chan = channel_id(&engine.config());
     // The badge pictures first and without a login's help; Helix's below adds what it knows.
     load_public_badges(&chan).await;
-    let settings = tw.helix("GET", "chat/settings", b.clone(), None, false, false).await;
+    let moderates = crate::roles::get("twitch").0.moderates();
+    let settings = if moderates {
+        let with_mod = vec![
+            ("broadcaster_id", "{broadcaster_id}"),
+            ("moderator_id", "{moderator_id}"),
+        ];
+        match tw.helix("GET", "chat/settings", with_mod, None, false, true).await {
+            Ok(v) => Ok(v),
+            Err(_) => tw.helix("GET", "chat/settings", b.clone(), None, false, false).await,
+        }
+    } else {
+        tw.helix("GET", "chat/settings", b.clone(), None, false, false).await
+    };
     if let Ok(v) = &settings {
-        if engine.chat_modes()[0].is_none() {
-            engine.set_chat_modes("twitch", twitch_chat_modes(&v["data"][0]));
+        if let Some(modes) = twitch_chat_modes(&v["data"][0]) {
+            let has_delay = v["data"][0]["non_moderator_chat_delay"].as_bool().is_some();
+            engine.update_twitch_chat_settings(modes, has_delay);
+        }
+    }
+    if moderates {
+        if let Ok(v) = tw
+            .helix(
+                "GET",
+                "moderation/shield_mode",
+                vec![
+                    ("broadcaster_id", "{broadcaster_id}"),
+                    ("moderator_id", "{moderator_id}"),
+                ],
+                None,
+                false,
+                true,
+            )
+            .await
+        {
+            if let Some(active) = v["data"][0]["is_active"].as_bool() {
+                engine.set_twitch_shield_mode(active);
+            }
         }
     }
     let channel = tw.helix("GET", "channels", b.clone(), None, false, false).await;
@@ -5417,23 +5476,107 @@ pub(crate) mod tests {
     #[test]
     fn chat_modes_read_helix_and_eventsub_settings() {
         use super::*;
-        let initial = json!({"emote_mode": true, "slow_mode": true, "slow_mode_wait_time": 30});
-        let update = json!({"emote_mode": false, "slow_mode": true, "slow_mode_wait_time_seconds": 10});
+        let initial = json!({
+            "broadcaster_id": "713936733",
+            "emote_mode": true,
+            "follower_mode": true,
+            "follower_mode_duration": 10,
+            "moderator_id": "713936733",
+            "non_moderator_chat_delay": true,
+            "non_moderator_chat_delay_duration": 4,
+            "slow_mode": true,
+            "slow_mode_wait_time": 30,
+            "subscriber_mode": true,
+            "unique_chat_mode": true
+        });
+        let update = json!({
+            "broadcaster_user_id": "713936733",
+            "broadcaster_user_login": "streamer",
+            "broadcaster_user_name": "Streamer",
+            "emote_mode": false,
+            "follower_mode": true,
+            "follower_mode_duration_minutes": 60,
+            "slow_mode": true,
+            "slow_mode_wait_time_seconds": 10,
+            "subscriber_mode": false,
+            "unique_chat_mode": true
+        });
         assert_eq!(
             twitch_chat_modes(&initial),
             Some(crate::engine::ChatModes {
                 emote_only: true,
-                slow_seconds: Some(30)
+                slow_seconds: Some(30),
+                follower_minutes: Some(10),
+                subscriber_only: true,
+                unique_chat: true,
+                delay_seconds: Some(4),
+                shield_mode: false,
             })
         );
         assert_eq!(
             twitch_chat_modes(&update),
             Some(crate::engine::ChatModes {
                 emote_only: false,
-                slow_seconds: Some(10)
+                slow_seconds: Some(10),
+                follower_minutes: Some(60),
+                subscriber_only: false,
+                unique_chat: true,
+                delay_seconds: None,
+                shield_mode: false,
             })
         );
         assert_eq!(twitch_chat_modes(&json!({})), None);
+
+        // Shield Mode begin/end and EventSub chat_settings.update preserve each other and chat delay.
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let cfg = engine.cfg_tx();
+            let b = TwitchAccount {
+                user_id: "713936733".into(),
+                login: "streamer".into(),
+                ..Default::default()
+            };
+            engine.update_twitch_chat_settings(twitch_chat_modes(&initial).unwrap(), true);
+            handle_notification(
+                &engine,
+                &b,
+                cfg,
+                "channel.shield_mode.begin",
+                &json!({
+                    "broadcaster_user_id": "713936733",
+                    "moderator_user_id": "713936733",
+                    "started_at": "2026-12-07T18:00:00Z"
+                }),
+            );
+            assert!(engine.chat_modes()[0].unwrap().shield_mode);
+            assert_eq!(engine.chat_modes()[0].unwrap().delay_seconds, Some(4));
+
+            // EventSub chat_settings.update omits non_moderator_chat_delay and shield_mode: both stay intact.
+            handle_notification(&engine, &b, cfg, "channel.chat_settings.update", &update);
+            let m = engine.chat_modes()[0].unwrap();
+            assert!(!m.emote_only);
+            assert_eq!(m.slow_seconds, Some(10));
+            assert_eq!(m.follower_minutes, Some(60));
+            assert!(!m.subscriber_only);
+            assert!(m.unique_chat);
+            assert_eq!(m.delay_seconds, Some(4));
+            assert!(m.shield_mode);
+
+            handle_notification(
+                &engine,
+                &b,
+                cfg,
+                "channel.shield_mode.end",
+                &json!({
+                    "broadcaster_user_id": "713936733",
+                    "moderator_user_id": "713936733",
+                    "ended_at": "2026-12-07T18:05:00Z"
+                }),
+            );
+            assert!(!engine.chat_modes()[0].unwrap().shield_mode);
+            assert_eq!(engine.chat_modes()[0].unwrap().follower_minutes, Some(60));
+        });
     }
 
     #[test]

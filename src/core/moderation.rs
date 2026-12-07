@@ -1360,6 +1360,7 @@ fn shield(engine: &Rc<Engine>, update: Option<bool>) -> Result<Value, String> {
                     .as_bool()
                     .ok_or_else(|| tr("moderation.shield_invalid").to_string())
             });
+        let mut synced = None;
         SHIELD.with_borrow_mut(|s| {
             if s.account != key || s.generation != generation || account(&engine) != key {
                 return;
@@ -1369,6 +1370,7 @@ fn shield(engine: &Rc<Engine>, update: Option<bool>) -> Result<Value, String> {
                 Ok(active) => {
                     s.active = Some(active);
                     s.error.clear();
+                    synced = Some(active);
                 }
                 Err(error) => {
                     s.active = None;
@@ -1376,6 +1378,9 @@ fn shield(engine: &Rc<Engine>, update: Option<bool>) -> Result<Value, String> {
                 }
             }
         });
+        if let Some(active) = synced {
+            engine.set_twitch_shield_mode(active);
+        }
         crate::host::changed();
     });
     Ok(json!({"accepted": true}))

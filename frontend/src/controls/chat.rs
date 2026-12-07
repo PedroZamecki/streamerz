@@ -1088,7 +1088,8 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "act" | "show" | "view" | "held" | "favorite" | "sender" | "card-open" | "prefetch" | "reconnect" => {
+            "act" | "mode" | "show" | "view" | "held" | "favorite" | "sender" | "card-open" | "prefetch"
+            | "reconnect" => {
                 self.error = if failed { err } else { None };
                 cx.notify();
             }
@@ -2952,25 +2953,209 @@ impl ChatView {
         (out, clearance)
     }
 
-    /// Quiet status strip shown at the bottom of a chat column, directly above its composer.
-    fn mode_strip(id: SharedString, icon: &str, label: String, theme: &gpui_kit::component::Theme) -> AnyElement {
-        let tip = label.clone();
-        div()
-            .id(id)
+    /// Build a duration submenu (`Off` + presets) for a Twitch chat mode (`slow`, `follower`, `delay`).
+    fn mode_duration_menu(
+        mut menu: gpui_kit::component::menu::PopupMenu,
+        platform: String,
+        mode: &'static str,
+        current: Option<u64>,
+        off_label: String,
+        presets: &Value,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let p_off = platform.clone();
+        menu = menu.item(
+            PopupMenuItem::new(off_label)
+                .checked(current.is_none())
+                .on_click(move |_, _, _| {
+                    send(json!({
+                        "request": "StreamerzChat",
+                        "op": "mode",
+                        "platform": p_off,
+                        "mode": mode,
+                        "enabled": false,
+                        "id": "chat:mode",
+                    }));
+                }),
+        );
+        for choice in presets.as_array().into_iter().flatten() {
+            let Some(val) = choice[0].as_u64() else {
+                continue;
+            };
+            let label = choice[1].as_str().unwrap_or_default().to_owned();
+            let p_val = platform.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked(current == Some(val))
+                    .on_click(move |_, _, _| {
+                        send(json!({
+                            "request": "StreamerzChat",
+                            "op": "mode",
+                            "platform": p_val,
+                            "mode": mode,
+                            "enabled": true,
+                            "value": val,
+                            "id": "chat:mode",
+                        }));
+                    }),
+            );
+        }
+        menu
+    }
+
+    /// Active chat restrictions strip above a composer (or at the bottom of the combined view),
+    /// using shared pills when display-only and compact buttons + a mode menu when moderating.
+    fn mode_strip(
+        scope: &str,
+        platform: &Value,
+        texts: &Value,
+        show_platform_name: bool,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let items = platform["modeItems"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let can_moderate = platform["canModerateModes"] == true;
+        if items.is_empty() && !can_moderate {
+            return None;
+        }
+        let theme = cx.theme();
+        let plat_id = platform["id"].as_str().unwrap_or("twitch").to_owned();
+        let plat_name = platform["name"].as_str().unwrap_or_default().to_owned();
+        let mut strip = div()
+            .id(SharedString::from(format!("chat-mode-{scope}-{plat_id}")))
             .test_support()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(SPACE_XS))
             .px(px(SPACE_SM))
-            .flex_shrink_0()
-            .caption()
-            .text_color(theme.muted_foreground)
-            .child(Icon::empty().path(format!("icons/{icon}.svg")).size_3().flex_shrink_0())
-            .child(div().min_w_0().truncate().child(label))
-            .when(!tip.is_empty(), |el| {
-                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
-            .into_any_element()
+            .flex_shrink_0();
+        if show_platform_name {
+            strip = strip.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .flex_shrink_0()
+                    .caption()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        img(format!("brands/{plat_id}.svg"))
+                            .id(SharedString::from(format!("chat-mode-brand-{scope}-{plat_id}")))
+                            .size(px(14.))
+                            .flex_shrink_0(),
+                    )
+                    .child(format!("{plat_name}:")),
+            );
+        }
+        let off_label = texts["modesOff"].as_str().unwrap_or("Off").to_owned();
+        for (idx, item) in items.iter().enumerate() {
+            let mode_id = item["id"].as_str().unwrap_or_default();
+            let icon = item["icon"].as_str().filter(|s| !s.is_empty()).unwrap_or("info");
+            let label = item["label"].as_str().unwrap_or_default().to_owned();
+            let el_id = SharedString::from(format!("chat-mode-item-{scope}-{plat_id}-{mode_id}-{idx}"));
+            if !can_moderate {
+                let tip = label.clone();
+                strip = strip.child(
+                    super::list::pill(el_id, Some(icon), Some(label), cx)
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                );
+                continue;
+            }
+            let button = Button::new(el_id)
+                .xsmall()
+                .ghost()
+                .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                .label(label.clone());
+            let duration_cfg = match mode_id {
+                "slow" => Some(("slow", texts["slowPresets"].clone())),
+                "follower" => Some(("follower", texts["followerPresets"].clone())),
+                "delay" => Some(("delay", texts["delayPresets"].clone())),
+                _ => None,
+            };
+            if let Some((mode_key, presets)) = duration_cfg {
+                let current = item["value"].as_u64();
+                let p = plat_id.clone();
+                let off = off_label.clone();
+                strip = strip.child(button.tooltip(label).dropdown_menu(move |menu, _, _| {
+                    Self::mode_duration_menu(menu, p.clone(), mode_key, current, off.clone(), &presets)
+                }));
+            } else {
+                let tip = item["disableTip"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&label)
+                    .to_owned();
+                let p = plat_id.clone();
+                let m = mode_id.to_owned();
+                strip = strip.child(button.tooltip(tip).on_click(move |_, _, _| {
+                    send(json!({
+                        "request": "StreamerzChat",
+                        "op": "mode",
+                        "platform": p,
+                        "mode": m,
+                        "enabled": false,
+                        "id": "chat:mode",
+                    }));
+                }));
+            }
+        }
+        if can_moderate {
+            let manage = texts["modesManage"].as_str().unwrap_or("Chat modes").to_owned();
+            let state = platform["modeState"].clone();
+            let texts_menu = texts.clone();
+            let p_menu = plat_id.clone();
+            let mut manage_btn = Button::new(SharedString::from(format!("chat-mode-manage-{scope}-{plat_id}")))
+                .xsmall()
+                .ghost()
+                .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                .tooltip(manage.clone())
+                .accessibility_label(manage.clone());
+            if items.is_empty() {
+                manage_btn = manage_btn.label(manage);
+            }
+            strip = strip.child(manage_btn.dropdown_menu(move |mut menu, window, cx| {
+                let t = |key: &str| texts_menu[key].as_str().unwrap_or_default().to_owned();
+                for (mode_key, label_key, icon) in [
+                    ("shield", "modeShield", "shield"),
+                    ("emote", "modeEmote", "smile"),
+                    ("subscriber", "modeSubscriber", "star"),
+                    ("unique", "modeUnique", "filter"),
+                ] {
+                    let active = state[mode_key] == true;
+                    let p = p_menu.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t(label_key))
+                            .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                            .checked(active)
+                            .on_click(move |_, _, _| {
+                                send(json!({
+                                    "request": "StreamerzChat",
+                                    "op": "mode",
+                                    "platform": p,
+                                    "mode": mode_key,
+                                    "enabled": !active,
+                                    "id": "chat:mode",
+                                }));
+                            }),
+                    );
+                }
+                menu = menu.item(PopupMenuItem::separator());
+                for (mode_key, label_key, presets_key) in [
+                    ("follower", "modeFollower", "followerPresets"),
+                    ("slow", "modeSlow", "slowPresets"),
+                    ("delay", "modeDelay", "delayPresets"),
+                ] {
+                    let current = state[mode_key].as_u64();
+                    let presets = texts_menu[presets_key].clone();
+                    let off = t("modesOff");
+                    let p = p_menu.clone();
+                    menu = menu.submenu(t(label_key), window, cx, move |sub, _, _| {
+                        Self::mode_duration_menu(sub, p.clone(), mode_key, current, off.clone(), &presets)
+                    });
+                }
+                menu
+            }));
+        }
+        Some(strip.into_any_element())
     }
 
     /// One column: its header, its banners, its lines, its active restrictions, and its send box.
@@ -3093,29 +3278,16 @@ impl ChatView {
         };
         column = column.child(list);
         let Some(platform) = platform else {
-            // Combined view has no inline send box: show active restrictions at the bottom, named by platform.
-            let platforms = chat["platforms"].as_array();
-            for (idx, line) in chat["modes"].as_array().into_iter().flatten().enumerate() {
-                let Some(label) = line.as_str().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let icon = platforms
-                    .into_iter()
-                    .flatten()
-                    .find(|p| {
-                        p["name"]
-                            .as_str()
-                            .is_some_and(|n| label.starts_with(n) && label[n.len()..].starts_with(':'))
-                    })
-                    .and_then(|p| p["modeIcon"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("info");
-                column = column.child(Self::mode_strip(
-                    SharedString::from(format!("chat-mode-all-{idx}")),
-                    icon,
-                    label.to_owned(),
-                    &theme,
-                ));
+            // Combined view has no inline send box: show active restrictions (and moderator controls) at the bottom.
+            let platforms = chat["platforms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let present_count = platforms.iter().filter(|p| p["present"] == true).count();
+            for p in platforms
+                .iter()
+                .filter(|p| p["connected"] == true && p["shown"] == true)
+            {
+                if let Some(strip) = Self::mode_strip("all", p, texts, present_count > 1, cx) {
+                    column = column.child(strip);
+                }
             }
             return column;
         };
@@ -3156,18 +3328,10 @@ impl ChatView {
                     ),
             );
         }
-        // Active chat restrictions sit directly above this chat's send box.
-        if let Some(modes) = platform["modes"].as_str().filter(|s| !s.is_empty()) {
-            let icon = platform["modeIcon"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("info");
-            column = column.child(Self::mode_strip(
-                SharedString::from(format!("chat-mode-{pane}")),
-                icon,
-                modes.to_owned(),
-                &theme,
-            ));
+        // Active chat restrictions (and moderator controls) sit directly above this chat's send box.
+        let scope = format!("pane-{pane}");
+        if let Some(strip) = Self::mode_strip(&scope, platform, texts, false, cx) {
+            column = column.child(strip);
         }
         // The send box: who sends, what, the emotes and Send.
         if let Some((seq, who, said)) = self.reply.clone().filter(|(seq, _, _)| {

@@ -495,6 +495,9 @@ async fn session(
                 "RECONNECT" => return Ok(()),
                 "NOTICE" if room.is_none() => return Err(m.text),
                 "ROOMSTATE" if room.is_none() => {
+                    if let Some(modes) = merge_roomstate_modes(engine.chat_modes()[0].unwrap_or_default(), &m) {
+                        engine.update_twitch_chat_settings(modes, false);
+                    }
                     let id = m.tag("room-id").to_string();
                     let b = TwitchAccount {
                         user_id: id.clone(),
@@ -518,6 +521,11 @@ async fn session(
                     engine.refresh_chat_badges("twitch", crate::twitch::badge_url);
                     room = Some(b);
                 }
+                "ROOMSTATE" => {
+                    if let Some(modes) = merge_roomstate_modes(engine.chat_modes()[0].unwrap_or_default(), &m) {
+                        engine.update_twitch_chat_settings(modes, false);
+                    }
+                }
                 _ => {
                     if let (Some(b), Some((kind, e))) = (&room, event(&m, room.as_ref().map_or("", |b| &b.user_id))) {
                         crate::twitch::notify(engine, b, cfg, kind, &e);
@@ -527,6 +535,34 @@ async fn session(
         }
     }
     Ok(())
+}
+
+/// Merge IRC `ROOMSTATE` tags into the known Twitch chat modes (subsequent updates carry only
+/// the changed tag).
+fn merge_roomstate_modes(prev: crate::engine::ChatModes, m: &Irc) -> Option<crate::engine::ChatModes> {
+    let mut modes = prev;
+    let mut any = false;
+    if !m.tag("emote-only").is_empty() {
+        modes.emote_only = m.tag("emote-only") == "1";
+        any = true;
+    }
+    if !m.tag("subs-only").is_empty() {
+        modes.subscriber_only = m.tag("subs-only") == "1";
+        any = true;
+    }
+    if !m.tag("r9k").is_empty() {
+        modes.unique_chat = m.tag("r9k") == "1";
+        any = true;
+    }
+    if let Ok(secs) = m.tag("slow").parse::<u64>() {
+        modes.slow_seconds = (secs > 0).then_some(secs);
+        any = true;
+    }
+    if let Ok(mins) = m.tag("followers-only").parse::<i64>() {
+        modes.follower_minutes = u64::try_from(mins).ok();
+        any = true;
+    }
+    any.then_some(modes)
 }
 
 #[cfg(test)]
@@ -771,5 +807,31 @@ mod gif_tests {
         let same = "@id=local-2;source-room-id=1000;user-id=55 :guest!guest@host PRIVMSG #main :hi local";
         let (_, ev_local) = event(&parse(same).unwrap(), "1000").unwrap();
         assert!(ev_local.get("source_broadcaster_user_id").is_none());
+    }
+
+    #[test]
+    fn roomstate_tags_merge_into_chat_modes() {
+        let initial =
+            parse("@emote-only=1;followers-only=10;r9k=1;room-id=1;slow=5;subs-only=1 :tmi.twitch.tv ROOMSTATE #chan")
+                .unwrap();
+        let m = merge_roomstate_modes(crate::engine::ChatModes::default(), &initial).unwrap();
+        assert_eq!(
+            m,
+            crate::engine::ChatModes {
+                emote_only: true,
+                slow_seconds: Some(5),
+                follower_minutes: Some(10),
+                subscriber_only: true,
+                unique_chat: true,
+                delay_seconds: None,
+                shield_mode: false,
+            }
+        );
+        // Partial ROOMSTATE update turns followers-only off (-1) and leaves the rest intact.
+        let update = parse("@followers-only=-1;room-id=1 :tmi.twitch.tv ROOMSTATE #chan").unwrap();
+        let m2 = merge_roomstate_modes(m, &update).unwrap();
+        assert_eq!(m2.follower_minutes, None);
+        assert!(m2.emote_only && m2.subscriber_only && m2.unique_chat);
+        assert_eq!(m2.slow_seconds, Some(5));
     }
 }

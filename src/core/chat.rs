@@ -726,12 +726,46 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 sender["picture"] =
                     super::accounts::account_picture_with(engine, platform, sender["role"] == "bot", peek).into();
             }
-            let (mode_text, mode_icon) = if connected && !hidden.iter().any(|shown| shown == platform) {
-                platform_mode_status(engine, platform).unwrap_or_default()
+            let visible = connected && !hidden.iter().any(|shown| shown == platform);
+            let mode_items = if visible {
+                platform_mode_items(engine, platform)
             } else {
-                (String::new(), "")
+                Vec::new()
             };
-            json!({
+            let (mode_text, mode_icon) = mode_summary(&mode_items).unwrap_or_default();
+            let can_moderate_modes =
+                visible && platform == "twitch" && crate::roles::get("twitch").0.moderates();
+            let mode_state = can_moderate_modes.then(|| {
+                let m = engine.chat_modes()[0].unwrap_or_default();
+                json!({
+                    "shield": m.shield_mode,
+                    "emote": m.emote_only,
+                    "slow": m.slow_seconds,
+                    "follower": m.follower_minutes,
+                    "subscriber": m.subscriber_only,
+                    "unique": m.unique_chat,
+                    "delay": m.delay_seconds,
+                })
+            });
+            let items_json: Vec<Value> = mode_items
+                .iter()
+                .map(|item| {
+                    let mut entry = json!({
+                        "id": item.id,
+                        "icon": item.icon,
+                        "label": item.label,
+                    });
+                    if let Some(value) = item.value {
+                        entry["value"] = value.into();
+                    }
+                    if can_moderate_modes && !matches!(item.id, "slow" | "follower" | "delay") {
+                        entry["disableTip"] =
+                            trf("chat.modes_disable_tip", &[("mode", &item.label)]).into();
+                    }
+                    entry
+                })
+                .collect();
+            let mut plat = json!({
                 "sender": sender, "senders": senders, "room": super::accounts::room_with(engine, platform, peek),
                 "id": platform, "name": name(platform), "connected": connected, "send": sends && connected,
                 "present": (connected || engine.chat_has(platform)) && !hidden.iter().any(|shown| shown == platform),
@@ -741,8 +775,14 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 "asBroadcaster": engine.sends_as_broadcaster(platform),
                 "modes": mode_text,
                 "modeIcon": mode_icon,
+                "modeItems": items_json,
+                "canModerateModes": can_moderate_modes,
                 "tip": if sends { String::new() } else if platform == "tiktok" { tr("chat.tiktok_read_only_tip").to_owned() } else { trf("chat.nobody_logged_in_tip", &[("platform", name(platform))]) },
-            })
+            });
+            if let Some(state) = mode_state {
+                plat["modeState"] = state;
+            }
+            plat
         })
         .collect()
 }
@@ -804,33 +844,128 @@ fn sender(engine: &Rc<Engine>, config: &crate::Config, platform: &str) -> (Value
     )
 }
 
-/// Active chat restrictions for a single platform (`(label, lucide icon)`), or `None` when none are on.
-fn platform_mode_status(engine: &Rc<Engine>, platform: &str) -> Option<(String, &'static str)> {
-    let modes = match platform {
+/// One active chat restriction shown on the modes strip.
+struct ModeItem {
+    id: &'static str,
+    icon: &'static str,
+    label: String,
+    value: Option<u64>,
+}
+
+/// Format follower-only duration in minutes as a compact label (`10m`, `1h`, `1d`, `1w`).
+fn follower_duration(minutes: u64) -> String {
+    if minutes == 0 {
+        return String::new();
+    }
+    if minutes.is_multiple_of(10_080) {
+        format!("{}w", minutes / 10_080)
+    } else if minutes.is_multiple_of(1_440) {
+        format!("{}d", minutes / 1_440)
+    } else if minutes.is_multiple_of(60) {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Structured active chat restrictions for a single platform.
+fn platform_mode_items(engine: &Rc<Engine>, platform: &str) -> Vec<ModeItem> {
+    let Some(modes) = (match platform {
         "twitch" => engine.chat_modes()[0],
         "kick" => engine.chat_modes()[1],
         _ => None,
-    }?;
-    let mut labels = Vec::new();
-    if modes.emote_only {
-        labels.push(tr("chat.emote_only").to_string());
-    }
-    if let Some(seconds) = modes.slow_seconds {
-        labels.push(if seconds > 0 {
-            trf("chat.slow_mode_seconds", &[("seconds", &seconds.to_string())])
-        } else {
-            tr("chat.slow_mode").to_string()
+    }) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    if modes.shield_mode {
+        items.push(ModeItem {
+            id: "shield",
+            icon: "shield",
+            label: tr("chat.shield_mode").to_string(),
+            value: None,
         });
     }
-    if labels.is_empty() {
+    if modes.emote_only {
+        items.push(ModeItem {
+            id: "emote",
+            icon: "smile",
+            label: tr("chat.emote_only").to_string(),
+            value: None,
+        });
+    }
+    if let Some(seconds) = modes.slow_seconds {
+        items.push(ModeItem {
+            id: "slow",
+            icon: "timer",
+            label: if seconds > 0 {
+                trf("chat.slow_mode_seconds", &[("seconds", &seconds.to_string())])
+            } else {
+                tr("chat.slow_mode").to_string()
+            },
+            value: Some(seconds),
+        });
+    }
+    if let Some(minutes) = modes.follower_minutes {
+        let dur = follower_duration(minutes);
+        items.push(ModeItem {
+            id: "follower",
+            icon: "heart",
+            label: if dur.is_empty() {
+                tr("chat.follower_only").to_string()
+            } else {
+                trf("chat.follower_only_duration", &[("duration", &dur)])
+            },
+            value: Some(minutes),
+        });
+    }
+    if modes.subscriber_only {
+        items.push(ModeItem {
+            id: "subscriber",
+            icon: "star",
+            label: tr("chat.subscriber_only").to_string(),
+            value: None,
+        });
+    }
+    if modes.unique_chat {
+        items.push(ModeItem {
+            id: "unique",
+            icon: "filter",
+            label: tr("chat.unique_chat").to_string(),
+            value: None,
+        });
+    }
+    if let Some(seconds) = modes.delay_seconds {
+        items.push(ModeItem {
+            id: "delay",
+            icon: "hourglass",
+            label: if seconds > 0 {
+                trf("chat.delay_seconds", &[("seconds", &seconds.to_string())])
+            } else {
+                tr("chat.delay").to_string()
+            },
+            value: Some(seconds),
+        });
+    }
+    items
+}
+
+fn mode_summary(items: &[ModeItem]) -> Option<(String, &'static str)> {
+    if items.is_empty() {
         return None;
     }
-    let icon = match (modes.emote_only, modes.slow_seconds.is_some()) {
-        (false, true) => "timer",
-        (true, false) => "smile",
-        _ => "info",
-    };
-    Some((labels.join(", "), icon))
+    let icon = if items.len() == 1 { items[0].icon } else { "info" };
+    let label = items
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((label, icon))
+}
+
+/// Active chat restrictions for a single platform (`(label, lucide icon)`), or `None` when none are on.
+fn platform_mode_status(engine: &Rc<Engine>, platform: &str) -> Option<(String, &'static str)> {
+    mode_summary(&platform_mode_items(engine, platform))
 }
 
 /// The chat modes worth telling the reader about, one line per platform (`Twitch: Slow mode (5s)`).
@@ -880,9 +1015,29 @@ fn texts() -> Value {
         ("sendAs", tr("chat.send_as")),
         ("enableHistory", tr("chat.enable_history")),
         ("historyUnavailable", tr("settings.chat.keep_history.memory_saver")),
+        ("modesManage", tr("chat.modes_manage")),
+        ("modesOff", tr("chat.modes_off")),
+        ("modesAnyFollower", tr("chat.modes_any_follower")),
+        ("modeShield", tr("chat.shield_mode")),
+        ("modeEmote", tr("chat.emote_only")),
+        ("modeSlow", tr("chat.slow_mode")),
+        ("modeFollower", tr("chat.follower_only")),
+        ("modeSubscriber", tr("chat.subscriber_only")),
+        ("modeUnique", tr("chat.unique_chat")),
+        ("modeDelay", tr("chat.delay")),
     ] {
         texts[key] = text.into();
     }
+    texts["slowPresets"] = json!([[5, "5s"], [10, "10s"], [30, "30s"], [60, "60s"], [120, "120s"]]);
+    texts["followerPresets"] = json!([
+        [0, tr("chat.modes_any_follower")],
+        [10, "10m"],
+        [30, "30m"],
+        [60, "1h"],
+        [1_440, "1d"],
+        [10_080, "1w"]
+    ]);
+    texts["delayPresets"] = json!([[2, "2s"], [4, "4s"], [6, "6s"]]);
     texts
 }
 
@@ -1140,6 +1295,7 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
     match request["op"].as_str().unwrap_or_default() {
         "send" => send(engine, request),
         "act" => act(engine, request),
+        "mode" => set_mode(engine, request),
         // A message AutoMod held: let it through or keep it out.
         "held" => {
             let id = request["msgId"].as_str().unwrap_or_default();
@@ -1582,6 +1738,180 @@ fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str) {
             engine.chat_note(&platform, format!("{what}: {error}"));
         }
     });
+}
+
+/// Toggle or configure a Twitch chat restriction from the Chat page modes strip.
+fn set_mode(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    let platform = request["platform"].as_str().unwrap_or_default();
+    if platform != "twitch" {
+        return Err("chat modes can only be changed on Twitch".into());
+    }
+    if !engine.chat_connected("twitch") {
+        return Err(tr("moderation.twitch_disconnected").into());
+    }
+    if !crate::roles::get("twitch").0.moderates() {
+        return Err("moderator permissions are required to change chat modes".into());
+    }
+    let mode = request["mode"].as_str().unwrap_or_default();
+    let enabled = request["enabled"].as_bool().ok_or("enabled: true or false")?;
+    let value = request["value"].as_u64();
+    type ApplyMode = Box<dyn FnOnce(&Engine)>;
+    let (what, is_shield, body, apply_local): (String, bool, Value, ApplyMode) = match mode {
+        "shield" => (
+            format!("/shield {}", if enabled { "on" } else { "off" }),
+            true,
+            json!({"is_active": enabled}),
+            Box::new(move |e| e.set_twitch_shield_mode(enabled)),
+        ),
+        "emote" => (
+            if enabled { "/emoteonly" } else { "/emoteonlyoff" }.into(),
+            false,
+            json!({"emote_mode": enabled}),
+            Box::new(move |e| {
+                let mut m = e.chat_modes()[0].unwrap_or_default();
+                m.emote_only = enabled;
+                e.set_chat_modes("twitch", Some(m));
+            }),
+        ),
+        "subscriber" => (
+            if enabled { "/subscribers" } else { "/subscribersoff" }.into(),
+            false,
+            json!({"subscriber_mode": enabled}),
+            Box::new(move |e| {
+                let mut m = e.chat_modes()[0].unwrap_or_default();
+                m.subscriber_only = enabled;
+                e.set_chat_modes("twitch", Some(m));
+            }),
+        ),
+        "unique" => (
+            if enabled { "/uniquechat" } else { "/uniquechatoff" }.into(),
+            false,
+            json!({"unique_chat_mode": enabled}),
+            Box::new(move |e| {
+                let mut m = e.chat_modes()[0].unwrap_or_default();
+                m.unique_chat = enabled;
+                e.set_chat_modes("twitch", Some(m));
+            }),
+        ),
+        "slow" => {
+            let secs = value.unwrap_or(30);
+            if enabled && !(3..=120).contains(&secs) {
+                return Err("value: 3 to 120 seconds".into());
+            }
+            let body = if enabled {
+                json!({"slow_mode": true, "slow_mode_wait_time": secs})
+            } else {
+                json!({"slow_mode": false})
+            };
+            (
+                if enabled {
+                    format!("/slow {secs}")
+                } else {
+                    "/slowoff".into()
+                },
+                false,
+                body,
+                Box::new(move |e| {
+                    let mut m = e.chat_modes()[0].unwrap_or_default();
+                    m.slow_seconds = enabled.then_some(secs);
+                    e.set_chat_modes("twitch", Some(m));
+                }),
+            )
+        }
+        "follower" => {
+            let mins = value.unwrap_or(0);
+            if enabled && mins > 129_600 {
+                return Err("value: 0 to 129600 minutes".into());
+            }
+            let body = if enabled {
+                json!({"follower_mode": true, "follower_mode_duration": mins})
+            } else {
+                json!({"follower_mode": false})
+            };
+            (
+                if enabled {
+                    format!("/followers {mins}m")
+                } else {
+                    "/followersoff".into()
+                },
+                false,
+                body,
+                Box::new(move |e| {
+                    let mut m = e.chat_modes()[0].unwrap_or_default();
+                    m.follower_minutes = enabled.then_some(mins);
+                    e.set_chat_modes("twitch", Some(m));
+                }),
+            )
+        }
+        "delay" => {
+            let secs = value.unwrap_or(2);
+            if enabled && ![2, 4, 6].contains(&secs) {
+                return Err("value: 2, 4 or 6 seconds".into());
+            }
+            let body = if enabled {
+                json!({"non_moderator_chat_delay": true, "non_moderator_chat_delay_duration": secs})
+            } else {
+                json!({"non_moderator_chat_delay": false})
+            };
+            (
+                if enabled {
+                    format!("/delay {secs}s")
+                } else {
+                    "/delayoff".into()
+                },
+                false,
+                body,
+                Box::new(move |e| {
+                    let mut m = e.chat_modes()[0].unwrap_or_default();
+                    m.delay_seconds = enabled.then_some(secs);
+                    e.set_chat_modes("twitch", Some(m));
+                }),
+            )
+        }
+        other => return Err(format!("unknown chat mode {other}")),
+    };
+    if engine.dev_out("twitch", &what, false) {
+        apply_local(engine);
+        engine.chat_note("twitch", format!("(dev, not sent) {what}"));
+        return Ok(json!({"accepted": true}));
+    }
+    let Some(twitch) = engine.twitch() else {
+        return Err(tr("moderation.twitch_disconnected").into());
+    };
+    let engine = engine.clone();
+    tokio::task::spawn_local(async move {
+        let query = vec![
+            ("broadcaster_id", "{broadcaster_id}"),
+            ("moderator_id", "{moderator_id}"),
+        ];
+        let res = if is_shield {
+            twitch
+                .helix("PUT", "moderation/shield_mode", query, Some(body), false, true)
+                .await
+        } else {
+            twitch
+                .helix("PATCH", "chat/settings", query, Some(body), false, true)
+                .await
+        };
+        match res {
+            Ok(v) => {
+                if is_shield {
+                    if let Some(active) = v["data"][0]["is_active"].as_bool() {
+                        engine.set_twitch_shield_mode(active);
+                    } else {
+                        apply_local(&engine);
+                    }
+                } else if let Some(modes) = crate::twitch::twitch_chat_modes(&v["data"][0]) {
+                    let has_delay = v["data"][0]["non_moderator_chat_delay"].as_bool().is_some();
+                    engine.update_twitch_chat_settings(modes, has_delay);
+                } else {
+                    apply_local(&engine);
+                }
+            }
+            Err(err) => engine.chat_note("twitch", format!("{what}: {err}")),
+        }
+    });
+    Ok(json!({"accepted": true}))
 }
 
 /// A message's moderation. Banning asks first through a core prompt unless `confirmed`.
@@ -2548,6 +2878,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: true,
                     slow_seconds: Some(5),
+                    ..Default::default()
                 }),
             );
             engine.set_chat_modes(
@@ -2555,6 +2886,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: false,
                     slow_seconds: None,
+                    ..Default::default()
                 }),
             );
             assert!(read(&engine, &json!({})).unwrap()["chat"]["modes"]
@@ -3065,6 +3397,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: false,
                     slow_seconds: Some(5),
+                    ..Default::default()
                 }),
             );
             engine.set_chat_modes(
@@ -3072,6 +3405,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: true,
                     slow_seconds: Some(3),
+                    ..Default::default()
                 }),
             );
             let now_ms = crate::fmt::now_ms();
@@ -3252,6 +3586,117 @@ mod tests {
             assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "delete"})).is_err());
             assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "pin", "secs": 60})).is_err());
             assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "timeout", "secs": 60})).is_ok());
+            crate::roles::clear("twitch");
+        });
+    }
+
+    #[test]
+    fn chat_modes_strip_reports_all_modes_and_moderator_controls() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine.simulate_chat_connection("twitch", Some(true));
+            engine.set_chat_modes(
+                "twitch",
+                Some(crate::engine::ChatModes {
+                    emote_only: true,
+                    slow_seconds: Some(10),
+                    follower_minutes: Some(60),
+                    subscriber_only: true,
+                    unique_chat: true,
+                    delay_seconds: Some(4),
+                    shield_mode: true,
+                }),
+            );
+            // Viewer cannot moderate modes.
+            crate::roles::set("twitch", crate::roles::Role::Viewer, "20");
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let tw = page["chat"]["platforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "twitch")
+                .unwrap();
+            assert_eq!(tw["canModerateModes"], false);
+            let items = tw["modeItems"].as_array().unwrap();
+            let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+            assert_eq!(
+                ids,
+                ["shield", "emote", "slow", "follower", "subscriber", "unique", "delay"]
+            );
+            assert!(items[3]["label"].as_str().unwrap().contains("1h"), "{items:?}");
+            assert!(items[6]["label"].as_str().unwrap().contains("4s"), "{items:?}");
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "emote", "enabled": false})
+            )
+            .is_err());
+
+            // Moderator can toggle every mode and duration, and invalid durations are rejected.
+            crate::roles::set("twitch", crate::roles::Role::Moderator, "20");
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let tw = page["chat"]["platforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "twitch")
+                .unwrap();
+            assert_eq!(tw["canModerateModes"], true);
+            assert_eq!(tw["modeState"]["shield"], true);
+            assert_eq!(tw["modeState"]["follower"], 60);
+            assert_eq!(tw["modeState"]["delay"], 4);
+
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "delay", "enabled": true, "value": 5})
+            )
+            .is_err());
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "slow", "enabled": true, "value": 1})
+            )
+            .is_err());
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "kick", "mode": "emote", "enabled": true})
+            )
+            .is_err());
+
+            request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "shield", "enabled": false}),
+            )
+            .unwrap();
+            assert!(!engine.chat_modes()[0].unwrap().shield_mode);
+
+            request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "follower", "enabled": true, "value": 0}),
+            )
+            .unwrap();
+            assert_eq!(engine.chat_modes()[0].unwrap().follower_minutes, Some(0));
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let tw = page["chat"]["platforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "twitch")
+                .unwrap();
+            let follower = tw["modeItems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "follower")
+                .unwrap();
+            assert_eq!(follower["label"], tr("chat.follower_only"));
+
+            request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "delay", "enabled": false}),
+            )
+            .unwrap();
+            assert_eq!(engine.chat_modes()[0].unwrap().delay_seconds, None);
             crate::roles::clear("twitch");
         });
     }

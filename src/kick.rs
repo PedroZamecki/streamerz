@@ -1773,12 +1773,27 @@ fn kick_chat_modes(value: &Value) -> Option<crate::engine::ChatModes> {
     Some(crate::engine::ChatModes {
         emote_only: enabled("emotes_mode")?,
         slow_seconds: if enabled("slow_mode")? {
-            value["message_interval"]
-                .as_u64()
-                .or_else(|| value["slow_mode"]["message_interval"].as_u64())
+            Some(
+                value["message_interval"]
+                    .as_u64()
+                    .or_else(|| value["slow_mode"]["message_interval"].as_u64())
+                    .unwrap_or(0),
+            )
         } else {
             None
         },
+        follower_minutes: if enabled("followers_mode").unwrap_or(false) {
+            Some(
+                value["following_min_duration"]
+                    .as_u64()
+                    .or_else(|| value["followers_mode"]["min_duration"].as_u64())
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        },
+        subscriber_only: enabled("subscribers_mode").unwrap_or(false),
+        ..Default::default()
     })
 }
 
@@ -2439,20 +2454,26 @@ mod tests {
     #[test]
     fn chat_modes_read_initial_settings_and_updates() {
         use super::*;
-        let initial = json!({"emotes_mode": true, "slow_mode": true, "message_interval": 30});
-        let update = json!({"emotes_mode": {"enabled": false}, "slow_mode": {"enabled": true, "message_interval": 10}});
+        let initial = json!({"emotes_mode": true, "slow_mode": true, "message_interval": 30, "followers_mode": true, "following_min_duration": 10, "subscribers_mode": true});
+        let update = json!({"emotes_mode": {"enabled": false}, "slow_mode": {"enabled": true, "message_interval": 10}, "followers_mode": {"enabled": true, "min_duration": 0}, "subscribers_mode": {"enabled": false}});
         assert_eq!(
             kick_chat_modes(&initial),
             Some(crate::engine::ChatModes {
                 emote_only: true,
-                slow_seconds: Some(30)
+                slow_seconds: Some(30),
+                follower_minutes: Some(10),
+                subscriber_only: true,
+                ..Default::default()
             })
         );
         assert_eq!(
             kick_chat_modes(&update),
             Some(crate::engine::ChatModes {
                 emote_only: false,
-                slow_seconds: Some(10)
+                slow_seconds: Some(10),
+                follower_minutes: Some(0),
+                subscriber_only: false,
+                ..Default::default()
             })
         );
         assert_eq!(kick_chat_modes(&json!({})), None);

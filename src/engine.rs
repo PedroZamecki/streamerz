@@ -246,6 +246,14 @@ struct State {
 pub struct ChatModes {
     pub emote_only: bool,
     pub slow_seconds: Option<u64>,
+    /// Followers-only mode: `Some(minutes)` when on (`0` means any follower).
+    pub follower_minutes: Option<u64>,
+    pub subscriber_only: bool,
+    pub unique_chat: bool,
+    /// Non-moderator chat delay in seconds (Twitch: 2, 4 or 6) when on.
+    pub delay_seconds: Option<u64>,
+    /// Twitch Shield Mode active.
+    pub shield_mode: bool,
 }
 
 pub struct Engine {
@@ -309,6 +317,33 @@ impl Engine {
         let mut state = self.st.borrow_mut();
         if state.chat_modes[index] != modes {
             state.chat_modes[index] = modes;
+            crate::host::changed();
+        }
+    }
+
+    /// Update Twitch chat settings while preserving Shield Mode (and existing delay when omitted).
+    pub fn update_twitch_chat_settings(&self, mut modes: ChatModes, has_delay: bool) {
+        let mut state = self.st.borrow_mut();
+        if let Some(prev) = state.chat_modes[0] {
+            modes.shield_mode = prev.shield_mode;
+            if !has_delay {
+                modes.delay_seconds = prev.delay_seconds;
+            }
+        }
+        let next = Some(modes);
+        if state.chat_modes[0] != next {
+            state.chat_modes[0] = next;
+            crate::host::changed();
+        }
+    }
+
+    /// Update Twitch Shield Mode while preserving the other chat restrictions.
+    pub fn set_twitch_shield_mode(&self, active: bool) {
+        let mut state = self.st.borrow_mut();
+        let mut modes = state.chat_modes[0].unwrap_or_default();
+        if modes.shield_mode != active || state.chat_modes[0].is_none() {
+            modes.shield_mode = active;
+            state.chat_modes[0] = Some(modes);
             crate::host::changed();
         }
     }

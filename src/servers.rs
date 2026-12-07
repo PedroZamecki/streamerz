@@ -1354,11 +1354,29 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             if !["twitch", "kick"].contains(&platform) {
                 error(&id, "Unknown platform")
             } else {
+                if let Some(role) = req.get("role").and_then(Value::as_str) {
+                    let parsed = match role {
+                        "broadcaster" => crate::roles::Role::Broadcaster,
+                        "lead_moderator" => crate::roles::Role::LeadModerator,
+                        "moderator" => crate::roles::Role::Moderator,
+                        "vip" => crate::roles::Role::Vip,
+                        "viewer" => crate::roles::Role::Viewer,
+                        _ => crate::roles::Role::Anonymous,
+                    };
+                    if crate::roles::set(platform, parsed, "") {
+                        crate::host::changed();
+                    }
+                }
                 e.set_chat_modes(
                     platform,
                     Some(crate::engine::ChatModes {
                         emote_only: req.get("emote_only").and_then(Value::as_bool).unwrap_or(false),
                         slow_seconds: req.get("slow_seconds").and_then(Value::as_u64),
+                        follower_minutes: req.get("follower_minutes").and_then(Value::as_u64),
+                        subscriber_only: req.get("subscriber_only").and_then(Value::as_bool).unwrap_or(false),
+                        unique_chat: req.get("unique_chat").and_then(Value::as_bool).unwrap_or(false),
+                        delay_seconds: req.get("delay_seconds").and_then(Value::as_u64),
+                        shield_mode: req.get("shield_mode").and_then(Value::as_bool).unwrap_or(false),
                     }),
                 );
                 ok(&id, json!({}))
