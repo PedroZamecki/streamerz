@@ -937,15 +937,24 @@ Linux builds against staging, the Secret Service locked/missing paths on a real 
 | Idle open window, release build, before and after | X11 renderer 62.9 to 0.0 wakeups/s and 0.9% to 0.0% CPU; Wayland renderer 4.1 to 0.0 wakeups/s and 60 to 47 threads. |
 | Real desktop | Omarchy (Hyprland) with its current theme: the window took its palette. Live switches are covered by `dev/theme-check.py`. KDE untested on a real Plasma desktop. |
 
-## Version 1.12.0 chat and template integration
+## Version 1.12.0 local verification (2026-12-07)
 
 | Check | Result |
 | --- | --- |
-| `node --test dev/tiktok-extension.test.mjs dev/moderation-extension.test.mjs dev/stream-check.test.mjs dev/overlays-client.test.mjs dev/overlays-examples.test.mjs` | 91 passed. Covers native raid and YouTube review fixtures, capped TikTok likes and the existing overlay client. |
-| `python3 -P -m unittest discover -s dev -p 'test_*.py'` | 61 passed, including duplicate locale keys and missing source keys. |
-| `python3 -P dev/locale.py check`, `git diff --check`, and `git diff --cached --check` | Passed. |
-| `actionlint` (1.7.12) and `python3 -P dev/scan_secrets.py` | Passed. |
+| `git diff --check`, `cargo fmt --check` (root and `voice/`) | Passed. |
+| `cargo clippy --profile ci-test --all-targets --locked -- -D warnings` and `voice/` clippy | Passed, zero warnings. |
+| `cargo test --profile ci-test --locked` | 1,395 passed, 0 failed, 14 ignored. |
+| `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked` | 184 passed, 0 failed. |
+| `cargo test --manifest-path voice/Cargo.toml --locked` | 5 passed, 0 failed. |
+| `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin` | Passed. |
+| `cargo audit` (root `Cargo.lock`, after updating `serde_json` to 1.0.157) | Passed, 0 vulnerabilities (10 upstream unmaintained/yanked warnings). |
+| `node --test dev/tiktok-extension.test.mjs dev/moderation-extension.test.mjs dev/stream-check.test.mjs dev/overlays-client.test.mjs dev/overlays-examples.test.mjs` and `node dev/test-subathon-overlay.cjs` | 92 passed and subathon overlay passed. |
+| `python3 -P -m unittest discover -s dev -p 'test_*.py'` and `python3 -P dev/locale.py check` | 61 passed; locale check passed (`pt_BR`: 47 of 3,087 unchanged streaming terms/proper nouns, 0 missing source keys). |
+| `actionlint`, `python3 -P dev/package-extensions.py`, `python3 -P dev/scan_secrets.py` (staged) and full `HEAD` history secret scan | Passed (`HEAD` history: 0 findings; `--history` across `--all` local refs flags only unmerged local `refactor/p3*` branches in `src/agents.rs`). |
+| `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py target/fast/Streamerz` (`en_US` and `pt_BR`) | Passed in both; hidden dev-ui backend RSS 9,340 KiB, idle CPU 0.00%. Chat emote modifiers, overlays, cheermotes and top-aligned names verified on `DISPLAY=:99` at 560x700 and 1200x800. |
+| `python3 -P dev/theme-check.py` (X11 and Wayland) | Passed on both; idle renderer 0.0 wakeups/s and 0.00% CPU. |
+| `cargo build --release --locked` and `LC_ALL=C target/release/Streamerz --scenario tests/scenarios` | 192 of 192 scenarios passed (running under `LC_NUMERIC=pt_BR.UTF-8` localized `0.3` to `0,3` in the Play Sound scenario). |
+| `sh dev/appimage.sh dev`, `dev/packages.sh dev`, and package content checks | Built `Streamerz-linux-x86_64`, `.AppImage` + `.zsync`, `.deb`, `.rpm`, `.pkg.tar.zst` and `streamerz-flatpak-repo.tar`. Verified AppImage, `.zsync`, standalone `cmp`, `.pkg.tar.zst` (`tar --zstd`), `flatpak repo`, and `.deb`/`.rpm` entries via `ar`/`tar` and `bsdtar`. |
+| Hidden release binary memory and CPU (isolated config, disconnected, 10 s after 8 s settle) | RSS 6,568 KiB, PSS 1,997 KiB, idle CPU 0.20% (2 ticks). |
 
-Signed-in Twitch and YouTube moderator sessions need live verification. The release build also needs
-the hidden window memory and CPU measurement with Twitch and OBS connected, Windows runtime and
-signing checks, store publishing, and GitHub artifact reuse verification before release.
+Not run / unavailable locally: native `dpkg-deb` and `rpm` commands (not installed on Arch Linux; archive contents were verified with `ar`/`tar` and `bsdtar` instead), hidden RSS and idle CPU with live Twitch and OBS connected, live signed-in Twitch and YouTube moderator sessions, Windows runtime execution and Windows smoke, GPG/Ed25519/Authenticode release signing, extension store publishing, and GitHub Actions PR-to-main artifact reuse.
