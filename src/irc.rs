@@ -148,11 +148,12 @@ pub(crate) fn message_fragments(text: &str, emotes: &str, gifs: &str) -> Vec<Val
     fragments(text, emotes)
 }
 
-/// Splits recognized cheermote words out of text fragments for IRC messages carrying `bits > 0`.
-fn cheer_fragments(list: Vec<Value>) -> Vec<Value> {
+/// Splits recognized cheermote words out of text fragments for IRC messages carrying `bits > 0`,
+/// never exceeding the message's total `bits` count so ordinary words like `party2026` stay text.
+fn cheer_fragments(list: Vec<Value>, mut remaining_bits: u64) -> Vec<Value> {
     let mut out = Vec::with_capacity(list.len());
     for fragment in list {
-        if fragment["type"] != "text" {
+        if fragment["type"] != "text" || remaining_bits == 0 {
             out.push(fragment);
             continue;
         }
@@ -165,14 +166,18 @@ fn cheer_fragments(list: Vec<Value>) -> Vec<Value> {
             if i > 0 {
                 plain.push(' ');
             }
-            if let Some((prefix, bits, _)) = crate::emotes::match_cheermote(word) {
+            if let Some((prefix, bits, _)) =
+                crate::emotes::match_cheermote(word).filter(|(_, b, _)| *b <= remaining_bits)
+            {
+                remaining_bits -= bits;
                 if !plain.is_empty() {
                     out.push(json!({"type": "text", "text": std::mem::take(&mut plain)}));
                 }
+                let tier = crate::emotes::cheermote_tier(&prefix, bits);
                 out.push(json!({
                     "type": "cheermote",
                     "text": word,
-                    "cheermote": {"prefix": prefix, "bits": bits, "tier": bits}
+                    "cheermote": {"prefix": prefix, "bits": bits, "tier": tier}
                 }));
             } else {
                 plain.push_str(word);
@@ -224,8 +229,8 @@ pub fn event(m: &Irc, room_id: &str) -> Option<(&'static str, Value)> {
                 .collect();
             let bits = m.tag("bits").parse::<u64>().ok().filter(|&b| b > 0);
             let mut frags = message_fragments(&text, m.tag("emotes"), m.tag("gifs"));
-            if bits.is_some() {
-                frags = cheer_fragments(frags);
+            if let Some(total) = bits {
+                frags = cheer_fragments(frags, total);
             }
             let mut e = with(json!({
                 "chatter_user_id": m.tag("user-id"),
@@ -879,7 +884,7 @@ mod gif_tests {
 
     #[test]
     fn irc_keeps_modified_emote_suffixes_and_extracts_cheermotes() {
-        let raw = "@badges=;color=#00FF00;display-name=Ana;emotes=25_HF:0-4;id=c1;user-id=42;bits=100 :ana!ana@ana.tmi.twitch.tv PRIVMSG #chan :Kappa Cheer100 hype";
+        let raw = "@badges=;color=#00FF00;display-name=Ana;emotes=25_HF:0-4;id=c1;user-id=42;bits=250 :ana!ana@ana.tmi.twitch.tv PRIVMSG #chan :Kappa Cheer250 party2026 hype";
         let (kind, e) = event(&parse(raw).unwrap(), "1").unwrap();
         assert_eq!(kind, "channel.chat.message");
         let frags = e["message"]["fragments"].as_array().unwrap();
@@ -890,8 +895,8 @@ mod gif_tests {
         assert_eq!(frags[1], json!({"type": "text", "text": " "}));
         assert_eq!(
             frags[2],
-            json!({"type": "cheermote", "text": "Cheer100", "cheermote": {"prefix": "Cheer", "bits": 100, "tier": 100}})
+            json!({"type": "cheermote", "text": "Cheer250", "cheermote": {"prefix": "Cheer", "bits": 250, "tier": 100}})
         );
-        assert_eq!(frags[3], json!({"type": "text", "text": " hype"}));
+        assert_eq!(frags[3], json!({"type": "text", "text": " party2026 hype"}));
     }
 }

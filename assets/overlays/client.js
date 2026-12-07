@@ -332,13 +332,12 @@
           stack.style.display = "inline-flex";
           stack.style.alignItems = "center";
           stack.style.justifyContent = "center";
+          stack.style.verticalAlign = "-0.4em";
           stack.append(base);
           for (const over of part.over) {
             if (!over || !over.u) continue;
             const layer = picture("sz-emote sz-emote-over" + (part.big ? " sz-big" : ""), over.u, over.e || "");
             layer.style.position = "absolute";
-            layer.style.inset = "0";
-            layer.style.margin = "auto";
             applyStyle(layer, false);
             stack.append(layer);
           }
@@ -348,7 +347,8 @@
           const cheer = make("span", "sz-cheer");
           cheer.style.display = "inline-flex";
           cheer.style.alignItems = "center";
-          cheer.style.gap = "2px";
+          cheer.style.verticalAlign = "middle";
+          cheer.style.gap = "4px";
           cheer.append(node);
           const amt = make("span", "sz-bits", String(part.bits));
           amt.style.fontWeight = "700";

@@ -209,16 +209,29 @@ fn is_invisible_sep(ch: char) -> bool {
 /// Maximum zero-width overlays stacked onto a single base emote.
 const MAX_OVERLAYS: usize = 6;
 
-fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String, big: bool) {
+/// Appends `sep` and `word` onto `part["raw"]` (initialised from `part["e"]`), so Copy keeps the
+/// exact original message text even when hidden modifiers or overlays past `MAX_OVERLAYS` are folded.
+fn append_raw(part: &mut Value, sep: &str, word: &str) {
+    let base = part["raw"].as_str().or_else(|| part["e"].as_str()).unwrap_or_default();
+    let mut raw = String::with_capacity(base.len() + sep.len() + word.len());
+    raw.push_str(base);
+    raw.push_str(sep);
+    raw.push_str(word);
+    part["raw"] = raw.into();
+}
+
+fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String, big: bool, fold: bool) {
     let kind = crate::emotes::kind(&url);
-    let can_attach = plain.chars().all(|c| c == ' ' || is_invisible_sep(c))
+    let can_attach = fold
+        && plain.chars().all(|c| c == ' ' || is_invisible_sep(c))
         && out
             .last()
             .is_some_and(|part| part["e"].is_string() && part["bits"].is_null());
-    if kind & crate::emotes::MODIFIER != 0 {
+    if fold && kind & crate::emotes::MODIFIER != 0 {
         if can_attach {
-            plain.clear();
+            let sep = std::mem::take(plain);
             let last = out.last_mut().unwrap();
+            append_raw(last, &sep, word);
             let names: Vec<&str> = crate::emotes::modifier_names(kind).collect();
             if !names.is_empty() {
                 let mods = last
@@ -252,10 +265,10 @@ fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String,
         return;
     }
     if kind & crate::emotes::ZERO_WIDTH != 0 && can_attach {
-        plain.clear();
-        let over = out
-            .last_mut()
-            .unwrap()
+        let sep = std::mem::take(plain);
+        let last = out.last_mut().unwrap();
+        append_raw(last, &sep, word);
+        let over = last
             .as_object_mut()
             .unwrap()
             .entry("over")
@@ -270,7 +283,7 @@ fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String,
     if !plain.is_empty() {
         out.push(json!({"t": std::mem::take(plain)}));
     }
-    if kind & crate::emotes::CHEER != 0 {
+    if fold && kind & crate::emotes::CHEER != 0 {
         if let Some((prefix, bits)) = crate::emotes::parse_cheer_word(word) {
             let color = crate::emotes::cheermote_color(prefix, bits);
             out.push(json!({"e": word, "u": url, "bits": bits, "color": color, "big": big}));
@@ -281,9 +294,13 @@ fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String,
 }
 
 /// What words are made of: text and pictures (emotes, emoji), in order. A part is `{"t": text}` or
-/// `{"e": name, "u": picture URL}` (with optional `mods`, `over`, `bits`, `color`); `big` marks the
-/// emote drawn large (the word at `big_word`).
+/// `{"e": name, "u": picture URL}` (with optional `mods`, `over`, `bits`, `color`, `raw` when `fold`
+/// is true); `big` marks the emote drawn large (the word at `big_word`).
 fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value> {
+    build_parts_with(text, lookup, big_word, true)
+}
+
+fn build_parts_with(text: &str, lookup: Lookup, big_word: Option<usize>, fold: bool) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut plain = String::new();
     let flush = |plain: &mut String, out: &mut Vec<Value>| {
@@ -296,7 +313,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
             plain.push(' ');
         }
         if let Some(url) = lookup(word).filter(|url| !url.is_empty()) {
-            fold_emote(&mut out, &mut plain, word, url, big_word == Some(at));
+            fold_emote(&mut out, &mut plain, word, url, big_word == Some(at), fold);
             continue;
         }
         let no_start = word.trim_start_matches(is_invisible_sep);
@@ -306,7 +323,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
                 let prefix = &word[..word.len() - no_start.len()];
                 let suffix = &no_start[clean.len()..];
                 plain.push_str(prefix);
-                fold_emote(&mut out, &mut plain, clean, url, big_word == Some(at));
+                fold_emote(&mut out, &mut plain, clean, url, big_word == Some(at), fold);
                 plain.push_str(suffix);
                 continue;
             }
@@ -314,7 +331,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
         if let Some(pieces) = split_around_brackets(word, lookup) {
             for (piece, url) in pieces {
                 match url {
-                    Some(url) => fold_emote(&mut out, &mut plain, &piece, url, false),
+                    Some(url) => fold_emote(&mut out, &mut plain, &piece, url, false, fold),
                     None => plain.push_str(&piece),
                 }
             }
@@ -409,7 +426,7 @@ pub fn preview(engine: &Rc<Engine>, platform: &str, text: &str) -> Vec<Value> {
                     .then(|| format!("https://files.kick.com/emotes/{id}/fullsize"))
             })
     };
-    let parts = build_parts(&flat(text), &lookup, None);
+    let parts = build_parts_with(&flat(text), &lookup, None, false);
     if parts.iter().any(|part| part["e"].is_string()) {
         parts
     } else {
@@ -4155,10 +4172,11 @@ mod tests {
             _ => None,
         };
 
-        // Modifiers and zero-width overlays fold into the preceding emote.
+        // Modifiers and zero-width overlays fold into the preceding emote, keeping raw text for Copy.
         let parts = build_parts("Kappa ffzX ffzW PETPET SantaHat", &lookup, None);
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0]["e"], "Kappa");
+        assert_eq!(parts[0]["raw"], "Kappa ffzX ffzW PETPET SantaHat");
         assert_eq!(parts[0]["mods"], json!(["flipX", "wide"]));
         assert_eq!(
             parts[0]["over"],
@@ -4166,10 +4184,20 @@ mod tests {
         );
         assert!(emote_only(&parts));
 
-        // Moving hidden FFZ modifiers are consumed without adding a placeholder picture.
+        // Composer preview (`fold = false`) keeps 1:1 text/emote spans for inline tokens and usage counting.
+        let flat_parts = build_parts_with("Kappa ffzX PETPET", &lookup, None, false);
+        let joined: String = flat_parts
+            .iter()
+            .map(|p| p["t"].as_str().or_else(|| p["e"].as_str()).unwrap_or_default())
+            .collect();
+        assert_eq!(joined, "Kappa ffzX PETPET");
+        assert_eq!(flat_parts.iter().filter(|p| p["e"].is_string()).count(), 3);
+
+        // Moving hidden FFZ modifiers are consumed without adding a placeholder picture, keeping raw text.
         let spin = build_parts("Kappa ffzSpin", &lookup, None);
         assert_eq!(spin.len(), 1);
         assert_eq!(spin[0]["e"], "Kappa");
+        assert_eq!(spin[0]["raw"], "Kappa ffzSpin");
         assert!(spin[0]["mods"].is_null());
 
         // A modifier with no emote before it stays plain text.

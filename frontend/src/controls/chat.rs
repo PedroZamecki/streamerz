@@ -1200,15 +1200,7 @@ impl ChatView {
                 if !tab {
                     // Draw emotes already typed in the box and thumbnails for the open popup.
                     let parts = value["preview"].as_array().map_or(&[][..], Vec::as_slice);
-                    self.images.want_all(parts.iter().flat_map(|part| {
-                        part["u"].as_str().into_iter().chain(
-                            part["over"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|over| over["u"].as_str()),
-                        )
-                    }));
+                    self.images.want_all(parts.iter().filter_map(|part| part["u"].as_str()));
                     self.images.want_all(rows.iter().filter_map(|row| row["url"].as_str()));
                     self.images.ask();
                     self.inline_emotes(draft.pane, parts, window, cx);
@@ -2421,7 +2413,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                         .aria_label(emote.to_owned())
                         .flex()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(px(SPACE_XS))
                         .flex_shrink_0()
                         .child(visual)
                         .tooltip(move |_, cx| {
@@ -2560,20 +2552,11 @@ impl ChatView {
             .into_iter()
             .flatten()
             .map(|part| {
-                let mut piece = part["t"]
+                part["t"]
                     .as_str()
+                    .or_else(|| part["raw"].as_str())
                     .or_else(|| part["e"].as_str())
                     .unwrap_or_default()
-                    .to_owned();
-                for over in part["over"].as_array().into_iter().flatten() {
-                    if let Some(name) = over["e"].as_str() {
-                        if !piece.is_empty() {
-                            piece.push(' ');
-                        }
-                        piece.push_str(name);
-                    }
-                }
-                piece
             })
             .collect::<String>();
         let (user_id, who) = (

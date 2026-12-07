@@ -2582,9 +2582,12 @@ pub fn parse_irc_recent_message(raw: &str, broadcaster_id: &str) -> Option<crate
             }
         }
     }
-    if m.tag("bits").parse::<u64>().unwrap_or(0) > 0 {
+    let mut remaining_bits = m.tag("bits").parse::<u64>().unwrap_or(0);
+    if remaining_bits > 0 {
         for word in text.split(' ') {
-            if let Some((_, _, url)) = crate::emotes::match_cheermote(word) {
+            if let Some((_, bits, url)) = crate::emotes::match_cheermote(word).filter(|(_, b, _)| *b <= remaining_bits)
+            {
+                remaining_bits -= bits;
                 if !emotes.iter().any(|(n, _): &(String, String)| n == word) {
                     emotes.push((word.to_string(), url));
                 }

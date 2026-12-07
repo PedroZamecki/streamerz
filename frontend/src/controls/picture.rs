@@ -178,16 +178,20 @@ impl PictureCache {
     /// Decoded bytes held now (the dev `pictures` command).
     #[cfg(feature = "test-support")]
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.mod_bytes
     }
 
     #[cfg(feature = "test-support")]
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.items.len() + self.modified.len()
     }
 
     fn over(&self) -> bool {
         self.bytes > self.budget || self.items.len() > MOST
+    }
+
+    fn mod_over(&self) -> bool {
+        self.mod_bytes > MOD_BUDGET || self.modified.len() > MOD_MOST
     }
 
     /// Counts the pictures decoded since they were last asked for (they finish in the background, and
@@ -218,12 +222,13 @@ impl PictureCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Arc<RenderImage>> {
+        let now = Instant::now();
+        // Capture the previous frame's timestamp before `self.load` updates `self.last` to `now`.
+        let drawn = self.last.unwrap_or(now);
         let base = self.load(resource, window, cx).and_then(Result::ok)?;
         if pixel_bits == 0 || base.frame_count() == 0 {
             return Some(base);
         }
-        let now = Instant::now();
-        let drawn = self.last.unwrap_or(now);
         let mod_key = (key(resource), pixel_bits);
         if let Some(entry) = self.modified.get_mut(&mod_key) {
             if entry.base_id == base.id {
@@ -246,31 +251,39 @@ impl PictureCache {
                 bytes,
             },
         );
-        self.trim_modified(drawn, window, cx);
+        self.trim(drawn, window, cx);
         Some(image)
     }
 
-    fn trim_modified(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
-        if self.mod_bytes <= MOD_BUDGET && self.modified.len() <= MOD_MOST {
-            return;
+    /// Removes off-screen modified variants, oldest first, until the modified cache fits its budget.
+    /// Never removes an on-screen or just-inserted image (which `paint_image` is about to upload).
+    fn take_off_screen_modified(&mut self, drawn: Instant) -> Vec<Arc<RenderImage>> {
+        if !self.mod_over() {
+            return Vec::new();
         }
-        let mut old: Vec<(bool, Instant, (u64, u8))> = self
+        let mut old: Vec<(Instant, (u64, u8))> = self
             .modified
             .iter()
-            .map(|(k, entry)| (!off_screen(self.left, drawn, entry.used), entry.used, *k))
+            .filter(|(_, entry)| off_screen(self.left, drawn, entry.used))
+            .map(|(k, entry)| (entry.used, *k))
             .collect();
         old.sort_unstable();
-        for (on_screen, _, mod_key) in old {
-            if self.mod_bytes <= MOD_BUDGET && self.modified.len() <= MOD_MOST {
-                break;
-            }
-            if on_screen && self.mod_bytes <= MOD_BUDGET * 2 && self.modified.len() <= MOD_MOST * 2 {
+        let mut dropped = Vec::new();
+        for (_, mod_key) in old {
+            if !self.mod_over() {
                 break;
             }
             if let Some(entry) = self.modified.remove(&mod_key) {
                 self.mod_bytes -= entry.bytes;
-                cx.drop_image(entry.image, Some(window));
+                dropped.push(entry.image);
             }
+        }
+        dropped
+    }
+
+    fn trim_modified(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
+        for image in self.take_off_screen_modified(drawn) {
+            cx.drop_image(image, Some(window));
         }
     }
 
@@ -279,28 +292,27 @@ impl PictureCache {
     /// cache shrinks back even when no new picture comes.
     fn trim(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
         self.trim_modified(drawn, window, cx);
-        if !self.over() {
-            return;
-        }
-        let mut old: Vec<(Instant, u64)> = self
-            .items
-            .iter()
-            .filter(|(_, entry)| !entry.keep && off_screen(self.left, drawn, entry.used))
-            .map(|(key, entry)| (entry.used, *key))
-            .collect();
-        old.sort_unstable();
-        for (_, key) in old {
-            if !self.over() {
-                break;
-            }
-            if let Some(entry) = self.items.remove(&key) {
-                self.bytes -= entry.bytes;
-                if let Some(Ok(image)) = entry.item.get() {
-                    cx.drop_image(image, Some(window));
+        if self.over() {
+            let mut old: Vec<(Instant, u64)> = self
+                .items
+                .iter()
+                .filter(|(_, entry)| !entry.keep && off_screen(self.left, drawn, entry.used))
+                .map(|(key, entry)| (entry.used, *key))
+                .collect();
+            old.sort_unstable();
+            for (_, key) in old {
+                if !self.over() {
+                    break;
+                }
+                if let Some(entry) = self.items.remove(&key) {
+                    self.bytes -= entry.bytes;
+                    if let Some(Ok(image)) = entry.item.get() {
+                        cx.drop_image(image, Some(window));
+                    }
                 }
             }
         }
-        if self.over() && !self.retrim && self.retried != self.last {
+        if (self.over() || self.mod_over()) && !self.retrim && self.retried != self.last {
             self.retrim = true;
             let Some(shared) = cx.try_global::<Shared>() else {
                 return;
@@ -690,8 +702,11 @@ impl Element for Picture {
 
 #[cfg(test)]
 mod tests {
-    use super::{decoded_bytes, frame_at, off_screen, stale, transform_image, Mods};
+    use super::{
+        decoded_bytes, frame_at, off_screen, stale, transform_image, ModEntry, Mods, PictureCache, MOD_BUDGET,
+    };
     use gpui_kit::RenderImage;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn gif(delays_ms: &[u64]) -> RenderImage {
@@ -809,5 +824,41 @@ mod tests {
         let br = red.as_bytes(0).unwrap();
         // Former green pixel (0,255,0) becomes strongly red-shifted (r > b and r > g).
         assert!(br[6] > br[4] && br[6] > br[5]);
+    }
+
+    #[test]
+    fn modified_cache_evicts_only_off_screen_variants_and_keeps_in_use_ones() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(10);
+        let mut cache = PictureCache::default();
+        let half = (MOD_BUDGET / 2) + 1;
+        let put = |cache: &mut PictureCache, key: u64, used: Instant| {
+            let image = Arc::new(gif(&[50]));
+            cache.mod_bytes += half;
+            cache.modified.insert(
+                (key, Mods::FLIP_X),
+                ModEntry {
+                    base_id: image.id,
+                    image,
+                    used,
+                    bytes: half,
+                },
+            );
+        };
+        put(&mut cache, 1, old);
+        put(&mut cache, 2, now);
+        assert!(cache.mod_over());
+
+        let dropped = cache.take_off_screen_modified(now);
+        assert_eq!(dropped.len(), 1);
+        assert!(!cache.modified.contains_key(&(1, Mods::FLIP_X)));
+        assert!(cache.modified.contains_key(&(2, Mods::FLIP_X)));
+        assert_eq!(cache.mod_bytes, half);
+
+        // Two on-screen variants over budget stay kept until they go off-screen.
+        put(&mut cache, 3, now);
+        assert!(cache.mod_over());
+        assert!(cache.take_off_screen_modified(now).is_empty());
+        assert_eq!(cache.modified.len(), 2);
     }
 }
