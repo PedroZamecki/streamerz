@@ -998,7 +998,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
-        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "me": my_names(&config),
+        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
     }}))
 }

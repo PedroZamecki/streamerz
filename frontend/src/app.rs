@@ -1309,7 +1309,10 @@ impl Render for Frontend {
                     .accessibility_label(tr("btn.quit"))
                     .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
             );
+        // Every downloaded picture in the window comes from one cache with a budget.
+        let pictures = crate::controls::picture::cache(cx);
         div()
+            .image_cache(pictures)
             .size_full()
             .flex()
             .flex_col()

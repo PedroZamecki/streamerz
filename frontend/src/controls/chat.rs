@@ -363,6 +363,7 @@ impl ChatView {
             self.born.clear();
         }
         let fade = chat["fadeIn"].as_u64().unwrap_or(0);
+        super::picture::set_still(chat["stillEmotes"] == true);
         let now = std::time::Instant::now();
         for line in &fresh {
             self.want(line);
@@ -1375,24 +1376,15 @@ fn emote_token(token: &InlineTokenContext, owner: &WeakEntity<ChatView>, cx: &Ap
         .when(token.is_selected(), |shown| shown.bg(theme.selection))
         .when(token.is_disabled(), |shown| shown.opacity(0.5))
         .child(match file {
-            Some(file) => img(file)
-                .h(height)
-                .flex_shrink_0()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element(),
+            Some(file) => super::picture::picture(file, height).into_any_element(),
             None => div().child(token.token().label().clone()).into_any_element(),
         })
         .into_any_element()
 }
 
-fn picture(file: Option<&PathBuf>, height: f32, id: impl Into<ElementId>) -> AnyElement {
+fn picture(file: Option<&PathBuf>, height: f32) -> AnyElement {
     match file {
-        Some(file) => img(file.clone())
-            .id(id)
-            .h(px(height))
-            .flex_shrink_0()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
+        Some(file) => super::picture::picture(file.clone(), px(height)).into_any_element(),
         None => div().w(px(height)).h(px(height)).flex_shrink_0().into_any_element(),
     }
 }
@@ -1612,11 +1604,10 @@ pub(super) fn card_body(
         .items_center()
         .gap(px(SPACE_XS))
         .min_h(px(HEADER_ROW_HEIGHT));
-    for (at, badge) in card["badges"].as_array().into_iter().flatten().enumerate() {
+    for badge in card["badges"].as_array().into_iter().flatten() {
         badges = badges.child(badge_icon(
             badge,
             images.get(badge["url"].as_str().unwrap_or_default()),
-            at,
             22.,
         ));
     }
@@ -1855,20 +1846,15 @@ pub(super) fn card_body(
         )
 }
 
-fn badge_icon(badge: &Value, file: Option<&PathBuf>, at: usize, size: f32) -> AnyElement {
+fn badge_icon(badge: &Value, file: Option<&PathBuf>, size: f32) -> AnyElement {
     match file {
-        Some(file) => img(file.clone())
-            .id(("badge", at))
-            .w(px(size))
-            .h(px(size))
-            .flex_shrink_0()
-            .object_fit(ObjectFit::Contain)
+        Some(file) => super::picture::picture(file.clone(), px(size))
+            .square()
             .into_any_element(),
         None if badge["url"].as_str().is_some_and(|url| !url.is_empty()) => {
             div().w(px(size)).h(px(size)).flex_shrink_0().into_any_element()
         }
         None if badge["art"].is_string() => img(format!("badges/{}.svg", badge["art"].as_str().unwrap_or_default()))
-            .id(("badge", at))
             .w(px(size))
             .h(px(size))
             .flex_shrink_0()
@@ -1905,7 +1891,7 @@ impl Render for PictureTip {
             .bg(theme.popover)
             .text_color(theme.foreground)
             .when_some(self.file.clone(), |tip, file| {
-                tip.child(img(file).h(px(self.height)).object_fit(ObjectFit::Contain))
+                tip.child(super::picture::picture(file, px(self.height)))
             })
             .when_some(self.art.clone(), |tip, art| {
                 tip.child(img(format!("badges/{art}.svg")).size(px(self.height)))
@@ -1954,7 +1940,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             div()
                 .id(("badge-tip", uid))
                 .flex_shrink_0()
-                .child(badge_icon(badge, file, uid, 16.))
+                .child(badge_icon(badge, file, 16.))
                 .tooltip(move |_, cx| cx.new(|_| tip.clone()).into()),
         );
     }
@@ -2010,7 +1996,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             .font_weight(FontWeight::BOLD);
         match line["costIcon"].as_str().filter(|icon| !icon.is_empty()) {
             Some(url) if url.starts_with("http") => {
-                price = price.child(picture(images.get(url), 16., ("cost", at)));
+                price = price.child(picture(images.get(url), 16.));
             }
             Some(icon) => {
                 price = price.child(Icon::empty().path(format!("icons/{icon}.svg")).size(px(14.)));
@@ -2022,7 +2008,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     // The picture an event brings (a reward's emote, a giant one drawn big).
     if let Some(file) = line["picture"].as_str().and_then(|url| images.get(url)) {
         let height = if line["huge"] == true { 72. } else { 28. };
-        body = body.child(picture(Some(file), height, ("event-picture", at)));
+        body = body.child(picture(Some(file), height));
     }
     let action = line["action"] == true;
     let mut emotes = 0;
@@ -2080,38 +2066,32 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             let size = if part["big"] == true { 72. } else { 24. };
             let file = part["u"].as_str().and_then(|url| images.get(url));
             emotes += 1;
-            body = body.child(match file {
-                Some(file) => {
-                    let tip = PictureTip {
-                        file: Some(file.clone()),
-                        art: None,
-                        name: emote.to_owned(),
-                        height: 112.,
-                    };
-                    let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
-                    let fallback_name = emote.to_owned();
-                    div()
-                        .id(("emote-tip", emote_uid))
-                        .flex_shrink_0()
-                        .child(
-                            img(file.clone())
-                                .id(("emote", emote_uid))
-                                .h(px(size))
-                                .flex_shrink_0()
-                                .object_fit(ObjectFit::Contain)
-                                .with_fallback(move || {
-                                    div().text_color(muted).child(fallback_name.clone()).into_any_element()
-                                }),
-                        )
-                        .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
-                        .into_any_element()
-                }
-                None => div().text_color(muted).child(emote.to_owned()).into_any_element(),
-            });
+            body =
+                body.child(match file {
+                    Some(file) => {
+                        let tip = PictureTip {
+                            file: Some(file.clone()),
+                            art: None,
+                            name: emote.to_owned(),
+                            height: 112.,
+                        };
+                        let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
+                        let fallback_name = emote.to_owned();
+                        div()
+                            .id(("emote-tip", emote_uid))
+                            .flex_shrink_0()
+                            .child(super::picture::picture(file.clone(), px(size)).fallback(move || {
+                                div().text_color(muted).child(fallback_name.clone()).into_any_element()
+                            }))
+                            .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+                            .into_any_element()
+                    }
+                    None => div().text_color(muted).child(emote.to_owned()).into_any_element(),
+                });
         }
     }
     if let Some(file) = line["gif"].as_str().and_then(|url| images.get(url)) {
-        body = body.child(picture(Some(file), 96., ("gif", at)));
+        body = body.child(picture(Some(file), 96.));
     }
     body.into_any_element()
 }
