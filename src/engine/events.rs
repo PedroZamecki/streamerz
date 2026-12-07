@@ -49,9 +49,14 @@ fn wants(subs: &Subs, source: &str, kind: &str) -> bool {
     subs.get(source).is_some_and(|t| t.contains(kind) || t.contains("*"))
 }
 
+/// Kinds of event one connection may subscribe to, all sources together (Streamer.bot has about 900; a
+/// client asking for more names than that is making them up, and each would be kept and copied).
+pub const MOST_SUBSCRIBED: usize = 2048;
+
 /// Merge (or remove) a Subscribe/UnSubscribe request's `events` object.
 pub fn update(subs: &mut Subs, events: &Value, add: bool) {
     let Some(m) = events.as_object() else { return };
+    let mut count: usize = subs.values().map(HashSet::len).sum();
     for (source, kinds) in m {
         let kinds = kinds
             .as_array()
@@ -59,11 +64,14 @@ pub fn update(subs: &mut Subs, events: &Value, add: bool) {
         let set = subs.entry(source.clone()).or_default();
         for k in kinds.unwrap_or_default() {
             if add {
-                set.insert(k.into());
+                if count < MOST_SUBSCRIBED && set.insert(k.into()) {
+                    count += 1;
+                }
             } else if k == "*" {
+                count -= set.len();
                 set.clear();
-            } else {
-                set.remove(k);
+            } else if set.remove(k) {
+                count -= 1;
             }
         }
         if set.is_empty() {
@@ -129,6 +137,24 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Each Subscribe could add names without end, all kept for the connection and copied on every change.
+    #[test]
+    fn a_connection_subscribes_to_so_many_kinds_at_most() {
+        let mut subs = Subs::new();
+        let many: Vec<String> = (0..MOST_SUBSCRIBED + 100).map(|n| format!("Kind{n}")).collect();
+        update(&mut subs, &json!({"Twitch": many[..1000], "Kick": many[1000..]}), true);
+        assert_eq!(subs.values().map(HashSet::len).sum::<usize>(), MOST_SUBSCRIBED);
+        update(&mut subs, &json!({"Twitch": ["*"]}), false);
+        update(&mut subs, &json!({"Twitch": ["ChatMessage", "Kind0"]}), true);
+        assert!(
+            wants(&subs, "Twitch", "ChatMessage"),
+            "what was given back may be asked for again"
+        );
+        update(&mut subs, &json!({"Kick": ["Kind1000"]}), false);
+        update(&mut subs, &json!({"Kick": ["Kind1000"]}), true);
+        assert!(wants(&subs, "Kick", "Kind1000"));
+    }
 
     // Under a flood of events a client that kept reading, only slower, made the backlog for it grow
     // without end.

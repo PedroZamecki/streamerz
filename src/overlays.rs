@@ -1498,9 +1498,16 @@ pub async fn events(e: &Rc<Engine>, mut tcp: TcpStream, query: &str) -> std::io:
           Access-Control-Allow-Origin: *\r\n\r\n",
     )
     .await?;
+    // What the page missed goes first, in one write that may take as long as any other.
+    let mut first = String::new();
     for m in std::mem::take(&mut feed.first) {
-        tcp.write_all(format!("data: {m}\n\n").as_bytes()).await?;
+        first.push_str("data: ");
+        first.push_str(&m);
+        first.push_str("\n\n");
     }
+    tokio::time::timeout(STALLED, tcp.write_all(first.as_bytes()))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
     let mut buf = [0u8; 256];
     let mut lag = crate::engine::events::Lag::default();
     loop {
@@ -1541,9 +1548,17 @@ pub async fn events_ws(e: &Rc<Engine>, mut tcp: TcpStream, query: &str, key: &st
     let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
     let mut feed = feed(e, query);
     let gone = |_| std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-    for m in std::mem::take(&mut feed.first) {
-        ws.send(Message::text(m)).await.map_err(gone)?;
-    }
+    // What the page missed goes first, and may take as long as any other message: events wait meanwhile.
+    let first = std::mem::take(&mut feed.first);
+    tokio::time::timeout(STALLED, async {
+        for m in first {
+            ws.feed(Message::text(m)).await?;
+        }
+        ws.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+    .map_err(gone)?;
     let mut lag = crate::engine::events::Lag::default();
     loop {
         tokio::select! {

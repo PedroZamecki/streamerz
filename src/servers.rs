@@ -2242,6 +2242,9 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
             }
             Some(event) = rx.recv() => {
                 if lag.too_far(&rx) {
+                    // Unsubscribed before the goodbye: a client that doesn't read may take its time.
+                    drop(_subscription);
+                    drop(rx);
                     let _ = send_websocket(&mut sink, close("Too slow to read the events")).await;
                     return Ok(());
                 }
@@ -2346,13 +2349,36 @@ async fn http_server(e: Rc<Engine>, s: HttpSettings) {
     crate::core::status::clear_failure("http");
     crate::error::clear_active("server.http");
     crate::say(format!("HTTP server on http://{}:{}/", s.address, s.port));
-    // The open connections (an overlay's live feed stays open) end with the server. Past the cap the
-    // next ones wait in the system's queue until one ends, as the WebSocket server's do.
+    http_accept(&e, l, MAX_HTTP_CLIENTS).await;
+}
+
+/// The answer past the cap: at once, so a caller isn't left waiting with no word.
+const TOO_BUSY: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Serves connections, at most `most` at once (an overlay's live feed stays open); they end with the
+/// server. Past that a new one is told the server is busy and closed, never left waiting in a queue.
+async fn http_accept(e: &Rc<Engine>, l: TcpListener, most: usize) {
     let mut open = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept(), if open.len() < MAX_HTTP_CLIENTS => {
-                let Ok((tcp, _)) = accepted else { continue };
+            accepted = l.accept() => {
+                let Ok((mut tcp, _)) = accepted else { continue };
+                if open.len() >= most {
+                    // Told, then what it sent is read and dropped: closed with it unread, the system would
+                    // reset the connection and the answer could be lost.
+                    tokio::task::spawn_local(async move {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                            tcp.write_all(TOO_BUSY).await?;
+                            tcp.shutdown().await?;
+                            let mut rest = [0u8; 512];
+                            while tcp.read(&mut rest).await? > 0 {}
+                            Ok::<_, std::io::Error>(())
+                        })
+                        .await;
+                    });
+                    continue;
+                }
                 let e = e.clone();
                 open.spawn_local(async move {
                     let _ = http_one(&e, tcp).await;
@@ -2715,6 +2741,34 @@ async fn udp_server(e: Rc<Engine>, s: UdpSettings) {
 
 #[cfg(test)]
 mod tests {
+    // Past the cap a new connection waited in the system's queue with no answer for as long as the
+    // overlays' feeds stayed open: every page load and DoAction over HTTP hung.
+    #[test]
+    fn past_the_http_cap_a_connection_is_told_at_once_the_server_is_busy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::task::spawn_local(async move { http_accept(&e, listener, 2).await });
+            // Two connections that say nothing yet hold both places.
+            let _a = tokio::net::TcpStream::connect(address).await.unwrap();
+            let _b = tokio::net::TcpStream::connect(address).await.unwrap();
+            // Both taken in before the third comes (a third let in would be kept alive, not closed).
+            crate::engine::tests::settle().await;
+            let mut third = tokio::net::TcpStream::connect(address).await.unwrap();
+            third.write_all(b"GET /GetActions HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut answer = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), third.read_to_string(&mut answer))
+                .await
+                .expect("an answer, not a wait")
+                .unwrap();
+            assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+            server.abort();
+        });
+    }
+
     #[test]
     fn external_entities_hide_credentials_and_keep_them_on_round_trip() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
