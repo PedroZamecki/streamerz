@@ -137,6 +137,9 @@ blocking = { path = "patches/blocking" }
 # An idle X11 window drew 60 frames a second (a refresh timer that never stopped): it parks the timer
 # when nothing changes and GPUI wakes it, as on Wayland.
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }
+# The window asked for Vulkan and OpenGL at once, and opening OpenGL loads its whole driver (EGL, Mesa's
+# gallium and LLVM: about 25 MB) even when Vulkan draws: OpenGL is asked for only when Vulkan can't.
+gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }
 
 
 [workspace]
