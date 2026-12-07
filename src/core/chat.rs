@@ -696,6 +696,9 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
         model.remove("seq");
         model.remove("raidTag");
         model.remove("acts");
+        if let Some(ch) = model.get_mut("sourceChannel").and_then(Value::as_object_mut) {
+            ch.remove("avatar");
+        }
         model.insert("text".into(), flat(&line.text).into());
         for role in [
             ("broadcaster", line.broadcaster),
@@ -4032,6 +4035,39 @@ mod tests {
             assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "delete"})).is_err());
             assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "pin", "secs": 60})).is_err());
             assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "timeout", "secs": 60})).is_ok());
+
+            // Browser overlays must never receive local filesystem paths in sourceChannel.avatar.
+            let (_, _, raw_lines) = engine.chat_sync(u64::MAX, 0);
+            let mut raw = raw_lines[0].clone();
+            let cache_dir = std::env::temp_dir().join("streamerz-test-overlay-avatar");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let fake_avatar = cache_dir.join("partner.png");
+            let _ = std::fs::write(&fake_avatar, b"png");
+            let picture_url = "https://example.test/partner-avatar.png";
+            crate::core::images::cache_for_test(picture_url, fake_avatar);
+            engine.chatter_cache_for_test("twitch", "2000", vec![("Picture".into(), picture_url.into())]);
+            raw.msg_id = "shared-overlay-check".into();
+            let ui_line = line_model(
+                &engine,
+                &raw,
+                false,
+                false,
+                &Show {
+                    time: true,
+                    badges: true,
+                    bigger_emotes: false,
+                },
+            );
+            assert!(
+                ui_line["sourceChannel"]["avatar"].is_string(),
+                "native UI line keeps cached disk avatar: {ui_line}"
+            );
+            let overlay = overlay_line(&engine, &raw, "");
+            assert!(
+                overlay["sourceChannel"].get("avatar").is_none(),
+                "overlay line must strip local disk path from sourceChannel.avatar: {overlay}"
+            );
+            assert_eq!(overlay["sourceChannel"]["name"], "PartnerChan");
             crate::roles::clear("twitch");
         });
     }

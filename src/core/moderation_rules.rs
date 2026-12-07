@@ -212,8 +212,14 @@ pub fn check(engine: &Rc<Engine>, chat: &Chat) {
         };
         (rules.mode, rule.clone())
     };
+    let from_shared_chat = chat.args.get("fromSharedChat").and_then(Value::as_bool) == Some(true)
+        || chat
+            .args
+            .get("sourceBroadcasterId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty());
     let act = match rule.action {
-        DELETE if !chat.msg_id.is_empty() => Moderate::Delete,
+        DELETE if !chat.msg_id.is_empty() && !from_shared_chat => Moderate::Delete,
         TIMEOUT if !chat.user_id.is_empty() => Moderate::Timeout(rule.duration.clamp(1, most(&chat.platform))),
         BAN if !chat.user_id.is_empty() => Moderate::Ban,
         _ => return,
@@ -848,6 +854,64 @@ mod tests {
             .is_err());
             act(&engine, "rule_delete", &id).unwrap().unwrap();
             assert!(engine.config().moderation_rules.rules.is_empty());
+        });
+    }
+
+    #[test]
+    fn delete_rule_skips_shared_chat_partner_messages_while_timeout_still_acts() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            STATE.with_borrow_mut(|state| *state = State::default());
+            save(
+                &engine,
+                "",
+                &obj(json!({"text": "partner delete", "matching": ANYWHERE, "action": DELETE,
+                "twitch": true, "enabled": true})),
+            )
+            .unwrap();
+            save(
+                &engine,
+                "",
+                &obj(
+                    json!({"text": "partner timeout", "matching": ANYWHERE, "action": TIMEOUT,
+                "duration": 60, "twitch": true, "enabled": true}),
+                ),
+            )
+            .unwrap();
+            act(&engine, "rules_enforce", "").unwrap().unwrap();
+            let mut shared_del = Chat {
+                platform: "twitch".into(),
+                msg_id: "m-shared-1".into(),
+                user_id: "500".into(),
+                user: "Guest".into(),
+                text: "partner delete".into(),
+                ..Default::default()
+            };
+            shared_del.args.insert("fromSharedChat".into(), true.into());
+            shared_del.args.insert("sourceBroadcasterId".into(), "2000".into());
+            check(&engine, &shared_del);
+            assert!(
+                STATE.with_borrow(|state| state.log.is_empty() && state.budget.is_empty()),
+                "shared chat partner messages must not trigger failing deletes or spend budget"
+            );
+
+            let mut shared_timeout = Chat {
+                platform: "twitch".into(),
+                msg_id: "m-shared-2".into(),
+                user_id: "501".into(),
+                user: "Guest2".into(),
+                text: "partner timeout".into(),
+                ..Default::default()
+            };
+            shared_timeout.args.insert("fromSharedChat".into(), true.into());
+            shared_timeout.args.insert("sourceBroadcasterId".into(), "2000".into());
+            check(&engine, &shared_timeout);
+            assert_eq!(STATE.with_borrow(|state| state.log.len()), 1);
+            assert_eq!(
+                STATE.with_borrow(|state| state.log[0]["outcome"].clone()),
+                "moderation.rule_sent_timeout"
+            );
         });
     }
 }

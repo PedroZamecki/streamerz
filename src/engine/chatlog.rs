@@ -1506,6 +1506,14 @@ impl Engine {
             .map(|(_, found)| found.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn chatter_cache_for_test(&self, platform: &str, user_id: &str, facts: Vec<(String, String)>) {
+        self.st.borrow_mut().chat_log.cards.insert(
+            (platform.to_string(), user_id.to_string()),
+            (std::time::Instant::now(), facts),
+        );
+    }
+
     async fn chatter_ask(
         self: &Rc<Self>,
         platform: &str,

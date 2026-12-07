@@ -765,75 +765,80 @@ pub(crate) fn add_template(
     options: Option<&Obj>,
 ) -> Result<Value, String> {
     let mut made = (template.make)();
-    if let Some(options) = options {
-        let enabled = options.get("enable").and_then(Value::as_bool) == Some(true);
-        let selected = |p: &str| options.get(p).and_then(Value::as_bool) == Some(true);
-        if !template_platforms(&made).is_empty() && !["twitch", "youtube", "kick", "tiktok"].iter().any(|p| selected(p))
-        {
-            return Err(tr("automation.recipe_platform_required").into());
-        }
-        if enabled && template.name == "automation.template_gifts" && field(options, "reply").trim().is_empty() {
-            return Err(tr("automation.recipe_required").into());
-        }
-        if enabled
-            && template.name == "automation.template_reward"
-            && ["rewardId", "scene", "source", "connectionId"]
-                .iter()
-                .any(|key| field(options, key).trim().is_empty())
-        {
-            return Err(tr("automation.recipe_required").into());
-        }
-        made.actions.retain(|action| {
-            action.triggers.iter().all(|t| {
-                trigger_platform(edit::kind(t) as u32)
-                    .is_none_or(|p| !["twitch", "youtube", "kick", "tiktok"].contains(&p) || selected(p))
-            })
-        });
-        for action in &mut made.actions {
-            action.enabled = enabled;
-            action.sub_actions.retain(|sub| match edit::kind(sub) {
-                10 => selected("twitch"),
-                4001 => selected("youtube"),
-                35001 => selected("kick"),
-                43001 => selected("tiktok"),
-                _ => true,
+    let updating_songs =
+        template.name == "Song requests (Spotify)" && crate::templates::songs::installed(&engine.config()).is_some();
+    if !updating_songs {
+        if let Some(options) = options {
+            let enabled = options.get("enable").and_then(Value::as_bool) == Some(true);
+            let selected = |p: &str| options.get(p).and_then(Value::as_bool) == Some(true);
+            if !template_platforms(&made).is_empty()
+                && !["twitch", "youtube", "kick", "tiktok"].iter().any(|p| selected(p))
+            {
+                return Err(tr("automation.recipe_platform_required").into());
+            }
+            if enabled && template.name == "automation.template_gifts" && field(options, "reply").trim().is_empty() {
+                return Err(tr("automation.recipe_required").into());
+            }
+            if enabled
+                && template.name == "automation.template_reward"
+                && ["rewardId", "scene", "source", "connectionId"]
+                    .iter()
+                    .any(|key| field(options, key).trim().is_empty())
+            {
+                return Err(tr("automation.recipe_required").into());
+            }
+            made.actions.retain(|action| {
+                action.triggers.iter().all(|t| {
+                    trigger_platform(edit::kind(t) as u32)
+                        .is_none_or(|p| !["twitch", "youtube", "kick", "tiktok"].contains(&p) || selected(p))
+                })
             });
-            for trigger in &mut action.triggers {
-                if template.name == "automation.template_gifts" {
-                    trigger.insert("giftId".into(), field(options, "giftId").into());
+            for action in &mut made.actions {
+                action.enabled = enabled;
+                action.sub_actions.retain(|sub| match edit::kind(sub) {
+                    10 => selected("twitch"),
+                    4001 => selected("youtube"),
+                    35001 => selected("kick"),
+                    43001 => selected("tiktok"),
+                    _ => true,
+                });
+                for trigger in &mut action.triggers {
+                    if template.name == "automation.template_gifts" {
+                        trigger.insert("giftId".into(), field(options, "giftId").into());
+                    }
+                    if template.name == "automation.template_reward" {
+                        trigger.insert("rewardId".into(), field(options, "rewardId").into());
+                    }
                 }
-                if template.name == "automation.template_reward" {
-                    trigger.insert("rewardId".into(), field(options, "rewardId").into());
-                }
-            }
-            for sub in &mut action.sub_actions {
-                if template.name == "automation.template_reward" && edit::kind(sub) == 30 {
-                    sub.insert("connectionId".into(), field(options, "connectionId").into());
-                }
-            }
-        }
-        for command in &mut made.commands {
-            command.insert("enabled".into(), enabled.into());
-            let mut mask = 0u64;
-            for (p, bit) in [
-                ("twitch", 1),
-                ("youtube", 1024),
-                ("kick", 2_097_152),
-                ("tiktok", 4_194_304),
-            ] {
-                if selected(p) {
-                    mask |= bit;
+                for sub in &mut action.sub_actions {
+                    if template.name == "automation.template_reward" && edit::kind(sub) == 30 {
+                        sub.insert("connectionId".into(), field(options, "connectionId").into());
+                    }
                 }
             }
-            command.insert("sources".into(), mask.into());
-        }
-        for timer in &mut made.timers {
-            timer.insert("enabled".into(), enabled.into());
-        }
-        for (_, meta) in &mut made.groups {
-            for variable in &mut meta.variables {
-                if let Some(value) = options.get(&variable.name) {
-                    variable.default = value.clone();
+            for command in &mut made.commands {
+                command.insert("enabled".into(), enabled.into());
+                let mut mask = 0u64;
+                for (p, bit) in [
+                    ("twitch", 1),
+                    ("youtube", 1024),
+                    ("kick", 2_097_152),
+                    ("tiktok", 4_194_304),
+                ] {
+                    if selected(p) {
+                        mask |= bit;
+                    }
+                }
+                command.insert("sources".into(), mask.into());
+            }
+            for timer in &mut made.timers {
+                timer.insert("enabled".into(), enabled.into());
+            }
+            for (_, meta) in &mut made.groups {
+                for variable in &mut meta.variables {
+                    if let Some(value) = options.get(&variable.name) {
+                        variable.default = value.clone();
+                    }
                 }
             }
         }
@@ -4226,5 +4231,55 @@ mod tree_tests {
         let parts = vec!["act".to_owned(), "group_settings".to_owned(), "50%: off".to_owned()];
         let kind = kind_of(&parts);
         assert_eq!(context(&json!({"kind": kind})), parts);
+    }
+
+    #[test]
+    fn updating_song_request_template_skips_fresh_install_options() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let template = template_by_name("Song requests (Spotify)").unwrap();
+            add_template(&engine, template, None).unwrap();
+            // Remove one action to simulate an older install gaining a new action on update.
+            let removed_key =
+                engine.config().actions.actions.last().unwrap().rest["streamerzSongRequestOperation"].clone();
+            engine.change(|c| {
+                c.actions.actions.pop();
+                c.commands.pop();
+            });
+            // Empty options (JSON/MCP) must succeed on update without failing platform validation.
+            add_template(&engine, template, Some(&obj(json!({})))).unwrap();
+            // Even when form defaults pass enable=false and tiktok=true, newly added update items keep
+            // the template's own enabled state and platform sources (no TikTok bit 4_194_304).
+            engine.change(|c| {
+                c.actions
+                    .actions
+                    .retain(|a| a.rest.get("streamerzSongRequestOperation") != Some(&removed_key));
+                c.commands.pop();
+            });
+            add_template(
+                &engine,
+                template,
+                Some(&obj(json!({"enable": false, "twitch": true, "tiktok": true}))),
+            )
+            .unwrap();
+            let config = engine.config();
+            let restored = config
+                .actions
+                .actions
+                .iter()
+                .find(|a| a.rest.get("streamerzSongRequestOperation") == Some(&removed_key))
+                .expect("restored action");
+            assert!(
+                restored.enabled,
+                "update must not disable newly added song request actions"
+            );
+            assert!(
+                config
+                    .commands
+                    .iter()
+                    .all(|cmd| cmd["sources"].as_u64().unwrap_or(0) & 4_194_304 == 0),
+                "update must not add TikTok to song request command sources"
+            );
+        });
     }
 }

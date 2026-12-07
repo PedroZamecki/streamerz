@@ -1081,6 +1081,7 @@ impl Runner {
             t.abort();
         }
         self.session_id = None;
+        clear_channel_badges();
         self.engine.chat_polls_clear("twitch");
         self.engine.chat_unpinned("twitch", "");
         crate::host::polls_changed();
@@ -4795,6 +4796,8 @@ struct Seen {
     global_badges: HashMap<String, String>,
     /// Channel-specific badge pictures by "set/version" (takes precedence over `global_badges` locally).
     channel_badges: HashMap<String, String>,
+    /// Broadcaster ID whose custom badges currently populate `channel_badges`.
+    channel_badges_for: String,
     /// Their names ("Moderator", "1-Year Subscriber"), by "set/version".
     badge_titles: HashMap<String, String>,
 }
@@ -4903,9 +4906,29 @@ fn pyramid(user: (&str, &str, &str), text: &str) -> Option<(bool, Who, String, u
     })
 }
 
+/// Clears channel-specific Twitch badges when disconnecting or switching rooms, keeping globals.
+fn clear_channel_badges() {
+    SEEN.with_borrow_mut(|s| {
+        s.channel_badges.clear();
+        s.channel_badges_for.clear();
+    });
+}
+
+/// Resets channel-specific badges whenever switching to a different Twitch channel ID.
+fn prepare_channel_badges(channel_id: &str) {
+    SEEN.with_borrow_mut(|s| {
+        if s.channel_badges_for != channel_id {
+            s.channel_badges.clear();
+            s.channel_badges_for.clear();
+            s.channel_badges_for.push_str(channel_id);
+        }
+    });
+}
+
 /// The badge sets (global, and the channel's when `channel_id` is given) from Twitch's public web API (the
 /// one twitch.tv's own chat asks): no login needed, so a chat read anonymously has its badge pictures too.
 pub async fn load_public_badges(channel_id: &str) {
+    prepare_channel_badges(channel_id);
     if crate::memory_saver() {
         return;
     }
@@ -5329,6 +5352,7 @@ async fn seed(engine: &Rc<Engine>) {
         for (is_channel, sets) in [(false, global), (true, own)] {
             let Ok(sets) = sets else { continue };
             let map = if is_channel {
+                s.channel_badges_for.clone_from(&chan);
                 &mut s.channel_badges
             } else {
                 &mut s.global_badges
@@ -6944,5 +6968,34 @@ mod gif_message_tests {
                 assert_eq!(line.emotes[1].0, "Cheer100");
             }
         });
+    }
+
+    #[test]
+    fn switching_or_disconnecting_twitch_clears_channel_badges_but_keeps_global_badges() {
+        SEEN.with_borrow_mut(|s| {
+            s.global_badges
+                .insert("subscriber/12".into(), "https://global.example/sub12.png".into());
+            s.channel_badges
+                .insert("subscriber/12".into(), "https://chan-a.example/sub12.png".into());
+            s.channel_badges_for = "1000".into();
+        });
+        assert_eq!(
+            badge_url("subscriber/12").as_deref(),
+            Some("https://chan-a.example/sub12.png")
+        );
+        prepare_channel_badges("2000");
+        assert_eq!(
+            badge_url("subscriber/12").as_deref(),
+            Some("https://global.example/sub12.png")
+        );
+        SEEN.with_borrow_mut(|s| {
+            s.channel_badges
+                .insert("subscriber/12".into(), "https://chan-b.example/sub12.png".into());
+        });
+        clear_channel_badges();
+        assert_eq!(
+            badge_url("subscriber/12").as_deref(),
+            Some("https://global.example/sub12.png")
+        );
     }
 }

@@ -19,7 +19,6 @@
     animation: none; border: 0; box-shadow: none; background: none; font-size: .8em; }
   #likers .sz-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-right: 0; }
   #likers .sz-cost { margin-left: auto; flex-shrink: 0; }
-  .sz-like-summary .sz-text { display: inline; }
 
   /* streamerz.line() makes the elements; these classes are all its own. */
   .sz-line { max-width: 100%; box-sizing: border-box; line-height: 1.4; overflow-wrap: anywhere;
@@ -146,7 +145,14 @@ function like(event) {
   likers.delete(id);
   likers.set(id, { at, line: { ...line, cost: Math.min(Number.MAX_SAFE_INTEGER, total + count), costIcon: "heart" } });
   const max = likeLimit(settings.likeRows, 2, 5) * likeLimit(settings.likeColumns, 5, 10);
-  if (likers.size > max) likers.delete(likers.keys().next().value);
+  if (likers.size > max) {
+    for (const [oldId, combo] of likers) {
+      if (combo.at + timeout > at) break;
+      likers.delete(oldId);
+      if (settings.likeSummary === true) add(combo.line, true);
+    }
+    while (likers.size > max) likers.delete(likers.keys().next().value);
+  }
   if (likeFrame === null) likeFrame = requestAnimationFrame(updateLikes);
 }
 

@@ -48,7 +48,13 @@ def new(code, name):
 
 # Field schemas pass their labels to tr() indirectly. Check those alongside literal calls.
 TRANSLATION_CALL = re.compile(r'\b(?:tr|trf|field_label)\(\s*"([^"\\]+)"')
-FIELD_LABEL = re.compile(r'\(\s*"[^"]+"\s*,\s*"([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)"\s*,\s*(?:W::|V::)')
+WIDGET_CTOR = (
+    r'(?:W::|V::|(?:Text|Secret|Expression|Multi|Bool|Bit|Int|Num|Duration|Pick|'
+    r'Action|Queue|Timer|FileWatcher|FileTail|Command|UserGroup|UserGroupId|Client|'
+    r'Server|ObsConnection|SlobsConnection|Sub|Trigger|Suggest|Entity|ActionGroup|'
+    r'Overlay|CommandGroup|Map|Lines|Keys|MouseButton|Access|Who|Message|Checks|Color)\b)'
+)
+FIELD_LABEL = re.compile(r'\(\s*"[^"]*"\s*,\s*"([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)"\s*,\s*' + WIDGET_CTOR)
 KEY = re.compile(r'[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+')
 
 

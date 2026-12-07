@@ -173,10 +173,9 @@ pub async fn decide(engine: &Rc<Engine>, message: &str, allow: bool, confirmed: 
                 held["user"].as_str().unwrap_or_default().to_owned(),
             )
         };
-        let youtube = engine
-            .youtube()
-            .filter(|_| !user.is_empty())
-            .ok_or_else(|| tr("chat.browser_ban_account").to_owned())?;
+        if engine.config().youtube.broadcaster.is_none() || user.is_empty() {
+            return Err(tr("chat.browser_ban_account").into());
+        }
         if !confirmed {
             let yes = crate::host::confirm(
                 trf("chat.browser_ban_confirm", &[("user", &name)]),
@@ -198,7 +197,7 @@ pub async fn decide(engine: &Rc<Engine>, message: &str, allow: bool, confirmed: 
         {
             return Err(tr("chat.browser_gone").into());
         }
-        youtube.ban_user(&video, &user).await?;
+        engine.youtube_start().ban_user(&video, &user).await?;
         engine.moderator_bridge.forget_youtube(message, false);
         return Ok(());
     }
@@ -448,6 +447,53 @@ mod tests {
             assert!(result.is_ok());
             assert!(e.moderator_bridge.held().is_empty());
             assert!(!e.chat_has_message("youtube", "review"));
+        });
+    }
+
+    #[test]
+    fn youtube_held_ban_checks_broadcaster_config_even_before_youtube_runner_starts() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let (tx, _rx) = mpsc::channel(1);
+            e.moderator_bridge.links.borrow_mut().insert(
+                "youtube",
+                Link {
+                    session: "local-test-session".into(),
+                    video: "12345678901".into(),
+                    tx,
+                    held: Vec::new(),
+                    pending: HashMap::new(),
+                },
+            );
+            incoming(
+                &e,
+                "youtube",
+                &json!({"op":"held","id":"ban1","user":"Spammer","userId":"UCspammer123","text":"spam"}),
+            );
+            // Without a logged-in YouTube broadcaster account, banning fails with browser_ban_account.
+            let err = decide(&e, "ban1", false, true).await.unwrap_err();
+            assert_eq!(err, tr("chat.browser_ban_account"));
+
+            // With a logged-in broadcaster account (even when the YouTube runner has not started yet),
+            // decide reaches confirmation instead of rejecting with browser_ban_account.
+            e.change(|c| {
+                c.youtube.broadcaster = Some(crate::youtube::YouTubeAccount {
+                    channel_id: "UCbroadcaster".into(),
+                    ..Default::default()
+                });
+            });
+            assert!(e.youtube().is_none());
+            let (res, ()) = tokio::join!(decide(&e, "ban1", false, false), async {
+                tokio::task::yield_now().await;
+                let prompt = crate::core::prompts::list().pop().expect("confirm ban prompt");
+                crate::core::prompts::answer(prompt.id, json!(false)).unwrap();
+            });
+            assert!(res.is_ok());
+            assert!(
+                e.youtube().is_none(),
+                "cancelling confirmation must not start the YouTube runner"
+            );
         });
     }
 }

@@ -598,7 +598,13 @@ test("chat: bounds TikTok likers, coalesces updates and emits one line per finis
   assert.equal(h.byId.chat.children.length, 10);
   assert.equal(h.byId.chat.lastElementChild.dataset.cost, 1017);
   assert.equal(h.timers.size, 0);
-  like(30, 100);
+  // Expired combos still in the map when a new burst hits capacity flush summaries instead of dropping silently.
+  for (let i = 20; i < 30; ++i) like(i, 50);
+  h.advance(2000);
+  like(31, 75);
+  assert.equal(h.byId.chat.children.length, 15);
+  assert.equal(h.byId.chat.lastElementChild.dataset.user, "tiktok:29");
+  assert.equal(h.byId.chat.lastElementChild.dataset.cost, 50);
   h.emitSettings({ showLikes: false });
   assert.equal(h.rafs.size, 0);
   assert.equal(h.timers.size, 0);

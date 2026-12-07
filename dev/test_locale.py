@@ -24,6 +24,7 @@ class LocaleChecks(unittest.TestCase):
                 'let title = tr("rewards.platform");\n'
                 'let detail = trf(\n    "rewards.detail", &[]);\n'
                 '("group",\n    "rewards.group",\n    W::Text)\n'
+                '("enabled", "rewards.bare_widget", Bool)\n'
             )
             with patch.object(LOCALE, "DIR", root / "assets" / "locales"):
                 self.assertEqual(
@@ -31,5 +32,6 @@ class LocaleChecks(unittest.TestCase):
                     [
                         "src/form.rs:2: rewards.detail missing from en_US",
                         "src/form.rs:4: rewards.group missing from en_US",
+                        "src/form.rs:7: rewards.bare_widget missing from en_US",
                     ],
                 )
