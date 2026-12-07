@@ -54,6 +54,8 @@ fn open(
     requests: mpsc::Sender<super::requests::Call>,
     recovered_crash: Option<serde_json::Value>,
 ) -> Option<Renderer> {
+    // The window is about to need the code given back while hidden: read it back in whole blocks again.
+    crate::wake_code_pages();
     match super::frontend::Frontend::spawn() {
         Ok(frontend) => {
             crate::host::set_attached(true);

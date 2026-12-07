@@ -120,6 +120,21 @@ pub fn release_code_pages() {
     }
 }
 
+/// Undoes the one-page-at-a-time reading `release_code_pages` asked for, when the window opens: what
+/// the window's pages need comes back in whole blocks again instead of a disk read per page.
+#[cfg(target_os = "linux")]
+pub fn wake_code_pages() {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    for (start, end) in idle_ranges(&maps) {
+        // SAFETY: a range the kernel listed as mapped; the advice only changes how it is read ahead.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_NORMAL);
+        }
+    }
+}
+
 /// The read-only file mappings in `/proc/self/maps` (code, constants): what `release_code_pages` gives
 /// back. Anonymous and shared memory, the stack and the kernel's own pages ([vdso]) are never listed.
 #[cfg(any(target_os = "linux", test))]
@@ -144,6 +159,9 @@ fn idle_ranges(maps: &str) -> Vec<(usize, usize)> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn release_code_pages() {}
+
+#[cfg(not(target_os = "linux"))]
+pub fn wake_code_pages() {}
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
