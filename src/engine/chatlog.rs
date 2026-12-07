@@ -1991,7 +1991,8 @@ impl Engine {
     }
 
     /// Asks Twitch what's pinned (it has no event for pins made on its site): on connecting, when the
-    /// chat is looked at, and polled every 5s while a pin is active so unpinning reflects promptly.
+    /// chat is opened, and every 5s while a pin is active and the chat is on screen, so unpinning shows
+    /// promptly (pins show only in the window: hidden, nothing is asked).
     pub fn twitch_check_pin(self: &Rc<Self>) {
         if !self.twitch_connected() {
             return;
@@ -2038,7 +2039,7 @@ impl Engine {
                         tokio::task::spawn_local(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             e2.st.borrow_mut().chat_log.twitch_pin_polling = false;
-                            if e2.twitch_connected() {
+                            if pin_poll_due(e2.twitch_connected(), crate::host::viewers_visible()) {
                                 e2.twitch_check_pin();
                             }
                         });
@@ -2802,9 +2803,22 @@ fn avatar_of(args: &Obj) -> String {
     .to_string()
 }
 
+/// Whether a pin seen on Twitch is asked about again (see `twitch_check_pin`).
+fn pin_poll_due(connected: bool, chat_shown: bool) -> bool {
+    connected && chat_shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A pin on Twitch was asked about every 5 seconds for as long as it stayed, with the window hidden.
+    #[test]
+    fn a_twitch_pin_is_asked_about_again_only_while_the_chat_shows() {
+        assert!(pin_poll_due(true, true));
+        assert!(!pin_poll_due(true, false));
+        assert!(!pin_poll_due(false, true));
+    }
 
     /// What an overlay page hears: every event sent to a listener of the chat, as (type, data).
     fn heard(rx: &mut tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<str>>) -> Vec<(String, Value)> {

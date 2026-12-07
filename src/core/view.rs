@@ -121,6 +121,7 @@ pub fn open_page(engine: &Rc<Engine>, domain: &str) {
         match domain {
             "rewards" => super::rewards::opened(engine),
             "stream" => super::stream::refresh_if_due(engine),
+            "chat" => engine.twitch_check_pin(),
             _ => {}
         }
     }
