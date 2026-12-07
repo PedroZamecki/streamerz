@@ -595,13 +595,17 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
             put("badges", list.into());
         }
     }
-    if line.raider {
+    if let Some(source) = &line.raid_source {
         let key = if line.tag == tr("chat.tag.first") {
             "chat.tag.first_raider"
         } else {
             "chat.tag.raider"
         };
         put("raidTag", tr(key).into());
+        put("raidSource", source.as_ref().into());
+        if let Some(channel) = engine.moderator_bridge.raid_channel(source) {
+            put("raidChannel", channel.into());
+        }
     }
     if let Some(source) = &line.source_channel {
         let mut ch = json!({
@@ -695,6 +699,8 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     if let Some(model) = model.as_object_mut() {
         model.remove("seq");
         model.remove("raidTag");
+        model.remove("raidSource");
+        model.remove("raidChannel");
         model.remove("acts");
         if let Some(ch) = model.get_mut("sourceChannel").and_then(Value::as_object_mut) {
             ch.remove("avatar");
@@ -1289,9 +1295,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     });
     if !reset && asked.is_some() {
         let have = request.get("have").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let held = engine
-            .chat_count(upto, &hidden_ids)
-            .saturating_sub(engine.chat_count(cleared, &hidden_ids));
+        let held = engine.chat_count(cleared, upto, &hidden_ids);
         // A line left the log other than by a trim, or a platform came back: fill the view again.
         reset = have.saturating_sub(gone.as_ref().map_or(0, Vec::len)) != held
             || request.get("look").and_then(Value::as_u64) != Some(look);
@@ -1427,6 +1431,8 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
         "browserModerationEnabled": !config.moderator_bridge_token.is_empty(),
+        "browserFeeds": {"twitch": engine.moderator_bridge.feed("twitch"), "youtube": engine.moderator_bridge.feed("youtube")},
+        "quickActions": {"global": quick_actions(&config, QUICK_SCOPES[0]), "message": quick_actions(&config, QUICK_SCOPES[2]), "event": quick_actions(&config, QUICK_SCOPES[3])},
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
         "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "hoverPause": !config.window.chat_no_hover_pause, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
@@ -1530,6 +1536,7 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
         "send" => send(engine, request),
         "act" => act(engine, request),
         "mode" => set_mode(engine, request),
+        "quick" => run_quick_action(engine, request),
         // A message AutoMod held: let it through or keep it out.
         "browser_setup" => {
             if request["shown"] == false {
@@ -1557,15 +1564,17 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
         }
         "held" => {
             let id = request["msgId"].as_str().unwrap_or_default();
+            let allow = request["allow"]
+                .as_bool()
+                .ok_or_else(|| tr("chat.browser_decision_required").to_owned())?;
             if request["platform"] == "youtube" {
-                crate::moderator_bridge::decide(engine, id, request["allow"] == true, request["confirmed"] == true)
-                    .await?;
+                crate::moderator_bridge::decide(engine, id, allow, request["confirmed"] == true).await?;
                 return accepted();
             }
             if !engine.held().iter().any(|h| h["msgId"] == id) {
                 return Err("that message isn't held anymore".into());
             }
-            engine.decide_held(id, request["allow"] == true);
+            engine.decide_held(id, allow);
             Ok(json!({"accepted": true}))
         }
         "card" => card(engine, request).await,
@@ -1679,6 +1688,89 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
         }
         other => Err(format!("chat has no operation {other}")),
     }
+}
+
+pub const QUICK_SCOPES: [&str; 4] = ["chatQuickGlobal", "chatQuickUser", "chatQuickMessage", "chatQuickEvent"];
+
+fn quick_actions(config: &crate::Config, scope: &str) -> Vec<Value> {
+    config
+        .actions
+        .actions
+        .iter()
+        .filter(|action| action.enabled && action.rest.get(scope) == Some(&Value::Bool(true)))
+        .map(|action| json!({"id": action.id, "name": action.name}))
+        .collect()
+}
+
+fn run_quick_action(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    let scope = request["scope"].as_str().unwrap_or_default();
+    let action_id = request["actionId"].as_str().unwrap_or_default();
+    let scope_key = match scope {
+        "global" => QUICK_SCOPES[0],
+        "user" => QUICK_SCOPES[1],
+        "message" => QUICK_SCOPES[2],
+        "event" => QUICK_SCOPES[3],
+        _ => return Err(tr("chat.quick_invalid").into()),
+    };
+    if !engine
+        .config()
+        .actions
+        .actions
+        .iter()
+        .any(|a| a.id == action_id && a.enabled && a.rest.get(scope_key) == Some(&Value::Bool(true)))
+    {
+        return Err(tr("chat.quick_invalid").into());
+    }
+    let mut args = crate::model::Obj::new();
+    if scope != "global" {
+        let line = if scope == "user" {
+            let line = line_of(engine, request)?;
+            if line.user_id.is_empty() || line.note {
+                return Err(tr("chat.quick_invalid").into());
+            }
+            line
+        } else {
+            let seq = request["seq"]
+                .as_u64()
+                .ok_or_else(|| tr("chat.quick_invalid").to_owned())?;
+            engine
+                .chat_line(seq)
+                .filter(|line| !line.note && !line.deleted && (line.event.is_empty() == (scope == "message")))
+                .ok_or_else(|| tr("chat.quick_invalid").to_owned())?
+        };
+        if scope == "user" {
+            if let Some(seen) = engine.chatter(&line.platform, &line.user_id) {
+                args.extend(seen.args);
+            }
+        }
+        let login = line.handle.as_deref().unwrap_or(&line.user);
+        crate::commands::input_args(&line.text, &line.text, &mut args);
+        args.extend(
+            [
+                ("platform", line.platform.into()),
+                ("user", line.user.as_str().into()),
+                ("displayName", line.user.as_str().into()),
+                ("userName", login.into()),
+                ("userId", line.user_id.into()),
+                ("msgId", line.msg_id.as_str().into()),
+                ("messageId", line.msg_id.into()),
+                ("message", line.text.into()),
+                ("event", line.event.into()),
+                ("cost", line.cost.into()),
+                ("isModerator", line.moderator.into()),
+                ("isBroadcaster", line.broadcaster.into()),
+                ("isSubscriber", line.subscriber.into()),
+                ("isVip", line.vip.into()),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value)),
+        );
+    }
+    args.insert("quickActionScope".into(), scope.into());
+    engine
+        .queue(action_id, args)
+        .map(|args| json!({"accepted": true, "args": args}))
+        .ok_or_else(|| tr("chat.quick_invalid").to_owned())
 }
 
 /// The emote picker's contents: the tabs a platform has and what the open one (or a search across
@@ -2420,6 +2512,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "details": details, "detailsLabel": tr("card.details"), "recentShort": tr("card.recent_short"), "copied": tr("chat.copied"),
         "id": id, "seq": line.seq, "loading": !lookup, "pending": pending, "user": shown_name(&line, true), "userId": line.user_id,
         "platform": platform, "platformName": name(&platform), "color": name_color(&line), "role": role,
+        "quickActions": quick_actions(&config, QUICK_SCOPES[1]),
         "picture": picture, "banner": banner, "created": created, "facts": shown, "messages": messages, "groups": groups,
         "badges": badges(engine, &line), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
         "handle": handle(&line), "createdText": if created.is_empty() { String::new() } else { trf("card.created_on", &[("date", &created)]) }, "groupsLabel": tr("card.groups"), "noGroups": tr("card.no_groups"),
@@ -2638,6 +2731,44 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_actions_use_the_selected_line_and_require_an_enabled_binding() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": [
+                {"id":"quick", "name":"Quick", "enabled":true, "chatQuickGlobal":true, "chatQuickMessage":true},
+                {"id":"off", "name":"Off", "enabled":false, "chatQuickMessage":true}
+            ]}));
+            engine.chat(&crate::commands::Chat {
+                platform: "twitch".into(),
+                msg_id: "m1".into(),
+                user: "Ana".into(),
+                user_id: "42".into(),
+                text: "Hello chat".into(),
+                ..Default::default()
+            });
+            let seq = engine.chat_last_seq();
+            let ask = |id, scope, seq| json!({"op":"quick", "actionId":id, "scope":scope, "seq":seq});
+            let run = request(&engine, &ask("quick", "message", seq)).await.unwrap();
+            assert_eq!(run["args"]["displayName"], "Ana");
+            assert_eq!(run["args"]["message"], "Hello chat");
+            assert_eq!(run["args"]["messageId"], "m1");
+            assert_eq!(run["args"]["quickActionScope"], "message");
+            assert!(request(&engine, &ask("quick", "event", seq)).await.is_err());
+            assert!(request(&engine, &ask("off", "message", seq)).await.is_err());
+            assert!(request(&engine, &ask("quick", "message", seq + 1)).await.is_err());
+            assert_eq!(
+                request(&engine, &ask("quick", "global", 0)).await.unwrap()["accepted"],
+                true
+            );
+            assert!(
+                request(&engine, &json!({"op":"held", "platform":"youtube", "msgId":"m1"}))
+                    .await
+                    .is_err()
+            );
+        });
+    }
 
     fn line(platform: &str, user: &str, text: &str) -> Line {
         Line {

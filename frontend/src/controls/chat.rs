@@ -16,7 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{InlineToken, InlineTokenContext, Input, InputContent, InputEvent, InputState},
-    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     message_scroller::{MessageScroller, MessageScrollerState},
     popover::Popover,
     select::{Select, SelectEvent, SelectState},
@@ -448,8 +448,10 @@ impl ChatView {
         if over > 0 {
             self.lines.drain(..over);
         }
-        if replaced || !fresh_empty || over > 0 || trimmed || unpaused {
+        if replaced || over > 0 || trimmed || unpaused {
             self.sync_panes(replaced, cx);
+        } else if !fresh_empty {
+            self.append_panes(before, cx);
         }
         self.trimmed = chat["trimmed"].as_u64().unwrap_or(0);
         self.generation = chat["gen"].as_u64().unwrap_or(0);
@@ -585,6 +587,29 @@ impl ChatView {
             }
             if replaced {
                 pane.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+            }
+        }
+    }
+
+    /// An append leaves every existing index and scroll measurement valid.
+    fn append_panes(&mut self, start: usize, cx: &mut Context<Self>) {
+        for pane in &mut self.panes {
+            let before = pane.seqs.len();
+            for (at, line) in self.lines.iter().enumerate().skip(start) {
+                if pane.platform.is_some_and(|platform| line["platform"] != platform) {
+                    continue;
+                }
+                let seq = line["seq"].as_u64().unwrap_or(0);
+                if pane.paused.is_some_and(|last| seq > last) {
+                    pane.held += 1;
+                } else {
+                    pane.at.push(at);
+                    pane.seqs.push(seq);
+                }
+            }
+            let added = pane.seqs.len() - before;
+            if added > 0 {
+                pane.scroller.update(cx, |scroller, cx| scroller.append(added, cx));
             }
         }
     }
@@ -1300,8 +1325,8 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "act" | "mode" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender" | "card-open"
-            | "prefetch" | "reconnect" => {
+            "act" | "mode" | "quick" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender"
+            | "card-open" | "prefetch" | "reconnect" => {
                 self.error = if failed { err } else { None };
                 cx.notify();
             }
@@ -1601,6 +1626,36 @@ fn brand_color(platform: &str) -> Hsla {
         "tiktok" => rgb(0x25f4ee).into(),
         _ => rgb(0x888888).into(),
     }
+}
+
+fn quick_menu(mut menu: PopupMenu, actions: &Value, target: &Value) -> PopupMenu {
+    for action in actions.as_array().into_iter().flatten() {
+        let (Some(id), Some(name)) = (action["id"].as_str(), action["name"].as_str()) else {
+            continue;
+        };
+        let mut request = target.clone();
+        request["request"] = "StreamerzChat".into();
+        request["op"] = "quick".into();
+        request["actionId"] = id.into();
+        request["id"] = "chat:quick".into();
+        menu = menu.item(PopupMenuItem::new(name.to_owned()).on_click(move |_, _, _| send(request.clone())));
+    }
+    menu
+}
+
+fn quick_button(id: impl Into<ElementId>, actions: Value, target: Value) -> impl IntoElement {
+    let label = crate::i18n::tr("chat.quick_actions");
+    Button::new(id)
+        .small()
+        .h(px(CONTROL_HEIGHT))
+        .icon(Icon::empty().path("icons/zap.svg"))
+        .tooltip(label)
+        .accessibility_label(label)
+        .dropdown_menu(move |menu, _, _| quick_menu(menu, &actions, &target))
+}
+
+fn has_quick_actions(actions: &Value) -> bool {
+    actions.as_array().is_some_and(|actions| !actions.is_empty())
 }
 
 /// The user card as the platforms draw theirs: the banner with their picture, name and account age, their
@@ -1992,7 +2047,12 @@ pub(super) fn card_body(
                 }),
         );
     }
-    let has_actions = card["acts"].as_array().is_some_and(|acts| !acts.is_empty());
+    let quick_actions = has_quick_actions(&card["quickActions"]);
+    if quick_actions {
+        let target = json!({"scope":"user", "platform":card["platform"], "userId":card["userId"]});
+        actions = actions.child(quick_button("card-quick-actions", card["quickActions"].clone(), target));
+    }
+    let has_actions = quick_actions || card["acts"].as_array().is_some_and(|acts| !acts.is_empty());
     div()
         .flex()
         .flex_col()
@@ -2580,11 +2640,23 @@ impl ChatView {
             .child(body);
         let mut column = div().flex().flex_col().w_full().min_w_0().gap(px(SPACE_XS));
         if let Some(tag) = line["raidTag"].as_str().or_else(|| line["tag"].as_str()) {
+            let raid_tip = line["raidChannel"]
+                .as_str()
+                .map(|channel| crate::i18n::trf("chat.raid_channel", &[("channel", channel)]))
+                .or_else(|| {
+                    line["raidSource"]
+                        .as_str()
+                        .map(|id| crate::i18n::trf("chat.raid_source", &[("id", id)]))
+                });
             column = column.child(
                 div()
+                    .id(("line-highlight", at))
                     .caption()
                     .text_color(accent.unwrap_or(muted))
-                    .child(tag.to_owned()),
+                    .child(tag.to_owned())
+                    .when_some(raid_tip, |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    }),
             );
         }
         if let Some(reply) = line["reply"].as_object() {
@@ -2696,7 +2768,19 @@ impl ChatView {
                     .into_any_element(),
             });
         }
-        let has_bar = !acts.is_empty();
+        let scope = if line["event"].as_str().is_none_or(str::is_empty) {
+            "message"
+        } else {
+            "event"
+        };
+        let quick = &self.model["chat"]["quickActions"][scope];
+        let has_quick = line["note"] != true && line["deleted"] != true && has_quick_actions(quick);
+        let target = has_quick.then(|| json!({"scope":scope, "seq":seq}));
+        if let Some(target) = &target {
+            bar = bar.child(quick_button(("line-quick-actions", at), quick.clone(), target.clone()));
+        }
+        let quick = has_quick.then(|| quick.clone());
+        let has_bar = !acts.is_empty() || has_quick;
         let hover = theme.muted.opacity(0.35);
         // Ours, waiting for the platform's copy: dimmed until it comes.
         let pending = line["pending"] == true;
@@ -2724,6 +2808,11 @@ impl ChatView {
                             send(json!({"request": "StreamerzChat", "op": "card", "seq": seq, "id": "chat:card"}));
                         });
                     }));
+                }
+                if let (Some(quick), Some(target)) = (&quick, &target) {
+                    let (quick, target) = (quick.clone(), target.clone());
+                    menu = menu.submenu(crate::i18n::tr("chat.quick_actions"), window, cx,
+                        move |submenu, _, _| quick_menu(submenu, &quick, &target));
                 }
                 for act in &acts {
                     match act.as_str() {
@@ -3237,7 +3326,10 @@ impl ChatView {
                     .xsmall()
                     .icon(Icon::empty().path(format!("icons/{icon}.svg")))
                     .label(label)
-                    .disabled(!allow && held["cannotBan"] == true)
+                    .disabled(if allow { held["canApprove"] == false } else { held["cannotBan"] == true })
+                    .when(allow && held["canApprove"] == false, |button| {
+                        button.tooltip(crate::i18n::tr("chat.browser_cannot_approve"))
+                    })
                     .on_click(move |_, _, _| {
                         send(json!({"request": "StreamerzChat", "op": "held", "platform": platform, "msgId": id, "allow": allow, "id": "chat:held"}));
                     })
@@ -4047,6 +4139,9 @@ impl Render for ChatView {
             .when(narrow, |bar| bar.flex_wrap())
             .flex_shrink_0()
             .child(shows)
+            .when(has_quick_actions(&chat["quickActions"]["global"]), |bar| {
+                bar.child(quick_button("chat-quick-actions", chat["quickActions"]["global"].clone(), json!({"scope":"global"})))
+            })
             .when(!narrow, |bar| {
                 bar.child(
                     div()
@@ -4088,12 +4183,27 @@ impl Render for ChatView {
             .child({
                 let enabled = chat["browserModerationEnabled"] == true;
                 let title = if enabled { crate::i18n::tr("chat.browser_disable").to_owned() } else { text("browserModeration") };
+                let mut tip = title.clone();
+                let feeds = ["twitch", "youtube"].map(|platform| chat["browserFeeds"][platform].as_bool());
+                if enabled {
+                    for (platform, state) in ["Twitch", "YouTube"].into_iter().zip(feeds) {
+                        let key = match state {
+                            Some(true) => "chat.browser_feed_ready",
+                            Some(false) => "chat.browser_feed_waiting",
+                            None => "chat.browser_feed_off",
+                        };
+                        tip.push('\n');
+                        tip.push_str(&crate::i18n::trf(key, &[("platform", platform)]));
+                    }
+                }
+                let health = if feeds.contains(&Some(true)) { "up" } else if enabled { "busy" } else { "off" };
+                let (_, color) = super::health::appearance(health, cx);
                 Button::new("browser-moderation")
                     .small()
                     .h(px(CONTROL_HEIGHT))
-                    .icon(Icon::empty().path("icons/shield.svg"))
+                    .icon(Icon::empty().path("icons/shield.svg").text_color(color))
                     .accessibility_label(title.clone())
-                    .tooltip(title)
+                    .tooltip(tip)
                     .on_click(move |_, _, _| {
                         send(json!({"request": "StreamerzChat", "op": "browser_setup", "shown": !enabled, "id": "chat:browser_setup"}));
                     })

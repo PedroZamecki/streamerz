@@ -593,7 +593,7 @@ impl Frontend {
         self.status = value;
         true
     }
-    pub fn apply(&mut self, value: Value, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn apply(&mut self, mut value: Value, window: &mut Window, cx: &mut Context<Self>) {
         let id = value["id"].as_str().unwrap_or_default().to_owned();
         if crate::controls::chat::picture_tip_reply(&id, &value, cx) {
             return;
@@ -768,10 +768,13 @@ impl Frontend {
                 }
             }
             if value["chat"].is_object() {
+                let lines = std::mem::replace(&mut value["chat"]["lines"], Value::Array(Vec::new()));
+                let mut model = value.clone();
+                model["chat"]["lines"] = lines;
                 match &self.chat {
-                    Some(chat) => chat.update(cx, |chat, cx| chat.update_model(value.clone(), window, cx)),
+                    Some(chat) => chat.update(cx, |chat, cx| chat.update_model(model, window, cx)),
                     None => {
-                        let chat = cx.new(|cx| ChatView::new(value.clone(), window, cx));
+                        let chat = cx.new(|cx| ChatView::new(model, window, cx));
                         self.chat_subscription =
                             Some(cx.subscribe_in(&chat, window, |this, _, go: &Go, window, cx| {
                                 this.select(&go.0, window, cx);

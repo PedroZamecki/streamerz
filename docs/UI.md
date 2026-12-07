@@ -401,11 +401,15 @@ and leaves an available chat usable. For a disconnected chat, hide its messages 
 with a compact disconnected state and reconnect and hide actions; keep its history in memory. In a combined chat, keep other chats
 usable and identify disconnected platforms in the notice.
 
-The Chat toolbar's shield sets up browser moderation and turns it off. Setup explains what the
+The Chat toolbar's shield sets up browser moderation and turns it off. Its tooltip shows each feed's
+status. Setup explains what the
 extension reads and shows how to load it into Chrome or Edge and connect a signed-in moderator tab.
 Twitch raid highlights belong on their exact message. YouTube held messages belong with the other
 moderator cards at the top of chat, in the YouTube column or combined view. Approve uses the connected
 tab. Ban asks for confirmation and uses the YouTube account connected in Streamerz.
+
+Quick actions appear in the Chat toolbar, user card, message or event when an enabled action opts
+into that location. The message and event menus use the selected line for their arguments.
 
 Chat emote suggestions reuse the composer popup and show a thumbnail beside each name. A colon
 followed by at least two letters opens the popup. Tab completes a bare emote name and cycles through

@@ -437,6 +437,18 @@ def main():
                     assert titles, "the Chat settings dialog has no title"
                     entry = footer_close()[0]
                     subprocess.run(["xdotool", "mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1"], env=env, check=True)
+                    action = ws.ask({"request": "StreamerzSave", "what": "action", "id": "chat-quick-fixture",
+                                     "item": {"id": "chat-quick-fixture", "name": "Quick action fixture", "enabled": True, "chatQuickGlobal": True}})
+                    assert action["status"] == "ok", action
+                    for width, height in ((1100, 800), (540, 700)):
+                        resize(width, height)
+                        load_page("Chat")
+                        click(strings["chat.quick_actions"])
+                        assert "Quick action fixture" in ui("tree")
+                        assert shot(f"chat-quick-actions-{width}") == (width, height)
+                        subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
+                    gone = ws.ask({"request": "StreamerzDelete", "what": "action", "itemId": "chat-quick-fixture", "id": "quick-fixture-delete"})
+                    assert gone["status"] == "ok", gone
                 layout_pass()
                 if args.layout_only or args.locale != "en_US":
                     print(f"ok: {args.theme} layout in {args.locale}", flush=True)
