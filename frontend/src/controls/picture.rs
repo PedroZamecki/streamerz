@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 const BUDGET: usize = 48 << 20;
 /// Pictures kept, at most, whatever their size (one that can't be read costs nothing but its place).
 const MOST: usize = 4096;
+/// Decoded bytes kept for pixel-modified emotes (flipped, sepia, cursed, hyperRed).
+const MOD_BUDGET: usize = 4 << 20;
+/// Pixel-modified emote variants kept, at most.
+const MOD_MOST: usize = 64;
 /// A picture drawn this recently counts as on screen.
 const IN_USE: Duration = Duration::from_secs(2);
 /// Every so many loads, pictures decoded since they were last drawn are counted too.
@@ -24,6 +28,59 @@ const RECOUNT: u32 = 64;
 /// GIFs ask for 0 or 10 ms between frames meaning "as fast as you like"; browsers play those at 100 ms.
 const FASTEST: Duration = Duration::from_millis(20);
 const DEFAULT_DELAY: Duration = Duration::from_millis(100);
+
+/// Visual modifiers applied to an emote picture (FFZ modifier flags).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct Mods(u8);
+
+impl Mods {
+    pub const FLIP_X: u8 = 1 << 0;
+    pub const FLIP_Y: u8 = 1 << 1;
+    pub const WIDE: u8 = 1 << 2;
+    pub const GREY: u8 = 1 << 3;
+    pub const SEPIA: u8 = 1 << 4;
+    pub const HYPER_RED: u8 = 1 << 5;
+    pub const CURSED: u8 = 1 << 6;
+    const PIXEL_MASK: u8 = Self::FLIP_X | Self::FLIP_Y | Self::SEPIA | Self::HYPER_RED | Self::CURSED;
+
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let mut bits = 0u8;
+        for name in value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            bits |= match name {
+                "flipX" => Self::FLIP_X,
+                "flipY" => Self::FLIP_Y,
+                "wide" => Self::WIDE,
+                "grey" => Self::GREY,
+                "sepia" => Self::SEPIA,
+                "hyperRed" => Self::HYPER_RED,
+                "cursed" => Self::CURSED,
+                _ => 0,
+            };
+        }
+        Self(bits)
+    }
+
+    pub fn is_wide(self) -> bool {
+        self.0 & Self::WIDE != 0
+    }
+
+    pub fn is_grey(self) -> bool {
+        self.0 & Self::GREY != 0
+    }
+
+    pub fn pixel_bits(self) -> u8 {
+        self.0 & Self::PIXEL_MASK
+    }
+
+    pub fn without_wide(self) -> Self {
+        Self(self.0 & !Self::WIDE)
+    }
+}
 
 struct Entry {
     item: ImageCacheItem,
@@ -34,12 +91,22 @@ struct Entry {
     keep: bool,
 }
 
+struct ModEntry {
+    base_id: ImageId,
+    image: Arc<RenderImage>,
+    used: Instant,
+    bytes: usize,
+}
+
 /// The window's picture cache (see the module).
 #[derive(Default)]
 pub struct PictureCache {
     items: HashMap<u64, Entry>,
     bytes: usize,
     budget: usize,
+    /// Bounded cache of pixel-transformed variants (flipped, sepia, cursed, hyperRed) for on-screen emotes.
+    modified: HashMap<(u64, u8), ModEntry>,
+    mod_bytes: usize,
     loads: u32,
     /// Pictures asked for and still being decoded: counted once they're done.
     uncounted: Vec<u64>,
@@ -72,6 +139,9 @@ pub fn cache(cx: &mut App) -> Entity<PictureCache> {
             if let Some(Ok(image)) = entry.item.get() {
                 cx.drop_image(image, None);
             }
+        }
+        for (_, entry) in cache.modified.drain() {
+            cx.drop_image(entry.image, None);
         }
     })
     .detach();
@@ -139,10 +209,76 @@ impl PictureCache {
         });
     }
 
+    /// Transforms every frame of a decoded BGRA `RenderImage` once according to `pixel_bits`,
+    /// preserving per-frame delays so animated emotes keep playing on the shared clock.
+    fn load_modified(
+        &mut self,
+        resource: &Resource,
+        pixel_bits: u8,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<RenderImage>> {
+        let base = self.load(resource, window, cx).and_then(Result::ok)?;
+        if pixel_bits == 0 || base.frame_count() == 0 {
+            return Some(base);
+        }
+        let now = Instant::now();
+        let drawn = self.last.unwrap_or(now);
+        let mod_key = (key(resource), pixel_bits);
+        if let Some(entry) = self.modified.get_mut(&mod_key) {
+            if entry.base_id == base.id {
+                entry.used = now;
+                return Some(entry.image.clone());
+            }
+            let old = self.modified.remove(&mod_key).unwrap();
+            self.mod_bytes -= old.bytes;
+            cx.drop_image(old.image, Some(window));
+        }
+        let image = transform_image(&base, pixel_bits);
+        let bytes = decoded_bytes(&image).max(1);
+        self.mod_bytes += bytes;
+        self.modified.insert(
+            mod_key,
+            ModEntry {
+                base_id: base.id,
+                image: image.clone(),
+                used: now,
+                bytes,
+            },
+        );
+        self.trim_modified(drawn, window, cx);
+        Some(image)
+    }
+
+    fn trim_modified(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
+        if self.mod_bytes <= MOD_BUDGET && self.modified.len() <= MOD_MOST {
+            return;
+        }
+        let mut old: Vec<(bool, Instant, (u64, u8))> = self
+            .modified
+            .iter()
+            .map(|(k, entry)| (!off_screen(self.left, drawn, entry.used), entry.used, *k))
+            .collect();
+        old.sort_unstable();
+        for (on_screen, _, mod_key) in old {
+            if self.mod_bytes <= MOD_BUDGET && self.modified.len() <= MOD_MOST {
+                break;
+            }
+            if on_screen && self.mod_bytes <= MOD_BUDGET * 2 && self.modified.len() <= MOD_MOST * 2 {
+                break;
+            }
+            if let Some(entry) = self.modified.remove(&mod_key) {
+                self.mod_bytes -= entry.bytes;
+                cx.drop_image(entry.image, Some(window));
+            }
+        }
+    }
+
     /// Lets go of the pictures not drawn lately, oldest first, until the rest fits the budget. Over it
     /// still (everything held was on screen), it tries again once they've had time to leave it, so the
     /// cache shrinks back even when no new picture comes.
     fn trim(&mut self, drawn: Instant, window: &mut Window, cx: &mut App) {
+        self.trim_modified(drawn, window, cx);
         if !self.over() {
             return;
         }
@@ -319,6 +455,68 @@ fn wake_at(due: Instant, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
+/// Applies pixel-level FFZ modifiers to every frame of a BGRA `RenderImage`, keeping frame delays.
+fn transform_image(src: &RenderImage, bits: u8) -> Arc<RenderImage> {
+    let flip_x = bits & Mods::FLIP_X != 0;
+    let flip_y = bits & Mods::FLIP_Y != 0;
+    let sepia = bits & Mods::SEPIA != 0;
+    let hyper_red = bits & Mods::HYPER_RED != 0;
+    let cursed = bits & Mods::CURSED != 0;
+    let mut frames = Vec::with_capacity(src.frame_count());
+    for frame in 0..src.frame_count() {
+        let size = src.size(frame);
+        let w = size.width.0.max(0) as u32;
+        let h = size.height.0.max(0) as u32;
+        let Some(raw) = src.as_bytes(frame) else {
+            continue;
+        };
+        if w == 0 || h == 0 || raw.len() < (w as usize) * (h as usize) * 4 {
+            continue;
+        }
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            let sy = if flip_y { h - 1 - y } else { y };
+            for x in 0..w {
+                let sx = if flip_x { w - 1 - x } else { x };
+                let s = ((sy * w + sx) * 4) as usize;
+                let d = ((y * w + x) * 4) as usize;
+                let (mut b, mut g, mut r, a) = (raw[s] as f32, raw[s + 1] as f32, raw[s + 2] as f32, raw[s + 3]);
+                if a > 0 {
+                    if cursed {
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        let v = ((lum * 0.7 - 127.5) * 2.5 + 127.5).clamp(0.0, 255.0);
+                        r = v;
+                        g = v;
+                        b = v;
+                    }
+                    if sepia {
+                        let nr = (0.393 * r + 0.769 * g + 0.189 * b).clamp(0.0, 255.0);
+                        let ng = (0.349 * r + 0.686 * g + 0.168 * b).clamp(0.0, 255.0);
+                        let nb = (0.272 * r + 0.534 * g + 0.131 * b).clamp(0.0, 255.0);
+                        r = nr;
+                        g = ng;
+                        b = nb;
+                    }
+                    if hyper_red {
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        r = (lum * 1.4 + 60.0).clamp(0.0, 255.0);
+                        g = (g * 0.25).clamp(0.0, 255.0);
+                        b = (b * 0.25).clamp(0.0, 255.0);
+                    }
+                }
+                buf[d] = b.round() as u8;
+                buf[d + 1] = g.round() as u8;
+                buf[d + 2] = r.round() as u8;
+                buf[d + 3] = a;
+            }
+        }
+        if let Some(rgba) = image::RgbaImage::from_raw(w, h, buf) {
+            frames.push(image::Frame::from_parts(rgba, 0, 0, src.delay(frame)));
+        }
+    }
+    Arc::new(RenderImage::new(frames))
+}
+
 /// A downloaded picture `height` tall (its width follows its shape), played if it moves and `still`
 /// is off. Drawn from the window's picture cache.
 pub fn picture(file: impl Into<PathBuf>, height: Pixels) -> Picture {
@@ -327,6 +525,7 @@ pub fn picture(file: impl Into<PathBuf>, height: Pixels) -> Picture {
         height,
         width: None,
         still: STILL.get(),
+        mods: Mods::default(),
         fallback: None,
     }
 }
@@ -336,6 +535,7 @@ pub struct Picture {
     height: Pixels,
     width: Option<Pixels>,
     still: bool,
+    mods: Mods,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
 }
 
@@ -343,6 +543,12 @@ impl Picture {
     /// A fixed box (the picture fits inside it, keeping its shape).
     pub fn square(mut self) -> Self {
         self.width = Some(self.height);
+        self
+    }
+
+    /// Applies emote modifiers (flip, wide, greyscale, sepia, hyperRed, cursed).
+    pub fn mods(mut self, mods: Mods) -> Self {
+        self.mods = mods;
         self
     }
 
@@ -358,7 +564,10 @@ impl Picture {
     }
 
     fn data(&self, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
-        self.load(window, cx).and_then(Result::ok)
+        let cache = cache(cx);
+        cache.update(cx, |cache, cx| {
+            cache.load_modified(&self.resource, self.mods.pixel_bits(), window, cx)
+        })
     }
 }
 
@@ -395,7 +604,7 @@ impl Element for Picture {
             let mut element = fallback();
             return (element.request_layout(window, cx), Some(element));
         }
-        let width = self.width.unwrap_or_else(|| match loaded.and_then(Result::ok) {
+        let mut width = self.width.unwrap_or_else(|| match loaded.and_then(Result::ok) {
             Some(data) if data.frame_count() > 0 => {
                 let size = data.size(0);
                 if size.height.0 > 0 {
@@ -406,6 +615,9 @@ impl Element for Picture {
             }
             _ => self.height,
         });
+        if self.mods.is_wide() {
+            width = px(f32::from(width) * 2.0);
+        }
         let mut style = Style::default();
         style.size.width = width.into();
         style.size.height = self.height.into();
@@ -466,15 +678,19 @@ impl Element for Picture {
             });
             wake_at(now + next, window, cx);
         }
-        let fitted = ObjectFit::Contain.get_bounds(bounds, data.size(frame));
-        let _ = window.paint_image(bounds, fitted, Corners::default(), data, frame, false);
+        let fit = if self.mods.is_wide() {
+            ObjectFit::Fill
+        } else {
+            ObjectFit::Contain
+        };
+        let fitted = fit.get_bounds(bounds, data.size(frame));
+        let _ = window.paint_image(bounds, fitted, Corners::default(), data, frame, self.mods.is_grey());
     }
 }
 
-// The `image` crate comes with the test support feature (how CI runs these tests).
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
-    use super::{decoded_bytes, frame_at, off_screen, stale};
+    use super::{decoded_bytes, frame_at, off_screen, stale, transform_image, Mods};
     use gpui_kit::RenderImage;
     use std::time::{Duration, Instant};
 
@@ -543,5 +759,55 @@ mod tests {
     #[test]
     fn a_picture_costs_its_decoded_frames() {
         assert_eq!(decoded_bytes(&gif(&[50, 50, 50])), 3 * 2 * 2 * 4);
+    }
+
+    #[test]
+    fn mods_parse_and_transform_flips_and_recolours_animated_frames() {
+        let mods = Mods::from_json(&serde_json::json!(["flipX", "wide", "grey"]));
+        assert!(mods.is_wide() && mods.is_grey());
+        assert_eq!(mods.pixel_bits(), Mods::FLIP_X);
+        assert!(!mods.without_wide().is_wide());
+
+        // 2x2 BGRA image: top-left blue, top-right green, bottom-left red, bottom-right white.
+        let frame_buf = |tag: u8| {
+            image::RgbaImage::from_raw(
+                2,
+                2,
+                vec![
+                    255, 0, 0, 255, // (0,0) B=255
+                    0, 255, 0, 255, // (1,0) G=255
+                    0, 0, 255, 255, // (0,1) R=255
+                    tag, tag, tag, 255, // (1,1) grey
+                ],
+            )
+            .unwrap()
+        };
+        let src = RenderImage::new(vec![
+            image::Frame::from_parts(frame_buf(100), 0, 0, image::Delay::from_numer_denom_ms(40, 1)),
+            image::Frame::from_parts(frame_buf(200), 0, 0, image::Delay::from_numer_denom_ms(90, 1)),
+        ]);
+
+        let fx = transform_image(&src, Mods::FLIP_X);
+        assert_eq!(fx.frame_count(), 2);
+        assert_eq!(Duration::from(fx.delay(0)), Duration::from_millis(40));
+        assert_eq!(Duration::from(fx.delay(1)), Duration::from_millis(90));
+        let b0 = fx.as_bytes(0).unwrap();
+        assert_eq!(&b0[0..4], &[0, 255, 0, 255]); // former (1,0) moved to (0,0)
+        assert_eq!(&b0[4..8], &[255, 0, 0, 255]); // former (0,0) moved to (1,0)
+
+        let fy = transform_image(&src, Mods::FLIP_Y);
+        let b0y = fy.as_bytes(0).unwrap();
+        assert_eq!(&b0y[0..4], &[0, 0, 255, 255]); // former (0,1) moved to (0,0)
+
+        let cursed = transform_image(&src, Mods::CURSED);
+        let bc = cursed.as_bytes(0).unwrap();
+        assert_eq!(bc[0], bc[1]);
+        assert_eq!(bc[1], bc[2]);
+        assert_eq!(bc[3], 255);
+
+        let red = transform_image(&src, Mods::HYPER_RED);
+        let br = red.as_bytes(0).unwrap();
+        // Former green pixel (0,255,0) becomes strongly red-shifted (r > b and r > g).
+        assert!(br[6] > br[4] && br[6] > br[5]);
     }
 }

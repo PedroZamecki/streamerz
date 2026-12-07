@@ -51,6 +51,11 @@ fn for_each_line_url(line: &Value, mut visit: impl FnMut(&str)) {
         if let Some(url) = part["u"].as_str() {
             visit(url);
         }
+        for over in part["over"].as_array().into_iter().flatten() {
+            if let Some(url) = over["u"].as_str() {
+                visit(url);
+            }
+        }
     }
     for badge in line["badges"].as_array().into_iter().flatten() {
         if let Some(url) = badge["url"].as_str().filter(|url| !url.is_empty()) {
@@ -1195,7 +1200,15 @@ impl ChatView {
                 if !tab {
                     // Draw emotes already typed in the box and thumbnails for the open popup.
                     let parts = value["preview"].as_array().map_or(&[][..], Vec::as_slice);
-                    self.images.want_all(parts.iter().filter_map(|part| part["u"].as_str()));
+                    self.images.want_all(parts.iter().flat_map(|part| {
+                        part["u"].as_str().into_iter().chain(
+                            part["over"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|over| over["u"].as_str()),
+                        )
+                    }));
                     self.images.want_all(rows.iter().filter_map(|row| row["url"].as_str()));
                     self.images.ask();
                     self.inline_emotes(draft.pane, parts, window, cx);
@@ -1289,23 +1302,7 @@ impl ChatView {
             .map(str::to_owned)
             .collect();
         for line in card["messages"].as_array().into_iter().flatten() {
-            urls.extend(
-                line["parts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|part| part["u"].as_str())
-                    .chain(
-                        line["badges"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|badge| badge["url"].as_str()),
-                    )
-                    .chain(line["gif"].as_str())
-                    .chain(line["picture"].as_str())
-                    .map(str::to_owned),
-            );
+            for_each_line_url(line, |url| urls.push(url.to_owned()));
         }
         urls.retain(|url| !url.is_empty());
         urls
@@ -2380,31 +2377,76 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
             };
             let url = part["u"].as_str().unwrap_or_default();
             let file = images.get(url);
+            let mods = super::picture::Mods::from_json(&part["mods"]);
+            let overlays: Vec<PathBuf> = part["over"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|over| over["u"].as_str().and_then(|u| images.get(u).cloned()))
+                .collect();
+            let bits = part["bits"].as_u64();
+            let cheer_color = part["color"].as_str().map(|hex| color(hex, tint)).unwrap_or(tint);
             emotes += 1;
-            body =
-                body.child(match file {
-                    Some(file) => {
-                        let tip_file = file.clone();
-                        let tip_name = emote.to_owned();
-                        let tip_platform = line["platform"].as_str().unwrap_or_default().to_owned();
-                        let tip_url = url.to_owned();
-                        let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
-                        let fallback_name = emote.to_owned();
-                        div()
-                            .id(("emote-tip", emote_uid))
-                            .aria_label(emote.to_owned())
-                            .flex_shrink_0()
-                            .child(super::picture::picture(file.clone(), px(size)).fallback(move || {
-                                div().text_color(muted).child(fallback_name.clone()).into_any_element()
-                            }))
-                            .tooltip(move |_, cx| {
-                                PictureTip::emote(tip_file.clone(), tip_name.clone(), &tip_platform, &tip_url, cx)
-                            })
-                            .test_support()
-                            .into_any_element()
+            body = body.child(match file {
+                Some(file) => {
+                    let tip_file = file.clone();
+                    let tip_name = emote.to_owned();
+                    let tip_platform = line["platform"].as_str().unwrap_or_default().to_owned();
+                    let tip_url = url.to_owned();
+                    let emote_uid = at.wrapping_mul(128).wrapping_add(emotes);
+                    let fallback_name = emote.to_owned();
+                    let base = super::picture::picture(file.clone(), px(size))
+                        .mods(mods)
+                        .fallback(move || div().text_color(muted).child(fallback_name.clone()).into_any_element());
+                    let visual: AnyElement = if overlays.is_empty() {
+                        base.into_any_element()
+                    } else {
+                        let over_mods = mods.without_wide();
+                        let mut stack = div().relative().flex().items_center().justify_center().child(base);
+                        for over_file in overlays {
+                            stack = stack.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(super::picture::picture(over_file, px(size)).mods(over_mods)),
+                            );
+                        }
+                        stack.into_any_element()
+                    };
+                    let mut wrap = div()
+                        .id(("emote-tip", emote_uid))
+                        .aria_label(emote.to_owned())
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .flex_shrink_0()
+                        .child(visual)
+                        .tooltip(move |_, cx| {
+                            PictureTip::emote(tip_file.clone(), tip_name.clone(), &tip_platform, &tip_url, cx)
+                        })
+                        .test_support();
+                    if let Some(bits) = bits {
+                        wrap = wrap.child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cheer_color)
+                                .child(bits.to_string()),
+                        );
                     }
+                    wrap.into_any_element()
+                }
+                None => match bits {
+                    Some(_) => div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(cheer_color)
+                        .child(emote.to_owned())
+                        .into_any_element(),
                     None => div().text_color(muted).child(emote.to_owned()).into_any_element(),
-                });
+                },
+            });
         }
     }
     if let Some(file) = line["gif"].as_str().and_then(|url| images.get(url)) {
@@ -2517,7 +2559,22 @@ impl ChatView {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|part| part["t"].as_str().or_else(|| part["e"].as_str()).unwrap_or_default())
+            .map(|part| {
+                let mut piece = part["t"]
+                    .as_str()
+                    .or_else(|| part["e"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                for over in part["over"].as_array().into_iter().flatten() {
+                    if let Some(name) = over["e"].as_str() {
+                        if !piece.is_empty() {
+                            piece.push(' ');
+                        }
+                        piece.push_str(name);
+                    }
+                }
+                piece
+            })
             .collect::<String>();
         let (user_id, who) = (
             line["userId"].as_str().unwrap_or_default().to_owned(),
@@ -4241,7 +4298,10 @@ mod tests {
     #[test]
     fn line_url_collection_extracts_parts_badges_and_media() {
         let line = json!({
-            "parts": [{"t": "hi "}, {"e": "Kappa", "u": "https://e/kappa.png"}],
+            "parts": [
+                {"t": "hi "},
+                {"e": "Kappa", "u": "https://e/kappa.png", "over": [{"e": "PETPET", "u": "https://e/pet.webp"}]}
+            ],
             "badges": [{"url": "https://b/mod.png"}, {"url": ""}],
             "picture": "https://p/pic.png",
             "gif": "",
@@ -4251,7 +4311,13 @@ mod tests {
         for_each_line_url(&line, |url| urls.push(url.to_owned()));
         assert_eq!(
             urls,
-            vec!["https://e/kappa.png", "https://b/mod.png", "https://p/pic.png", "coins"]
+            vec![
+                "https://e/kappa.png",
+                "https://e/pet.webp",
+                "https://b/mod.png",
+                "https://p/pic.png",
+                "coins"
+            ]
         );
     }
 
@@ -4828,6 +4894,65 @@ mod tests {
                 assert!(all_mode.origin.y >= all_list.bottom() - px(1.));
             })
             .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn modified_overlaid_and_cheermote_parts_render_with_expected_layout(cx: &mut TestAppContext) {
+            let dir = std::env::temp_dir().join(format!("streamerz-emote-mod-ui-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let png = dir.join("sq.png");
+            let img_buf = image::RgbaImage::from_pixel(28, 28, image::Rgba([0x40, 0xc0, 0x80, 0xff]));
+            img_buf.save(&png).unwrap();
+            let png_str = png.to_string_lossy().into_owned();
+            let (window, chat) = new_chat(cx);
+            let model = base_chat(
+                vec![json!({
+                    "seq": 1,
+                    "platform": "twitch",
+                    "user": "Ana",
+                    "color": "#a855f7",
+                    "parts": [
+                        {"e": "Plain", "u": "https://e/plain"},
+                        {"t": " "},
+                        {"e": "Wide", "u": "https://e/wide", "mods": ["wide"]},
+                        {"t": " "},
+                        {"e": "Flipped", "u": "https://e/flip", "mods": ["flipX"], "over": [{"e": "Hat", "u": "https://e/hat"}]},
+                        {"t": " "},
+                        {"e": "Cheer100", "u": "https://e/cheer", "bits": 100, "color": "#9c3ee8"}
+                    ]
+                })],
+                true,
+                1,
+            );
+            let files = json!({"files": {
+                "https://e/plain": png_str,
+                "https://e/wide": png_str,
+                "https://e/flip": png_str,
+                "https://e/hat": png_str,
+                "https://e/cheer": png_str,
+            }});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(model, window, cx);
+                    view.apply("images", files, window, cx);
+                });
+                window.render_frame(cx);
+                let plain_w = window.find(("emote-tip", 129usize)).bounds().size.width;
+                let wide_w = window.find(("emote-tip", 130usize)).bounds().size.width;
+                let flip_w = window.find(("emote-tip", 131usize)).bounds().size.width;
+                let cheer_w = window.find(("emote-tip", 132usize)).bounds().size.width;
+                assert!(
+                    wide_w >= plain_w * 1.8,
+                    "wide emote ({wide_w:?}) should be ~2x normal ({plain_w:?})"
+                );
+                assert!(flip_w >= plain_w * 0.9, "overlaid flipped emote should render");
+                assert!(
+                    cheer_w > plain_w,
+                    "cheermote ({cheer_w:?}) should include bits label beside picture ({plain_w:?})"
+                );
+            })
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
