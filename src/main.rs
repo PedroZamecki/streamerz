@@ -99,35 +99,47 @@ pub fn trim_memory() {
 #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
 pub fn trim_memory() {}
 
-/// Asks the kernel to reclaim this program's read-only mapped code and data while it idles hidden: they
-/// are file backed and come back from the page cache when touched, so only the resident size drops.
-/// Writable mappings are left alone (their pages may hold changes).
+/// Asks the kernel to reclaim the read-only mapped code and data while Streamerz idles hidden: its own
+/// and its libraries' (OpenSSL alone is about 5 MB). They are file backed and come back from the page
+/// cache when touched, so only the resident size drops; the kernel leaves the pages another program also
+/// uses. Writable mappings are left alone (their pages may hold changes).
 #[cfg(target_os = "linux")]
 pub fn release_code_pages() {
     const MADV_PAGEOUT: libc::c_int = 21;
-    let Ok(exe) = std::env::current_exe() else { return };
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return;
     };
-    let exe = exe.to_string_lossy();
-    for line in maps.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if perms.contains('w') || !line.trim_end().trim_end_matches(" (deleted)").ends_with(&*exe) {
-            continue;
-        }
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16)) else {
-            continue;
-        };
+    for (start, end) in idle_ranges(&maps) {
+        // SAFETY: a range the kernel listed as mapped; the advice only changes how its read-only file
+        // pages are cached, never their contents. Random first: a page needed again later comes back
+        // alone instead of with its neighbours (about 46 KB a page instead of 150 KB measured).
         unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_RANDOM);
             libc::madvise(start as *mut libc::c_void, end - start, MADV_PAGEOUT);
         }
     }
+}
+
+/// The read-only file mappings in `/proc/self/maps` (code, constants): what `release_code_pages` gives
+/// back. Anonymous and shared memory, the stack and the kernel's own pages ([vdso]) are never listed.
+#[cfg(any(target_os = "linux", test))]
+fn idle_ranges(maps: &str) -> Vec<(usize, usize)> {
+    maps.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (range, perms) = (parts.next()?, parts.next()?);
+            let path = parts.nth(3)?;
+            // Shared mappings ('s', such as an X server's image memory) would go to swap: left alone.
+            if perms.contains('w') || !perms.ends_with('p') || !path.starts_with('/') {
+                return None;
+            }
+            let (start, end) = range.split_once('-')?;
+            Some((
+                usize::from_str_radix(start, 16).ok()?,
+                usize::from_str_radix(end, 16).ok()?,
+            ))
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1706,6 +1718,28 @@ mod tests {
         assert_eq!(
             super::extension_folder_for(source, None, cache),
             Path::new("/settings/tiktok-extension")
+        );
+    }
+
+    #[test]
+    fn hidden_streamerz_gives_back_read_only_file_pages_only() {
+        let maps = "\
+55d0a0000000-55d0a0100000 r--p 00000000 00:1f 123 /opt/Streamerz
+55d0a0100000-55d0a0200000 r-xp 00100000 00:1f 123 /opt/Streamerz
+55d0a0200000-55d0a0210000 rw-p 00200000 00:1f 123 /opt/Streamerz
+55d0a1000000-55d0a2000000 rw-p 00000000 00:00 0 [heap]
+7f0000000000-7f0000100000 r-xp 00000000 00:1f 456 /usr/lib/libcrypto.so.3
+7f0000100000-7f0000200000 rw-p 00000000 00:00 0
+7f0000200000-7f0000201000 r--s 00000000 00:05 789 /SYSV00000000 (deleted)
+7ffd00000000-7ffd00002000 r-xp 00000000 00:00 0 [vdso]
+";
+        assert_eq!(
+            super::idle_ranges(maps),
+            vec![
+                (0x55d0a0000000, 0x55d0a0100000),
+                (0x55d0a0100000, 0x55d0a0200000),
+                (0x7f0000000000, 0x7f0000100000),
+            ]
         );
     }
 
