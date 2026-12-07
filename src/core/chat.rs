@@ -816,7 +816,7 @@ fn texts() -> Value {
         "reply": tr("chat.act_reply"), "copy": tr("chat.act_copy"), "pin": tr("chat.act_pin"), "unpin": tr("chat.act_unpin"),
         "delete": tr("chat.act_delete_message"), "timeout": tr("chat.act_timeout"), "ban": tr("chat.act_ban"),
         "userInfo": tr("chat.user_info"), "newMessages": tr("chat.new_message"), "newMany": tr("chat.new_messages"),
-        "dontReply": tr("chat.dont_reply_tooltip"), "live": tr("chat.live_below"),
+        "dontReply": tr("chat.dont_reply_tooltip"), "live": tr("chat.live_below"), "paused": tr("chat.paused_new"),
         "timeouts": [[60, tr("chat.timeout_1m")], [600, tr("chat.timeout_10m")], [3600, tr("chat.timeout_1h")], [86_400, tr("chat.timeout_1d")], [604_800, tr("chat.timeout_1w")]],
         "pins": [[30, tr("chat.pin_30s")], [60, tr("chat.pin_1m")], [120, tr("chat.pin_2m")], [300, tr("chat.pin_5m")], [600, tr("chat.pin_10m")], [1800, tr("chat.pin_30m")], [0, tr("chat.pin_stream_ends")]],
         "emoteTip": tr("chat.emote_btn_tooltip"), "emoteSearch": tr("chat.search_emotes"), "emotes": tr("emotes.emoji"),
@@ -869,14 +869,26 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         | u64::from(config.window.chat_youtube_tag) << 2
         | (emote_rev << 16);
     let (generation, mut reset, mut lines) = engine.chat_sync(client_gen, asked.unwrap_or(0).max(cleared));
+    // The lines the view holds that were trimmed off for the limits since its last read: it drops just
+    // those (a busy chat trims at every read; filling the view again each time cost the whole log).
+    let upto = asked.unwrap_or(0);
+    let (trimmed, gone) = engine.chat_trimmed(request.get("trimmed").and_then(Value::as_u64));
+    let gone: Option<Vec<u64>> = gone.map(|gone| {
+        gone.into_iter()
+            .filter(|(seq, platform)| {
+                *seq <= upto && *seq > cleared && platform.is_none_or(|platform| !hidden_ids.contains(&platform))
+            })
+            .map(|(seq, _)| seq)
+            .collect()
+    });
     if !reset && asked.is_some() {
         let have = request.get("have").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let upto = asked.unwrap_or(0);
         let held = engine
             .chat_count(upto, &hidden_ids)
             .saturating_sub(engine.chat_count(cleared, &hidden_ids));
-        // A line left the log without a reset, or a platform came back: fill the view again.
-        reset = have != held || request.get("look").and_then(Value::as_u64) != Some(look);
+        // A line left the log other than by a trim, or a platform came back: fill the view again.
+        reset = have.saturating_sub(gone.as_ref().map_or(0, Vec::len)) != held
+            || request.get("look").and_then(Value::as_u64) != Some(look);
     }
     if asked.is_none() {
         reset = true;
@@ -994,6 +1006,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .collect();
     Ok(json!({"domain": "chat", "chat": {
         "gen": generation, "reset": reset, "look": look, "seq": last.max(asked.unwrap_or(0)), "lines": models,
+        "trimmed": trimmed, "gone": if reset { Vec::new() } else { gone.unwrap_or_default() },
         "platforms": list, "connected": connected, "history": config.window.chat.save_history && !crate::memory_saver(),
         "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
@@ -2110,6 +2123,53 @@ mod tests {
         assert_eq!(shown_name(&line("youtube", "Ana", ""), true), "@Ana");
         assert_eq!(shown_name(&line("twitch", "Ana", ""), true), "Ana");
         assert_eq!(flat("a\u{7}b\nc\td"), "a b c d");
+    }
+
+    // With the history full, every line trimmed off for the limits made the next read fill the view again:
+    // a busy chat sent and drew the whole log at every read.
+    #[test]
+    fn a_chat_trimmed_for_its_limits_sends_only_the_lines_that_went() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine.change(|config| {
+                config.window.chat.save_history = true;
+                config.window.chat.per_platform = 3;
+            });
+            for n in 0..3 {
+                engine
+                    .inject_chat("twitch", "ana", "ana", "viewer", &format!("line {n}"), &json!({}))
+                    .unwrap();
+            }
+            let first = read(&engine, &json!({})).unwrap();
+            let page = &first["chat"];
+            let lines = page["lines"].as_array().unwrap();
+            let oldest = lines.iter().find(|line| line["user"] == "ana").unwrap()["seq"].clone();
+            let ask = json!({"gen": page["gen"], "seq": page["seq"], "have": lines.len(), "look": page["look"],
+                "trimmed": page["trimmed"]});
+            engine
+                .inject_chat("twitch", "ana", "ana", "viewer", "line 3", &json!({}))
+                .unwrap();
+            engine
+                .inject_chat("kick", "bo", "bo", "viewer", "hi", &json!({}))
+                .unwrap();
+            let next = read(&engine, &ask).unwrap();
+            assert_eq!(next["chat"]["reset"], false);
+            assert_eq!(next["chat"]["gone"], json!([oldest]));
+            assert_eq!(next["chat"]["lines"].as_array().unwrap().len(), 2);
+            // A view that doesn't say what it saw is filled again, as before.
+            let mut blind = ask.clone();
+            blind.as_object_mut().unwrap().remove("trimmed");
+            assert_eq!(read(&engine, &blind).unwrap()["chat"]["reset"], true);
+            // One that missed more trims than are remembered too.
+            for n in 0..crate::engine::chatlog::TRIMMED_FOR_TESTS + 5 {
+                engine
+                    .inject_chat("twitch", "ana", "ana", "viewer", &format!("more {n}"), &json!({}))
+                    .unwrap();
+            }
+            assert_eq!(read(&engine, &ask).unwrap()["chat"]["reset"], true);
+        });
     }
 
     #[test]

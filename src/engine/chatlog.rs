@@ -465,7 +465,18 @@ pub struct Log {
     twitch_pin_asked: Option<std::time::Instant>,
     /// A 5-second follow-up poll for an active Twitch pin is already scheduled.
     twitch_pin_polling: bool,
+    /// The last lines trimmed off for the limits (seq, platform index or none), and how many ever were: a
+    /// view in step drops just those instead of reading the whole log again.
+    trimmed: VecDeque<(u64, Option<u8>)>,
+    trimmed_total: u64,
 }
+
+/// A line trimmed off for the limits: its seq and platform.
+pub type Trimmed = (u64, Option<&'static str>);
+/// Trimmed lines remembered for the views (one that missed more reads the whole log again).
+const TRIMMED: usize = 2048;
+#[cfg(test)]
+pub const TRIMMED_FOR_TESTS: usize = TRIMMED;
 
 /// A poll or a prediction at the top of a chat: what is asked, and how the choices stand.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -663,6 +674,15 @@ impl Log {
         }
         let gone = limits.excess(self.lines.iter().map(|l| index(&l.platform)));
         let n = gone.len();
+        for &at in &gone {
+            let line = &self.lines[at];
+            let noted = (line.seq, index(&line.platform).map(|p| p as u8));
+            if self.trimmed.len() >= TRIMMED {
+                self.trimmed.pop_front();
+            }
+            self.trimmed.push_back(noted);
+            self.trimmed_total += 1;
+        }
         if n == 1 && gone[0] == 0 {
             self.lines.pop_front();
         } else if n > 0 {
@@ -1158,6 +1178,25 @@ impl Engine {
                 st.chat_log.lines.iter().filter(|l| l.seq > seq).cloned().collect(),
             )
         }
+    }
+
+    /// How many lines were ever trimmed off for the limits, and the ones trimmed since a view counted
+    /// `since`: None when more went than are remembered, or the view didn't count.
+    pub fn chat_trimmed(&self, since: Option<u64>) -> (u64, Option<Vec<Trimmed>>) {
+        let st = self.st.borrow();
+        let log = &st.chat_log;
+        let total = log.trimmed_total;
+        let gone = since.filter(|since| *since <= total).and_then(|since| {
+            let missed = (total - since) as usize;
+            (missed <= log.trimmed.len()).then(|| {
+                log.trimmed
+                    .iter()
+                    .skip(log.trimmed.len() - missed)
+                    .map(|(seq, platform)| (*seq, platform.map(|p| PLATFORMS[p as usize])))
+                    .collect()
+            })
+        });
+        (total, gone)
     }
 
     /// How many lines up to `seq` are in the log, leaving out those of the `hidden` platforms: what a
@@ -2039,7 +2078,7 @@ impl Engine {
                         tokio::task::spawn_local(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             e2.st.borrow_mut().chat_log.twitch_pin_polling = false;
-                            if pin_poll_due(e2.twitch_connected(), crate::host::viewers_visible()) {
+                            if pin_poll_due(e2.twitch_connected(), crate::host::chat_visible()) {
                                 e2.twitch_check_pin();
                             }
                         });

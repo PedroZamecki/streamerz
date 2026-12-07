@@ -145,6 +145,10 @@ struct Pane {
     seqs: Vec<u64>,
     at: Vec<usize>,
     input: Entity<InputState>,
+    /// The mouse is over it while it follows the newest line: it holds still, new lines wait below.
+    paused: bool,
+    /// Lines that came while it was paused.
+    held: usize,
 }
 
 /// Draft held across a `"send"` round trip so a validation error restores what the user typed.
@@ -162,6 +166,8 @@ pub struct ChatView {
     asking: Option<usize>,
     generation: u64,
     seq: u64,
+    /// How many lines the core had trimmed off for its limits at the last read: it says which went since.
+    trimmed: u64,
     model: Value,
     /// The box of "Message all".
     all_input: Entity<InputState>,
@@ -225,6 +231,8 @@ impl ChatView {
                 seqs: Vec::new(),
                 at: Vec::new(),
                 input,
+                paused: false,
+                held: 0,
             });
         }
         let all_input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -241,6 +249,7 @@ impl ChatView {
             asking: None,
             generation: 0,
             seq: 0,
+            trimmed: 0,
             model: Value::Null,
             all_input,
             reply: None,
@@ -281,7 +290,7 @@ impl ChatView {
         self.reading = true;
         send(
             json!({"request": "StreamerzCoreView", "domain": "chat", "gen": self.generation, "seq": self.seq,
-            "have": self.lines.len(), "look": self.model["chat"]["look"], "id": "chat:read"}),
+            "have": self.lines.len(), "look": self.model["chat"]["look"], "trimmed": self.trimmed, "id": "chat:read"}),
         );
     }
 
@@ -374,6 +383,14 @@ impl ChatView {
                 }
             }
         }
+        // The lines the core trimmed off for its limits since the last read go here too.
+        let before = self.lines.len();
+        if let Some(gone) = chat["gone"].as_array().filter(|gone| !gone.is_empty()) {
+            let gone: HashSet<u64> = gone.iter().filter_map(Value::as_u64).collect();
+            self.lines
+                .retain(|line| !line["seq"].as_u64().is_some_and(|seq| gone.contains(&seq)));
+        }
+        let trimmed = self.lines.len() != before;
         self.lines.extend(fresh);
         if !self.born.is_empty() && !self.fading {
             self.fade_on(fade, cx);
@@ -382,9 +399,10 @@ impl ChatView {
         if over > 0 {
             self.lines.drain(..over);
         }
-        if replaced || !fresh_empty || over > 0 {
+        if replaced || !fresh_empty || over > 0 || trimmed {
             self.sync_panes(replaced, cx);
         }
+        self.trimmed = chat["trimmed"].as_u64().unwrap_or(0);
         self.generation = chat["gen"].as_u64().unwrap_or(0);
         self.seq = chat["seq"].as_u64().unwrap_or(0);
         self.model = value;
@@ -462,12 +480,20 @@ impl ChatView {
     fn sync_panes(&mut self, replaced: bool, cx: &mut Context<Self>) {
         let lines = &self.lines;
         for pane in &mut self.panes {
-            let (at, seqs): (Vec<usize>, Vec<u64>) = lines
+            let (mut at, mut seqs): (Vec<usize>, Vec<u64>) = lines
                 .iter()
                 .enumerate()
                 .filter(|(_, line)| pane.platform.is_none_or(|platform| line["platform"] == platform))
                 .map(|(at, line)| (at, line["seq"].as_u64().unwrap_or(0)))
                 .unzip();
+            // Paused: the lines newer than the ones shown wait (lines are in the order they came).
+            pane.held = 0;
+            if let Some(last) = pane.paused.then(|| pane.seqs.last().copied()).flatten() {
+                let shown = seqs.partition_point(|seq| *seq <= last);
+                pane.held = seqs.len() - shown;
+                seqs.truncate(shown);
+                at.truncate(shown);
+            }
             let old = std::mem::replace(&mut pane.seqs, seqs);
             pane.at = at;
             let seqs = &pane.seqs;
@@ -482,6 +508,11 @@ impl ChatView {
                 .take_while(|seq| seqs.first().is_none_or(|first| *seq < first))
                 .count();
             let rest = &old[dropped..];
+            // Every line shown went (a clear, or more new lines than are kept): start over at the newest.
+            if rest.is_empty() && !old.is_empty() {
+                pane.scroller.update(cx, |scroller, cx| scroller.reset(seqs.len(), cx));
+                continue;
+            }
             if seqs.len() >= rest.len() && seqs[..rest.len()] == *rest {
                 if dropped > 0 {
                     pane.scroller
@@ -505,6 +536,23 @@ impl ChatView {
             if replaced {
                 pane.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             }
+        }
+    }
+
+    /// The mouse came over a pane or left it: one following the newest line holds still while it's
+    /// there, so a line can be read and clicked in a busy chat, and catches up when it leaves.
+    fn hover_pane(&mut self, pane: usize, hovered: bool, cx: &mut Context<Self>) {
+        let Some(shown) = self.panes.get_mut(pane) else { return };
+        if hovered {
+            shown.paused = shown.scroller.read(cx).is_following_tail();
+            return;
+        }
+        if std::mem::take(&mut shown.paused) {
+            let held = std::mem::take(&mut shown.held);
+            if held > 0 {
+                self.sync_panes(false, cx);
+            }
+            cx.notify();
         }
     }
 
@@ -3050,6 +3098,33 @@ impl ChatView {
             if banner_clearance > 0. {
                 scroller_el = scroller_el.with_list_style(StyleRefinement::default().pt(px(banner_clearance)));
             }
+            let held = self.panes[pane].held;
+            let paused = (self.panes[pane].paused && held > 0).then(|| {
+                div()
+                    .absolute()
+                    .bottom(px(SPACE_SM))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-paused-{pane}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .px(px(SPACE_MD))
+                            .py(px(SPACE_XS))
+                            .rounded_full()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_size(px(FONT_CAPTION))
+                            .line_height(px(LINE_CAPTION))
+                            .child(Icon::empty().path("icons/pause.svg").size_3())
+                            .child(text("paused").replace("{count}", &held.to_string())),
+                    )
+            });
             framed(div())
                 .id(SharedString::from(format!("chat-list-{pane}")))
                 .test_support()
@@ -3057,7 +3132,9 @@ impl ChatView {
                 .overflow_hidden()
                 .flex_1()
                 .min_h_0()
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| view.hover_pane(pane, *hovered, cx)))
                 .child(scroller_el)
+                .when_some(paused, |el, paused| el.child(paused))
                 .when_some(overlay, |el, overlay| el.child(overlay))
                 .into_any_element()
         };
@@ -3798,6 +3875,52 @@ mod tests {
             });
             let chat = slot.borrow().clone().expect("chat created");
             (window, chat)
+        }
+
+        // A busy chat moved under the mouse: a line couldn't be read or clicked before the next pushed it.
+        #[gpui_kit::test]
+        fn a_pane_holds_still_under_the_mouse_and_catches_up_when_it_leaves(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(base_chat((1..=3).map(line).collect(), true, 3), window, cx);
+                    view.hover_pane(0, true, cx);
+                    assert!(view.panes[0].paused, "it followed the newest line");
+                    view.update_model(base_chat((4..=5).map(line).collect(), false, 5), window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3]);
+                    assert_eq!(view.panes[0].held, 2);
+                    // The other panes go on.
+                    assert!(view.panes[1..]
+                        .iter()
+                        .all(|pane| pane.platform != Some("twitch") || pane.seqs.len() == 5));
+                    view.hover_pane(0, false, cx);
+                    assert!(!view.panes[0].paused);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3, 4, 5]);
+                    assert_eq!(view.panes[0].held, 0);
+                });
+            })
+            .unwrap();
+        }
+
+        // Scrolled up when the chat was cleared: the pane stayed at the top of the new lines.
+        #[gpui_kit::test]
+        fn a_pane_whose_lines_all_went_starts_over_at_the_newest(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(base_chat((1..=3).map(line).collect(), true, 3), window, cx);
+                    view.panes[0]
+                        .scroller
+                        .update(cx, |scroller, cx| scroller.scroll_to_item(0, cx));
+                    assert!(!view.panes[0].scroller.read(cx).is_following_tail());
+                    view.update_model(base_chat((10..=12).map(line).collect(), true, 12), window, cx);
+                    assert_eq!(view.panes[0].seqs, [10, 11, 12]);
+                    assert!(view.panes[0].scroller.read(cx).is_following_tail());
+                });
+            })
+            .unwrap();
         }
 
         #[gpui_kit::test]
