@@ -2397,14 +2397,18 @@ fn text_of(v: &Value) -> String {
     }
 }
 
-/// The last (largest) thumbnail URL.
+/// The last (largest) thumbnail URL, normalized to https when protocol-relative.
 fn thumb(v: &Value) -> String {
-    v["thumbnails"]
+    let url = v["thumbnails"]
         .as_array()
         .and_then(|t| t.last())
         .and_then(|t| t["url"].as_str())
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_string()
+    }
 }
 
 /// "$5.00", "R$ 10,00", "€2.50", "CA$20.00", "JPY 500": (micros, ISO 4217 code). ponytail: the common
@@ -3913,6 +3917,76 @@ mod tests {
         ];
 
         handle_innertube_actions(&engine, &actions);
+    }
+
+    #[test]
+    fn super_sticker_attaches_large_picture_and_normalizes_url() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let actions = vec![
+                json!({
+                    "addChatItemAction": {
+                        "item": {
+                            "liveChatPaidStickerRenderer": {
+                                "id": "ChwKGkNPam12d012LUVnREZZekN3Z1FkX19R",
+                                "timestampUsec": "1733500000000000",
+                                "authorName": { "simpleText": "StickerFan" },
+                                "authorExternalChannelId": "UCstickerfan1234567890",
+                                "purchaseAmountText": { "simpleText": "$5.00" },
+                                "backgroundColor": 4280191205u64,
+                                "sticker": {
+                                    "thumbnails": [
+                                        { "url": "//lh3.googleusercontent.com/sticker-small=s72-rwa", "width": 72, "height": 72 },
+                                        { "url": "//lh3.googleusercontent.com/sticker-large=s144-rwa", "width": 144, "height": 144 }
+                                    ],
+                                    "accessibility": {
+                                        "accessibilityData": { "label": "Dancing pear" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "addChatItemAction": {
+                        "item": {
+                            "liveChatPaidStickerRenderer": {
+                                "id": "ChwKGkNPam12d012LUVnREZZekN3Z1FkX222",
+                                "timestampUsec": "1733500001000000",
+                                "authorName": { "simpleText": "HttpsFan" },
+                                "authorExternalChannelId": "UChttpsfan123456789012",
+                                "purchaseAmountText": { "simpleText": "$10.00" },
+                                "sticker": {
+                                    "thumbnails": [
+                                        { "url": "https://lh3.googleusercontent.com/sticker-https=s144-rwa", "width": 144, "height": 144 }
+                                    ],
+                                    "accessibility": {
+                                        "accessibilityData": { "label": "Golden cup" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+            ];
+            handle_innertube_actions(&engine, &actions);
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].platform, "youtube");
+            assert_eq!(lines[0].user, "StickerFan");
+            assert_eq!(
+                lines[0].picture,
+                "https://lh3.googleusercontent.com/sticker-large=s144-rwa"
+            );
+            assert!(lines[0].huge);
+            assert!(lines[0].event.contains("$5.00"), "{}", lines[0].event);
+            assert_eq!(
+                lines[1].picture,
+                "https://lh3.googleusercontent.com/sticker-https=s144-rwa"
+            );
+            assert!(lines[1].huge);
+        });
     }
 
     #[test]

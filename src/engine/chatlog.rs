@@ -280,7 +280,11 @@ fn event_of(kind: u32, a: &Obj) -> Option<Ev> {
             "chat.ev.superchat",
             Some("message"),
         ),
-        4007 => ev("youtube", "sticker", YOUTUBE, "chat.ev.supersticker", None),
+        4007 => Ev {
+            picture: Some("stickerImageUrl"),
+            huge: true,
+            ..ev("youtube", "sticker", YOUTUBE, "chat.ev.supersticker", None)
+        },
         4008 => ev("youtube", "star", MEMBERS, "chat.ev.member", None),
         4009 => ev("youtube", "star", MEMBERS, "chat.ev.milestone", Some("message")),
         4014 => ev("youtube", "gift", MEMBERS, "chat.ev.member_gift", None),
@@ -3176,6 +3180,18 @@ mod tests {
         assert_eq!(reward.text, "drink!");
         let ev = event_of(112, &a(serde_json::json!({"rawInput": "", "rewardImage": "i"}))).unwrap();
         assert_eq!((ev.picture, ev.color), (Some("rewardImage"), Some("rewardColor")));
+        let sticker = event_line(
+            4007,
+            &a(serde_json::json!({
+                "user": "Mia",
+                "amount": "$5.00",
+                "stickerImageUrl": "https://lh3.googleusercontent.com/sticker=s144-rwa"
+            })),
+        )
+        .unwrap();
+        assert_eq!(sticker.picture, "https://lh3.googleusercontent.com/sticker=s144-rwa");
+        assert!(sticker.huge);
+        assert!(sticker.event.contains("$5.00"));
     }
 
     #[test]

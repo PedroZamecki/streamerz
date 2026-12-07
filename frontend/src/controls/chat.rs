@@ -1124,6 +1124,7 @@ impl ChatView {
                             .filter_map(|badge| badge["url"].as_str()),
                     )
                     .chain(line["gif"].as_str())
+                    .chain(line["picture"].as_str())
                     .map(str::to_owned),
             );
         }

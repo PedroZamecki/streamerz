@@ -3122,4 +3122,37 @@ mod tests {
             assert_eq!(rebuilt, text);
         }
     }
+
+    #[test]
+    fn super_sticker_line_model_includes_large_picture() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let mut args = crate::model::Obj::new();
+            args.insert("user".into(), "StickerFan".into());
+            args.insert("userId".into(), "UCsticker123".into());
+            args.insert("amount".into(), "$5.00".into());
+            args.insert(
+                "stickerImageUrl".into(),
+                "https://lh3.googleusercontent.com/sticker=s144-rwa".into(),
+            );
+            engine.fire(
+                crate::youtube::T_YT_SUPER_STICKER,
+                "YouTubeSuperSticker",
+                "YouTube",
+                "youtube",
+                &args,
+                |_| true,
+            );
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let lines = page["chat"]["lines"].as_array().unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(
+                lines[0]["picture"],
+                "https://lh3.googleusercontent.com/sticker=s144-rwa"
+            );
+            assert_eq!(lines[0]["huge"], true);
+            assert_eq!(lines[0]["icon"], "sticker");
+        });
+    }
 }
