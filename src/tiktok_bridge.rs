@@ -228,7 +228,7 @@ pub fn set_up(c: &crate::Config) -> bool {
     !c.tiktok.bridge_token.is_empty()
 }
 
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     (0..4).map(|_| format!("{:016x}", crate::math::secure_u64())).collect()
 }
 
@@ -534,7 +534,7 @@ fn build() -> String {
 }
 
 /// Only the owner can read them: config.json holds the token. Written atomically via a temp file.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     let private = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
     #[cfg(not(unix))]
@@ -1270,7 +1270,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
     });
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

@@ -564,6 +564,47 @@ test("chat: cancels fade timers on trim and isolates cross-platform moderation",
   assert.equal(h.timers.size, 4);
 });
 
+test("chat: bounds TikTok likers, coalesces updates and emits one line per finished combo", () => {
+  const h = harness({
+    ids: ["chat", "likers"],
+    settings: { showLikes: true, likeRows: 2, likeColumns: 5, likeSeconds: 2, likeSummary: true, newest: "At the top" },
+  });
+  const draw = h.streamerz.line;
+  h.streamerz.line = (line, options) => {
+    const el = draw(line, options);
+    el.dataset.cost = line.cost;
+    return el;
+  };
+  vm.runInContext(readExample("chat/files/index.html").script, h.ctx);
+  const like = (id, count) => h.emitEvent("TikTok.Like", {
+    user: "Liker " + id, userId: String(id), likeCount: count,
+  });
+  for (let i = 0; i < 12; ++i) like(i, 1000);
+  like(11, 17);
+  assert.equal(h.rafs.size, 1);
+  const frame = h.rafs.values().next().value;
+  frame();
+  const lane = h.byId.likers;
+  assert.equal(lane.children.length, 10);
+  assert.equal(lane.firstChild.dataset.user, "tiktok:2");
+  assert.equal(lane.lastElementChild.dataset.cost, 1017);
+  assert.equal(h.timers.size, 1);
+  assert.equal(h.byId.chat.children.length, 0);
+  assert.equal(h.document.documentElement.style.getPropertyValue("--likes-height"), "4.25em");
+  assert.match(h.document.body.className, /\btop\b/);
+  h.advance(2000);
+  h.runDueTimers();
+  assert.equal(lane.hidden, true);
+  assert.equal(h.byId.chat.children.length, 10);
+  assert.equal(h.byId.chat.lastElementChild.dataset.cost, 1017);
+  assert.equal(h.timers.size, 0);
+  like(30, 100);
+  h.emitSettings({ showLikes: false });
+  assert.equal(h.rafs.size, 0);
+  assert.equal(h.timers.size, 0);
+  assert.equal(lane.children.length, 0);
+});
+
 test("danmaku and emote-wall: handle zero-width sources, fallback cleanup, and moderation", () => {
   const dan = readExample("danmaku/files/index.html");
   const h = harness({ ids: ["sky"], settings: { platforms: ["twitch"], speed: 5, most: 10 } });

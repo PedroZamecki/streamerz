@@ -252,6 +252,10 @@ def check_template(call, scratch):
     restored = call('get', what='action', name=action_name)['item']
     assert restored['group'] == group, restored
     assert call('template_inspect', path=str(path))['template']['installed']['state'] == 'same'
+    copied = call('template_import', path=str(path), keepBoth=True)
+    assert copied['group'] == group + ' 2' and copied['unsupported'] == [], copied
+    assert call('template_inspect', path=str(path))['template']['installed']['group'] == group
+    call('manage_action_group', operation='delete', group=copied['group'])
     call('delete', what='action', id=restored['id'])
     call('manage_action_group', operation='delete', group=group)
 

@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 struct ChoiceItem {
     index: usize,
     label: String,
+    brand: Option<String>,
 }
 
 impl SelectItem for ChoiceItem {
@@ -29,6 +30,23 @@ impl SelectItem for ChoiceItem {
 
     fn title(&self) -> SharedString {
         self.label.clone().into()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        let brand = self.brand.as_deref()?;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .child(img(format!("brands/{brand}.svg")).size_4().flex_shrink_0())
+                .child(self.title())
+                .into_any_element(),
+        )
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.display_title().unwrap_or_else(|| self.title().into_any_element())
     }
 
     fn value(&self) -> &Self::Value {
@@ -40,7 +58,7 @@ enum Field {
     Text(Entity<InputState>),
     Multi(Entity<TextareaState>),
     Bool(bool),
-    Pick(Entity<SelectState<Vec<String>>>),
+    Pick(Entity<SelectState<Vec<ChoiceItem>>>),
     /// A field that names something else: its ids and names come from the core. With an input it
     /// also takes typed text; without one it takes only an id of the list (or none).
     Choice {
@@ -294,6 +312,7 @@ impl Form {
                             .map(|(index, label)| ChoiceItem {
                                 index,
                                 label: label.clone(),
+                                brand: None,
                             })
                             .collect::<Vec<_>>(),
                     );
@@ -474,7 +493,12 @@ impl Form {
                             .into_iter()
                             .flatten()
                             .filter_map(Value::as_str)
-                            .map(str::to_owned)
+                            .enumerate()
+                            .map(|(index, label)| ChoiceItem {
+                                index,
+                                label: label.to_owned(),
+                                brand: field["widget"]["brands"][index].as_str().map(str::to_owned),
+                            })
                             .collect::<Vec<_>>();
                         let selected = value
                             .as_u64()
@@ -483,7 +507,8 @@ impl Form {
                             .map(IndexPath::new);
                         let state = cx.new(|cx| SelectState::new(options, selected, window, cx));
                         // Another field may show or hide by what is picked here.
-                        subscriptions.push(cx.subscribe(&state, |_, _, _: &SelectEvent<Vec<String>>, cx| cx.notify()));
+                        subscriptions
+                            .push(cx.subscribe(&state, |_, _, _: &SelectEvent<Vec<ChoiceItem>>, cx| cx.notify()));
                         Field::Pick(state)
                     }
                     "multi" | "lines" | "map" | "code" => {
@@ -509,6 +534,7 @@ impl Form {
                                 .map(|(index, label)| ChoiceItem {
                                     index,
                                     label: label.clone(),
+                                    brand: None,
                                 })
                                 .collect::<Vec<_>>(),
                         );
@@ -611,9 +637,8 @@ impl Form {
                         }
                     }))
                 }
-                Field::Pick(select) => {
-                    subscriptions.push(cx.subscribe(select, |_, _, _: &SelectEvent<Vec<String>>, cx| cx.emit(Edited)))
-                }
+                Field::Pick(select) => subscriptions
+                    .push(cx.subscribe(select, |_, _, _: &SelectEvent<Vec<ChoiceItem>>, cx| cx.emit(Edited))),
                 Field::Choice { select, input, .. } => {
                     subscriptions.push(
                         cx.subscribe(select, |_, _, _: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
@@ -1633,6 +1658,7 @@ impl Form {
             Field::Pick(input) => (
                 Select::new(input)
                     .small()
+                    .accessibility_label(label)
                     .h(px(CONTROL_HEIGHT))
                     .when_some(
                         self.model["fields"][index]["placeholder"].as_str().map(str::to_owned),

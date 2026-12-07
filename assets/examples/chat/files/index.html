@@ -7,9 +7,19 @@
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
   body { font-family: var(--font, system-ui), system-ui, sans-serif; color: var(--text, #fff); }
   /* The newest message is at the bottom (or the top); older ones are pushed away and out. */
-  #chat { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column;
+  #chat { position: absolute; left: 0; right: 0; bottom: var(--likes-height, 0px); display: flex; flex-direction: column;
     align-items: flex-start; gap: .35em; padding: .6em; box-sizing: border-box; }
-  .top #chat { bottom: auto; top: 0; flex-direction: column-reverse; }
+  .top #chat { bottom: var(--likes-height, 0px); top: 0; flex-direction: column-reverse; justify-content: flex-end; overflow: hidden; }
+  #likers { position: absolute; left: 0; right: 0; bottom: 0; display: grid;
+    grid-template-columns: repeat(var(--like-columns, 5), minmax(0, 1fr));
+    grid-auto-rows: 1.75em; gap: .25em; padding: .25em .6em; box-sizing: border-box;
+    background: var(--back, #0f0f12b8); }
+  #likers[hidden] { display: none; }
+  #likers .sz-line { display: flex; align-items: center; min-width: 0; padding: 0 .25em;
+    animation: none; border: 0; box-shadow: none; background: none; font-size: .8em; }
+  #likers .sz-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-right: 0; }
+  #likers .sz-cost { margin-left: auto; flex-shrink: 0; }
+  .sz-like-summary .sz-text { display: inline; }
 
   /* streamerz.line() makes the elements; these classes are all its own. */
   .sz-line { max-width: 100%; box-sizing: border-box; line-height: 1.4; overflow-wrap: anywhere;
@@ -54,6 +64,7 @@
 </head>
 <body>
 <div id="chat"></div>
+<div id="likers" hidden></div>
 <script>
 // This overlay reads the chat and what happens in the channels, so its group has the permissions
 // "Read the chat" and "See follows, subscriptions..." (Overlays, Page and permissions).
@@ -65,8 +76,82 @@ let settings = streamerz.settings;
 let ignored = new Set();
 const EVENT_KINDS = new Set(["sub", "resub", "giftsub", "giftbomb", "member", "gift", "raid"]);
 const entries = [];
+const likeLane = document.getElementById("likers");
+const likers = new Map();
+let likeTimer = null;
+let likeFrame = null;
+let subscribedToLikes = false;
+
+function likeLimit(value, fallback, max) {
+  const n = Math.trunc(Number(value));
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, max) : fallback;
+}
+
+function likesEnabled(line) {
+  return settings.showLikes === true &&
+    (!Array.isArray(settings.platforms) || settings.platforms.includes("tiktok")) &&
+    (!line || !ignored.has(String(line.user || "").toLowerCase()));
+}
+
+function updateLikes() {
+  if (likeTimer !== null) clearTimeout(likeTimer);
+  if (likeFrame !== null) cancelAnimationFrame(likeFrame);
+  likeTimer = likeFrame = null;
+  if (!likeLane) return;
+  const columns = likeLimit(settings.likeColumns, 5, 10);
+  const rows = likeLimit(settings.likeRows, 2, 5);
+  const timeout = likeLimit(settings.likeSeconds, 4, 60) * 1000;
+  const now = Date.now();
+  for (const [id, combo] of likers) {
+    if (!likesEnabled(combo.line)) {
+      likers.delete(id);
+    } else if (combo.at + timeout <= now) {
+      likers.delete(id);
+      if (settings.likeSummary === true) add(combo.line, true);
+    }
+  }
+  while (likers.size > columns * rows) likers.delete(likers.keys().next().value);
+  likeLane.hidden = likers.size === 0;
+  const usedRows = likesEnabled() && settings.likeReserveRows !== false ? rows : Math.ceil(likers.size / columns);
+  const root = document.documentElement.style;
+  root.setProperty("--like-columns", columns);
+  root.setProperty("--likes-height", usedRows ? (usedRows * 2 + .25) + "em" : "0px");
+  likeLane.replaceChildren(...Array.from(likers.values(), ({ line }) => streamerz.line({
+    ...line, event: "", icon: "",
+  }, {
+    platform: settings.showPlatform !== false,
+    avatar: settings.likeAvatars !== false,
+    badges: false,
+  })));
+  if (likers.size) likeTimer = setTimeout(updateLikes, likers.values().next().value.at + timeout - now);
+}
+
+function like(event) {
+  if (!event || !likeLane || !likesEnabled(event)) return;
+  const id = event.userId || event.uniqueId;
+  const count = Number(event.likeCount);
+  const line = {
+    platform: "tiktok", user: event.user, userId: id, kind: "like",
+    avatar: /^https:\/\//.test(event.profilePictureUrl || "") ? event.profilePictureUrl : "",
+    event: String(settings.likeSummaryText || "liked the stream"),
+  };
+  if (!id || !Number.isSafeInteger(count) || count < 1) return;
+  const at = Date.now();
+  const previous = likers.get(id);
+  const timeout = likeLimit(settings.likeSeconds, 4, 60) * 1000;
+  if (previous && previous.at + timeout <= at && settings.likeSummary === true) {
+    add(previous.line, true);
+  }
+  const total = previous && previous.at + timeout > at ? previous.line.cost : 0;
+  likers.delete(id);
+  likers.set(id, { at, line: { ...line, cost: Math.min(Number.MAX_SAFE_INTEGER, total + count), costIcon: "heart" } });
+  const max = likeLimit(settings.likeRows, 2, 5) * likeLimit(settings.likeColumns, 5, 10);
+  if (likers.size > max) likers.delete(likers.keys().next().value);
+  if (likeFrame === null) likeFrame = requestAnimationFrame(updateLikes);
+}
 
 function allowedEvent(line) {
+  if (line.kind === "like") return likesEnabled(line) && settings.likeSummary === true;
   if (!EVENT_KINDS.has(line.kind)) return false;
   if (line.kind === "gift" && line.args && line.args.giftType === 1 && !line.args.repeatEnd) return false;
   if (line.kind === "giftsub" && line.args && line.args.fromGiftBomb) return false;
@@ -75,6 +160,7 @@ function allowedEvent(line) {
 
 function visible(entry) {
   const { line, isEvent } = entry;
+  if (line.kind === "like") return likesEnabled(line) && settings.likeSummary === true;
   if (isEvent && settings.showEvents === false) return false;
   if (Array.isArray(settings.platforms) && !settings.platforms.includes(line.platform)) return false;
   if (ignored.has(String(line.user || "").toLowerCase())) return false;
@@ -89,6 +175,7 @@ function render(entry, replay) {
     avatar: settings.showAvatars === true,
     time: settings.showTime === true,
   });
+  if (entry.line.kind === "like") el.classList.add("sz-like-summary");
   if (replay) el.style.animation = "none";
   if (entry.gone) el.classList.add("gone");
   entry.el = el;
@@ -152,6 +239,11 @@ streamerz.onSettings(s => {
   // The names to leave out (bots), one per line.
   ignored = new Set(String(s.ignore || "").split("\n").map(n => n.trim().toLowerCase()).filter(Boolean));
   if (entries.length) redraw();
+  if (!subscribedToLikes && likesEnabled()) {
+    subscribedToLikes = true;
+    streamerz.event("TikTok.Like", like);
+  }
+  updateLikes();
 });
 
 function add(line, isEvent = false) {
@@ -185,6 +277,11 @@ function removes(r, platform, msg, user) {
 streamerz.chat(line => add(line, false), {
   history: 10,
   removed: r => {
+    if ((!r.platform || r.platform === "tiktok") && !r.msgId) {
+      if (r.userId) likers.delete(r.userId);
+      else if (r.platform === "tiktok") likers.clear();
+      updateLikes();
+    }
     for (const entry of [...entries]) {
       const { platform, msgId, userId } = entry.line;
       if (removes(r, platform || "", msgId || "", userId || "")) drop(entry);

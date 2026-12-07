@@ -2,6 +2,19 @@
 
 ## Version 1.12.0
 
+- [x] Chat can identify individual Twitch raiders from an explicitly connected browser moderator tab,
+  matched by Twitch message ID.
+- [x] Read YouTube's Live chat feed when the popout offers it. Handle approved replacements and keep
+  held messages in the moderator view. Approve through the browser tab, or ban through the connected
+  YouTube moderator account.
+- [x] Pass the playback estimate and requester to Spotify Song Requested. Update installed song
+  request steps in place and retain custom replies and commands.
+- [x] Preserve local template settings during package updates and let template authors carry renamed
+  settings forward from a specific installed version.
+- [x] Give the Chat overlay a fixed bottom TikTok like area with bounded rows and columns, avatars, and
+  an option to post the completed combo as a chat line.
+- [x] Translate shared form labels, show logos in the reward platform picker, and check translation keys
+  and catalog integrity in local verification and CI.
 - [x] Icon-only buttons show their whole icon: Save, Hide and Quit in a narrow window, the Log folder and
   the section gear buttons had their icons cut down to a sliver by the label padding.
 - [x] Stream page off air: Kick, YouTube and TikTok show the last live's title (YouTube's next scheduled
@@ -14,6 +27,8 @@
   31% less of its own (PSS 9.1 to 6.3 MB). The window no longer loads OpenGL's driver beside Vulkan, big
   logos are drawn from a small size, the translations are built into the program instead of read at start,
   the relocations are packed and, hidden, library code is given back too and comes back a page at a time.
+- [ ] Verify Twitch and YouTube moderation in signed-in moderator tabs on live test channels.
+- [ ] Run the full release checks and measure a hidden window with Twitch and OBS connected.
 
 ## Version 1.10.2: bug fixes
 

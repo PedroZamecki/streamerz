@@ -129,6 +129,9 @@ pub struct Line {
     /// What's special about a message, said above it ("Highlighted", "First message").
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tag: String,
+    /// The browser's moderator feed identified the author of this exact message as a raider.
+    #[serde(skip)]
+    pub raider: bool,
     /// Ours, shown the moment it was sent: the platform's own copy (with its id) replaces it when it comes.
     #[serde(skip)]
     pub local: bool,
@@ -993,6 +996,9 @@ impl Engine {
                 log.remember_emote(i, tok, e.1.clone());
             }
             let mut line = live_line(c);
+            if c.platform == "twitch" && self.moderator_bridge.take_raider(&c.msg_id) {
+                line.raider = true;
+            }
             let key = (c.platform.clone(), c.user_id.clone());
             let user_cap = log.limits.total.max(256);
             if !log.users.contains_key(&key) && log.users.len() >= user_cap {
@@ -1170,6 +1176,42 @@ impl Engine {
             .iter()
             .filter(|l| l.seq <= seq && !hidden.contains(&l.platform.as_str()))
             .count()
+    }
+
+    pub(crate) fn chat_has_message(&self, platform: &str, msg_id: &str) -> bool {
+        self.st
+            .borrow()
+            .chat_log
+            .lines
+            .iter()
+            .rev()
+            .any(|line| line.platform == platform && line.msg_id == msg_id)
+    }
+
+    pub(crate) fn mark_chat_raider(&self, msg_id: &str) -> bool {
+        let updated = {
+            let mut st = self.st.borrow_mut();
+            let log = &mut st.chat_log;
+            let Some(line) = log
+                .lines
+                .iter_mut()
+                .rev()
+                .find(|line| line.platform == "twitch" && line.msg_id == msg_id)
+            else {
+                return false;
+            };
+            if !line.raider {
+                line.raider = true;
+                log.reset_gen += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            crate::host::chat();
+        }
+        true
     }
 
     /// The line with this `seq`, if it is still in the log.

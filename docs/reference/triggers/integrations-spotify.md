@@ -211,7 +211,7 @@ A viewer's song request was queued.
 
 ### When
 
-A viewer's song request was queued. Sets `spotifyRequester`, `spotifyTitle`, `spotifyArtist`, `spotifyUri` and `spotifyPosition`. This is a Streamerz extension.
+A viewer's song request was queued. Includes the song, requester, queue position and estimated time until playback. This is a Streamerz extension.
 
 ### Fields
 
@@ -221,8 +221,11 @@ No settings. Enable the trigger on the action that should run.
 
 - `spotifyRequester`: viewer who ran the operation.
 - `spotifyTitle`, `spotifyArtist`, `spotifyUri`: affected song when known.
-- `spotifyDurationMs`: duration passed with the song. Request-operation events currently pass zero, so do not use this to measure song length.
+- `spotifyDurationMs`: the song length in milliseconds, when known.
 - `spotifyPosition`: request position, starting at one, when known.
+- `spotifyTimeToPlay`: estimated time until the song plays, such as `3m 30s`.
+- `user`, `userName`, `userId`: the requester as received from chat, when available.
+- `spotifyRequestedBy`: the formatted requester credit.
 
 Song values can be absent, for example when a search finds nothing. Values from the originating action are not automatically copied to this trigger.
 
@@ -248,7 +251,7 @@ No settings. Enable the trigger on the action that should run.
 
 - `spotifyRequester`: viewer who ran the operation.
 - `spotifyTitle`, `spotifyArtist`, `spotifyUri`: affected song when known.
-- `spotifyDurationMs`: duration passed with the song. Request-operation events currently pass zero, so do not use this to measure song length.
+- `spotifyDurationMs`: the song length in milliseconds, when known.
 - `spotifyReason`: refusal code listed above.
 
 Song values can be absent, for example when a search finds nothing. Values from the originating action are not automatically copied to this trigger.
@@ -275,7 +278,7 @@ No settings. Enable the trigger on the action that should run.
 
 - `spotifyRequester`: viewer who ran the operation.
 - `spotifyTitle`, `spotifyArtist`, `spotifyUri`: affected song when known.
-- `spotifyDurationMs`: duration passed with the song. Request-operation events currently pass zero, so do not use this to measure song length.
+- `spotifyDurationMs`: the song length in milliseconds, when known.
 
 Song values can be absent, for example when a search finds nothing. Values from the originating action are not automatically copied to this trigger.
 
@@ -301,7 +304,7 @@ No settings. Enable the trigger on the action that should run.
 
 - `spotifyRequester`: viewer who ran the operation.
 - `spotifyTitle`, `spotifyArtist`, `spotifyUri`: affected song when known.
-- `spotifyDurationMs`: duration passed with the song. Request-operation events currently pass zero, so do not use this to measure song length.
+- `spotifyDurationMs`: the song length in milliseconds, when known.
 - `spotifyReason`: `command` or `vote`.
 
 Song values can be absent, for example when a search finds nothing. Values from the originating action are not automatically copied to this trigger.
@@ -328,7 +331,7 @@ No settings. Enable the trigger on the action that should run.
 
 - `spotifyRequester`: viewer who ran the operation.
 - `spotifyTitle`, `spotifyArtist`, `spotifyUri`: affected song when known.
-- `spotifyDurationMs`: duration passed with the song. Request-operation events currently pass zero, so do not use this to measure song length.
+- `spotifyDurationMs`: the song length in milliseconds, when known.
 
 Song values can be absent, for example when a search finds nothing. Values from the originating action are not automatically copied to this trigger.
 
@@ -354,7 +357,7 @@ No settings. Enable the trigger on the action that should run.
 
 - `spotifyRequester`: viewer who ran the operation.
 - `spotifyTitle`, `spotifyArtist`, `spotifyUri`: affected song when known.
-- `spotifyDurationMs`: duration passed with the song. Request-operation events currently pass zero, so do not use this to measure song length.
+- `spotifyDurationMs`: the song length in milliseconds, when known.
 
 Song values can be absent, for example when a search finds nothing. Values from the originating action are not automatically copied to this trigger.
 

@@ -9,6 +9,11 @@ use crate::model::Obj;
 use serde_json::{json, Value};
 
 pub const GROUP: &str = "Song requests";
+const ID: &str = "streamerz.song-requests";
+const VERSION: &str = "2.0.0";
+const ITEM_KEY: &str = "streamerzSongRequestOperation";
+
+const ADDED_REPLY_V1: &str = "%spotifyArtist% - %spotifyTitle% requested by @%user% has been added to the queue (#%spotifyPosition%, plays in %spotifyTimeToPlay%).";
 
 fn text(name: &str, label: &str, default: &str, description: &str) -> Def {
     Def {
@@ -46,7 +51,7 @@ fn number(name: &str, label: &str, kind: Kind, default: Value, description: &str
 
 /// The replies, with what each says by default (after Songify's).
 const REPLIES: &[(&str, &str, &str)] = &[
-    ("msgAdded", "Reply: song added", "%spotifyArtist% - %spotifyTitle% requested by @%user% has been added to the queue (#%spotifyPosition%, plays in %spotifyTimeToPlay%)."),
+    ("msgAdded", "Reply: song added", "@%user% added %spotifyArtist% - %spotifyTitle% to the queue (#%spotifyPosition%, plays in %spotifyTimeToPlay%)."),
     ("msgNoQuery", "Reply: no song given", "@%user% please specify a song to add to the queue."),
     ("msgNotFound", "Reply: song not found", "No track found."),
     ("msgUnsupported", "Reply: not a track", "%spotifyError%"),
@@ -204,6 +209,13 @@ fn meta() -> Meta {
                       Spotify Premium and a connected Spotify account are needed."
             .into(),
         variables,
+        template: crate::groups::Template {
+            id: ID.into(),
+            version: VERSION.into(),
+            author: "Streamerz".into(),
+            requires: vec!["spotify".into()],
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -344,6 +356,7 @@ pub fn made() -> Made {
         subs.extend(replies());
         let mut a = action(&format!("Song requests: {what}"), &[], subs);
         a.group = GROUP.into();
+        a.rest.insert(ITEM_KEY.into(), a.sub_actions[0]["operation"].clone());
         a.triggers = vec![with(new_trigger(401), json!({"commandId": id}))];
         made.actions.push(a);
         made.commands.extend(c.commands);
@@ -352,6 +365,114 @@ pub fn made() -> Made {
     made.icons
         .push((GROUP.into(), include_bytes!("../../assets/icons/spotify.png").to_vec()));
     made
+}
+
+/// Finds versioned installs even after a rename, then recognizes the shipped version without an ID.
+pub(crate) fn installed(c: &crate::Config) -> Option<(String, String)> {
+    let mut legacy = None;
+    for group in crate::groups::all(c) {
+        let old = crate::groups::meta(c, &group);
+        if old.template.id == ID {
+            return Some((group, old.template.version));
+        }
+        if old.template.id.is_empty()
+            && old.variables.iter().any(|d| d.name == "msgAdded")
+            && old.variables.iter().any(|d| d.name == "blockedArtists")
+            && c.actions.actions.iter().any(|a| {
+                a.group == group
+                    && a.sub_actions
+                        .first()
+                        .is_some_and(|sub| sub["type"] == 99802 && sub["reply"] == "%group.msgAdded%")
+            })
+        {
+            legacy = Some((group, "1.0.0".into()));
+        }
+    }
+    legacy
+}
+
+/// Update the generated steps while retaining the existing action IDs and command configuration.
+/// Old installations identify their actions by their Spotify operation instead of a localized name.
+pub(crate) fn install(c: &mut crate::Config, mut made: Made) -> Result<String, String> {
+    let Some((group, version)) = installed(c) else {
+        let first = made.actions.first().map(|a| a.id.clone()).unwrap_or_default();
+        if crate::groups::exists(c, GROUP) {
+            return Err(crate::i18n::tr("automation.recipe_song_group_exists").into());
+        }
+        made.add_to(c)?;
+        return Ok(first);
+    };
+    let (_, mut next) = made.groups.pop().expect("Song requests has a settings group");
+    let prev = crate::groups::meta(c, &group);
+    let mut matches = Vec::new();
+    for a in &made.actions {
+        let key = &a.rest[ITEM_KEY];
+        let mut same = c.actions.actions.iter().filter(|old| {
+            old.group == group
+                && (old.rest.get(ITEM_KEY).is_some_and(|op| op == key)
+                    || (version == "1.0.0"
+                        && old
+                            .sub_actions
+                            .first()
+                            .is_some_and(|sub| sub["type"] == 99802 && sub["operation"] == *key)
+                        && old.triggers.iter().any(|trigger| trigger["type"] == 401)))
+        });
+        let found = same.next().map(|old| old.id.clone());
+        if same.next().is_some() {
+            return Err(crate::i18n::tr("automation.recipe_song_duplicates").into());
+        }
+        matches.push(found);
+    }
+
+    // Preserve extra settings and group metadata such as pages and permissions.
+    let mut merged = prev;
+    for def in next.variables {
+        if let Some(old) = merged.variables.iter_mut().find(|old| old.name == def.name) {
+            *old = def;
+        } else {
+            merged.variables.push(def);
+        }
+    }
+    merged.template.id = std::mem::take(&mut next.template.id);
+    merged.template.version = std::mem::take(&mut next.template.version);
+    if merged.template.author.is_empty() {
+        merged.template.author = next.template.author;
+    }
+    for require in next.template.requires {
+        if !merged.template.requires.contains(&require) {
+            merged.template.requires.push(require);
+        }
+    }
+    // These are the existing file descriptors, which avoid touching any overlay files on disk.
+    let use_new_default = version == "1.0.0"
+        && c.action_group_variables
+            .get(&group)
+            .is_some_and(|values| values["msgAdded"] == ADDED_REPLY_V1);
+    crate::groups::set_meta(c, &group, merged)?;
+    if use_new_default {
+        if let Some(values) = c.action_group_variables.get_mut(&group).and_then(Value::as_object_mut) {
+            values.remove("msgAdded");
+        }
+    }
+    let mut first = String::new();
+    for ((mut action, mut command), matched) in made.actions.into_iter().zip(made.commands).zip(matches) {
+        if let Some(existing) = matched.and_then(|id| c.actions.actions.iter_mut().find(|a| a.id == id)) {
+            existing.rest.insert(ITEM_KEY.into(), action.rest[ITEM_KEY].clone());
+            existing.sub_actions = action.sub_actions;
+            if first.is_empty() {
+                first.clone_from(&existing.id);
+            }
+        } else {
+            action.group.clone_from(&group);
+            command.insert("group".into(), group.clone().into());
+            if first.is_empty() {
+                first.clone_from(&action.id);
+            }
+            c.actions.actions.push(action);
+            c.commands.push(command);
+        }
+    }
+    Ok(first)
 }
 
 fn with_reply_done(mut fields: Value, done: &str) -> Value {
@@ -374,6 +495,36 @@ mod tests {
             x.insert("globalCooldown".into(), 0.into());
         });
         c
+    }
+
+    #[test]
+    fn song_recipe_updates_a_renamed_legacy_group_without_replacing_translations_or_aliases() {
+        let mut config = installed();
+        let mut meta = crate::groups::meta(&config, GROUP);
+        meta.template = Default::default();
+        crate::groups::set_meta(&mut config, GROUP, meta).unwrap();
+        for action in &mut config.actions.actions {
+            action.rest.remove(ITEM_KEY);
+        }
+        let first_id = config.actions.actions[0].id.clone();
+        config.actions.actions[0].name = "My request action".into();
+        config.actions.actions[0].sub_actions[0].insert("reply".into(), "old steps".into());
+        config.commands[0].insert("command".into(), "!pedido".into());
+        config.action_group_variables[GROUP]["msgAdded"] = json!("Pedido aprovado. Toca em %spotifyTimeToPlay%.");
+        assert!(crate::groups::rename(&mut config, GROUP, "My requests"));
+        let updated = install(&mut config, made()).unwrap();
+        assert_eq!(updated, first_id);
+        assert_eq!(config.actions.actions[0].name, "My request action");
+        assert_eq!(config.actions.actions[0].sub_actions[0]["reply"], "%group.msgAdded%");
+        assert_eq!(config.commands[0]["command"], "!pedido");
+        assert_eq!(super::installed(&config), Some(("My requests".into(), VERSION.into())));
+        assert_eq!(
+            crate::groups::values(&config, "My requests")["msgAdded"],
+            "Pedido aprovado. Toca em %spotifyTimeToPlay%."
+        );
+        let before = (config.actions.actions.len(), config.commands.len());
+        assert_eq!(install(&mut config, made()).unwrap(), first_id);
+        assert_eq!((config.actions.actions.len(), config.commands.len()), before);
     }
 
     /// What the chat saw after these messages: (platform, user, role, text).

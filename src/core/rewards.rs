@@ -374,7 +374,10 @@ fn form_json(kind: &str, title: String, ok: &str, fields: &[F], item: Value, gro
             let mut field = json!({"key": key, "label": label, "widget": widget, "holds": widget.about(),
                 "value": crate::automation::edits::shown(widget, object.get(*key))});
             match widget {
-                W::Pick(options) => field["widget"]["options"] = json!(options),
+                W::Pick(options) => {
+                    field["widget"]["options"] = json!(options);
+                    field["widget"]["brands"] = json!(["twitch", "kick"]);
+                }
                 W::Color => field["widget"] = json!({"kind": "color"}),
                 _ => {}
             }
@@ -645,6 +648,18 @@ mod tests {
         assert!(validate_reward("twitch", "Ok", &"a".repeat(PROMPT_MAX), Some(&json!(1))).is_ok());
         assert!(validate_reward("twitch", "Ok", &"a".repeat(PROMPT_MAX + 1), Some(&json!(1))).is_err());
         assert!(validate_reward("kick", "Ok", &"a".repeat(PROMPT_MAX + 1), Some(&json!(1))).is_err());
+    }
+
+    #[test]
+    fn new_reward_form_resolves_labels_and_matches_platform_logos_to_options() {
+        let form = form_json("reward_new:", String::new(), "", NEW_FIELDS, json!({}), &[]);
+        let fields = form["fields"].as_array().unwrap();
+        for (key, label) in [("platform", "rewards.platform"), ("group", "rewards.group")] {
+            let field = fields.iter().find(|field| field["key"] == key).unwrap();
+            assert_ne!(field["label"], label);
+        }
+        assert_eq!(fields[0]["widget"]["options"], json!(["Twitch", "Kick"]));
+        assert_eq!(fields[0]["widget"]["brands"], json!(["twitch", "kick"]));
     }
 
     #[test]

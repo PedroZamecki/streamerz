@@ -801,9 +801,10 @@ The language is a setting (`locale` in the config, Settings > Appearance) and ap
 
 To add a language: `dev/locale.py new es_ES "Español (España)"` copies the English file; translate the values
 (not the keys, and keep each `{placeholder}`). Nothing else: build.rs finds every file in `assets/locales`, and
-`locale.name` is the name Settings shows. `dev/locale.py check` lists missing or extra keys, changed
-placeholders and an empty name; the `locales` workflow runs it on pull requests, and `cargo test i18n` checks
-the rest (every `tr("key")` in the code exists, and no key is unused).
+`locale.name` is the name Settings shows. `python3 -P dev/locale.py check` checks for missing, extra and
+duplicate keys, blank values, changed placeholders and raw keys passed as translations. It also checks
+literal translation calls and typed form labels against English. The lint workflow runs it on pull
+requests. Rust tests check catalog use and exercise the forms that resolve translation keys at runtime.
 
 ## Twitch events without a Twitch login (Twitch CLI mock)
 

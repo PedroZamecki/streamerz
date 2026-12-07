@@ -119,7 +119,7 @@ async fn connection(e: &Rc<Engine>, tcp: tokio::net::TcpStream, id: u64) -> Resu
     // The same door as the WebSocket server's: a page on another website is refused, and its requests
     // that change settings need that server's password when it has one (the plugin never asks for them).
     let allowed = e.config().websockets.allowed_origins.clone();
-    let (ws, _) = crate::servers::accept(tcp, String::new(), allowed, false).await?;
+    let (ws, _) = crate::servers::accept(tcp, String::new(), allowed, false, false).await?;
     let (mut sink, mut stream) = ws.split();
     // What the sub-actions push, and the events it subscribed to.
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<String>();

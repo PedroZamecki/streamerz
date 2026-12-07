@@ -462,7 +462,7 @@ async fn custom_server(e: Rc<Engine>, s: Obj) {
                 let (e, s) = (e.clone(), s.clone());
                 open.spawn_local(async move {
                     let allowed = e.config().websockets.allowed_origins.clone();
-                    let Ok((ws, _)) = accept(tcp, field(&s, "endpoint").to_string(), allowed, false).await else {
+                    let Ok((ws, _)) = accept(tcp, field(&s, "endpoint").to_string(), allowed, false, false).await else {
                         return;
                     };
                     let mut args = Obj::new();
@@ -512,29 +512,42 @@ pub fn origin_ok(origin: Option<&str>, fetch_site: Option<&str>, allowed: &str) 
             .any(|a| a.trim().trim_end_matches('/').eq_ignore_ascii_case(&o))
 }
 
-/// Accept a WebSocket connection on `endpoint` only (404 elsewhere), from allowed origins only
-/// (403). With `bridge`, the TikTok extension's path is open too, to the extension only; the bool
-/// says it's that. The handshake callback's error type is tungstenite's (a whole HTTP response).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebSocketRoute {
+    Api,
+    BrowserApi,
+    TikTok,
+    Moderation,
+}
+
+/// Accept the API or an enabled local extension route. Each extension authenticates its own hello.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn accept<S>(
     stream: S,
     endpoint: String,
     allowed: String,
     bridge: bool,
-) -> Result<(tokio_tungstenite::WebSocketStream<S>, bool), String>
+    moderation: bool,
+) -> Result<(tokio_tungstenite::WebSocketStream<S>, WebSocketRoute), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::StatusCode;
-    let is_bridge = Arc::new(AtomicBool::new(false));
-    let seen = is_bridge.clone();
+    let route = Arc::new(Mutex::new(WebSocketRoute::Api));
+    let seen = route.clone();
     let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok());
-        let status = if bridge && req.uri().path() == crate::tiktok_bridge::PATH {
+        let status = if req.uri().path() == crate::moderator_bridge::PATH {
+            if moderation && crate::moderator_bridge::from_extension(h("origin")) {
+                *seen.lock().unwrap() = WebSocketRoute::Moderation;
+                return Ok(resp);
+            }
+            StatusCode::FORBIDDEN
+        } else if bridge && req.uri().path() == crate::tiktok_bridge::PATH {
             if crate::tiktok_bridge::from_extension(h("origin")) {
-                seen.store(true, Ordering::Relaxed);
+                *seen.lock().unwrap() = WebSocketRoute::TikTok;
                 return Ok(resp);
             }
             StatusCode::FORBIDDEN
@@ -547,6 +560,9 @@ where
             ));
             StatusCode::FORBIDDEN
         } else {
+            if h("origin").is_some() {
+                *seen.lock().unwrap() = WebSocketRoute::BrowserApi;
+            }
             return Ok(resp);
         };
         let mut r = ErrorResponse::new(None);
@@ -564,7 +580,8 @@ where
     .await
     .map_err(|_| "WebSocket handshake timed out".to_owned())?
     .map_err(|e| e.to_string())?;
-    Ok((ws, is_bridge.load(Ordering::Relaxed)))
+    let route = *route.lock().unwrap();
+    Ok((ws, route))
 }
 
 fn info(e: &Engine) -> Value {
@@ -1138,19 +1155,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             .find(|t| t.name.eq_ignore_ascii_case(get("name")) || t.title().eq_ignore_ascii_case(get("name")))
         {
             None => error(&id, "template not found"),
-            Some(t) => {
-                let made = (t.make)();
-                let has_timers = !made.timers.is_empty();
-                let mut result = Ok(());
-                e.change(|c| result = made.add_to(c));
-                if has_timers {
-                    e.timers();
-                }
-                match result {
-                    Ok(()) => ok(&id, json!({})),
-                    Err(m) => error(&id, &m),
-                }
-            }
+            Some(t) => match crate::core::actions::add_template(e, t, None) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            },
         },
         "StreamerzGroupIcon" => {
             let group = get("group");
@@ -2154,10 +2162,18 @@ async fn send_websocket(
 async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -> Result<(), String> {
     let local_peer = tcp.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
     let bridge = crate::tiktok_bridge::set_up(&e.config());
-    let (ws, is_bridge) = accept(tcp, s.endpoint.clone(), s.allowed_origins.clone(), bridge).await?;
-    if is_bridge {
-        crate::tiktok_bridge::serve(e.clone(), ws).await;
-        return Ok(());
+    let moderation = local_peer && !e.config().moderator_bridge_token.is_empty();
+    let (ws, route) = accept(tcp, s.endpoint.clone(), s.allowed_origins.clone(), bridge, moderation).await?;
+    match route {
+        WebSocketRoute::TikTok => {
+            crate::tiktok_bridge::serve(e.clone(), ws).await;
+            return Ok(());
+        }
+        WebSocketRoute::Moderation => {
+            crate::moderator_bridge::serve(e, ws).await;
+            return Ok(());
+        }
+        WebSocketRoute::Api | WebSocketRoute::BrowserApi => {}
     }
     let (mut sink, mut stream) = ws.split();
     let mut hello = json!({"timestamp": crate::engine::globals::iso_now(), "session": crate::engine::uuid(),
@@ -2204,7 +2220,13 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
                     let _ = send_websocket(&mut sink, close("Authentication required")).await;
                     return Ok(());
                 }
-                let reply = match kind {
+                let moderation_access = (local_peer && route == WebSocketRoute::Api) || (s.enable_auth && authed);
+                let mut reply = match kind {
+                    "StreamerzChat" if !moderation_access
+                        && (req["op"] == "browser_setup" || (req["op"] == "held" && req["platform"] == "youtube")) =>
+                    {
+                        error(&id, "Browser moderation requires a local or authenticated connection")
+                    }
                     "Authenticate" => {
                         let given = req.get("authentication").and_then(Value::as_str).unwrap_or("");
                         if expected_auth.as_deref().is_some_and(|expected| given != expected) {
@@ -2231,6 +2253,16 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
                     }
                     _ => dispatch(e, &req, s.enable_auth, authed, false).await,
                 };
+                if !moderation_access {
+                    if let Some(held) = reply.get_mut("chat").and_then(|chat| chat.get_mut("held")).and_then(Value::as_array_mut) {
+                        held.retain(|message| message["platform"] != "youtube");
+                    }
+                    if let Some(lines) = reply.get_mut("chat").and_then(|chat| chat.get_mut("lines")).and_then(Value::as_array_mut) {
+                        for line in lines.iter_mut().filter_map(Value::as_object_mut) {
+                            line.remove("raidTag");
+                        }
+                    }
+                }
                 send_websocket(&mut sink, text(reply)).await?;
             }
             Some(event) = rx.recv() => {
@@ -3322,12 +3354,12 @@ mod tests {
                     request.headers_mut().insert("origin", origin.parse().unwrap());
                 }
                 let (accepted, connected) = tokio::join!(
-                    accept(server, "/".into(), String::new(), true),
+                    accept(server, "/".into(), String::new(), true, false),
                     tokio_tungstenite::client_async(request, client),
                 );
                 connected.unwrap();
                 let (socket, is_bridge) = accepted.unwrap();
-                assert_eq!(is_bridge, bridge);
+                assert_eq!(is_bridge == WebSocketRoute::TikTok, bridge);
                 let config = socket.get_config();
                 assert_eq!(config.read_buffer_size, 4 << 10);
                 assert_eq!(config.max_frame_size, Some(16 << 20));

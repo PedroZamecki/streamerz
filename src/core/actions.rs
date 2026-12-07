@@ -759,7 +759,7 @@ fn template_platforms(made: &crate::templates::Made) -> Vec<&'static str> {
     platforms
 }
 
-fn add_template(
+pub(crate) fn add_template(
     engine: &Rc<Engine>,
     template: &crate::templates::Template,
     options: Option<&Obj>,
@@ -837,6 +837,11 @@ fn add_template(
                 }
             }
         }
+    }
+    if template.name == "Song requests (Spotify)" {
+        let mut result = Ok(String::new());
+        engine.change(|config| result = crate::templates::songs::install(config, made));
+        return Ok(json!({"accepted": true, "saved": format!("a:{}", result?)}));
     }
     let first = made.actions.first().map(|a| format!("a:{}", a.id)).unwrap_or_default();
     let timers = !made.timers.is_empty();
@@ -1369,6 +1374,19 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                     _ => false,
                 }
                 .into();
+            }
+            if template.name == "Song requests (Spotify)" {
+                if let Some((group, version)) = crate::templates::songs::installed(&config) {
+                    form["okLabel"] = tr("automation.recipe_song_update").into();
+                    form["notes"] = json!([trf(
+                        "automation.recipe_song_update_note",
+                        &[("group", &group), ("version", &version)]
+                    )]);
+                    if let Some(fields) = form["fields"].as_array_mut() {
+                        fields.clear();
+                    }
+                    return Ok(form);
+                }
             }
             form["okLabel"] = tr("btn.add").into();
             form["notes"] = json!([tr("automation.recipe_draft_hint")]);

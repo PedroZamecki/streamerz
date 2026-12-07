@@ -354,19 +354,31 @@ impl Engine {
     /// Fire the triggers of what just happened (see `spotify::request_event`).
     fn song_events(self: &Rc<Self>, ctx: &Ctx, operation: &str, result: &Done) {
         let text = |k: &str| ctx.args.get(k).map(crate::vars::text).unwrap_or_default();
-        let user = text("user");
-        let track = (!text("spotifyUri").is_empty()).then(|| Track {
-            uri: text("spotifyUri"),
-            name: text("spotifyTitle"),
-            artists: vec![text("spotifyArtist")],
-            playing: false,
-            duration_ms: text("spotifyDurationMs").parse().unwrap_or(0),
-            explicit: false,
-            popularity: 0,
-            restricted: false,
-        });
-        let t = track.as_ref();
-        let fire = |kind, reason: &str, position| crate::spotify::request_event(self, kind, &user, t, reason, position);
+        let fire = |kind, reason: &str, position: u64| {
+            let mut args = Obj::new();
+            let user = text("user");
+            args.insert("spotifyRequester".into(), user.clone().into());
+            if !text("spotifyUri").is_empty() {
+                for key in ["spotifyTitle", "spotifyArtist", "spotifyUri"] {
+                    args.insert(key.into(), text(key).into());
+                }
+                let duration = text("spotifyDurationMs").parse::<u64>().unwrap_or(0);
+                args.insert("spotifyDurationMs".into(), duration.into());
+            }
+            if !reason.is_empty() {
+                args.insert("spotifyReason".into(), reason.into());
+            }
+            if kind == 99830 {
+                args.insert("user".into(), user.into());
+                for key in ["userName", "userId", "spotifyTimeToPlay", "spotifyRequestedBy"] {
+                    if let Some(value) = ctx.args.get(key) {
+                        args.insert(key.into(), value.clone());
+                    }
+                }
+                args.insert("spotifyPosition".into(), position.into());
+            }
+            crate::spotify::request_event(self, kind, args);
+        };
         match (operation, result) {
             ("" | "request", Ok(())) => fire(99830, "", text("spotifyPosition").parse().unwrap_or(0)),
             ("" | "request", Err(rej)) if rej.reason != Reason::Silent => {
@@ -1134,6 +1146,49 @@ mod tests {
             assert_eq!(arg(&b, "spotifyReply"), "Fake Artist - roar for @bia: #2 in 3m 30s");
             assert_eq!(*music.queued.borrow(), ["firework", "roar"]);
             assert_eq!(e.song_requests().len(), 2);
+        });
+    }
+
+    #[test]
+    fn queued_event_exposes_the_same_eta_as_the_group_reply() {
+        run(async {
+            let music = leak();
+            *music.track.borrow_mut() = Some(FakeMusic::track("playing"));
+            music.progress.set(150_000);
+            let e = engine(music);
+            e.change(|config| {
+                crate::templates::songs::made().add_to(config).unwrap();
+                let group = crate::templates::songs::GROUP;
+                let mut values = crate::groups::values(config, group);
+                values.insert(
+                    "msgAdded".into(),
+                    "@%user%, %spotifyArtist% - %spotifyTitle% (#%spotifyPosition%, toca em %spotifyTimeToPlay%)"
+                        .into(),
+                );
+                crate::groups::set_values(config, group, values).unwrap();
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            e.listen(
+                1,
+                &std::collections::HashMap::from([("Spotify".into(), ["SongRequested".into()].into())]),
+                &tx,
+            );
+            let mut a = ctx("Ana", json!({"rawInput": "Firework"}));
+            a.group = crate::templates::songs::GROUP.into();
+            assert_eq!(
+                go(&e, &mut a, json!({"query": "%rawInput%", "reply": "%group.msgAdded%"})).await,
+                "true"
+            );
+            let reply = "@Ana, Fake Artist - Firework (#1, toca em 0m 30s)";
+            assert_eq!(arg(&a, "spotifyReply"), reply);
+            let event: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            let args = event["data"].as_object().unwrap();
+            assert_eq!(args["spotifyDurationMs"], 180000);
+            let template = crate::groups::values(&e.config(), &a.group)["msgAdded"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(crate::vars::simple(&template, args, &Obj::new()), reply);
         });
     }
 

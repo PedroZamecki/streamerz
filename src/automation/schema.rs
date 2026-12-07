@@ -143,26 +143,7 @@ pub fn preserved_fields(kind: u64) -> &'static [&'static str] {
 }
 
 pub(crate) fn field_label(label: &'static str) -> &'static str {
-    if label.starts_with("spotify.")
-        || label.starts_with("automation.")
-        || label.starts_with("tools.")
-        || label.starts_with("field.")
-        || label.starts_with("overlay.")
-        || label.starts_with("sounds.")
-        || label.starts_with("voices.")
-    {
-        return crate::i18n::tr(label);
-    }
-    match label {
-        "countdown.id" => crate::i18n::tr("countdown.id"),
-        "countdown.operation" => crate::i18n::tr("countdown.operation"),
-        "countdown.start" => crate::i18n::tr("countdown.start"),
-        "countdown.max" => crate::i18n::tr("countdown.max"),
-        "countdown.per_unit" => crate::i18n::tr("countdown.per_unit"),
-        "countdown.units" => crate::i18n::tr("countdown.units"),
-        "countdown.currency" => crate::i18n::tr("countdown.currency"),
-        _ => label,
-    }
+    crate::i18n::tr(label)
 }
 
 // In the order the engine reads them (Streamer.bot's stored values): 0 shows, starts or enables.

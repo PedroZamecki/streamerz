@@ -2122,9 +2122,11 @@ pub async fn read_chat_with_standby(
             }
         };
         let (Some(mut cont), version) = (
-            find(&page, "continuation")
-                .filter(|token| !token.is_empty())
-                .map(String::from),
+            extract_initial_data(&page)
+                .as_ref()
+                .and_then(|data| live_chat_token(&data["contents"]["liveChatRenderer"]).map(str::to_owned))
+                .or_else(|| find(&page, "continuation").map(str::to_owned))
+                .filter(|token| !token.is_empty()),
             find(&page, "INNERTUBE_CONTEXT_CLIENT_VERSION")
                 .unwrap_or("2.20261023.01.00")
                 .to_string(),
@@ -2163,6 +2165,7 @@ pub async fn read_chat_with_standby(
         } else {
             Vec::new()
         };
+        initial_hist.retain(|line| recent.first_id(&line.msg_id));
         let mut welcomed = run_once;
         let mut extras = None;
         let json_headers = [("Content-Type".to_string(), "application/json".to_string())];
@@ -2226,12 +2229,12 @@ pub async fn read_chat_with_standby(
                 welcomed = true;
                 let mut live_actions = Vec::new();
                 if let Some(actions) = c["actions"].as_array() {
-                    for act in actions {
+                    for act in actions.iter().filter(|a| recent.first(a)) {
                         if is_history_item(act, joined_usec) {
                             if let Some(l) = innertube_action_to_line(act) {
                                 initial_hist.push(l);
                             }
-                        } else if recent.first(act) {
+                        } else {
                             live_actions.push(act.clone());
                         }
                     }
@@ -2295,11 +2298,41 @@ pub async fn read_chat_with_standby(
     }
 }
 
+/// The public popout defaults to Top chat. Live chat also includes messages that Top chat filters out.
+fn live_chat_token(chat: &Value) -> Option<&str> {
+    chat.pointer("/header/liveChatHeaderRenderer/viewSelector/sortFilterSubMenuRenderer/subMenuItems")?
+        .as_array()?
+        .iter()
+        .find(|item| item["title"] == "Live chat")?
+        .pointer("/continuation/reloadContinuationData/continuation")?
+        .as_str()
+        .filter(|token| !token.is_empty())
+}
+
+fn chat_item(action: &Value) -> Option<&Value> {
+    action.pointer("/addChatItemAction/item").or_else(|| {
+        let item = action.pointer("/replaceChatItemAction/replacementItem")?;
+        item.get("liveChatTextMessageRenderer").map(|_| item)
+    })
+}
+
 fn action_renderer(action: &Value) -> Option<&Value> {
-    action.pointer("/addChatItemAction/item")?.as_object()?.values().next()
+    let item = chat_item(action)?;
+    let (name, renderer) = item.as_object()?.iter().next()?;
+    // A hidden or held item can have the same ID as the text renderer delivered after approval.
+    match name.as_str() {
+        "liveChatPlaceholderItemRenderer" | "liveChatAutoModMessageRenderer" | "liveChatModerationMessageRenderer" => {
+            None
+        }
+        _ => Some(renderer),
+    }
 }
 
 fn is_history_item(action: &Value, joined_usec: i64) -> bool {
+    // Approval arrives now even when the text renderer keeps the original submission time.
+    if action.get("replaceChatItemAction").is_some() {
+        return false;
+    }
     action_renderer(action)
         .and_then(|r| r["timestampUsec"].as_str())
         .and_then(|ts| ts.parse::<i64>().ok())
@@ -2324,12 +2357,13 @@ impl RecentChatActions {
     }
 
     fn first(&mut self, action: &Value) -> bool {
-        let Some(id) = action_renderer(action)
-            .and_then(|r| r["id"].as_str())
-            .filter(|id| !id.is_empty())
-        else {
+        self.first_id(action_renderer(action).and_then(|r| r["id"].as_str()).unwrap_or(""))
+    }
+
+    fn first_id(&mut self, id: &str) -> bool {
+        if id.is_empty() {
             return true;
-        };
+        }
         if self.latest.contains(id) || self.previous.contains(id) {
             return false;
         }
@@ -2501,7 +2535,7 @@ pub fn yt_badge_list(r: &Value) -> Vec<(String, String)> {
 
 /// Convert an InnerTube `addChatItemAction` text message into a historical chat `Line` (no triggers).
 pub fn innertube_action_to_line(act: &Value) -> Option<crate::engine::chatlog::Line> {
-    let msg = act.pointer("/addChatItemAction/item/liveChatTextMessageRenderer")?;
+    let msg = chat_item(act)?.get("liveChatTextMessageRenderer")?;
     let raw_name = text_of(&msg["authorName"]);
     let user = raw_name.trim_start_matches('@').to_string();
     if user.is_empty() {
@@ -2696,8 +2730,11 @@ pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
         if act.get("removeBannerForLiveChatCommand").is_some() {
             engine.chat_unpinned("youtube", "");
         }
-        let item = act.pointer("/addChatItemAction/item").cloned().unwrap_or_default();
+        let item = chat_item(act).unwrap_or(&Value::Null);
         if let Some(msg) = item.get("liveChatTextMessageRenderer") {
+            if let Some(id) = msg["id"].as_str() {
+                engine.moderator_bridge.forget_youtube(id, true);
+            }
             let (mut args, owner, moderator, member) = yt_base(engine, msg);
             let (text, emotes) = runs_text(msg.pointer("/message/runs"));
             crate::commands::input_args(&text, &text, &mut args);
@@ -3640,6 +3677,47 @@ mod tests {
             Some(("0ofMyContinuation==", Duration::from_secs(12)))
         );
         assert_eq!(chat_continuation(&json!({"actions": []})), None);
+    }
+
+    #[test]
+    fn unfiltered_chat_uses_its_own_continuation() {
+        let chat = json!({"header":{"liveChatHeaderRenderer":{"viewSelector":{"sortFilterSubMenuRenderer":{
+            "subMenuItems":[
+                {"title":"Top chat","continuation":{"reloadContinuationData":{"continuation":"filtered"}}},
+                {"title":"Live chat","continuation":{"reloadContinuationData":{"continuation":"unfiltered"}}}
+            ]
+        }}}}});
+        assert_eq!(live_chat_token(&chat), Some("unfiltered"));
+        assert_eq!(live_chat_token(&Value::Null), None);
+    }
+
+    #[test]
+    fn an_approved_replacement_is_a_live_message_and_is_deduplicated() {
+        let pending = json!({"addChatItemAction":{"item":{"liveChatAutoModMessageRenderer":{"id":"held"}}}});
+        let renderer = json!({"id":"held","authorName":{"simpleText":"Ana"},"authorExternalChannelId":"UCana",
+            "timestampUsec":"1700000000000000","message":{"runs":[{"text":"hello"}]}});
+        let replacement = json!({"replaceChatItemAction":{"targetItemId":"held","replacementItem":{"liveChatTextMessageRenderer":renderer}}});
+        let duplicate = json!({"addChatItemAction":{"item":{"liveChatTextMessageRenderer":renderer}}});
+        let mut recent = RecentChatActions::default();
+        assert!(recent.first(&pending));
+        assert!(recent.first(&replacement));
+        assert!(!recent.first(&duplicate));
+        assert!(!is_history_item(&replacement, 1_700_000_010_000_000));
+        assert!(innertube_action_to_line(&pending).is_none());
+        assert_eq!(innertube_action_to_line(&replacement).unwrap().text, "hello");
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            handle_innertube_actions(&engine, &[pending, replacement]);
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.msg_id == "held" && line.text == "hello")
+                    .count(),
+                1
+            );
+        });
     }
 
     #[test]

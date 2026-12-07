@@ -258,6 +258,19 @@ pub fn install(c: &mut Config, p: &Package) -> Result<(String, Vec<&'static str>
     install_as(c, p, &target)
 }
 
+/// Name an independent copy without claiming the original template's update ID.
+pub fn copy_name(c: &Config, p: &Package) -> Result<String, String> {
+    std::iter::once(p.name.clone())
+        .chain((2..1000).map(|n| format!("{} {n}", p.name)))
+        .find(|name| !groups::exists(c, name))
+        .ok_or_else(|| "no free group name for the template copy".to_owned())
+}
+
+pub fn install_copy(c: &mut Config, p: &Package) -> Result<(String, Vec<&'static str>), String> {
+    let group = copy_name(c, p)?;
+    install_to(c, p, &group, true)
+}
+
 /// Give incoming items fresh IDs and names whenever they collide with items belonging to another
 /// group, so importing a package never silently overwrites unrelated actions, commands or timers.
 fn isolate_conflicts(c: &Config, export: &mut Obj, group: &str) {
@@ -424,11 +437,51 @@ fn isolate_conflicts(c: &Config, export: &mut Obj, group: &str) {
 
 /// Bring a package in under this group name, whatever it is called in the file.
 pub fn install_as(c: &mut Config, p: &Package, group: &str) -> Result<(String, Vec<&'static str>), String> {
+    install_to(c, p, group, false)
+}
+
+fn install_to(c: &mut Config, p: &Package, group: &str, copy: bool) -> Result<(String, Vec<&'static str>), String> {
     let group = group.trim();
     if group.is_empty() {
         return Err("the group name cannot be empty".into());
     }
     let mut export = renamed(p.export.clone(), &p.name, group);
+    let previous = groups::meta(c, group);
+    if copy {
+        export["streamerz"]["groups"][group]["template"]["id"] = crate::engine::uuid().into();
+    } else if !p.meta.template.id.is_empty() && previous.template.id == p.meta.template.id {
+        // Import metadata will supply defaults. An exported value must never take the place of a
+        // compatible value already here, including a translated reply.
+        let stored = c.action_group_variables.get(group).and_then(Value::as_object);
+        if let Some(stored) = stored {
+            let mut incoming = export["streamerz"]["groupVariables"][group]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            incoming.retain(|key, _| {
+                !stored.get(key).is_some_and(|value| {
+                    p.meta
+                        .variables
+                        .iter()
+                        .find(|def| def.name == *key)
+                        .is_none_or(|def| def.accepts(value))
+                })
+            });
+            if let Some(renames) = p.meta.template.migrations.get(&previous.template.version) {
+                for (from, to) in renames {
+                    let Some(def) = p.meta.variables.iter().find(|def| def.name == *to) else {
+                        continue;
+                    };
+                    if let Some(value) = stored.get(from).filter(|value| def.accepts(value)) {
+                        if !stored.get(to).is_some_and(|value| def.accepts(value)) {
+                            incoming.insert(to.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            export["streamerz"]["groupVariables"][group] = Value::Object(incoming);
+        }
+    }
     isolate_conflicts(c, &mut export, group);
     let unsupported = crate::edit::import(c, &export)?;
     // What comes with actions, commands or timers is a group of actions, connected to its overlay.
@@ -647,7 +700,13 @@ pub(crate) async fn request(e: &std::rc::Rc<crate::engine::Engine>, req: &Value)
                 return Err("The template runs programs; confirm them before setting allowPrograms".into());
             }
             let mut result = Err("not imported".to_string());
-            e.change(|c| result = install(c, &p));
+            e.change(|c| {
+                result = if req["keepBoth"] == true {
+                    install_copy(c, &p)
+                } else {
+                    install(c, &p)
+                }
+            });
             let (group, unsupported) = result?;
             Ok(json!({"group": group, "unsupported": unsupported, "template": about}))
         }
@@ -823,9 +882,20 @@ mod tests {
         assert!(groups::rename(&mut user, "Wheel", "My wheel"));
         let mut v = groups::values(&user, "My wheel");
         v.insert("slices".into(), json!(5));
+        v.insert("oldReply".into(), json!("Pedido aprovado!"));
         groups::set_values(&mut user, "My wheel", v).unwrap();
         let mut m = groups::meta(&maker, "Wheel");
         m.template.version = "2.0.0".into();
+        m.template
+            .migrations
+            .insert("1.0.0".into(), [("oldReply".into(), "reply".into())].into());
+        m.variables.push(Def {
+            name: "reply".into(),
+            label: "Reply".into(),
+            kind: Kind::Text,
+            default: json!("Request approved!"),
+            ..Default::default()
+        });
         m.permissions.push("chat.send".into());
         m.variables.push(Def {
             name: "sound".into(),
@@ -839,7 +909,11 @@ mod tests {
         m.files.remove(0);
         m.template.pages[0].file = "wheel.html".into();
         groups::set_meta(&mut maker, "Wheel", m).unwrap();
-        let p = open(&pack(&maker, "Wheel", false).unwrap()).unwrap();
+        let mut values = groups::values(&maker, "Wheel");
+        values.insert("slices".into(), json!(9));
+        values.insert("reply".into(), json!("Author example"));
+        groups::set_values(&mut maker, "Wheel", values).unwrap();
+        let p = open(&pack(&maker, "Wheel", true).unwrap()).unwrap();
         let about = describe(&user, &p);
         assert_eq!(
             about["installed"],
@@ -858,6 +932,9 @@ mod tests {
         assert!(!groups::exists(&user, "Wheel"), "no second group appears");
         let v = groups::values(&user, "My wheel");
         assert_eq!((v["slices"].clone(), v["sound"].clone()), (json!(5), json!(true)));
+        assert_eq!(v["reply"], "Pedido aprovado!");
+        install(&mut user, &p).unwrap();
+        assert_eq!(groups::values(&user, "My wheel")["reply"], "Pedido aprovado!");
         assert_eq!(
             groups::read_file(&user, "My wheel", "wheel.html").unwrap(),
             b"<p>v2</p>"
@@ -870,6 +947,12 @@ mod tests {
         assert_eq!(user.actions.actions.len(), 1);
         assert_eq!(user.actions.actions[0].group, "My wheel");
         assert_eq!(describe(&user, &p)["installed"]["state"], "same");
+        let (new, _) = install_copy(&mut user, &p).unwrap();
+        assert_eq!(new, "Wheel");
+        assert_ne!(groups::meta(&user, &new).template.id, p.meta.template.id);
+        assert_eq!(target(&user, &p), "My wheel");
+        assert_eq!(groups::values(&user, &new)["reply"], "Author example");
+        groups::remove(&mut user, &new);
         // A group of the same name that isn't this template is said to be replaced.
         let mut other = Config::default();
         groups::create(&mut other, "Wheel");

@@ -1088,7 +1088,8 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "act" | "show" | "view" | "held" | "favorite" | "sender" | "card-open" | "prefetch" | "reconnect" => {
+            "act" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender" | "card-open" | "prefetch"
+            | "reconnect" => {
                 self.error = if failed { err } else { None };
                 cx.notify();
             }
@@ -2174,7 +2175,7 @@ impl ChatView {
         let line_id = if seq > 0 { seq as usize } else { at };
         let body = line_content(line, self.images.files(), line_id, &self.me, cx);
         let mut column = div().flex().flex_col().flex_1().min_w_0().gap(px(SPACE_XS));
-        if let Some(tag) = line["tag"].as_str() {
+        if let Some(tag) = line["raidTag"].as_str().or_else(|| line["tag"].as_str()) {
             column = column.child(
                 div()
                     .caption()
@@ -2822,107 +2823,110 @@ impl ChatView {
                     .into_any_element(),
             );
         }
-        // What AutoMod holds: Twitch only, shown on top of the Twitch chat (or the combined view).
-        if filter.is_none_or(|want| want == "twitch") {
-            for (held_idx, held) in chat["held"].as_array().into_iter().flatten().enumerate() {
-                let get = |k: &str| held[k].as_str().unwrap_or_default().to_owned();
-                let (id, user, said, title) = (get("msgId"), get("user"), get("text"), get("title"));
-                let said_tip = said.clone();
-                let decide = |allow: bool, label: String, icon: &str, id: String| {
-                    Button::new(SharedString::from(format!(
+        for (held_idx, held) in chat["held"].as_array().into_iter().flatten().enumerate() {
+            let platform = held["platform"].as_str().unwrap_or("twitch");
+            if filter.is_some_and(|want| want != platform) {
+                continue;
+            }
+            let get = |k: &str| held[k].as_str().unwrap_or_default().to_owned();
+            let (id, user, said, title) = (get("msgId"), get("user"), get("text"), get("title"));
+            let said_tip = said.clone();
+            let decide = |allow: bool, label: String, icon: &str, id: String| {
+                let platform = platform.to_owned();
+                Button::new(SharedString::from(format!(
                         "held-{}-{pane}-{held_idx}",
                         if allow { "allow" } else { "deny" }
                     )))
                     .xsmall()
                     .icon(Icon::empty().path(format!("icons/{icon}.svg")))
                     .label(label)
+                    .disabled(!allow && held["cannotBan"] == true)
                     .on_click(move |_, _, _| {
-                        send(json!({"request": "StreamerzChat", "op": "held", "msgId": id, "allow": allow, "id": "chat:held"}));
+                        send(json!({"request": "StreamerzChat", "op": "held", "platform": platform, "msgId": id, "allow": allow, "id": "chat:held"}));
                     })
-                };
-                clearance += 60.;
-                out.push(
-                    div()
-                        .id(SharedString::from(format!("held-card-{pane}-{held_idx}")))
-                        .test_support()
-                        .flex()
-                        .flex_shrink_0()
-                        .gap(px(SPACE_SM))
-                        .px(px(SPACE_MD))
-                        .py(px(SPACE_SM))
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
-                        .child(
-                            div()
-                                .w(px(SPACE_XS))
-                                .rounded(px(2.))
-                                .bg(brand_color("twitch"))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(SPACE_XS))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(SPACE_SM))
-                                        .caption()
-                                        .text_color(theme.muted_foreground)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_XS))
-                                                .min_w_0()
-                                                .child(Icon::empty().path("icons/shield.svg").size_3().flex_shrink_0())
-                                                .child(div().min_w_0().truncate().child(title)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap(px(SPACE_XS))
-                                                .flex_shrink_0()
-                                                .child(decide(true, get("allow"), "check", id.clone()))
-                                                .child(decide(false, get("deny"), "x", id.clone())),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(SPACE_XS))
-                                        .caption()
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .font_weight(FontWeight::BOLD)
-                                                .child(format!("{user}:")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("held-text-{pane}-{held_idx}")))
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .child(said)
-                                                .when(!said_tip.is_empty(), |el| {
-                                                    el.tooltip(move |window, cx| {
-                                                        Tooltip::new(said_tip.clone()).build(window, cx)
-                                                    })
-                                                }),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
+            };
+            clearance += 60.;
+            out.push(
+                div()
+                    .id(SharedString::from(format!("held-card-{pane}-{held_idx}")))
+                    .test_support()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(SPACE_SM))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        div()
+                            .w(px(SPACE_XS))
+                            .rounded(px(2.))
+                            .bg(brand_color(platform))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_SM))
+                                    .caption()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .min_w_0()
+                                            .child(Icon::empty().path("icons/shield.svg").size_3().flex_shrink_0())
+                                            .child(div().min_w_0().truncate().child(title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(SPACE_XS))
+                                            .flex_shrink_0()
+                                            .child(decide(true, get("allow"), "check", id.clone()))
+                                            .child(decide(false, get("deny"), "x", id.clone())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(SPACE_XS))
+                                    .caption()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!("{user}:")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("held-text-{pane}-{held_idx}")))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(said)
+                                            .when(!said_tip.is_empty(), |el| {
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(said_tip.clone()).build(window, cx)
+                                                })
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            );
         }
         if !out.is_empty() {
             clearance += SPACE_SM;
@@ -3490,6 +3494,19 @@ impl Render for ChatView {
                         send(json!({"request": "StreamerzCoreView", "domain": "chat_options", "id": "chat:options"}));
                     }),
             )
+            .child({
+                let enabled = chat["browserModerationEnabled"] == true;
+                let title = if enabled { crate::i18n::tr("chat.browser_disable").to_owned() } else { text("browserModeration") };
+                Button::new("browser-moderation")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .icon(Icon::empty().path("icons/shield.svg"))
+                    .accessibility_label(title.clone())
+                    .tooltip(title)
+                    .on_click(move |_, _, _| {
+                        send(json!({"request": "StreamerzChat", "op": "browser_setup", "shown": !enabled, "id": "chat:browser_setup"}));
+                    })
+            })
             .child(action("chat-clear", text("clear"), "eraser").on_click(|_, _, _| {
                 send(json!({"request": "StreamerzChat", "op": "clear", "id": "chat:clear"}));
             }));

@@ -493,6 +493,14 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
             put("badges", list.into());
         }
     }
+    if line.raider {
+        let key = if line.tag == tr("chat.tag.first") {
+            "chat.tag.first_raider"
+        } else {
+            "chat.tag.raider"
+        };
+        put("raidTag", tr(key).into());
+    }
     put("parts", parts(line).into());
     if !line.gif.is_empty() {
         put("gif", line.gif.clone().into());
@@ -553,6 +561,7 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     let mut model = line_model(engine, line, youtube_tag, false, &show);
     if let Some(model) = model.as_object_mut() {
         model.remove("seq");
+        model.remove("raidTag");
         model.remove("acts");
         model.insert("text".into(), flat(&line.text).into());
         for role in [
@@ -808,6 +817,7 @@ fn modes(engine: &Rc<Engine>) -> Vec<String> {
 fn texts() -> Value {
     let mut texts = json!({
         "show": tr("chat.show"), "hint": tr("chat.hint"), "messageAll": tr("chat.message_all_btn").trim(),
+        "browserModeration": tr("chat.browser_moderation"),
         "messageAllTip": tr("chat.message_all_tooltip"), "options": tr("chat.options"), "clear": tr("btn.clear"),
         "empty": tr("chat.no_connection"), "accounts": tr("nav.page.accounts"),
         "sendPlaceholder": tr("chat.send_placeholder"), "send": tr("chat.send_btn_tooltip"),
@@ -978,11 +988,20 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    let held = if hidden_ids.contains(&"twitch") {
+    let mut held = if hidden_ids.contains(&"twitch") {
         Vec::new()
     } else {
         held_of(engine)
     };
+    if !hidden_ids.contains(&"youtube") {
+        held.extend(engine.moderator_bridge.held().into_iter().map(|mut message| {
+            message["title"] = tr("chat.browser_youtube_held").into();
+            message["allow"] = tr("chat.held_approve").into();
+            message["deny"] = tr("chat.held_ban").into();
+            message["cannotBan"] = (engine.config().youtube.broadcaster.is_none() || message["userId"] == "").into();
+            message
+        }));
+    }
     let viewers_raw = engine.chat_viewers();
     let any_viewers = viewers_raw.iter().any(|v| v.is_some());
     let sum_viewers: u64 = viewers_raw.iter().flatten().copied().sum();
@@ -997,6 +1016,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "platforms": list, "connected": connected, "history": config.window.chat.save_history && !crate::memory_saver(),
         "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
+        "browserModerationEnabled": !config.moderator_bridge_token.is_empty(),
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
         "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
@@ -1100,8 +1120,37 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
         "send" => send(engine, request),
         "act" => act(engine, request),
         // A message AutoMod held: let it through or keep it out.
+        "browser_setup" => {
+            if request["shown"] == false {
+                crate::moderator_bridge::disable(engine);
+                return accepted();
+            }
+            if request["confirmed"] != true {
+                let yes = crate::host::confirm(
+                    tr("chat.browser_permission").into(),
+                    tr("dialogs.cancel"),
+                    tr("btn.set_up"),
+                );
+                if !yes.await.unwrap_or(false) {
+                    return accepted();
+                }
+            }
+            let setup = crate::moderator_bridge::setup(engine)?;
+            let folder = setup["folder"].as_str().unwrap_or_default();
+            super::prompts::notice(
+                tr("chat.browser_moderation").into(),
+                trf("chat.browser_instructions", &[("folder", folder)]),
+            );
+            crate::host::prompts_changed();
+            Ok(setup)
+        }
         "held" => {
             let id = request["msgId"].as_str().unwrap_or_default();
+            if request["platform"] == "youtube" {
+                crate::moderator_bridge::decide(engine, id, request["allow"] == true, request["confirmed"] == true)
+                    .await?;
+                return accepted();
+            }
             if !engine.held().iter().any(|h| h["msgId"] == id) {
                 return Err("that message isn't held anymore".into());
             }

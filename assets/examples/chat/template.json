@@ -155,6 +155,61 @@
         "kind": "lines",
         "default": "",
         "description": "One per line: your bots, for example"
+      },
+      {
+        "name": "showLikes",
+        "label": "Show TikTok likes",
+        "kind": "boolean",
+        "default": false,
+        "section": "TikTok likes",
+        "description": "Pin active likers to the bottom"
+      },
+      {
+        "name": "likeRows",
+        "label": "Rows",
+        "kind": "integer",
+        "default": 2,
+        "description": "Up to 5 rows"
+      },
+      {
+        "name": "likeColumns",
+        "label": "People per row",
+        "kind": "integer",
+        "default": 5,
+        "description": "Up to 10 people per row"
+      },
+      {
+        "name": "likeSeconds",
+        "label": "Combo ends after (seconds)",
+        "kind": "integer",
+        "default": 4,
+        "description": "Seconds without likes from the same person, up to 60"
+      },
+      {
+        "name": "likeAvatars",
+        "label": "Show profile pictures",
+        "kind": "boolean",
+        "default": true
+      },
+      {
+        "name": "likeSummary",
+        "label": "Show completed combos in chat",
+        "kind": "boolean",
+        "default": false,
+        "description": "Add one chat line when a like combo ends"
+      },
+      {
+        "name": "likeReserveRows",
+        "label": "Reserve space for all like rows",
+        "kind": "boolean",
+        "default": true,
+        "description": "Keep the chat in place when the like rows are empty"
+      },
+      {
+        "name": "likeSummaryText",
+        "label": "Completed combo text",
+        "kind": "text",
+        "default": "liked the stream"
       }
     ],
     "files": [
@@ -168,7 +223,7 @@
     ],
     "template": {
       "id": "streamerz.example.chat",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "author": "Streamerz",
       "pages": [
         {

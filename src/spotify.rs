@@ -37,7 +37,7 @@ pub fn event(engine: &Rc<Engine>, kind: u32, error: &str) {
 }
 
 /// A song request happened (99830 to 99835): who asked, for what, and why not when it was refused.
-pub fn request_event(engine: &Rc<Engine>, kind: u32, user: &str, track: Option<&Track>, reason: &str, position: usize) {
+pub(crate) fn request_event(engine: &Rc<Engine>, kind: u32, args: crate::model::Obj) {
     let (name, event) = match kind {
         99830 => ("Spotify Song Requested", "SongRequested"),
         99831 => ("Spotify Song Request Refused", "SongRequestRefused"),
@@ -47,20 +47,6 @@ pub fn request_event(engine: &Rc<Engine>, kind: u32, user: &str, track: Option<&
         99835 => ("Spotify Song Blocked", "SongBlocked"),
         _ => return,
     };
-    let mut args = crate::model::Obj::new();
-    args.insert("spotifyRequester".into(), user.into());
-    if let Some(t) = track {
-        args.insert("spotifyTitle".into(), t.name.clone().into());
-        args.insert("spotifyArtist".into(), t.artist().into());
-        args.insert("spotifyUri".into(), t.uri.clone().into());
-        args.insert("spotifyDurationMs".into(), t.duration_ms.into());
-    }
-    if !reason.is_empty() {
-        args.insert("spotifyReason".into(), reason.into());
-    }
-    if position > 0 {
-        args.insert("spotifyPosition".into(), position.into());
-    }
     engine.fire(kind, name, "Integrations/Spotify", "spotify", &args, |_| true);
     engine.emit("Spotify", event, || serde_json::json!(args));
 }

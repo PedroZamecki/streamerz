@@ -1501,7 +1501,10 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             kind,
             tr("overlays.import.title").into(),
             tr("overlays.import.hint"),
-            vec![field("file", tr("overlays.import.file"), "text", "".into())],
+            vec![
+                field("file", tr("overlays.import.file"), "text", "".into()),
+                field("keepBoth", tr("overlays.import.keep_both"), "bool", false.into()),
+            ],
         )),
         "new" => Ok(form(
             kind,
@@ -1769,8 +1772,9 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
                 return Err(tr("overlays.import.no_file").into());
             }
             let engine = engine.clone();
+            let keep_both = item["keepBoth"] == true;
             tokio::task::spawn_local(async move {
-                if let Err(error) = import(&engine, &source).await {
+                if let Err(error) = import(&engine, &source, keep_both).await {
                     super::prompts::notice(tr("overlays.import.title").into(), error);
                 }
             });
@@ -1883,6 +1887,7 @@ pub fn import_question(about: &Value) -> String {
         ),
         "same" => trf("overlays.import.same", &[("group", group)]),
         "replaces" => trf("overlays.import.replaces", &[("group", group)]),
+        "copy" => trf("overlays.import.copy_as", &[("group", group)]),
         _ => tr("overlays.import.new").to_owned(),
     });
     let permissions: Vec<String> = about["permissions"]
@@ -1933,7 +1938,7 @@ pub fn import_question(about: &Value) -> String {
 }
 
 /// Read a template from a file here or an `https` address, ask, and install it on a yes.
-async fn import(engine: &Rc<Engine>, source: &str) -> Result<(), String> {
+async fn import(engine: &Rc<Engine>, source: &str, keep_both: bool) -> Result<(), String> {
     let bytes = if source.starts_with("https://") || source.starts_with("http://") {
         package::download(source).await?
     } else {
@@ -1945,13 +1950,30 @@ async fn import(engine: &Rc<Engine>, source: &str) -> Result<(), String> {
         })?
     };
     let package = package::open(&bytes)?;
-    let about = package::describe(&engine.config(), &package);
-    let yes = crate::host::confirm(import_question(&about), tr("dialogs.cancel"), tr("btn.import"));
+    let mut about = package::describe(&engine.config(), &package);
+    if keep_both {
+        let group = package::copy_name(&engine.config(), &package)?;
+        about["installed"] = json!({"state": "copy", "group": group});
+        for permission in about["permissions"].as_array_mut().into_iter().flatten() {
+            permission["new"] = true.into();
+        }
+    }
+    let label = match about["installed"]["state"].as_str() {
+        Some("update" | "same" | "replaces") => tr("overlays.import.update_button"),
+        _ => tr("btn.import"),
+    };
+    let yes = crate::host::confirm(import_question(&about), tr("dialogs.cancel"), label);
     if !yes.await.unwrap_or(false) {
         return Ok(());
     }
     let mut result = Err(String::new());
-    engine.change(|config| result = package::install(config, &package));
+    engine.change(|config| {
+        result = if keep_both {
+            package::install_copy(config, &package)
+        } else {
+            package::install(config, &package)
+        }
+    });
     let (group, unsupported) = result?;
     if unsupported.is_empty() {
         crate::say(trf("overlays.import.done", &[("group", &group)]));

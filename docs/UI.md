@@ -307,8 +307,8 @@ Keep a page for what is happening and what can be done to it; put a form (starti
 prediction) in a dialog its button opens, with the action's own name on its main button (Start poll, not
 OK). Ask the least: one field per thing asked, its icon and hint saying what goes in it, and more fields
 only as they're needed (a list of answers shows two, then one more as the last is filled). Show choices
-with their logos or icons (a platform is a chip with its logo), and grey out with a reason what can't be
-picked now.
+with their logos or icons, and grey out with a reason what can't be picked now. A platform picker uses
+the shared select. Put the platform logo to the left of the name in both the selected value and the menu.
 
 A value is set with the control made for it, never typed in a code: a colour is picked (the field's widget
 `color`: a swatch that opens a palette and sliders for hue, saturation, lightness and opacity, with the
@@ -398,6 +398,12 @@ A stream ending and a chat disconnecting are separate states. A stream end gets 
 and leaves an available chat usable. For a disconnected chat, hide its messages and replace the composer
 with a compact disconnected state and reconnect and hide actions; keep its history in memory. In a combined chat, keep other chats
 usable and identify disconnected platforms in the notice.
+
+The Chat toolbar's shield sets up browser moderation and turns it off. Setup explains what the
+extension reads and shows how to load it into Chrome or Edge and connect a signed-in moderator tab.
+Twitch raid highlights belong on their exact message. YouTube held messages belong with the other
+moderator cards at the top of chat, in the YouTube column or combined view. Approve uses the connected
+tab. Ban asks for confirmation and uses the YouTube account connected in Streamerz.
 
 Active chat restrictions appear above the composer. Name the platform when more than one chat is shown,
 and include the slow mode interval when it is known. Hide the indicator when the mode is off or its chat

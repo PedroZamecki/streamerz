@@ -199,6 +199,16 @@ author, version, what is inside (counts and size), what it may do, what it needs
 every setting has a label, unused permissions, total size, no secrets (the same scan as `dev/scan_secrets.py`
 patterns on text files), user values are not exported unless ticked.
 
+A package can carry settings across a key rename in its `meta.template.migrations` map. For example,
+`{"1.0.0":{"addedReply":"msgAdded"}}` copies `addedReply` from a matching installation at version
+1.0.0 to the new `msgAdded` setting, when its type fits and `msgAdded` has no valid local value.
+Provide a mapping for each older version the update supports. Stored values, including translated
+replies, take precedence over values included by the template author.
+
+The built-in Song requests template also recognizes its original unversioned group. Choose it again
+in Actions > Templates and select Update song requests to replace the generated steps while keeping
+existing action IDs, aliases and reply text.
+
 ## 10. OBS
 
 - **Add to OBS** (when OBS is connected): creates a browser source in the current scene with the page's URL,
