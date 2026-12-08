@@ -10,7 +10,9 @@
 - [x] Align the fold button and moderation shield with the folded sidebar's page icons.
 - [ ] Verify a private broadcast on a real YouTube test channel and verify native moderation on a live
   where the connected YouTube account is a chat moderator.
-- [ ] Run the full release checks and measure hidden memory and idle CPU with Twitch and OBS connected.
+- [x] Run the full release checks and measure hidden memory and idle CPU with isolated settings.
+- [ ] Measure hidden memory and idle CPU with Twitch and OBS connected (needs a test Twitch account, so
+  the real logins are never renewed by a measured copy).
 
 ## Version 1.12.0
 

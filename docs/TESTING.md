@@ -1000,3 +1000,14 @@ forms used by the app and MCP. They used a simulated YouTube API.
 
 Real YouTube broadcast creation and live moderation, hidden performance with Twitch and OBS connected,
 Windows runtime, release packaging and signing, store publishing and GitHub artifact reuse remain open.
+
+Final checks, after aligning the sidebar's fold button and shield with the page icons:
+`python3 -P dev/check.py --windows` passed (1,428 backend and 188 frontend tests, all scenarios, Node,
+Python, locales, audit, both secret scans and the Windows type-check); its `actionlint` step needed the
+local copy on PATH and then passed. `dev/ui-smoke.py` passed in English and in `pt_BR`.
+
+Hidden, isolated settings, nothing connected, second start, three runs each: the published 1.12.0 used
+13.6 to 13.7 MB RSS and 0 CPU ticks in 60 seconds. A local versioned 1.13.0 build used 14.1 to 14.3 MB
+and 0 ticks. The difference is not Streamerz: the local build links the system's OpenSSL 4 instead of
+the OpenSSL 3 the release build uses (about 56 KiB more heap, plus larger mapped libraries), and its PSS
+was lower (6.5 against 7.5 MB).
