@@ -1136,9 +1136,14 @@ fn rebuild_lookups(cat: &Catalog) -> [HashMap<String, String>; 3] {
     [tw, kick, yt]
 }
 
-/// Every picture the picker can show, in the order it shows them (the platforms' own first), put on
-/// disk in the background while the chat keeps lines: the picker opens with them drawn.
+/// The emotes the picker can show, in the order it shows them (the platforms' own first), put on disk in
+/// the background while the chat keeps lines: the picker opens with them drawn. Emoji are left to the
+/// picker (about 1,900 pictures, 8 in 10 of what was fetched ahead, for a tab few open).
 fn warm(cat: &Catalog) {
+    crate::core::images::warm(warm_urls(cat), crate::engine::chat_keeps_lines);
+}
+
+fn warm_urls(cat: &Catalog) -> Vec<String> {
     let sets = [
         &cat.twitch_native[0],
         &cat.twitch_native[1],
@@ -1152,14 +1157,11 @@ fn warm(cat: &Catalog) {
         &cat.twitch_ffz,
     ];
     let mut seen = std::collections::HashSet::new();
-    let urls: Vec<String> = sets
-        .into_iter()
+    sets.into_iter()
         .flatten()
         .flat_map(|section| section.emotes.iter().map(|emote| emote.1.clone()))
-        .chain(groups().flat_map(|(_, emoji)| emoji.into_iter().map(twemoji)))
         .filter(|url| seen.insert(url.clone()))
-        .collect();
-    crate::core::images::warm(urls, crate::engine::chat_keeps_lines);
+        .collect()
 }
 
 fn apply_catalog(mut cat: Catalog) {
@@ -2631,6 +2633,21 @@ mod tests {
         assert!(twemoji("👨‍👩‍👧").ends_with("/1f468-200d-1f469-200d-1f467.png"));
         assert!(split("plain text").iter().all(|x| x.1.is_none()));
         assert!(groups().any(|(g, es)| g == "Smileys & Emotion" && es.contains(&"😀")));
+    }
+
+    // The first start put about 1,900 emoji pictures on disk, hidden, for a tab few open (10% of a core
+    // for minutes): only the platforms' emotes are fetched ahead, once each, in the picker's order.
+    #[test]
+    fn only_emotes_are_fetched_ahead_of_the_picker() {
+        let section = |urls: &[&str]| EmoteSection {
+            title: String::new(),
+            note: None,
+            emotes: urls.iter().map(|url| ("x".to_owned(), (*url).to_owned())).collect(),
+        };
+        let mut cat = Catalog::default();
+        cat.twitch_native[0] = vec![section(&["https://a/1", "https://a/2"])];
+        cat.twitch_7tv[0] = vec![section(&["https://a/2", "https://b/3"])];
+        assert_eq!(warm_urls(&cat), ["https://a/1", "https://a/2", "https://b/3"]);
     }
 
     #[test]
