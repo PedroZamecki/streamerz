@@ -2042,6 +2042,7 @@ pub(super) fn card_body(
             "ban" => ("ban", 0),
             "unban" => ("rotate-ccw", 0),
             "unmute" => ("volume-2", 0),
+            "warn" => ("triangle-alert", 0),
             "mod" => ("shield", 0),
             "unmod" => ("shield-off", 0),
             _ => continue,

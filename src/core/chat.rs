@@ -2087,6 +2087,10 @@ fn card_extras(engine: &Rc<Engine>, line: &Line) -> Vec<&'static str> {
     {
         out.push("unban");
     }
+    // Twitch's warning: they see the reason and must accept it before they chat again.
+    if line.platform == "twitch" && me.moderates() && !line.moderator {
+        out.push("warn");
+    }
     // A ban made by mistake is lifted from the same card (the person's lines stay in the chat).
     if matches!(line.platform.as_str(), "twitch" | "kick") && me.moderates() && !line.moderator {
         out.push("unban");
@@ -2100,8 +2104,42 @@ fn card_extras(engine: &Rc<Engine>, line: &Line) -> Vec<&'static str> {
     out
 }
 
-/// A card's extra: the platform's own sub-action, as an action would run it (dev mode keeps it).
-fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str) {
+/// A card's extra: the platform's own sub-action, as an action would run it (dev mode keeps it). A Twitch
+/// warning takes its reason from `reason`, or asks for one.
+fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str, reason: Option<String>) {
+    if act == "warn" {
+        let Some(reason) = reason else {
+            let answer = crate::host::input(
+                trf("chat.warn_title", &[("user", &line.user)]),
+                tr("chat.warn_prompt").to_owned(),
+                String::new(),
+            );
+            let (engine, line) = (engine.clone(), line.clone());
+            tokio::task::spawn_local(async move {
+                if let Ok(Some(reason)) = answer.await {
+                    if !reason.trim().is_empty() {
+                        card_extra(&engine, &line, "warn", Some(reason.trim().to_owned()));
+                    }
+                }
+            });
+            return;
+        };
+        let what = format!("/warn {} {reason}", line.user);
+        if engine.dev_out(&line.platform, &what, false) {
+            engine.chat_note(&line.platform, format!("(dev, not sent) {what}"));
+            return;
+        }
+        let settings = json!({"userLogin": line.user, "reason": reason});
+        let settings = settings.as_object().cloned().unwrap_or_default();
+        let (engine, platform) = (engine.clone(), line.platform.clone());
+        tokio::task::spawn_local(async move {
+            let (_, outcome) = engine.execute_one(565, settings).await;
+            if let Some(error) = outcome.error {
+                engine.chat_note(&platform, format!("{what}: {error}"));
+            }
+        });
+        return;
+    }
     let what = format!("/{act} {}", line.user);
     if engine.dev_out(&line.platform, &what, false) {
         engine.chat_note(&line.platform, format!("(dev, not sent) {what}"));
@@ -2337,11 +2375,15 @@ fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         return Err("seq or platform and userId: the chatter to moderate".into());
     }
     let act = request["act"].as_str().unwrap_or_default();
-    if matches!(act, "unban" | "unmute" | "mod" | "unmod") {
+    if matches!(act, "unban" | "unmute" | "mod" | "unmod" | "warn") {
         if !card_extras(engine, &line).contains(&act) {
             return Err(format!("{act} is not possible for them"));
         }
-        card_extra(engine, &line, act);
+        let reason = request["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        card_extra(engine, &line, act, reason.map(str::to_owned));
         return Ok(json!({"accepted": true}));
     }
     // A Twitch pin can be managed from the pin banner, even after its line left the log.
@@ -2554,6 +2596,10 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     if !details.iter().any(|row| row["key"] == "userId") {
         details.push(json!({"key": "userId", "value": line.user_id}));
     }
+    let labels = json!({"timeout": if platform == "tiktok" { tr("chat.mute_5m") } else { tr("chat.timeout_10m") },
+        "ban": if platform == "tiktok" { tr("chat.act_block") } else { tr("chat.act_ban") }, "delete": tr("chat.act_delete_message"),
+        "unban": tr("chat.act_unban"), "unmute": tr("chat.act_unmute"), "warn": tr("chat.act_warn"), "mod": tr("chat.act_mod"), "unmod": tr("chat.act_unmod"),
+        "profile": tr("btn.open_profile"), "close": tr("dialogs.close")});
     Ok(json!({"card": {
         "details": details, "detailsLabel": tr("card.details"), "recentShort": tr("card.recent_short"), "copied": tr("chat.copied"),
         "id": id, "seq": line.seq, "loading": !lookup, "pending": pending, "user": shown_name(&line, true), "userId": line.user_id,
@@ -2565,10 +2611,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "groupsTip": tr("card.groups_tip"), "recent": tr("card.recent"),
         // TikTok's card mutes for 5 minutes (its longest timed mute) and blocks instead of banning.
         "timeoutSecs": if platform == "tiktok" { 300 } else { 600 },
-        "labels": {"timeout": if platform == "tiktok" { tr("chat.mute_5m") } else { tr("chat.timeout_10m") },
-            "ban": if platform == "tiktok" { tr("chat.act_block") } else { tr("chat.act_ban") }, "delete": tr("chat.act_delete_message"),
-            "unban": tr("chat.act_unban"), "unmute": tr("chat.act_unmute"), "mod": tr("chat.act_mod"), "unmod": tr("chat.act_unmod"),
-            "profile": tr("btn.open_profile"), "close": tr("dialogs.close")},
+        "labels": labels,
         "noMessages": tr("lists.community.card_no_messages"),
         "profile": engine_profile(&platform, &line),
     }}))
@@ -3522,8 +3565,22 @@ mod tests {
                 crate::roles::set(platform, crate::roles::Role::Moderator, "me");
                 assert!(card_extras(&engine, &line).contains(&"unban"), "{platform}");
                 assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "unban"})).is_ok());
+                // Twitch's warning, with the reason it shows them (Kick has none).
+                let warn = request_sync(
+                    &engine,
+                    json!({"op": "act", "seq": seq, "act": "warn", "reason": " spam "}),
+                );
+                assert_eq!(warn.is_ok(), platform == "twitch", "{platform}: {warn:?}");
                 crate::roles::clear(platform);
             }
+            let page = read(&engine, &json!({})).unwrap();
+            let notes: Vec<&str> = page["chat"]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|line| line["text"].as_str())
+                .collect();
+            assert!(notes.contains(&"(dev, not sent) /warn bob spam"), "{notes:?}");
         });
     }
 

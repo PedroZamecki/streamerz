@@ -61,7 +61,7 @@
   account's own profile card on the live), mutes (5 s, 30 s, 1 min, 5 min or until the live ends), unmutes
   and blocks from a line's hover bar, its right-click menu and the user card, through the extension's
   signed requests. Phrase rules mute and block on TikTok too. A Twitch or Kick moderator lifts a ban from
-  the user card. TikTok has no message delete or pin on the web.
+  the user card, and a Twitch one warns with a reason (they accept it before chatting again). TikTok has no message delete or pin on the web.
 - [x] Localize the bundled Chat overlay's like settings and summary default. Update liker rows by user
   and unsubscribe while the feature is off.
 - [x] Bound pending external events by count and bytes, bound TikTok frame ingress, and skip creating

@@ -411,7 +411,8 @@ tab. Ban asks for confirmation and uses the YouTube account connected in Streame
 A line's moderation is the same on its hover bar, its right-click menu and the user card, and only what
 our role allows on that platform is offered. Each platform keeps its own words and icons: on TikTok a
 timeout is Mute (a volume-x icon, TikTok's own durations, "Until the live ends" last) and a ban is Block;
-the card lifts them with Unmute, and with Unban on Twitch and Kick. Durations are a submenu with the
+the card lifts them with Unmute, and with Unban on Twitch and Kick, where Twitch also has Warn (asks for the
+reason). Durations are a submenu with the
 action's icon.
 
 Quick actions appear in the Chat toolbar, user card, message or event when an enabled action opts
