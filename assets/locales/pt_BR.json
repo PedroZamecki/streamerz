@@ -3222,5 +3222,7 @@
   "moderation.tiktok_done_unmute": "{user} pode comentar de novo",
   "moderation.tiktok_done_block": "{user} bloqueado da LIVE",
   "moderation.tiktok_in_chat": "Pelo chat",
-  "moderation.coverage_in_chat": "Menus do chat"
+  "moderation.coverage_in_chat": "Menus do chat",
+  "requirements.not_owner": "Só a conta dona do canal pode fazer isso. Você está conectado como {account} e lendo {channel}.",
+  "requirements.tiktok_bridge": "O envio para o TikTok passa pela extensão do navegador, que não está conectada. Configure em Contas, TikTok."
 }

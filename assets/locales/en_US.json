@@ -3222,5 +3222,7 @@
   "moderation.tiktok_done_unmute": "Unmuted {user}",
   "moderation.tiktok_done_block": "Blocked {user} from the live",
   "moderation.tiktok_in_chat": "From the chat",
-  "moderation.coverage_in_chat": "Chat menus"
+  "moderation.coverage_in_chat": "Chat menus",
+  "requirements.not_owner": "Only the channel owner's account can do this. You're logged in as {account} and reading {channel}.",
+  "requirements.tiktok_bridge": "Sending to TikTok goes through the browser extension, which isn't connected. Set it up in Accounts, TikTok."
 }
