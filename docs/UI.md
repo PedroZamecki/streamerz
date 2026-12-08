@@ -138,6 +138,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | Loading remote pictures in batches | `images.rs` (`Pictures`: bounded cache, queue or computed set, `"images"` requests) | a per-control image map and request loop |
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
+| A tooltip on a page's row, line or cell | `tip.rs` (`tip(text, on_page)`, with `on_page` read once per render): hidden when a dialog opened while it waited (a double-click that opens an editor) | `Tooltip::new(..).build` in a closure, which GPUI shows over the dialog |
 
 Cards: a section with `"card": true` draws as a rounded, bordered panel, two to a row when the window is
 wide (one when narrow): its logo and title with a short state at the right (`state`: health, text, and a

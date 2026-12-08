@@ -23,4 +23,5 @@ pub mod rows;
 pub mod sections;
 pub mod slot;
 pub mod tabs;
+pub mod tip;
 pub mod tree;
