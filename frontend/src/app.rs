@@ -1741,7 +1741,7 @@ mod tests {
         let (window, frontend) = open(cx);
         let page = |selected: &str, kind: &str| {
             json!({
-                "id": format!("read:1"),
+                "id": "read:1",
                 "domain": "moderation",
                 "tabs": {
                     "selected": selected,
