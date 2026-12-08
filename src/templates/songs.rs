@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 pub const GROUP: &str = "Song requests";
 const ID: &str = "streamerz.song-requests";
-const VERSION: &str = "2.0.0";
+const VERSION: &str = "2.1.0";
 const ITEM_KEY: &str = "streamerzSongRequestOperation";
 
 const ADDED_REPLY_V1: &str = "%spotifyArtist% - %spotifyTitle% requested by @%user% has been added to the queue (#%spotifyPosition%, plays in %spotifyTimeToPlay%).";
@@ -232,7 +232,7 @@ fn on_platform(platform: &str, inner: Vec<Obj>) -> Obj {
 
 /// The reply on the platform the command came from, unless there is nothing to say.
 fn replies() -> Vec<Obj> {
-    ["twitch", "youtube", "kick"]
+    ["twitch", "youtube", "kick", "tiktok"]
         .iter()
         .map(|p| {
             let said = with(
@@ -349,8 +349,6 @@ pub fn made() -> Made {
             }
         }
         let mut c = command(&format!("Song requests: {what}"), alias, "", cooldown);
-        // TikTok cannot send a message back.
-        c.commands[0].insert("sources".into(), (1 | 1024 | 2_097_152).into());
         c.commands[0].insert("group".into(), GROUP.into());
         let id = c.commands[0]["id"].as_str().unwrap_or_default().to_string();
         let mut subs = vec![with(new_sub(99802), fields)];
@@ -644,7 +642,7 @@ pub(crate) fn install_with(c: &mut crate::Config, mut made: Made, options: Optio
 /// The platforms the group's commands answer on (what the template offers, on no more platforms
 /// than those here), so a command put back never answers where the others were turned off.
 fn inherited_scope(c: &crate::Config, group: &str) -> Option<u64> {
-    let offered: u64 = 1 | 1024 | 2_097_152;
+    let offered: u64 = 1 | 1024 | 2_097_152 | 4_194_304;
     let here = c
         .commands
         .iter()
@@ -692,8 +690,20 @@ fn merge_steps(old: &mut Vec<crate::model::Obj>, new: &[crate::model::Obj]) {
             .values()
             .any(|v| v.as_str().is_some_and(|s| s.contains("%spotifyReply%")));
     });
-    if !replies {
-        old.extend(new.iter().skip(1).cloned());
+    // The replies, or those of a platform the template answers on since (TikTok, in 2.1.0). Replies
+    // made here another way are left as they are.
+    let answers = |step: &crate::model::Obj| {
+        (step["type"] == 120 && step["input"] == "%commandSource%").then(|| step["value"].clone())
+    };
+    let here: Vec<Value> = old.iter().filter_map(answers).collect();
+    let missing: Vec<crate::model::Obj> = new
+        .iter()
+        .skip(1)
+        .filter(|step| !replies || !here.is_empty() && answers(step).is_some_and(|p| !here.contains(&p)))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        old.extend(missing);
         crate::edit::renumber(old);
     }
 }
@@ -909,6 +919,46 @@ mod tests {
             .unwrap();
         assert_eq!(skip_cmd["enabled"], false, "a command turned off stays off");
         assert_eq!(config.commands.len(), made().commands.len());
+    }
+
+    /// Song requests answer on TikTok since its replies go out through the browser extension. An older
+    /// copy gets the TikTok reply on update, and its commands keep the platforms chosen here.
+    #[test]
+    fn song_requests_answer_on_tiktok_and_an_update_adds_the_reply() {
+        let fresh = made();
+        assert!(fresh
+            .commands
+            .iter()
+            .all(|c| c["sources"].as_u64().unwrap() & 4_194_304 != 0));
+        let tiktok_reply = |a: &crate::model::Action| {
+            let mut found = false;
+            crate::edit::walk(&a.sub_actions, &mut |o| found |= o.get("type") == Some(&json!(43001)));
+            found
+        };
+        assert!(fresh.actions.iter().all(tiktok_reply));
+        let mut config = installed();
+        for c in &mut config.commands {
+            c.insert("sources".into(), 1.into());
+        }
+        // A 2.0.0 copy: the replies on Twitch, YouTube and Kick only.
+        for a in &mut config.actions.actions {
+            a.sub_actions.retain(|s| s.get("value") != Some(&json!("tiktok")));
+            assert!(!tiktok_reply(a));
+        }
+        older(&mut config);
+        install(&mut config, made()).unwrap();
+        assert!(config.actions.actions.iter().all(tiktok_reply));
+        assert!(
+            config.commands.iter().all(|c| c["sources"] == 1),
+            "the platforms chosen here stay"
+        );
+        let request = request(&config);
+        let replies = request
+            .sub_actions
+            .iter()
+            .filter(|s| s.get("input") == Some(&json!("%commandSource%")))
+            .count();
+        assert_eq!(replies, 4, "no reply is added twice");
     }
 
     #[test]

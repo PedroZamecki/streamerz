@@ -4409,8 +4409,8 @@ mod tree_tests {
                 config
                     .commands
                     .iter()
-                    .all(|cmd| cmd["sources"].as_u64().unwrap_or(0) & 4_194_304 == 0),
-                "update must not add TikTok to song request command sources"
+                    .all(|cmd| cmd["sources"] == 1 | 1024 | 2_097_152 | 4_194_304),
+                "an update must keep the platforms each command answers on, not take the options'"
             );
         });
     }
