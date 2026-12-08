@@ -57,6 +57,11 @@
   YouTube holds independently of the available approval controls. Report moderation results in the workspace.
 - [x] Let actions opt into Chat, user card, message and event quick actions. Use the selected line or user
   for contextual arguments and give desktop and MCP the same operation.
+- [x] Moderate TikTok from the chat: a host, or a moderator TikTok gave those rights (read from the
+  account's own profile card on the live), mutes (5 s, 30 s, 1 min, 5 min or until the live ends), unmutes
+  and blocks from a line's hover bar, its right-click menu and the user card, through the extension's
+  signed requests. Phrase rules mute and block on TikTok too. A Twitch or Kick moderator lifts a ban from
+  the user card. TikTok has no message delete or pin on the web.
 - [x] Localize the bundled Chat overlay's like settings and summary default. Update liker rows by user
   and unsubscribe while the feature is off.
 - [x] Bound pending external events by count and bytes, bound TikTok frame ingress, and skip creating
@@ -233,7 +238,7 @@ See `docs/MODERATION-FEASIBILITY.md` for platform capabilities and verification 
 - [x] Add Twitch bans and timeouts, AutoMod review, unban requests, suspicious users and supported protection settings, using the documented APIs and EventSub.
 - [ ] Add Kick moderation actions and available activity, and investigate authenticated access to its dashboard lists and settings.
 - [x] Add YouTube moderation actions and locally known bans, preserving ban IDs and marking incomplete history.
-- [ ] Verify TikTok's authenticated LIVE moderation lists and actions, and integrate the verified capabilities through the browser bridge.
+- [ ] Verify TikTok's authenticated LIVE moderation lists and actions, and integrate the verified capabilities through the browser bridge. Mute, unmute and block are integrated (endpoints read from TikTok's web bundle: `/webcast/room/silence/`, `/webcast/room/unsilence/`, `/webcast/room/kick/user/`, rights from `/webcast/user/` `user_attr`); left: a live test on a moderated live, and the lists.
 - [x] Add explicitly linked platform identities and selected cross-platform actions with individual results.
 - [ ] Build the moderation workspace with shared controls, verify narrow and wide screenshots, test MCP and real services where available, and record results.
 
@@ -1231,8 +1236,8 @@ above need them.
 
 - [x] Add User to Group, Remove User from Group, User in Group, Add Random Users, Get User Info for
   Target (from what the chat has seen)
-- Later, its own version: Mute, Unmute, Remove from LIVE, Delete Comment, Add Moderator, Remove
-  Moderator. Each is captured from TikTok's own request on the user's live, acting only on a second test
+- [x] Mute, Unmute and Remove from LIVE (block) from the chat, 1.12.0 (live test pending).
+- Later, its own version: Add Moderator, Remove Moderator (TikTok's web has no Delete Comment). Each is captured from TikTok's own request on the user's live, acting only on a second test
   account, never on viewers.
 
 ### Chat page
