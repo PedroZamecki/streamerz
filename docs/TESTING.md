@@ -958,3 +958,22 @@ Linux builds against staging, the Secret Service locked/missing paths on a real 
 | Hidden release binary memory and CPU (isolated config, disconnected, 10 s after 8 s settle) | RSS 6,568 KiB, PSS 1,997 KiB, idle CPU 0.20% (2 ticks). |
 
 Not run / unavailable locally: native `dpkg-deb` and `rpm` commands (not installed on Arch Linux; archive contents were verified with `ar`/`tar` and `bsdtar` instead), hidden RSS and idle CPU with live Twitch and OBS connected, live signed-in Twitch and YouTube moderator sessions, Windows runtime execution and Windows smoke, GPG/Ed25519/Authenticode release signing, extension store publishing, and GitHub Actions PR-to-main artifact reuse.
+
+### Final 1.12.0 verification (2026-12-08)
+
+Ran `LC_ALL=C python3 -P dev/check.py --release --windows` on the final code. The shared check's only
+failure was the history scan across all local refs. It found 22 home-path references in unrelated
+local history. The same scan passed with zero findings in a checkout containing the release branch
+and its full ancestry. The staged scan and commitlint also passed.
+
+| Check | Result |
+| --- | --- |
+| Formatting, Clippy and Rust tests | Passed. Backend 1,427 passed and 14 ignored, frontend 186 passed, voice 5 passed. |
+| Scripts, locales, security audit and workflows | 97 Node tests, subathon overlay and 61 Python tests passed. Locale check and `actionlint` 1.7.7 passed. `cargo audit` found zero vulnerabilities and 10 allowed warnings. |
+| Windows cross-check | `cargo xwin check --locked --target x86_64-pc-windows-msvc --target-dir target/xwin` passed. |
+| Desktop smoke | Built the `fast` profile with `dev-ui`. `dev/ui-smoke.py` passed on `DISPLAY=:99` in English and passed Portuguese layout checks at 540 and 1100 px. The hidden development backend used 8,856 KiB RSS and 0.00% idle CPU. |
+| Linux release and extensions | The shared check and the `STREAMERZ_VERSION=v1.12.0` build each passed all 192 scenarios. Built the AppImage, standalone, Debian, RPM, Arch and Flatpak repository outputs and ran `dev/check-packages.sh` with Ubuntu's `dpkg-deb` and `rpm` in a container. Linux Streamerz-Voice and all three extension zips built. |
+| Hidden production binaries | Published 1.11.0 used 6,356 KiB RSS, 2,322 KiB PSS and 0.00% idle CPU. The `STREAMERZ_VERSION=v1.12.0` build used 5,296 KiB RSS, 1,061 KiB PSS and 0.10% idle CPU. Both ran on `DISPLAY=:99` with isolated settings and no live connections, sampled over 10 seconds after an 8-second settle. |
+
+Native Windows runtime, live moderation sessions, hidden performance with Twitch and OBS connected,
+release signing, store publishing and GitHub Actions artifact reuse were outside this local run.
