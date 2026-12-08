@@ -796,6 +796,12 @@ pub fn room_facts() -> RoomFacts {
     ROOM.with_borrow(Clone::clone)
 }
 
+/// What the room lookup says, for tests.
+#[cfg(test)]
+pub fn set_room_facts(facts: RoomFacts) {
+    ROOM.with_borrow_mut(|room| *room = facts);
+}
+
 /// A title set from here: what the live is called now.
 pub fn room_titled(title: &str) {
     ROOM.with_borrow_mut(|facts| facts.title = title.to_owned());
