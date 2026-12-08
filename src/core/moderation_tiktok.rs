@@ -95,6 +95,7 @@ struct ContextStamp {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum OutcomeKind {
+    Done,
     HandedOff,
     Stale,
     Timeout,
@@ -104,6 +105,7 @@ enum OutcomeKind {
 impl OutcomeKind {
     fn id(self) -> &'static str {
         match self {
+            Self::Done => "done",
             Self::HandedOff => "handed_off",
             Self::Stale => "stale",
             Self::Timeout => "timeout",
@@ -113,7 +115,7 @@ impl OutcomeKind {
 
     fn health(self) -> &'static str {
         match self {
-            Self::HandedOff => "up",
+            Self::Done | Self::HandedOff => "up",
             Self::Stale | Self::Timeout => "attention",
             Self::Failed => "down",
         }
@@ -140,6 +142,219 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+    static RIGHTS: RefCell<Rights> = RefCell::default();
+}
+
+/// What the signed-in account may do in the live being read, as TikTok's profile card said.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rights {
+    /// The room and account the answer was for: another room or account asks again.
+    room: String,
+    me: String,
+    pub mute: bool,
+    pub block: bool,
+}
+
+/// Our rights from a profile card's `user_attr`: a moderator (`is_admin`) with permission 2 mutes,
+/// with 3 blocks (TikTok's live page reads them the same way).
+fn rights_from(attr: &Value) -> (bool, bool) {
+    if attr["is_admin"] != true && attr["is_super_admin"] != true {
+        return (false, false);
+    }
+    let granted = |key: &str| {
+        let value = &attr["admin_permissions"][key];
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|v| v.parse().ok()))
+            .unwrap_or(0)
+            > 0
+    };
+    (granted("2"), granted("3"))
+}
+
+/// What we may do in this live from the chat: the owner everything, a moderator what TikTok granted.
+pub fn rights(engine: &Engine) -> (bool, bool) {
+    let (role, me) = crate::roles::get("tiktok");
+    if role == crate::roles::Role::Broadcaster {
+        return (true, true);
+    }
+    let room = engine.tiktok().and_then(|t| t.room_id()).unwrap_or_default();
+    RIGHTS.with_borrow(|r| {
+        if r.room == room && r.me == me && !room.is_empty() {
+            (r.mute, r.block)
+        } else {
+            (false, false)
+        }
+    })
+}
+
+/// [`rights`] for the account the chat knows, without the room (the chat asks per line; a new live
+/// asks TikTok again and replaces it).
+pub fn chat_rights() -> (bool, bool) {
+    let (role, me) = crate::roles::get("tiktok");
+    if role == crate::roles::Role::Broadcaster {
+        return (true, true);
+    }
+    RIGHTS.with_borrow(|r| {
+        if r.me == me && !me.is_empty() {
+            (r.mute, r.block)
+        } else {
+            (false, false)
+        }
+    })
+}
+
+/// Dev mode: rights as if TikTok had granted them to `me`, so the chat can be tried without a live.
+pub fn simulate_rights(me: &str, mute: bool, block: bool) {
+    RIGHTS.with_borrow_mut(|r| {
+        *r = Rights {
+            room: String::new(),
+            me: me.to_owned(),
+            mute,
+            block,
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_rights(engine: &Engine, mute: bool, block: bool) {
+    let room = engine.tiktok().and_then(|t| t.room_id()).unwrap_or_default();
+    let me = crate::roles::get("tiktok").1;
+    RIGHTS.with_borrow_mut(|r| *r = Rights { room, me, mute, block });
+}
+
+/// Asks TikTok whether the signed-in account moderates the live being read (a viewer until it says),
+/// and sets our TikTok role from it. Called when the live or the extension's account changes.
+pub async fn settle(engine: &Rc<Engine>) {
+    let me = engine.tiktok_bridge.uid();
+    let room = engine.tiktok().and_then(|t| t.room_id()).unwrap_or_default();
+    if me.is_empty() || room.is_empty() || !engine.tiktok_connected() || !engine.tiktok_bridge.ready() {
+        return;
+    }
+    RIGHTS.with_borrow_mut(|r| *r = Rights::default());
+    let card = match crate::tiktok_bridge::profile_card(engine, &me).await {
+        Ok(card) => card,
+        Err(why) => {
+            crate::say(format!(
+                "TikTok: couldn't check this account's moderator rights ({why})"
+            ));
+            return;
+        }
+    };
+    let (mute, block) = rights_from(&card["user_attr"]);
+    RIGHTS.with_borrow_mut(|r| {
+        *r = Rights {
+            room,
+            me: me.clone(),
+            mute,
+            block,
+        }
+    });
+    let (known, id) = crate::roles::get("tiktok");
+    if id == me && known != crate::roles::Role::Broadcaster {
+        let role = if mute || block {
+            crate::roles::Role::Moderator
+        } else {
+            crate::roles::Role::Viewer
+        };
+        if crate::roles::set("tiktok", role, &me) && role.moderates() {
+            crate::say("TikTok: this account is a moderator here".to_owned());
+        }
+    }
+    crate::host::changed();
+}
+
+/// A moderation done from the chat, kept as the tab's last outcome.
+fn record(target: &str, result: &Result<(), String>, done: String) {
+    let at = crate::fmt::now_secs().min(i64::MAX as u64) as i64;
+    let (kind, message) = match result {
+        Ok(()) => (OutcomeKind::Done, done),
+        Err(why) => (OutcomeKind::Failed, why.clone()),
+    };
+    STATE.with_borrow_mut(|state| {
+        state.outcome = Some(OutcomeRecord {
+            kind,
+            url: String::new(),
+            target_user: target.to_owned(),
+            reused_tab: None,
+            message,
+            at,
+        })
+    });
+    crate::host::changed();
+}
+
+/// A viewer's `sec_uid`: what their messages said (kept with the chatter), else TikTok's profile card.
+async fn sec_uid(engine: &Rc<Engine>, user_id: &str) -> Result<String, String> {
+    let seen = engine
+        .chatter("tiktok", user_id)
+        .and_then(|c| c.args.get("secUid").and_then(Value::as_str).map(str::to_owned))
+        .filter(|s| !s.is_empty());
+    if let Some(sec) = seen {
+        return Ok(sec);
+    }
+    let card = crate::tiktok_bridge::profile_card(engine, user_id).await?;
+    Ok(card["sec_uid"].as_str().unwrap_or_default().to_owned())
+}
+
+/// TikTok's mute choices as the chat offers them: (seconds, label), 0 being the whole live.
+pub fn mute_choices() -> Value {
+    json!([5, 30, 60, 300, 0].map(|secs| json!([secs, mute_label(secs)])))
+}
+
+fn mute_label(secs: u64) -> String {
+    tr(match secs {
+        5 => "chat.timeout_5s",
+        30 => "chat.timeout_30s",
+        60 => "chat.timeout_1m",
+        300 => "chat.timeout_5m",
+        _ => "chat.timeout_live",
+    })
+    .to_owned()
+}
+
+/// What the chat does to a TikTok viewer: mute (`Some(seconds)`, 0 the whole live), unmute, block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatAct {
+    Mute(u64),
+    Unmute,
+    Block,
+}
+
+/// Mutes, unmutes or blocks `user` (shown as `name`) in the live being read, if TikTok lets us.
+pub async fn chat_act(engine: &Rc<Engine>, user_id: &str, name: &str, act: ChatAct) -> Result<(), String> {
+    let (mute, block) = rights(engine);
+    let allowed = match act {
+        ChatAct::Mute(_) | ChatAct::Unmute => mute,
+        ChatAct::Block => block,
+    };
+    let result = if !allowed {
+        Err(tr("moderation.tiktok_no_rights").to_string())
+    } else if user_id.is_empty() {
+        Err(tr("moderation.tiktok_select").to_string())
+    } else {
+        match sec_uid(engine, user_id).await {
+            Err(why) => Err(why),
+            Ok(sec) => match act {
+                ChatAct::Mute(secs) => crate::tiktok_bridge::mute(engine, user_id, &sec, secs).await,
+                ChatAct::Unmute => crate::tiktok_bridge::unmute(engine, user_id, &sec).await,
+                ChatAct::Block => crate::tiktok_bridge::block(engine, user_id, &sec).await,
+            },
+        }
+    };
+    let done = match act {
+        ChatAct::Mute(secs) => match crate::tiktok_bridge::mute_seconds(secs) {
+            0 => trf("moderation.tiktok_done_mute_live", &[("user", name)]),
+            secs => trf(
+                "moderation.tiktok_done_mute",
+                &[("user", name), ("time", &mute_label(secs))],
+            ),
+        },
+        ChatAct::Unmute => trf("moderation.tiktok_done_unmute", &[("user", name)]),
+        ChatAct::Block => trf("moderation.tiktok_done_block", &[("user", name)]),
+    };
+    record(name, &result, done);
+    result
 }
 
 #[cfg(test)]
@@ -618,6 +833,20 @@ pub fn table(engine: &Rc<Engine>) -> Value {
         "health": if cap.can_handoff() { "standby" } else { "off" },
         "text": tr("moderation.native_handoff")
     });
+    // From the chat when TikTok lets this account do it in the live being read, else in TikTok.
+    let (can_mute, can_block) = if stamp.live { rights(engine) } else { (false, false) };
+    let in_chat = |can: bool| {
+        if can {
+            (
+                json!({"health": "up", "text": tr("moderation.tiktok_in_chat")}),
+                tr("moderation.coverage_in_chat"),
+            )
+        } else {
+            (handoff_cell.clone(), tr("moderation.coverage_native_handoff"))
+        }
+    };
+    let (mute_cell, mute_coverage) = in_chat(can_mute);
+    let (block_cell, block_coverage) = in_chat(can_block);
 
     let mut rows = vec![
         json!({
@@ -670,8 +899,8 @@ pub fn table(engine: &Rc<Engine>) -> Value {
             "enabled": true,
             "cells": [
                 tr("moderation.tiktok_cap_mute"),
-                handoff_cell.clone(),
-                tr("moderation.coverage_native_handoff"),
+                mute_cell,
+                mute_coverage,
                 tr("moderation.tiktok_mute_detail")
             ]
         }),
@@ -681,8 +910,8 @@ pub fn table(engine: &Rc<Engine>) -> Value {
             "enabled": true,
             "cells": [
                 tr("moderation.tiktok_cap_block"),
-                handoff_cell,
-                tr("moderation.coverage_native_handoff"),
+                block_cell,
+                block_coverage,
                 tr("moderation.tiktok_block_detail")
             ]
         }),
@@ -765,6 +994,8 @@ pub fn table(engine: &Rc<Engine>) -> Value {
             "live": stamp.live,
             "roomId": stamp.room_id,
             "automatedModeration": false,
+            "chatMute": can_mute,
+            "chatBlock": can_block,
             "listApiAvailable": false,
             "nativeHandoffAvailable": cap.can_handoff()
         },
@@ -842,6 +1073,24 @@ mod tests {
             c.tiktok.channel = channel.into();
         });
         engine
+    }
+
+    #[test]
+    fn our_rights_are_read_the_way_tiktoks_live_page_reads_them() {
+        assert_eq!(rights_from(&json!({})), (false, false), "not a moderator");
+        assert_eq!(
+            rights_from(&json!({"is_admin": true, "admin_permissions": {"2": 1, "3": 0}})),
+            (true, false)
+        );
+        assert_eq!(
+            rights_from(&json!({"is_admin": true, "admin_permissions": {"2": "1", "3": "1"}})),
+            (true, true)
+        );
+        assert_eq!(
+            rights_from(&json!({"is_admin": false, "admin_permissions": {"2": 1}})),
+            (false, false),
+            "permissions without the moderator mark count for nothing"
+        );
     }
 
     #[test]

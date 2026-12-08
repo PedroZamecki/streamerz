@@ -320,6 +320,7 @@ fn user(u: Msg, common: Msg) -> Value {
     json!({
         "userId": u.int(1).to_string(),
         "uniqueId": u.str(38),
+        "secUid": u.str(46),
         "nickname": u.str(3),
         "profilePictureUrl": pic,
         "badgeUrls": user_badge_urls(u),
@@ -770,6 +771,7 @@ pub(crate) async fn room_from_response(channel: &str, v: &Value, known_account: 
         *facts = RoomFacts {
             title: live["title"].as_str().unwrap_or_default().trim().to_owned(),
             since: live["startTime"].as_i64().filter(|at| *at > 0),
+            owner: v["data"]["user"]["id"].as_str().unwrap_or_default().to_owned(),
         }
     });
     Ok(room)
@@ -781,6 +783,8 @@ pub struct RoomFacts {
     pub title: String,
     /// When it started (Unix seconds).
     pub since: Option<i64>,
+    /// The channel's user id (who owns the room), which TikTok's moderation lookups name.
+    pub owner: String,
 }
 
 thread_local! {
@@ -812,6 +816,7 @@ fn last_room(v: &Value) -> Option<RoomFacts> {
     (v["statusCode"].as_i64() == Some(0) && !title.is_empty()).then(|| RoomFacts {
         title: title.to_owned(),
         since: live["startTime"].as_i64().filter(|at| *at > 0),
+        owner: v["data"]["user"]["id"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
@@ -898,7 +903,8 @@ mod tests {
             last_room(&ended),
             Some(RoomFacts {
                 title: "VOLTEI".into(),
-                since: Some(1796495754)
+                since: Some(1796495754),
+                owner: String::new(),
             })
         );
         let untitled = json!({"statusCode": 0, "data": {"liveRoom": {"title": "", "startTime": 0}}});

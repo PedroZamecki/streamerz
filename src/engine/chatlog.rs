@@ -2216,6 +2216,11 @@ impl Engine {
             let e = self.clone();
             tokio::task::spawn_local(async move { e.kick_role().await });
         }
+        // TikTok says on a person's card in the live whether we moderate it, and what we may do.
+        if role == Role::Viewer && platform == "tiktok" {
+            let e = self.clone();
+            tokio::task::spawn_local(async move { crate::core::moderation_tiktok::settle(&e).await });
+        }
     }
 
     /// Our user id on `platform` ("" when not logged in as the broadcaster there).
@@ -2470,6 +2475,9 @@ impl Engine {
     pub fn moderate_with(self: &Rc<Self>, l: &Line, act: Moderate, done: impl FnOnce(Result<bool, String>) + 'static) {
         let what = match act {
             Moderate::Delete => format!("/delete {}", l.msg_id),
+            // TikTok's words: a timeout is a mute (0 until the live ends), a ban blocks from the live.
+            Moderate::Timeout(s) if l.platform == "tiktok" => format!("/mute {} {s}", l.user),
+            Moderate::Ban if l.platform == "tiktok" => format!("/block {}", l.user),
             Moderate::Timeout(s) => format!("/timeout {} {s}", l.user),
             Moderate::Ban => format!("/ban {}", l.user),
             Moderate::Pin(_) => format!("/pin {}", l.msg_id),
@@ -2550,6 +2558,15 @@ impl Engine {
                     .map(drop),
                 ("youtube", Moderate::Timeout(s)) => e.youtube_start().timeout_user("", &l.user_id, s).await,
                 ("youtube", Moderate::Ban) => e.youtube_start().ban_user("", &l.user_id).await,
+                // TikTok: a timeout is one of its mutes, a ban blocks them from the live.
+                ("tiktok", Moderate::Timeout(s)) => {
+                    use crate::core::moderation_tiktok::{chat_act, ChatAct};
+                    chat_act(&e, &l.user_id, &l.user, ChatAct::Mute(s)).await
+                }
+                ("tiktok", Moderate::Ban) => {
+                    use crate::core::moderation_tiktok::{chat_act, ChatAct};
+                    chat_act(&e, &l.user_id, &l.user, ChatAct::Block).await
+                }
                 _ => Err("not possible on this platform".into()),
             };
             match &r {
@@ -2557,6 +2574,8 @@ impl Engine {
                     Moderate::Delete => e.chat_remove(&l.platform, &l.msg_id, ""),
                     Moderate::Pin(s) => e.chat_pin(&l.platform, &l.msg_id, s),
                     Moderate::Unpin => e.chat_pin(&l.platform, "", None),
+                    // A TikTok mute keeps what they said; they only can't say more for a while.
+                    Moderate::Timeout(_) if l.platform == "tiktok" => {}
                     _ => e.chat_remove(&l.platform, "", &l.user_id),
                 },
                 Err(err) => e.chat_note(&l.platform, format!("{what}: {}", plain_error(err))),

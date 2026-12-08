@@ -555,10 +555,16 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
     if !shared && may.delete && !line.msg_id.is_empty() {
         list.push("delete");
     }
-    if may.timeout {
+    // TikTok grants muting and blocking to its moderators one by one.
+    let (mute, block) = if line.platform == "tiktok" {
+        crate::core::moderation_tiktok::chat_rights()
+    } else {
+        (true, true)
+    };
+    if may.timeout && mute {
         list.push("timeout");
     }
-    if may.ban {
+    if may.ban && block {
         list.push("ban");
     }
     list
@@ -1213,6 +1219,10 @@ fn texts() -> Value {
         "notLoggedIn": tr("accounts.not_logged_in"),
         "historyOff": tr("chat.history_disabled_title"), "historyOffAbout": tr("chat.history_disabled_desc"),
     });
+    // TikTok's own words and choices for a timeout (a mute) and a ban (a block).
+    texts["timeoutsTiktok"] = crate::core::moderation_tiktok::mute_choices();
+    texts["mute"] = tr("chat.act_mute").into();
+    texts["block"] = tr("chat.act_block").into();
     // Kept out of the macro above, which is at its size limit.
     for (key, text) in [
         ("browserModeration", tr("chat.browser_moderation")),
@@ -2077,6 +2087,13 @@ fn card_extras(engine: &Rc<Engine>, line: &Line) -> Vec<&'static str> {
     {
         out.push("unban");
     }
+    // A ban made by mistake is lifted from the same card (the person's lines stay in the chat).
+    if matches!(line.platform.as_str(), "twitch" | "kick") && me.moderates() && !line.moderator {
+        out.push("unban");
+    }
+    if line.platform == "tiktok" && crate::core::moderation_tiktok::chat_rights().0 && !line.moderator {
+        out.push("unmute");
+    }
     if me == crate::roles::Role::Broadcaster && matches!(line.platform.as_str(), "twitch" | "youtube") {
         out.push(if line.moderator { "unmod" } else { "mod" });
     }
@@ -2090,8 +2107,35 @@ fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str) {
         engine.chat_note(&line.platform, format!("(dev, not sent) {what}"));
         return;
     }
+    let (engine2, line2) = (engine.clone(), line.clone());
+    match (line.platform.as_str(), act) {
+        ("tiktok", "unmute") => {
+            tokio::task::spawn_local(async move {
+                use crate::core::moderation_tiktok::{chat_act, ChatAct};
+                if let Err(why) = chat_act(&engine2, &line2.user_id, &line2.user, ChatAct::Unmute).await {
+                    engine2.chat_note("tiktok", format!("/unmute {}: {why}", line2.user));
+                }
+            });
+            return;
+        }
+        // By id: the name may have changed since they wrote.
+        ("kick", "unban") => {
+            tokio::task::spawn_local(async move {
+                let result = match line2.user_id.parse::<u64>().ok().filter(|id| *id != 0) {
+                    Some(id) => engine2.kick_start().unban_user_id(id).await,
+                    None => engine2.kick_start().unban_user(&line2.user).await,
+                };
+                if let Err(why) = result {
+                    engine2.chat_note("kick", format!("/unban {}: {why}", line2.user));
+                }
+            });
+            return;
+        }
+        _ => {}
+    }
     let code = match (line.platform.as_str(), act) {
         ("twitch", "mod") => 504,
+        ("twitch", "unban") => 512,
         ("twitch", _) => 505,
         ("youtube", "unban") => 4015,
         ("youtube", "mod") => 4017,
@@ -2293,7 +2337,7 @@ fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         return Err("seq or platform and userId: the chatter to moderate".into());
     }
     let act = request["act"].as_str().unwrap_or_default();
-    if matches!(act, "unban" | "mod" | "unmod") {
+    if matches!(act, "unban" | "unmute" | "mod" | "unmod") {
         if !card_extras(engine, &line).contains(&act) {
             return Err(format!("{act} is not possible for them"));
         }
@@ -2321,6 +2365,8 @@ fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             }
             Moderate::Pin((seconds > 0).then_some(seconds))
         }
+        // TikTok's mutes: 5 s to 5 min, or 0 for the whole live (others become the nearest).
+        "timeout" if line.platform == "tiktok" => Moderate::Timeout(request["secs"].as_u64().unwrap_or(0)),
         "timeout" => {
             let seconds = request["secs"].as_u64().unwrap_or(0);
             let max = if line.platform == "kick" { 604_800 } else { 1_209_600 };
@@ -2517,8 +2563,11 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "badges": badges(engine, &line), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
         "handle": handle(&line), "createdText": if created.is_empty() { String::new() } else { trf("card.created_on", &[("date", &created)]) }, "groupsLabel": tr("card.groups"), "noGroups": tr("card.no_groups"),
         "groupsTip": tr("card.groups_tip"), "recent": tr("card.recent"),
-        "labels": {"timeout": tr("chat.timeout_10m"), "ban": tr("chat.act_ban"), "delete": tr("chat.act_delete_message"),
-            "unban": tr("chat.act_unban"), "mod": tr("chat.act_mod"), "unmod": tr("chat.act_unmod"),
+        // TikTok's card mutes for 5 minutes (its longest timed mute) and blocks instead of banning.
+        "timeoutSecs": if platform == "tiktok" { 300 } else { 600 },
+        "labels": {"timeout": if platform == "tiktok" { tr("chat.mute_5m") } else { tr("chat.timeout_10m") },
+            "ban": if platform == "tiktok" { tr("chat.act_block") } else { tr("chat.act_ban") }, "delete": tr("chat.act_delete_message"),
+            "unban": tr("chat.act_unban"), "unmute": tr("chat.act_unmute"), "mod": tr("chat.act_mod"), "unmod": tr("chat.act_unmod"),
             "profile": tr("btn.open_profile"), "close": tr("dialogs.close")},
         "noMessages": tr("lists.community.card_no_messages"),
         "profile": engine_profile(&platform, &line),
@@ -3372,6 +3421,109 @@ mod tests {
             assert_eq!(asked["asked"], true);
             assert!(!crate::core::prompts::list().is_empty());
             crate::roles::clear("twitch");
+        });
+    }
+
+    // TikTok had no moderation in the chat; its mutes and blocks follow what TikTok grants us.
+    #[test]
+    fn tiktok_lines_mute_and_block_as_far_as_tiktok_lets_us() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine
+                .inject_chat("tiktok", "ana", "111", "viewer", "rude", &json!({}))
+                .unwrap();
+            let acts = |engine: &Rc<Engine>| {
+                let page = read(engine, &json!({})).unwrap();
+                let line = page["chat"]["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|line| line["user"] == "ana")
+                    .unwrap()
+                    .clone();
+                let seq = line["seq"].as_u64().unwrap();
+                let extras = card_extras(engine, &line_of(engine, &json!({"seq": seq})).unwrap());
+                (line["acts"].clone(), extras, seq)
+            };
+            crate::roles::set("tiktok", crate::roles::Role::Viewer, "me");
+            let (line, extras, seq) = acts(&engine);
+            assert!(
+                !line
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "timeout" || a == "ban" || a == "delete"),
+                "{line}"
+            );
+            assert!(extras.is_empty());
+            // A moderator TikTok lets mute but not block.
+            crate::roles::set("tiktok", crate::roles::Role::Moderator, "me");
+            crate::core::moderation_tiktok::set_test_rights(&engine, true, false);
+            let (line, extras, _) = acts(&engine);
+            let line: Vec<&str> = line.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert!(
+                line.contains(&"timeout") && !line.contains(&"ban") && !line.contains(&"delete"),
+                "{line:?}"
+            );
+            assert_eq!(extras, vec!["unmute"]);
+            // Any timeout is taken (it becomes one of TikTok's mutes), 0 is the whole live.
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "timeout", "secs": 0})).is_ok());
+            // Dev mode keeps it, in TikTok's words.
+            let page = read(&engine, &json!({})).unwrap();
+            assert!(
+                page["chat"]["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line["text"] == "(dev, not sent) /mute ana 0"),
+                "{}",
+                page["chat"]["lines"]
+            );
+            assert!(
+                request_sync(&engine, json!({"op": "act", "seq": seq, "act": "ban"})).is_err(),
+                "no block right"
+            );
+            // The host may do everything.
+            crate::roles::set("tiktok", crate::roles::Role::Broadcaster, "me");
+            let (line, _, _) = acts(&engine);
+            assert!(line.as_array().unwrap().iter().any(|a| a == "ban"));
+            let texts = texts();
+            assert_eq!(texts["timeoutsTiktok"][4][0], 0, "the whole live is the last choice");
+            crate::roles::clear("tiktok");
+            crate::core::moderation_tiktok::set_test_rights(&engine, false, false);
+        });
+    }
+
+    // A ban made by mistake on Twitch or Kick couldn't be lifted from the chat.
+    #[test]
+    fn a_twitch_or_kick_moderator_lifts_a_ban_from_the_card() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            for platform in ["twitch", "kick"] {
+                engine
+                    .inject_chat(platform, "bob", "222", "viewer", "hi", &json!({}))
+                    .unwrap();
+                let page = read(&engine, &json!({})).unwrap();
+                let seq = page["chat"]["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|line| line["user"] == "bob" && line["platform"] == platform)
+                    .unwrap()["seq"]
+                    .as_u64()
+                    .unwrap();
+                let line = line_of(&engine, &json!({"seq": seq})).unwrap();
+                crate::roles::set(platform, crate::roles::Role::Viewer, "me");
+                assert!(!card_extras(&engine, &line).contains(&"unban"));
+                crate::roles::set(platform, crate::roles::Role::Moderator, "me");
+                assert!(card_extras(&engine, &line).contains(&"unban"), "{platform}");
+                assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "unban"})).is_ok());
+                crate::roles::clear(platform);
+            }
         });
     }
 

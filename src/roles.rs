@@ -146,7 +146,9 @@ pub fn allowed(platform: &str, me: Role, my_id: &str, t: Target<'_>) -> Allowed 
     // Another moderator is the owner's to deal with.
     let shielded = t.broadcaster || (t.moderator && !owner && !mine);
     let sanction = !t.user_id.is_empty() && !mine && !shielded;
-    let has_mod_tools = matches!(platform, "twitch" | "kick" | "youtube");
+    // TikTok: a timeout is a mute and a ban a block from the live (what TikTok grants is checked
+    // in the chat, `moderation_tiktok::rights`); it has no message delete.
+    let has_mod_tools = matches!(platform, "twitch" | "kick" | "youtube" | "tiktok");
     Allowed {
         reply,
         // Our own messages we may always take back, as a moderator.
@@ -233,7 +235,10 @@ mod tests {
             "YouTube deletes a message (Data API), but has no pin"
         );
         let a = allowed("tiktok", Role::Broadcaster, "1", t("3", false, false));
-        assert!(!a.ban && !a.timeout, "TikTok has no moderation API");
+        assert!(
+            a.ban && a.timeout && !a.delete && !a.pin,
+            "TikTok mutes (timeout) and blocks (ban) from its live page, but deletes nothing"
+        );
     }
 
     #[test]

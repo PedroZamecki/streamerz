@@ -1367,6 +1367,30 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 ok(&id, json!({}))
             }
         }
+        // Our role on a platform, as if it said so (and, on TikTok, the mute and block it grants).
+        "SimulateRole" if e.dev() => {
+            let platform = get("platform");
+            let role = match get("role") {
+                "broadcaster" => crate::roles::Role::Broadcaster,
+                "lead_moderator" => crate::roles::Role::LeadModerator,
+                "moderator" => crate::roles::Role::Moderator,
+                "vip" => crate::roles::Role::Vip,
+                "viewer" => crate::roles::Role::Viewer,
+                _ => crate::roles::Role::Anonymous,
+            };
+            let me = req.get("me").and_then(Value::as_str).unwrap_or("dev");
+            if !crate::engine::chatlog::PLATFORMS.contains(&platform) {
+                error(&id, "Unknown platform")
+            } else {
+                crate::roles::set(platform, role, me);
+                if platform == "tiktok" {
+                    let flag = |key: &str| req.get(key).and_then(Value::as_bool).unwrap_or(role.moderates());
+                    crate::core::moderation_tiktok::simulate_rights(me, flag("mute"), flag("block"));
+                }
+                crate::host::changed();
+                ok(&id, json!({}))
+            }
+        }
         "SimulateChatModes" if e.dev() => {
             let platform = get("platform");
             if !["twitch", "kick"].contains(&platform) {
@@ -4864,6 +4888,35 @@ mod tests {
             handle.abort();
             assert!(crate::error::active_list().iter().all(|e| e.key != "server.http"));
             crate::error::clear_all_active_for_test();
+        });
+    }
+
+    // The chat's TikTok mutes and blocks could only be tried in a live where TikTok made us a moderator.
+    #[test]
+    fn dev_mode_sets_a_role_and_tiktoks_rights() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            e.dev_mode();
+            let answer = crate::servers::answer(
+                &e,
+                &json!({"request": "SimulateRole", "platform": "tiktok", "role": "moderator",
+            "me": "me", "block": false, "id": "r"}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(answer["status"], "ok", "{answer}");
+            assert_eq!(crate::roles::get("tiktok").0, crate::roles::Role::Moderator);
+            assert_eq!(crate::core::moderation_tiktok::chat_rights(), (true, false));
+            let wrong = crate::servers::answer(
+                &e,
+                &json!({"request": "SimulateRole", "platform": "nope", "id": "r"}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(wrong["status"], "error");
+            crate::roles::clear("tiktok");
+            crate::core::moderation_tiktok::simulate_rights("", false, false);
         });
     }
 }

@@ -1344,6 +1344,77 @@ pub async fn unpin_comment(e: &Rc<Engine>) -> Result<(), String> {
     webcast_post(e, "pin_comment", json!({"action_type": 2})).await
 }
 
+/// How long a TikTok LIVE mute lasts: TikTok's own choices (5 s, 30 s, 1 min, 5 min) or the whole
+/// live (0). A longer timeout becomes the whole live, a shorter one the next choice up.
+pub fn mute_seconds(secs: u64) -> u64 {
+    match secs {
+        0 => 0,
+        1..=5 => 5,
+        6..=30 => 30,
+        31..=60 => 60,
+        61..=300 => 300,
+        _ => 0,
+    }
+}
+
+/// The mute TikTok's live page sends: (silence type, duration). Type 0 is the whole live.
+fn silence(secs: u64) -> (u8, u64) {
+    match mute_seconds(secs) {
+        0 => (0, 0),
+        secs => (1, secs),
+    }
+}
+
+/// Mutes a viewer in the live being read, as TikTok's live page does for its host and moderators.
+pub async fn mute(e: &Rc<Engine>, user_id: &str, sec_uid: &str, secs: u64) -> Result<(), String> {
+    let (silence_type, duration) = silence(secs);
+    webcast_post(
+        e,
+        "silence",
+        json!({"user_id": user_id, "sec_user_id": sec_uid, "silence_type": silence_type, "duration": duration}),
+    )
+    .await
+}
+
+/// Lets a muted viewer comment again.
+pub async fn unmute(e: &Rc<Engine>, user_id: &str, sec_uid: &str) -> Result<(), String> {
+    webcast_post(e, "unsilence", json!({"user_id": user_id, "sec_user_id": sec_uid})).await
+}
+
+/// Removes a viewer from the live and keeps them out of it (TikTok's Block in a live).
+pub async fn block(e: &Rc<Engine>, user_id: &str, sec_uid: &str) -> Result<(), String> {
+    webcast_post(e, "kick/user", json!({"kick_uid": user_id, "sec_kick_uid": sec_uid})).await
+}
+
+/// What TikTok's profile card says about `target_uid` in the live being read: `sec_uid`, and under
+/// `user_attr` whether they moderate it (`is_admin`, `admin_permissions`: 2 mute, 3 block) or are muted.
+pub async fn profile_card(e: &Rc<Engine>, target_uid: &str) -> Result<Value, String> {
+    let room = e
+        .tiktok()
+        .and_then(|t| t.room_id())
+        .ok_or("TikTok isn't connected to a live")?;
+    let b = &e.tiktok_bridge;
+    let mut params = b.params().await?;
+    params.retain(|(key, _)| !["room_id", "aid"].contains(&key.as_str()));
+    params.extend([
+        ("current_room_id".into(), room),
+        ("owner_user_id".into(), crate::webcast::room_facts().owner),
+        ("target_uid".into(), target_uid.into()),
+        ("aid".into(), "1988".into()),
+        ("request_from".into(), "profile_card_v2".into()),
+    ]);
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", uri_component(k), uri_component(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let (status, body) = b
+        .fetch(&format!("https://webcast.tiktok.com/webcast/user/?{query}"), json!({}))
+        .await?;
+    answer(status, &body)?;
+    Ok(body["data"].clone())
+}
+
 /// The public reader's room endpoint, signed by the browser when public lookup fails.
 pub(crate) async fn room_id(e: &Rc<Engine>, channel: &str) -> Result<u64, crate::webcast::RoomLookupError> {
     use crate::webcast::RoomLookupError;
@@ -1647,6 +1718,21 @@ where
     if b.link.borrow().as_ref().is_some_and(|l| l.serial == serial) {
         b.disconnect();
         crate::say("TikTok: the browser extension disconnected".into());
+    }
+}
+
+#[cfg(test)]
+mod moderation_tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_becomes_one_of_tiktoks_mutes() {
+        assert_eq!(silence(0), (0, 0), "0 is the whole live");
+        assert_eq!(silence(1), (1, 5));
+        assert_eq!(silence(30), (1, 30));
+        assert_eq!(silence(45), (1, 60));
+        assert_eq!(silence(300), (1, 300));
+        assert_eq!(silence(600), (0, 0), "longer than TikTok offers: the whole live");
     }
 }
 

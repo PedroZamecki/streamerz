@@ -184,6 +184,9 @@ pub struct ChatView {
     /// How many lines the core had trimmed off for its limits at the last read: it says which went since.
     trimmed: u64,
     model: Value,
+    /// The chat's words, shared by every line drawn (and TikTok's own: Mute, Block and its mutes).
+    line_texts: std::rc::Rc<Value>,
+    tiktok_texts: std::rc::Rc<Value>,
     /// The box of "Message all".
     all_input: Entity<InputState>,
     reply: Option<(u64, String, String)>,
@@ -288,6 +291,8 @@ impl ChatView {
             seq: 0,
             trimmed: 0,
             model: Value::Null,
+            line_texts: std::rc::Rc::default(),
+            tiktok_texts: std::rc::Rc::default(),
             all_input,
             reply: None,
             images: Pictures::new("chat:images", BATCH, REMEMBERED, MAX_PENDING),
@@ -462,6 +467,11 @@ impl ChatView {
         let next_seq = chat["seq"].as_u64().unwrap_or(0);
         self.seq = if replaced { next_seq } else { self.seq.max(next_seq) };
         self.model = value;
+        if *self.line_texts != self.model["chat"]["texts"] {
+            let texts = self.model["chat"]["texts"].clone();
+            self.tiktok_texts = std::rc::Rc::new(tiktok_texts(&texts));
+            self.line_texts = std::rc::Rc::new(texts);
+        }
         self.me = value_me(&self.model);
         self.wants_pictures = self.platforms_wait();
         self.sync_view(window, cx);
@@ -2025,9 +2035,13 @@ pub(super) fn card_body(
     for act in card["acts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         let (icon, secs) = match act {
             "delete" => ("trash-2", 0),
-            "timeout" => ("clock", 600),
+            "timeout" => (
+                act_icon(act, card["platform"].as_str().unwrap_or_default()),
+                card["timeoutSecs"].as_u64().unwrap_or(600),
+            ),
             "ban" => ("ban", 0),
             "unban" => ("rotate-ccw", 0),
+            "unmute" => ("volume-2", 0),
             "mod" => ("shield", 0),
             "unmod" => ("shield-off", 0),
             _ => continue,
@@ -2696,7 +2710,11 @@ impl ChatView {
             .flatten()
             .filter_map(|act| act.as_str().map(str::to_owned))
             .collect();
-        let texts = self.texts().clone();
+        let texts = if line["platform"] == "tiktok" {
+            self.tiktok_texts.clone()
+        } else {
+            self.line_texts.clone()
+        };
         let text = line["parts"]
             .as_array()
             .into_iter()
@@ -2733,15 +2751,7 @@ impl ChatView {
             .group_hover(group.clone(), |style| style.visible());
         for (index, act) in acts.iter().enumerate() {
             let tip = texts[act.as_str()].as_str().unwrap_or_default().to_owned();
-            let icon = match act.as_str() {
-                "reply" => "corner-up-left",
-                "copy" => "copy",
-                "pin" => "pin",
-                "unpin" => "pin-off",
-                "delete" => "trash-2",
-                "timeout" => "clock",
-                _ => "ban",
-            };
+            let icon = act_icon(act, line["platform"].as_str().unwrap_or_default());
             let button = Button::new(("line-act", at * 8 + index))
                 .xsmall()
                 .ghost()
@@ -2798,6 +2808,7 @@ impl ChatView {
         let hover = theme.muted.opacity(0.35);
         // Ours, waiting for the platform's copy: dimmed until it comes.
         let pending = line["pending"] == true;
+        let platform = line["platform"].as_str().unwrap_or_default().to_owned();
         div()
             .id(("line", at))
             .opacity(if pending { shown * 0.5 } else { shown })
@@ -2825,8 +2836,8 @@ impl ChatView {
                 }
                 if let (Some(quick), Some(target)) = (&quick, &target) {
                     let (quick, target) = (quick.clone(), target.clone());
-                    menu = menu.submenu(crate::i18n::tr("chat.quick_actions"), window, cx,
-                        move |submenu, _, _| quick_menu(submenu, &quick, &target));
+                    menu = menu.submenu_with_icon(Some(Icon::empty().path("icons/zap.svg")), crate::i18n::tr("chat.quick_actions"),
+                        window, cx, move |submenu, _, _| quick_menu(submenu, &quick, &target));
                 }
                 for act in &acts {
                     match act.as_str() {
@@ -2845,7 +2856,8 @@ impl ChatView {
                         }
                         "pin" | "timeout" => {
                             let (act, durations) = (act.clone(), texts[if act == "pin" { "pins" } else { "timeouts" }].clone());
-                            menu = menu.submenu(label(&act), window, cx, move |mut submenu, _, _| {
+                            let icon = Icon::empty().path(format!("icons/{}.svg", act_icon(&act, &platform)));
+                            menu = menu.submenu_with_icon(Some(icon), label(&act), window, cx, move |mut submenu, _, _| {
                                 for choice in durations.as_array().into_iter().flatten() {
                                     let (secs, name) = (choice[0].as_u64().unwrap_or(0), choice[1].as_str().unwrap_or_default().to_owned());
                                     let act = act.clone();
@@ -2857,12 +2869,8 @@ impl ChatView {
                             });
                         }
                         other => {
-                            let (act, icon) = (other.to_owned(), match other {
-                                "unpin" => "pin-off",
-                                "delete" => "trash-2",
-                                _ => "ban",
-                            });
-                            menu = menu.item(item(label(other), icon).on_click(move |_, _, _| {
+                            let act = other.to_owned();
+                            menu = menu.item(item(label(other), act_icon(other, &platform)).on_click(move |_, _, _| {
                                 send(json!({"request": "StreamerzChat", "op": "act", "seq": seq, "act": act, "id": "chat:act"}));
                             }));
                         }
@@ -2872,6 +2880,32 @@ impl ChatView {
             })
             .into_any_element()
     }
+}
+
+/// The icon of a line's action, the same on its hover bar, its menu and the user card: on TikTok a
+/// timeout is a mute.
+fn act_icon(act: &str, platform: &str) -> &'static str {
+    match act {
+        "reply" => "corner-up-left",
+        "copy" => "copy",
+        "pin" => "pin",
+        "unpin" => "pin-off",
+        "delete" => "trash-2",
+        "timeout" if platform == "tiktok" => "volume-x",
+        "timeout" => "clock",
+        _ => "ban",
+    }
+}
+
+/// The chat's words for a TikTok line: a timeout is one of TikTok's mutes, a ban a block.
+fn tiktok_texts(texts: &Value) -> Value {
+    let mut tiktok = texts.clone();
+    for (key, from) in [("timeout", "mute"), ("ban", "block"), ("timeouts", "timeoutsTiktok")] {
+        if !texts[from].is_null() {
+            tiktok[key] = texts[from].clone();
+        }
+    }
+    tiktok
 }
 
 impl ChatView {
@@ -4295,8 +4329,20 @@ fn change(old: &[u64], new: &[u64]) -> Option<(std::ops::Range<usize>, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{change, emote_spans, for_each_line_url, poll_choice_stat};
+    use super::{change, emote_spans, for_each_line_url, poll_choice_stat, tiktok_texts};
     use serde_json::json;
+
+    // A TikTok line said Timeout and Ban with week-long choices TikTok doesn't have.
+    #[test]
+    fn a_tiktok_line_speaks_of_mutes_and_blocks() {
+        let texts = json!({"timeout": "Timeout", "ban": "Ban...", "mute": "Mute", "block": "Block...",
+            "timeouts": [[600, "10 minutes"]], "timeoutsTiktok": [[5, "5 seconds"], [0, "Until the live ends"]]});
+        let tiktok = tiktok_texts(&texts);
+        assert_eq!(tiktok["timeout"], "Mute");
+        assert_eq!(tiktok["ban"], "Block...");
+        assert_eq!(tiktok["timeouts"][1][0], 0);
+        assert_eq!(texts["timeout"], "Timeout", "the other platforms keep theirs");
+    }
 
     // A message deleted or pinned while the reader was scrolled up started the whole chat over and
     // took them to the newest line.
