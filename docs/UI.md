@@ -39,6 +39,8 @@ needed. Keep related controls together and use the same order and names for the 
 Use the existing sidebar for navigation. Avoid adding another navigation system for a single feature. A
 sidebar item, like a tab, is chosen when the mouse button goes down (the page is read and shown while the
 click is still held); buttons that do something act on the click.
+The fold button aligns with the page icons. In the folded sidebar, the fold button, moderation shield
+and page icons share a centerline.
 
 Use the shared theme (`frontend/src/theme.rs`: zinc, or the desktop's colours when Desktop colours is on) and the controls in `frontend/src/controls/`. Read colours from its helpers, never hard-code them, so a desktop palette, its accent and high contrast reach every screen. Use the muted
 text colour for secondary text and `controls/health.rs` for connection state. Use Lucide icons from `assets/lucide.rs` and the

@@ -7,6 +7,7 @@
 - [x] Clarify when the optional moderation extension is used and document the native moderation paths.
 - [x] Use one size for ordinary chat emotes and enlarge only emotes marked by the Twitch power-up.
 - [x] Fill the TikTok account dialog's width even on a wide desktop.
+- [x] Align the fold button and moderation shield with the folded sidebar's page icons.
 - [ ] Verify a private broadcast on a real YouTube test channel and verify native moderation on a live
   where the connected YouTube account is a chat moderator.
 - [ ] Run the full release checks and measure hidden memory and idle CPU with Twitch and OBS connected.

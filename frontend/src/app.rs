@@ -1558,6 +1558,34 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn sidebar_controls_follow_the_page_icon_column(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, test::TestWindowExt, AppContext};
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Stream", "label": "Stream", "icon": "radio"}
+        ]}]);
+        for width in [1100., 540.] {
+            let (window, _) = open_with(cx, width, navigation.clone());
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                if !super::sidebar_small(width) {
+                    let item = window.find("Stream").bounds();
+                    let icon_x = item.origin.x + px(crate::theme::SPACE_MD + crate::sidebar::ICON_SIZE / 2.);
+                    assert_eq!(window.find("fold").bounds().center().x, icon_x);
+                    window.click("fold", cx);
+                    window.render_frame(cx);
+                }
+                let center = window.find("Stream").bounds().center().x;
+                for id in ["fold", "workspace", "Chat"] {
+                    assert_eq!(window.find(id).bounds().center().x, center, "{id} at {width}px");
+                }
+            })
+            .unwrap();
+        }
+    }
+
     // A change spaced out on the page left behind kept the next page from reading its own changes.
     #[cfg(feature = "test-support")]
     #[gpui_kit::test]
