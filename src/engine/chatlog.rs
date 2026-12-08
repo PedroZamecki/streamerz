@@ -2689,6 +2689,11 @@ impl Engine {
                 });
                 continue;
             }
+            // TikTok's are sent one at a time, with the wait set in Accounts between them.
+            if p == "tiktok" {
+                self.tiktok_queue(text, local);
+                continue;
+            }
             tokio::task::spawn_local(async move {
                 let r = match p {
                     "twitch" => match e.twitch() {
@@ -2700,39 +2705,101 @@ impl Engine {
                         Some(r) => e.kick_start().reply_message(&text, r, bot, fallback).await,
                         None => e.kick_start().send_message(&text, bot, fallback).await,
                     },
-                    "tiktok" => crate::tiktok_bridge::send_message(&e, &text).await,
                     _ => Err(format!("{p}: can't send there")),
                 };
-                match r {
-                    Ok(()) => {
-                        crate::debug(format!("{p}: message sent in {} ms", started.elapsed().as_millis()));
-                        if let Some(seq) = local {
-                            let e = e.clone();
-                            let p = p.to_string();
-                            tokio::task::spawn_local(async move {
-                                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                                if e.is_chat_local(seq) {
-                                    e.chat_unlocal(seq);
-                                    e.chat_note(
-                                        &p,
-                                        format!("not sent: {p} dropped this comment (filtered by spam defense)"),
-                                    );
-                                }
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(seq) = local {
-                            e.chat_unlocal(seq);
-                        }
-                        e.chat_note(p, format!("not sent: {err}"));
-                    }
-                }
+                e.chat_sent(p, local, started, r);
             });
         }
         queued
     }
+
+    /// What became of a message sent from here: the line shown for it waits for the platform's copy
+    /// (gone after 8 s: the platform dropped it), or goes with a note saying why it wasn't sent.
+    fn chat_sent(
+        self: &Rc<Self>,
+        p: &'static str,
+        local: Option<u64>,
+        started: std::time::Instant,
+        r: Result<(), String>,
+    ) {
+        match r {
+            Ok(()) => {
+                crate::debug(format!("{p}: message sent in {} ms", started.elapsed().as_millis()));
+                if let Some(seq) = local {
+                    let e = self.clone();
+                    tokio::task::spawn_local(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                        if e.is_chat_local(seq) {
+                            e.chat_unlocal(seq);
+                            e.chat_note(
+                                p,
+                                format!("not sent: {p} dropped this comment (filtered by spam defense)"),
+                            );
+                        }
+                    });
+                }
+            }
+            Err(err) => {
+                if let Some(seq) = local {
+                    self.chat_unlocal(seq);
+                }
+                self.chat_note(p, format!("not sent: {err}"));
+            }
+        }
+    }
+
+    /// Puts a TikTok message in line. One task sends them in order, waiting the time set in Accounts
+    /// between two (TikTok hides or refuses comments that come too fast), and ends when none waits.
+    fn tiktok_queue(self: &Rc<Self>, text: String, local: Option<u64>) {
+        let start = {
+            let mut st = self.st.borrow_mut();
+            if st.tiktok_out.len() >= TIKTOK_WAITING {
+                drop(st);
+                if let Some(seq) = local {
+                    self.chat_unlocal(seq);
+                }
+                let n = TIKTOK_WAITING.to_string();
+                self.chat_note("tiktok", crate::i18n::trf("chat.tiktok_queue_full", &[("count", &n)]));
+                return;
+            }
+            st.tiktok_out.push_back((text, local));
+            !std::mem::replace(&mut st.tiktok_sending, true)
+        };
+        if !start {
+            return;
+        }
+        let e = self.clone();
+        tokio::task::spawn_local(async move {
+            loop {
+                let next = {
+                    let mut st = e.st.borrow_mut();
+                    let next = st.tiktok_out.pop_front();
+                    if next.is_none() {
+                        st.tiktok_sending = false;
+                    }
+                    next.map(|item| (item, st.tiktok_sent_at))
+                };
+                let Some(((text, local), last)) = next else { return };
+                let gap = e.cfg.borrow().tiktok.send_gap();
+                if let Some(wait) = last.and_then(|at| (at + gap).checked_duration_since(std::time::Instant::now())) {
+                    tokio::time::sleep(wait).await;
+                }
+                let started = std::time::Instant::now();
+                let r = crate::tiktok_bridge::send_message(&e, &text).await;
+                e.st.borrow_mut().tiktok_sent_at = Some(std::time::Instant::now());
+                e.chat_sent("tiktok", local, started, r);
+            }
+        });
+    }
+
+    /// How many TikTok messages wait to be sent.
+    pub fn tiktok_waiting(&self) -> usize {
+        self.st.borrow().tiktok_out.len()
+    }
 }
+
+/// The most TikTok messages that wait their turn: past that, a reply would come long after its question.
+const TIKTOK_WAITING: usize = 10;
 
 /// Whether `platform` has an account logged in to send with (a chat read without one is read only).
 pub fn can_send(c: &crate::Config, platform: &str) -> bool {
@@ -3261,6 +3328,52 @@ mod tests {
             assert_eq!(lines2.len(), 5, "instant trim kept only last 5 lines");
             assert!(gen2 > gen1, "reset_gen was bumped");
             assert!(full2, "full sync indicated to UI");
+        });
+    }
+
+    /// TikTok's messages go out one at a time, the wait set in Accounts apart, and no more than ten
+    /// wait: an eleventh is said not to be sent instead of being answered long after.
+    #[test]
+    fn tiktok_messages_wait_their_turn() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let mut c = crate::Config::default();
+            c.window.chat.total = 100;
+            c.tiktok.send_gap_ms = Some(500);
+            let (tx, _rx) = tokio::sync::watch::channel(c);
+            let e = crate::engine::Engine::new(std::sync::Arc::new(tx), |_| {});
+            e.tiktok_bridge.test_account("pedrozamecki", "7034185239447077894");
+            for i in 0..11 {
+                e.send_chat_list(&["tiktok"], &format!("reply {i}"), false, false, None);
+            }
+            assert_eq!(e.tiktok_waiting(), 10);
+            let notes = |e: &Rc<Engine>| {
+                let (_, _, lines) = e.chat_sync(0, 0);
+                lines
+                    .iter()
+                    .filter(|l| l.note)
+                    .map(|l| l.text.to_string())
+                    .collect::<Vec<_>>()
+            };
+            let full = notes(&e);
+            assert_eq!(full.len(), 1, "{full:?}");
+            assert!(full[0].contains("10"), "{full:?}");
+            // Not live here, so each one fails at once: but only when its turn comes.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            assert_eq!(notes(&e).len(), 2, "the first goes at once");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(notes(&e).len(), 3, "the next one half a second later");
+            assert_eq!(e.tiktok_waiting(), 7, "the third waits its half second out of the line");
+            let said = notes(&e);
+            assert!(said[1].starts_with("not sent: TikTok isn't connected"), "{said:?}");
+            let (_, _, lines) = e.chat_sync(0, 0);
+            let shown: Vec<String> = lines.iter().filter(|l| !l.note).map(|l| l.text.to_string()).collect();
+            assert!(
+                !shown.contains(&"reply 0".to_owned()),
+                "a message not sent leaves the chat"
+            );
+            assert!(!shown.contains(&"reply 10".to_owned()), "nor one that never waited");
+            assert!(shown.contains(&"reply 2".to_owned()), "one that waits is shown");
         });
     }
 

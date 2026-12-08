@@ -1618,6 +1618,7 @@ const YOUTUBE_ADVANCED: &[F] = &[
     ("clientSecret", "accounts.field.google_client_secret", Secret),
 ];
 const TIKTOK_ADVANCED: &[F] = &[
+    ("sendGap", "accounts.field.tiktok_send_gap", Int),
     ("extensionFeed", "accounts.field.tiktok_extension_feed", Bool),
     ("browserFeed", "accounts.field.tiktok_browser_feed", Bool),
 ];
@@ -1654,6 +1655,7 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
             item["clientSecret"] = config.kick.client_secret.clone().into();
         }
         P::TikTok => {
+            item["sendGap"] = (config.tiktok.send_gap().as_millis() as u64).into();
             item["extensionFeed"] = (!config.tiktok.extension_feed_off).into();
             item["browserFeed"] = config.tiktok.browser_feed.into();
         }
@@ -1666,7 +1668,11 @@ fn hint(p: P) -> String {
         P::Kick => trf("accounts.kick.help", &[("url", crate::kick::KICK_REDIRECT)]),
         P::YouTube => tr("accounts.youtube.help").into(),
         P::Twitch => tr("accounts.twitch.sub_counter_help").into(),
-        P::TikTok => tr("accounts.tiktok.feeds_help").into(),
+        P::TikTok => format!(
+            "{}\n\n{}",
+            tr("accounts.tiktok.send_gap_help"),
+            tr("accounts.tiktok.feeds_help")
+        ),
     }
 }
 
@@ -1717,6 +1723,15 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
         }
         P::Twitch => config.twitch.sub_counter_rollover = rollover,
         P::TikTok => {
+            let gap = item.get("sendGap");
+            let gap = gap
+                .and_then(Value::as_f64)
+                .or_else(|| gap?.as_str()?.trim().parse().ok());
+            if let Some(ms) = gap {
+                let range = crate::tiktok::SEND_GAP_RANGE;
+                let ms = (ms.max(0.0) as u64).clamp(*range.start(), *range.end());
+                config.tiktok.send_gap_ms = (ms != crate::tiktok::SEND_GAP_MS).then_some(ms);
+            }
             if let Some(on) = on("extensionFeed") {
                 config.tiktok.extension_feed_off = !on;
             }
@@ -2769,19 +2784,22 @@ mod tests {
                     .all(|field| field["key"] != "autoConnect"
                         && !field["label"].as_str().unwrap().starts_with("accounts.")));
             }
-            // TikTok's are the extra ways to read a live: through the extension on, the hidden browser off.
+            // TikTok's: the wait between messages sent (2 s), and the extra ways to read a live (through
+            // the extension on, the hidden browser off).
             let tiktok = external_form(&engine, "account_tiktok").unwrap().unwrap();
-            assert_eq!(tiktok["fields"][0]["value"], true);
-            assert_eq!(tiktok["fields"][1]["value"], false);
-            save_external(
-                &engine,
-                "account_tiktok",
-                json!({"extensionFeed": false, "browserFeed": true})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            );
-            assert!(engine.config().tiktok.extension_feed_off && engine.config().tiktok.browser_feed);
+            assert_eq!(tiktok["fields"][0]["value"], "2000");
+            assert_eq!(tiktok["fields"][1]["value"], true);
+            assert_eq!(tiktok["fields"][2]["value"], false);
+            let save = |item: Value| save_external(&engine, "account_tiktok", item.as_object().unwrap().clone());
+            save(json!({"sendGap": 3500, "extensionFeed": false, "browserFeed": true}));
+            let config = engine.config().tiktok.clone();
+            assert!(config.extension_feed_off && config.browser_feed);
+            assert_eq!(config.send_gap(), std::time::Duration::from_millis(3500));
+            // Faster than half a second is too fast; the default is kept as no setting at all.
+            save(json!({"sendGap": "10"}));
+            assert_eq!(engine.config().tiktok.send_gap_ms, Some(500));
+            save(json!({"sendGap": 2000}));
+            assert_eq!(engine.config().tiktok.send_gap_ms, None);
             assert!(external_form(&engine, "account_orkut").is_none());
             engine.change(|config| config.kick.channel = "example".into());
             let model = read(&engine, "accounts").unwrap();

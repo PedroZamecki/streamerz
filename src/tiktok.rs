@@ -112,6 +112,26 @@ pub struct TikTokConfig {
     /// Read the live through a hidden Chromium too (off: it costs a browser while live).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub browser_feed: bool,
+    /// The wait between two messages sent to TikTok, in milliseconds (none: `SEND_GAP_MS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_gap_ms: Option<u64>,
+}
+
+/// The wait between two messages sent to TikTok unless Accounts says otherwise: replies that come
+/// faster are hidden or refused by TikTok's spam defense.
+pub const SEND_GAP_MS: u64 = 2000;
+/// The shortest and longest waits that can be set.
+pub const SEND_GAP_RANGE: std::ops::RangeInclusive<u64> = 500..=60_000;
+
+impl TikTokConfig {
+    /// The wait between two messages sent to TikTok.
+    pub fn send_gap(&self) -> Duration {
+        Duration::from_millis(
+            self.send_gap_ms
+                .unwrap_or(SEND_GAP_MS)
+                .clamp(*SEND_GAP_RANGE.start(), *SEND_GAP_RANGE.end()),
+        )
+    }
 }
 
 /// Old logins are read only to preserve the chosen channel, never their credentials.
@@ -124,6 +144,7 @@ struct StoredTikTokConfig {
     next_title: String,
     extension_feed_off: bool,
     browser_feed: bool,
+    send_gap_ms: Option<u64>,
     broadcaster: Option<LegacyAccount>,
 }
 #[derive(Deserialize, Default)]
@@ -147,6 +168,7 @@ impl From<StoredTikTokConfig> for TikTokConfig {
             next_title: old.next_title,
             extension_feed_off: old.extension_feed_off,
             browser_feed: old.browser_feed,
+            send_gap_ms: old.send_gap_ms,
         }
     }
 }

@@ -4853,16 +4853,11 @@ impl Engine {
             }
             // TikTok Sub-actions
             // 43001: Send Message to Live Chat
-            // Sent as the browser's account (useBot and fallback don't apply).
+            // Sent as the browser's account (useBot and fallback don't apply), in line with the chat's
+            // other TikTok messages; what goes wrong is said in the chat.
             43001 => {
                 let text = self.expand(ctx, s(o, "text"));
-                if let Err(err) = crate::tiktok_bridge::validate_message(&text) {
-                    crate::error(format!("TikTok: {err}"));
-                } else if !self.dev_out("tiktok", &text, false) {
-                    if let Err(err) = crate::tiktok_bridge::send_message(self, &text).await {
-                        crate::error(format!("TikTok: {err}"));
-                    }
-                }
+                self.send_chat_list(&["tiktok"], &text, false, false, None);
             }
 
             // 43002: Get Top Gifters, 43003: Get Stream Info (this live's, as read)

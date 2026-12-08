@@ -3223,6 +3223,10 @@
   "moderation.tiktok_done_block": "Blocked {user} from the live",
   "moderation.tiktok_in_chat": "From the chat",
   "moderation.coverage_in_chat": "Chat menus",
+  "accounts.field.tiktok_send_gap": "Message gap (ms)",
+  "accounts.tiktok.send_gap_help": "Replies, Send Message and what you type go to TikTok one at a time, at least this many milliseconds apart (2000, 2 seconds, unless you change it; 500 at the least). TikTok hides or refuses comments that come fast, repeat or carry links, and may limit an account that sends many, so a reply can take a few seconds or not show at all.",
+  "chat.tiktok_queue_full": "not sent: {count} TikTok messages are already waiting their turn",
+  "automation.command.tiktok_note": "TikTok replies go out through the browser extension, one every {seconds} s at most (Accounts, TikTok, Settings). TikTok may hide replies that come fast, repeat or carry links, and may limit an account that sends many, so a reply there can be late or missing.",
   "requirements.not_owner": "Only the channel owner's account can do this. You're logged in as {account} and reading {channel}.",
   "requirements.tiktok_bridge": "Sending to TikTok goes through the browser extension, which isn't connected. Set it up in Accounts, TikTok."
 }

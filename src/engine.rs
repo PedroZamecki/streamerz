@@ -239,6 +239,11 @@ struct State {
     chat_modes: [Option<ChatModes>; 2],
     kick_chatters: Option<chatters::Chatters>,
     kick_chatters_failed: bool,
+    /// TikTok messages waiting their turn (text, the line shown for it), sent one at a time.
+    tiktok_out: std::collections::VecDeque<(String, Option<u64>)>,
+    /// A task is sending the TikTok messages that wait, and when the last one went.
+    tiktok_sending: bool,
+    tiktok_sent_at: Option<std::time::Instant>,
 }
 
 /// Known chat restrictions. Unknown settings are not presented as disabled.

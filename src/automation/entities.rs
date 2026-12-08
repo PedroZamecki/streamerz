@@ -411,11 +411,40 @@ pub fn form(config: &crate::Config, kind: &str, item_id: &str) -> Result<Value, 
             .into();
         form["fields"][index]["holds"] = "user group names".into();
     }
-    Ok(if kind == "timer" {
-        crate::core::timers::decorate(config, form)
-    } else {
-        form
+    Ok(match kind {
+        "timer" => crate::core::timers::decorate(config, form),
+        "command" => tiktok_note(config, form),
+        _ => form,
     })
+}
+
+/// A command answers on TikTok through the browser extension, paced and at TikTok's mercy: its
+/// check box says so, and so does the form when it answers there and TikTok is set up.
+fn tiktok_note(config: &crate::Config, mut form: Value) -> Value {
+    use crate::i18n::trf;
+    let bit = SOURCES[5].1;
+    let Some(index) = COMMANDS_FIELDS
+        .iter()
+        .position(|(_, _, w)| matches!(w, Bit(b) if *b == bit))
+    else {
+        return form;
+    };
+    let ms = config.tiktok.send_gap().as_millis();
+    let seconds = if ms.is_multiple_of(1000) {
+        (ms / 1000).to_string()
+    } else {
+        format!("{:.1}", ms as f64 / 1000.0)
+    };
+    let note = trf("automation.command.tiktok_note", &[("seconds", &seconds)]);
+    form["fields"][index]["tip"] = note.clone().into();
+    let answers = form["item"]["sources"].as_u64().unwrap_or(1) & bit != 0;
+    let set_up = crate::tiktok_bridge::set_up(config) || !config.tiktok.channel.trim().is_empty();
+    if answers && set_up {
+        let mut warnings = form["warnings"].as_array().cloned().unwrap_or_default();
+        warnings.push(note.into());
+        form["warnings"] = warnings.into();
+    }
+    form
 }
 
 /// A form for `kind` showing `item`'s values.

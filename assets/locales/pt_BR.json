@@ -3223,6 +3223,10 @@
   "moderation.tiktok_done_block": "{user} bloqueado da LIVE",
   "moderation.tiktok_in_chat": "Pelo chat",
   "moderation.coverage_in_chat": "Menus do chat",
+  "accounts.field.tiktok_send_gap": "Intervalo (ms)",
+  "accounts.tiktok.send_gap_help": "Respostas, Enviar Mensagem e o que você digita vão para o TikTok uma de cada vez, com pelo menos esse intervalo em milissegundos (2000, 2 segundos, se você não mudar; no mínimo 500). O TikTok esconde ou recusa comentários que chegam rápido, se repetem ou têm links, e pode limitar uma conta que envia muitos, então uma resposta pode levar alguns segundos ou nem aparecer.",
+  "chat.tiktok_queue_full": "não enviada: {count} mensagens do TikTok já estão esperando a vez",
+  "automation.command.tiktok_note": "As respostas no TikTok saem pela extensão do navegador, no máximo uma a cada {seconds} s (Contas, TikTok, Configurações). O TikTok pode esconder respostas que chegam rápido, se repetem ou têm links, e pode limitar uma conta que envia muitas, então uma resposta lá pode atrasar ou não aparecer.",
   "requirements.not_owner": "Só a conta dona do canal pode fazer isso. Você está conectado como {account} e lendo {channel}.",
   "requirements.tiktok_bridge": "O envio para o TikTok passa pela extensão do navegador, que não está conectada. Configure em Contas, TikTok."
 }
