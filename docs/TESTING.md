@@ -977,3 +977,37 @@ and its full ancestry. The staged scan and commitlint also passed.
 
 Native Windows runtime, live moderation sessions, hidden performance with Twitch and OBS connected,
 release signing, store publishing and GitHub Actions artifact reuse were outside this local run.
+
+## Version 1.13.0 local verification
+
+Linux, 2026-12-08. The Stream page tests exercised creation from an empty broadcast list, linking a
+reusable stream key, rejecting an inactive encoder and starting a broadcast through the WebSocket
+forms used by the app and MCP. They used a simulated YouTube API.
+
+| Check | Result |
+| --- | --- |
+| `cargo test --profile ci-test --locked` | 1,428 passed and 14 ignored. |
+| `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked` | 187 passed after correcting the new dialog fixture and rerunning the compiled suite. |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed. |
+| `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin` | Passed. |
+| `cargo build --profile fast --features dev-ui --locked` and `DISPLAY=:99 python3 -P dev/ui-smoke.py` | Passed on Linux. The smoke fixture's hidden backend used 9,280 KiB RSS and 0.00% idle CPU with its isolated settings. |
+| `dev/ui-shot.py` and `dev/ui-chat.py` on `DISPLAY=:99` | Captured the TikTok account dialog at 640 and 1700 px, and the YouTube form and emote sizes at 540 and 1100 px. The TikTok card spans the dialog and the full WebSocket address is visible. |
+| `DISPLAY=:99 python3 -P dev/ui-smoke.py --layout-only --locale pt_BR --page Stream` | Passed at 540 and 1100 px. |
+| `LC_ALL=C target/fast/Streamerz --scenario tests/scenarios` | Passed all 192 scenarios. |
+| Voice, Node and Python suites, locales, `actionlint` and extension packaging | Passed. Five voice tests, 98 Node tests and 61 Python tests passed. |
+| `cargo audit` | Passed with ten allowed warnings. |
+| `python3 -P dev/scan_secrets.py` and `python3 -P dev/scan_secrets.py --history` | Passed. The history scan initially flagged stale local checkpoints. After archiving them and removing the local refs, it reported nine reviewed legacy occurrences. |
+
+Real YouTube broadcast creation and live moderation, hidden performance with Twitch and OBS connected,
+Windows runtime, release packaging and signing, store publishing and GitHub artifact reuse remain open.
+
+Final checks, after aligning the sidebar's fold button and shield with the page icons:
+`python3 -P dev/check.py --windows` passed (1,428 backend and 188 frontend tests, all scenarios, Node,
+Python, locales, audit, both secret scans and the Windows type-check); its `actionlint` step needed the
+local copy on PATH and then passed. `dev/ui-smoke.py` passed in English and in `pt_BR`.
+
+Hidden, isolated settings, nothing connected, second start, three runs each: the published 1.12.0 used
+13.6 to 13.7 MB RSS and 0 CPU ticks in 60 seconds. A local versioned 1.13.0 build used 14.1 to 14.3 MB
+and 0 ticks. The difference is not Streamerz: the local build links the system's OpenSSL 4 instead of
+the OpenSSL 3 the release build uses (about 56 KiB more heap, plus larger mapped libraries), and its PSS
+was lower (6.5 against 7.5 MB).

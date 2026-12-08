@@ -2482,13 +2482,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 }
             }
         } else if let Some(emote) = part["e"].as_str() {
-            let size = if part["big"] == true {
-                72.
-            } else if line["emoteOnly"] == true {
-                48.
-            } else {
-                24.
-            };
+            let size = if part["big"] == true { 72. } else { 24. };
             let url = part["u"].as_str().unwrap_or_default();
             let file = images.get(url);
             let mods = super::picture::Mods::from_json(&part["mods"]);
@@ -5191,7 +5185,7 @@ mod tests {
                         "user": "Dani",
                         "color": "#22c55e",
                         "emoteOnly": true,
-                        "parts": [{"e": "Big", "u": "https://e/plain"}]
+                        "parts": [{"e": "Plain", "u": "https://e/plain"}]
                     }),
                     json!({
                         "seq": 3,
@@ -5202,9 +5196,20 @@ mod tests {
                         "reply": {"user": "Ana", "text": "hello"},
                         "parts": [{"t": "replied"}]
                     }),
+                    json!({
+                        "seq": 4,
+                        "platform": "twitch",
+                        "time": "17:16",
+                        "user": "Alex",
+                        "emoteOnly": true,
+                        "parts": [
+                            {"e": "Plain", "u": "https://e/plain"},
+                            {"e": "Plain", "u": "https://e/plain", "big": true}
+                        ]
+                    }),
                 ],
                 true,
-                3,
+                4,
             );
             let files = json!({"files": {
                 "https://e/plain": png_str,
@@ -5232,8 +5237,12 @@ mod tests {
                     cheer_w > plain_w,
                     "cheermote ({cheer_w:?}) should include bits label beside picture ({plain_w:?})"
                 );
-                // Name stays aligned with timestamp (and platform logo) even beside 24px/48px emotes and replies.
-                for (seq, at) in [(1usize, 0usize), (2usize, 1usize), (3usize, 2usize)] {
+                let bounds = |id| window.find(("emote-tip", id)).bounds().size;
+                assert_eq!(bounds(129_usize), bounds(257_usize));
+                assert_eq!(bounds(129_usize), bounds(513_usize));
+                assert_eq!(bounds(514_usize).height, bounds(513_usize).height * 3.0);
+                // Names and timestamps remain aligned beside emotes and replies of every size.
+                for (seq, at) in [(1usize, 0usize), (2, 1), (3, 2), (4, 3)] {
                     let time_b = window.find(("time", seq)).bounds();
                     let name_b = window.find(("name", seq)).bounds();
                     let logo_b = window.find(("logo", at)).bounds();

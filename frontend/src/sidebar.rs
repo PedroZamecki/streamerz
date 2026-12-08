@@ -12,6 +12,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::Value;
 
+pub(crate) const ICON_SIZE: f32 = 16.;
+
 pub struct Sidebar {
     pub owner: WeakEntity<Frontend>,
     pub navigation: Value,
@@ -53,7 +55,7 @@ impl Render for Sidebar {
                         } else {
                             "icons/panel-left-close.svg"
                         })
-                        .size_4(),
+                        .size(px(ICON_SIZE)),
                 )
                 .accessibility_label(if narrow { tr("nav.unfold") } else { tr("nav.fold") })
                 .tooltip(if narrow { tr("nav.unfold") } else { tr("nav.fold") })
@@ -83,8 +85,15 @@ impl Render for Sidebar {
         } else {
             tr("nav.workspace.moderation")
         };
-        // Beside the fold button, or under it while the navigation is folded.
-        let fold_button = fold_button.map(|row| if narrow { row.flex_col() } else { row.justify_between() });
+        // Follow the page icons' centerline when folded, and their left icon column when open.
+        let fold_button = fold_button.map(|row| {
+            if narrow {
+                row.flex_col().items_center()
+            } else {
+                let inset = theme::SPACE_MD - (theme::CONTROL_HEIGHT - ICON_SIZE) / 2.;
+                row.pl(px(inset)).justify_between()
+            }
+        });
         let fold_button = fold_button.child(
             Button::new("workspace")
                 .text_color(theme::nav_foreground(cx))
@@ -94,7 +103,7 @@ impl Render for Sidebar {
                 .h(px(theme::CONTROL_HEIGHT))
                 .px(px(0.))
                 .selected(moderating)
-                .child(Icon::empty().path("icons/shield.svg").size_4())
+                .child(Icon::empty().path("icons/shield.svg").size(px(ICON_SIZE)))
                 .accessibility_label(workspace_tip)
                 .tooltip(workspace_tip)
                 .on_click(move |_, _, _| {
@@ -176,7 +185,7 @@ impl Render for Sidebar {
                                                     "icons/{}.svg",
                                                     page["icon"].as_str().unwrap_or_default()
                                                 ))
-                                                .size_4(),
+                                                .size(px(ICON_SIZE)),
                                         )
                                         .when(!narrow, |row| {
                                             row.min_w_0().child(div().min_w_0().truncate().child(label))

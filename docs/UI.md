@@ -39,6 +39,8 @@ needed. Keep related controls together and use the same order and names for the 
 Use the existing sidebar for navigation. Avoid adding another navigation system for a single feature. A
 sidebar item, like a tab, is chosen when the mouse button goes down (the page is read and shown while the
 click is still held); buttons that do something act on the click.
+The fold button aligns with the page icons. In the folded sidebar, the fold button, moderation shield
+and page icons share a centerline.
 
 Use the shared theme (`frontend/src/theme.rs`: zinc, or the desktop's colours when Desktop colours is on) and the controls in `frontend/src/controls/`. Read colours from its helpers, never hard-code them, so a desktop palette, its accent and high contrast reach every screen. Use the muted
 text colour for secondary text and `controls/health.rs` for connection state. Use Lucide icons from `assets/lucide.rs` and the
@@ -145,7 +147,8 @@ wide (one when narrow): its logo and title with a short state at the right (`sta
 `tip` with the reason), then a `headline` (large, quiet with `headlineMuted`), `chips` (small rounded tags, an
 optional icon) and `lines` (an icon and a quiet sentence), and its `buttons` under a line. A card with
 `rows` instead draws them as an ordinary section inside the frame (Accounts: a platform's state, account,
-channel and bot); those take the page's width, two to a row only on a very wide window. Use cards for
+channel and bot); those take the page's width, two to a row only on a very wide window. In a dialog,
+cards always take the dialog's width. Use cards for
 things that stand side by side (platforms); keep plain labelled rows for settings.
 
 Scrolling: the wheel scrolls what is under the pointer when it can scroll (a list, a text view), else the
@@ -397,12 +400,17 @@ an Accounts button. Edit stream and Run ad at the top act on every platform, pic
 that grey out with the reason on hover; a card's Edit opens a form with only the fields that platform takes.
 An empty field keeps what is there. A chat view with no chat set up (Side by side too) shows the same note and Accounts button.
 
+YouTube offers Create broadcast even when there is no upcoming stream. The form sets the title,
+description, visibility, audience, optional local start time and whether to stop when the encoder stops.
+The current or next broadcast can link a reusable stream key. Go live confirms the broadcast's title and
+visibility and checks that YouTube is receiving video. Open YouTube Studio is available for other channels.
+
 A stream ending and a chat disconnecting are separate states. A stream end gets a desktop notification
 and leaves an available chat usable. For a disconnected chat, hide its messages and replace the composer
 with a compact disconnected state and reconnect and hide actions; keep its history in memory. In a combined chat, keep other chats
 usable and identify disconnected platforms in the notice.
 
-The Chat toolbar's shield sets up browser moderation and turns it off. Its tooltip shows each feed's
+The Chat toolbar's shield connects and disconnects optional moderator tabs. Its tooltip shows each feed's
 status. Setup explains what the
 extension reads and shows how to load it into Chrome or Edge and connect a signed-in moderator tab.
 Twitch raid highlights belong on their exact message. YouTube held messages belong with the other

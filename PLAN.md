@@ -1,5 +1,19 @@
 # Streamerz plan
 
+## Version 1.13.0
+
+- [x] Create or schedule a YouTube broadcast from Stream, link an existing encoder key and explicitly
+  go live when YouTube receives video. Explain the Studio delegation limit and link to Studio.
+- [x] Clarify when the optional moderation extension is used and document the native moderation paths.
+- [x] Use one size for ordinary chat emotes and enlarge only emotes marked by the Twitch power-up.
+- [x] Fill the TikTok account dialog's width even on a wide desktop.
+- [x] Align the fold button and moderation shield with the folded sidebar's page icons.
+- [ ] Verify a private broadcast on a real YouTube test channel and verify native moderation on a live
+  where the connected YouTube account is a chat moderator.
+- [x] Run the full release checks and measure hidden memory and idle CPU with isolated settings.
+- [ ] Measure hidden memory and idle CPU with Twitch and OBS connected (needs a test Twitch account, so
+  the real logins are never renewed by a measured copy).
+
 ## Version 1.12.0
 
 - [x] Chat can identify individual Twitch raiders from an explicitly connected browser moderator tab,

@@ -62,6 +62,9 @@ address, which a desktop app doesn't have; Pusher covers the same.
 | Stream health (good, ok, bad, no data), issues, and CDN resolution/frame rate | `liveStreams.list part=status,cdn` on the bound stream | 1, during `live`, `liveStarting`, `testing`, and `testStarting` |
 | Change title, description, tags, category, privacy | `videos.update` (with cached broadcast id) | 50 |
 | Thumbnail | `thumbnails.set` (with cached broadcast id) | 50 |
+| Create or schedule | `liveBroadcasts.insert` | Explicit action |
+| Link an existing encoder key | `liveStreams.list` for reusable keys, then `liveBroadcasts.bind` for the selected broadcast | Lists use only the key name and resource ID |
+| Go live | Check the selected broadcast and its bound stream, then `liveBroadcasts.transition` once the stream is active | Explicit action |
 | Latency, DVR, auto start and stop | Read from `contentDetails` | Displayed on card; `liveBroadcasts.update` stays separate |
 | Ad | `liveBroadcasts.cuepoint` (with cached broadcast id) | Monetized channels, while live |
 
@@ -71,6 +74,20 @@ and cached `broadcast_id` avoids extra lookups during updates, thumbnails, and c
 else's channel has no API access: its title and viewers come from the watch page, as before. Off air,
 its next live (scheduled) or else its last one comes from the channel's lives playlist (`UULV` and the
 id after `UC`): `playlistItems.list` and `videos.list`, 2 units.
+
+Create broadcast works on a live-enabled channel connected through Google. It starts with Private
+visibility and requires an audience choice. Leave the start time blank to prepare it now or enter a
+local date and time to schedule it. Auto-start is off. Stop when the encoder stops is on by default.
+Connect OBS or another encoder with the linked YouTube stream key, start sending video, then click
+Go live. If the channel has no reusable key, use Studio to set it up first. See [YouTube's broadcast
+lifecycle](https://developers.google.com/youtube/data/live/life-of-a-broadcast).
+
+YouTube Studio's channel permissions let an invited Manager or Editor manage broadcasts in Studio.
+The broadcast API uses the channel authorized through OAuth. Google documents acting on behalf of
+another channel only for eligible YouTube CMS partners. The Stream page links to YouTube Studio
+for delegated broadcast management.
+[YouTube channel permissions](https://support.google.com/youtube/answer/9481328?co=GENIE.Platform%3DDesktop&hl=en),
+[broadcast creation API](https://developers.google.com/youtube/data/reference/rest/v3/liveBroadcasts/insert).
 
 ## TikTok (no public API)
 

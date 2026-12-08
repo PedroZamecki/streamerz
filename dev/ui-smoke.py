@@ -343,7 +343,7 @@ def main():
                                 assert not footer_close(), "Close left the Examples dialog open"
                             if page == "Stream":
                                 # Open real core forms without connecting accounts or starting a live.
-                                for kind in ("stream_info.twitch", "stream_info.youtube"):
+                                for kind in ("stream_info.twitch", "stream_info.youtube", "stream_youtube_create"):
                                     assert ui("form " + kind) == "ok"
                                     deadline = time.monotonic() + 10
                                     while not any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))):
