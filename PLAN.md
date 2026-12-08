@@ -62,6 +62,16 @@
   and blocks from a line's hover bar, its right-click menu and the user card, through the extension's
   signed requests. Phrase rules mute and block on TikTok too. A Twitch or Kick moderator lifts a ban from
   the user card, and a Twitch one warns with a reason (they accept it before chatting again). TikTok has no message delete or pin on the web.
+- [x] TikTok usability: every TikTok message (command replies, Send Message, what is typed in Chat) goes
+  out in one line, in order, 2 s apart unless Accounts > TikTok > Settings says otherwise (500 ms at the
+  least), at most 10 waiting; what fails is said in the Chat tab instead of only the log. Song requests
+  answer on TikTok (template 2.1.0 adds the reply to older copies, their commands keep their platforms),
+  `!uptime` and `!title` answer there, and a command that answers on TikTok warns that TikTok may hide or
+  limit its replies. Chatting and moderating need an account, not the owner's: the "only the channel
+  owner can change it" warning stays on the owner's things (title, rewards), and TikTok's top gifters,
+  stream info and seen viewers need only the chat. A row's tooltip no longer shows over the dialog a
+  double-click opened. Checked against a public live: its chat ran a command 50 times in 80 s.
+- [ ] Send a paced reply on umananaai's live with the extension and check TikTok shows it (needs a live).
 - [x] Localize the bundled Chat overlay's like settings and summary default. Update liker rows by user
   and unsubscribe while the feature is off.
 - [x] Bound pending external events by count and bytes, bound TikTok frame ingress, and skip creating
