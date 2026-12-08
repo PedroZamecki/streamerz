@@ -59,6 +59,8 @@ pub struct Rule {
     pub twitch: bool,
     pub kick: bool,
     pub youtube: bool,
+    /// TikTok can't delete a message: a rule there mutes (time out) or blocks (ban).
+    pub tiktok: bool,
     pub exempt_vip: bool,
     pub exempt_subscribers: bool,
 }
@@ -214,6 +216,7 @@ fn on(rule: &Rule, platform: &str) -> bool {
         "twitch" => rule.twitch,
         "kick" => rule.kick,
         "youtube" => rule.youtube,
+        "tiktok" => rule.tiktok && rule.action != DELETE,
         _ => false,
     }
 }
@@ -344,6 +347,7 @@ fn decide(
         "twitch" => "twitch",
         "kick" => "kick",
         "youtube" => "youtube",
+        "tiktok" => "tiktok",
         _ => return None,
     };
     let (tokens, last) = state.budget.entry(platform).or_insert((BURST, now));
@@ -388,6 +392,7 @@ const FIELDS: &[F] = &[
     ("twitch", "Twitch", W::Bool),
     ("kick", "Kick", W::Bool),
     ("youtube", "YouTube", W::Bool),
+    ("tiktok", "TikTok", W::Bool),
     ("exempt_vip", "Not VIPs", W::Bool),
     ("exempt_subscribers", "Not subscribers", W::Bool),
     ("enabled", "On", W::Bool),
@@ -401,6 +406,7 @@ const LABELS: &[&str] = &[
     "Twitch",
     "Kick",
     "YouTube",
+    "TikTok",
     "moderation.rule_exempt_vip",
     "moderation.rule_exempt_subscribers",
     "moderation.rule_enabled",
@@ -439,6 +445,7 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
             twitch: true,
             kick: true,
             youtube: true,
+            tiktok: true,
             ..Rule::default()
         }
     } else {
@@ -505,13 +512,14 @@ fn save(engine: &Rc<Engine>, id: &str, item: &Obj) -> Result<Value, String> {
         twitch: flag("twitch"),
         kick: flag("kick"),
         youtube: flag("youtube"),
+        tiktok: flag("tiktok"),
         exempt_vip: flag("exempt_vip"),
         exempt_subscribers: flag("exempt_subscribers"),
     };
     if words(&rule.text).next().is_none() {
         return Err(tr("moderation.rule_no_text").into());
     }
-    if !(rule.twitch || rule.kick || rule.youtube) {
+    if !(rule.twitch || rule.kick || rule.youtube || rule.tiktok) {
         return Err(tr("moderation.rule_no_platform").into());
     }
     if rule.action == TIMEOUT && !(1..=TWITCH_MOST).contains(&rule.duration) {
@@ -607,10 +615,15 @@ pub fn tables(engine: &Rc<Engine>) -> [Value; 2] {
         .rules
         .iter()
         .map(|rule| {
-            let platforms: Vec<&str> = [("Twitch", rule.twitch), ("Kick", rule.kick), ("YouTube", rule.youtube)]
-                .into_iter()
-                .filter_map(|(name, on)| on.then_some(name))
-                .collect();
+            let platforms: Vec<&str> = [
+                ("Twitch", rule.twitch),
+                ("Kick", rule.kick),
+                ("YouTube", rule.youtube),
+                ("TikTok", rule.tiktok),
+            ]
+            .into_iter()
+            .filter_map(|(name, on)| on.then_some(name))
+            .collect();
             json!({"id": rule.id, "name": rule.name, "enabled": rule.enabled,
                 "cells": [rule.name, where_label(rule), then_label(rule), platforms.join(", ")]})
         })
@@ -658,6 +671,7 @@ fn platform_name(platform: &str) -> &str {
         "twitch" => "Twitch",
         "kick" => "Kick",
         "youtube" => "YouTube",
+        "tiktok" => "TikTok",
         other => other,
     }
 }
@@ -775,7 +789,13 @@ mod tests {
         assert!(broken(&rules, &vip).is_none());
         let mut tiktok = chat("spam");
         tiktok.platform = "tiktok".into();
-        assert!(broken(&rules, &tiktok).is_none());
+        assert!(broken(&rules, &tiktok).is_none(), "TikTok not picked");
+        rules.rules[0].tiktok = true;
+        assert!(broken(&rules, &tiktok).is_some(), "a ban is a block on TikTok");
+        rules.rules[0].action = DELETE;
+        assert!(broken(&rules, &tiktok).is_none(), "TikTok can't delete a message");
+        rules.rules[0].action = BAN;
+        rules.rules[0].tiktok = false;
         rules.rules[0].kick = false;
         assert!(broken(&rules, &chat("spam")).is_none());
         rules.rules[0].kick = true;
