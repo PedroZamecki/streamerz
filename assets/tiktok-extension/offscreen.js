@@ -7,6 +7,8 @@ const ready = new Promise(resolve => { readyResolve = resolve; });
 window.addEventListener("message", e => {
   if (e.source !== frame.contentWindow || e.origin !== origin || e.data?.streamerz !== true) return;
   if (e.data.ready) { readyResolve({ error: e.data.error, code: e.data.code }); return; }
+  // The relayed live's frames: straight on to the background, which sends them to Streamerz.
+  if (e.data.push) { chrome.runtime.sendMessage({ target: "bridge", push: e.data.push }).catch(() => {}); return; }
   const p = pending.get(e.data.id);
   if (p) { clearTimeout(p.timer); pending.delete(e.data.id); p.resolve(e.data.result); }
 });

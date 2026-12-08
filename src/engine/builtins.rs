@@ -360,7 +360,12 @@ impl Engine {
                 let yt = self.youtube().ok_or("YouTube isn't connected")?;
                 yt.live_started().await
             }
-            _ => Err("not available on TikTok".into()),
+            // As TikTok said when the chat joined the live.
+            _ if !self.tiktok_connected() => Ok(None),
+            _ => crate::webcast::room_facts()
+                .since
+                .map(Some)
+                .ok_or_else(|| "TikTok didn't say when the live started".into()),
         }
     }
 
@@ -388,7 +393,8 @@ impl Engine {
                 Ok(v["livestream"]["session_title"].as_str().unwrap_or("").into())
             }
             "youtube" => self.youtube().ok_or("YouTube isn't connected")?.live_title().await,
-            _ => Err("not available on TikTok".into()),
+            _ if !self.tiktok_connected() => Err("TikTok isn't connected to a live".into()),
+            _ => Ok(crate::webcast::room_facts().title),
         }
     }
 
@@ -403,7 +409,12 @@ impl Engine {
             }
             "kick" => self.kick_start().set_channel_title(title).await,
             "youtube" => self.youtube_start().set_title("", title).await,
-            _ => Err("not available on TikTok".into()),
+            // Only the host's own account can (the browser extension's).
+            _ => {
+                crate::tiktok_bridge::set_stream_title(self, title).await?;
+                crate::webcast::room_titled(title);
+                Ok(())
+            }
         }
     }
 }
@@ -448,6 +459,56 @@ mod tests {
         assert_eq!(channel_url("youtube", "Ana"), "https://youtube.com/@Ana");
         assert_eq!(channel_url("tiktok", "@ana"), "https://tiktok.com/@ana");
         assert_eq!(platform_name("youtube"), "YouTube");
+    }
+
+    /// TikTok's `!uptime` and `!title` answer from what the room lookup said when the chat joined.
+    #[test]
+    fn uptime_and_title_answer_on_tiktok() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({}));
+            engine.add_builtins();
+            engine.change(|c| {
+                c.tiktok.channel = "ana".into();
+                c.tiktok.manual_connect = true;
+            });
+            // Each from someone else: one person waits 10 s between two.
+            let ask = |text: &str, id: &str| crate::commands::Chat {
+                platform: "tiktok".into(),
+                source: 4_194_304,
+                user: "bob".into(),
+                user_id: id.into(),
+                text: text.into(),
+                ..Default::default()
+            };
+            let said = |engine: &Rc<Engine>| {
+                let out = engine.dev_take().unwrap_or_default();
+                out.iter()
+                    .map(|x| x["text"].as_str().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            engine.dev_mode();
+            let started = crate::fmt::now_secs() as i64 - 7500;
+            crate::webcast::set_room_facts(crate::webcast::RoomFacts {
+                title: "Late night".into(),
+                since: Some(started),
+                owner: String::new(),
+            });
+            engine.chat(&ask("!uptime", "1"));
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(said(&engine), ["The TikTok stream is offline."]);
+            engine
+                .tiktok_start()
+                .set_status(crate::tiktok::TikTokStatus::Connected("live @ana".into()));
+            engine.chat(&ask("!uptime", "2"));
+            engine.chat(&ask("!title", "2"));
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(said(&engine), ["Live for 2h 5m.", "Title: Late night"]);
+        });
     }
 
     /// The built-ins are ordinary commands, on every platform, each with its own alias.

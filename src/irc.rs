@@ -148,6 +148,48 @@ pub(crate) fn message_fragments(text: &str, emotes: &str, gifs: &str) -> Vec<Val
     fragments(text, emotes)
 }
 
+/// Splits recognized cheermote words out of text fragments for IRC messages carrying `bits > 0`,
+/// never exceeding the message's total `bits` count so ordinary words like `party2026` stay text.
+fn cheer_fragments(list: Vec<Value>, mut remaining_bits: u64) -> Vec<Value> {
+    let mut out = Vec::with_capacity(list.len());
+    for fragment in list {
+        if fragment["type"] != "text" || remaining_bits == 0 {
+            out.push(fragment);
+            continue;
+        }
+        let Some(text) = fragment["text"].as_str() else {
+            out.push(fragment);
+            continue;
+        };
+        let mut plain = String::new();
+        for (i, word) in text.split(' ').enumerate() {
+            if i > 0 {
+                plain.push(' ');
+            }
+            if let Some((prefix, bits, _)) =
+                crate::emotes::match_cheermote(word).filter(|(_, b, _)| *b <= remaining_bits)
+            {
+                remaining_bits -= bits;
+                if !plain.is_empty() {
+                    out.push(json!({"type": "text", "text": std::mem::take(&mut plain)}));
+                }
+                let tier = crate::emotes::cheermote_tier(&prefix, bits);
+                out.push(json!({
+                    "type": "cheermote",
+                    "text": word,
+                    "cheermote": {"prefix": prefix, "bits": bits, "tier": tier}
+                }));
+            } else {
+                plain.push_str(word);
+            }
+        }
+        if !plain.is_empty() {
+            out.push(json!({"type": "text", "text": plain}));
+        }
+    }
+    out
+}
+
 /// What sets a message apart, as EventSub says it: from IRC's `msg-id` tag ("text" for a plain one).
 fn message_type(msg_id: &str) -> &'static str {
     match msg_id {
@@ -185,19 +227,24 @@ pub fn event(m: &Irc, room_id: &str) -> Option<(&'static str, Value)> {
                 .filter_map(|b| b.split_once('/'))
                 .map(|(set, id)| json!({"set_id": set, "id": id, "info": ""}))
                 .collect();
+            let bits = m.tag("bits").parse::<u64>().ok().filter(|&b| b > 0);
+            let mut frags = message_fragments(&text, m.tag("emotes"), m.tag("gifs"));
+            if let Some(total) = bits {
+                frags = cheer_fragments(frags, total);
+            }
             let mut e = with(json!({
                 "chatter_user_id": m.tag("user-id"),
                 "chatter_user_login": m.login,
                 "chatter_user_name": if name.is_empty() { m.login.as_str() } else { name },
                 "message_id": m.tag("id"),
-                "message": {"text": text, "fragments": message_fragments(&text, m.tag("emotes"), m.tag("gifs"))},
+                "message": {"text": text, "fragments": frags},
                 "color": m.tag("color"),
                 "badges": badges,
                 "is_action": is_action,
                 "message_type": message_type(m.tag("msg-id")),
                 "channel_points_custom_reward_id": m.tag("custom-reward-id"),
             }));
-            if let Ok(bits) = m.tag("bits").parse::<u64>() {
+            if let Some(bits) = bits {
                 e["cheer"] = json!({ "bits": bits });
             }
             if !m.tag("reply-parent-msg-id").is_empty() {
@@ -208,6 +255,21 @@ pub fn event(m: &Irc, room_id: &str) -> Option<(&'static str, Value)> {
                     "parent_user_name": m.tag("reply-parent-display-name"),
                     "parent_message_body": m.tag("reply-parent-msg-body"),
                 });
+            }
+            let source_room = m.tag("source-room-id");
+            if !source_room.is_empty() && source_room != room_id {
+                e["source_broadcaster_user_id"] = source_room.into();
+                let source_id = m.tag("source-id");
+                if !source_id.is_empty() {
+                    e["source_message_id"] = source_id.into();
+                }
+                let source_badges: Vec<Value> = m
+                    .tag("source-badges")
+                    .split(',')
+                    .filter_map(|b| b.split_once('/'))
+                    .map(|(set, id)| json!({"set_id": set, "id": id, "info": ""}))
+                    .collect();
+                e["source_badges"] = source_badges.into();
             }
             Some(("channel.chat.message", e))
         }
@@ -480,6 +542,9 @@ async fn session(
                 "RECONNECT" => return Ok(()),
                 "NOTICE" if room.is_none() => return Err(m.text),
                 "ROOMSTATE" if room.is_none() => {
+                    if let Some(modes) = merge_roomstate_modes(engine.chat_modes()[0].unwrap_or_default(), &m) {
+                        engine.update_twitch_chat_settings(modes, false);
+                    }
                     let id = m.tag("room-id").to_string();
                     let b = TwitchAccount {
                         user_id: id.clone(),
@@ -503,6 +568,11 @@ async fn session(
                     engine.refresh_chat_badges("twitch", crate::twitch::badge_url);
                     room = Some(b);
                 }
+                "ROOMSTATE" => {
+                    if let Some(modes) = merge_roomstate_modes(engine.chat_modes()[0].unwrap_or_default(), &m) {
+                        engine.update_twitch_chat_settings(modes, false);
+                    }
+                }
                 _ => {
                     if let (Some(b), Some((kind, e))) = (&room, event(&m, room.as_ref().map_or("", |b| &b.user_id))) {
                         crate::twitch::notify(engine, b, cfg, kind, &e);
@@ -512,6 +582,34 @@ async fn session(
         }
     }
     Ok(())
+}
+
+/// Merge IRC `ROOMSTATE` tags into the known Twitch chat modes (subsequent updates carry only
+/// the changed tag).
+fn merge_roomstate_modes(prev: crate::engine::ChatModes, m: &Irc) -> Option<crate::engine::ChatModes> {
+    let mut modes = prev;
+    let mut any = false;
+    if !m.tag("emote-only").is_empty() {
+        modes.emote_only = m.tag("emote-only") == "1";
+        any = true;
+    }
+    if !m.tag("subs-only").is_empty() {
+        modes.subscriber_only = m.tag("subs-only") == "1";
+        any = true;
+    }
+    if !m.tag("r9k").is_empty() {
+        modes.unique_chat = m.tag("r9k") == "1";
+        any = true;
+    }
+    if let Ok(secs) = m.tag("slow").parse::<u64>() {
+        modes.slow_seconds = (secs > 0).then_some(secs);
+        any = true;
+    }
+    if let Ok(mins) = m.tag("followers-only").parse::<i64>() {
+        modes.follower_minutes = u64::try_from(mins).ok();
+        any = true;
+    }
+    any.then_some(modes)
 }
 
 #[cfg(test)]
@@ -739,5 +837,66 @@ mod gif_tests {
             message_fragments("[a gif]", "", "0-99|id|https://example.com/a")[0]["type"],
             "text"
         );
+    }
+
+    #[test]
+    fn shared_chat_irc_tags_forward_source_channel_and_badges() {
+        let raw = "@badges=vip/1;display-name=Guest;id=local-1;source-room-id=2000;source-id=src-1;source-badges=moderator/1,subscriber/6;user-id=55 :guest!guest@host PRIVMSG #main :hi shared";
+        let (_, ev) = event(&parse(raw).unwrap(), "1000").unwrap();
+        assert_eq!(ev["source_broadcaster_user_id"], "2000");
+        assert_eq!(ev["source_message_id"], "src-1");
+        let sb = ev["source_badges"].as_array().unwrap();
+        assert_eq!(sb.len(), 2);
+        assert_eq!(sb[0]["set_id"], "moderator");
+        assert_eq!(sb[1]["set_id"], "subscriber");
+        assert_eq!(sb[1]["id"], "6");
+        // Same room as local room_id does not attach source fields.
+        let same = "@id=local-2;source-room-id=1000;user-id=55 :guest!guest@host PRIVMSG #main :hi local";
+        let (_, ev_local) = event(&parse(same).unwrap(), "1000").unwrap();
+        assert!(ev_local.get("source_broadcaster_user_id").is_none());
+    }
+
+    #[test]
+    fn roomstate_tags_merge_into_chat_modes() {
+        let initial =
+            parse("@emote-only=1;followers-only=10;r9k=1;room-id=1;slow=5;subs-only=1 :tmi.twitch.tv ROOMSTATE #chan")
+                .unwrap();
+        let m = merge_roomstate_modes(crate::engine::ChatModes::default(), &initial).unwrap();
+        assert_eq!(
+            m,
+            crate::engine::ChatModes {
+                emote_only: true,
+                slow_seconds: Some(5),
+                follower_minutes: Some(10),
+                subscriber_only: true,
+                unique_chat: true,
+                delay_seconds: None,
+                shield_mode: false,
+            }
+        );
+        // Partial ROOMSTATE update turns followers-only off (-1) and leaves the rest intact.
+        let update = parse("@followers-only=-1;room-id=1 :tmi.twitch.tv ROOMSTATE #chan").unwrap();
+        let m2 = merge_roomstate_modes(m, &update).unwrap();
+        assert_eq!(m2.follower_minutes, None);
+        assert!(m2.emote_only && m2.subscriber_only && m2.unique_chat);
+        assert_eq!(m2.slow_seconds, Some(5));
+    }
+
+    #[test]
+    fn irc_keeps_modified_emote_suffixes_and_extracts_cheermotes() {
+        let raw = "@badges=;color=#00FF00;display-name=Ana;emotes=25_HF:0-4;id=c1;user-id=42;bits=250 :ana!ana@ana.tmi.twitch.tv PRIVMSG #chan :Kappa Cheer250 party2026 hype";
+        let (kind, e) = event(&parse(raw).unwrap(), "1").unwrap();
+        assert_eq!(kind, "channel.chat.message");
+        let frags = e["message"]["fragments"].as_array().unwrap();
+        assert_eq!(
+            frags[0],
+            json!({"type": "emote", "text": "Kappa", "emote": {"id": "25_HF"}})
+        );
+        assert_eq!(frags[1], json!({"type": "text", "text": " "}));
+        assert_eq!(
+            frags[2],
+            json!({"type": "cheermote", "text": "Cheer250", "cheermote": {"prefix": "Cheer", "bits": 250, "tier": 100}})
+        );
+        assert_eq!(frags[3], json!({"type": "text", "text": " party2026 hype"}));
     }
 }

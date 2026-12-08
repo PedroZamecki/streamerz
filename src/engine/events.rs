@@ -5,26 +5,111 @@
 use super::globals::iso_now;
 use super::Engine;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, Notify};
+
+pub const MAX_PENDING_EVENTS: usize = 4096;
+pub const MAX_PENDING_BYTES: usize = 8 << 20;
+
+#[derive(Default)]
+struct Pending {
+    events: VecDeque<Arc<str>>,
+    bytes: usize,
+    overloaded: bool,
+}
+
+/// One external reader's live events. The front stays charged until the socket accepts the write.
+#[derive(Default)]
+pub struct EventQueue {
+    pending: RefCell<Pending>,
+    ready: Notify,
+    overflow: Notify,
+}
+
+impl EventQueue {
+    fn enqueue(&self, event: &Arc<str>) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        if pending.overloaded {
+            return false;
+        }
+        if pending.events.len() == MAX_PENDING_EVENTS || event.len() > MAX_PENDING_BYTES - pending.bytes {
+            *pending = Pending {
+                overloaded: true,
+                ..Pending::default()
+            };
+            self.overflow.notify_one();
+            return false;
+        }
+        if pending.events.is_empty() {
+            self.ready.notify_one();
+        }
+        pending.bytes += event.len();
+        pending.events.push_back(event.clone());
+        true
+    }
+
+    pub async fn front(&self) -> Arc<str> {
+        loop {
+            if let Some(event) = self.pending.borrow().events.front() {
+                return event.clone();
+            }
+            self.ready.notified().await;
+        }
+    }
+
+    pub fn sent(&self) {
+        let mut pending = self.pending.borrow_mut();
+        if let Some(event) = pending.events.pop_front() {
+            pending.bytes -= event.len();
+        }
+    }
+
+    /// Race this against the whole session, including writes and requests that await other services.
+    pub async fn overloaded(&self) {
+        if !self.pending.borrow().overloaded {
+            self.overflow.notified().await;
+        }
+    }
+}
 
 /// A connection's subscriptions: source -> types ("*" for all).
 pub type Subs = HashMap<String, HashSet<String>>;
 
 pub struct Listener {
-    pub id: u64,
-    pub subs: Subs,
-    pub tx: UnboundedSender<Arc<str>>,
+    id: u64,
+    subs: Subs,
+    target: Target,
+}
+
+enum Target {
+    Internal(UnboundedSender<Arc<str>>),
+    External(Weak<EventQueue>),
+}
+
+impl Target {
+    fn enqueue(&self, event: &Arc<str>) -> bool {
+        match self {
+            Self::Internal(tx) => tx.send(event.clone()).is_ok(),
+            Self::External(queue) => queue.upgrade().is_some_and(|queue| queue.enqueue(event)),
+        }
+    }
 }
 
 fn wants(subs: &Subs, source: &str, kind: &str) -> bool {
     subs.get(source).is_some_and(|t| t.contains(kind) || t.contains("*"))
 }
 
+/// Kinds of event one connection may subscribe to, all sources together (Streamer.bot has about 900; a
+/// client asking for more names than that is making them up, and each would be kept and copied).
+pub const MOST_SUBSCRIBED: usize = 2048;
+
 /// Merge (or remove) a Subscribe/UnSubscribe request's `events` object.
 pub fn update(subs: &mut Subs, events: &Value, add: bool) {
     let Some(m) = events.as_object() else { return };
+    let mut count: usize = subs.values().map(HashSet::len).sum();
     for (source, kinds) in m {
         let kinds = kinds
             .as_array()
@@ -32,11 +117,14 @@ pub fn update(subs: &mut Subs, events: &Value, add: bool) {
         let set = subs.entry(source.clone()).or_default();
         for k in kinds.unwrap_or_default() {
             if add {
-                set.insert(k.into());
+                if count < MOST_SUBSCRIBED && set.insert(k.into()) {
+                    count += 1;
+                }
             } else if k == "*" {
+                count -= set.len();
                 set.clear();
-            } else {
-                set.remove(k);
+            } else if set.remove(k) {
+                count -= 1;
             }
         }
         if set.is_empty() {
@@ -66,10 +154,10 @@ impl Engine {
         let msg: Arc<str> = json!({"timeStamp": iso_now(), "event": {"source": source, "type": kind}, "data": payload})
             .to_string()
             .into();
-        // Closed connections drop out here.
+        // Closed and overloaded connections drop out at admission.
         self.hub
             .borrow_mut()
-            .retain(|l| !wants(&l.subs, source, kind) || l.tx.send(msg.clone()).is_ok());
+            .retain(|l| !wants(&l.subs, source, kind) || l.target.enqueue(&msg));
     }
 
     /// Whether anyone listens to this event (to skip work for Raw events).
@@ -85,15 +173,30 @@ impl Engine {
             .any(|l| l.subs.get(source).is_some_and(|t| !t.is_empty()))
     }
 
-    /// A connection's current subscriptions changed (an empty set removes it).
+    /// A temporary subscription used inside the engine.
     pub fn listen(&self, id: u64, subs: &Subs, tx: &UnboundedSender<Arc<str>>) {
+        self.set_listener(id, subs, Target::Internal(tx.clone()));
+    }
+
+    /// An external event feed's subscriptions changed (an empty set removes it).
+    pub fn listen_external(&self, id: u64, subs: &Subs, queue: &Rc<EventQueue>) {
+        if !queue.pending.borrow().overloaded {
+            self.set_listener(id, subs, Target::External(Rc::downgrade(queue)));
+        }
+    }
+
+    pub fn unlisten(&self, id: u64) {
+        self.hub.borrow_mut().retain(|listener| listener.id != id);
+    }
+
+    fn set_listener(&self, id: u64, subs: &Subs, target: Target) {
         let mut hub = self.hub.borrow_mut();
         hub.retain(|l| l.id != id);
         if !subs.is_empty() {
             hub.push(Listener {
                 id,
                 subs: subs.clone(),
-                tx: tx.clone(),
+                target,
             });
         }
     }
@@ -102,6 +205,47 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Each Subscribe could add names without end, all kept for the connection and copied on every change.
+    #[test]
+    fn a_connection_subscribes_to_so_many_kinds_at_most() {
+        let mut subs = Subs::new();
+        let many: Vec<String> = (0..MOST_SUBSCRIBED + 100).map(|n| format!("Kind{n}")).collect();
+        update(&mut subs, &json!({"Twitch": many[..1000], "Kick": many[1000..]}), true);
+        assert_eq!(subs.values().map(HashSet::len).sum::<usize>(), MOST_SUBSCRIBED);
+        update(&mut subs, &json!({"Twitch": ["*"]}), false);
+        update(&mut subs, &json!({"Twitch": ["ChatMessage", "Kind0"]}), true);
+        assert!(
+            wants(&subs, "Twitch", "ChatMessage"),
+            "what was given back may be asked for again"
+        );
+        update(&mut subs, &json!({"Kick": ["Kind1000"]}), false);
+        update(&mut subs, &json!({"Kick": ["Kind1000"]}), true);
+        assert!(wants(&subs, "Kick", "Kind1000"));
+    }
+
+    #[tokio::test]
+    async fn admission_enforces_count_and_bytes_including_the_frame_being_written() {
+        for (one, count) in [
+            ("{}".into(), MAX_PENDING_EVENTS),
+            ("a".repeat(MAX_PENDING_BYTES / 2), 2),
+        ] {
+            let queue = EventQueue::default();
+            let event: Arc<str> = one.into();
+            assert!(queue.enqueue(&event));
+            assert!(Arc::ptr_eq(&queue.front().await, &event));
+            for _ in 1..count {
+                assert!(queue.enqueue(&event));
+            }
+            queue.sent();
+            assert!(queue.enqueue(&event), "a completed write returns its capacity");
+            assert!(!queue.enqueue(&event));
+            queue.overloaded().await;
+            assert!(queue.pending.borrow().events.is_empty());
+            assert_eq!(queue.pending.borrow().bytes, 0);
+            assert!(!queue.enqueue(&event), "the old listener cannot resume");
+        }
+    }
 
     #[test]
     fn subscriptions() {

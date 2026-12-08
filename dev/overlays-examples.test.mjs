@@ -195,6 +195,12 @@ function harness({ settings = {}, ids = [], speak, say, actions, run, set, previ
       el.dataset.user = line.platform + ":" + (line.userId || "");
       el.textContent = (line.user || "") + ": " + (line.text || "");
       el._options = { ...options };
+      if (line.cost != null) {
+        const count = makeEl("span");
+        count.className = "sz-count";
+        count.textContent = String(line.cost);
+        el.append(count);
+      }
       return el;
     },
     onSettings(fn) { listeners.settings.push(fn); fn(this.settings); return this; },
@@ -220,6 +226,10 @@ function harness({ settings = {}, ids = [], speak, say, actions, run, set, previ
       const list = listeners.events.get(name) || [];
       list.push(fn);
       listeners.events.set(name, list);
+      return this;
+    },
+    offEvent(name, fn) {
+      listeners.events.set(name, (listeners.events.get(name) || []).filter(listener => listener !== fn));
       return this;
     },
     control(name, fn) {
@@ -562,6 +572,59 @@ test("chat: cancels fade timers on trim and isolates cross-platform moderation",
   h.emitChat({ platform: "twitch", user: "d", userId: "3", msgId: "m3", text: "three" });
   assert.equal(h.byId.chat.children.length, 2);
   assert.equal(h.timers.size, 4);
+});
+
+test("chat: bounds TikTok likers, coalesces updates and emits one line per finished combo", () => {
+  const h = harness({
+    ids: ["chat", "likers"],
+    settings: { showLikes: true, likeRows: 2, likeColumns: 5, likeSeconds: 2, likeSummary: true, newest: "At the top" },
+  });
+  const draw = h.streamerz.line;
+  h.streamerz.line = (line, options) => {
+    const el = draw(line, options);
+    el.dataset.cost = line.cost;
+    return el;
+  };
+  vm.runInContext(readExample("chat/files/index.html").script, h.ctx);
+  const like = (id, count) => h.emitEvent("TikTok.Like", {
+    user: "Liker " + id, userId: String(id), likeCount: count,
+  });
+  for (let i = 0; i < 12; ++i) like(i, 1000);
+  like(11, 17);
+  assert.equal(h.rafs.size, 1);
+  const frame = h.rafs.values().next().value;
+  frame();
+  const lane = h.byId.likers;
+  assert.equal(lane.children.length, 10);
+  assert.equal(lane.firstChild.dataset.user, "tiktok:2");
+  assert.equal(lane.lastElementChild.dataset.cost, 1017);
+  const lastTile = lane.lastElementChild;
+  like(11, 1);
+  h.rafs.values().next().value();
+  assert.equal(lane.lastElementChild, lastTile);
+  assert.equal(lastTile.querySelector(".sz-count").textContent, "1018");
+  assert.equal(h.timers.size, 1);
+  assert.equal(h.byId.chat.children.length, 0);
+  assert.equal(h.document.documentElement.style.getPropertyValue("--likes-height"), "4.25em");
+  assert.match(h.document.body.className, /\btop\b/);
+  h.advance(2000);
+  h.runDueTimers();
+  assert.equal(lane.hidden, true);
+  assert.equal(h.byId.chat.children.length, 10);
+  assert.equal(h.byId.chat.lastElementChild.dataset.cost, 1018);
+  assert.equal(h.timers.size, 0);
+  // Expired combos still in the map when a new burst hits capacity flush summaries instead of dropping silently.
+  for (let i = 20; i < 30; ++i) like(i, 50);
+  h.advance(2000);
+  like(31, 75);
+  assert.equal(h.byId.chat.children.length, 15);
+  assert.equal(h.byId.chat.lastElementChild.dataset.user, "tiktok:29");
+  assert.equal(h.byId.chat.lastElementChild.dataset.cost, 50);
+  h.emitSettings({ showLikes: false });
+  assert.equal(h.rafs.size, 0);
+  assert.equal(h.timers.size, 0);
+  assert.equal(lane.children.length, 0);
+  assert.equal(h.listeners.events.get("TikTok.Like").length, 0);
 });
 
 test("danmaku and emote-wall: handle zero-width sources, fallback cleanup, and moderation", () => {

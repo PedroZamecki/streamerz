@@ -302,8 +302,61 @@
     words(line) {
       const out = document.createDocumentFragment();
       for (const part of line.parts || [{ t: line.text || "" }]) {
-        if (part.u) out.append(picture("sz-emote" + (part.big ? " sz-big" : ""), part.u, part.e));
-        else out.append(part.t || "");
+        if (!part.u) {
+          out.append(part.t || "");
+          continue;
+        }
+        const mods = Array.isArray(part.mods) ? part.mods : [];
+        const applyStyle = (img, allowWide) => {
+          const t = [];
+          if (mods.includes("flipX")) t.push("scaleX(-1)");
+          if (mods.includes("flipY")) t.push("scaleY(-1)");
+          if (allowWide && mods.includes("wide")) {
+            t.push("scaleX(2)");
+            img.style.margin = "0 0.5em";
+          }
+          if (t.length) img.style.transform = t.join(" ");
+          const f = [];
+          if (mods.includes("grey")) f.push("grayscale(1)");
+          if (mods.includes("sepia")) f.push("sepia(1)");
+          if (mods.includes("cursed")) f.push("grayscale(1) brightness(0.7) contrast(2.5)");
+          if (mods.includes("hyperRed")) f.push("brightness(0.5) sepia(1) hue-rotate(-50deg) saturate(8) contrast(1.4)");
+          if (f.length) img.style.filter = f.join(" ");
+        };
+        const base = picture("sz-emote" + (part.big ? " sz-big" : ""), part.u, part.e);
+        applyStyle(base, true);
+        let node = base;
+        if (Array.isArray(part.over) && part.over.length) {
+          const stack = make("span", "sz-emote-stack");
+          stack.style.position = "relative";
+          stack.style.display = "inline-flex";
+          stack.style.alignItems = "center";
+          stack.style.justifyContent = "center";
+          stack.style.verticalAlign = "-0.4em";
+          stack.append(base);
+          for (const over of part.over) {
+            if (!over || !over.u) continue;
+            const layer = picture("sz-emote sz-emote-over" + (part.big ? " sz-big" : ""), over.u, over.e || "");
+            layer.style.position = "absolute";
+            applyStyle(layer, false);
+            stack.append(layer);
+          }
+          node = stack;
+        }
+        if (part.bits != null) {
+          const cheer = make("span", "sz-cheer");
+          cheer.style.display = "inline-flex";
+          cheer.style.alignItems = "center";
+          cheer.style.verticalAlign = "middle";
+          cheer.style.gap = "4px";
+          cheer.append(node);
+          const amt = make("span", "sz-bits", String(part.bits));
+          amt.style.fontWeight = "700";
+          if (part.color) amt.style.color = part.color;
+          cheer.append(amt);
+          node = cheer;
+        }
+        out.append(node);
       }
       return out;
     },
@@ -383,7 +436,7 @@
       if (line.cost != null) {
         const cost = make("span", "sz-cost");
         if (line.costIcon) cost.append(picture("sz-icon", streamerz.icon(line.costIcon, line.accent)));
-        cost.append(String(line.cost));
+        cost.append(make("span", "sz-count", String(line.cost)));
         el.append(cost);
       }
       if (line.text || (line.parts || []).length) {
@@ -552,8 +605,22 @@
     event(name, fn) {
       name = current(name);
       (handlers["event:" + name] ||= []).push(fn);
+      const added = !events.has(name);
       events.add(name);
-      connect();
+      if (added || !source) connect();
+      return streamerz;
+    },
+    // Remove this listener. Reconnect only when the last listener for the event is gone.
+    offEvent(name, fn) {
+      name = current(name);
+      const key = "event:" + name;
+      const listeners = handlers[key];
+      if (!listeners) return streamerz;
+      handlers[key] = listeners.filter(listener => listener !== fn);
+      if (!handlers[key].length) {
+        delete handlers[key];
+        if (events.delete(name)) connect();
+      }
       return streamerz;
     },
   };

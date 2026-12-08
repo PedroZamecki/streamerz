@@ -513,7 +513,8 @@ impl TableDelegate for Rows {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(crate::theme::quiet(cx))
     }
-    fn render_th(&mut self, index: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+    fn render_th(&mut self, index: usize, window: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let on_page = super::tip::on_page(window, cx);
         // A quiet small label above the box.
         // The sorted column is the bright one with an arrow; a sortable one sorts on a click.
         let column = &self.model["columns"][self.source_column(index)];
@@ -543,10 +544,7 @@ impl TableDelegate for Rows {
             // A label longer than its column ends in an ellipsis (it was cut mid-word), whole on hover.
             .min_w_0()
             .overflow_hidden()
-            .tooltip({
-                let name = self.column(index, cx).name.clone();
-                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
-            })
+            .tooltip(super::tip::tip(self.column(index, cx).name.clone(), on_page))
             .child(div().min_w_0().truncate().child(self.column(index, cx).name.clone()))
             .when(sorted, |th| {
                 th.child(
@@ -575,9 +573,10 @@ impl TableDelegate for Rows {
         &mut self,
         row: usize,
         column: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let on_page = super::tip::on_page(window, cx);
         let column = self.source_column(column);
         // Every cell is centred in its row.
         let content = (|| -> AnyElement {
@@ -626,11 +625,7 @@ impl TableDelegate for Rows {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(text)
-                    .when(!tip.is_empty(), |el| {
-                        el.tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                        })
-                    })
+                    .when(!tip.is_empty(), |el| el.tooltip(super::tip::tip(tip, on_page)))
             };
             let mut cell = div().flex().items_center().gap_2().min_w_0().overflow_hidden();
             if let Some(health) = value["health"].as_str() {

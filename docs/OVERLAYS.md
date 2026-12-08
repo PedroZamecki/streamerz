@@ -267,6 +267,7 @@ Streamerz adds `window.streamerz` to the top of the page:
 | `streamerz.settings` | The overlay's settings (`%group.name%` in actions), so colors, texts and sizes are edited in Streamerz and not in the HTML. A `file` setting is the address to load. |
 | `streamerz.on(topic, fn)` | `fn(value, old)` runs with the topic's current value, then at every change. `old` is true for the value from before the page opened: a page that acts on a change (spin the wheel) skips it. |
 | `streamerz.event("Source.Type", fn)` | `fn(data)` runs for any Streamerz event, such as `Twitch.Follow`. `Twitch.*` is every event of a source. Use `streamerz.song()` for the current song. |
+| `streamerz.offEvent("Source.Type", fn)` | Removes that callback. The page stops requesting the event when its last callback is removed. |
 | `streamerz.onSettings(fn)` | `fn(settings)` now and whenever a setting changes in Streamerz, with no reload. |
 | `streamerz.speak(text, {voice, speed, pitch})` | Resolves with an `<audio>` of the text spoken by a voice of this computer (the default voice when none is given), for the page to play in step with what it shows. Needs `voice.speak`. |
 | `streamerz.control(name, fn)` | `fn(value, old)` with a live control's value now (old is undefined) and at every change; a button calls it when pressed. `streamerz.control.set(name, value)` sets one, to keep a toggle in step with the page. |

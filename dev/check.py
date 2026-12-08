@@ -29,7 +29,7 @@ def main():
         ["cargo", "clippy", "--manifest-path", "voice/Cargo.toml", "--all-targets", "--locked", "--", "-D", "warnings"],
         ["cargo", "test", "--profile", "ci-test", "--locked", "--", "--ignored", "--list"],
         [python, "-P", "dev/locale.py", "check"],
-        ["node", "--test", "dev/tiktok-extension.test.mjs"],
+        ["node", "--test", "dev/tiktok-extension.test.mjs", "dev/moderation-extension.test.mjs"],
         ["node", "--test", "dev/stream-check.test.mjs"],
         ["node", "--test", "dev/overlays-client.test.mjs", "dev/overlays-examples.test.mjs"],
         ["node", "dev/test-subathon-overlay.cjs"],

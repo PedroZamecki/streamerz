@@ -531,7 +531,7 @@ pub fn sub_action_description(code: u32, name: &str, category: &str) -> String {
         7 => "Plays a random sound from a folder.",
         8 => "Turns a timer on, off, or toggles it.",
         10 | 35001 => "Sends a message to the chat, as the bot or the broadcaster.",
-        43001 => "Sends a message to the TikTok LIVE chat, as the account logged in to the browser with the Streamerz for TikTok extension.",
+        43001 => "Sends a message to the TikTok LIVE chat, as the account logged in to the browser with the Streamerz for TikTok extension. Messages wait their turn: one every 2 seconds at most, unless Accounts, TikTok, Settings says otherwise.",
         15 => "Changes the stream title.",
         18 => "Makes a clip of the stream.",
         20 => "Times a user out for some seconds.",

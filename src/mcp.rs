@@ -41,7 +41,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("core_status", "How many of the connections that are set up are up, and each one's state.", r#"{}"#, &[]),
     ("automation_warnings", "Find triggers and sub-actions that won't work as things are (Twitch not connected or not logged in, a channel that is not an Affiliate or Partner so it can't run ads, OBS down, Spotify not set up). Nothing is disabled; each item says what is wrong, why and where to fix it. No arguments: every affected item plus each service's state. actionId (id or name) and kind (trigger or subaction) narrow it. code and connectionId require kind. With kind and code: what that type needs and whether it is ready now.", r#"{"actionId":{"type":"string"},"kind":{"type":"string","enum":["trigger","subaction"]},"code":{"type":"integer"},"connectionId":{"type":"string"}}"#, &[]),
     ("core_save", "Write the settings to disk now.", r#"{}"#, &[]),
-    ("core_action", "Run a page operation from a core_view model's actions (for example queues: pause, pause_all; history: run_again, clear; backups: backup_now, restore, delete, folder.backup, folder.restore and folder.change (portable preferences in a folder the user picks; they ask first); crashes: delete; community: card, card_group (itemId platform|user id|group id), open_profile, quote_delete, credits_reset, credits_test; moderation: refresh, unban (Twitch user ID), kick_open, tiktok_open, kick_unban_observed (Kick user ID), requests_refresh, automod_allow, automod_deny, terms_refresh, term_remove, shield_refresh, shield_on, shield_off, settings_refresh, chat_refresh, suspicious_monitor, suspicious_restrict, suspicious_remove, youtube_unban (recorded ban ID), link_delete; forms moderation_twitch_ban, moderation_kick_ban, moderation_kick_unban, moderation_youtube_ban, moderation_term, moderation_automod_settings, moderation_chat_settings, moderation_link:<id>, moderation_apply:<id> and moderation_resolve:<approved|denied>:<request id>; stream: refresh, clear_tags, obs.start_all, obs.stop_all, twitch.marker, twitch.clip, twitch.snooze; obs_companion: check_now, save_script, copy_script, copy_path, open_folder; metadata, ads and thumbnail use entity_form/edit_entity kinds stream_info, stream_info.<platform>, stream_ad, stream_ad.<platform>, stream_thumbnail. polls: end, lock, resolve, cancel, refresh, started with entity_form/edit_entity kinds poll and prediction). accounts: <platform>.connect, .disconnect, .login, .logout, .bot_login, .bot_logout; .channel returns a finder. Use search_channels to find a handle, then <platform>.set_channel with itemId set to that handle, or <platform>.own_channel. Use twitch.more_permissions to request more permissions. Logins may open prompts. Use unlock to unlock stored credentials. Advanced account settings are entity_form/edit_entity kinds account_twitch, account_youtube and account_kick. tiktok_sending: setup:N, retry, remove, copy_path. connections: retry with itemId set to the connection key from core_status. Other operations use the row id from the model unless specified. overlays (the Overlays page; rows are pages, id <group>:<file>): copy_url, add_to_obs (a dock page gets the OBS steps instead), open, test (made-up chat, alert and song to that overlay's open pages), open_folder, delete, guide; overlay_examples (the bundled examples, rows by slug): add_example; its forms include overlay:example_obs:<slug> and overlay:obs_setup:<row id> (disclosed server enable and explicit OBS destination), overlay:settings:<row id>, overlay:page:<row id> (title, size, dock, what the pages may do), overlay:export:<row id> (writes the .streamerz file), overlay:import (a file path or https address; asks before it installs) and overlay:new. actions (the Actions page; core_view actions with actionId lists groups, actions and the open action's triggers and sub-actions; ids are a:<action id>, g:<group>, or the trigger or sub-action id): action_toggle, action_delete, action_run, action_move (to=group), group_delete, group_icon_clear, template_add (code=template name), and with actionId and itemId: trigger_toggle, trigger_delete, trigger_help, sub_toggle, sub_delete, sub_help, sub_up, sub_down, sub_in, sub_out, sub_move (to=target). Forms are entity_form kinds act:action_add, act:action_edit, act:action_duplicate, act:group_add, act:group_rename, act:group_icon, act:group_settings, act:import, act:export, act:trigger_add (actionId, code), act:trigger_edit, act:trigger_test, act:sub_add (actionId, code, anchor), act:sub_edit; use the kind in the reply with edit_entity. sounds (the Sounds page: tables sounds_playing, sounds_library, sounds_board, sounds_voices, sounds_output): stop_all, stop and pause (itemId a playing sound's id), play, copy_path, used_by, new_action, to_board and open_folder (itemId a file's path), pad_play, pad_action, pad_up, pad_remove (itemId a pad's id), board_dock (its address), test_default, test_monitor, voice_preview (itemId the voice form's kind, value its fields); forms sound_volume:<id>, sound_add:, sound_pad:<id or empty>, sounds_output:. Overlay settings buttons: press:<setting>, play:<setting>, sound:<setting> (value {file, volume}), control:<control> with itemId the overlay. rewards: refresh, reset, toggle, pause, delete (itemId the reward's row id). Spotify: connect, disconnect, open_dashboard, copy_redirect, check_local. log: open_folder.", r#"{"domain":{"type":"string","enum":["queues","history","backups","crashes","settings","groups","community","plugins","mcp","polls","rewards","stream","moderation","accounts","tiktok_sending","connections","actions","overlays","overlay_examples","sounds","obs_companion","log","spotify"]},"action":{"type":"string"},"itemId":{"type":"string"},"value":{"description":"sounds voice_preview: the voice form's values (itemId its kind); overlays sound:<setting>: {file, volume}"},"actionId":{"type":"string","description":"actions: the open action, for trigger_* and sub_* operations"},"code":{"type":"string","description":"actions: the picked template name (template_add)"},"to":{"type":"string","description":"actions: the group (action_move) or the target sub-action id (sub_move)"}}"#, &["domain", "action"]),
+    ("core_action", "Run a page operation from a core_view model's actions (for example queues: pause, pause_all; history: run_again, clear; backups: backup_now, restore, delete, folder.backup, folder.restore and folder.change (portable preferences in a folder the user picks; they ask first); crashes: delete; community: card, card_group (itemId platform|user id|group id), open_profile, quote_delete, credits_reset, credits_test; moderation: refresh, unban (Twitch user ID), kick_open, kick_dashboard, kick_unban_observed (Kick user ID), kick_activity_clear, tiktok_open, tiktok_handoff, requests_refresh, automod_allow, automod_deny, terms_refresh, term_remove, shield_refresh, shield_on, shield_off, settings_refresh, chat_refresh, suspicious_monitor, suspicious_restrict, suspicious_remove, youtube_unban (recorded ban ID), link_delete, rules_preview, rules_enforce, rules_off, rule_delete, rule_log_clear; forms moderation_twitch_ban, moderation_kick_ban, moderation_kick_unban, moderation_kick_delete_message, moderation_youtube_ban, moderation_tiktok_handoff, moderation_term, moderation_automod_settings, moderation_chat_settings, moderation_link:<id>, moderation_apply:<id>, moderation_rule:<id> and moderation_resolve:<approved|denied>:<request id>; stream: refresh, clear_tags, obs.start_all, obs.stop_all, twitch.marker, twitch.clip, twitch.snooze; obs_companion: check_now, save_script, copy_script, copy_path, open_folder; metadata, ads and thumbnail use entity_form/edit_entity kinds stream_info, stream_info.<platform>, stream_ad, stream_ad.<platform>, stream_thumbnail. polls: end, lock, resolve, cancel, refresh, started with entity_form/edit_entity kinds poll and prediction). accounts: <platform>.connect, .disconnect, .login, .logout, .bot_login, .bot_logout; .channel returns a finder. Use search_channels to find a handle, then <platform>.set_channel with itemId set to that handle, or <platform>.own_channel. Use twitch.more_permissions to request more permissions. Logins may open prompts. Use unlock to unlock stored credentials. Advanced account settings are entity_form/edit_entity kinds account_twitch, account_youtube and account_kick. tiktok_sending: setup:N, retry, remove, copy_path. connections: retry with itemId set to the connection key from core_status. Other operations use the row id from the model unless specified. overlays (the Overlays page; rows are pages, id <group>:<file>): copy_url, add_to_obs (a dock page gets the OBS steps instead), open, test (made-up chat, alert and song to that overlay's open pages), open_folder, delete, guide; overlay_examples (the bundled examples, rows by slug): add_example; its forms include overlay:example_obs:<slug> and overlay:obs_setup:<row id> (disclosed server enable and explicit OBS destination), overlay:settings:<row id>, overlay:page:<row id> (title, size, dock, what the pages may do), overlay:export:<row id> (writes the .streamerz file), overlay:import (a file path or https address; asks before it installs) and overlay:new. actions (the Actions page; core_view actions with actionId lists groups, actions and the open action's triggers and sub-actions; ids are a:<action id>, g:<group>, or the trigger or sub-action id): action_toggle, action_delete, action_run, action_move (to=group), group_delete, group_icon_clear, template_add (code=template name), and with actionId and itemId: trigger_toggle, trigger_delete, trigger_help, sub_toggle, sub_delete, sub_help, sub_up, sub_down, sub_in, sub_out, sub_move (to=target). Forms are entity_form kinds act:action_add, act:action_edit, act:action_duplicate, act:group_add, act:group_rename, act:group_icon, act:group_settings, act:import, act:export, act:trigger_add (actionId, code), act:trigger_edit, act:trigger_test, act:sub_add (actionId, code, anchor), act:sub_edit; use the kind in the reply with edit_entity. sounds (the Sounds page: tables sounds_playing, sounds_library, sounds_board, sounds_voices, sounds_output): stop_all, stop and pause (itemId a playing sound's id), play, copy_path, used_by, new_action, to_board and open_folder (itemId a file's path), pad_play, pad_action, pad_up, pad_remove (itemId a pad's id), board_dock (its address), test_default, test_monitor, voice_preview (itemId the voice form's kind, value its fields); forms sound_volume:<id>, sound_add:, sound_pad:<id or empty>, sounds_output:. Overlay settings buttons: press:<setting>, play:<setting>, sound:<setting> (value {file, volume}), control:<control> with itemId the overlay. rewards: refresh, reset, toggle, pause, delete (itemId the reward's row id). Spotify: connect, disconnect, open_dashboard, copy_redirect, check_local. log: open_folder.", r#"{"domain":{"type":"string","enum":["queues","history","backups","crashes","settings","groups","community","plugins","mcp","polls","rewards","stream","moderation","accounts","tiktok_sending","connections","actions","overlays","overlay_examples","sounds","obs_companion","log","spotify"]},"action":{"type":"string"},"itemId":{"type":"string"},"value":{"description":"sounds voice_preview: the voice form's values (itemId its kind); overlays sound:<setting>: {file, volume}"},"actionId":{"type":"string","description":"actions: the open action, for trigger_* and sub_* operations"},"code":{"type":"string","description":"actions: the picked template name (template_add)"},"to":{"type":"string","description":"actions: the group (action_move) or the target sub-action id (sub_move)"}}"#, &["domain", "action"]),
     ("core_setting", "Change a setting by its row key. Choices take their index, switches a boolean and text a string. For the mcp connection, address, port (a decimal string from 1 to 65535) and endpoint all take strings.", r#"{"domain":{"type":"string","enum":["settings","notifications","mcp","chat_options","obs_companion","stream","spotify","accounts"]},"key":{"type":"string"},"value":{}}"#, &["domain", "key", "value"]),
     ("entity_form", "Read a core entity form, including current values and field types. Credentials are masked. Omit itemId for a new item. Action editor forms (kinds act:...) also take actionId, code (the trigger or sub-action type, from core_view actions_picker) and anchor (the sub-action to add beside). Moderation includes moderation_warn:<observed user ID>. Use the kind in the reply when saving; it can contain a state revision.", r#"{"kind":{"type":"string"},"itemId":{"type":"string"},"actionId":{"type":"string"},"code":{"type":"string"},"anchor":{"type":"string"}}"#, &["kind"]),
     ("edit_entity", "Save changed fields or JSON through core validation. Each changes item is {field: integer, value}, using the field index from entity_form. JSON must keep the item ID. A masked or omitted secret keeps the stored value. Timers include linked-action checks and explicit enable/draft state; save them atomically through this tool.", r#"{"kind":{"type":"string"},"itemId":{"type":"string"},"changes":{"type":"array","items":{"type":"object","properties":{"field":{"type":"integer","minimum":0},"value":{}},"required":["field","value"],"additionalProperties":false}},"json":{"type":"string"}}"#, &["kind"]),
@@ -61,7 +61,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("list_triggers", "Trigger type codes and names (e.g. 101 TwitchFollow), filtered by a word.", r#"{"filter": {"type": "string"}}"#, &[]),
     ("fire_trigger", "Fire a trigger (code or name) with arguments as its platform would: every action using it runs. Returns how many ran and drains the captured chat buffer (also read by chat_out). Needs STREAMERZ_DEV=1.", r#"{"trigger": {"type": ["integer", "string"]}, "args": {"type": "object", "description": "e.g. {\"user\": \"ana\", \"viewers\": 10}"}}"#, &["trigger"]),
     ("inject_chat", "A fake chat message from a platform, run through the commands; returns how many ran and what streamerz would have sent back (nothing is sent). Needs STREAMERZ_DEV=1.", r#"{"platform": {"type": "string", "enum": ["twitch", "youtube", "kick", "tiktok"]}, "user": {"type": "string"}, "userId": {"type": "string", "description": "A real account's id, so its user card can be tried; the name otherwise"}, "role": {"type": "string", "enum": ["viewer", "subscriber", "vip", "moderator", "broadcaster"]}, "text": {"type": "string"}, "badges": {"type": "array", "description": "As Streamer.bot's badges: [{\"name\": \"broadcaster\", \"version\": 1, \"imageUrl\": \"https://...\"}]"}, "args": {"type": "object", "description": "More of what the message carries, as the trigger's arguments (messageType, messageRewardId, messageRewardTitle, messageRewardCost, messageRewardImage...)"}}"#, &["platform", "text"]),
-    ("chat", "The Chat page's model and operations, as the app's Chat page uses them. op read: the lines newer than seq (omit seq for all) with the platforms bar; send: text to platform (or all connected) with an optional replySeq, targets, use_bot and fallback; held: allow or deny a held Twitch message by msgId and allow; act: delete, timeout (secs), ban (confirmed true skips the prompt), unban, mod, unmod, pin (secs 30 to 1800, 0 until the stream ends) or unpin; card and act can identify a line by seq or by platform with msgId, user or userId; card (lookup true asks the platform and answers pending until done; prefetch true only starts the asking); clear: empty the view; show: hide or show a platform's chat; reconnect: connect platform's chat again; suggest: the commands (after /) or names (after @) for text typed in platform's box, with cursor; view: what the Chat page shows (all, side, or a platform id); sender: send as broadcaster or bot; emotes: the picker tabs and sections for platform (provider tab id, query searches every tab); favorite: toggle an emote (name, url) in the favorites; images: files for picture URLs. Sending in dev mode (STREAMERZ_DEV=1) keeps the message instead of sending.", r#"{"op":{"type":"string","enum":["read","send","act","held","card","clear","show","view","reconnect","suggest","sender","emotes","favorite","images"]},"seq":{"type":"integer"},"msgId":{"type":"string"},"user":{"type":"string"},"userId":{"type":"string"},"allow":{"type":"boolean"},"targets":{"type":"array","items":{"type":"string"}},"use_bot":{"type":"boolean"},"fallback":{"type":"boolean"},"gen":{"type":"integer"},"have":{"type":"integer"},"look":{"type":"integer"},"platform":{"type":"string"},"text":{"type":"string"},"replySeq":{"type":"integer"},"act":{"type":"string","enum":["pin","unpin","delete","timeout","ban","unban","mod","unmod"]},"secs":{"type":"integer"},"confirmed":{"type":"boolean"},"shown":{"type":"boolean"},"view":{"type":"string"},"cursor":{"type":"integer"},"lookup":{"type":"boolean"},"prefetch":{"type":"boolean"},"broadcaster":{"type":"boolean"},"urls":{"type":"array","items":{"type":"string"}},"provider":{"type":"string","enum":["favorites","platform","7tv","bttv","ffz","emoji"]},"query":{"type":"string"},"name":{"type":"string"},"url":{"type":"string"}}"#, &["op"]),
+    ("chat", "The Chat page's model and operations, as the app's Chat page uses them. op quick: run a configured Chat quick action by actionId and scope (global, user, message, event); contextual actions take seq or a user card identity. op read: the lines newer than seq (omit seq for all) with the platforms bar; send: text to platform (or all connected) with an optional replySeq, targets, use_bot and fallback; held: allow or deny a held Twitch message, or approve or ban on YouTube by platform, msgId and allow; browser_setup: write the optional moderator extension (confirmed true after permission) or turn it off (shown false); mode: change a Twitch chat mode by mode and enabled, with optional value for slow, follower-only or delay mode; act: delete, timeout (secs; on TikTok a mute of 5 to 300 seconds, 0 until the live ends), ban (confirmed true skips the prompt; on TikTok a block from the live), unban (Twitch, Kick, YouTube), unmute (TikTok), warn (Twitch, with reason; without one the app asks), mod, unmod, pin (secs 30 to 1800, 0 until the stream ends) or unpin; card and act can identify a line by seq or by platform with msgId, user or userId; card (lookup true asks the platform and answers pending until done; prefetch true only starts the asking); clear: empty the view; show: hide or show a platform's chat; reconnect: connect platform's chat again; suggest: commands after /, names after @, emotes after : or on a bare word with tab true, for text typed in the platform's box with cursor; emote_preview: provider, owner when known, and large image URL for platform, name and url; view: what the Chat page shows (all, side, or a platform id); sender: send as broadcaster or bot; emotes: the picker tabs and sections for platform (provider tab id, query searches every tab); favorite: toggle an emote (name, url) in the favorites; images: files for picture URLs. Sending in dev mode (STREAMERZ_DEV=1) keeps the message instead of sending.", r#"{"op":{"type":"string","enum":["quick","read","send","act","held","browser_setup","mode","card","clear","show","view","reconnect","suggest","emote_preview","sender","emotes","favorite","images"]},"actionId":{"type":"string"},"scope":{"type":"string","enum":["global","user","message","event"]},"seq":{"type":"integer"},"msgId":{"type":"string"},"user":{"type":"string"},"userId":{"type":"string"},"allow":{"type":"boolean"},"mode":{"type":"string"},"enabled":{"type":"boolean"},"value":{"type":"integer"},"targets":{"type":"array","items":{"type":"string"}},"use_bot":{"type":"boolean"},"fallback":{"type":"boolean"},"gen":{"type":"integer"},"have":{"type":"integer"},"look":{"type":"integer"},"trimmed":{"type":"integer"},"platform":{"type":"string"},"text":{"type":"string"},"replySeq":{"type":"integer"},"act":{"type":"string","enum":["pin","unpin","delete","timeout","ban","unban","unmute","warn","mod","unmod"]},"secs":{"type":"integer"},"reason":{"type":"string"},"confirmed":{"type":"boolean"},"shown":{"type":"boolean"},"view":{"type":"string"},"cursor":{"type":"integer"},"tab":{"type":"boolean"},"lookup":{"type":"boolean"},"prefetch":{"type":"boolean"},"broadcaster":{"type":"boolean"},"urls":{"type":"array","items":{"type":"string"}},"provider":{"type":"string","enum":["favorites","platform","7tv","bttv","ffz","emoji"]},"query":{"type":"string"},"name":{"type":"string"},"url":{"type":"string"}}"#, &["op"]),
     ("chat_out", "The chat messages streamerz would have sent since the last call (dev mode keeps them instead of sending). Needs STREAMERZ_DEV=1.", "{}", &[]),
     ("list_subactions", "Sub-action type codes and names (e.g. 10 Message), filtered by a word.", r#"{"filter": {"type": "string"}}"#, &[]),
     ("describe", "What a sub-action or trigger type does and its fields (JSON key, label, what it holds), plus a new one ready to fill in. Use before writing one.", r#"{"kind": {"type": "string", "enum": ["subaction", "trigger"]}, "code": {"type": "integer"}}"#, &["kind", "code"]),
@@ -79,11 +79,11 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("template_check", "What to fix in a group before sharing it as a template: missing version, author or description, pages not listed, links to files that are not there, permissions its pages use but it does not ask for, text that looks like a login.", r#"{"group": {"type": "string"}}"#, &["group"]),
     ("template_export", "Pack a group into one .streamerz file (a zip: template.json, actions.json, files/) for others to import: its actions, commands, timers, settings, pages and files. Written to path, or returned as base64 content. The values set here stay out unless values=true. Describe the template first with set_group_meta: meta.template {version, author, link, picture, pages: [{file, title, width, height, dock}], requires: [twitch|youtube|kick|tiktok|obs|spotify]} and meta.permissions.", r#"{"group": {"type": "string"}, "path": {"type": "string", "description": "Where to write the file; .streamerz is added"}, "values": {"type": "boolean"}}"#, &["group"]),
     ("template_inspect", "Read a .streamerz file without changing anything: its name, author and version, what is inside, what its pages may do (new: true for what the group here does not have yet), what it needs, the programs it would run, and whether it is new, an update of a group here, or replaces a group of the same name.", r#"{"path": {"type": "string"}, "content": {"type": "string", "description": "The file as base64"}, "url": {"type": "string", "description": "An https address of the file"}}"#, &[]),
-    ("template_import", "Install a .streamerz file: into the group it updates (found by its id, under the name it has here) or a new group. Values already set stay; new settings start at their defaults. Run template_inspect first and confirm programs before setting allowPrograms.", r#"{"path": {"type": "string"}, "content": {"type": "string"}, "url": {"type": "string"}, "allowPrograms": {"type": "boolean"}}"#, &[]),
+    ("template_import", "Install a .streamerz file: into the group it updates (found by its id, under the name it has here) or a new group. Values already set stay; new settings start at their defaults. An update keeps actions, commands, timers and files changed here, adds new ones turned off and refuses an older version: template_inspect's plan says what it will do. replaceChanged puts the template's version over what was changed, activateNew leaves what it adds on, allowDowngrade installs an older version. Set keepBoth to install an independent copy. Run template_inspect first and confirm programs before setting allowPrograms.", r#"{"path": {"type": "string"}, "content": {"type": "string"}, "url": {"type": "string"}, "allowPrograms": {"type": "boolean"}, "keepBoth": {"type": "boolean"}, "replaceChanged": {"type": "boolean"}, "activateNew": {"type": "boolean"}, "allowDowngrade": {"type": "boolean"}}"#, &[]),
     ("export_group", "Export a whole group (actions, commands, timers, settings, files, icon) as an import string for others to import.", r#"{"group": {"type": "string"}, "meta": {"type": "object"}}"#, &["group"]),
     ("save_group_files", "Write a group's files into an existing folder, never replacing a file.", r#"{"group": {"type": "string"}, "folder": {"type": "string"}}"#, &["group", "folder"]),
     ("list_templates", "The ready-made templates (like the subathon timer) you can add.", "{}", &[]),
-    ("add_template", "Add a template by name: its actions, commands, timers and group settings.", r#"{"name": {"type": "string"}}"#, &["name"]),
+    ("add_template", "Add a template by name. For Song requests (Spotify), update it in place when already installed: actions nothing changed get the new steps, changed ones keep their steps and replies and get only the new settings, missing ones come back turned off, a newer version here is refused. preview gives that plan without changing anything; replaceChanged, activateNew and allowDowngrade change it.", r#"{"name": {"type": "string"}, "preview": {"type": "boolean"}, "replaceChanged": {"type": "boolean"}, "activateNew": {"type": "boolean"}, "allowDowngrade": {"type": "boolean"}}"#, &["name"]),
     ("group_variables", "Read persistent action group variables.", r#"{"group": {"type": "string"}}"#, &["group"]),
     ("set_group_variables", "Replace persistent variables for an action group.", r#"{"group": {"type": "string"}, "values": {"type": "object"}}"#, &["group", "values"]),
     ("song_request_template", "The Spotify song request template as data: its actions, commands and group settings. add_template installs it.", "{}", &[]),
@@ -109,7 +109,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("overlay_control", "An overlay's live controls (meta.template.controls: button, toggle, slider, choice, number, text, color), what each holds now, and the address of their OBS dock. With control (and value) sets one, as the Live tab does: its pages hear it (streamerz.control) and the trigger Overlay Control Changed fires with from mcp. A button is pressed (value ignored). Set Overlay Control (sub-action 99881) does the same from an action.", r#"{"overlay": {"type": "string"}, "control": {"type": "string"}, "value": {}}"#, &["overlay"]),
     ("overlay_draft", "The overlay editor's unsaved settings (a draft): only pages opened as a preview (their address with ?preview=1, given back as preview) show them, OBS keeps the saved ones. action get reads the draft and the settings a preview shows; set changes some (values: {name: value}, each checked against its setting); save keeps them and sends them to every page; revert drops the draft, or one setting of it.", r#"{"overlay": {"type": "string"}, "action": {"type": "string", "enum": ["get", "set", "save", "revert"]}, "values": {"type": "object"}, "setting": {"type": "string"}}"#, &["overlay"]),
     ("overlay_publish", "Set an overlay topic: the pages listening show it at once. The value is any JSON. The Overlay sub-action (type 99880, fields topic and value) does the same from an action.", r#"{"topic": {"type": "string"}, "value": {}}"#, &["topic"]),
-    ("tiktok_bridge", "Sending to TikTok LIVE chat through the user's browser (the Streamerz for TikTok extension): status (installation evidence per browser/profile, socket connection, pairing refusal, TikTok login, versions and protocol compatibility; never returns the pairing token), install (sets it up and writes the extension), retry (reloads identity and signing state through the connected extension), login (asks the paired browser to log in to TikTok) or remove. Messages then go out with the chat tools and the TikTok Send Message sub-action (43001).", r#"{"action": {"type": "string", "enum": ["status", "install", "retry", "login", "remove"]}}"#, &[]),
+    ("tiktok_bridge", "Sending to TikTok LIVE chat through the user's browser (the Streamerz for TikTok extension): status (installation evidence per browser/profile, socket connection, pairing refusal, TikTok login, versions and protocol compatibility, and under feeds the ways a live is being read: native, extension, browser; never returns the pairing token), install (sets it up and writes the extension), retry (reloads identity and signing state through the connected extension), login (asks the paired browser to log in to TikTok) or remove. Messages then go out with the chat tools and the TikTok Send Message sub-action (43001).", r#"{"action": {"type": "string", "enum": ["status", "install", "retry", "login", "remove"]}}"#, &[]),
     ("sounds", "The sounds Streamerz plays itself (Play Sound and the rest of Core > Sounds): with no op, what plays now (name, file, device, positionMs, durationMs, volume 0-100, paused), the outputs and the master volume. op pause, resume or volume (0-100, over fadeMs) acts on the sounds of name, every sound when name is empty; master sets the volume of every sound; info reads a file's durationMs, rate and channels without playing it. Plays on this computer's real speakers.", r#"{"op": {"type": "string", "enum": ["list", "pause", "resume", "volume", "master", "info"]}, "name": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}, "fadeMs": {"type": "integer", "minimum": 0}, "file": {"type": "string"}}"#, &[]),
     ("sound_play", "Play a sound file (MP3, WAV, OGG, M4A, FLAC) through Streamerz on this computer's real speakers, as Play Sound does but firing no trigger. name lets sound_stop and sounds act on it; device is an output's name (empty: the default); volume 0-100. Several play at once. Returns its soundId and durationMs.", r#"{"file": {"type": "string", "description": "Its path; a relative one is beside streamerz.json"}, "name": {"type": "string"}, "device": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}}"#, &["file"]),
     ("speak", "Speak text aloud with installed system, neural (Piper, Kokoro) or custom (mix, recording, effect) voices, in turn with other speeches on that output: op speak (text, and optionally voice, speed and pitch around 1, volume 0 to 100, device, or overlay to have that overlay's open pages play it), stop (what is said now), clear (what waits), pause (paused true or false), enable (enabled), state, or voices (the installed ones and the default). Speak (sub-action 99320) does it from an action.", r#"{"op": {"type": "string", "enum": ["speak", "stop", "clear", "pause", "enable", "state", "voices"]}, "text": {"type": "string"}, "voice": {"type": "string"}, "speed": {"type": "number"}, "pitch": {"type": "number"}, "volume": {"type": "number"}, "device": {"type": "string"}, "overlay": {"type": "string"}, "paused": {"type": "boolean"}, "enabled": {"type": "boolean"}}"#, &["op"]),
@@ -125,7 +125,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("spotify_playback", "Control playback on Spotify's active device.", r#"{"command": {"type": "string", "enum": ["play", "pause", "next", "previous"]}}"#, &["command"]),
     ("list_plugins", "The WebAssembly plugins in the plugins folder: on or off, and for those on their manifest (sub-actions, triggers, settings). Plugin sub-actions are type 99800 with plugin and name; plugin triggers type 99801 with plugin and event. See PLUGINS.md.", "{}", &[]),
     ("plugin_enable", "Turn a plugin on or off.", r#"{"plugin": {"type": "string", "description": "Its id (the .wasm file's name)"}, "on": {"type": "boolean"}}"#, &["plugin"]),
-    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG, `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer` and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
+    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG, `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `press X Y` and `release X Y` for the left mouse button at the coordinates `find` gives, `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer`, `pictures` (decoded pictures held and their bytes) and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
     ("docs", "Streamerz's own reference page for a sub-action or trigger: what it does, its fields, the arguments it reads and sets, what login or role it needs, and examples. Read it before using one.", r#"{"kind": {"type": "string", "enum": ["subaction", "trigger"]}, "code": {"type": "integer"}}"#, &["kind", "code"]),
     ("docs_search", "Search the reference (every trigger and sub-action) by words, e.g. \"obs scene\" or \"first words\": Returns kind, code, title and a summary for each match.", r#"{"query": {"type": "string"}, "limit": {"type": "integer", "description": "Default 20", "minimum": 0}}"#, &["query"]),
     ("guide", "Streamerz's guides: with no name, their list (README, CHAT, docs/CHAT, plugins, commands, integrations, reference/README...); with one, its text.", r#"{"name": {"type": "string"}}"#, &[]),
@@ -696,13 +696,18 @@ impl Client {
             }
             "template_inspect" | "template_import" => {
                 let request = if name == "template_import" { "StreamerzTemplateImport" } else { "StreamerzTemplateInspect" };
-                self.ask(json!({"request": request, "path": s("path"), "content": s("content"), "url": s("url"), "allowPrograms": a["allowPrograms"]}))
+                self.ask(json!({"request": request, "path": s("path"), "content": s("content"), "url": s("url"), "allowPrograms": a["allowPrograms"], "keepBoth": a["keepBoth"],
+                    "replaceChanged": a["replaceChanged"], "activateNew": a["activateNew"], "allowDowngrade": a["allowDowngrade"]}))
                     .await
             }
             "export_group" => self.ask(json!({"request": "StreamerzGroupExport", "group": s("group"), "meta": a["meta"]})).await,
             "save_group_files" => self.ask(json!({"request": "StreamerzSaveGroupFiles", "group": s("group"), "folder": s("folder")})).await,
             "list_templates" => Ok(json!({"templates": crate::templates::TEMPLATES.iter().map(|t| json!({"name": t.name, "title":t.title(), "about": t.description()})).collect::<Vec<_>>()})),
-            "add_template" => self.ask(json!({"request": "StreamerzTemplateAdd", "name": s("name")})).await,
+            "add_template" => {
+                self.ask(json!({"request": "StreamerzTemplateAdd", "name": s("name"), "preview": a["preview"],
+                    "replaceChanged": a["replaceChanged"], "activateNew": a["activateNew"], "allowDowngrade": a["allowDowngrade"]}))
+                .await
+            }
             "ui" => self.ask(json!({"request": "StreamerzUi", "do": s("do")})).await,
             "request" => self.ask(a["json"].clone()).await,
             _ => Err(crate::error::StreamerzError::not_found(format!("no tool {name}"))),
@@ -1104,6 +1109,12 @@ mod tests {
     fn the_chat_schema_accepts_core_operations_and_excludes_window_actions() {
         for args in [
             json!({"op": "held", "msgId": "held-1", "allow": true}),
+            json!({"op": "held", "platform": "youtube", "msgId": "held-1", "allow": true}),
+            json!({"op": "browser_setup", "confirmed": true}),
+            json!({"op": "quick", "actionId": "hello", "scope": "message", "seq": 41}),
+            json!({"op": "mode", "platform": "twitch", "mode": "slow", "enabled": true, "value": 10}),
+            json!({"op": "suggest", "platform": "twitch", "text": "Kap", "cursor": 3, "tab": true}),
+            json!({"op": "emote_preview", "platform": "twitch", "name": "Kappa", "url": "https://example.test/emote.webp"}),
             json!({"op": "card", "platform": "twitch", "userId": "12", "user": "tester"}),
             json!({"op": "act", "act": "mod", "platform": "twitch", "msgId": "m1"}),
             json!({"op": "act", "act": "unmod", "platform": "twitch", "userId": "12"}),
@@ -1309,12 +1320,15 @@ mod tests {
             "tree",
             "overflow",
             "page ID",
+            "press X Y",
+            "release X Y",
             "form KIND",
             "resize WIDTH HEIGHT",
             "currentpage",
             "pageready",
             "visiblelists",
             "renderer",
+            "pictures",
             "process",
             "toggle",
         ] {
@@ -1565,6 +1579,130 @@ mod tests {
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("missing argument what"));
             assert!(text.contains(crate::i18n::tr("error.recommended_prefix")));
+        });
+    }
+
+    #[test]
+    fn mcp_schemas_expose_chat_trimmed_delay_and_moderation_rules() {
+        let chat = TOOLS.iter().find(|t| t.0 == "chat").unwrap();
+        let props: Value = serde_json::from_str(chat.2).unwrap();
+        assert_eq!(props["trimmed"]["type"], "integer");
+        assert!(chat.1.contains("delay"));
+
+        let core_action = TOOLS.iter().find(|t| t.0 == "core_action").unwrap();
+        for token in [
+            "rules_preview",
+            "rules_enforce",
+            "rules_off",
+            "rule_delete",
+            "rule_log_clear",
+            "moderation_rule:<id>",
+            "kick_dashboard",
+            "kick_activity_clear",
+            "tiktok_handoff",
+            "moderation_kick_delete_message",
+            "moderation_tiktok_handoff",
+        ] {
+            assert!(core_action.1.contains(token), "core_action missing {token}");
+        }
+    }
+
+    #[test]
+    fn mcp_exposes_tiktok_handoff_and_kick_moderation_via_core_dispatcher() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            crate::core::moderation_kick::reset_test_state();
+            crate::core::moderation_tiktok::reset_test_state();
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|c| {
+                c.kick.channel = "owner".into();
+                c.tiktok.channel = "creator".into();
+                c.tiktok.bridge_token = "ab".repeat(32);
+            });
+            let fakes = crate::scenario::fakes::install(&engine, &json!({"kick": {}}), None);
+            let mut rx = engine.tiktok_bridge.test_handoff_link(true, false, "creator", true);
+
+            let view = crate::servers::answer(
+                &engine,
+                &json!({"request": "StreamerzCoreView", "domain": "moderation"}),
+                true,
+            )
+            .unwrap();
+            let tables = view["tables"].as_array().unwrap();
+            let kick = tables.iter().find(|t| t["kind"] == "moderation_kick").unwrap();
+            let kick_act = tables.iter().find(|t| t["kind"] == "moderation_kick_activity").unwrap();
+            let tiktok = tables.iter().find(|t| t["kind"] == "moderation_tiktok").unwrap();
+            assert_eq!(kick["coverage"]["list"], "partial_observed");
+            assert_eq!(kick_act["coverage"]["authoritative"], false);
+            assert_eq!(tiktok["capability"]["state"], "offline_handoff");
+            assert_eq!(tiktok["capability"]["automatedModeration"], false);
+
+            // Kick delete message form round-trip through core dispatcher.
+            let del_form = crate::servers::answer(
+                &engine,
+                &json!({"request": "StreamerzEntityForm", "kind": "moderation_kick_delete_message"}),
+                true,
+            )
+            .unwrap();
+            let del_kind = del_form["kind"].as_str().unwrap().to_string();
+            let del_save = crate::servers::answer(
+                &engine,
+                &json!({"request": "StreamerzEditEntity", "kind": del_kind, "changes": [{"field": 0, "value": "m-42"}]}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(del_save["accepted"], true);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(fakes
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c["call"] == "deleteMessage" && c["messageId"] == "m-42"));
+
+            // TikTok native handoff form round-trip through core dispatcher.
+            let tt_form = crate::servers::answer(
+                &engine,
+                &json!({"request": "StreamerzEntityForm", "kind": "moderation_tiktok_handoff"}),
+                true,
+            )
+            .unwrap();
+            let tt_kind = tt_form["kind"].as_str().unwrap().to_string();
+            let tt_save = crate::servers::answer(
+                &engine,
+                &json!({"request": "StreamerzEditEntity", "kind": tt_kind, "changes": [{"field": 0, "value": 0}]}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(tt_save["accepted"], true);
+            let raw = rx.recv().await.unwrap();
+            let req: Value = serde_json::from_str(&raw).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            assert!(engine.tiktok_bridge.test_reply(
+                id,
+                json!({"id": id, "ok": true, "reused": false, "url": "https://www.tiktok.com/@creator/live"})
+            ));
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let after = crate::servers::answer(
+                &engine,
+                &json!({"request": "StreamerzCoreView", "domain": "moderation"}),
+                true,
+            )
+            .unwrap();
+            let tiktok_after = after["tables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["kind"] == "moderation_tiktok")
+                .unwrap();
+            assert_eq!(tiktok_after["outcome"]["kind"], "handed_off");
+
+            crate::scenario::fakes::uninstall();
+            crate::core::moderation_kick::reset_test_state();
+            crate::core::moderation_tiktok::reset_test_state();
         });
     }
 }

@@ -430,6 +430,8 @@ async fn ws_client(e: Rc<Engine>, c: Obj) {
 
 const WEBSOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WEBSOCKET_CLIENTS: usize = 128;
+/// Every overlay in OBS holds one HTTP connection open for its live feed, beside the short requests.
+const MAX_HTTP_CLIENTS: usize = 256;
 const MAX_WEBSOCKET_PAYLOAD_BYTES: usize = 16 << 20;
 
 /// A custom WebSocket server: each connection gets a sessionId; fires Opened / Message (data) /
@@ -462,7 +464,7 @@ async fn custom_server(e: Rc<Engine>, s: Obj) {
                 let (e, s) = (e.clone(), s.clone());
                 open.spawn_local(async move {
                     let allowed = e.config().websockets.allowed_origins.clone();
-                    let Ok((ws, _)) = accept(tcp, field(&s, "endpoint").to_string(), allowed, false).await else {
+                    let Ok((ws, _)) = accept(tcp, field(&s, "endpoint").to_string(), allowed, false, false).await else {
                         return;
                     };
                     let mut args = Obj::new();
@@ -512,29 +514,42 @@ pub fn origin_ok(origin: Option<&str>, fetch_site: Option<&str>, allowed: &str) 
             .any(|a| a.trim().trim_end_matches('/').eq_ignore_ascii_case(&o))
 }
 
-/// Accept a WebSocket connection on `endpoint` only (404 elsewhere), from allowed origins only
-/// (403). With `bridge`, the TikTok extension's path is open too, to the extension only; the bool
-/// says it's that. The handshake callback's error type is tungstenite's (a whole HTTP response).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebSocketRoute {
+    Api,
+    BrowserApi,
+    TikTok,
+    Moderation,
+}
+
+/// Accept the API or an enabled local extension route. Each extension authenticates its own hello.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn accept<S>(
     stream: S,
     endpoint: String,
     allowed: String,
     bridge: bool,
-) -> Result<(tokio_tungstenite::WebSocketStream<S>, bool), String>
+    moderation: bool,
+) -> Result<(tokio_tungstenite::WebSocketStream<S>, WebSocketRoute), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::StatusCode;
-    let is_bridge = Arc::new(AtomicBool::new(false));
-    let seen = is_bridge.clone();
+    let route = Arc::new(Mutex::new(WebSocketRoute::Api));
+    let seen = route.clone();
     let check = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok());
-        let status = if bridge && req.uri().path() == crate::tiktok_bridge::PATH {
+        let status = if req.uri().path() == crate::moderator_bridge::PATH {
+            if moderation && crate::moderator_bridge::from_extension(h("origin")) {
+                *seen.lock().unwrap() = WebSocketRoute::Moderation;
+                return Ok(resp);
+            }
+            StatusCode::FORBIDDEN
+        } else if bridge && req.uri().path() == crate::tiktok_bridge::PATH {
             if crate::tiktok_bridge::from_extension(h("origin")) {
-                seen.store(true, Ordering::Relaxed);
+                *seen.lock().unwrap() = WebSocketRoute::TikTok;
                 return Ok(resp);
             }
             StatusCode::FORBIDDEN
@@ -547,6 +562,9 @@ where
             ));
             StatusCode::FORBIDDEN
         } else {
+            if h("origin").is_some() {
+                *seen.lock().unwrap() = WebSocketRoute::BrowserApi;
+            }
             return Ok(resp);
         };
         let mut r = ErrorResponse::new(None);
@@ -564,7 +582,8 @@ where
     .await
     .map_err(|_| "WebSocket handshake timed out".to_owned())?
     .map_err(|e| e.to_string())?;
-    Ok((ws, is_bridge.load(Ordering::Relaxed)))
+    let route = *route.lock().unwrap();
+    Ok((ws, route))
 }
 
 fn info(e: &Engine) -> Value {
@@ -603,17 +622,15 @@ fn find_action(e: &Engine, a: &Value) -> Option<String> {
 
 /// Prefix `id`, then the fields, then status ok. A field named `id` never replaces the request's: the
 /// caller matches the answer by it.
+/// An answer: the request's id first, then `fields` (moved, not copied: a page can be large).
 fn ok(id: &Value, fields: Value) -> Value {
-    let mut out = json!({"id": id});
-    if let (Some(o), Some(f)) = (out.as_object_mut(), fields.as_object()) {
-        o.extend(
-            f.iter()
-                .filter(|(k, _)| *k != "id")
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
-        o.insert("status".into(), "ok".into());
+    let mut out = serde_json::Map::new();
+    out.insert("id".into(), id.clone());
+    if let Value::Object(fields) = fields {
+        out.extend(fields.into_iter().filter(|(k, _)| k != "id"));
+        out.insert("status".into(), "ok".into());
     }
-    out
+    Value::Object(out)
 }
 
 fn error(id: &Value, msg: &str) -> Value {
@@ -913,6 +930,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
         },
+        "StreamerzPageOpened" => {
+            crate::core::view::open_page(e, get("domain"));
+            ok(&id, json!({}))
+        }
         "StreamerzCoreRead" => match crate::core::read::read(e, get("domain")) {
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
@@ -1138,19 +1159,16 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             .find(|t| t.name.eq_ignore_ascii_case(get("name")) || t.title().eq_ignore_ascii_case(get("name")))
         {
             None => error(&id, "template not found"),
-            Some(t) => {
-                let made = (t.make)();
-                let has_timers = !made.timers.is_empty();
-                let mut result = Ok(());
-                e.change(|c| result = made.add_to(c));
-                if has_timers {
-                    e.timers();
-                }
-                match result {
-                    Ok(()) => ok(&id, json!({})),
-                    Err(m) => error(&id, &m),
-                }
-            }
+            Some(t) => match crate::core::actions::add_template_with(
+                e,
+                t,
+                None,
+                crate::package::Options::from_request(req.as_object()),
+                req["preview"] == true,
+            ) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            },
         },
         "StreamerzGroupIcon" => {
             let group = get("group");
@@ -1349,16 +1367,58 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 ok(&id, json!({}))
             }
         }
+        // Our role on a platform, as if it said so (and, on TikTok, the mute and block it grants).
+        "SimulateRole" if e.dev() => {
+            let platform = get("platform");
+            let role = match get("role") {
+                "broadcaster" => crate::roles::Role::Broadcaster,
+                "lead_moderator" => crate::roles::Role::LeadModerator,
+                "moderator" => crate::roles::Role::Moderator,
+                "vip" => crate::roles::Role::Vip,
+                "viewer" => crate::roles::Role::Viewer,
+                _ => crate::roles::Role::Anonymous,
+            };
+            let me = req.get("me").and_then(Value::as_str).unwrap_or("dev");
+            if !crate::engine::chatlog::PLATFORMS.contains(&platform) {
+                error(&id, "Unknown platform")
+            } else {
+                crate::roles::set(platform, role, me);
+                if platform == "tiktok" {
+                    let flag = |key: &str| req.get(key).and_then(Value::as_bool).unwrap_or(role.moderates());
+                    crate::core::moderation_tiktok::simulate_rights(me, flag("mute"), flag("block"));
+                }
+                crate::host::changed();
+                ok(&id, json!({}))
+            }
+        }
         "SimulateChatModes" if e.dev() => {
             let platform = get("platform");
             if !["twitch", "kick"].contains(&platform) {
                 error(&id, "Unknown platform")
             } else {
+                if let Some(role) = req.get("role").and_then(Value::as_str) {
+                    let parsed = match role {
+                        "broadcaster" => crate::roles::Role::Broadcaster,
+                        "lead_moderator" => crate::roles::Role::LeadModerator,
+                        "moderator" => crate::roles::Role::Moderator,
+                        "vip" => crate::roles::Role::Vip,
+                        "viewer" => crate::roles::Role::Viewer,
+                        _ => crate::roles::Role::Anonymous,
+                    };
+                    if crate::roles::set(platform, parsed, "") {
+                        crate::host::changed();
+                    }
+                }
                 e.set_chat_modes(
                     platform,
                     Some(crate::engine::ChatModes {
                         emote_only: req.get("emote_only").and_then(Value::as_bool).unwrap_or(false),
                         slow_seconds: req.get("slow_seconds").and_then(Value::as_u64),
+                        follower_minutes: req.get("follower_minutes").and_then(Value::as_u64),
+                        subscriber_only: req.get("subscriber_only").and_then(Value::as_bool).unwrap_or(false),
+                        unique_chat: req.get("unique_chat").and_then(Value::as_bool).unwrap_or(false),
+                        delay_seconds: req.get("delay_seconds").and_then(Value::as_u64),
+                        shield_mode: req.get("shield_mode").and_then(Value::as_bool).unwrap_or(false),
                     }),
                 );
                 ok(&id, json!({}))
@@ -2136,8 +2196,7 @@ struct Subscription<'a>(&'a Engine, u64);
 
 impl Drop for Subscription<'_> {
     fn drop(&mut self) {
-        self.0
-            .listen(self.1, &events::Subs::new(), &tokio::sync::mpsc::unbounded_channel().0);
+        self.0.unlisten(self.1);
     }
 }
 
@@ -2151,14 +2210,45 @@ async fn send_websocket(
         .map_err(|error| error.to_string())
 }
 
+pub(crate) async fn close_overloaded(
+    sink: &mut (impl futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
+) {
+    let close = Message::Close(Some(CloseFrame {
+        code: CloseCode::Again,
+        reason: "Too slow to read the events".into(),
+    }));
+    // A write may already be waiting on the socket. Give a reading peer a chance to see the
+    // reason, then drop the socket even if it still cannot take another frame.
+    let _ = tokio::time::timeout(Duration::from_millis(250), sink.send(close)).await;
+}
+
 async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -> Result<(), String> {
     let local_peer = tcp.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
     let bridge = crate::tiktok_bridge::set_up(&e.config());
-    let (ws, is_bridge) = accept(tcp, s.endpoint.clone(), s.allowed_origins.clone(), bridge).await?;
-    if is_bridge {
-        crate::tiktok_bridge::serve(e.clone(), ws).await;
-        return Ok(());
+    let moderation = local_peer && !e.config().moderator_bridge_token.is_empty();
+    let (ws, route) = accept(tcp, s.endpoint.clone(), s.allowed_origins.clone(), bridge, moderation).await?;
+    match route {
+        WebSocketRoute::TikTok => {
+            crate::tiktok_bridge::serve(e.clone(), ws).await;
+            return Ok(());
+        }
+        WebSocketRoute::Moderation => {
+            crate::moderator_bridge::serve(e, ws).await;
+            return Ok(());
+        }
+        WebSocketRoute::Api | WebSocketRoute::BrowserApi => {}
     }
+    serve_api(e, s, ws, conn, route, local_peer).await
+}
+
+async fn serve_api(
+    e: &Rc<Engine>,
+    s: &WsSettings,
+    ws: tokio_tungstenite::WebSocketStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
+    conn: u64,
+    route: WebSocketRoute,
+    local_peer: bool,
+) -> Result<(), String> {
     let (mut sink, mut stream) = ws.split();
     let mut hello = json!({"timestamp": crate::engine::globals::iso_now(), "session": crate::engine::uuid(),
         "request": "Hello", "info": info(e)});
@@ -2176,68 +2266,101 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
             reason: reason.into(),
         }))
     };
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<str>>();
+    let queue = Rc::new(events::EventQueue::default());
     let _subscription = Subscription(e, conn);
     let mut subs = events::Subs::new();
     let mut authed = false;
-    loop {
-        tokio::select! {
-            m = stream.next() => {
-                let t = match m {
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
-                    _ => continue,
-                };
-                let req = serde_json::from_str::<Value>(&t).ok().filter(|r| r.get("request").and_then(Value::as_str).is_some());
-                let Some(req) = req else {
-                    send_websocket(&mut sink, Message::Text("{ \"error\": \"malformed command\" }".into())).await?;
-                    continue;
-                };
-                let id = req.get("id").cloned().unwrap_or(Value::Null);
-                let kind = req["request"].as_str().unwrap_or("");
-                if kind == "StreamerzShowWindow" && local_peer {
-                    crate::host::show();
-                    send_websocket(&mut sink, text(ok(&id, json!({"accepted": true})))).await?;
-                    continue;
-                }
-                if s.enable_auth && s.auth_enforce && !authed && kind != "Authenticate" {
-                    let _ = send_websocket(&mut sink, close("Authentication required")).await;
-                    return Ok(());
-                }
-                let reply = match kind {
-                    "Authenticate" => {
-                        let given = req.get("authentication").and_then(Value::as_str).unwrap_or("");
-                        if expected_auth.as_deref().is_some_and(|expected| given != expected) {
-                            let _ = send_websocket(&mut sink, close("Authentication failed")).await;
-                            return Ok(());
+    let session = async {
+        loop {
+            tokio::select! {
+                m = stream.next() => {
+                    let t = match m {
+                        Some(Ok(Message::Text(t))) => t,
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
+                        _ => continue,
+                    };
+                    let req = serde_json::from_str::<Value>(&t).ok().filter(|r| r.get("request").and_then(Value::as_str).is_some());
+                    let Some(req) = req else {
+                        send_websocket(&mut sink, Message::Text("{ \"error\": \"malformed command\" }".into())).await?;
+                        continue;
+                    };
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let kind = req["request"].as_str().unwrap_or("");
+                    if kind == "StreamerzShowWindow" && local_peer {
+                        crate::host::show();
+                        send_websocket(&mut sink, text(ok(&id, json!({"accepted": true})))).await?;
+                        continue;
+                    }
+                    if s.enable_auth && s.auth_enforce && !authed && kind != "Authenticate" {
+                        let _ = send_websocket(&mut sink, close("Authentication required")).await;
+                        return Ok(());
+                    }
+                    let moderation_access = (local_peer && route == WebSocketRoute::Api) || (s.enable_auth && authed);
+                    let mut reply = match kind {
+                        "StreamerzChat" if !moderation_access
+                            && (matches!(req["op"].as_str(), Some("browser_setup" | "quick")) || (req["op"] == "held" && req["platform"] == "youtube")) =>
+                        {
+                            error(&id, "Browser moderation requires a local or authenticated connection")
                         }
-                        authed = true;
-                        json!({"id": id, "status": "ok"})
+                        "Authenticate" => {
+                            let given = req.get("authentication").and_then(Value::as_str).unwrap_or("");
+                            if expected_auth.as_deref().is_some_and(|expected| given != expected) {
+                                let _ = send_websocket(&mut sink, close("Authentication failed")).await;
+                                return Ok(());
+                            }
+                            authed = true;
+                            json!({"id": id, "status": "ok"})
+                        }
+                        "Subscribe" | "UnSubscribe" => {
+                            let ev = req.get("events").cloned().unwrap_or(json!({}));
+                            events::update(&mut subs, &ev, kind == "Subscribe");
+                            e.listen_external(conn, &subs, &queue);
+                            ok(&id, json!({"events": ev}))
+                        }
+                        // Dev mode: what the window looks like, and where things are (see ui/dev.rs).
+                        "StreamerzUi" if e.dev() && (!s.enable_auth || authed) => {
+                            let cmd = req.get("do").and_then(Value::as_str).unwrap_or_default().to_string();
+                            if cmd == "toggle" { crate::host::toggle(); ok(&id, json!({"result": "ok"})) }
+                            else { match crate::host::dev(cmd) {
+                                Some(rx) => ok(&id, json!({"result": rx.await.unwrap_or_default()})),
+                                None => error(&id, "no window"),
+                            } }
+                        }
+                        _ => dispatch(e, &req, s.enable_auth, authed, false).await,
+                    };
+                    if !moderation_access {
+                        if let Some(chat) = reply.get_mut("chat").and_then(Value::as_object_mut) {
+                            chat.remove("browserFeeds");
+                        }
+                        if let Some(held) = reply.get_mut("chat").and_then(|chat| chat.get_mut("held")).and_then(Value::as_array_mut) {
+                            held.retain(|message| message["platform"] != "youtube");
+                        }
+                        for path in ["/chat/lines", "/card/messages"] {
+                            if let Some(lines) = reply.pointer_mut(path).and_then(Value::as_array_mut) {
+                                for line in lines.iter_mut().filter_map(Value::as_object_mut) {
+                                    line.remove("raidTag");
+                                    line.remove("raidSource");
+                                    line.remove("raidChannel");
+                                }
+                            }
+                        }
                     }
-                    "Subscribe" | "UnSubscribe" => {
-                        let ev = req.get("events").cloned().unwrap_or(json!({}));
-                        events::update(&mut subs, &ev, kind == "Subscribe");
-                        e.listen(conn, &subs, &tx);
-                        ok(&id, json!({"events": ev}))
-                    }
-                    // Dev mode: what the window looks like, and where things are (see ui/dev.rs).
-                    "StreamerzUi" if e.dev() && (!s.enable_auth || authed) => {
-                        let cmd = req.get("do").and_then(Value::as_str).unwrap_or_default().to_string();
-                        if cmd == "toggle" { crate::host::toggle(); ok(&id, json!({"result": "ok"})) }
-                        else { match crate::host::dev(cmd) {
-                            Some(rx) => ok(&id, json!({"result": rx.await.unwrap_or_default()})),
-                            None => error(&id, "no window"),
-                        } }
-                    }
-                    _ => dispatch(e, &req, s.enable_auth, authed, false).await,
-                };
-                send_websocket(&mut sink, text(reply)).await?;
-            }
-            Some(event) = rx.recv() => {
-                send_websocket(&mut sink, Message::Text(event.to_string().into())).await?;
+                    send_websocket(&mut sink, text(reply)).await?;
+                }
+                event = queue.front() => {
+                    send_websocket(&mut sink, Message::Text(event.to_string().into())).await?;
+                    queue.sent();
+                }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = queue.overloaded() => {}
+        result = session => return result,
     }
+    close_overloaded(&mut sink).await;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -2335,18 +2458,51 @@ async fn http_server(e: Rc<Engine>, s: HttpSettings) {
     crate::core::status::clear_failure("http");
     crate::error::clear_active("server.http");
     crate::say(format!("HTTP server on http://{}:{}/", s.address, s.port));
-    // The open connections (an overlay's live feed stays open) end with the server.
+    http_accept(&e, l, MAX_HTTP_CLIENTS).await;
+}
+
+/// The answer past the cap: at once, so a caller isn't left waiting with no word.
+/// Connections told at once that the server is busy (each for a second at most).
+const REFUSING: usize = 64;
+const TOO_BUSY: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Serves connections, at most `most` at once (an overlay's live feed stays open); they end with the
+/// server. Past that a new one is told the server is busy and closed, never left waiting in a queue.
+async fn http_accept(e: &Rc<Engine>, l: TcpListener, most: usize) {
     let mut open = tokio::task::JoinSet::new();
+    // Connections being told the server is busy, also capped: past that a flood is simply closed. Ended
+    // with the server.
+    let mut refusing = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = l.accept() => {
-                let Ok((tcp, _)) = accepted else { continue };
+                let Ok((mut tcp, _)) = accepted else { continue };
+                if open.len() >= most {
+                    if refusing.len() >= REFUSING {
+                        continue;
+                    }
+                    // Told, then what it sent is read and dropped: closed with it unread, the system would
+                    // reset the connection and the answer could be lost.
+                    refusing.spawn_local(async move {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                            tcp.write_all(TOO_BUSY).await?;
+                            tcp.shutdown().await?;
+                            let mut rest = [0u8; 512];
+                            while tcp.read(&mut rest).await? > 0 {}
+                            Ok::<_, std::io::Error>(())
+                        })
+                        .await;
+                    });
+                    continue;
+                }
                 let e = e.clone();
                 open.spawn_local(async move {
                     let _ = http_one(&e, tcp).await;
                 });
             }
             Some(_) = open.join_next(), if !open.is_empty() => {}
+            Some(_) = refusing.join_next(), if !refusing.is_empty() => {}
         }
     }
 }
@@ -2703,6 +2859,34 @@ async fn udp_server(e: Rc<Engine>, s: UdpSettings) {
 
 #[cfg(test)]
 mod tests {
+    // Past the cap a new connection waited in the system's queue with no answer for as long as the
+    // overlays' feeds stayed open: every page load and DoAction over HTTP hung.
+    #[test]
+    fn past_the_http_cap_a_connection_is_told_at_once_the_server_is_busy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::task::spawn_local(async move { http_accept(&e, listener, 2).await });
+            // Two connections that say nothing yet hold both places.
+            let _a = tokio::net::TcpStream::connect(address).await.unwrap();
+            let _b = tokio::net::TcpStream::connect(address).await.unwrap();
+            // Both taken in before the third comes (a third let in would be kept alive, not closed).
+            crate::engine::tests::settle().await;
+            let mut third = tokio::net::TcpStream::connect(address).await.unwrap();
+            third.write_all(b"GET /GetActions HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut answer = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), third.read_to_string(&mut answer))
+                .await
+                .expect("an answer, not a wait")
+                .unwrap();
+            assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+            server.abort();
+        });
+    }
+
     #[test]
     fn external_entities_hide_credentials_and_keep_them_on_round_trip() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3322,16 +3506,82 @@ mod tests {
                     request.headers_mut().insert("origin", origin.parse().unwrap());
                 }
                 let (accepted, connected) = tokio::join!(
-                    accept(server, "/".into(), String::new(), true),
+                    accept(server, "/".into(), String::new(), true, false),
                     tokio_tungstenite::client_async(request, client),
                 );
                 connected.unwrap();
                 let (socket, is_bridge) = accepted.unwrap();
-                assert_eq!(is_bridge, bridge);
+                assert_eq!(is_bridge == WebSocketRoute::TikTok, bridge);
                 let config = socket.get_config();
                 assert_eq!(config.read_buffer_size, 4 << 10);
                 assert_eq!(config.max_frame_size, Some(16 << 20));
                 assert_eq!(config.max_message_size, config.max_frame_size);
+            }
+        });
+    }
+
+    #[test]
+    fn websocket_overload_closes_during_a_blocked_write_or_async_request() {
+        use futures_util::poll;
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            for waiting_for_request in [false, true] {
+                let engine = crate::engine::tests::engine(json!({"actions": []}));
+                let (client, server) = tokio::io::duplex(4096);
+                let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+                let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+                let settings = WsSettings::default();
+                let mut server = std::pin::pin!(serve_api(
+                    &engine,
+                    &settings,
+                    server,
+                    next_websocket_id(),
+                    WebSocketRoute::Api,
+                    true,
+                ));
+                assert!(poll!(&mut server).is_pending());
+                assert!(client.next().await.unwrap().unwrap().is_text());
+                client
+                    .send(Message::text(
+                        r#"{"request":"Subscribe","events":{"General":["Custom"]}}"#,
+                    ))
+                    .await
+                    .unwrap();
+                assert!(poll!(&mut server).is_pending());
+                assert!(client.next().await.unwrap().unwrap().is_text());
+                assert!(engine.listening("General", "Custom"));
+
+                if waiting_for_request {
+                    client
+                        .send(Message::text(
+                            r#"{"request":"StreamerzRunSubaction","item":{"type":1002,"value":60000}}"#,
+                        ))
+                        .await
+                        .unwrap();
+                } else {
+                    engine.emit("General", "Custom", || json!("first".repeat(2048)));
+                }
+                assert!(poll!(&mut server).is_pending());
+
+                let value = "a".repeat(1 << 20);
+                for _ in 0..8 {
+                    engine.emit("General", "Custom", || json!(&value));
+                }
+                assert!(
+                    !engine.listening("General", "Custom"),
+                    "overflow prunes the listener at enqueue"
+                );
+                tokio::time::timeout(Duration::from_secs(2), server)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if waiting_for_request {
+                    assert!(
+                        matches!(client.next().await, Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Again)
+                    );
+                }
             }
         });
     }
@@ -3346,10 +3596,13 @@ mod tests {
             let subscription = Subscription(&e, id);
             let mut subs = events::Subs::new();
             events::update(&mut subs, &json!({"General": ["Custom"]}), true);
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            e.listen(id, &subs, &tx);
+            let queue = Rc::new(events::EventQueue::default());
+            e.listen_external(id, &subs, &queue);
             e.emit("General", "Custom", || json!({"sequence": 0}));
-            let event: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), queue.front())
+                .await
+                .unwrap();
+            let event: Value = serde_json::from_str(&event).unwrap();
             assert_eq!(event["event"], json!({"source": "General", "type": "Custom"}));
             assert_eq!(event["data"]["sequence"], 0);
             drop(subscription);
@@ -3382,6 +3635,10 @@ mod tests {
     fn an_answer_keeps_the_requests_id() {
         let answer = ok(&json!("r7"), json!({"id": 3, "durationMs": 10}));
         assert_eq!(answer, json!({"id": "r7", "durationMs": 10, "status": "ok"}));
+        assert_eq!(
+            answer.as_object().unwrap().keys().next().map(String::as_str),
+            Some("id")
+        );
     }
 
     #[test]
@@ -4631,6 +4888,35 @@ mod tests {
             handle.abort();
             assert!(crate::error::active_list().iter().all(|e| e.key != "server.http"));
             crate::error::clear_all_active_for_test();
+        });
+    }
+
+    // The chat's TikTok mutes and blocks could only be tried in a live where TikTok made us a moderator.
+    #[test]
+    fn dev_mode_sets_a_role_and_tiktoks_rights() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            e.dev_mode();
+            let answer = crate::servers::answer(
+                &e,
+                &json!({"request": "SimulateRole", "platform": "tiktok", "role": "moderator",
+            "me": "me", "block": false, "id": "r"}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(answer["status"], "ok", "{answer}");
+            assert_eq!(crate::roles::get("tiktok").0, crate::roles::Role::Moderator);
+            assert_eq!(crate::core::moderation_tiktok::chat_rights(), (true, false));
+            let wrong = crate::servers::answer(
+                &e,
+                &json!({"request": "SimulateRole", "platform": "nope", "id": "r"}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(wrong["status"], "error");
+            crate::roles::clear("tiktok");
+            crate::core::moderation_tiktok::simulate_rights("", false, false);
         });
     }
 }

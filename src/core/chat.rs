@@ -206,9 +206,101 @@ fn is_invisible_sep(ch: char) -> bool {
     matches!(ch, '\u{034F}' | '\u{200B}' | '\u{FEFF}' | '\u{E0000}')
 }
 
+/// Maximum zero-width overlays stacked onto a single base emote.
+const MAX_OVERLAYS: usize = 6;
+
+/// Appends `sep` and `word` onto `part["raw"]` (initialised from `part["e"]`), so Copy keeps the
+/// exact original message text even when hidden modifiers or overlays past `MAX_OVERLAYS` are folded.
+fn append_raw(part: &mut Value, sep: &str, word: &str) {
+    let base = part["raw"].as_str().or_else(|| part["e"].as_str()).unwrap_or_default();
+    let mut raw = String::with_capacity(base.len() + sep.len() + word.len());
+    raw.push_str(base);
+    raw.push_str(sep);
+    raw.push_str(word);
+    part["raw"] = raw.into();
+}
+
+fn fold_emote(out: &mut Vec<Value>, plain: &mut String, word: &str, url: String, big: bool, fold: bool) {
+    let kind = crate::emotes::kind(&url);
+    let can_attach = fold
+        && plain.chars().all(|c| c == ' ' || is_invisible_sep(c))
+        && out
+            .last()
+            .is_some_and(|part| part["e"].is_string() && part["bits"].is_null());
+    if fold && kind & crate::emotes::MODIFIER != 0 {
+        if can_attach {
+            let sep = std::mem::take(plain);
+            let last = out.last_mut().unwrap();
+            append_raw(last, &sep, word);
+            let names: Vec<&str> = crate::emotes::modifier_names(kind).collect();
+            if !names.is_empty() {
+                let mods = last
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("mods")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .unwrap();
+                for name in names {
+                    if !mods.iter().any(|existing| existing == name) {
+                        mods.push(name.into());
+                    }
+                }
+            }
+            if kind & crate::emotes::FFZ_HIDDEN == 0 {
+                let over = last
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("over")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .unwrap();
+                if over.len() < MAX_OVERLAYS {
+                    over.push(json!({"e": word, "u": url}));
+                }
+            }
+        } else {
+            plain.push_str(word);
+        }
+        return;
+    }
+    if kind & crate::emotes::ZERO_WIDTH != 0 && can_attach {
+        let sep = std::mem::take(plain);
+        let last = out.last_mut().unwrap();
+        append_raw(last, &sep, word);
+        let over = last
+            .as_object_mut()
+            .unwrap()
+            .entry("over")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .unwrap();
+        if over.len() < MAX_OVERLAYS {
+            over.push(json!({"e": word, "u": url}));
+        }
+        return;
+    }
+    if !plain.is_empty() {
+        out.push(json!({"t": std::mem::take(plain)}));
+    }
+    if fold && kind & crate::emotes::CHEER != 0 {
+        if let Some((prefix, bits)) = crate::emotes::parse_cheer_word(word) {
+            let color = crate::emotes::cheermote_color(prefix, bits);
+            out.push(json!({"e": word, "u": url, "bits": bits, "color": color, "big": big}));
+            return;
+        }
+    }
+    out.push(json!({"e": word, "u": url, "big": big}));
+}
+
 /// What words are made of: text and pictures (emotes, emoji), in order. A part is `{"t": text}` or
-/// `{"e": name, "u": picture URL}`; `big` marks the emote drawn large (the word at `big_word`).
+/// `{"e": name, "u": picture URL}` (with optional `mods`, `over`, `bits`, `color`, `raw` when `fold`
+/// is true); `big` marks the emote drawn large (the word at `big_word`).
 fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value> {
+    build_parts_with(text, lookup, big_word, true)
+}
+
+fn build_parts_with(text: &str, lookup: Lookup, big_word: Option<usize>, fold: bool) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut plain = String::new();
     let flush = |plain: &mut String, out: &mut Vec<Value>| {
@@ -221,8 +313,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
             plain.push(' ');
         }
         if let Some(url) = lookup(word).filter(|url| !url.is_empty()) {
-            flush(&mut plain, &mut out);
-            out.push(json!({"e": word, "u": url, "big": big_word == Some(at)}));
+            fold_emote(&mut out, &mut plain, word, url, big_word == Some(at), fold);
             continue;
         }
         let no_start = word.trim_start_matches(is_invisible_sep);
@@ -232,8 +323,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
                 let prefix = &word[..word.len() - no_start.len()];
                 let suffix = &no_start[clean.len()..];
                 plain.push_str(prefix);
-                flush(&mut plain, &mut out);
-                out.push(json!({"e": clean, "u": url, "big": big_word == Some(at)}));
+                fold_emote(&mut out, &mut plain, clean, url, big_word == Some(at), fold);
                 plain.push_str(suffix);
                 continue;
             }
@@ -241,10 +331,7 @@ fn build_parts(text: &str, lookup: Lookup, big_word: Option<usize>) -> Vec<Value
         if let Some(pieces) = split_around_brackets(word, lookup) {
             for (piece, url) in pieces {
                 match url {
-                    Some(url) => {
-                        flush(&mut plain, &mut out);
-                        out.push(json!({"e": piece, "u": url}));
-                    }
+                    Some(url) => fold_emote(&mut out, &mut plain, &piece, url, false, fold),
                     None => plain.push_str(&piece),
                 }
             }
@@ -339,7 +426,7 @@ pub fn preview(engine: &Rc<Engine>, platform: &str, text: &str) -> Vec<Value> {
                     .then(|| format!("https://files.kick.com/emotes/{id}/fullsize"))
             })
     };
-    let parts = build_parts(&flat(text), &lookup, None);
+    let parts = build_parts_with(&flat(text), &lookup, None, false);
     if parts.iter().any(|part| part["e"].is_string()) {
         parts
     } else {
@@ -351,6 +438,9 @@ pub fn preview(engine: &Rc<Engine>, platform: &str, text: &str) -> Vec<Value> {
 fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
     let roles;
     let wearing = if line.badges.is_empty() {
+        if line.source_channel.is_some() {
+            return Vec::new();
+        }
         roles = [
             ("broadcaster", line.broadcaster),
             ("moderator", line.moderator && !line.broadcaster),
@@ -365,14 +455,23 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
     } else {
         &line.badges
     };
+    let shared = line.source_channel.is_some();
     wearing
         .iter()
         .take(6)
         .map(|(key, url)| {
             let url = if url.is_empty() && line.platform == "twitch" {
-                crate::twitch::badge_url(key)
-                    .or_else(|| crate::twitch::badge_url(&format!("{key}/1")))
-                    .unwrap_or_default()
+                if shared {
+                    let set = key.split('/').next().unwrap_or(key);
+                    crate::twitch::global_badge_url(key)
+                        .or_else(|| crate::twitch::global_badge_url(&format!("{set}/0")))
+                        .or_else(|| crate::twitch::global_badge_url(&format!("{key}/1")))
+                        .unwrap_or_default()
+                } else {
+                    crate::twitch::badge_url(key)
+                        .or_else(|| crate::twitch::badge_url(&format!("{key}/1")))
+                        .unwrap_or_default()
+                }
             } else {
                 url.clone()
             };
@@ -439,6 +538,7 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
             moderator: line.moderator,
         },
     );
+    let shared = line.source_channel.is_some();
     let mut list = vec!["copy"];
     // Until the platform's copy comes there is no message there to answer, pin or delete.
     if line.local {
@@ -447,16 +547,24 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
     if can_reply && may.reply && line.event.is_empty() {
         list.insert(0, "reply");
     }
-    if may.pin && !line.msg_id.is_empty() {
+    // Partner messages in Shared Chat belong to the source room: Helix cannot pin or delete them
+    // from our channel, and our moderator token is scoped to our own channel.
+    if !shared && may.pin && !line.msg_id.is_empty() {
         list.push(if line.pinned.is_some() { "unpin" } else { "pin" });
     }
-    if may.delete && !line.msg_id.is_empty() {
+    if !shared && may.delete && !line.msg_id.is_empty() {
         list.push("delete");
     }
-    if may.timeout {
+    // TikTok grants muting and blocking to its moderators one by one.
+    let (mute, block) = if line.platform == "tiktok" {
+        crate::core::moderation_tiktok::chat_rights()
+    } else {
+        (true, true)
+    };
+    if may.timeout && mute {
         list.push("timeout");
     }
-    if may.ban {
+    if may.ban && block {
         list.push("ban");
     }
     list
@@ -493,7 +601,49 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
             put("badges", list.into());
         }
     }
-    put("parts", parts(line).into());
+    if let Some(source) = &line.raid_source {
+        let key = if line.tag == tr("chat.tag.first") {
+            "chat.tag.first_raider"
+        } else {
+            "chat.tag.raider"
+        };
+        put("raidTag", tr(key).into());
+        put("raidSource", source.as_ref().into());
+        if let Some(channel) = engine.moderator_bridge.raid_channel(source) {
+            put("raidChannel", channel.into());
+        }
+    }
+    if let Some(source) = &line.source_channel {
+        let mut ch = json!({
+            "id": source.id,
+            "name": source.name,
+            "tip": trf("chat.shared_from", &[("channel", &source.name)]),
+        });
+        if !source.login.is_empty() {
+            ch["login"] = source.login.clone().into();
+        }
+        let lookup_name = if !source.login.is_empty() {
+            source.login.as_str()
+        } else {
+            source.name.as_str()
+        };
+        let avatar = super::accounts::cached_channel_picture(&line.platform, lookup_name).or_else(|| {
+            engine
+                .chatter_cached(&line.platform, &source.id)
+                .and_then(|facts| facts.into_iter().find(|(k, _)| k == "Picture").map(|(_, v)| v))
+                .and_then(|url| super::images::lookup_on_disk(&url))
+                .map(|file| file.to_string_lossy().into_owned())
+        });
+        if let Some(avatar) = avatar {
+            ch["avatar"] = avatar.into();
+        }
+        put("sourceChannel", ch);
+    }
+    let parts = parts(line);
+    if show.bigger_emotes && line.gif.is_empty() && line.event.is_empty() && emote_only(&parts) {
+        put("emoteOnly", true.into());
+    }
+    put("parts", parts.into());
     if !line.gif.is_empty() {
         put("gif", line.gif.clone().into());
     }
@@ -549,11 +699,18 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     let show = Show {
         time: true,
         badges: true,
+        bigger_emotes: false,
     };
     let mut model = line_model(engine, line, youtube_tag, false, &show);
     if let Some(model) = model.as_object_mut() {
         model.remove("seq");
+        model.remove("raidTag");
+        model.remove("raidSource");
+        model.remove("raidChannel");
         model.remove("acts");
+        if let Some(ch) = model.get_mut("sourceChannel").and_then(Value::as_object_mut) {
+            ch.remove("avatar");
+        }
         model.insert("text".into(), flat(&line.text).into());
         for role in [
             ("broadcaster", line.broadcaster),
@@ -576,6 +733,106 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
 struct Show {
     time: bool,
     badges: bool,
+    bigger_emotes: bool,
+}
+
+fn emote_only(parts: &[Value]) -> bool {
+    let mut count = 0;
+    for part in parts {
+        if part["bits"].is_u64() {
+            return false;
+        }
+        if part["e"].is_string() {
+            count += 1;
+            if count > 3 {
+                return false;
+            }
+        } else if !part["t"]
+            .as_str()
+            .is_some_and(|text| text.chars().all(|ch| ch.is_whitespace() || is_invisible_sep(ch)))
+        {
+            return false;
+        }
+    }
+    count > 0
+}
+
+fn word_start(text: &str) -> usize {
+    text.len() - text.rsplit(char::is_whitespace).next().unwrap_or_default().len()
+}
+
+fn emote_suggestions(
+    candidates: impl IntoIterator<Item = (String, String)>,
+    config: &crate::Config,
+    platform: &str,
+    query: &str,
+) -> Vec<Value> {
+    use std::cmp::Reverse;
+    let query = query.to_lowercase();
+    let mut best = Vec::with_capacity(9);
+    for (name, url) in candidates {
+        let folded = name.to_lowercase();
+        if !folded.contains(&query) || best.iter().any(|(_, shown, _)| shown == &name) {
+            continue;
+        }
+        let favorite = config.window.favorite_emotes.iter().any(|(fav, _)| fav == &name);
+        let used = config
+            .window
+            .emote_use
+            .iter()
+            .filter(|used| used.name == name && (platform == "all" || used.platform == platform))
+            .map(|used| u64::from(used.count))
+            .sum::<u64>();
+        let rank = (!favorite, Reverse(used), !folded.starts_with(&query), folded);
+        let at = best.partition_point(|(key, _, _)| key <= &rank);
+        if at < 8 {
+            best.insert(at, (rank, name, url));
+            best.truncate(8);
+        }
+    }
+    best.into_iter()
+        .map(|(_, name, url)| json!({"fill": name, "title": name, "url": url}))
+        .collect()
+}
+
+fn suggest_emotes(engine: &Rc<Engine>, platform: &str, text: &str, cursor: usize, tab: bool) -> Option<Value> {
+    if platform != "all" && !PLATFORMS.contains(&platform) {
+        return None;
+    }
+    let end = text.char_indices().nth(cursor).map_or(text.len(), |(index, _)| index);
+    let before = &text[..end];
+    let start = word_start(before);
+    let token = &before[start..];
+    let query = if tab { token } else { token.strip_prefix(':')? };
+    if query.chars().count() < 2
+        || !query.chars().any(char::is_alphabetic)
+        || !query.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    let config = engine.config();
+    crate::emotes::load_local(&config);
+    let platforms: &[&str] = if platform == "all" {
+        &PLATFORMS
+    } else {
+        std::slice::from_ref(&platform)
+    };
+    let candidates = platforms
+        .iter()
+        .filter(|target| platform != "all" || engine.chat_connected(target) && crate::engine::can_send(&config, target))
+        .flat_map(|platform| {
+            let [broadcaster, bot] = super::accounts::account_names(&config, platform);
+            let broadcaster =
+                broadcaster.is_some() && !uses_bot(engine, platform, broadcaster.is_some(), bot.is_some());
+            crate::emotes::completion_candidates(platform, broadcaster, query)
+        });
+    let rows = emote_suggestions(candidates, &config, platform, query);
+    let suffix = text[end..].split(char::is_whitespace).next().unwrap_or_default();
+    Some(
+        json!({"emote": true, "tab": tab, "start": before[..start].chars().count(),
+        "end": before.chars().count() + suffix.chars().count(), "rows": rows,
+        "header": tr("chat.emote_suggestions").to_uppercase()}),
+    )
 }
 
 /// The list that opens above a chat box: Twitch's and Kick's chat commands while a `/` is typed, and the
@@ -584,7 +841,7 @@ struct Show {
 pub fn suggest(users: &[String], platform: &str, text: &str, cursor: usize, commercials: bool) -> Value {
     let end = text.char_indices().nth(cursor).map_or(text.len(), |(index, _)| index);
     let before = &text[..end];
-    let start = before.len() - before.rsplit(char::is_whitespace).next().unwrap_or_default().len();
+    let start = word_start(before);
     let token = &before[start..];
     let mention = token.starts_with('@');
     let rows: Vec<Value> = if let Some(prefix) = token.strip_prefix('@') {
@@ -685,12 +942,46 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 sender["picture"] =
                     super::accounts::account_picture_with(engine, platform, sender["role"] == "bot", peek).into();
             }
-            let (mode_text, mode_icon) = if connected && !hidden.iter().any(|shown| shown == platform) {
-                platform_mode_status(engine, platform).unwrap_or_default()
+            let visible = connected && !hidden.iter().any(|shown| shown == platform);
+            let mode_items = if visible {
+                platform_mode_items(engine, platform)
             } else {
-                (String::new(), "")
+                Vec::new()
             };
-            json!({
+            let (mode_text, mode_icon) = mode_summary(&mode_items).unwrap_or_default();
+            let can_moderate_modes =
+                visible && platform == "twitch" && crate::roles::get("twitch").0.moderates();
+            let mode_state = can_moderate_modes.then(|| {
+                let m = engine.chat_modes()[0].unwrap_or_default();
+                json!({
+                    "shield": m.shield_mode,
+                    "emote": m.emote_only,
+                    "slow": m.slow_seconds,
+                    "follower": m.follower_minutes,
+                    "subscriber": m.subscriber_only,
+                    "unique": m.unique_chat,
+                    "delay": m.delay_seconds,
+                })
+            });
+            let items_json: Vec<Value> = mode_items
+                .iter()
+                .map(|item| {
+                    let mut entry = json!({
+                        "id": item.id,
+                        "icon": item.icon,
+                        "label": item.label,
+                    });
+                    if let Some(value) = item.value {
+                        entry["value"] = value.into();
+                    }
+                    if can_moderate_modes && !matches!(item.id, "slow" | "follower" | "delay") {
+                        entry["disableTip"] =
+                            trf("chat.modes_disable_tip", &[("mode", &item.label)]).into();
+                    }
+                    entry
+                })
+                .collect();
+            let mut plat = json!({
                 "sender": sender, "senders": senders, "room": super::accounts::room_with(engine, platform, peek),
                 "id": platform, "name": name(platform), "connected": connected, "send": sends && connected,
                 "present": (connected || engine.chat_has(platform)) && !hidden.iter().any(|shown| shown == platform),
@@ -700,10 +991,24 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 "asBroadcaster": engine.sends_as_broadcaster(platform),
                 "modes": mode_text,
                 "modeIcon": mode_icon,
+                "modeItems": items_json,
+                "canModerateModes": can_moderate_modes,
                 "tip": if sends { String::new() } else if platform == "tiktok" { tr("chat.tiktok_read_only_tip").to_owned() } else { trf("chat.nobody_logged_in_tip", &[("platform", name(platform))]) },
-            })
+            });
+            if let Some(state) = mode_state {
+                plat["modeState"] = state;
+            }
+            plat
         })
         .collect()
+}
+
+fn uses_bot(engine: &Rc<Engine>, platform: &str, broadcaster: bool, bot: bool) -> bool {
+    if engine.sends_as_broadcaster(platform) {
+        !broadcaster && bot
+    } else {
+        bot || !broadcaster
+    }
 }
 
 /// Who the chat sends as on `platform`: the current account (name and role) and the ones to pick from.
@@ -724,12 +1029,7 @@ fn sender(engine: &Rc<Engine>, config: &crate::Config, platform: &str) -> (Value
         );
     }
     let [broadcaster, bot] = super::accounts::account_names(config, platform);
-    let want_broadcaster = engine.sends_as_broadcaster(platform);
-    let use_bot = if want_broadcaster {
-        broadcaster.is_none() && bot.is_some()
-    } else {
-        bot.is_some() || broadcaster.is_none()
-    };
+    let use_bot = uses_bot(engine, platform, broadcaster.is_some(), bot.is_some());
     let role = if use_bot { "bot" } else { "broadcaster" };
     let account = if use_bot { bot.clone() } else { broadcaster.clone() };
     let choices = [
@@ -763,33 +1063,128 @@ fn sender(engine: &Rc<Engine>, config: &crate::Config, platform: &str) -> (Value
     )
 }
 
-/// Active chat restrictions for a single platform (`(label, lucide icon)`), or `None` when none are on.
-fn platform_mode_status(engine: &Rc<Engine>, platform: &str) -> Option<(String, &'static str)> {
-    let modes = match platform {
+/// One active chat restriction shown on the modes strip.
+struct ModeItem {
+    id: &'static str,
+    icon: &'static str,
+    label: String,
+    value: Option<u64>,
+}
+
+/// Format follower-only duration in minutes as a compact label (`10m`, `1h`, `1d`, `1w`).
+fn follower_duration(minutes: u64) -> String {
+    if minutes == 0 {
+        return String::new();
+    }
+    if minutes.is_multiple_of(10_080) {
+        format!("{}w", minutes / 10_080)
+    } else if minutes.is_multiple_of(1_440) {
+        format!("{}d", minutes / 1_440)
+    } else if minutes.is_multiple_of(60) {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Structured active chat restrictions for a single platform.
+fn platform_mode_items(engine: &Rc<Engine>, platform: &str) -> Vec<ModeItem> {
+    let Some(modes) = (match platform {
         "twitch" => engine.chat_modes()[0],
         "kick" => engine.chat_modes()[1],
         _ => None,
-    }?;
-    let mut labels = Vec::new();
-    if modes.emote_only {
-        labels.push(tr("chat.emote_only").to_string());
-    }
-    if let Some(seconds) = modes.slow_seconds {
-        labels.push(if seconds > 0 {
-            trf("chat.slow_mode_seconds", &[("seconds", &seconds.to_string())])
-        } else {
-            tr("chat.slow_mode").to_string()
+    }) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    if modes.shield_mode {
+        items.push(ModeItem {
+            id: "shield",
+            icon: "shield",
+            label: tr("chat.shield_mode").to_string(),
+            value: None,
         });
     }
-    if labels.is_empty() {
+    if modes.emote_only {
+        items.push(ModeItem {
+            id: "emote",
+            icon: "smile",
+            label: tr("chat.emote_only").to_string(),
+            value: None,
+        });
+    }
+    if let Some(seconds) = modes.slow_seconds {
+        items.push(ModeItem {
+            id: "slow",
+            icon: "timer",
+            label: if seconds > 0 {
+                trf("chat.slow_mode_seconds", &[("seconds", &seconds.to_string())])
+            } else {
+                tr("chat.slow_mode").to_string()
+            },
+            value: Some(seconds),
+        });
+    }
+    if let Some(minutes) = modes.follower_minutes {
+        let dur = follower_duration(minutes);
+        items.push(ModeItem {
+            id: "follower",
+            icon: "heart",
+            label: if dur.is_empty() {
+                tr("chat.follower_only").to_string()
+            } else {
+                trf("chat.follower_only_duration", &[("duration", &dur)])
+            },
+            value: Some(minutes),
+        });
+    }
+    if modes.subscriber_only {
+        items.push(ModeItem {
+            id: "subscriber",
+            icon: "star",
+            label: tr("chat.subscriber_only").to_string(),
+            value: None,
+        });
+    }
+    if modes.unique_chat {
+        items.push(ModeItem {
+            id: "unique",
+            icon: "filter",
+            label: tr("chat.unique_chat").to_string(),
+            value: None,
+        });
+    }
+    if let Some(seconds) = modes.delay_seconds {
+        items.push(ModeItem {
+            id: "delay",
+            icon: "hourglass",
+            label: if seconds > 0 {
+                trf("chat.delay_seconds", &[("seconds", &seconds.to_string())])
+            } else {
+                tr("chat.delay").to_string()
+            },
+            value: Some(seconds),
+        });
+    }
+    items
+}
+
+fn mode_summary(items: &[ModeItem]) -> Option<(String, &'static str)> {
+    if items.is_empty() {
         return None;
     }
-    let icon = match (modes.emote_only, modes.slow_seconds.is_some()) {
-        (false, true) => "timer",
-        (true, false) => "smile",
-        _ => "info",
-    };
-    Some((labels.join(", "), icon))
+    let icon = if items.len() == 1 { items[0].icon } else { "info" };
+    let label = items
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((label, icon))
+}
+
+/// Active chat restrictions for a single platform (`(label, lucide icon)`), or `None` when none are on.
+fn platform_mode_status(engine: &Rc<Engine>, platform: &str) -> Option<(String, &'static str)> {
+    mode_summary(&platform_mode_items(engine, platform))
 }
 
 /// The chat modes worth telling the reader about, one line per platform (`Twitch: Slow mode (5s)`).
@@ -824,8 +1219,14 @@ fn texts() -> Value {
         "notLoggedIn": tr("accounts.not_logged_in"),
         "historyOff": tr("chat.history_disabled_title"), "historyOffAbout": tr("chat.history_disabled_desc"),
     });
+    // TikTok's own words and choices for a timeout (a mute) and a ban (a block).
+    texts["timeoutsTiktok"] = crate::core::moderation_tiktok::mute_choices();
+    texts["mute"] = tr("chat.act_mute").into();
+    texts["block"] = tr("chat.act_block").into();
     // Kept out of the macro above, which is at its size limit.
     for (key, text) in [
+        ("browserModeration", tr("chat.browser_moderation")),
+        ("paused", tr("chat.paused_new")),
         ("disconnected", tr("chat.disconnected")),
         ("reconnect", tr("chat.reconnect")),
         ("hideChat", tr("chat.hide_chat")),
@@ -839,9 +1240,29 @@ fn texts() -> Value {
         ("sendAs", tr("chat.send_as")),
         ("enableHistory", tr("chat.enable_history")),
         ("historyUnavailable", tr("settings.chat.keep_history.memory_saver")),
+        ("modesManage", tr("chat.modes_manage")),
+        ("modesOff", tr("chat.modes_off")),
+        ("modesAnyFollower", tr("chat.modes_any_follower")),
+        ("modeShield", tr("chat.shield_mode")),
+        ("modeEmote", tr("chat.emote_only")),
+        ("modeSlow", tr("chat.slow_mode")),
+        ("modeFollower", tr("chat.follower_only")),
+        ("modeSubscriber", tr("chat.subscriber_only")),
+        ("modeUnique", tr("chat.unique_chat")),
+        ("modeDelay", tr("chat.delay")),
     ] {
         texts[key] = text.into();
     }
+    texts["slowPresets"] = json!([[5, "5s"], [10, "10s"], [30, "30s"], [60, "60s"], [120, "120s"]]);
+    texts["followerPresets"] = json!([
+        [0, tr("chat.modes_any_follower")],
+        [10, "10m"],
+        [30, "30m"],
+        [60, "1h"],
+        [1_440, "1d"],
+        [10_080, "1w"]
+    ]);
+    texts["delayPresets"] = json!([[2, "2s"], [4, "4s"], [6, "6s"]]);
     texts
 }
 
@@ -867,16 +1288,27 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         | u64::from(!config.window.chat_no_time)
         | u64::from(!config.window.chat_no_badges) << 1
         | u64::from(config.window.chat_youtube_tag) << 2
+        | (u64::from(!config.window.chat_small_emotes) << 8)
         | (emote_rev << 16);
     let (generation, mut reset, mut lines) = engine.chat_sync(client_gen, asked.unwrap_or(0).max(cleared));
+    // The lines the view holds that were trimmed off for the limits since its last read: it drops just
+    // those (a busy chat trims at every read; filling the view again each time cost the whole log).
+    let upto = asked.unwrap_or(0);
+    let (trimmed, gone) = engine.chat_trimmed(request.get("trimmed").and_then(Value::as_u64));
+    let gone: Option<Vec<u64>> = gone.map(|gone| {
+        gone.into_iter()
+            .filter(|(seq, platform)| {
+                *seq <= upto && *seq > cleared && platform.is_none_or(|platform| !hidden_ids.contains(&platform))
+            })
+            .map(|(seq, _)| seq)
+            .collect()
+    });
     if !reset && asked.is_some() {
         let have = request.get("have").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let upto = asked.unwrap_or(0);
-        let held = engine
-            .chat_count(upto, &hidden_ids)
-            .saturating_sub(engine.chat_count(cleared, &hidden_ids));
-        // A line left the log without a reset, or a platform came back: fill the view again.
-        reset = have != held || request.get("look").and_then(Value::as_u64) != Some(look);
+        let held = engine.chat_count(cleared, upto, &hidden_ids);
+        // A line left the log other than by a trim, or a platform came back: fill the view again.
+        reset = have.saturating_sub(gone.as_ref().map_or(0, Vec::len)) != held
+            || request.get("look").and_then(Value::as_u64) != Some(look);
     }
     if asked.is_none() {
         reset = true;
@@ -892,6 +1324,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let show = Show {
         time: !config.window.chat_no_time,
         badges: !config.window.chat_no_badges,
+        bigger_emotes: !config.window.chat_small_emotes,
     };
     let can_reply = config.window.chat.save_history && !crate::memory_saver();
     let youtube_tag = config.window.chat_youtube_tag;
@@ -978,11 +1411,20 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    let held = if hidden_ids.contains(&"twitch") {
+    let mut held = if hidden_ids.contains(&"twitch") {
         Vec::new()
     } else {
         held_of(engine)
     };
+    if !hidden_ids.contains(&"youtube") {
+        held.extend(engine.moderator_bridge.held().into_iter().map(|mut message| {
+            message["title"] = tr("chat.browser_youtube_held").into();
+            message["allow"] = tr("chat.held_approve").into();
+            message["deny"] = tr("chat.held_ban").into();
+            message["cannotBan"] = (engine.config().youtube.broadcaster.is_none() || message["userId"] == "").into();
+            message
+        }));
+    }
     let viewers_raw = engine.chat_viewers();
     let any_viewers = viewers_raw.iter().any(|v| v.is_some());
     let sum_viewers: u64 = viewers_raw.iter().flatten().copied().sum();
@@ -994,11 +1436,15 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .collect();
     Ok(json!({"domain": "chat", "chat": {
         "gen": generation, "reset": reset, "look": look, "seq": last.max(asked.unwrap_or(0)), "lines": models,
+        "trimmed": trimmed, "gone": if reset { Vec::new() } else { gone.unwrap_or_default() },
         "platforms": list, "connected": connected, "history": config.window.chat.save_history && !crate::memory_saver(),
         "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
+        "browserModerationEnabled": !config.moderator_bridge_token.is_empty(),
+        "browserFeeds": {"twitch": engine.moderator_bridge.feed("twitch"), "youtube": engine.moderator_bridge.feed("youtube")},
+        "quickActions": {"global": quick_actions(&config, QUICK_SCOPES[0]), "message": quick_actions(&config, QUICK_SCOPES[2]), "event": quick_actions(&config, QUICK_SCOPES[3])},
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
-        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "me": my_names(&config),
+        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "hoverPause": !config.window.chat_no_hover_pause, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
     }}))
 }
@@ -1099,13 +1545,46 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
     match request["op"].as_str().unwrap_or_default() {
         "send" => send(engine, request),
         "act" => act(engine, request),
+        "mode" => set_mode(engine, request),
+        "quick" => run_quick_action(engine, request),
         // A message AutoMod held: let it through or keep it out.
+        "browser_setup" => {
+            if request["shown"] == false {
+                crate::moderator_bridge::disable(engine);
+                return accepted();
+            }
+            if request["confirmed"] != true {
+                let yes = crate::host::confirm(
+                    tr("chat.browser_permission").into(),
+                    tr("dialogs.cancel"),
+                    tr("btn.set_up"),
+                );
+                if !yes.await.unwrap_or(false) {
+                    return accepted();
+                }
+            }
+            let setup = crate::moderator_bridge::setup(engine)?;
+            let folder = setup["folder"].as_str().unwrap_or_default();
+            super::prompts::notice(
+                tr("chat.browser_moderation").into(),
+                trf("chat.browser_instructions", &[("folder", folder)]),
+            );
+            crate::host::prompts_changed();
+            Ok(setup)
+        }
         "held" => {
             let id = request["msgId"].as_str().unwrap_or_default();
+            let allow = request["allow"]
+                .as_bool()
+                .ok_or_else(|| tr("chat.browser_decision_required").to_owned())?;
+            if request["platform"] == "youtube" {
+                crate::moderator_bridge::decide(engine, id, allow, request["confirmed"] == true).await?;
+                return accepted();
+            }
             if !engine.held().iter().any(|h| h["msgId"] == id) {
                 return Err("that message isn't held anymore".into());
             }
-            engine.decide_held(id, request["allow"] == true);
+            engine.decide_held(id, allow);
             Ok(json!({"accepted": true}))
         }
         "card" => card(engine, request).await,
@@ -1118,7 +1597,18 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
             let platform = request["platform"].as_str().unwrap_or_default();
             let text = request["text"].as_str().unwrap_or_default();
             let cursor = request["cursor"].as_u64().unwrap_or(u64::MAX) as usize;
-            let users: Vec<String> = if PLATFORMS.contains(&platform) {
+            let tab = request["tab"] == true;
+            if let Some(found) = suggest_emotes(engine, platform, text, cursor, tab) {
+                return Ok(if tab {
+                    json!({"suggest": found})
+                } else {
+                    json!({"suggest": found, "preview": preview(engine, platform, text)})
+                });
+            }
+            if tab {
+                return Ok(json!({"suggest": {"tab": true, "rows": []}}));
+            }
+            let users: Vec<String> = if text.contains('@') && PLATFORMS.contains(&platform) {
                 engine.chatters(platform).into_iter().map(|(name, _)| name).collect()
             } else {
                 Vec::new()
@@ -1191,6 +1681,12 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
             });
             accepted()
         }
+        "emote_preview" => {
+            let platform = request["platform"].as_str().unwrap_or_default();
+            let name = request["name"].as_str().unwrap_or_default();
+            let url = request["url"].as_str().unwrap_or_default();
+            Ok(crate::emotes::picture_details(&engine.config(), platform, name, url))
+        }
         "images" => {
             let urls: Vec<&str> = request["urls"]
                 .as_array()
@@ -1202,6 +1698,89 @@ pub async fn request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Stri
         }
         other => Err(format!("chat has no operation {other}")),
     }
+}
+
+pub const QUICK_SCOPES: [&str; 4] = ["chatQuickGlobal", "chatQuickUser", "chatQuickMessage", "chatQuickEvent"];
+
+fn quick_actions(config: &crate::Config, scope: &str) -> Vec<Value> {
+    config
+        .actions
+        .actions
+        .iter()
+        .filter(|action| action.enabled && action.rest.get(scope) == Some(&Value::Bool(true)))
+        .map(|action| json!({"id": action.id, "name": action.name}))
+        .collect()
+}
+
+fn run_quick_action(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    let scope = request["scope"].as_str().unwrap_or_default();
+    let action_id = request["actionId"].as_str().unwrap_or_default();
+    let scope_key = match scope {
+        "global" => QUICK_SCOPES[0],
+        "user" => QUICK_SCOPES[1],
+        "message" => QUICK_SCOPES[2],
+        "event" => QUICK_SCOPES[3],
+        _ => return Err(tr("chat.quick_invalid").into()),
+    };
+    if !engine
+        .config()
+        .actions
+        .actions
+        .iter()
+        .any(|a| a.id == action_id && a.enabled && a.rest.get(scope_key) == Some(&Value::Bool(true)))
+    {
+        return Err(tr("chat.quick_invalid").into());
+    }
+    let mut args = crate::model::Obj::new();
+    if scope != "global" {
+        let line = if scope == "user" {
+            let line = line_of(engine, request)?;
+            if line.user_id.is_empty() || line.note {
+                return Err(tr("chat.quick_invalid").into());
+            }
+            line
+        } else {
+            let seq = request["seq"]
+                .as_u64()
+                .ok_or_else(|| tr("chat.quick_invalid").to_owned())?;
+            engine
+                .chat_line(seq)
+                .filter(|line| !line.note && !line.deleted && (line.event.is_empty() == (scope == "message")))
+                .ok_or_else(|| tr("chat.quick_invalid").to_owned())?
+        };
+        if scope == "user" {
+            if let Some(seen) = engine.chatter(&line.platform, &line.user_id) {
+                args.extend(seen.args);
+            }
+        }
+        let login = line.handle.as_deref().unwrap_or(&line.user);
+        crate::commands::input_args(&line.text, &line.text, &mut args);
+        args.extend(
+            [
+                ("platform", line.platform.into()),
+                ("user", line.user.as_str().into()),
+                ("displayName", line.user.as_str().into()),
+                ("userName", login.into()),
+                ("userId", line.user_id.into()),
+                ("msgId", line.msg_id.as_str().into()),
+                ("messageId", line.msg_id.into()),
+                ("message", line.text.into()),
+                ("event", line.event.into()),
+                ("cost", line.cost.into()),
+                ("isModerator", line.moderator.into()),
+                ("isBroadcaster", line.broadcaster.into()),
+                ("isSubscriber", line.subscriber.into()),
+                ("isVip", line.vip.into()),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value)),
+        );
+    }
+    args.insert("quickActionScope".into(), scope.into());
+    engine
+        .queue(action_id, args)
+        .map(|args| json!({"accepted": true, "args": args}))
+        .ok_or_else(|| tr("chat.quick_invalid").to_owned())
 }
 
 /// The emote picker's contents: the tabs a platform has and what the open one (or a search across
@@ -1508,21 +2087,93 @@ fn card_extras(engine: &Rc<Engine>, line: &Line) -> Vec<&'static str> {
     {
         out.push("unban");
     }
+    // Twitch's warning: they see the reason and must accept it before they chat again.
+    if line.platform == "twitch" && me.moderates() && !line.moderator {
+        out.push("warn");
+    }
+    // A ban made by mistake is lifted from the same card (the person's lines stay in the chat).
+    if matches!(line.platform.as_str(), "twitch" | "kick") && me.moderates() && !line.moderator {
+        out.push("unban");
+    }
+    if line.platform == "tiktok" && crate::core::moderation_tiktok::chat_rights().0 && !line.moderator {
+        out.push("unmute");
+    }
     if me == crate::roles::Role::Broadcaster && matches!(line.platform.as_str(), "twitch" | "youtube") {
         out.push(if line.moderator { "unmod" } else { "mod" });
     }
     out
 }
 
-/// A card's extra: the platform's own sub-action, as an action would run it (dev mode keeps it).
-fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str) {
+/// A card's extra: the platform's own sub-action, as an action would run it (dev mode keeps it). A Twitch
+/// warning takes its reason from `reason`, or asks for one.
+fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str, reason: Option<String>) {
+    if act == "warn" {
+        let Some(reason) = reason else {
+            let answer = crate::host::input(
+                trf("chat.warn_title", &[("user", &line.user)]),
+                tr("chat.warn_prompt").to_owned(),
+                String::new(),
+            );
+            let (engine, line) = (engine.clone(), line.clone());
+            tokio::task::spawn_local(async move {
+                if let Ok(Some(reason)) = answer.await {
+                    if !reason.trim().is_empty() {
+                        card_extra(&engine, &line, "warn", Some(reason.trim().to_owned()));
+                    }
+                }
+            });
+            return;
+        };
+        let what = format!("/warn {} {reason}", line.user);
+        if engine.dev_out(&line.platform, &what, false) {
+            engine.chat_note(&line.platform, format!("(dev, not sent) {what}"));
+            return;
+        }
+        let settings = json!({"userLogin": line.user, "reason": reason});
+        let settings = settings.as_object().cloned().unwrap_or_default();
+        let (engine, platform) = (engine.clone(), line.platform.clone());
+        tokio::task::spawn_local(async move {
+            let (_, outcome) = engine.execute_one(565, settings).await;
+            if let Some(error) = outcome.error {
+                engine.chat_note(&platform, format!("{what}: {error}"));
+            }
+        });
+        return;
+    }
     let what = format!("/{act} {}", line.user);
     if engine.dev_out(&line.platform, &what, false) {
         engine.chat_note(&line.platform, format!("(dev, not sent) {what}"));
         return;
     }
+    let (engine2, line2) = (engine.clone(), line.clone());
+    match (line.platform.as_str(), act) {
+        ("tiktok", "unmute") => {
+            tokio::task::spawn_local(async move {
+                use crate::core::moderation_tiktok::{chat_act, ChatAct};
+                if let Err(why) = chat_act(&engine2, &line2.user_id, &line2.user, ChatAct::Unmute).await {
+                    engine2.chat_note("tiktok", format!("/unmute {}: {why}", line2.user));
+                }
+            });
+            return;
+        }
+        // By id: the name may have changed since they wrote.
+        ("kick", "unban") => {
+            tokio::task::spawn_local(async move {
+                let result = match line2.user_id.parse::<u64>().ok().filter(|id| *id != 0) {
+                    Some(id) => engine2.kick_start().unban_user_id(id).await,
+                    None => engine2.kick_start().unban_user(&line2.user).await,
+                };
+                if let Err(why) = result {
+                    engine2.chat_note("kick", format!("/unban {}: {why}", line2.user));
+                }
+            });
+            return;
+        }
+        _ => {}
+    }
     let code = match (line.platform.as_str(), act) {
         ("twitch", "mod") => 504,
+        ("twitch", "unban") => 512,
         ("twitch", _) => 505,
         ("youtube", "unban") => 4015,
         ("youtube", "mod") => 4017,
@@ -1543,6 +2194,180 @@ fn card_extra(engine: &Rc<Engine>, line: &Line, act: &str) {
     });
 }
 
+/// Toggle or configure a Twitch chat restriction from the Chat page modes strip.
+fn set_mode(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    let platform = request["platform"].as_str().unwrap_or_default();
+    if platform != "twitch" {
+        return Err("chat modes can only be changed on Twitch".into());
+    }
+    if !engine.chat_connected("twitch") {
+        return Err(tr("moderation.twitch_disconnected").into());
+    }
+    if !crate::roles::get("twitch").0.moderates() {
+        return Err("moderator permissions are required to change chat modes".into());
+    }
+    let mode = request["mode"].as_str().unwrap_or_default();
+    let enabled = request["enabled"].as_bool().ok_or("enabled: true or false")?;
+    let value = request["value"].as_u64();
+    type ApplyMode = Box<dyn FnOnce(&Engine)>;
+    let (what, is_shield, body, apply_local): (String, bool, Value, ApplyMode) = match mode {
+        "shield" => (
+            format!("/shield {}", if enabled { "on" } else { "off" }),
+            true,
+            json!({"is_active": enabled}),
+            Box::new(move |e| e.set_twitch_shield_mode(enabled)),
+        ),
+        "emote" => (
+            if enabled { "/emoteonly" } else { "/emoteonlyoff" }.into(),
+            false,
+            json!({"emote_mode": enabled}),
+            Box::new(move |e| {
+                let mut m = e.chat_modes()[0].unwrap_or_default();
+                m.emote_only = enabled;
+                e.set_chat_modes("twitch", Some(m));
+            }),
+        ),
+        "subscriber" => (
+            if enabled { "/subscribers" } else { "/subscribersoff" }.into(),
+            false,
+            json!({"subscriber_mode": enabled}),
+            Box::new(move |e| {
+                let mut m = e.chat_modes()[0].unwrap_or_default();
+                m.subscriber_only = enabled;
+                e.set_chat_modes("twitch", Some(m));
+            }),
+        ),
+        "unique" => (
+            if enabled { "/uniquechat" } else { "/uniquechatoff" }.into(),
+            false,
+            json!({"unique_chat_mode": enabled}),
+            Box::new(move |e| {
+                let mut m = e.chat_modes()[0].unwrap_or_default();
+                m.unique_chat = enabled;
+                e.set_chat_modes("twitch", Some(m));
+            }),
+        ),
+        "slow" => {
+            let secs = value.unwrap_or(30);
+            if enabled && !(3..=120).contains(&secs) {
+                return Err("value: 3 to 120 seconds".into());
+            }
+            let body = if enabled {
+                json!({"slow_mode": true, "slow_mode_wait_time": secs})
+            } else {
+                json!({"slow_mode": false})
+            };
+            (
+                if enabled {
+                    format!("/slow {secs}")
+                } else {
+                    "/slowoff".into()
+                },
+                false,
+                body,
+                Box::new(move |e| {
+                    let mut m = e.chat_modes()[0].unwrap_or_default();
+                    m.slow_seconds = enabled.then_some(secs);
+                    e.set_chat_modes("twitch", Some(m));
+                }),
+            )
+        }
+        "follower" => {
+            let mins = value.unwrap_or(0);
+            if enabled && mins > 129_600 {
+                return Err("value: 0 to 129600 minutes".into());
+            }
+            let body = if enabled {
+                json!({"follower_mode": true, "follower_mode_duration": mins})
+            } else {
+                json!({"follower_mode": false})
+            };
+            (
+                if enabled {
+                    format!("/followers {mins}m")
+                } else {
+                    "/followersoff".into()
+                },
+                false,
+                body,
+                Box::new(move |e| {
+                    let mut m = e.chat_modes()[0].unwrap_or_default();
+                    m.follower_minutes = enabled.then_some(mins);
+                    e.set_chat_modes("twitch", Some(m));
+                }),
+            )
+        }
+        "delay" => {
+            let secs = value.unwrap_or(2);
+            if enabled && ![2, 4, 6].contains(&secs) {
+                return Err("value: 2, 4 or 6 seconds".into());
+            }
+            let body = if enabled {
+                json!({"non_moderator_chat_delay": true, "non_moderator_chat_delay_duration": secs})
+            } else {
+                json!({"non_moderator_chat_delay": false})
+            };
+            (
+                if enabled {
+                    format!("/delay {secs}s")
+                } else {
+                    "/delayoff".into()
+                },
+                false,
+                body,
+                Box::new(move |e| {
+                    let mut m = e.chat_modes()[0].unwrap_or_default();
+                    m.delay_seconds = enabled.then_some(secs);
+                    e.set_chat_modes("twitch", Some(m));
+                }),
+            )
+        }
+        other => return Err(format!("unknown chat mode {other}")),
+    };
+    if engine.dev_out("twitch", &what, false) {
+        apply_local(engine);
+        engine.chat_note("twitch", format!("(dev, not sent) {what}"));
+        return Ok(json!({"accepted": true}));
+    }
+    let Some(twitch) = engine.twitch() else {
+        return Err(tr("moderation.twitch_disconnected").into());
+    };
+    let engine = engine.clone();
+    tokio::task::spawn_local(async move {
+        let query = vec![
+            ("broadcaster_id", "{broadcaster_id}"),
+            ("moderator_id", "{moderator_id}"),
+        ];
+        let res = if is_shield {
+            twitch
+                .helix("PUT", "moderation/shield_mode", query, Some(body), false, true)
+                .await
+        } else {
+            twitch
+                .helix("PATCH", "chat/settings", query, Some(body), false, true)
+                .await
+        };
+        match res {
+            Ok(v) => {
+                if is_shield {
+                    if let Some(active) = v["data"][0]["is_active"].as_bool() {
+                        engine.set_twitch_shield_mode(active);
+                    } else {
+                        apply_local(&engine);
+                    }
+                } else if let Some(modes) = crate::twitch::twitch_chat_modes(&v["data"][0]) {
+                    let has_delay = v["data"][0]["non_moderator_chat_delay"].as_bool().is_some();
+                    engine.update_twitch_chat_settings(modes, has_delay);
+                } else {
+                    apply_local(&engine);
+                }
+            }
+            Err(err) => engine.chat_note("twitch", format!("{what}: {err}")),
+        }
+    });
+    Ok(json!({"accepted": true}))
+}
+
 /// A message's moderation. Banning asks first through a core prompt unless `confirmed`.
 fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let line = line_of(engine, request)?;
@@ -1550,16 +2375,21 @@ fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         return Err("seq or platform and userId: the chatter to moderate".into());
     }
     let act = request["act"].as_str().unwrap_or_default();
-    if matches!(act, "unban" | "mod" | "unmod") {
+    if matches!(act, "unban" | "unmute" | "mod" | "unmod" | "warn") {
         if !card_extras(engine, &line).contains(&act) {
             return Err(format!("{act} is not possible for them"));
         }
-        card_extra(engine, &line, act);
+        let reason = request["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        card_extra(engine, &line, act, reason.map(str::to_owned));
         return Ok(json!({"accepted": true}));
     }
     // A Twitch pin can be managed from the pin banner, even after its line left the log.
     let pin = matches!(act, "pin" | "unpin")
         && line.platform == "twitch"
+        && line.source_channel.is_none()
         && !line.msg_id.is_empty()
         && !line.deleted
         && !line.local
@@ -1577,6 +2407,8 @@ fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             }
             Moderate::Pin((seconds > 0).then_some(seconds))
         }
+        // TikTok's mutes: 5 s to 5 min, or 0 for the whole live (others become the nearest).
+        "timeout" if line.platform == "tiktok" => Moderate::Timeout(request["secs"].as_u64().unwrap_or(0)),
         "timeout" => {
             let seconds = request["secs"].as_u64().unwrap_or(0);
             let max = if line.platform == "kick" { 604_800 } else { 1_209_600 };
@@ -1723,6 +2555,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let show = Show {
         time: !config.window.chat_no_time,
         badges: !config.window.chat_no_badges,
+        bigger_emotes: !config.window.chat_small_emotes,
     };
     let messages: Vec<Value> = said
         .iter()
@@ -1763,17 +2596,22 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     if !details.iter().any(|row| row["key"] == "userId") {
         details.push(json!({"key": "userId", "value": line.user_id}));
     }
+    let labels = json!({"timeout": if platform == "tiktok" { tr("chat.mute_5m") } else { tr("chat.timeout_10m") },
+        "ban": if platform == "tiktok" { tr("chat.act_block") } else { tr("chat.act_ban") }, "delete": tr("chat.act_delete_message"),
+        "unban": tr("chat.act_unban"), "unmute": tr("chat.act_unmute"), "warn": tr("chat.act_warn"), "mod": tr("chat.act_mod"), "unmod": tr("chat.act_unmod"),
+        "profile": tr("btn.open_profile"), "close": tr("dialogs.close")});
     Ok(json!({"card": {
         "details": details, "detailsLabel": tr("card.details"), "recentShort": tr("card.recent_short"), "copied": tr("chat.copied"),
         "id": id, "seq": line.seq, "loading": !lookup, "pending": pending, "user": shown_name(&line, true), "userId": line.user_id,
         "platform": platform, "platformName": name(&platform), "color": name_color(&line), "role": role,
+        "quickActions": quick_actions(&config, QUICK_SCOPES[1]),
         "picture": picture, "banner": banner, "created": created, "facts": shown, "messages": messages, "groups": groups,
         "badges": badges(engine, &line), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
         "handle": handle(&line), "createdText": if created.is_empty() { String::new() } else { trf("card.created_on", &[("date", &created)]) }, "groupsLabel": tr("card.groups"), "noGroups": tr("card.no_groups"),
         "groupsTip": tr("card.groups_tip"), "recent": tr("card.recent"),
-        "labels": {"timeout": tr("chat.timeout_10m"), "ban": tr("chat.act_ban"), "delete": tr("chat.act_delete_message"),
-            "unban": tr("chat.act_unban"), "mod": tr("chat.act_mod"), "unmod": tr("chat.act_unmod"),
-            "profile": tr("btn.open_profile"), "close": tr("dialogs.close")},
+        // TikTok's card mutes for 5 minutes (its longest timed mute) and blocks instead of banning.
+        "timeoutSecs": if platform == "tiktok" { 300 } else { 600 },
+        "labels": labels,
         "noMessages": tr("lists.community.card_no_messages"),
         "profile": engine_profile(&platform, &line),
     }}))
@@ -1826,6 +2664,18 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
             tr("chat.opt_animated"),
             "",
             json!({"type": "switch", "value": !window.chat_still_emotes}),
+        ),
+        row(
+            "chat_hover_pause",
+            tr("chat.opt_hover_pause"),
+            "",
+            json!({"type": "switch", "value": !window.chat_no_hover_pause}),
+        ),
+        row(
+            "chat_bigger_emotes",
+            tr("chat.opt_bigger_emotes"),
+            "",
+            json!({"type": "switch", "value": !window.chat_small_emotes}),
         ),
         row(
             "chat_youtube_tag",
@@ -1921,6 +2771,14 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
             let on = on()?;
             engine.change(|config| config.window.chat_still_emotes = !on);
         }
+        "chat_hover_pause" => {
+            let on = on()?;
+            engine.change(|config| config.window.chat_no_hover_pause = !on);
+        }
+        "chat_bigger_emotes" => {
+            let on = on()?;
+            engine.change(|config| config.window.chat_small_emotes = !on);
+        }
         "chat_youtube_tag" => {
             let on = on()?;
             engine.change(|config| config.window.chat_youtube_tag = on);
@@ -1966,6 +2824,44 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
 mod tests {
     use super::*;
 
+    #[test]
+    fn quick_actions_use_the_selected_line_and_require_an_enabled_binding() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": [
+                {"id":"quick", "name":"Quick", "enabled":true, "chatQuickGlobal":true, "chatQuickMessage":true},
+                {"id":"off", "name":"Off", "enabled":false, "chatQuickMessage":true}
+            ]}));
+            engine.chat(&crate::commands::Chat {
+                platform: "twitch".into(),
+                msg_id: "m1".into(),
+                user: "Ana".into(),
+                user_id: "42".into(),
+                text: "Hello chat".into(),
+                ..Default::default()
+            });
+            let seq = engine.chat_last_seq();
+            let ask = |id, scope, seq| json!({"op":"quick", "actionId":id, "scope":scope, "seq":seq});
+            let run = request(&engine, &ask("quick", "message", seq)).await.unwrap();
+            assert_eq!(run["args"]["displayName"], "Ana");
+            assert_eq!(run["args"]["message"], "Hello chat");
+            assert_eq!(run["args"]["messageId"], "m1");
+            assert_eq!(run["args"]["quickActionScope"], "message");
+            assert!(request(&engine, &ask("quick", "event", seq)).await.is_err());
+            assert!(request(&engine, &ask("off", "message", seq)).await.is_err());
+            assert!(request(&engine, &ask("quick", "message", seq + 1)).await.is_err());
+            assert_eq!(
+                request(&engine, &ask("quick", "global", 0)).await.unwrap()["accepted"],
+                true
+            );
+            assert!(
+                request(&engine, &json!({"op":"held", "platform":"youtube", "msgId":"m1"}))
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
     fn line(platform: &str, user: &str, text: &str) -> Line {
         Line {
             platform: platform.into(),
@@ -1974,6 +2870,54 @@ mod tests {
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ranks_only_available_matching_emotes_and_limits_the_result() {
+        let mut config = crate::Config::default();
+        config.window.favorite_emotes = vec![
+            ("WowCat".into(), "unused".into()),
+            ("CatUnavailable".into(), "unused".into()),
+        ];
+        config.window.emote_use = vec![
+            crate::EmoteUse {
+                platform: "twitch".into(),
+                name: "BigCat".into(),
+                count: 5,
+                ..Default::default()
+            },
+            crate::EmoteUse {
+                platform: "kick".into(),
+                name: "CatTwo".into(),
+                count: 99,
+                ..Default::default()
+            },
+        ];
+        let candidates = [
+            "CatOne", "CatTwo", "BigCat", "WowCat", "ZCat", "CatThree", "CatFour", "CatFive", "CatSix", "CatSeven",
+            "Dog", "CatOne",
+        ]
+        .into_iter()
+        .map(|name| (name.to_owned(), format!("https://example.test/{name}")));
+        let rows = emote_suggestions(candidates, &config, "twitch", "CAT");
+        let titles: Vec<_> = rows.iter().filter_map(|row| row["title"].as_str()).collect();
+        assert_eq!(
+            titles,
+            ["WowCat", "BigCat", "CatFive", "CatFour", "CatOne", "CatSeven", "CatSix", "CatThree"]
+        );
+        assert_eq!(rows[4]["url"], "https://example.test/CatOne");
+    }
+
+    #[test]
+    fn only_one_to_three_emotes_and_whitespace_are_emote_only() {
+        let emote = json!({"e": "Kappa", "u": "https://example.test/kappa"});
+        let space = json!({"t": " \t\u{200b}"});
+        assert!(!emote_only(&[]));
+        assert!(!emote_only(std::slice::from_ref(&space)));
+        assert!(emote_only(std::slice::from_ref(&emote)));
+        assert!(emote_only(&[emote.clone(), space, emote.clone(), emote.clone()]));
+        assert!(!emote_only(&[emote.clone(), json!({"t": "!"})]));
+        assert!(!emote_only(&[emote.clone(), emote.clone(), emote.clone(), emote]));
     }
 
     #[test]
@@ -2110,6 +3054,75 @@ mod tests {
         assert_eq!(shown_name(&line("youtube", "Ana", ""), true), "@Ana");
         assert_eq!(shown_name(&line("twitch", "Ana", ""), true), "Ana");
         assert_eq!(flat("a\u{7}b\nc\td"), "a b c d");
+    }
+
+    // With the history full, every line trimmed off for the limits made the next read fill the view again:
+    // a busy chat sent and drew the whole log at every read.
+    #[test]
+    fn holding_still_under_the_mouse_is_an_option_the_window_is_told() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            assert_eq!(
+                read(&engine, &json!({})).unwrap()["chat"]["hoverPause"],
+                true,
+                "on by default"
+            );
+            set_option(&engine, "chat_hover_pause", &json!(false)).unwrap();
+            assert!(engine.config().window.chat_no_hover_pause);
+            assert_eq!(read(&engine, &json!({})).unwrap()["chat"]["hoverPause"], false);
+            let row = options(&engine)
+                .iter()
+                .flat_map(|section| section["rows"].as_array().cloned().unwrap_or_default())
+                .find(|row| row["key"] == "chat_hover_pause")
+                .unwrap();
+            assert_eq!(row["control"]["value"], false);
+        });
+    }
+
+    #[test]
+    fn a_chat_trimmed_for_its_limits_sends_only_the_lines_that_went() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine.change(|config| {
+                config.window.chat.save_history = true;
+                config.window.chat.per_platform = 3;
+            });
+            for n in 0..3 {
+                engine
+                    .inject_chat("twitch", "ana", "ana", "viewer", &format!("line {n}"), &json!({}))
+                    .unwrap();
+            }
+            let first = read(&engine, &json!({})).unwrap();
+            let page = &first["chat"];
+            let lines = page["lines"].as_array().unwrap();
+            let oldest = lines.iter().find(|line| line["user"] == "ana").unwrap()["seq"].clone();
+            let ask = json!({"gen": page["gen"], "seq": page["seq"], "have": lines.len(), "look": page["look"],
+                "trimmed": page["trimmed"]});
+            engine
+                .inject_chat("twitch", "ana", "ana", "viewer", "line 3", &json!({}))
+                .unwrap();
+            engine
+                .inject_chat("kick", "bo", "bo", "viewer", "hi", &json!({}))
+                .unwrap();
+            let next = read(&engine, &ask).unwrap();
+            assert_eq!(next["chat"]["reset"], false);
+            assert_eq!(next["chat"]["gone"], json!([oldest]));
+            assert_eq!(next["chat"]["lines"].as_array().unwrap().len(), 2);
+            // A view that doesn't say what it saw is filled again, as before.
+            let mut blind = ask.clone();
+            blind.as_object_mut().unwrap().remove("trimmed");
+            assert_eq!(read(&engine, &blind).unwrap()["chat"]["reset"], true);
+            // One that missed more trims than are remembered too.
+            for n in 0..crate::engine::chatlog::TRIMMED_FOR_TESTS + 5 {
+                engine
+                    .inject_chat("twitch", "ana", "ana", "viewer", &format!("more {n}"), &json!({}))
+                    .unwrap();
+            }
+            assert_eq!(read(&engine, &ask).unwrap()["chat"]["reset"], true);
+        });
     }
 
     #[test]
@@ -2454,6 +3467,123 @@ mod tests {
         });
     }
 
+    // TikTok had no moderation in the chat; its mutes and blocks follow what TikTok grants us.
+    #[test]
+    fn tiktok_lines_mute_and_block_as_far_as_tiktok_lets_us() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine
+                .inject_chat("tiktok", "ana", "111", "viewer", "rude", &json!({}))
+                .unwrap();
+            let acts = |engine: &Rc<Engine>| {
+                let page = read(engine, &json!({})).unwrap();
+                let line = page["chat"]["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|line| line["user"] == "ana")
+                    .unwrap()
+                    .clone();
+                let seq = line["seq"].as_u64().unwrap();
+                let extras = card_extras(engine, &line_of(engine, &json!({"seq": seq})).unwrap());
+                (line["acts"].clone(), extras, seq)
+            };
+            crate::roles::set("tiktok", crate::roles::Role::Viewer, "me");
+            let (line, extras, seq) = acts(&engine);
+            assert!(
+                !line
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "timeout" || a == "ban" || a == "delete"),
+                "{line}"
+            );
+            assert!(extras.is_empty());
+            // A moderator TikTok lets mute but not block.
+            crate::roles::set("tiktok", crate::roles::Role::Moderator, "me");
+            crate::core::moderation_tiktok::set_test_rights(&engine, true, false);
+            let (line, extras, _) = acts(&engine);
+            let line: Vec<&str> = line.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert!(
+                line.contains(&"timeout") && !line.contains(&"ban") && !line.contains(&"delete"),
+                "{line:?}"
+            );
+            assert_eq!(extras, vec!["unmute"]);
+            // Any timeout is taken (it becomes one of TikTok's mutes), 0 is the whole live.
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "timeout", "secs": 0})).is_ok());
+            // Dev mode keeps it, in TikTok's words.
+            let page = read(&engine, &json!({})).unwrap();
+            assert!(
+                page["chat"]["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line["text"] == "(dev, not sent) /mute ana 0"),
+                "{}",
+                page["chat"]["lines"]
+            );
+            assert!(
+                request_sync(&engine, json!({"op": "act", "seq": seq, "act": "ban"})).is_err(),
+                "no block right"
+            );
+            // The host may do everything.
+            crate::roles::set("tiktok", crate::roles::Role::Broadcaster, "me");
+            let (line, _, _) = acts(&engine);
+            assert!(line.as_array().unwrap().iter().any(|a| a == "ban"));
+            let texts = texts();
+            assert_eq!(texts["timeoutsTiktok"][4][0], 0, "the whole live is the last choice");
+            crate::roles::clear("tiktok");
+            crate::core::moderation_tiktok::set_test_rights(&engine, false, false);
+        });
+    }
+
+    // A ban made by mistake on Twitch or Kick couldn't be lifted from the chat.
+    #[test]
+    fn a_twitch_or_kick_moderator_lifts_a_ban_from_the_card() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            for platform in ["twitch", "kick"] {
+                engine
+                    .inject_chat(platform, "bob", "222", "viewer", "hi", &json!({}))
+                    .unwrap();
+                let page = read(&engine, &json!({})).unwrap();
+                let seq = page["chat"]["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|line| line["user"] == "bob" && line["platform"] == platform)
+                    .unwrap()["seq"]
+                    .as_u64()
+                    .unwrap();
+                let line = line_of(&engine, &json!({"seq": seq})).unwrap();
+                crate::roles::set(platform, crate::roles::Role::Viewer, "me");
+                assert!(!card_extras(&engine, &line).contains(&"unban"));
+                crate::roles::set(platform, crate::roles::Role::Moderator, "me");
+                assert!(card_extras(&engine, &line).contains(&"unban"), "{platform}");
+                assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "unban"})).is_ok());
+                // Twitch's warning, with the reason it shows them (Kick has none).
+                let warn = request_sync(
+                    &engine,
+                    json!({"op": "act", "seq": seq, "act": "warn", "reason": " spam "}),
+                );
+                assert_eq!(warn.is_ok(), platform == "twitch", "{platform}: {warn:?}");
+                crate::roles::clear(platform);
+            }
+            let page = read(&engine, &json!({})).unwrap();
+            let notes: Vec<&str> = page["chat"]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|line| line["text"].as_str())
+                .collect();
+            assert!(notes.contains(&"(dev, not sent) /warn bob spam"), "{notes:?}");
+        });
+    }
+
     #[test]
     fn the_sender_follows_the_pick_and_the_modes_name_their_platform() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -2506,6 +3636,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: true,
                     slow_seconds: Some(5),
+                    ..Default::default()
                 }),
             );
             engine.set_chat_modes(
@@ -2513,6 +3644,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: false,
                     slow_seconds: None,
+                    ..Default::default()
                 }),
             );
             assert!(read(&engine, &json!({})).unwrap()["chat"]["modes"]
@@ -2689,6 +3821,37 @@ mod tests {
             set_option(&engine, "keep_history", &json!(true)).unwrap();
             assert!(engine.config().window.chat.save_history);
             assert_eq!(options(&engine)[1]["rows"].as_array().unwrap().len(), 6);
+        });
+    }
+
+    #[test]
+    fn toggling_bigger_emotes_refreshes_chat_lines() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|config| config.window.chat.save_history = true);
+            engine
+                .inject_chat(
+                    "twitch",
+                    "chatter",
+                    "",
+                    "",
+                    "Kappa Kappa",
+                    &json!({"emotes": [["Kappa", "https://example.test/kappa"]]}),
+                )
+                .unwrap();
+            let before = read(&engine, &json!({})).unwrap();
+            let chat = &before["chat"];
+            assert_eq!(chat["lines"].as_array().unwrap().last().unwrap()["emoteOnly"], true);
+            set_option(&engine, "chat_bigger_emotes", &json!(false)).unwrap();
+            let after = read(
+                &engine,
+                &json!({"look": chat["look"], "seq": chat["seq"],
+                "gen": chat["gen"], "have": chat["lines"].as_array().unwrap().len()}),
+            )
+            .unwrap();
+            assert_eq!(after["chat"]["reset"], true);
+            assert!(after["chat"]["lines"].as_array().unwrap().last().unwrap()["emoteOnly"].is_null());
         });
     }
 
@@ -3023,6 +4186,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: false,
                     slow_seconds: Some(5),
+                    ..Default::default()
                 }),
             );
             engine.set_chat_modes(
@@ -3030,6 +4194,7 @@ mod tests {
                 Some(crate::engine::ChatModes {
                     emote_only: true,
                     slow_seconds: Some(3),
+                    ..Default::default()
                 }),
             );
             let now_ms = crate::fmt::now_ms();
@@ -3121,5 +4286,312 @@ mod tests {
                 .collect();
             assert_eq!(rebuilt, text);
         }
+    }
+
+    #[test]
+    fn super_sticker_line_model_includes_large_picture() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let mut args = crate::model::Obj::new();
+            args.insert("user".into(), "StickerFan".into());
+            args.insert("userId".into(), "UCsticker123".into());
+            args.insert("amount".into(), "$5.00".into());
+            args.insert(
+                "stickerImageUrl".into(),
+                "https://lh3.googleusercontent.com/sticker=s144-rwa".into(),
+            );
+            engine.fire(
+                crate::youtube::T_YT_SUPER_STICKER,
+                "YouTubeSuperSticker",
+                "YouTube",
+                "youtube",
+                &args,
+                |_| true,
+            );
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let lines = page["chat"]["lines"].as_array().unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(
+                lines[0]["picture"],
+                "https://lh3.googleusercontent.com/sticker=s144-rwa"
+            );
+            assert_eq!(lines[0]["huge"], true);
+            assert_eq!(lines[0]["icon"], "sticker");
+        });
+    }
+
+    #[test]
+    fn shared_chat_line_model_shows_source_marker_and_restricts_unsafe_moderation() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            crate::roles::set("twitch", crate::roles::Role::Broadcaster, "1000");
+            // Local moderator speaking from a partner channel with empty source badges:
+            // must NOT fall back to local moderator badge, and must disable delete/pin.
+            engine
+                .inject_chat(
+                    "twitch",
+                    "GuestMod",
+                    "5555",
+                    "moderator",
+                    "hello from partner",
+                    &json!({
+                        "badges": [],
+                        "args": {
+                            "sourceBroadcasterId": "2000",
+                            "sourceBroadcasterUsername": "partner_chan",
+                            "sourceBroadcasterDisplayName": "PartnerChan",
+                            "sourceMessageId": "src-msg-1"
+                        }
+                    }),
+                )
+                .unwrap();
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let line = &page["chat"]["lines"][0];
+            assert_eq!(line["sourceChannel"]["id"], "2000");
+            assert_eq!(line["sourceChannel"]["name"], "PartnerChan");
+            assert_eq!(line["sourceChannel"]["login"], "partner_chan");
+            assert!(
+                line["sourceChannel"]["tip"].as_str().unwrap().contains("PartnerChan"),
+                "{line}"
+            );
+            assert!(
+                line.get("badges").is_none(),
+                "empty source badges must not fall back to local role badges: {line}"
+            );
+            let acts: Vec<&str> = line["acts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(!acts.contains(&"delete"), "cannot delete partner message: {acts:?}");
+            assert!(!acts.contains(&"pin"), "cannot pin partner message: {acts:?}");
+            assert!(acts.contains(&"copy") && acts.contains(&"timeout") && acts.contains(&"ban"));
+
+            let seq = line["seq"].as_u64().unwrap();
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "delete"})).is_err());
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "pin", "secs": 60})).is_err());
+            assert!(request_sync(&engine, json!({"op": "act", "seq": seq, "act": "timeout", "secs": 60})).is_ok());
+
+            // Browser overlays must never receive local filesystem paths in sourceChannel.avatar.
+            let (_, _, raw_lines) = engine.chat_sync(u64::MAX, 0);
+            let mut raw = raw_lines[0].clone();
+            let cache_dir = std::env::temp_dir().join("streamerz-test-overlay-avatar");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let fake_avatar = cache_dir.join("partner.png");
+            let _ = std::fs::write(&fake_avatar, b"png");
+            let picture_url = "https://example.test/partner-avatar.png";
+            crate::core::images::cache_for_test(picture_url, fake_avatar);
+            engine.chatter_cache_for_test("twitch", "2000", vec![("Picture".into(), picture_url.into())]);
+            raw.msg_id = "shared-overlay-check".into();
+            let ui_line = line_model(
+                &engine,
+                &raw,
+                false,
+                false,
+                &Show {
+                    time: true,
+                    badges: true,
+                    bigger_emotes: false,
+                },
+            );
+            assert!(
+                ui_line["sourceChannel"]["avatar"].is_string(),
+                "native UI line keeps cached disk avatar: {ui_line}"
+            );
+            let overlay = overlay_line(&engine, &raw, "");
+            assert!(
+                overlay["sourceChannel"].get("avatar").is_none(),
+                "overlay line must strip local disk path from sourceChannel.avatar: {overlay}"
+            );
+            assert_eq!(overlay["sourceChannel"]["name"], "PartnerChan");
+            crate::roles::clear("twitch");
+        });
+    }
+
+    #[test]
+    fn chat_modes_strip_reports_all_modes_and_moderator_controls() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine.simulate_chat_connection("twitch", Some(true));
+            engine.set_chat_modes(
+                "twitch",
+                Some(crate::engine::ChatModes {
+                    emote_only: true,
+                    slow_seconds: Some(10),
+                    follower_minutes: Some(60),
+                    subscriber_only: true,
+                    unique_chat: true,
+                    delay_seconds: Some(4),
+                    shield_mode: true,
+                }),
+            );
+            // Viewer cannot moderate modes.
+            crate::roles::set("twitch", crate::roles::Role::Viewer, "20");
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let tw = page["chat"]["platforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "twitch")
+                .unwrap();
+            assert_eq!(tw["canModerateModes"], false);
+            let items = tw["modeItems"].as_array().unwrap();
+            let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+            assert_eq!(
+                ids,
+                ["shield", "emote", "slow", "follower", "subscriber", "unique", "delay"]
+            );
+            assert!(items[3]["label"].as_str().unwrap().contains("1h"), "{items:?}");
+            assert!(items[6]["label"].as_str().unwrap().contains("4s"), "{items:?}");
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "emote", "enabled": false})
+            )
+            .is_err());
+
+            // Moderator can toggle every mode and duration, and invalid durations are rejected.
+            crate::roles::set("twitch", crate::roles::Role::Moderator, "20");
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let tw = page["chat"]["platforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "twitch")
+                .unwrap();
+            assert_eq!(tw["canModerateModes"], true);
+            assert_eq!(tw["modeState"]["shield"], true);
+            assert_eq!(tw["modeState"]["follower"], 60);
+            assert_eq!(tw["modeState"]["delay"], 4);
+
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "delay", "enabled": true, "value": 5})
+            )
+            .is_err());
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "slow", "enabled": true, "value": 1})
+            )
+            .is_err());
+            assert!(request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "kick", "mode": "emote", "enabled": true})
+            )
+            .is_err());
+
+            request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "shield", "enabled": false}),
+            )
+            .unwrap();
+            assert!(!engine.chat_modes()[0].unwrap().shield_mode);
+
+            request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "follower", "enabled": true, "value": 0}),
+            )
+            .unwrap();
+            assert_eq!(engine.chat_modes()[0].unwrap().follower_minutes, Some(0));
+            let page = read(&engine, &json!({"peek": true})).unwrap();
+            let tw = page["chat"]["platforms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "twitch")
+                .unwrap();
+            let follower = tw["modeItems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "follower")
+                .unwrap();
+            assert_eq!(follower["label"], tr("chat.follower_only"));
+
+            request_sync(
+                &engine,
+                json!({"op": "mode", "platform": "twitch", "mode": "delay", "enabled": false}),
+            )
+            .unwrap();
+            assert_eq!(engine.chat_modes()[0].unwrap().delay_seconds, None);
+            crate::roles::clear("twitch");
+        });
+    }
+
+    #[test]
+    fn build_parts_folds_modifiers_overlays_and_cheermotes() {
+        let base = "https://cdn.example/base/2x.webp";
+        let zw = "https://cdn.example/zw-petpet/2x.webp";
+        let zw2 = "https://cdn.example/zw-hat/2x.webp";
+        let mod_x = "https://cdn.example/ffz-x/1";
+        let mod_w = "https://cdn.example/ffz-w/1";
+        let mod_spin = "https://cdn.example/ffz-spin/1";
+        let cheer = "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif";
+        crate::emotes::note_kind(zw, crate::emotes::ZERO_WIDTH);
+        crate::emotes::note_kind(zw2, crate::emotes::ZERO_WIDTH);
+        crate::emotes::note_kind(mod_x, crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 1));
+        crate::emotes::note_kind(mod_w, crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 3));
+        crate::emotes::note_kind(mod_spin, crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 7));
+        let lookup = |word: &str| match word {
+            "Kappa" => Some(base.to_string()),
+            "PETPET" => Some(zw.to_string()),
+            "SantaHat" => Some(zw2.to_string()),
+            "ffzX" => Some(mod_x.to_string()),
+            "ffzW" => Some(mod_w.to_string()),
+            "ffzSpin" => Some(mod_spin.to_string()),
+            "Cheer100" => Some(cheer.to_string()),
+            _ => None,
+        };
+
+        // Modifiers and zero-width overlays fold into the preceding emote, keeping raw text for Copy.
+        let parts = build_parts("Kappa ffzX ffzW PETPET SantaHat", &lookup, None);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["e"], "Kappa");
+        assert_eq!(parts[0]["raw"], "Kappa ffzX ffzW PETPET SantaHat");
+        assert_eq!(parts[0]["mods"], json!(["flipX", "wide"]));
+        assert_eq!(
+            parts[0]["over"],
+            json!([{"e": "PETPET", "u": zw}, {"e": "SantaHat", "u": zw2}])
+        );
+        assert!(emote_only(&parts));
+
+        // Composer preview (`fold = false`) keeps 1:1 text/emote spans for inline tokens and usage counting.
+        let flat_parts = build_parts_with("Kappa ffzX PETPET", &lookup, None, false);
+        let joined: String = flat_parts
+            .iter()
+            .map(|p| p["t"].as_str().or_else(|| p["e"].as_str()).unwrap_or_default())
+            .collect();
+        assert_eq!(joined, "Kappa ffzX PETPET");
+        assert_eq!(flat_parts.iter().filter(|p| p["e"].is_string()).count(), 3);
+
+        // Moving hidden FFZ modifiers are consumed without adding a placeholder picture, keeping raw text.
+        let spin = build_parts("Kappa ffzSpin", &lookup, None);
+        assert_eq!(spin.len(), 1);
+        assert_eq!(spin[0]["e"], "Kappa");
+        assert_eq!(spin[0]["raw"], "Kappa ffzSpin");
+        assert!(spin[0]["mods"].is_null());
+
+        // A modifier with no emote before it stays plain text.
+        let orphan_mod = build_parts("ffzX hello ffzW", &lookup, None);
+        assert_eq!(orphan_mod, vec![json!({"t": "ffzX hello ffzW"})]);
+
+        // A zero-width emote with no emote before it renders as a normal emote.
+        let solo_zw = build_parts("PETPET", &lookup, None);
+        assert_eq!(solo_zw.len(), 1);
+        assert_eq!(solo_zw[0]["e"], "PETPET");
+        assert!(solo_zw[0]["over"].is_null());
+
+        // A cheermote carries its bits count and colour, does not accept modifiers, and is not emote-only.
+        let cheered = build_parts("Cheer100 ffzX hype", &lookup, None);
+        assert_eq!(cheered[0]["e"], "Cheer100");
+        assert_eq!(cheered[0]["bits"], 100);
+        assert_eq!(cheered[0]["color"], "#9c3ee8");
+        assert_eq!(cheered[1]["t"], " ffzX hype");
+        assert!(!emote_only(&build_parts("Cheer100", &lookup, None)));
     }
 }

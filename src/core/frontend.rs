@@ -483,10 +483,11 @@ impl Frontend {
         let mut ready = json!({
             "event": "core.ready",
             "protocol": 1,
-            "navigation": crate::core::navigation::snapshot(),
+            "navigation": crate::core::navigation::snapshot(engine.config().workspace),
             "title": crate::version(),
             "appearance": crate::host::appearance(&engine.config()),
-            "translations": crate::i18n::snapshot(),
+            // The window reads the texts from the same program file: only the language goes.
+            "locale": crate::i18n::active(),
             "window": &engine.config().window,
             "logDir": crate::crash::folder(),
             "version": crate::brand::VERSION,
@@ -503,6 +504,8 @@ impl Frontend {
         let pid = self.child.id();
         let mut crash_info = None;
         let mut opened = false;
+        // The navigation goes again only when the workspace changes.
+        let mut workspace = engine.config().workspace;
         let result = async {
             send_frame(&mut self.input, &ready, "sending UI handshake").await?;
             let mut pending = std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<String>>::new();
@@ -552,6 +555,11 @@ impl Frontend {
                             let mut notification = json!({"event":"core.changed", "topics":names});
                             if topics & 17 != 0 { notification["appearance"] = crate::host::appearance(&engine.config()); }
                             if topics & 1 != 0 { notification["debugLog"] = json!(crate::debug_log()); }
+                            let now = engine.config().workspace;
+                            if topics & 1 != 0 && now != workspace {
+                                workspace = now;
+                                notification["navigation"] = crate::core::navigation::snapshot(now);
+                            }
                             send_frame(&mut self.input, &notification, "sending UI update").await?;
                         }
                     }

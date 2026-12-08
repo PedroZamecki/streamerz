@@ -16,6 +16,14 @@ You don't need to code. A language is one file, and you can do it from GitHub's 
 
 Streamerz finds the file by itself when it is built: there is no code to touch.
 
+## Translate a guide
+
+The guides in `docs/` are published on [streamerz.app/guides](https://streamerz.app/guides/), in the reader's
+language when there is a translation. Copy the guide next to itself with the language added to its name,
+like `docs/AUTOMATION.md` to `docs/AUTOMATION.pt-BR.md`, and translate the text. Keep the headings' order,
+the links and the code as they are. The site uses it from the next release on; a guide with no translation
+shows the English one.
+
 ## Fix a word
 
 Open the file of your language, change the text, open a pull request. Add yourself to the table if you are

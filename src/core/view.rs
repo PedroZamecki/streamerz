@@ -80,11 +80,14 @@ fn note_page(domain: &str) -> bool {
     }
     // The Chat and Stream pages show viewer counts: the platforms are asked for them while one is open.
     crate::host::set_viewers_visible(matches!(domain, "chat" | "stream"));
+    crate::host::set_chat_visible(domain == "chat");
     thread_local! {
-        static SHOWN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        static SHOWN: std::cell::RefCell<(u64, String)> = const { std::cell::RefCell::new((0, String::new())) };
     }
-    // Opening the Stream page reads the platforms again (re-reads while it stays open don't).
-    let opened = SHOWN.with_borrow_mut(|shown| std::mem::replace(shown, domain.to_owned()) != domain);
+    // Opening the Stream page reads the platforms again (re-reads while it stays open don't). A new
+    // window opens its first page again, though the last one closed on it.
+    let now = (crate::host::windows_closed(), domain.to_owned());
+    let opened = SHOWN.with_borrow_mut(|shown| std::mem::replace(shown, now.clone()) != now);
     if opened && domain == "stream" {
         super::stream::opened();
     }
@@ -106,11 +109,24 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
     let domain = request["domain"].as_str().unwrap_or_default();
     // An assistant's read (`peek`, from MCP) only looks: the window's tab, the viewer polling and what a
     // page starts when it opens stay as the window left them.
-    if request["peek"] == true {
-        return read_model(engine, domain, request);
+    // The window's look ahead (`ahead`) builds the same page but starts nothing yet.
+    if request["peek"] != true && request["ahead"] != true {
+        open_page(engine, domain);
     }
-    if note_page(domain) && domain == "rewards" {
-        super::rewards::opened(engine);
+    read_model(engine, domain, request)
+}
+
+/// What opening a page starts: viewer counts, a reload of the platforms' rewards or stream, the sound
+/// watcher and the tab the next window opens on. After a look ahead (a press that may not become a
+/// click) the window sends this once the page is chosen.
+pub fn open_page(engine: &Rc<Engine>, domain: &str) {
+    if note_page(domain) {
+        match domain {
+            "rewards" => super::rewards::opened(engine),
+            "stream" => super::stream::refresh_if_due(engine),
+            "chat" => engine.twitch_check_pin(),
+            _ => {}
+        }
     }
     super::sounds::opened(domain);
     // Remembered for the next window, quietly: a "config" change here would make this page read again.
@@ -122,7 +138,6 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
             }
         });
     }
-    read_model(engine, domain, request)
 }
 
 /// The model a request asks for, with no page-open effects.
@@ -166,9 +181,19 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     if super::pages::supports(domain) {
         return super::pages::read_with(engine, domain, &request["view"]);
     }
+    if super::moderation::supports(domain) {
+        return if request["view"].is_object() {
+            super::moderation::read_tab(engine, &request["view"])
+        } else {
+            super::moderation::read(engine)
+        };
+    }
     if super::accounts::supports(domain) {
         // A peek (an assistant's read) starts no profile lookup and writes no file.
         return super::accounts::read_with(engine, domain, request["peek"] == true);
+    }
+    if super::stream::supports(domain) {
+        return super::stream::read(engine, request["ahead"] != true);
     }
     read(engine, domain)
 }
@@ -184,7 +209,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         return super::polls::read(engine);
     }
     if super::stream::supports(domain) {
-        return super::stream::read(engine);
+        return super::stream::read(engine, true);
     }
     if super::chat::supports(domain) {
         return super::chat::read(engine, &serde_json::json!({}));
@@ -579,5 +604,43 @@ mod tests {
             assert_eq!(engine.config().window.tab, "Community");
             assert!(!crate::host::viewers_visible());
         });
+    }
+
+    // A press on a page in the navigation reads it ahead; once read ahead, Chat looked opened (its
+    // viewer polling went on, the next window's tab moved) before the click, and the page on screen was
+    // read again for nothing.
+    #[test]
+    fn a_page_read_ahead_opens_only_when_chosen() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let _ = read_request(&engine, &json!({"domain": "community"})).unwrap();
+            let model = read_request(&engine, &json!({"domain": "chat", "ahead": true})).unwrap();
+            assert_eq!(model["domain"], "chat");
+            assert_eq!(engine.config().window.tab, "Community");
+            assert!(!crate::host::viewers_visible());
+
+            open_page(&engine, "chat");
+            assert_eq!(engine.config().window.tab, "Chat");
+            assert!(crate::host::viewers_visible());
+        });
+    }
+
+    // Closing the window on Chat and opening it again on Chat once skipped what opening Chat starts (the
+    // Twitch pin check, which had stopped with the window), so a pin taken down meanwhile stayed shown.
+    #[test]
+    fn a_new_window_opens_its_first_page_again_and_only_the_chat_counts_as_the_chat() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        note_page("chat");
+        assert!(!note_page("chat"), "a re-read of the page shown isn't an opening");
+        assert!(crate::host::chat_visible());
+        crate::host::detach();
+        assert!(!crate::host::chat_visible() && !crate::host::viewers_visible());
+        assert!(note_page("chat"), "the next window's first page opens again");
+        assert!(note_page("stream"));
+        assert!(
+            crate::host::viewers_visible() && !crate::host::chat_visible(),
+            "Stream shows no pins"
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! TikTok Live, read natively (see webcast.rs): chat, gifts, likes, follows, shares, subscriptions
 //! and joins fire the TikTok triggers and chat commands. The browser extension handles account access.
+//! A live is read up to three ways at once (see feeds.rs), each message once.
 
 use crate::commands::Chat;
 use crate::engine::chatlog::{local_hhmm, normalize_line_emotes, Line};
@@ -19,7 +20,11 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+mod browser_feed;
+pub mod feeds;
 pub mod gifts;
+
+use feeds::Feed;
 
 // TikTok Trigger IDs
 pub const T_TIKTOK_CHAT_MESSAGE: u32 = 41001;
@@ -97,6 +102,36 @@ pub struct TikTokConfig {
     pub manual_connect: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub bridge_token: String,
+    /// The title for the next live, set while offline: TikTok makes each live a new room, so
+    /// Streamerz sets it through the browser extension when the live starts.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub next_title: String,
+    /// Don't read the live through the browser extension too (it does when it is connected).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub extension_feed_off: bool,
+    /// Read the live through a hidden Chromium too (off: it costs a browser while live).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub browser_feed: bool,
+    /// The wait between two messages sent to TikTok, in milliseconds (none: `SEND_GAP_MS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_gap_ms: Option<u64>,
+}
+
+/// The wait between two messages sent to TikTok unless Accounts says otherwise: replies that come
+/// faster are hidden or refused by TikTok's spam defense.
+pub const SEND_GAP_MS: u64 = 2000;
+/// The shortest and longest waits that can be set.
+pub const SEND_GAP_RANGE: std::ops::RangeInclusive<u64> = 500..=60_000;
+
+impl TikTokConfig {
+    /// The wait between two messages sent to TikTok.
+    pub fn send_gap(&self) -> Duration {
+        Duration::from_millis(
+            self.send_gap_ms
+                .unwrap_or(SEND_GAP_MS)
+                .clamp(*SEND_GAP_RANGE.start(), *SEND_GAP_RANGE.end()),
+        )
+    }
 }
 
 /// Old logins are read only to preserve the chosen channel, never their credentials.
@@ -106,6 +141,10 @@ struct StoredTikTokConfig {
     channel: String,
     manual_connect: bool,
     bridge_token: String,
+    next_title: String,
+    extension_feed_off: bool,
+    browser_feed: bool,
+    send_gap_ms: Option<u64>,
     broadcaster: Option<LegacyAccount>,
 }
 #[derive(Deserialize, Default)]
@@ -126,6 +165,10 @@ impl From<StoredTikTokConfig> for TikTokConfig {
             channel,
             manual_connect: old.manual_connect,
             bridge_token: old.bridge_token,
+            next_title: old.next_title,
+            extension_feed_off: old.extension_feed_off,
+            browser_feed: old.browser_feed,
+            send_gap_ms: old.send_gap_ms,
         }
     }
 }
@@ -177,12 +220,36 @@ pub enum TikTokCmd {
     RefreshGifts,
 }
 
+/// Where one way of reading the live is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeedState {
+    #[default]
+    Off,
+    Connecting,
+    Up,
+    /// It failed and is tried again soon.
+    Retrying,
+}
+
+impl FeedState {
+    pub fn id(self) -> &'static str {
+        match self {
+            FeedState::Off => "off",
+            FeedState::Connecting => "connecting",
+            FeedState::Up => "up",
+            FeedState::Retrying => "retrying",
+        }
+    }
+}
+
 /// What the reader shares with the handle (read from the UI's queries).
 #[derive(Clone, Default)]
 pub struct Shared {
     connected: Arc<AtomicBool>,
     status: Arc<Mutex<TikTokStatus>>,
     room_id: Arc<Mutex<Option<String>>>,
+    /// Each way of reading the live (`feeds::ALL` order).
+    feeds: Arc<Mutex<[FeedState; 3]>>,
 }
 
 impl AsRef<AtomicBool> for Shared {
@@ -207,6 +274,12 @@ pub type TikTokHandle = Handle<TikTokCmd, Shared>;
 impl TikTokHandle {
     pub fn room_id(&self) -> Option<String> {
         self.state.room_id.lock().ok().and_then(|r| r.clone())
+    }
+
+    /// Each way of reading the live and where it is.
+    pub fn feeds(&self) -> [(Feed, FeedState); 3] {
+        let states = self.state.feeds.lock().map(|s| *s).unwrap_or_default();
+        feeds::ALL.map(|feed| (feed, states[feed as usize]))
     }
 
     pub fn is_standby(&self) -> bool {
@@ -430,7 +503,303 @@ async fn refresh_command(
     }
 }
 
-/// One connection to the channel's live, until it drops or the stream ends.
+/// How long each way waits before it is tried again, by how many times in a row it failed.
+const WAY_RETRY: [u64; 5] = [2, 5, 15, 30, 60];
+/// A way that sent nothing for this long is reconnected (TikTok sends the viewer count every few
+/// seconds, so a working one never goes quiet).
+const WAY_QUIET: Duration = Duration::from_secs(60);
+/// Lagging again within this long, the extension's frame starts over, then the extension itself.
+const STRIKES_WITHIN: Duration = Duration::from_secs(600);
+
+struct Way {
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    task: tokio::task::JoinHandle<()>,
+    up_at: Option<tokio::time::Instant>,
+    last_rx: tokio::time::Instant,
+    /// When this way joined, in unix seconds: comments older than this are the room's recent ones.
+    joined_sec: u64,
+    generation: u64,
+}
+
+/// The ways one live is read, each its own connection.
+struct Ways {
+    engine: Rc<Engine>,
+    room: u64,
+    url: String,
+    cookie: String,
+    ttwid: String,
+    queue: feeds::Queue,
+    generation: u64,
+    open: [Option<Way>; 3],
+    fails: [u32; 3],
+    retry_at: [Option<tokio::time::Instant>; 3],
+    /// The extension's recent laggings (it is restarted harder each time).
+    strikes: Vec<tokio::time::Instant>,
+    shared: Shared,
+}
+
+impl Ways {
+    fn wanted(&self, feed: Feed) -> bool {
+        let c = self.engine.config();
+        match feed {
+            Feed::Native => true,
+            Feed::Extension => !c.tiktok.extension_feed_off && self.engine.tiktok_bridge.relays(),
+            Feed::Browser => c.tiktok.browser_feed,
+        }
+    }
+
+    fn open(&mut self, feed: Feed) {
+        self.close(feed);
+        let (out, rx) = mpsc::unbounded_channel();
+        self.generation += 1;
+        let tx = self.queue.way(feed, self.generation);
+        let (engine, url, cookie, ttwid) = (
+            self.engine.clone(),
+            self.url.clone(),
+            self.cookie.clone(),
+            self.ttwid.clone(),
+        );
+        let task = tokio::task::spawn_local(async move {
+            let why = match feed {
+                Feed::Native => native_way(url, cookie, &tx, rx).await,
+                Feed::Extension => extension_way(engine, url, &tx, rx).await,
+                Feed::Browser => browser_feed::run(url, ttwid, &tx, rx).await,
+            };
+            tx.down(why).await;
+        });
+        self.open[feed as usize] = Some(Way {
+            out,
+            task,
+            up_at: None,
+            last_rx: tokio::time::Instant::now(),
+            joined_sec: 0,
+            generation: self.generation,
+        });
+        self.retry_at[feed as usize] = None;
+        self.show();
+    }
+
+    /// Ends a way without a Down (the caller knows).
+    fn close(&mut self, feed: Feed) {
+        if let Some(way) = self.open[feed as usize].take() {
+            way.task.abort();
+            if feed == Feed::Extension {
+                self.engine.tiktok_bridge.relay_close();
+            }
+            self.show();
+        }
+    }
+
+    /// A way ended by itself: tried again later, sooner if it had been working a while.
+    fn ended(&mut self, feed: Feed, now: tokio::time::Instant) {
+        if let Some(way) = self.open[feed as usize].take() {
+            if way.up_at.is_some_and(|at| now.duration_since(at) > WAY_QUIET) {
+                self.fails[feed as usize] = 0;
+            }
+        }
+        let fails = &mut self.fails[feed as usize];
+        let wait = WAY_RETRY[(*fails as usize).min(WAY_RETRY.len() - 1)];
+        *fails += 1;
+        self.retry_at[feed as usize] = Some(now + Duration::from_secs(wait));
+        self.show();
+    }
+
+    fn up(&mut self, feed: Feed, now: tokio::time::Instant) {
+        if let Some(way) = self.open[feed as usize].as_mut() {
+            way.up_at = Some(now);
+            way.last_rx = now;
+            way.joined_sec = crate::fmt::now_secs();
+        }
+        self.send(feed, crate::webcast::heartbeat(self.room));
+        self.send(feed, crate::webcast::enter_room(self.room));
+        self.show();
+    }
+
+    fn send(&self, feed: Feed, bytes: Vec<u8>) {
+        match (feed, &self.open[feed as usize]) {
+            (Feed::Extension, Some(way)) if way.up_at.is_some() => self.engine.tiktok_bridge.relay_send(&bytes),
+            (_, Some(way)) if way.up_at.is_some() => {
+                let _ = way.out.send(bytes);
+            }
+            _ => {}
+        }
+    }
+
+    fn any_open(&self) -> bool {
+        self.open.iter().any(Option::is_some)
+    }
+
+    /// Opens what is wanted and due, closes what is no longer wanted.
+    fn tend(&mut self, now: tokio::time::Instant) {
+        for feed in feeds::ALL {
+            let wanted = self.wanted(feed);
+            let open = self.open[feed as usize].is_some();
+            if open && !wanted && feed != Feed::Native {
+                self.close(feed);
+            } else if !open && wanted && self.retry_at[feed as usize].is_none_or(|at| at <= now) {
+                self.open(feed);
+            }
+        }
+    }
+
+    /// A way that missed what the others got: reconnected; the extension harder each time.
+    fn restart(&mut self, feed: Feed, now: tokio::time::Instant) {
+        if feed == Feed::Extension {
+            self.close(feed);
+            self.strike(now);
+            return;
+        }
+        self.open(feed);
+    }
+
+    /// The extension's way failed again (it fell behind, or its socket didn't open): first its socket
+    /// is opened again, then its TikTok frame starts over, then its whole connection.
+    fn strike(&mut self, now: tokio::time::Instant) {
+        self.strikes.retain(|at| now.duration_since(*at) < STRIKES_WITHIN);
+        self.strikes.push(now);
+        match self.strikes.len() {
+            1 => {}
+            2 => {
+                crate::warn("TikTok: starting the browser extension's TikTok frame over".into());
+                self.engine.tiktok_bridge.relay_reset();
+            }
+            _ => {
+                crate::warn("TikTok: restarting the browser extension's connection".into());
+                self.engine.tiktok_bridge.restart();
+                self.strikes.clear();
+            }
+        }
+        // The extension needs a moment for a new frame or connection.
+        let at = &mut self.retry_at[Feed::Extension as usize];
+        *at = Some((*at).unwrap_or(now).max(now + Duration::from_secs(5)));
+        self.show();
+    }
+
+    /// What the connections window and Accounts show about each way.
+    fn show(&self) {
+        let states = feeds::ALL.map(|feed| match &self.open[feed as usize] {
+            Some(way) if way.up_at.is_some() => FeedState::Up,
+            Some(_) => FeedState::Connecting,
+            None if self.retry_at[feed as usize].is_some() => FeedState::Retrying,
+            None => FeedState::Off,
+        });
+        if let Ok(mut s) = self.shared.feeds.lock() {
+            *s = states;
+        }
+        crate::host::changed();
+    }
+}
+
+impl Drop for Ways {
+    fn drop(&mut self) {
+        for feed in feeds::ALL {
+            if let Some(way) = self.open[feed as usize].take() {
+                way.task.abort();
+                if feed == Feed::Extension {
+                    self.engine.tiktok_bridge.relay_close();
+                }
+            }
+        }
+        if let Ok(mut s) = self.shared.feeds.lock() {
+            *s = [FeedState::Off; 3];
+        }
+        crate::host::changed();
+    }
+}
+
+/// Streamerz's own WebSocket to the live.
+async fn native_way(url: String, cookie: String, tx: &feeds::Tx, mut out: mpsc::UnboundedReceiver<Vec<u8>>) -> String {
+    let mut req = match url.into_client_request() {
+        Ok(req) => req,
+        Err(e) => return e.to_string(),
+    };
+    for (k, v) in [
+        ("User-Agent", crate::webcast::UA),
+        ("Referer", "https://www.tiktok.com/"),
+        ("Origin", "https://www.tiktok.com"),
+        ("Cookie", &cookie),
+    ] {
+        if let Ok(v) = v.parse() {
+            req.headers_mut().insert(k, v);
+        }
+    }
+    let ws = match tokio::time::timeout(Duration::from_secs(20), crate::http::ws_connect(req)).await {
+        Err(_) => return "timed out joining".into(),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
+            let why = r
+                .headers()
+                .get("Handshake-Msg")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("refused");
+            return format!("couldn't join ({why})");
+        }
+        Ok(Err(e)) => return format!("couldn't join ({e})"),
+        Ok(Ok((ws, _))) => ws,
+    };
+    let (mut w, mut r) = ws.split();
+    if let Err(why) = tx.up().await {
+        return why;
+    }
+    loop {
+        tokio::select! {
+            bytes = out.recv() => {
+                let Some(bytes) = bytes else { return "closed".into() };
+                match tokio::time::timeout(Duration::from_secs(15), w.send(Message::Binary(bytes.into()))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return format!("connection lost ({e})"),
+                    Err(_) => return "sending timed out".into(),
+                }
+            }
+            m = r.next() => match m {
+                Some(Ok(Message::Binary(d))) => {
+                    if let Err(why) = tx.frame(d.to_vec()) {
+                        return why;
+                    }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return format!("connection lost ({e})"),
+                None => return "TikTok closed the connection".into(),
+            }
+        }
+    }
+}
+
+/// The live's WebSocket opened in the browser extension's TikTok frame.
+async fn extension_way(
+    engine: Rc<Engine>,
+    url: String,
+    tx: &feeds::Tx,
+    mut out: mpsc::UnboundedReceiver<Vec<u8>>,
+) -> String {
+    let mut relayed = match engine.tiktok_bridge.relay_open(&url).await {
+        Ok(rx) => rx,
+        Err(e) => return e,
+    };
+    if let Err(why) = tx.up().await {
+        return why;
+    }
+    loop {
+        tokio::select! {
+            // Sending goes straight to the bridge (`Ways::send`); this only ends with the way.
+            bytes = out.recv() => if bytes.is_none() { return "closed".into() },
+            m = relayed.recv() => match m {
+                Some(crate::tiktok_bridge::Relayed::Frame(d)) => {
+                    if let Err(why) = tx.frame(d) {
+                        engine.tiktok_bridge.relay_close();
+                        return why;
+                    }
+                }
+                Some(crate::tiktok_bridge::Relayed::Closed(why)) => return why,
+                None => return "the extension's connection closed".into(),
+            }
+        }
+    }
+}
+
+/// The gift catalog read once a live is joined (given up with the live).
+type GiftRead<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + 'a>>;
+
+/// The channel's live, read every way there is, until the stream ends or no way can read it.
 async fn live(
     engine: &Rc<Engine>,
     _cfg: &watch::Sender<Config>,
@@ -474,48 +843,153 @@ async fn live(
         }
         cookie
     };
-    let mut req = crate::webcast::ws_url(room)
-        .into_client_request()
-        .map_err(|e| LiveEnd::Error(e.to_string(), 30))?;
-    for (k, v) in [
-        ("User-Agent", crate::webcast::UA),
-        ("Referer", "https://www.tiktok.com/"),
-        ("Origin", "https://www.tiktok.com"),
-        ("Cookie", &cookie),
-    ] {
-        if let Ok(v) = v.parse() {
-            req.headers_mut().insert(k, v);
+    let (queue, mut rx) = feeds::channel();
+    let mut ways = Ways {
+        engine: engine.clone(),
+        room,
+        url: crate::webcast::ws_url(room),
+        cookie,
+        ttwid,
+        queue,
+        generation: 0,
+        open: [None, None, None],
+        fails: [0; 3],
+        retry_at: [None; 3],
+        strikes: Vec::new(),
+        shared: shared.clone(),
+    };
+    let opened = tokio::time::Instant::now();
+    ways.tend(opened);
+    let mut check = feeds::Check::default();
+    let mut hb = tokio::time::interval(Duration::from_secs(10));
+    hb.tick().await;
+    let mut started = false;
+    let mut first_way: Option<Feed> = None;
+    let mut last_why = String::new();
+    let mut gift_request: Option<GiftRead<'_>> = None;
+    loop {
+        tokio::select! {
+            _ = async { gift_request.as_mut().unwrap().await }, if gift_request.is_some() => { gift_request = None; }
+            _ = hb.tick() => {
+                let now = tokio::time::Instant::now();
+                if !started && now.duration_since(opened) > Duration::from_secs(30) {
+                    let why = if last_why.is_empty() { "no answer".to_string() } else { last_why.clone() };
+                    return Err(LiveEnd::Error(format!("couldn't join @{channel}'s live ({why})"), 5));
+                }
+                for feed in feeds::ALL {
+                    ways.send(feed, crate::webcast::heartbeat(room));
+                    let quiet = ways.open[feed as usize]
+                        .as_ref()
+                        .is_some_and(|w| w.up_at.is_some() && now.duration_since(w.last_rx) >= WAY_QUIET);
+                    if quiet {
+                        crate::warn(format!("TikTok: {} got nothing for a minute, reconnecting it", feed.name()));
+                        check.down(feed);
+                        ways.restart(feed, now);
+                    }
+                }
+                for feed in check.sweep(now.into_std()) {
+                    crate::warn(format!(
+                        "TikTok: {} missed messages the other ways got, reconnecting it",
+                        feed.name()
+                    ));
+                    check.down(feed);
+                    ways.restart(feed, now);
+                }
+                ways.tend(now);
+                if started && !check.any_up() && !ways.any_open() {
+                    return Err(LiveEnd::Error(format!("lost @{channel}'s live ({last_why})"), 2));
+                }
+            }
+            event = rx.recv() => {
+                let Some(feeds::Update { feed, generation, event }) = event else {
+                    return Err(LiveEnd::Error("TikTok closed the connection".into(), 2));
+                };
+                let Some(way) = ways.open[feed as usize].as_mut().filter(|w| w.generation == generation) else {
+                    continue;
+                };
+                let now = tokio::time::Instant::now();
+                match event {
+                    feeds::Event::Up => {
+                        check.up(feed, now.into_std());
+                        ways.up(feed, now);
+                        if !started {
+                            started = true;
+                            first_way = Some(feed);
+                            joined(engine, channel, room, shared);
+                            gift_request = Some(Box::pin(gifts::refresh(engine)));
+                        } else {
+                            crate::say(format!("TikTok: reading @{channel}'s live through {} too", feed.name()));
+                        }
+                    }
+                    feeds::Event::Down(why) => {
+                        let was_up = check.is_up(feed);
+                        check.down(feed);
+                        ways.ended(feed, now);
+                        if feed == Feed::Extension && !was_up && engine.tiktok_bridge.relays() {
+                            ways.strike(now);
+                        }
+                        if was_up {
+                            crate::warn(format!("TikTok: {} lost @{channel}'s live ({why})", feed.name()));
+                        }
+                        last_why = why;
+                        if !check.any_up() && !ways.any_open() {
+                            let wait = if started { 2 } else { 5 };
+                            let what = if started { "lost" } else { "couldn't join" };
+                            return Err(LiveEnd::Error(format!("{what} @{channel}'s live ({last_why})"), wait));
+                        }
+                    }
+                    feeds::Event::Frame(data, _bytes, _frame) => {
+                        way.last_rx = now;
+                        let (way_joined, way_up) = (way.joined_sec, way.up_at.unwrap_or(now));
+                        let lead = feeds::ALL.into_iter().find(|f| check.is_up(*f));
+                        let frame = crate::webcast::read_frame(&data, |id| {
+                            check.saw(feed, id, now.into_std()) && (id != 0 || lead == Some(feed))
+                        });
+                        if let Some(ack) = frame.ack {
+                            ways.send(feed, ack);
+                        }
+                        // A way's first seconds bring the room's recent comments: the first way's are
+                        // shown, not run, and a later way's are old news (only then: a clock off by
+                        // a few seconds would otherwise drop real ones).
+                        let joining = now.duration_since(way_up) < Duration::from_secs(4);
+                        let welcome = joining && first_way == Some(feed);
+                        let mut prejoin_batch = Vec::new();
+                        for (name, data) in frame.events {
+                            if name == "streamEnd" {
+                                crate::say(format!("TikTok: @{channel}'s live stream ended"));
+                                if !engine.chat_stream_ended("tiktok") {
+                                    crate::notify::send(crate::notify::Kind::Streams, "Streamerz", &crate::i18n::trf("chat.state_ended_title", &[("platform", "TikTok")]));
+                                }
+                                engine.chat_stream("tiktok", false);
+                                let mut args = stream_info(false);
+                                args.insert("channel".into(), channel.into());
+                                engine.fire(T_TIKTOK_STREAM_OFFLINE, "TikTokStreamOffline", "TikTok", "tiktok", &args, |_| true);
+                                engine.emit("TikTok", "StreamOffline", || json!(args));
+                                return Err(LiveEnd::Standby { never_live: false });
+                            }
+                            if joining && name == "chat" && is_prejoin_comment(&data, way_joined) {
+                                if welcome {
+                                    if let Some(line) = tiktok_chat_line(channel, &data) {
+                                        prejoin_batch.push(line);
+                                    }
+                                }
+                                continue;
+                            }
+                            handle_tiktok_event(engine, channel, name, &data);
+                        }
+                        if !prejoin_batch.is_empty() {
+                            engine.chat_welcome("tiktok", prejoin_batch);
+                        }
+                    }
+                }
+            }
         }
     }
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(20), crate::http::ws_connect(req))
-        .await
-        .map_err(|_| LiveEnd::Error(format!("timed out joining @{channel}'s live"), 5))?
-        .map_err(|e| {
-            let why = match &e {
-                tokio_tungstenite::tungstenite::Error::Http(r) => r
-                    .headers()
-                    .get("Handshake-Msg")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("refused")
-                    .to_string(),
-                e => e.to_string(),
-            };
-            LiveEnd::Error(format!("couldn't join @{channel}'s live ({why})"), 5)
-        })?;
-    let (mut w, mut r) = ws.split();
-    let send = |m: Vec<u8>| Message::Binary(m.into());
-    tokio::time::timeout(Duration::from_secs(15), w.send(send(crate::webcast::heartbeat(room))))
-        .await
-        .map_err(|_| LiveEnd::Error("timed out sending heartbeat".into(), 5))?
-        .map_err(|e| LiveEnd::Error(e.to_string(), 5))?;
-    tokio::time::timeout(Duration::from_secs(15), w.send(send(crate::webcast::enter_room(room))))
-        .await
-        .map_err(|_| LiveEnd::Error("timed out entering room".into(), 5))?
-        .map_err(|e| LiveEnd::Error(e.to_string(), 5))?;
+}
 
-    let joined_sec = crate::fmt::now_secs();
+/// The first way joined the live: it is connected, and a room not seen before is a new live.
+fn joined(engine: &Rc<Engine>, channel: &str, room: u64, shared: &Shared) {
     engine.chat_welcome("tiktok", Vec::new());
-
     shared.set(TikTokStatus::Connected(format!("live @{channel}")));
     crate::say(format!("TikTok: connected to @{channel}'s live (room {room})"));
     engine.settle_role("tiktok");
@@ -546,77 +1020,12 @@ async fn live(
         );
         engine.emit("TikTok", "StreamOnline", || json!(args));
         engine.reset_first_words(Some("tiktok"));
+        crate::core::stream::tiktok_live_started(engine);
     }
     engine.fire(T_TIKTOK_CONNECTED, "TikTokConnected", "TikTok", "tiktok", &args, |_| {
         true
     });
     engine.emit("TikTok", "Connected", || json!(args));
-
-    let mut hb = tokio::time::interval(Duration::from_secs(10));
-    hb.tick().await;
-    let mut prejoin_window_open = true;
-    let gift_request = gifts::refresh(engine);
-    tokio::pin!(gift_request);
-    let mut gifts_done = false;
-    let joined_inst = std::time::Instant::now();
-    let mut last_rx = tokio::time::Instant::now();
-    loop {
-        tokio::select! {
-            _ = &mut gift_request, if !gifts_done => { gifts_done = true; }
-            _ = hb.tick() => {
-                if last_rx.elapsed() >= Duration::from_secs(60) {
-                    return Err(LiveEnd::Error("no data for 60s".into(), 2));
-                }
-                match tokio::time::timeout(Duration::from_secs(15), w.send(send(crate::webcast::heartbeat(room)))).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(LiveEnd::Error(format!("connection lost ({e})"), 2)),
-                    Err(_) => return Err(LiveEnd::Error("heartbeat timed out".into(), 2)),
-                }
-            }
-            m = r.next() => match m {
-                Some(Ok(Message::Binary(d))) => {
-                    last_rx = tokio::time::Instant::now();
-                    let (events, ack) = crate::webcast::read(&d);
-                    if let Some(a) = ack {
-                        let _ = tokio::time::timeout(Duration::from_secs(10), w.send(send(a))).await;
-                    }
-                    if prejoin_window_open && joined_inst.elapsed() > Duration::from_secs(4) {
-                        prejoin_window_open = false;
-                    }
-                    let mut prejoin_batch = Vec::new();
-                    for (name, data) in events {
-                        if name == "streamEnd" {
-                            crate::say(format!("TikTok: @{channel}'s live stream ended"));
-                            if !engine.chat_stream_ended("tiktok") {
-                                crate::notify::send(crate::notify::Kind::Streams, "Streamerz", &crate::i18n::trf("chat.state_ended_title", &[("platform", "TikTok")]));
-                            }
-                            engine.chat_stream("tiktok", false);
-                            let mut args = stream_info(false);
-                            args.insert("channel".into(), channel.into());
-                            engine.fire(T_TIKTOK_STREAM_OFFLINE, "TikTokStreamOffline", "TikTok", "tiktok", &args, |_| true);
-                            engine.emit("TikTok", "StreamOffline", || json!(args));
-                            return Err(LiveEnd::Standby { never_live: false });
-                        }
-                        if prejoin_window_open && name == "chat" && is_prejoin_comment(&data, joined_sec) {
-                            if let Some(line) = tiktok_chat_line(channel, &data) {
-                                prejoin_batch.push(line);
-                            }
-                            continue;
-                        }
-                        handle_tiktok_event(engine, channel, name, &data);
-                    }
-                    if !prejoin_batch.is_empty() {
-                        engine.chat_welcome("tiktok", prejoin_batch);
-                    }
-                }
-                Some(Ok(_)) => {
-                    last_rx = tokio::time::Instant::now();
-                }
-                Some(Err(e)) => return Err(LiveEnd::Error(format!("connection lost ({e})"), 2)),
-                None => return Err(LiveEnd::Error("TikTok closed the connection".into(), 2)),
-            }
-        }
-    }
 }
 
 /// Reuse the browser's existing device cookie instead of downloading an anonymous page each lookup.

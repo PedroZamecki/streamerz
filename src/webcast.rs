@@ -186,10 +186,24 @@ pub fn enter_room(room: u64) -> Vec<u8> {
 const MAX_DECOMPRESSED: usize = 16 << 20;
 
 /// One binary frame from TikTok: its events, and the ack to send back when it asks for one.
+#[cfg(test)]
 pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
+    let f = read_frame(data, |_| true);
+    (f.events, f.ack)
+}
+
+#[derive(Default)]
+pub struct Frame {
+    pub events: Vec<(&'static str, Value)>,
+    pub ack: Option<Vec<u8>>,
+}
+
+/// Report every message's ID (zero if absent), even for ignored methods. Construct the event
+/// only if the caller accepts that ID. The frame's ACK is independent of which IDs it accepts.
+pub fn read_frame(data: &[u8], mut accept: impl FnMut(u64) -> bool) -> Frame {
     let f = Msg(data);
-    if f.str(7) != "msg" {
-        return (Vec::new(), None);
+    if f.bytes(7) != b"msg" {
+        return Frame::default();
     }
     let raw = f.bytes(8);
     let mut unzipped = Vec::new();
@@ -201,7 +215,7 @@ pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
             .is_err()
             || unzipped.len() > MAX_DECOMPRESSED
         {
-            return (Vec::new(), None);
+            return Frame::default();
         }
         &unzipped[..]
     } else {
@@ -209,13 +223,19 @@ pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
     };
     let mut need_ack = false;
     let mut internal_ext: &[u8] = &[];
-    let mut events = Vec::new();
+    let mut out = Frame::default();
     for (k, v) in Msg(payload).fields() {
         match (k, v) {
             (1, V::B(m)) => {
                 let m = Msg(m);
-                if let Some(ev) = event(&m.str(1), m.msg(2)) {
-                    events.push(ev);
+                // Every message's common part (field 1) has its ID in field 2.
+                let body = m.msg(2);
+                if !accept(body.msg(1).int(2)) {
+                    continue;
+                }
+                let method = std::str::from_utf8(m.bytes(1)).unwrap_or_default();
+                if let Some(decoded) = event(method, body) {
+                    out.events.push(decoded);
                 }
             }
             (5, V::B(ext)) if internal_ext.is_empty() => internal_ext = ext,
@@ -223,8 +243,8 @@ pub fn read(data: &[u8]) -> (Vec<(&'static str, Value)>, Option<Vec<u8>>) {
             _ => {}
         }
     }
-    let ack = (need_ack && !internal_ext.is_empty()).then(|| frame(f.int(2), "ack", internal_ext));
-    (events, ack)
+    out.ack = (need_ack && !internal_ext.is_empty()).then(|| frame(f.int(2), "ack", internal_ext));
+    out
 }
 
 fn with(mut a: Value, b: Value) -> Value {
@@ -300,6 +320,7 @@ fn user(u: Msg, common: Msg) -> Value {
     json!({
         "userId": u.int(1).to_string(),
         "uniqueId": u.str(38),
+        "secUid": u.str(46),
         "nickname": u.str(3),
         "profilePictureUrl": pic,
         "badgeUrls": user_badge_urls(u),
@@ -750,6 +771,7 @@ pub(crate) async fn room_from_response(channel: &str, v: &Value, known_account: 
         *facts = RoomFacts {
             title: live["title"].as_str().unwrap_or_default().trim().to_owned(),
             since: live["startTime"].as_i64().filter(|at| *at > 0),
+            owner: v["data"]["user"]["id"].as_str().unwrap_or_default().to_owned(),
         }
     });
     Ok(room)
@@ -761,6 +783,8 @@ pub struct RoomFacts {
     pub title: String,
     /// When it started (Unix seconds).
     pub since: Option<i64>,
+    /// The channel's user id (who owns the room), which TikTok's moderation lookups name.
+    pub owner: String,
 }
 
 thread_local! {
@@ -772,9 +796,51 @@ pub fn room_facts() -> RoomFacts {
     ROOM.with_borrow(Clone::clone)
 }
 
+/// What the room lookup says, for tests.
+#[cfg(test)]
+pub fn set_room_facts(facts: RoomFacts) {
+    ROOM.with_borrow_mut(|room| *room = facts);
+}
+
 /// A title set from here: what the live is called now.
 pub fn room_titled(title: &str) {
     ROOM.with_borrow_mut(|facts| facts.title = title.to_owned());
+}
+
+/// How long the last live's title stands before the room lookup is made again.
+const LAST_LIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+thread_local! {
+    static LAST_LIVE: std::cell::RefCell<Option<(String, std::time::Instant, Option<RoomFacts>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The ended live's title and start in a room lookup's answer: TikTok keeps them after the live.
+fn last_room(v: &Value) -> Option<RoomFacts> {
+    let live = &v["data"]["liveRoom"];
+    let title = live["title"].as_str().unwrap_or_default().trim();
+    (v["statusCode"].as_i64() == Some(0) && !title.is_empty()).then(|| RoomFacts {
+        title: title.to_owned(),
+        since: live["startTime"].as_i64().filter(|at| *at > 0),
+        owner: v["data"]["user"]["id"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+/// The channel's last live (title and start), from the room lookup the chat makes, with no login.
+/// Asked at most every 10 minutes per channel.
+pub async fn last_live(channel: &str) -> Option<RoomFacts> {
+    let fresh = LAST_LIVE.with_borrow(|last| {
+        last.as_ref()
+            .filter(|(who, at, _)| who.eq_ignore_ascii_case(channel) && at.elapsed() < LAST_LIVE_EVERY)
+            .map(|(_, _, facts)| facts.clone())
+    });
+    if let Some(facts) = fresh {
+        return facts;
+    }
+    let ttwid = ttwid().await.ok()?;
+    let facts = last_room(&fetch_user_room_raw(channel, &ttwid).await.ok()?);
+    LAST_LIVE.with_borrow_mut(|last| *last = Some((channel.to_owned(), std::time::Instant::now(), facts.clone())));
+    facts
 }
 
 pub fn ws_url(room: u64) -> String {
@@ -794,6 +860,63 @@ pub fn ws_url(room: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_and_unknown_messages_still_report_their_ids_and_get_an_ack() {
+        use crate::tiktok::feeds::{Check, Feed};
+        let now = std::time::Instant::now();
+        let mut check = Check::default();
+        let message = |kind: &str, id: u64, body: &[u8]| {
+            let mut common = Vec::new();
+            put_int(&mut common, 2, id);
+            let mut payload = Vec::new();
+            put_bytes(&mut payload, 1, &common);
+            payload.extend_from_slice(body);
+            let mut m = Vec::new();
+            put_bytes(&mut m, 1, kind.as_bytes());
+            put_bytes(&mut m, 2, &payload);
+            m
+        };
+        let mut chat = Vec::new();
+        put_bytes(&mut chat, 3, b"hi");
+        let mut r = Vec::new();
+        put_bytes(&mut r, 1, &message("WebcastChatMessage", 11, &chat));
+        put_bytes(&mut r, 1, &message("WebcastLinkMicLayoutStateMessage", 12, b""));
+        put_bytes(&mut r, 1, &message("WebcastChatMessage", 11, &chat));
+        put_bytes(&mut r, 1, &message("WebcastChatMessage", 0, &chat));
+        put_bytes(&mut r, 5, b"ext");
+        put_int(&mut r, 9, 1);
+        let bytes = frame(7, "msg", &r);
+        let first = read_frame(&bytes, |id| check.saw(Feed::Native, id, now));
+        assert_eq!(first.events.len(), 2, "only the new and ID-less chats reach the lead");
+        assert_eq!(first.events[0].1["comment"], "hi");
+        let mut ids = Vec::new();
+        let second = read_frame(&bytes, |id| {
+            ids.push(id);
+            check.saw(Feed::Extension, id, now) && id != 0
+        });
+        assert_eq!(ids, [11, 12, 11, 0]);
+        assert!(second.events.is_empty());
+        assert_eq!(second.ack, first.ack);
+        assert_eq!(Msg(second.ack.as_deref().unwrap()).int(2), 7);
+    }
+
+    #[test]
+    fn an_ended_room_still_says_its_title_and_start() {
+        let ended = json!({"statusCode": 0, "data": {"user": {"roomId": "7715890290220944149", "status": 4},
+            "liveRoom": {"title": " VOLTEI ", "status": 4, "startTime": 1796495754}}});
+        assert_eq!(
+            last_room(&ended),
+            Some(RoomFacts {
+                title: "VOLTEI".into(),
+                since: Some(1796495754),
+                owner: String::new(),
+            })
+        );
+        let untitled = json!({"statusCode": 0, "data": {"liveRoom": {"title": "", "startTime": 0}}});
+        assert_eq!(last_room(&untitled), None);
+        assert_eq!(last_room(&json!({"statusCode": 19881007})), None);
+    }
 
     #[test]
     fn deletion_ids_accept_packed_and_unpacked_large_integers() {

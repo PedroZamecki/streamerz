@@ -87,6 +87,16 @@ predictions, title) runs only on the test account, by hand, from a checklist in 
 Hidden RSS and idle CPU before and after, in the PR. Fakes and scenarios are never part of a normal start:
 they cost nothing when the app runs.
 
+`dev/torture.py BINARY` (a release build with `--features dev-ui`) runs everything at once in cycles of load and a quiet minute: chat on the four
+platforms with emotes and a growing community, 200 commands, timers, queues, events, clients that subscribe
+(two never read), connect and leave, DoAction over WebSocket and HTTP, and the window switching pages and
+closing. It samples memory and CPU of the program and the window every second and writes `summary.json`:
+memory left after each quiet minute should stay level, and a slope is a leak. `--regulars` keeps the same
+4000 viewers (500 for each of the 8 chatters: what still grows is a leak, not the community), `--hidden` leaves the window closed,
+`--server-only` gives only what Streamer.bot can take too, `--streamerbot` gives that load to the real
+one for comparison, and `--no-stall` makes every subscriber read. The quiet minute still runs five timers
+a second: the window should stay near 0% CPU then on any page but Globals.
+
 ## Version 1.5.0 local verification
 
 Linux, 2026-11-04: formatting and clippy passed, with 420 unit and scenario tests passed and 10 ignored.
@@ -926,3 +936,44 @@ Linux builds against staging, the Secret Service locked/missing paths on a real 
 | `dev/ui-smoke.py` (`en_US` and `pt_BR`, `DISPLAY=:99`) | Passed in both; hidden backend 10,844 KiB RSS, 0.00% idle CPU. |
 | Idle open window, release build, before and after | X11 renderer 62.9 to 0.0 wakeups/s and 0.9% to 0.0% CPU; Wayland renderer 4.1 to 0.0 wakeups/s and 60 to 47 threads. |
 | Real desktop | Omarchy (Hyprland) with its current theme: the window took its palette. Live switches are covered by `dev/theme-check.py`. KDE untested on a real Plasma desktop. |
+
+## Version 1.12.0 local verification (2026-12-07)
+
+| Check | Result |
+| --- | --- |
+| `git diff --check`, `cargo fmt --check` (root and `voice/`) | Passed. |
+| `cargo clippy --profile ci-test --all-targets --locked -- -D warnings` and `voice/` clippy | Passed, zero warnings. |
+| `cargo test --profile ci-test --locked` | 1,395 passed, 0 failed, 14 ignored. |
+| `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked` | 184 passed, 0 failed. |
+| `cargo test --manifest-path voice/Cargo.toml --locked` | 5 passed, 0 failed. |
+| `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin` | Passed. |
+| `cargo audit` (root `Cargo.lock`, after updating `serde_json` to 1.0.157) | Passed, 0 vulnerabilities (10 upstream unmaintained/yanked warnings). |
+| `node --test dev/tiktok-extension.test.mjs dev/moderation-extension.test.mjs dev/stream-check.test.mjs dev/overlays-client.test.mjs dev/overlays-examples.test.mjs` and `node dev/test-subathon-overlay.cjs` | 92 passed and subathon overlay passed. |
+| `python3 -P -m unittest discover -s dev -p 'test_*.py'` and `python3 -P dev/locale.py check` | 61 passed; locale check passed (`pt_BR`: 47 of 3,087 unchanged streaming terms/proper nouns, 0 missing source keys). |
+| `actionlint`, `python3 -P dev/package-extensions.py`, `python3 -P dev/scan_secrets.py` (staged) and full `HEAD` history secret scan | Passed (`HEAD` history: 0 findings; `--history` across `--all` local refs flags only unmerged local `refactor/p3*` branches in `src/agents.rs`). |
+| `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py target/fast/Streamerz` (`en_US` and `pt_BR`) | Passed in both; hidden dev-ui backend RSS 9,340 KiB, idle CPU 0.00%. Chat emote modifiers, overlays, cheermotes and top-aligned names verified on `DISPLAY=:99` at 560x700 and 1200x800. |
+| `python3 -P dev/theme-check.py` (X11 and Wayland) | Passed on both; idle renderer 0.0 wakeups/s and 0.00% CPU. |
+| `cargo build --release --locked` and `LC_ALL=C target/release/Streamerz --scenario tests/scenarios` | 192 of 192 scenarios passed (running under `LC_NUMERIC=pt_BR.UTF-8` localized `0.3` to `0,3` in the Play Sound scenario). |
+| `sh dev/appimage.sh dev`, `dev/packages.sh dev`, and package content checks | Built `Streamerz-linux-x86_64`, `.AppImage` + `.zsync`, `.deb`, `.rpm`, `.pkg.tar.zst` and `streamerz-flatpak-repo.tar`. Verified AppImage, `.zsync`, standalone `cmp`, `.pkg.tar.zst` (`tar --zstd`), `flatpak repo`, and `.deb`/`.rpm` entries via `ar`/`tar` and `bsdtar`. |
+| Hidden release binary memory and CPU (isolated config, disconnected, 10 s after 8 s settle) | RSS 6,568 KiB, PSS 1,997 KiB, idle CPU 0.20% (2 ticks). |
+
+Not run / unavailable locally: native `dpkg-deb` and `rpm` commands (not installed on Arch Linux; archive contents were verified with `ar`/`tar` and `bsdtar` instead), hidden RSS and idle CPU with live Twitch and OBS connected, live signed-in Twitch and YouTube moderator sessions, Windows runtime execution and Windows smoke, GPG/Ed25519/Authenticode release signing, extension store publishing, and GitHub Actions PR-to-main artifact reuse.
+
+### Final 1.12.0 verification (2026-12-08)
+
+Ran `LC_ALL=C python3 -P dev/check.py --release --windows` on the final code. The shared check's only
+failure was the history scan across all local refs. It found 22 home-path references in unrelated
+local history. The same scan passed with zero findings in a checkout containing the release branch
+and its full ancestry. The staged scan and commitlint also passed.
+
+| Check | Result |
+| --- | --- |
+| Formatting, Clippy and Rust tests | Passed. Backend 1,427 passed and 14 ignored, frontend 186 passed, voice 5 passed. |
+| Scripts, locales, security audit and workflows | 97 Node tests, subathon overlay and 61 Python tests passed. Locale check and `actionlint` 1.7.7 passed. `cargo audit` found zero vulnerabilities and 10 allowed warnings. |
+| Windows cross-check | `cargo xwin check --locked --target x86_64-pc-windows-msvc --target-dir target/xwin` passed. |
+| Desktop smoke | Built the `fast` profile with `dev-ui`. `dev/ui-smoke.py` passed on `DISPLAY=:99` in English and passed Portuguese layout checks at 540 and 1100 px. The hidden development backend used 8,856 KiB RSS and 0.00% idle CPU. |
+| Linux release and extensions | The shared check and the `STREAMERZ_VERSION=v1.12.0` build each passed all 192 scenarios. Built the AppImage, standalone, Debian, RPM, Arch and Flatpak repository outputs and ran `dev/check-packages.sh` with Ubuntu's `dpkg-deb` and `rpm` in a container. Linux Streamerz-Voice and all three extension zips built. |
+| Hidden production binaries | Published 1.11.0 used 6,356 KiB RSS, 2,322 KiB PSS and 0.00% idle CPU. The `STREAMERZ_VERSION=v1.12.0` build used 5,296 KiB RSS, 1,061 KiB PSS and 0.10% idle CPU. Both ran on `DISPLAY=:99` with isolated settings and no live connections, sampled over 10 seconds after an 8-second settle. |
+
+Native Windows runtime, live moderation sessions, hidden performance with Twitch and OBS connected,
+release signing, store publishing and GitHub Actions artifact reuse were outside this local run.

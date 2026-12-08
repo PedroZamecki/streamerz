@@ -259,6 +259,8 @@ pub fn duplicate_action(src: &Action, new_name: &str) -> Action {
     let mut dup = src.clone();
     dup.id = uuid();
     dup.name = new_name.to_string();
+    // A copy is the user's own: it never stands for a template's action in an update.
+    dup.rest.retain(|k, _| !k.starts_with("streamerz"));
 
     for t in &mut dup.triggers {
         t.insert("id".into(), Value::from(uuid()));

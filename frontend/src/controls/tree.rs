@@ -661,6 +661,7 @@ impl TreePane {
 
 impl Render for TreePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_page = super::tip::on_page(window, cx);
         let weak = cx.entity().downgrade();
         // A selection made with the keyboard.
         let current = self.state.read(cx).selected_item().map(|item| item.id.to_string());
@@ -725,11 +726,7 @@ impl Render for TreePane {
                             .gap(px(SPACE_SM))
                             .w_full()
                             // What the row is, on hover (an action: what starts it and what it runs, or full label).
-                            .when_some(tip, |line, tip| {
-                                line.tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                                })
-                            })
+                            .when_some(tip, |line, tip| line.tooltip(super::tip::tip(tip, on_page)))
                             .text_size(px(FONT_BODY))
                             .line_height(px(LINE_BODY))
                             .pl(px(entry.depth() as f32 * SPACE_LG))

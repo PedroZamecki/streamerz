@@ -258,6 +258,7 @@ impl Engine {
         }
         self.log_chat(chat);
         self.spoke(chat);
+        crate::core::moderation_rules::check(self, chat);
         // Keep a snapshot of matching commands only. Ordinary messages must not clone every
         // command and all of its fields; release the config borrow before any command can edit it.
         let cmds: Vec<Obj> = {
@@ -493,9 +494,24 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                // A test can say which words are emotes and where their pictures are: "emotes": [[name, url]].
+                // A test can say which words are emotes and where their pictures are: "emotes": [[name, url, kind?]].
                 for pair in extra.get("emotes").and_then(Value::as_array).into_iter().flatten() {
                     if let (Some(name), Some(url)) = (pair[0].as_str(), pair[1].as_str()) {
+                        if let Some(kind) = pair[2].as_str() {
+                            let bits = match kind {
+                                "zeroWidth" => crate::emotes::ZERO_WIDTH,
+                                "flipX" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 1),
+                                "flipY" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 2),
+                                "wide" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 3),
+                                "grey" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 9),
+                                "sepia" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 10),
+                                "hyperRed" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 12),
+                                "cursed" => crate::emotes::MODIFIER | crate::emotes::FFZ_HIDDEN | (1 << 14),
+                                "cheer" => crate::emotes::CHEER,
+                                _ => 0,
+                            };
+                            crate::emotes::note_kind(url, bits);
+                        }
                         emotes.push((name.to_owned(), url.to_owned()));
                     }
                 }
@@ -4837,16 +4853,11 @@ impl Engine {
             }
             // TikTok Sub-actions
             // 43001: Send Message to Live Chat
-            // Sent as the browser's account (useBot and fallback don't apply).
+            // Sent as the browser's account (useBot and fallback don't apply), in line with the chat's
+            // other TikTok messages; what goes wrong is said in the chat.
             43001 => {
                 let text = self.expand(ctx, s(o, "text"));
-                if let Err(err) = crate::tiktok_bridge::validate_message(&text) {
-                    crate::error(format!("TikTok: {err}"));
-                } else if !self.dev_out("tiktok", &text, false) {
-                    if let Err(err) = crate::tiktok_bridge::send_message(self, &text).await {
-                        crate::error(format!("TikTok: {err}"));
-                    }
-                }
+                self.send_chat_list(&["tiktok"], &text, false, false, None);
             }
 
             // 43002: Get Top Gifters, 43003: Get Stream Info (this live's, as read)

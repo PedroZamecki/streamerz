@@ -704,12 +704,22 @@ pub fn default_user_color(login_or_name: &str) -> &'static str {
 
 /// Streamer.bot's `badges` (Name, Version, ImageUrl) and `badgeCount`, from a message's badges.
 pub fn set_badges(args: &mut Obj, badges: &[Value]) {
+    set_badges_with(args, badges, false);
+}
+
+fn set_badges_with(args: &mut Obj, badges: &[Value], global_only: bool) {
     let list: Vec<Value> = badges
         .iter()
         .map(|b| {
             let (set, v) = (b["set_id"].as_str().unwrap_or(""), b["id"].as_str().unwrap_or(""));
             let key = format!("{set}/{v}");
-            let url = SEEN.with_borrow(|s| s.badges.get(&key).cloned().unwrap_or_default());
+            let url = if global_only {
+                global_badge_url(&key)
+                    .or_else(|| global_badge_url(&format!("{set}/0")))
+                    .unwrap_or_default()
+            } else {
+                badge_url(&key).unwrap_or_default()
+            };
             json!({"name": set, "version": v.parse::<i64>().unwrap_or(0), "key": key, "imageUrl": url})
         })
         .collect();
@@ -1071,6 +1081,7 @@ impl Runner {
             t.abort();
         }
         self.session_id = None;
+        clear_channel_badges();
         self.engine.chat_polls_clear("twitch");
         self.engine.chat_unpinned("twitch", "");
         crate::host::polls_changed();
@@ -1762,21 +1773,19 @@ async fn run_eventsub_loop(
                     };
                     let welcome = async {
                         let mut hist = hist_fut.await;
-                        SEEN.with_borrow(|s| {
-                            for l in &mut hist {
-                                for (k, u) in &mut l.badges {
-                                    if u.is_empty() {
-                                        if let Some(found) = s.badges.get(k) {
-                                            *u = found.clone();
-                                        }
+                        for l in &mut hist {
+                            for (k, u) in &mut l.badges {
+                                if u.is_empty() {
+                                    if let Some(found) = badge_url(k) {
+                                        *u = found;
                                     }
                                 }
                             }
-                        });
+                        }
                         e.chat_welcome("twitch", hist);
                     };
                     tokio::join!(subs, seed(&e), welcome);
-                    e.refresh_chat_badges("twitch", |k| SEEN.with_borrow(|s| s.badges.get(k).cloned()));
+                    e.refresh_chat_badges("twitch", badge_url);
                     e.twitch_check_pin();
                 });
                 // A channel change closes this session: its setup must not go on (nor its history land
@@ -2547,7 +2556,7 @@ pub fn parse_irc_recent_message(raw: &str, broadcaster_id: &str) -> Option<crate
             _ => {}
         }
         let key = format!("{set}/{ver}");
-        let url = SEEN.with_borrow(|s| s.badges.get(&key).cloned().unwrap_or_default());
+        let url = badge_url(&key).unwrap_or_default();
         badges.push((key, url));
     }
 
@@ -2571,6 +2580,18 @@ pub fn parse_irc_recent_message(raw: &str, broadcaster_id: &str) -> Option<crate
             let url = format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0");
             if !emotes.iter().any(|(n, _): &(String, String)| n == &name) {
                 emotes.push((name, url));
+            }
+        }
+    }
+    let mut remaining_bits = m.tag("bits").parse::<u64>().unwrap_or(0);
+    if remaining_bits > 0 {
+        for word in text.split(' ') {
+            if let Some((_, bits, url)) = crate::emotes::match_cheermote(word).filter(|(_, b, _)| *b <= remaining_bits)
+            {
+                remaining_bits -= bits;
+                if !emotes.iter().any(|(n, _): &(String, String)| n == word) {
+                    emotes.push((word.to_string(), url));
+                }
             }
         }
     }
@@ -2665,12 +2686,26 @@ pub(crate) fn handle_notification(
             let text = event.pointer("/message/text").and_then(Value::as_str).unwrap_or("");
             let msg_id = event.pointer("/message_id").and_then(Value::as_str).unwrap_or("");
             let color = event.pointer("/color").and_then(Value::as_str).unwrap_or("");
-            let badges = event
+            let local_broadcaster_id = if !broadcaster.user_id.is_empty() {
+                broadcaster.user_id.as_str()
+            } else {
+                es(event, "/broadcaster_user_id")
+            };
+            let source_id = event
+                .pointer("/source_broadcaster_user_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && *id != local_broadcaster_id);
+            let is_shared = source_id.is_some();
+            let local_badges = event
                 .pointer("/badges")
                 .and_then(Value::as_array)
                 .map(|a| a.as_slice())
                 .unwrap_or(&[]);
-            let (role, sub) = parse_badges(badges, chatter_id == broadcaster.user_id);
+            let source_badges = is_shared
+                .then(|| event.pointer("/source_badges").and_then(Value::as_array))
+                .flatten()
+                .map(|a| a.as_slice());
+            let (role, sub) = parse_badges(local_badges, chatter_id == broadcaster.user_id);
             let cheer_bits = event.pointer("/cheer/bits").and_then(Value::as_u64).unwrap_or(0);
 
             let reply_info = reply_of(event);
@@ -2678,7 +2713,15 @@ pub(crate) fn handle_notification(
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             populate_user_vars(&mut args, chatter_id, chatter_login, chatter_name, role, sub);
-            set_badges(&mut args, badges);
+            set_badges_with(&mut args, source_badges.unwrap_or(local_badges), is_shared);
+            if is_shared {
+                args.insert("fromSharedChat".into(), true.into());
+                event_by(&mut args, event, "source_broadcaster", "sourceBroadcaster");
+                let source_msg_id = es(event, "/source_message_id");
+                if !source_msg_id.is_empty() {
+                    args.insert("sourceMessageId".into(), source_msg_id.into());
+                }
+            }
             populate_chat_vars(
                 &mut args,
                 &ChatContext {
@@ -2804,13 +2847,24 @@ pub(crate) fn handle_notification(
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter(|f| f["type"] == "emote")
-                    .filter_map(|f| {
-                        let url = format!(
-                            "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/2.0",
-                            f.pointer("/emote/id")?.as_str()?
-                        );
-                        Some((f["text"].as_str()?.to_string(), url))
+                    .filter_map(|f| match f["type"].as_str() {
+                        Some("emote") => {
+                            let url = format!(
+                                "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/2.0",
+                                f.pointer("/emote/id")?.as_str()?
+                            );
+                            Some((f["text"].as_str()?.to_string(), url))
+                        }
+                        Some("cheermote") => {
+                            let prefix = f.pointer("/cheermote/prefix")?.as_str()?;
+                            let bits = f
+                                .pointer("/cheermote/bits")
+                                .and_then(Value::as_u64)
+                                .or_else(|| f.pointer("/cheermote/tier").and_then(Value::as_u64))
+                                .unwrap_or(1);
+                            Some((f["text"].as_str()?.to_string(), crate::emotes::cheermote(prefix, bits)))
+                        }
+                        _ => None,
                     })
                     .collect(),
                 args: args.clone(),
@@ -3059,6 +3113,9 @@ pub(crate) fn handle_notification(
                     );
                 }
                 "raid" => {
+                    engine
+                        .moderator_bridge
+                        .remember_raid_channel(es(d, "/user_id"), es(d, "/user_name"));
                     populate_user_vars(
                         &mut args,
                         es(d, "/user_id"),
@@ -3751,6 +3808,7 @@ pub(crate) fn handle_notification(
             engine.emit("Twitch", "VipRemoved", || json!(args));
         }
         "channel.shield_mode.begin" => {
+            engine.set_twitch_shield_mode(true);
             crate::core::moderation::shield_event(engine, event, true);
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
@@ -3765,6 +3823,7 @@ pub(crate) fn handle_notification(
             engine.emit("Twitch", "ShieldModeBegin", || json!(args));
         }
         "channel.shield_mode.end" => {
+            engine.set_twitch_shield_mode(false);
             crate::core::moderation::shield_event(engine, event, false);
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
@@ -3854,7 +3913,10 @@ pub(crate) fn handle_notification(
             engine.emit("Twitch", "ChatCleared", || json!(args));
         }
         "channel.chat_settings.update" => {
-            engine.set_chat_modes("twitch", twitch_chat_modes(event));
+            if let Some(modes) = twitch_chat_modes(event) {
+                let has_delay = event["non_moderator_chat_delay"].as_bool().is_some();
+                engine.update_twitch_chat_settings(modes, has_delay);
+            }
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             let f = |k: &str| event[k].as_bool().unwrap_or(false);
@@ -4179,6 +4241,9 @@ pub(crate) fn handle_notification(
                     "SharedChatUserUntimedOut",
                 ),
                 "shared_chat_delete" => {
+                    if let Some(id) = d["message_id"].as_str().filter(|id| !id.is_empty()) {
+                        engine.chat_remove("twitch", id, "");
+                    }
                     args.insert("targetMessageId".into(), d["message_id"].clone());
                     args.insert("message".into(), d["message_body"].clone());
                     (
@@ -4730,8 +4795,12 @@ struct Seen {
     pyramids: HashMap<String, (u64, u64)>,
     raid: Option<Obj>,
     pending: HashMap<String, Bomb>,
-    /// Badge pictures by "set/version" (the channel's over Twitch's global ones).
-    badges: HashMap<String, String>,
+    /// Twitch global badge pictures by "set/version".
+    global_badges: HashMap<String, String>,
+    /// Channel-specific badge pictures by "set/version" (takes precedence over `global_badges` locally).
+    channel_badges: HashMap<String, String>,
+    /// Broadcaster ID whose custom badges currently populate `channel_badges`.
+    channel_badges_for: String,
     /// Their names ("Moderator", "1-Year Subscriber"), by "set/version".
     badge_titles: HashMap<String, String>,
 }
@@ -4840,9 +4909,29 @@ fn pyramid(user: (&str, &str, &str), text: &str) -> Option<(bool, Who, String, u
     })
 }
 
+/// Clears channel-specific Twitch badges when disconnecting or switching rooms, keeping globals.
+fn clear_channel_badges() {
+    SEEN.with_borrow_mut(|s| {
+        s.channel_badges.clear();
+        s.channel_badges_for.clear();
+    });
+}
+
+/// Resets channel-specific badges whenever switching to a different Twitch channel ID.
+fn prepare_channel_badges(channel_id: &str) {
+    SEEN.with_borrow_mut(|s| {
+        if s.channel_badges_for != channel_id {
+            s.channel_badges.clear();
+            s.channel_badges_for.clear();
+            s.channel_badges_for.push_str(channel_id);
+        }
+    });
+}
+
 /// The badge sets (global, and the channel's when `channel_id` is given) from Twitch's public web API (the
 /// one twitch.tv's own chat asks): no login needed, so a chat read anonymously has its badge pictures too.
 pub async fn load_public_badges(channel_id: &str) {
+    prepare_channel_badges(channel_id);
     if crate::memory_saver() {
         return;
     }
@@ -4851,14 +4940,15 @@ pub async fn load_public_badges(channel_id: &str) {
         ("Content-Type".to_string(), "application/json".to_string()),
     ];
     let fields = "imageURL(size: QUADRUPLE) setID title version";
-    let mut queries = vec![(format!("{{ badges {{ {fields} }} }}"), "/data/badges")];
+    let mut queries = vec![(format!("{{ badges {{ {fields} }} }}"), "/data/badges", false)];
     if !channel_id.is_empty() && channel_id.bytes().all(|b| b.is_ascii_digit()) {
         queries.push((
             format!("{{ user(id: \"{channel_id}\") {{ broadcastBadges {{ {fields} }} }} }}"),
             "/data/user/broadcastBadges",
+            true,
         ));
     }
-    for (q, at) in queries {
+    for (q, at, is_channel) in queries {
         let body = json!({ "query": q }).to_string();
         let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
             continue;
@@ -4867,6 +4957,11 @@ pub async fn load_public_badges(channel_id: &str) {
             continue;
         };
         SEEN.with_borrow_mut(|s| {
+            let map = if is_channel {
+                &mut s.channel_badges
+            } else {
+                &mut s.global_badges
+            };
             for b in v.pointer(at).and_then(Value::as_array).into_iter().flatten() {
                 let key = format!(
                     "{}/{}",
@@ -4874,7 +4969,7 @@ pub async fn load_public_badges(channel_id: &str) {
                     b["version"].as_str().unwrap_or("")
                 );
                 if let Some(url) = b["imageURL"].as_str().filter(|u| !u.is_empty()) {
-                    s.badges.insert(key.clone(), url.into());
+                    map.insert(key.clone(), url.into());
                 }
                 if let Some(t) = b["title"].as_str().filter(|t| !t.is_empty()) {
                     s.badge_titles.insert(key, t.into());
@@ -4886,7 +4981,18 @@ pub async fn load_public_badges(channel_id: &str) {
 
 /// A badge's picture by its "set/version", once the badge sets are read.
 pub fn badge_url(key: &str) -> Option<String> {
-    SEEN.with_borrow(|s| s.badges.get(key).filter(|u| !u.is_empty()).cloned())
+    SEEN.with_borrow(|s| {
+        s.channel_badges
+            .get(key)
+            .or_else(|| s.global_badges.get(key))
+            .filter(|u| !u.is_empty())
+            .cloned()
+    })
+}
+
+/// A Twitch global badge's picture by its "set/version" (used for partner channels in Shared Chat).
+pub fn global_badge_url(key: &str) -> Option<String> {
+    SEEN.with_borrow(|s| s.global_badges.get(key).filter(|u| !u.is_empty()).cloned())
 }
 
 /// A badge's name ("1-Year Subscriber") by its "set/version", once the badge sets are read.
@@ -5142,16 +5248,37 @@ fn publish_rewards() {
 }
 
 /// Remember what later events compare against (chat settings, title and game, the custom rewards).
-fn twitch_chat_modes(settings: &Value) -> Option<crate::engine::ChatModes> {
+pub fn twitch_chat_modes(settings: &Value) -> Option<crate::engine::ChatModes> {
     Some(crate::engine::ChatModes {
         emote_only: settings["emote_mode"].as_bool()?,
         slow_seconds: if settings["slow_mode"].as_bool()? {
-            settings["slow_mode_wait_time_seconds"]
-                .as_u64()
-                .or_else(|| settings["slow_mode_wait_time"].as_u64())
+            Some(
+                settings["slow_mode_wait_time_seconds"]
+                    .as_u64()
+                    .or_else(|| settings["slow_mode_wait_time"].as_u64())
+                    .unwrap_or(0),
+            )
         } else {
             None
         },
+        follower_minutes: if settings["follower_mode"].as_bool().unwrap_or(false) {
+            Some(
+                settings["follower_mode_duration_minutes"]
+                    .as_u64()
+                    .or_else(|| settings["follower_mode_duration"].as_u64())
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        },
+        subscriber_only: settings["subscriber_mode"].as_bool().unwrap_or(false),
+        unique_chat: settings["unique_chat_mode"].as_bool().unwrap_or(false),
+        delay_seconds: if settings["non_moderator_chat_delay"].as_bool().unwrap_or(false) {
+            Some(settings["non_moderator_chat_delay_duration"].as_u64().unwrap_or(0))
+        } else {
+            None
+        },
+        shield_mode: false,
     })
 }
 
@@ -5161,10 +5288,43 @@ async fn seed(engine: &Rc<Engine>) {
     let chan = channel_id(&engine.config());
     // The badge pictures first and without a login's help; Helix's below adds what it knows.
     load_public_badges(&chan).await;
-    let settings = tw.helix("GET", "chat/settings", b.clone(), None, false, false).await;
+    let moderates = crate::roles::get("twitch").0.moderates();
+    let settings = if moderates {
+        let with_mod = vec![
+            ("broadcaster_id", "{broadcaster_id}"),
+            ("moderator_id", "{moderator_id}"),
+        ];
+        match tw.helix("GET", "chat/settings", with_mod, None, false, true).await {
+            Ok(v) => Ok(v),
+            Err(_) => tw.helix("GET", "chat/settings", b.clone(), None, false, false).await,
+        }
+    } else {
+        tw.helix("GET", "chat/settings", b.clone(), None, false, false).await
+    };
     if let Ok(v) = &settings {
-        if engine.chat_modes()[0].is_none() {
-            engine.set_chat_modes("twitch", twitch_chat_modes(&v["data"][0]));
+        if let Some(modes) = twitch_chat_modes(&v["data"][0]) {
+            let has_delay = v["data"][0]["non_moderator_chat_delay"].as_bool().is_some();
+            engine.update_twitch_chat_settings(modes, has_delay);
+        }
+    }
+    if moderates {
+        if let Ok(v) = tw
+            .helix(
+                "GET",
+                "moderation/shield_mode",
+                vec![
+                    ("broadcaster_id", "{broadcaster_id}"),
+                    ("moderator_id", "{moderator_id}"),
+                ],
+                None,
+                false,
+                true,
+            )
+            .await
+        {
+            if let Some(active) = v["data"][0]["is_active"].as_bool() {
+                engine.set_twitch_shield_mode(active);
+            }
         }
     }
     let channel = tw.helix("GET", "channels", b.clone(), None, false, false).await;
@@ -5192,7 +5352,14 @@ async fn seed(engine: &Rc<Engine>) {
         )
     };
     SEEN.with_borrow_mut(|s| {
-        for sets in [global, own].into_iter().flatten() {
+        for (is_channel, sets) in [(false, global), (true, own)] {
+            let Ok(sets) = sets else { continue };
+            let map = if is_channel {
+                s.channel_badges_for.clone_from(&chan);
+                &mut s.channel_badges
+            } else {
+                &mut s.global_badges
+            };
             for set in sets["data"].as_array().into_iter().flatten() {
                 for v in set["versions"].as_array().into_iter().flatten() {
                     // 72 px: sharp once shrunk, on any screen scale.
@@ -5205,7 +5372,7 @@ async fn seed(engine: &Rc<Engine>) {
                     if let Some(t) = v["title"].as_str().filter(|t| !t.is_empty()) {
                         s.badge_titles.insert(key.clone(), t.into());
                     }
-                    s.badges.insert(key, url.into());
+                    map.insert(key, url.into());
                 }
             }
         }
@@ -5359,23 +5526,107 @@ pub(crate) mod tests {
     #[test]
     fn chat_modes_read_helix_and_eventsub_settings() {
         use super::*;
-        let initial = json!({"emote_mode": true, "slow_mode": true, "slow_mode_wait_time": 30});
-        let update = json!({"emote_mode": false, "slow_mode": true, "slow_mode_wait_time_seconds": 10});
+        let initial = json!({
+            "broadcaster_id": "713936733",
+            "emote_mode": true,
+            "follower_mode": true,
+            "follower_mode_duration": 10,
+            "moderator_id": "713936733",
+            "non_moderator_chat_delay": true,
+            "non_moderator_chat_delay_duration": 4,
+            "slow_mode": true,
+            "slow_mode_wait_time": 30,
+            "subscriber_mode": true,
+            "unique_chat_mode": true
+        });
+        let update = json!({
+            "broadcaster_user_id": "713936733",
+            "broadcaster_user_login": "streamer",
+            "broadcaster_user_name": "Streamer",
+            "emote_mode": false,
+            "follower_mode": true,
+            "follower_mode_duration_minutes": 60,
+            "slow_mode": true,
+            "slow_mode_wait_time_seconds": 10,
+            "subscriber_mode": false,
+            "unique_chat_mode": true
+        });
         assert_eq!(
             twitch_chat_modes(&initial),
             Some(crate::engine::ChatModes {
                 emote_only: true,
-                slow_seconds: Some(30)
+                slow_seconds: Some(30),
+                follower_minutes: Some(10),
+                subscriber_only: true,
+                unique_chat: true,
+                delay_seconds: Some(4),
+                shield_mode: false,
             })
         );
         assert_eq!(
             twitch_chat_modes(&update),
             Some(crate::engine::ChatModes {
                 emote_only: false,
-                slow_seconds: Some(10)
+                slow_seconds: Some(10),
+                follower_minutes: Some(60),
+                subscriber_only: false,
+                unique_chat: true,
+                delay_seconds: None,
+                shield_mode: false,
             })
         );
         assert_eq!(twitch_chat_modes(&json!({})), None);
+
+        // Shield Mode begin/end and EventSub chat_settings.update preserve each other and chat delay.
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let cfg = engine.cfg_tx();
+            let b = TwitchAccount {
+                user_id: "713936733".into(),
+                login: "streamer".into(),
+                ..Default::default()
+            };
+            engine.update_twitch_chat_settings(twitch_chat_modes(&initial).unwrap(), true);
+            handle_notification(
+                &engine,
+                &b,
+                cfg,
+                "channel.shield_mode.begin",
+                &json!({
+                    "broadcaster_user_id": "713936733",
+                    "moderator_user_id": "713936733",
+                    "started_at": "2026-12-07T18:00:00Z"
+                }),
+            );
+            assert!(engine.chat_modes()[0].unwrap().shield_mode);
+            assert_eq!(engine.chat_modes()[0].unwrap().delay_seconds, Some(4));
+
+            // EventSub chat_settings.update omits non_moderator_chat_delay and shield_mode: both stay intact.
+            handle_notification(&engine, &b, cfg, "channel.chat_settings.update", &update);
+            let m = engine.chat_modes()[0].unwrap();
+            assert!(!m.emote_only);
+            assert_eq!(m.slow_seconds, Some(10));
+            assert_eq!(m.follower_minutes, Some(60));
+            assert!(!m.subscriber_only);
+            assert!(m.unique_chat);
+            assert_eq!(m.delay_seconds, Some(4));
+            assert!(m.shield_mode);
+
+            handle_notification(
+                &engine,
+                &b,
+                cfg,
+                "channel.shield_mode.end",
+                &json!({
+                    "broadcaster_user_id": "713936733",
+                    "moderator_user_id": "713936733",
+                    "ended_at": "2026-12-07T18:05:00Z"
+                }),
+            );
+            assert!(!engine.chat_modes()[0].unwrap().shield_mode);
+            assert_eq!(engine.chat_modes()[0].unwrap().follower_minutes, Some(60));
+        });
     }
 
     #[test]
@@ -6520,5 +6771,234 @@ mod gif_message_tests {
             .iter()
             .all(|c| !c.is_empty() && c.chars().count() <= MAX_CHAT_CHARS));
         assert_eq!(chunks.join(" "), long);
+    }
+
+    #[test]
+    fn shared_chat_message_uses_source_channel_and_source_badges() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let cfg = engine.cfg_tx();
+            let broadcaster = TwitchAccount {
+                user_id: "1000".into(),
+                login: "main_streamer".into(),
+                display_name: "MainStreamer".into(),
+                token: TwitchToken::default(),
+            };
+            SEEN.with_borrow_mut(|s| {
+                s.global_badges.insert(
+                    "moderator/1".into(),
+                    "https://static-cdn.jtvnw.net/badges/v1/mod/3".into(),
+                );
+                s.global_badges.insert(
+                    "subscriber/0".into(),
+                    "https://static-cdn.jtvnw.net/badges/v1/global-sub/3".into(),
+                );
+                s.channel_badges.insert(
+                    "subscriber/12".into(),
+                    "https://static-cdn.jtvnw.net/badges/v1/local-sub-12/3".into(),
+                );
+            });
+            // Partner channel message in Shared Chat (Twitch EventSub channel.chat.message shape).
+            let partner_msg = json!({
+                "broadcaster_user_id": "1000",
+                "broadcaster_user_login": "main_streamer",
+                "broadcaster_user_name": "MainStreamer",
+                "chatter_user_id": "5555",
+                "chatter_user_login": "guest_viewer",
+                "chatter_user_name": "GuestViewer",
+                "message_id": "local-copy-id-1",
+                "message": { "text": "Hello from partner chat!", "fragments": [{ "type": "text", "text": "Hello from partner chat!" }] },
+                "color": "#1E90FF",
+                "badges": [{ "set_id": "vip", "id": "1", "info": "" }],
+                "message_type": "text",
+                "source_broadcaster_user_id": "2000",
+                "source_broadcaster_user_login": "partner_chan",
+                "source_broadcaster_user_name": "PartnerChan",
+                "source_message_id": "partner-orig-id-1",
+                "source_badges": [
+                    { "set_id": "moderator", "id": "1", "info": "" },
+                    { "set_id": "subscriber", "id": "12", "info": "12" }
+                ]
+            });
+            handle_notification(&engine, &broadcaster, cfg, "channel.chat.message", &partner_msg);
+
+            // Local message during Shared Chat (source_broadcaster_user_id == broadcaster_user_id).
+            let local_msg = json!({
+                "broadcaster_user_id": "1000",
+                "broadcaster_user_login": "main_streamer",
+                "broadcaster_user_name": "MainStreamer",
+                "chatter_user_id": "6666",
+                "chatter_user_login": "local_viewer",
+                "chatter_user_name": "LocalViewer",
+                "message_id": "local-own-id-2",
+                "message": { "text": "Hello locally!", "fragments": [{ "type": "text", "text": "Hello locally!" }] },
+                "badges": [{ "set_id": "subscriber", "id": "12", "info": "12" }],
+                "message_type": "text",
+                "source_broadcaster_user_id": "1000",
+                "source_broadcaster_user_login": "main_streamer",
+                "source_broadcaster_user_name": "MainStreamer",
+                "source_message_id": "local-own-id-2",
+                "source_badges": []
+            });
+            handle_notification(&engine, &broadcaster, cfg, "channel.chat.message", &local_msg);
+
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            assert_eq!(lines.len(), 2);
+            let shared = &lines[0];
+            let src = shared.source_channel.as_ref().expect("partner source channel");
+            assert_eq!(src.id, "2000");
+            assert_eq!(src.login, "partner_chan");
+            assert_eq!(src.name, "PartnerChan");
+            assert_eq!(src.msg_id, "partner-orig-id-1");
+            // Source badges replace local badges, without using our own channel's custom sub badge.
+            assert_eq!(
+                shared.badges,
+                vec![
+                    (
+                        "moderator/1".into(),
+                        "https://static-cdn.jtvnw.net/badges/v1/mod/3".into()
+                    ),
+                    (
+                        "subscriber/12".into(),
+                        "https://static-cdn.jtvnw.net/badges/v1/global-sub/3".into()
+                    ),
+                ]
+            );
+            // Local role still reflects local badges (VIP locally, not local moderator).
+            assert!(shared.vip && !shared.moderator && !shared.broadcaster);
+
+            // Local message keeps no source_channel and uses local channel sub badge.
+            let local = &lines[1];
+            assert!(local.source_channel.is_none());
+            assert_eq!(
+                local.badges,
+                vec![(
+                    "subscriber/12".into(),
+                    "https://static-cdn.jtvnw.net/badges/v1/local-sub-12/3".into()
+                )]
+            );
+
+            // Partner-side deletion via channel.moderate shared_chat_delete strikes through the shared line.
+            let del = json!({
+                "broadcaster_user_id": "1000",
+                "source_broadcaster_user_id": "2000",
+                "source_broadcaster_user_login": "partner_chan",
+                "source_broadcaster_user_name": "PartnerChan",
+                "moderator_user_id": "2001",
+                "moderator_user_login": "pmod",
+                "moderator_user_name": "PMod",
+                "action": "shared_chat_delete",
+                "shared_chat_delete": {
+                    "user_id": "5555",
+                    "user_login": "guest_viewer",
+                    "user_name": "GuestViewer",
+                    "message_id": "partner-orig-id-1",
+                    "message_body": "Hello from partner chat!"
+                }
+            });
+            handle_notification(&engine, &broadcaster, cfg, "channel.moderate", &del);
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            assert!(lines[0].deleted);
+            assert!(!lines[1].deleted);
+        });
+    }
+
+    #[test]
+    fn modified_twitch_emote_ids_and_cheermote_fragments_keep_their_pictures() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|c| c.window.chat.save_history = true);
+            let cfg = engine.cfg_tx();
+            let broadcaster = TwitchAccount {
+                user_id: "1000".into(),
+                login: "mainstreamer".into(),
+                display_name: "MainStreamer".into(),
+                token: Default::default(),
+            };
+            let msg = json!({
+                "broadcaster_user_id": "1000",
+                "chatter_user_id": "55",
+                "chatter_user_login": "ana",
+                "chatter_user_name": "Ana",
+                "message_id": "mod-cheer-1",
+                "message": {
+                    "text": "Kappa PogChamp Cheer100",
+                    "fragments": [
+                        {"type": "emote", "text": "Kappa", "emote": {"id": "25_HF"}},
+                        {"type": "text", "text": " "},
+                        {"type": "emote", "text": "PogChamp", "emote": {"id": "emotesv2_abc123_BW"}},
+                        {"type": "text", "text": " "},
+                        {"type": "cheermote", "text": "Cheer100", "cheermote": {"prefix": "Cheer", "bits": 100, "tier": 100}}
+                    ]
+                },
+                "cheer": {"bits": 100},
+                "badges": []
+            });
+            handle_notification(&engine, &broadcaster, cfg, "channel.chat.message", &msg);
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            let line = lines.iter().find(|l| l.msg_id == "mod-cheer-1").expect("chat line");
+            assert_eq!(
+                line.emotes[0],
+                (
+                    "Kappa".into(),
+                    "https://static-cdn.jtvnw.net/emoticons/v2/25_HF/default/dark/2.0".into()
+                )
+            );
+            assert_eq!(
+                line.emotes[1],
+                (
+                    "PogChamp".into(),
+                    "https://static-cdn.jtvnw.net/emoticons/v2/emotesv2_abc123_BW/default/dark/2.0".into()
+                )
+            );
+            assert_eq!(line.emotes[2].0, "Cheer100");
+            assert!(line.emotes[2].1.contains("cheer") && line.emotes[2].1.contains("100"));
+
+            for suffix in ["_HF", "_BW", "_SG", "_SQ", "_TK"] {
+                let raw = format!(
+                    "@badges=;color=#FF0000;display-name=Ana;emotes=25{suffix}:0-4;id=rec-{suffix};tmi-sent-ts=1700000000000;user-id=55;bits=100 :ana!ana@ana.tmi.twitch.tv PRIVMSG #mainstreamer :Kappa Cheer100"
+                );
+                let line = parse_irc_recent_message(&raw, "1000").expect("recent line");
+                assert_eq!(
+                    line.emotes[0],
+                    (
+                        "Kappa".into(),
+                        format!("https://static-cdn.jtvnw.net/emoticons/v2/25{suffix}/default/dark/2.0")
+                    )
+                );
+                assert_eq!(line.emotes[1].0, "Cheer100");
+            }
+        });
+    }
+
+    #[test]
+    fn switching_or_disconnecting_twitch_clears_channel_badges_but_keeps_global_badges() {
+        SEEN.with_borrow_mut(|s| {
+            s.global_badges
+                .insert("subscriber/12".into(), "https://global.example/sub12.png".into());
+            s.channel_badges
+                .insert("subscriber/12".into(), "https://chan-a.example/sub12.png".into());
+            s.channel_badges_for = "1000".into();
+        });
+        assert_eq!(
+            badge_url("subscriber/12").as_deref(),
+            Some("https://chan-a.example/sub12.png")
+        );
+        prepare_channel_badges("2000");
+        assert_eq!(
+            badge_url("subscriber/12").as_deref(),
+            Some("https://global.example/sub12.png")
+        );
+        SEEN.with_borrow_mut(|s| {
+            s.channel_badges
+                .insert("subscriber/12".into(), "https://chan-b.example/sub12.png".into());
+        });
+        clear_channel_badges();
+        assert_eq!(
+            badge_url("subscriber/12").as_deref(),
+            Some("https://global.example/sub12.png")
+        );
     }
 }

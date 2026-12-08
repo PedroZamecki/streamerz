@@ -8,6 +8,7 @@ mod dev;
 mod diag;
 pub mod error;
 mod i18n;
+mod sidebar;
 mod theme;
 
 // Presentation process. It exchanges data with the core through inherited pipes only.
@@ -39,7 +40,14 @@ fn send(value: Value) {
 }
 
 /// Enter only in the renderer child. Stdout is reserved for the private core protocol.
-pub fn run() -> Result<(), Box<StreamerzError>> {
+/// What the window reads its texts with: the core's translation tables, in the same program file.
+pub struct Texts {
+    /// Picks the language by its code (the handshake's `locale`).
+    pub choose: fn(&str),
+    pub lookup: i18n::Lookup,
+}
+
+pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
     diag::init();
     let mut input = std::io::BufReader::new(std::io::stdin());
     let mut line = String::new();
@@ -48,7 +56,7 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
             "Core handshake read failed: {error}"
         )))
     })?;
-    let mut ready: Value = serde_json::from_str(&line)
+    let ready: Value = serde_json::from_str(&line)
         .map_err(|error| Box::new(StreamerzError::validation(format!("Invalid core handshake: {error}"))))?;
     if ready["event"] != "core.ready" || ready["protocol"] != 1 {
         return Err(Box::new(StreamerzError::unexpected("incompatible core protocol")));
@@ -60,7 +68,8 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
         }
     }
     diag::forward_gpui_log();
-    i18n::init(ready["translations"].take()).map_err(|error| Box::new(StreamerzError::from(error)))?;
+    (texts.choose)(ready["locale"].as_str().unwrap_or_default());
+    i18n::init(texts.lookup).map_err(|error| Box::new(StreamerzError::from(error)))?;
     diag::mark_ready(
         ready["logDir"].as_str(),
         ready["version"].as_str(),
@@ -231,6 +240,12 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "raise")) {
                             let _ = window_handle.update(cx, |_, window, _| window.activate_window());
                         }
+                        if value["navigation"].is_array() {
+                            let navigation = value["navigation"].clone();
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.set_navigation(navigation, window, cx))
+                            });
+                        }
                         view.update(cx, |view, cx| {
                             let topics = value["topics"].as_array();
                             if status_may_change(topics.map(Vec::as_slice)) {
@@ -244,7 +259,7 @@ pub fn run() -> Result<(), Box<StreamerzError>> {
                                 return;
                             }
                             let relevant = topics.is_none_or(|topics| topics.iter().any(|topic| topic == "config" || (topic == "chat" && view.selected == "Chat") || (topic == "log" && view.selected == "Log") || (topic == "images" && view.selected == "Accounts") || (topic == "theme" && view.selected == "Settings")));
-                            if relevant { view.request_read(); }
+                            if relevant { view.page_changed(cx); }
                         });
                     } else {
                         if value["status"] == "error" && value["id"].as_str().is_some_and(|id| id.starts_with("page:")) {

@@ -36,7 +36,9 @@ No page may add a refresh timer or start an integration merely to display its st
 
 Give each page one clear purpose. Put its main content first, with a short title or column headings where
 needed. Keep related controls together and use the same order and names for the same actions across pages.
-Use the existing sidebar for navigation. Avoid adding another navigation system for a single feature.
+Use the existing sidebar for navigation. Avoid adding another navigation system for a single feature. A
+sidebar item, like a tab, is chosen when the mouse button goes down (the page is read and shown while the
+click is still held); buttons that do something act on the click.
 
 Use the shared theme (`frontend/src/theme.rs`: zinc, or the desktop's colours when Desktop colours is on) and the controls in `frontend/src/controls/`. Read colours from its helpers, never hard-code them, so a desktop palette, its accent and high contrast reach every screen. Use the muted
 text colour for secondary text and `controls/health.rs` for connection state. Use Lucide icons from `assets/lucide.rs` and the
@@ -132,10 +134,11 @@ new that others could use, add it to the right module (or a new one) first, then
 | A hint or a scope warning under a heading, a toolbar or a button row | `notice::note` (12/16, quiet); a page's own guide: `page::guide` | a text styled by hand |
 | A small tag in a row (a lock, a retry time, the default star) | `pill` in `list.rs` (11/14, quiet, 4px padding) | a box drawn by hand |
 | A page's "Show" selector | `tabs.rs` (`bar`) | buttons of its own |
-| The inside of a button | `body.rs` (`button_body`: icon and label) | an icon and text placed by hand |
+| The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square) | an icon and text placed by hand, or `button_body` in a fixed-width button that keeps its label padding (it cuts the icon off) |
 | Loading remote pictures in batches | `images.rs` (`Pictures`: bounded cache, queue or computed set, `"images"` requests) | a per-control image map and request loop |
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
+| A tooltip on a page's row, line or cell | `tip.rs` (`tip(text, on_page)`, with `on_page` read once per render): hidden when a dialog opened while it waited (a double-click that opens an editor) | `Tooltip::new(..).build` in a closure, which GPUI shows over the dialog |
 
 Cards: a section with `"card": true` draws as a rounded, bordered panel, two to a row when the window is
 wide (one when narrow): its logo and title with a short state at the right (`state`: health, text, and a
@@ -307,8 +310,8 @@ Keep a page for what is happening and what can be done to it; put a form (starti
 prediction) in a dialog its button opens, with the action's own name on its main button (Start poll, not
 OK). Ask the least: one field per thing asked, its icon and hint saying what goes in it, and more fields
 only as they're needed (a list of answers shows two, then one more as the last is filled). Show choices
-with their logos or icons (a platform is a chip with its logo), and grey out with a reason what can't be
-picked now.
+with their logos or icons, and grey out with a reason what can't be picked now. A platform picker uses
+the shared select. Put the platform logo to the left of the name in both the selected value and the menu.
 
 A value is set with the control made for it, never typed in a code: a colour is picked (the field's widget
 `color`: a swatch that opens a palette and sliders for hue, saturation, lightness and opacity, with the
@@ -398,6 +401,27 @@ A stream ending and a chat disconnecting are separate states. A stream end gets 
 and leaves an available chat usable. For a disconnected chat, hide its messages and replace the composer
 with a compact disconnected state and reconnect and hide actions; keep its history in memory. In a combined chat, keep other chats
 usable and identify disconnected platforms in the notice.
+
+The Chat toolbar's shield sets up browser moderation and turns it off. Its tooltip shows each feed's
+status. Setup explains what the
+extension reads and shows how to load it into Chrome or Edge and connect a signed-in moderator tab.
+Twitch raid highlights belong on their exact message. YouTube held messages belong with the other
+moderator cards at the top of chat, in the YouTube column or combined view. Approve uses the connected
+tab. Ban asks for confirmation and uses the YouTube account connected in Streamerz.
+
+A line's moderation is the same on its hover bar, its right-click menu and the user card, and only what
+our role allows on that platform is offered. Each platform keeps its own words and icons: on TikTok a
+timeout is Mute (a volume-x icon, TikTok's own durations, "Until the live ends" last) and a ban is Block;
+the card lifts them with Unmute, and with Unban on Twitch and Kick, where Twitch also has Warn (asks for the
+reason). Durations are a submenu with the
+action's icon.
+
+Quick actions appear in the Chat toolbar, user card, message or event when an enabled action opts
+into that location. The message and event menus use the selected line for their arguments.
+
+Chat emote suggestions reuse the composer popup and show a thumbnail beside each name. A colon
+followed by at least two letters opens the popup. Tab completes a bare emote name and cycles through
+matches. An emote's hover preview shows its name and source under the picture.
 
 Active chat restrictions appear above the composer. Name the platform when more than one chat is shown,
 and include the slow mode interval when it is known. Hide the indicator when the mode is off or its chat

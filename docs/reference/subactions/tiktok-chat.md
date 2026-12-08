@@ -10,7 +10,7 @@ Posting messages to the TikTok Live chat.
 - Category: TikTok/Chat
 - Needs: TikTok sending set up (Accounts > TikTok > Browser account), the Streamerz for TikTok extension connected, and the channel's live being read
 
-Sends a message to the TikTok Live chat, as the TikTok account logged in to the browser with the extension.
+Sends a message to the TikTok Live chat, as the TikTok account logged in to the browser with the extension. Messages wait their turn: one every 2 seconds at most, unless Accounts > TikTok > Settings says otherwise.
 
 ### Fields
 
@@ -28,7 +28,8 @@ None set.
 
 - TikTok has no official way to send LIVE chat. The extension uses an offscreen TikTok frame while Streamerz runs; no helper tab is visible. TikTok's own scripts sign the message.
 - The message goes to the live Streamerz is reading (Accounts > TikTok > Channel). TikTok takes up to 150 characters. Longer messages are rejected with a reason, without sending a shortened copy.
-- When the extension isn't connected, TikTok isn't live, or TikTok refuses the message (too fast, muted, comments off), nothing is sent and the reason is logged.
+- Every TikTok message (this sub-action, command replies and what is typed in the Chat tab) goes out in one line, in order, at least the wait set in Accounts > TikTok > Settings apart (2000 ms unless changed, 500 ms at the least). At most 10 wait; past that a message is not sent and the Chat tab says so. TikTok hides comments that come fast, repeat or carry links, and may limit an account that sends many.
+- When the extension isn't connected, TikTok isn't live, or TikTok refuses the message (too fast, muted, comments off), nothing is sent and the Chat tab says why. A message TikTok takes but never shows is said to be dropped after 8 seconds.
 - In development mode (`STREAMERZ_DEV=1`) the message is kept for `GetChatOut` instead of sent.
 
 ## Pin Comment

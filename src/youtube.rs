@@ -195,6 +195,60 @@ pub async fn public_profile(channel: &str) -> (Option<String>, Option<String>, O
     )
 }
 
+/// A live of someone else's channel that isn't on now: the next one, or the last one that ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PastLive {
+    pub title: String,
+    /// When it started (Unix seconds); None for one still to come.
+    pub since: Option<i64>,
+    /// When one still to come is scheduled (Unix seconds).
+    pub scheduled: Option<i64>,
+}
+
+/// From a `videos.list` of a channel's lives, newest first: one still to come wins, else the newest
+/// that ran.
+fn pick_past_live(items: &[Value]) -> Option<PastLive> {
+    let at = |item: &Value, key: &str| {
+        item["liveStreamingDetails"][key]
+            .as_str()
+            .and_then(crate::fmt::parse_iso)
+    };
+    let title = |item: &Value| item["snippet"]["title"].as_str().unwrap_or_default().trim().to_owned();
+    let to_come = items.iter().find(|item| {
+        at(item, "actualStartTime").is_none() && at(item, "scheduledStartTime").is_some() && !title(item).is_empty()
+    });
+    if let Some(item) = to_come {
+        return Some(PastLive {
+            title: title(item),
+            since: None,
+            scheduled: at(item, "scheduledStartTime"),
+        });
+    }
+    items
+        .iter()
+        .find(|item| at(item, "actualStartTime").is_some() && !title(item).is_empty())
+        .map(|item| PastLive {
+            title: title(item),
+            since: at(item, "actualStartTime"),
+            scheduled: None,
+        })
+}
+
+thread_local! {
+    static CHANNEL_IDS: std::cell::RefCell<std::collections::HashMap<String, String>> = std::cell::RefCell::default();
+}
+
+/// `resolve_channel_id`, kept once found (a failed lookup is asked again next time).
+async fn channel_id_once(channel: &str) -> Option<String> {
+    let key = channel.trim().to_ascii_lowercase();
+    if let Some(known) = CHANNEL_IDS.with_borrow(|ids| ids.get(&key).cloned()) {
+        return Some(known);
+    }
+    let id = resolve_channel_id(channel).await?;
+    CHANNEL_IDS.with_borrow_mut(|ids| ids.insert(key, id.clone()));
+    Some(id)
+}
+
 /// Resolve a YouTube channel `@handle` or `UC...` id to its canonical `UC...` channel id.
 pub async fn resolve_channel_id(channel: &str) -> Option<String> {
     let clean = clean_youtube_channel(channel);
@@ -670,6 +724,40 @@ impl YouTubeHandle {
 
     pub async fn live_title(&self) -> Result<String, String> {
         Ok(self.live_page().await?.1)
+    }
+
+    /// Someone else's channel, not live: its next live (scheduled) or else its last one, from the
+    /// channel's lives playlist (`UULV` and the id after `UC`). 2 units of quota.
+    pub async fn last_live(&self, channel: &str) -> Result<Option<PastLive>, String> {
+        let Some(id) = channel_id_once(channel).await else {
+            return Ok(None);
+        };
+        let Some(lives) = id.strip_prefix("UC").map(|rest| format!("UULV{rest}")) else {
+            return Ok(None);
+        };
+        let list = self
+            .api(&format!(
+                "playlistItems?part=contentDetails&maxResults=5&playlistId={lives}"
+            ))
+            .await?;
+        let ids: Vec<&str> = list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["contentDetails"]["videoId"].as_str())
+            .collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let videos = self
+            .api(&format!(
+                "videos?part=snippet,liveStreamingDetails&id={}",
+                ids.join(",")
+            ))
+            .await?;
+        Ok(pick_past_live(
+            videos["items"].as_array().map_or(&[][..], Vec::as_slice),
+        ))
     }
 
     pub async fn create_poll(&self, broadcast: &str, question: &str, options: &[String]) -> Result<String, String> {
@@ -2034,9 +2122,11 @@ pub async fn read_chat_with_standby(
             }
         };
         let (Some(mut cont), version) = (
-            find(&page, "continuation")
-                .filter(|token| !token.is_empty())
-                .map(String::from),
+            extract_initial_data(&page)
+                .as_ref()
+                .and_then(|data| live_chat_token(&data["contents"]["liveChatRenderer"]).map(str::to_owned))
+                .or_else(|| find(&page, "continuation").map(str::to_owned))
+                .filter(|token| !token.is_empty()),
             find(&page, "INNERTUBE_CONTEXT_CLIENT_VERSION")
                 .unwrap_or("2.20261023.01.00")
                 .to_string(),
@@ -2075,6 +2165,7 @@ pub async fn read_chat_with_standby(
         } else {
             Vec::new()
         };
+        initial_hist.retain(|line| recent.first_id(&line.msg_id));
         let mut welcomed = run_once;
         let mut extras = None;
         let json_headers = [("Content-Type".to_string(), "application/json".to_string())];
@@ -2138,12 +2229,16 @@ pub async fn read_chat_with_standby(
                 welcomed = true;
                 let mut live_actions = Vec::new();
                 if let Some(actions) = c["actions"].as_array() {
-                    for act in actions {
-                        if is_history_item(act, joined_usec) {
+                    for act in actions.iter().filter(|a| recent.first(a)) {
+                        let id = act
+                            .pointer("/addChatItemAction/item/liveChatTextMessageRenderer/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if is_history_item(act, joined_usec) && !engine.moderator_bridge.known_hold(&video, id) {
                             if let Some(l) = innertube_action_to_line(act) {
                                 initial_hist.push(l);
                             }
-                        } else if recent.first(act) {
+                        } else {
                             live_actions.push(act.clone());
                         }
                     }
@@ -2207,11 +2302,41 @@ pub async fn read_chat_with_standby(
     }
 }
 
+/// The public popout defaults to Top chat. Live chat also includes messages that Top chat filters out.
+fn live_chat_token(chat: &Value) -> Option<&str> {
+    chat.pointer("/header/liveChatHeaderRenderer/viewSelector/sortFilterSubMenuRenderer/subMenuItems")?
+        .as_array()?
+        .iter()
+        .find(|item| item["title"] == "Live chat")?
+        .pointer("/continuation/reloadContinuationData/continuation")?
+        .as_str()
+        .filter(|token| !token.is_empty())
+}
+
+fn chat_item(action: &Value) -> Option<&Value> {
+    action.pointer("/addChatItemAction/item").or_else(|| {
+        let item = action.pointer("/replaceChatItemAction/replacementItem")?;
+        item.get("liveChatTextMessageRenderer").map(|_| item)
+    })
+}
+
 fn action_renderer(action: &Value) -> Option<&Value> {
-    action.pointer("/addChatItemAction/item")?.as_object()?.values().next()
+    let item = chat_item(action)?;
+    let (name, renderer) = item.as_object()?.iter().next()?;
+    // A hidden or held item can have the same ID as the text renderer delivered after approval.
+    match name.as_str() {
+        "liveChatPlaceholderItemRenderer" | "liveChatAutoModMessageRenderer" | "liveChatModerationMessageRenderer" => {
+            None
+        }
+        _ => Some(renderer),
+    }
 }
 
 fn is_history_item(action: &Value, joined_usec: i64) -> bool {
+    // Approval arrives now even when the text renderer keeps the original submission time.
+    if action.get("replaceChatItemAction").is_some() {
+        return false;
+    }
     action_renderer(action)
         .and_then(|r| r["timestampUsec"].as_str())
         .and_then(|ts| ts.parse::<i64>().ok())
@@ -2236,12 +2361,13 @@ impl RecentChatActions {
     }
 
     fn first(&mut self, action: &Value) -> bool {
-        let Some(id) = action_renderer(action)
-            .and_then(|r| r["id"].as_str())
-            .filter(|id| !id.is_empty())
-        else {
+        self.first_id(action_renderer(action).and_then(|r| r["id"].as_str()).unwrap_or(""))
+    }
+
+    fn first_id(&mut self, id: &str) -> bool {
+        if id.is_empty() {
             return true;
-        };
+        }
         if self.latest.contains(id) || self.previous.contains(id) {
             return false;
         }
@@ -2309,14 +2435,18 @@ fn text_of(v: &Value) -> String {
     }
 }
 
-/// The last (largest) thumbnail URL.
+/// The last (largest) thumbnail URL, normalized to https when protocol-relative.
 fn thumb(v: &Value) -> String {
-    v["thumbnails"]
+    let url = v["thumbnails"]
         .as_array()
         .and_then(|t| t.last())
         .and_then(|t| t["url"].as_str())
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_string()
+    }
 }
 
 /// "$5.00", "R$ 10,00", "€2.50", "CA$20.00", "JPY 500": (micros, ISO 4217 code). ponytail: the common
@@ -2413,7 +2543,7 @@ pub fn yt_badge_list(r: &Value) -> Vec<(String, String)> {
 
 /// Convert an InnerTube `addChatItemAction` text message into a historical chat `Line` (no triggers).
 pub fn innertube_action_to_line(act: &Value) -> Option<crate::engine::chatlog::Line> {
-    let msg = act.pointer("/addChatItemAction/item/liveChatTextMessageRenderer")?;
+    let msg = chat_item(act)?.get("liveChatTextMessageRenderer")?;
     let raw_name = text_of(&msg["authorName"]);
     let user = raw_name.trim_start_matches('@').to_string();
     if user.is_empty() {
@@ -2608,8 +2738,17 @@ pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
         if act.get("removeBannerForLiveChatCommand").is_some() {
             engine.chat_unpinned("youtube", "");
         }
-        let item = act.pointer("/addChatItemAction/item").cloned().unwrap_or_default();
+        let item = chat_item(act).unwrap_or(&Value::Null);
         if let Some(msg) = item.get("liveChatTextMessageRenderer") {
+            if let Some(target) = act
+                .pointer("/replaceChatItemAction/targetItemId")
+                .and_then(Value::as_str)
+            {
+                engine.moderator_bridge.forget_youtube(target, true);
+            }
+            if let Some(id) = msg["id"].as_str() {
+                engine.moderator_bridge.forget_youtube(id, true);
+            }
             let (mut args, owner, moderator, member) = yt_base(engine, msg);
             let (text, emotes) = runs_text(msg.pointer("/message/runs"));
             crate::commands::input_args(&text, &text, &mut args);
@@ -3082,6 +3221,33 @@ fn live_chat_ban_payload(live_chat_id: &str, user_id: &str, duration: Option<u64
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_live_to_come_wins_over_the_last_one_that_ran() {
+        use super::*;
+        let ran = json!({"snippet": {"title": "VOLTEI | #live"},
+            "liveStreamingDetails": {"actualStartTime": "2026-12-05T21:05:13Z", "actualEndTime": "2026-12-05T23:00:00Z"}});
+        let to_come = json!({"snippet": {"title": "Sunday"},
+            "liveStreamingDetails": {"scheduledStartTime": "2026-12-07T20:00:00Z"}});
+        let upload = json!({"snippet": {"title": "A video"}});
+        assert_eq!(
+            pick_past_live(&[upload.clone(), ran.clone()]),
+            Some(PastLive {
+                title: "VOLTEI | #live".into(),
+                since: crate::fmt::parse_iso("2026-12-05T21:05:13Z"),
+                scheduled: None
+            })
+        );
+        assert_eq!(
+            pick_past_live(&[ran, to_come]),
+            Some(PastLive {
+                title: "Sunday".into(),
+                since: None,
+                scheduled: crate::fmt::parse_iso("2026-12-07T20:00:00Z")
+            })
+        );
+        assert_eq!(pick_past_live(&[upload]), None);
+    }
+
+    #[test]
     fn video_updates_preserve_writable_metadata_and_handle_publishing_schedules() {
         let current = json!({"snippet": {"title": "Old", "categoryId": "20", "tags": ["keep"],
             "description": "About", "defaultLanguage": "pt", "thumbnails": {"default": {}}, "channelId": "owner"},
@@ -3528,6 +3694,47 @@ mod tests {
     }
 
     #[test]
+    fn unfiltered_chat_uses_its_own_continuation() {
+        let chat = json!({"header":{"liveChatHeaderRenderer":{"viewSelector":{"sortFilterSubMenuRenderer":{
+            "subMenuItems":[
+                {"title":"Top chat","continuation":{"reloadContinuationData":{"continuation":"filtered"}}},
+                {"title":"Live chat","continuation":{"reloadContinuationData":{"continuation":"unfiltered"}}}
+            ]
+        }}}}});
+        assert_eq!(live_chat_token(&chat), Some("unfiltered"));
+        assert_eq!(live_chat_token(&Value::Null), None);
+    }
+
+    #[test]
+    fn an_approved_replacement_is_a_live_message_and_is_deduplicated() {
+        let pending = json!({"addChatItemAction":{"item":{"liveChatAutoModMessageRenderer":{"id":"held"}}}});
+        let renderer = json!({"id":"held","authorName":{"simpleText":"Ana"},"authorExternalChannelId":"UCana",
+            "timestampUsec":"1700000000000000","message":{"runs":[{"text":"hello"}]}});
+        let replacement = json!({"replaceChatItemAction":{"targetItemId":"held","replacementItem":{"liveChatTextMessageRenderer":renderer}}});
+        let duplicate = json!({"addChatItemAction":{"item":{"liveChatTextMessageRenderer":renderer}}});
+        let mut recent = RecentChatActions::default();
+        assert!(recent.first(&pending));
+        assert!(recent.first(&replacement));
+        assert!(!recent.first(&duplicate));
+        assert!(!is_history_item(&replacement, 1_700_000_010_000_000));
+        assert!(innertube_action_to_line(&pending).is_none());
+        assert_eq!(innertube_action_to_line(&replacement).unwrap().text, "hello");
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            handle_innertube_actions(&engine, &[pending, replacement]);
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.msg_id == "held" && line.text == "hello")
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[test]
     fn super_chat_amount_cannot_overflow_micros() {
         assert_eq!(money("$18446744073709551615.99"), (u64::MAX, "USD".into()));
     }
@@ -3798,6 +4005,76 @@ mod tests {
         ];
 
         handle_innertube_actions(&engine, &actions);
+    }
+
+    #[test]
+    fn super_sticker_attaches_large_picture_and_normalizes_url() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let actions = vec![
+                json!({
+                    "addChatItemAction": {
+                        "item": {
+                            "liveChatPaidStickerRenderer": {
+                                "id": "ChwKGkNPam12d012LUVnREZZekN3Z1FkX19R",
+                                "timestampUsec": "1733500000000000",
+                                "authorName": { "simpleText": "StickerFan" },
+                                "authorExternalChannelId": "UCstickerfan1234567890",
+                                "purchaseAmountText": { "simpleText": "$5.00" },
+                                "backgroundColor": 4280191205u64,
+                                "sticker": {
+                                    "thumbnails": [
+                                        { "url": "//lh3.googleusercontent.com/sticker-small=s72-rwa", "width": 72, "height": 72 },
+                                        { "url": "//lh3.googleusercontent.com/sticker-large=s144-rwa", "width": 144, "height": 144 }
+                                    ],
+                                    "accessibility": {
+                                        "accessibilityData": { "label": "Dancing pear" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "addChatItemAction": {
+                        "item": {
+                            "liveChatPaidStickerRenderer": {
+                                "id": "ChwKGkNPam12d012LUVnREZZekN3Z1FkX222",
+                                "timestampUsec": "1733500001000000",
+                                "authorName": { "simpleText": "HttpsFan" },
+                                "authorExternalChannelId": "UChttpsfan123456789012",
+                                "purchaseAmountText": { "simpleText": "$10.00" },
+                                "sticker": {
+                                    "thumbnails": [
+                                        { "url": "https://lh3.googleusercontent.com/sticker-https=s144-rwa", "width": 144, "height": 144 }
+                                    ],
+                                    "accessibility": {
+                                        "accessibilityData": { "label": "Golden cup" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+            ];
+            handle_innertube_actions(&engine, &actions);
+            let (_, _, lines) = engine.chat_sync(u64::MAX, 0);
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].platform, "youtube");
+            assert_eq!(lines[0].user, "StickerFan");
+            assert_eq!(
+                lines[0].picture,
+                "https://lh3.googleusercontent.com/sticker-large=s144-rwa"
+            );
+            assert!(lines[0].huge);
+            assert!(lines[0].event.contains("$5.00"), "{}", lines[0].event);
+            assert_eq!(
+                lines[1].picture,
+                "https://lh3.googleusercontent.com/sticker-https=s144-rwa"
+            );
+            assert!(lines[1].huge);
+        });
     }
 
     #[test]

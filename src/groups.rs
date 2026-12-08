@@ -623,6 +623,9 @@ fn is_zero_u32(n: &u32) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Template {
+    /// Setting keys to carry forward from an exact installed version.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub migrations: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// The same in every version of the template, so a newer file updates the one installed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
@@ -649,6 +652,10 @@ pub struct Template {
     /// defaults, never with the values they have now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
+    /// Each file as the template last put it here (its digest, `package::digest`): a file that no
+    /// longer matches was changed here, and an update keeps it. Never shared in a package.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub installed: std::collections::BTreeMap<String, String>,
 }
 
 /// A live control of an overlay: `{"name": "show", "label": "Show", "kind": "toggle", "default": true}`.
@@ -867,6 +874,22 @@ impl Meta {
                 ));
             }
         }
+        for (version, renames) in &self.template.migrations {
+            if version.is_empty() || version == &self.template.version {
+                return Err(format!("invalid template migration version: {version}"));
+            }
+            let mut targets = HashSet::new();
+            for (from, to) in renames {
+                if !valid_variable_name(from)
+                    || from == to
+                    || renames.contains_key(to)
+                    || !self.variables.iter().any(|def| def.name == *to)
+                    || !targets.insert(to)
+                {
+                    return Err(format!("invalid template migration {version}: {from} to {to}"));
+                }
+            }
+        }
         let mut names = HashSet::new();
         for d in &self.variables {
             if !valid_variable_name(&d.name) {
@@ -989,6 +1012,13 @@ impl Meta {
         }
         if [&t.id, &t.version, &t.author, &t.link].iter().any(|s| s.len() > 300) {
             return Err("a template's id, version, author and link are short texts".into());
+        }
+        if t.installed.len() > self.files.len()
+            || t.installed
+                .iter()
+                .any(|(file, digest)| !valid_file_path(file) || digest.len() > 64)
+        {
+            return Err("the template's record of installed files is damaged".into());
         }
         Ok(())
     }

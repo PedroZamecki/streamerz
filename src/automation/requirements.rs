@@ -74,6 +74,9 @@ pub enum Level {
     Configured,
     /// Up and receiving. A read-only connection is enough (a channel's chat with no login).
     Connected,
+    /// Up and logged in with any account: chatting and moderating, which a moderator's or a bot's
+    /// account does as well as the channel's own.
+    Account,
     /// Up and logged in: it calls the service's API or listens to events that need the account.
     Login,
 }
@@ -83,6 +86,7 @@ impl Level {
         match self {
             Self::Configured => "configured",
             Self::Connected => "connected",
+            Self::Account => "account",
             Self::Login => "login",
         }
     }
@@ -207,11 +211,19 @@ pub fn sub_action(code: u32) -> Vec<Need> {
         if local {
             return Vec::new();
         }
-        // The poll on the live is read from the chat, which needs no login.
-        if code == 99665 {
+        // The poll on the live is read from the chat, which needs no login; so are TikTok's top
+        // gifters, its live's facts and the viewers seen in its chat.
+        if matches!(code, 99665 | 43002 | 43003 | 99453 | 99454) {
             return vec![Need::Service(service, Level::Connected)];
         }
-        let mut needs = vec![Need::Service(service, Level::Login)];
+        // Chatting and moderating need an account, not the channel's own.
+        let area = category.split('/').nth(1).unwrap_or_default();
+        let level = if matches!(area, "Chat" | "Moderation") {
+            Level::Account
+        } else {
+            Level::Login
+        };
+        let mut needs = vec![Need::Service(service, level)];
         if let Some(feature) = twitch_category_feature(category) {
             needs.push(Need::TwitchPlan(feature));
         }
@@ -330,6 +342,24 @@ mod tests {
         let needs = sub_action(19);
         assert_eq!(service(&needs, Service::Twitch), Some(Level::Login));
         assert!(needs.contains(&Need::TwitchPlan(Feature::Ads)));
+    }
+
+    /// Sending to TikTok's chat as a viewer or a moderator works: only the owner's things say otherwise.
+    #[test]
+    fn chatting_and_moderating_need_an_account_not_the_owners() {
+        assert_eq!(service(&sub_action(43001), Service::TikTok), Some(Level::Account));
+        assert_eq!(service(&sub_action(43011), Service::TikTok), Some(Level::Account));
+        assert_eq!(service(&sub_action(35001), Service::Kick), Some(Level::Account));
+        assert_eq!(service(&sub_action(43010), Service::TikTok), Some(Level::Login));
+        // What Streamerz counts from the chat it reads needs no account at all.
+        for code in [43002, 43003, 99453, 99454] {
+            assert_eq!(
+                service(&sub_action(code), Service::TikTok),
+                Some(Level::Connected),
+                "{code}"
+            );
+        }
+        assert_eq!(service(&sub_action(19), Service::Twitch), Some(Level::Login));
     }
 
     #[test]

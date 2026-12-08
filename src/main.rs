@@ -44,6 +44,7 @@ mod math;
 mod mcp;
 mod midi;
 pub mod model;
+mod moderator_bridge;
 mod notify;
 mod oauth;
 pub mod obs;
@@ -99,39 +100,69 @@ pub fn trim_memory() {
 #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
 pub fn trim_memory() {}
 
-/// Asks the kernel to reclaim this program's read-only mapped code and data while it idles hidden: they
-/// are file backed and come back from the page cache when touched, so only the resident size drops.
-/// Writable mappings are left alone (their pages may hold changes).
+/// Asks the kernel to reclaim the read-only mapped code and data while Streamerz idles hidden: its own
+/// and its libraries' (OpenSSL alone is about 5 MB). They are file backed and come back from the page
+/// cache when touched, so only the resident size drops; the kernel leaves the pages another program also
+/// uses. Writable mappings are left alone (their pages may hold changes).
 #[cfg(target_os = "linux")]
 pub fn release_code_pages() {
     const MADV_PAGEOUT: libc::c_int = 21;
-    let Ok(exe) = std::env::current_exe() else { return };
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return;
     };
-    let exe = exe.to_string_lossy();
-    for line in maps.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if perms.contains('w') || !line.trim_end().trim_end_matches(" (deleted)").ends_with(&*exe) {
-            continue;
-        }
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16)) else {
-            continue;
-        };
+    for (start, end) in idle_ranges(&maps) {
+        // SAFETY: a range the kernel listed as mapped; the advice only changes how its read-only file
+        // pages are cached, never their contents. Random first: a page needed again later comes back
+        // alone instead of with its neighbours (about 46 KB a page instead of 150 KB measured).
         unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_RANDOM);
             libc::madvise(start as *mut libc::c_void, end - start, MADV_PAGEOUT);
         }
     }
 }
 
+/// Undoes the one-page-at-a-time reading `release_code_pages` asked for, when the window opens: what
+/// the window's pages need comes back in whole blocks again instead of a disk read per page.
+#[cfg(target_os = "linux")]
+pub fn wake_code_pages() {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    for (start, end) in idle_ranges(&maps) {
+        // SAFETY: a range the kernel listed as mapped; the advice only changes how it is read ahead.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_NORMAL);
+        }
+    }
+}
+
+/// The read-only file mappings in `/proc/self/maps` (code, constants): what `release_code_pages` gives
+/// back. Anonymous and shared memory, the stack and the kernel's own pages ([vdso]) are never listed.
+#[cfg(any(target_os = "linux", test))]
+fn idle_ranges(maps: &str) -> Vec<(usize, usize)> {
+    maps.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (range, perms) = (parts.next()?, parts.next()?);
+            let path = parts.nth(3)?;
+            // Shared mappings ('s', such as an X server's image memory) would go to swap: left alone.
+            if perms.contains('w') || !perms.ends_with('p') || !path.starts_with('/') {
+                return None;
+            }
+            let (start, end) = range.split_once('-')?;
+            Some((
+                usize::from_str_radix(start, 16).ok()?,
+                usize::from_str_radix(end, 16).ok()?,
+            ))
+        })
+        .collect()
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn release_code_pages() {}
+
+#[cfg(not(target_os = "linux"))]
+pub fn wake_code_pages() {}
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -204,6 +235,8 @@ pub struct Config {
     /// This installation's secret behind the tokens overlay pages call back with (`overlays::token`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     overlay_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    moderator_bridge_token: String,
     user_globals: model::Obj,
     /// When each persisted global was last written (ISO 8601).
     global_writes: model::Obj,
@@ -257,6 +290,9 @@ pub struct Config {
     /// Accounts explicitly linked by the user for cross-platform moderation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moderation_links: Vec<core::moderation::LinkedPerson>,
+    /// Phrases that delete, time out or ban by themselves, and whether that's off, previewed or done.
+    #[serde(default, skip_serializing_if = "core::moderation_rules::Rules::is_empty")]
+    pub moderation_rules: core::moderation_rules::Rules,
     /// Spotify is opt-in and makes requests only when used.
     #[serde(default)]
     pub spotify: spotify::SpotifyConfig,
@@ -272,6 +308,9 @@ pub struct Config {
     /// The window as it was left.
     #[serde(default)]
     pub window: WindowState,
+    /// The pages the window shows: all of them, or only the ones for moderating.
+    #[serde(default, skip_serializing_if = "core::navigation::Workspace::is_automation")]
+    pub workspace: core::navigation::Workspace,
     /// What a new release does: ask first, install in the background, or nothing.
     pub updates: update::Updates,
     pub notifications: notify::Settings,
@@ -313,6 +352,7 @@ impl Default for Config {
             voices: voice::Settings::default(),
             overlay_controls: Map::new(),
             overlay_key: String::new(),
+            moderator_bridge_token: String::new(),
             user_globals: Map::new(),
             global_writes: Map::new(),
             websockets: servers::WsSettings::default(),
@@ -337,6 +377,8 @@ impl Default for Config {
             youtube: youtube::YouTubeConfig::default(),
             youtube_moderation_bans: Vec::new(),
             moderation_links: Vec::new(),
+            moderation_rules: Default::default(),
+            workspace: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
             donations: donations::DonationsConfig::default(),
@@ -372,6 +414,11 @@ pub struct WindowState {
     pub chat_no_badges: bool,
     /// Emotes keep still (their first frame) in the chat and the user card.
     pub chat_still_emotes: bool,
+    /// The chat doesn't hold still under the mouse (it does by default, as on Twitch).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_no_hover_pause: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chat_small_emotes: bool,
     /// YouTube chat: show user tag (@handle) instead of plain display name.
     #[serde(default = "chat_youtube_tag_default")]
     pub chat_youtube_tag: bool,
@@ -425,6 +472,8 @@ impl Default for WindowState {
             chat_no_time: false,
             chat_no_badges: false,
             chat_still_emotes: false,
+            chat_no_hover_pause: false,
+            chat_small_emotes: false,
             chat_youtube_tag: true,
             chat_as_broadcaster: Vec::new(),
             chat_hidden: Vec::new(),
@@ -1398,7 +1447,11 @@ fn main() {
     // In Flatpak, settings and caches stay in the host's folders, shared with every other copy.
     sandbox::use_host_folders();
     if std::env::args_os().any(|arg| arg == "--frontend") {
-        if let Err(error) = streamerz_frontend::run() {
+        let texts = streamerz_frontend::Texts {
+            choose: i18n::set,
+            lookup: i18n::lookup,
+        };
+        if let Err(error) = streamerz_frontend::run(texts) {
             eprintln!("Streamerz frontend: {error}");
             std::process::exit(1);
         }
@@ -1706,6 +1759,28 @@ mod tests {
         assert_eq!(
             super::extension_folder_for(source, None, cache),
             Path::new("/settings/tiktok-extension")
+        );
+    }
+
+    #[test]
+    fn hidden_streamerz_gives_back_read_only_file_pages_only() {
+        let maps = "\
+55d0a0000000-55d0a0100000 r--p 00000000 00:1f 123 /opt/Streamerz
+55d0a0100000-55d0a0200000 r-xp 00100000 00:1f 123 /opt/Streamerz
+55d0a0200000-55d0a0210000 rw-p 00200000 00:1f 123 /opt/Streamerz
+55d0a1000000-55d0a2000000 rw-p 00000000 00:00 0 [heap]
+7f0000000000-7f0000100000 r-xp 00000000 00:1f 456 /usr/lib/libcrypto.so.3
+7f0000100000-7f0000200000 rw-p 00000000 00:00 0
+7f0000200000-7f0000201000 r--s 00000000 00:05 789 /SYSV00000000 (deleted)
+7ffd00000000-7ffd00002000 r-xp 00000000 00:00 0 [vdso]
+";
+        assert_eq!(
+            super::idle_ranges(maps),
+            vec![
+                (0x55d0a0000000, 0x55d0a0100000),
+                (0x55d0a0100000, 0x55d0a0200000),
+                (0x7f0000000000, 0x7f0000100000),
+            ]
         );
     }
 

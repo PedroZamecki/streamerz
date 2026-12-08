@@ -112,6 +112,49 @@ fn page_of(service: Service) -> (&'static str, &'static str) {
     }
 }
 
+/// The Stream page's words for a problem say what it stops there (changing the title); an action
+/// says what it stops here.
+fn automation_words(engine: &Engine, service: Service, code: &str) -> Option<String> {
+    if code.ends_with("_not_owner") {
+        let config = engine.config();
+        let (account, channel) = match service {
+            Service::Twitch => (
+                config
+                    .twitch
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    .unwrap_or_default(),
+                config.twitch.channel.clone(),
+            ),
+            Service::Kick => (
+                config
+                    .kick
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.username.clone())
+                    .unwrap_or_default(),
+                config.kick.channel.clone(),
+            ),
+            Service::YouTube => (
+                config
+                    .youtube
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default(),
+                config.youtube.channel_id.clone(),
+            ),
+            _ => (engine.tiktok_bridge.user(), config.tiktok.channel.clone()),
+        };
+        return Some(trf(
+            "requirements.not_owner",
+            &[("account", &account), ("channel", channel.trim())],
+        ));
+    }
+    (code == "tiktok_bridge_not_ready").then(|| tr("requirements.tiktok_bridge").to_owned())
+}
+
 impl Readiness {
     /// Read the live state of every service an automation may depend on.
     pub fn capture(engine: &Engine) -> Self {
@@ -151,7 +194,7 @@ impl Readiness {
                     severity,
                     code: code.to_owned(),
                     service: service.id(),
-                    message,
+                    message: automation_words(engine, service, code).unwrap_or(message),
                     fix,
                 });
             ready.platforms.push((
@@ -278,6 +321,8 @@ impl Readiness {
                     accounts_fix(format!("{}.connect", service.id())),
                 ))
             }
+            // Being someone else than the channel's owner doesn't stop chatting or moderating.
+            Level::Account => state.login.clone().filter(|w| !w.code.ends_with("_not_owner")),
             Level::Login => state.login.clone(),
         }
     }
@@ -695,6 +740,37 @@ mod tests {
 
     fn codes(warnings: &[Warning]) -> Vec<&str> {
         warnings.iter().map(|warning| warning.code.as_str()).collect()
+    }
+
+    /// Sending to TikTok's chat as a viewer or a moderator is fine: only the owner's things (the title)
+    /// say otherwise, in the words of an action, not the Stream page's ("to change it").
+    #[test]
+    fn a_tiktok_message_needs_the_extension_not_the_owners_account() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(serde_json::json!({}));
+            engine.change(|c| {
+                c.tiktok.channel = "umananaai".into();
+                c.tiktok.manual_connect = true;
+                c.tiktok.bridge_token = "t".into();
+            });
+            engine
+                .tiktok_start()
+                .set_status(crate::tiktok::TikTokStatus::Connected("live @umananaai".into()));
+            engine.tiktok_bridge.test_state(true, true, false, "pedrozamecki");
+            let ready = Readiness::capture(&engine);
+            for code in [43001, 43011, 43002, 43003] {
+                assert!(ready.for_code(Kind::SubAction, code, "").is_empty(), "{code}");
+            }
+            let title = ready.for_code(Kind::SubAction, 43010, "");
+            assert_eq!(codes(&title), ["tiktok_not_owner"]);
+            assert!(!title[0].message.contains("change it"), "{}", title[0].message);
+            assert!(title[0].message.contains("pedrozamecki"), "{}", title[0].message);
+            engine.tiktok_bridge.test_state(false, false, false, "");
+            let send = Readiness::capture(&engine).for_code(Kind::SubAction, 43001, "");
+            assert_eq!(codes(&send), ["tiktok_bridge_not_ready"]);
+            assert!(!send[0].message.contains("change it"), "{}", send[0].message);
+        });
     }
 
     #[test]

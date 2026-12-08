@@ -38,6 +38,9 @@ pub(crate) struct Browser {
     child: Option<tokio::process::Child>,
     pub(crate) profile: PathBuf,
     pub(crate) name: String,
+    /// Ends the browser with Streamerz, also when Streamerz is killed.
+    #[cfg(windows)]
+    _job: Option<crate::core::renderer_job::RendererJob>,
 }
 
 impl Browser {
@@ -48,6 +51,52 @@ impl Browser {
             if tokio::time::timeout(grace, child.wait()).await.is_err() {
                 let _ = child.kill().await;
             }
+        }
+        remove_profile(std::mem::take(&mut self.profile)).await;
+    }
+}
+
+/// Removes a browser's folder once it has ended. Its helper processes end a moment after it and may
+/// still write there, so it is tried a few times.
+async fn remove_profile(profile: PathBuf) {
+    if profile.as_os_str().is_empty() {
+        return;
+    }
+    for _ in 0..10 {
+        if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+const PROFILE_PREFIX: &str = "streamerz-shot-";
+
+/// The folders of browsers whose Streamerz is gone (it was killed, so nothing removed them). Linux
+/// only: there a running Streamerz shows in /proc, so another one's browser is never touched.
+fn sweep_stale_profiles() {
+    #[cfg(target_os = "linux")]
+    {
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| sweep_in(&std::env::temp_dir()));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sweep_in(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(PROFILE_PREFIX))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !std::path::Path::new("/proc").join(pid.to_string()).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -64,7 +113,7 @@ impl Drop for Browser {
             Ok(runtime) => {
                 runtime.spawn(async move {
                     let _ = child.wait().await;
-                    let _ = std::fs::remove_dir_all(&profile);
+                    remove_profile(profile).await;
                 });
             }
             Err(_) => {
@@ -119,13 +168,19 @@ pub async fn take(ask: Ask, ready: impl FnOnce()) -> Result<Value, String> {
 /// A Chromium browser found on this computer, started with no window, a profile of its own (removed
 /// with it) and its debugging socket open.
 pub(crate) fn launch(width: u32, height: u32, mute: bool) -> Result<Browser, String> {
+    launch_with(width, height, mute, &[])
+}
+
+/// `launch`, with `extra` switches for the browser.
+pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -> Result<Browser, String> {
     use crate::browsers::BrowserEngine;
     let browser = crate::browsers::installed()
         .into_iter()
         .find(|b| matches!(b.engine, BrowserEngine::Chromium | BrowserEngine::Edge))
         .ok_or("This needs Chrome, Chromium, Brave or Edge on this computer, and none was found.")?;
+    sweep_stale_profiles();
     let profile = std::env::temp_dir().join(format!(
-        "streamerz-shot-{}-{}",
+        "{PROFILE_PREFIX}{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -147,20 +202,38 @@ pub(crate) fn launch(width: u32, height: u32, mute: bool) -> Result<Browser, Str
     if mute {
         command.arg("--mute-audio");
     }
-    // In Flatpak, the browser is the host's.
-    let child = tokio::process::Command::from(crate::sandbox::on_host(command))
+    command.args(extra);
+    // In Flatpak, the browser is the host's. It ends with Streamerz, also when Streamerz is killed
+    // (a TikTok live's browser runs for hours).
+    let mut command = tokio::process::Command::from(crate::sandbox::on_host_tied(command));
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
+        .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    // SAFETY: only an async-signal-safe system call runs between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let child = command.spawn();
     // Made before the start, so the folder goes also when the browser does not start.
     let mut started = Browser {
         child: None,
         profile,
         name: browser.name.to_string(),
+        #[cfg(windows)]
+        _job: None,
     };
-    started.child = Some(child.map_err(|e| format!("cannot start {}: {e}", browser.name))?);
+    let child = child.map_err(|e| format!("cannot start {}: {e}", browser.name))?;
+    #[cfg(windows)]
+    {
+        started._job = crate::core::renderer_job::RendererJob::attach(&child).ok();
+    }
+    started.child = Some(child);
     Ok(started)
 }
 
@@ -336,6 +409,34 @@ async fn drive(profile: &std::path::Path, ask: &Ask, ready: impl FnOnce()) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_streamerz_leaves_no_browser_folder_behind_but_a_running_ones_stay() {
+        let dir = std::env::temp_dir().join(format!("streamerz-sweep-test-{}", std::process::id()));
+        let gone = dir.join(format!("{PROFILE_PREFIX}{}-0", u32::MAX - 1));
+        let own = dir.join(format!("{PROFILE_PREFIX}{}-0", std::process::id()));
+        let running = dir.join(format!("{PROFILE_PREFIX}1-0"));
+        let other = dir.join("unrelated-1-0");
+        for folder in [&gone, &own, &running, &other] {
+            std::fs::create_dir_all(folder.join("Default")).unwrap();
+        }
+        sweep_in(&dir);
+        assert!(!gone.exists());
+        assert!(own.exists() && running.exists() && other.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_browser_folder_goes_even_when_it_was_busy_a_moment() {
+        crate::engine::tests::run(async {
+            let dir = std::env::temp_dir().join(format!("streamerz-remove-test-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("Default")).unwrap();
+            remove_profile(dir.clone()).await;
+            assert!(!dir.exists());
+            remove_profile(PathBuf::new()).await;
+        });
+    }
 
     #[test]
     fn the_backdrop_is_a_colour_or_nothing() {

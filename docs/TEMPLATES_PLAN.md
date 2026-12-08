@@ -191,13 +191,37 @@ author, version, what is inside (counts and size), what it may do, what it needs
 
 0. An overlay alone imports the same way and lands on the Overlays page; an overlay can later be moved into
    a template (and taken out), since both are groups.
-1. Same `id` installed: offer Update (files and actions replaced, the user's values kept, new settings get
-   their default) or Keep both.
+1. Same `id` installed: offer Update or Keep both. The dialog first says what the update will do
+   (`package::plan`): the versions are compared part by part (same, update, or an older one, which is
+   only installed after its own question, `allowDowngrade`). Each action, command and timer, file
+   and value is recorded as the template put it here (`streamerzTemplateHash`, `template.installed`):
+   what nothing changed takes the new version (keeping its name and whether it is on), what was
+   changed here stays (`replaceChanged` puts the template's own back), files of the user's own and
+   their pages stay, and what is new or was deleted comes in turned off (`activateNew` leaves it on).
+   The user's values are kept and new settings get their default. Bundled examples have Replace
+   changes for the same recovery.
 2. Setup screen: the settings form, then each page with **Add to OBS** (section 10), ticked off as done.
 
 **Export**: Overlays page or Groups, Export, As file. Checks before writing: every file a page links exists,
 every setting has a label, unused permissions, total size, no secrets (the same scan as `dev/scan_secrets.py`
 patterns on text files), user values are not exported unless ticked.
+
+A package can carry settings across a key rename in its `meta.template.migrations` map. For example,
+`{"1.0.0":{"addedReply":"msgAdded"}}` copies `addedReply` from a matching installation at version
+1.0.0 to the new `msgAdded` setting, when its type fits and `msgAdded` has no valid local value.
+Provide a mapping for each older version the update supports. Stored values, including translated
+replies, take precedence over values included by the template author.
+
+The built-in Song requests template also recognizes its original unversioned group. Choose it again
+in Actions > Templates and select Update song requests; the form lists what will happen first. Each
+action is known by its Spotify operation, never by its name, and a copy made with Duplicate never
+stands for it. On an older version, actions nothing changed get the new steps; changed ones keep
+their steps, typed-in replies and extra sub-actions and only get the new `%group.*%` settings and any
+missing replies. Running Update at the same version preserves the installation unless an override is
+selected. A forward update adds missing commands turned off and limits them to the platforms the
+other commands use. A newer version here is left alone. Action IDs, names, aliases, who can
+use a command and whether it is on always stay. The MCP `add_template` tool takes `preview`,
+`replaceChanged`, `activateNew` and `allowDowngrade`.
 
 ## 10. OBS
 

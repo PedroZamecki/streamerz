@@ -144,6 +144,13 @@ pub(crate) fn lookup_on_disk(url: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+#[cfg(test)]
+pub(crate) fn cache_for_test(url: &str, path: PathBuf) {
+    KNOWN.with_borrow_mut(|known| {
+        known.insert(url.to_owned(), path);
+    });
+}
+
 /// The file named `stem`, whatever kind of picture it is (an empty one is not a picture).
 fn on_disk(stem: &str) -> Option<PathBuf> {
     on_disk_in(&dir(), stem)

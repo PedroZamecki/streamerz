@@ -23,7 +23,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.4.2";
+pub const EXTENSION_VERSION: &str = "1.5.0";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -228,7 +228,7 @@ pub fn set_up(c: &crate::Config) -> bool {
     !c.tiktok.bridge_token.is_empty()
 }
 
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     (0..4).map(|_| format!("{:016x}", crate::math::secure_u64())).collect()
 }
 
@@ -534,7 +534,7 @@ fn build() -> String {
 }
 
 /// Only the owner can read them: config.json holds the token. Written atomically via a temp file.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     let private = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
     #[cfg(not(unix))]
@@ -587,6 +587,12 @@ pub fn status(e: &Engine) -> Value {
         "version": b.version(),
         "latestVersion": EXTENSION_VERSION,
         "outdated": b.is_outdated(),
+        "relays": b.relays(),
+        "moderationHandoff": b.supports_moderation_handoff(),
+        // The ways the live is read, while it is: native, extension, browser.
+        "feeds": e.tiktok().map(|t| t.feeds().iter().map(|(feed, state)| json!({
+            "feed": feed.id(), "state": state.id()
+        })).collect::<Vec<_>>()).unwrap_or_default(),
         "refused": b.refused(),
         "refusalKind": *b.refusal_kind.borrow(),
         "folder": folder().display().to_string(),
@@ -645,7 +651,67 @@ pub struct Bridge {
     refusal_kind: RefCell<Option<&'static str>>,
     warming: std::cell::Cell<bool>,
     refresh_pending: std::cell::Cell<bool>,
+    /// The extension can relay a live's WebSocket (it said "relay" in its hello).
+    relays: std::cell::Cell<bool>,
+    /// The extension can explicitly hand off moderation to a signed-in TikTok tab.
+    moderation_handoff: std::cell::Cell<bool>,
+    /// Bumped whenever the connection, browser session cookie, or signed-in account changes.
+    session_epoch: std::cell::Cell<u64>,
+    /// Where the relayed socket's frames go, while one is open.
+    relay: RefCell<Option<mpsc::Sender<Relayed>>>,
 }
+
+/// Validates a TikTok handle (strip leading `@`, 1..=64 ASCII alphanumeric/dot/underscore, not `.` or `..`).
+pub fn validate_tiktok_handle(raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_start_matches('@');
+    if clean.is_empty()
+        || clean.len() > 64
+        || matches!(clean, "." | "..")
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+    {
+        return None;
+    }
+    Some(clean.to_owned())
+}
+
+/// Which native TikTok page an explicit moderation handoff should focus or open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffTarget {
+    /// The channel's LIVE room (`https://www.tiktok.com/@<channel>/live`).
+    Live,
+    /// A specific viewer's TikTok profile (`https://www.tiktok.com/@<user>`).
+    UserProfile(String),
+}
+
+/// Confirmed browser tab handoff returned by the opt-in TikTok extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffOutcome {
+    pub url: String,
+    pub reused_tab: bool,
+}
+
+/// Explicit failure categories for a TikTok moderation handoff (never silently retried).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffError {
+    NotConnected,
+    UnsupportedExtension,
+    LoginRequired,
+    InvalidTarget,
+    StaleSession,
+    Timeout,
+    Failed(String),
+}
+
+/// What the extension's relayed WebSocket says.
+pub enum Relayed {
+    Frame(Vec<u8>),
+    Closed(String),
+}
+
+const RELAY_FRAMES: usize = 4;
+const RELAY_FRAME_BYTES: usize = 1 << 20;
 
 impl Bridge {
     pub fn is_connected(&self) -> bool {
@@ -734,6 +800,229 @@ impl Bridge {
         *self.user.borrow_mut() = user.into();
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_handoff_link(
+        &self,
+        ready: bool,
+        login_required: bool,
+        user: &str,
+        supports_handoff: bool,
+    ) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let serial = self.serial.get().wrapping_add(1);
+        self.serial.set(serial);
+        self.session_epoch.set(self.session_epoch.get().wrapping_add(1));
+        *self.link.borrow_mut() = Some(Link {
+            tx,
+            pending: HashMap::new(),
+            next: 0,
+            serial,
+        });
+        self.ready.set(ready);
+        self.login_required.set(login_required);
+        self.moderation_handoff.set(supports_handoff);
+        *self.user.borrow_mut() = user.into();
+        self.error.borrow_mut().clear();
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_bump_session_epoch(&self) {
+        self.session_epoch.set(self.session_epoch.get().wrapping_add(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reply(&self, id: u64, reply: Value) -> bool {
+        let waiting = self
+            .link
+            .borrow_mut()
+            .as_mut()
+            .and_then(|link| link.pending.remove(&id));
+        match waiting {
+            Some(tx) => tx.send(reply).is_ok(),
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_disconnect(&self) {
+        self.disconnect();
+    }
+
+    /// Whether the connected extension can relay a live's WebSocket (1.5.0 and newer).
+    pub fn relays(&self) -> bool {
+        self.is_connected() && self.relays.get()
+    }
+
+    /// Whether the connected extension supports explicit native moderation handoff.
+    pub fn supports_moderation_handoff(&self) -> bool {
+        self.is_connected() && self.moderation_handoff.get()
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial.get()
+    }
+
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch.get()
+    }
+
+    /// Explicitly opens or focuses the signed-in user's native TikTok LIVE moderation page or
+    /// user profile in the authorized browser. Never exports cookies or triggers moderation actions.
+    pub async fn open_moderation_handoff(
+        &self,
+        channel: &str,
+        target: HandoffTarget,
+        timeout: Duration,
+    ) -> Result<HandoffOutcome, HandoffError> {
+        let Some(clean_channel) = validate_tiktok_handle(channel) else {
+            return Err(HandoffError::InvalidTarget);
+        };
+        if !self.is_connected() {
+            return Err(HandoffError::NotConnected);
+        }
+        if !self.supports_moderation_handoff() {
+            return Err(HandoffError::UnsupportedExtension);
+        }
+        if self.login_required() || !self.ready() || self.user().is_empty() {
+            return Err(HandoffError::LoginRequired);
+        }
+        let expected_serial = self.serial.get();
+        let expected_epoch = self.session_epoch.get();
+        let expected_user = self.user();
+        let (target_kind, user_handle) = match target {
+            HandoffTarget::Live => ("live", None),
+            HandoffTarget::UserProfile(raw) => {
+                let Some(clean_user) = validate_tiktok_handle(&raw) else {
+                    return Err(HandoffError::InvalidTarget);
+                };
+                ("user_profile", Some(clean_user))
+            }
+        };
+        let mut msg = json!({
+            "op": "moderation_handoff",
+            "channel": clean_channel,
+            "target": target_kind,
+        });
+        if let Some(ref user) = user_handle {
+            msg["user"] = json!(user);
+        }
+        let reply = self.call_raw_with_timeout(msg, timeout).await?;
+        if self.serial.get() != expected_serial
+            || self.session_epoch.get() != expected_epoch
+            || self.user() != expected_user
+        {
+            return Err(HandoffError::StaleSession);
+        }
+        if let Some(err) = reply.get("error").and_then(Value::as_str) {
+            return match reply["code"].as_str() {
+                Some("stale_session") => Err(HandoffError::StaleSession),
+                Some("invalid_target") => Err(HandoffError::InvalidTarget),
+                Some("login_required") => Err(HandoffError::LoginRequired),
+                _ => Err(HandoffError::Failed(err.to_string())),
+            };
+        }
+        let ok = reply["ok"].as_bool().unwrap_or(false);
+        let url = reply["url"].as_str().unwrap_or_default();
+        if !ok || !url.starts_with("https://www.tiktok.com/@") {
+            return Err(HandoffError::Failed("invalid handoff reply from extension".into()));
+        }
+        Ok(HandoffOutcome {
+            url: url.to_owned(),
+            reused_tab: reply["reused"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// Opens `url` (a live's WebSocket) in the extension's TikTok frame. Its frames come on the
+    /// receiver until it closes, the extension goes, or another relay replaces it.
+    pub async fn relay_open(&self, url: &str) -> Result<mpsc::Receiver<Relayed>, String> {
+        if !self.relays() {
+            return Err(NOT_CONNECTED.into());
+        }
+        let (tx, rx) = mpsc::channel(RELAY_FRAMES);
+        *self.relay.borrow_mut() = Some(tx);
+        // The frame gives the socket 20 seconds to open.
+        let opened = tokio::time::timeout(
+            Duration::from_secs(25),
+            self.call_with(json!({"op": "relay_open", "url": url}), true),
+        )
+        .await
+        .unwrap_or_else(|_| Err("the extension's TikTok frame didn't answer".into()));
+        if let Err(err) = opened {
+            self.relay.borrow_mut().take();
+            return Err(err);
+        }
+        Ok(rx)
+    }
+
+    /// Sends `bytes` on the relayed socket (a heartbeat, an ack). No answer is awaited: a socket that
+    /// stopped working shows in what it no longer receives.
+    pub fn relay_send(&self, bytes: &[u8]) {
+        use base64::Engine as _;
+        if let Some(link) = self.link.borrow().as_ref() {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let _ = link.tx.send(json!({"op": "relay_send", "data": data}).to_string());
+        }
+    }
+
+    pub fn relay_close(&self) {
+        self.relay.borrow_mut().take();
+        if let Some(link) = self.link.borrow().as_ref() {
+            let _ = link.tx.send(json!({"op": "relay_close"}).to_string());
+        }
+    }
+
+    /// The extension's frame missed what the other ways got, more than once: it starts over with a new
+    /// TikTok frame (and a new relay).
+    pub fn relay_reset(&self) {
+        self.relay.borrow_mut().take();
+        if let Some(link) = self.link.borrow().as_ref() {
+            let _ = link.tx.send(json!({"op": "relay_close", "reset": true}).to_string());
+        }
+    }
+
+    /// Ends the extension's connection: it connects again by itself within seconds, with everything
+    /// started over (for an extension whose reads keep falling behind).
+    pub fn restart(&self) {
+        if self.is_connected() {
+            self.disconnect();
+            crate::say("TikTok: the browser extension disconnected".into());
+        }
+    }
+
+    /// A pushed relay message from the extension (no request ID). False when it isn't one.
+    fn relayed(&self, v: &Value) -> bool {
+        use base64::Engine as _;
+        let message = match v["op"].as_str() {
+            Some("relay_frame") => {
+                let data = v["data"].as_str().unwrap_or_default();
+                if data.len() > RELAY_FRAME_BYTES.div_ceil(3) * 4 {
+                    self.relay.borrow_mut().take();
+                    return true;
+                }
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+                    return true;
+                };
+                if bytes.len() > RELAY_FRAME_BYTES {
+                    self.relay.borrow_mut().take();
+                    return true;
+                }
+                Relayed::Frame(bytes)
+            }
+            Some("relay_closed") => {
+                let why = v["reason"].as_str().filter(|r| !r.is_empty()).unwrap_or("closed");
+                Relayed::Closed(format!("the extension's connection {why}"))
+            }
+            _ => return false,
+        };
+        let closed = matches!(message, Relayed::Closed(_));
+        let mut relay = self.relay.borrow_mut();
+        if relay.as_ref().is_some_and(|tx| tx.try_send(message).is_err()) || closed {
+            relay.take();
+        }
+        true
+    }
+
     /// Browser cookies stay in memory and are requested only when the reader connects.
     pub async fn session(&self) -> String {
         if !self.is_connected() {
@@ -764,12 +1053,52 @@ impl Bridge {
         self.login_required.set(false);
         self.warming.set(false);
         self.refresh_pending.set(false);
+        self.relays.set(false);
+        self.moderation_handoff.set(false);
+        self.session_epoch.set(self.session_epoch.get().wrapping_add(1));
+        if let Some(relay) = self.relay.borrow_mut().take() {
+            let _ = relay.try_send(Relayed::Closed("the extension disconnected".into()));
+        }
         self.error.borrow_mut().clear();
         crate::host::changed();
     }
 
+    /// Sends one raw request with an explicit timeout and no side effects on the reader's `ready` flag.
+    async fn call_raw_with_timeout(&self, mut msg: Value, timeout: Duration) -> Result<Value, HandoffError> {
+        let (rx, id, serial) = {
+            let mut link = self.link.borrow_mut();
+            let l = link.as_mut().ok_or(HandoffError::NotConnected)?;
+            l.next += 1;
+            let id = l.next;
+            msg["id"] = id.into();
+            let (tx, rx) = oneshot::channel();
+            l.pending.insert(id, tx);
+            if l.tx.send(msg.to_string()).is_err() {
+                l.pending.remove(&id);
+                return Err(HandoffError::NotConnected);
+            }
+            (rx, id, l.serial)
+        };
+        let _pending = PendingCall {
+            bridge: self,
+            serial,
+            id,
+        };
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_)) => Err(HandoffError::StaleSession),
+            Err(_) => Err(HandoffError::Timeout),
+        }
+    }
+
     /// One request to the extension; its answer, or its error.
-    async fn call(&self, mut msg: Value) -> Result<Value, String> {
+    async fn call(&self, msg: Value) -> Result<Value, String> {
+        self.call_with(msg, false).await
+    }
+
+    /// `quiet`: a failure says nothing about the account or signing (a relay that didn't open), so it
+    /// leaves the extension's state alone.
+    async fn call_with(&self, mut msg: Value, quiet: bool) -> Result<Value, String> {
         let (rx, id, serial) = {
             let mut link = self.link.borrow_mut();
             let l = link.as_mut().ok_or(NOT_CONNECTED)?;
@@ -793,7 +1122,7 @@ impl Bridge {
             Ok(Ok(v)) => v,
             Ok(Err(_)) => return Err(NOT_CONNECTED.into()),
             Err(_) => {
-                if self.serial.get() == serial {
+                if self.serial.get() == serial && !quiet {
                     if let Some(l) = self.link.borrow_mut().as_mut().filter(|l| l.serial == serial) {
                         l.pending.retain(|_, tx| !tx.is_closed());
                     }
@@ -805,7 +1134,7 @@ impl Bridge {
         };
         match v.get("error").and_then(Value::as_str) {
             Some(err) => {
-                if self.serial.get() == serial {
+                if self.serial.get() == serial && !quiet {
                     self.ready.set(false);
                     self.login_required
                         .set(v["code"] == "login_required" || err.starts_with("Log in to TikTok"));
@@ -1015,6 +1344,77 @@ pub async fn unpin_comment(e: &Rc<Engine>) -> Result<(), String> {
     webcast_post(e, "pin_comment", json!({"action_type": 2})).await
 }
 
+/// How long a TikTok LIVE mute lasts: TikTok's own choices (5 s, 30 s, 1 min, 5 min) or the whole
+/// live (0). A longer timeout becomes the whole live, a shorter one the next choice up.
+pub fn mute_seconds(secs: u64) -> u64 {
+    match secs {
+        0 => 0,
+        1..=5 => 5,
+        6..=30 => 30,
+        31..=60 => 60,
+        61..=300 => 300,
+        _ => 0,
+    }
+}
+
+/// The mute TikTok's live page sends: (silence type, duration). Type 0 is the whole live.
+fn silence(secs: u64) -> (u8, u64) {
+    match mute_seconds(secs) {
+        0 => (0, 0),
+        secs => (1, secs),
+    }
+}
+
+/// Mutes a viewer in the live being read, as TikTok's live page does for its host and moderators.
+pub async fn mute(e: &Rc<Engine>, user_id: &str, sec_uid: &str, secs: u64) -> Result<(), String> {
+    let (silence_type, duration) = silence(secs);
+    webcast_post(
+        e,
+        "silence",
+        json!({"user_id": user_id, "sec_user_id": sec_uid, "silence_type": silence_type, "duration": duration}),
+    )
+    .await
+}
+
+/// Lets a muted viewer comment again.
+pub async fn unmute(e: &Rc<Engine>, user_id: &str, sec_uid: &str) -> Result<(), String> {
+    webcast_post(e, "unsilence", json!({"user_id": user_id, "sec_user_id": sec_uid})).await
+}
+
+/// Removes a viewer from the live and keeps them out of it (TikTok's Block in a live).
+pub async fn block(e: &Rc<Engine>, user_id: &str, sec_uid: &str) -> Result<(), String> {
+    webcast_post(e, "kick/user", json!({"kick_uid": user_id, "sec_kick_uid": sec_uid})).await
+}
+
+/// What TikTok's profile card says about `target_uid` in the live being read: `sec_uid`, and under
+/// `user_attr` whether they moderate it (`is_admin`, `admin_permissions`: 2 mute, 3 block) or are muted.
+pub async fn profile_card(e: &Rc<Engine>, target_uid: &str) -> Result<Value, String> {
+    let room = e
+        .tiktok()
+        .and_then(|t| t.room_id())
+        .ok_or("TikTok isn't connected to a live")?;
+    let b = &e.tiktok_bridge;
+    let mut params = b.params().await?;
+    params.retain(|(key, _)| !["room_id", "aid"].contains(&key.as_str()));
+    params.extend([
+        ("current_room_id".into(), room),
+        ("owner_user_id".into(), crate::webcast::room_facts().owner),
+        ("target_uid".into(), target_uid.into()),
+        ("aid".into(), "1988".into()),
+        ("request_from".into(), "profile_card_v2".into()),
+    ]);
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", uri_component(k), uri_component(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let (status, body) = b
+        .fetch(&format!("https://webcast.tiktok.com/webcast/user/?{query}"), json!({}))
+        .await?;
+    answer(status, &body)?;
+    Ok(body["data"].clone())
+}
+
 /// The public reader's room endpoint, signed by the browser when public lookup fails.
 pub(crate) async fn room_id(e: &Rc<Engine>, channel: &str) -> Result<u64, crate::webcast::RoomLookupError> {
     use crate::webcast::RoomLookupError;
@@ -1061,6 +1461,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
     b.ready.set(false);
     b.login_required.set(false);
     let previous = b.user();
+    b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
     b.user.borrow_mut().clear();
     b.uid.borrow_mut().clear();
     b.avatar.borrow_mut().clear();
@@ -1098,6 +1499,9 @@ fn warm(e: &Rc<Engine>, serial: u64) {
                 if user.is_empty() {
                     b.uid.borrow_mut().clear();
                     b.login_required.set(true);
+                }
+                if previous != user {
+                    b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
                 }
                 // Passport sometimes omits the avatar. Reuse signed search, then public profile once.
                 if b.avatar().is_empty() && !user.is_empty() {
@@ -1159,7 +1563,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
     });
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -1228,6 +1632,16 @@ where
     b.disconnect();
     let ver = hello["version"].as_str().unwrap_or("").to_string();
     *b.version.borrow_mut() = ver;
+    b.relays.set(
+        hello["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f == "relay")),
+    );
+    b.moderation_handoff.set(
+        hello["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f == "moderation_handoff")),
+    );
     *b.link.borrow_mut() = Some(Link {
         tx,
         pending: HashMap::new(),
@@ -1264,7 +1678,12 @@ where
                         continue;
                     }
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                    if v["op"] == "session_changed" { warm(&e, serial); continue; }
+                    if v["op"] == "session_changed" {
+                        b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
+                        warm(&e, serial);
+                        continue;
+                    }
+                    if b.relayed(&v) { continue; }
                     let Some(id) = v["id"].as_u64() else { continue };
                     let waiting = b
                         .link
@@ -1303,6 +1722,21 @@ where
 }
 
 #[cfg(test)]
+mod moderation_tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_becomes_one_of_tiktoks_mutes() {
+        assert_eq!(silence(0), (0, 0), "0 is the whole live");
+        assert_eq!(silence(1), (1, 5));
+        assert_eq!(silence(30), (1, 30));
+        assert_eq!(silence(45), (1, 60));
+        assert_eq!(silence(300), (1, 300));
+        assert_eq!(silence(600), (0, 0), "longer than TikTok offers: the whole live");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn pairing_refusals_explain_the_repair_without_exposing_supplied_tokens() {
@@ -1325,6 +1759,32 @@ mod tests {
         assert_ne!(bridge.refused(), "an unrelated connection failed");
         assert!(super::older("1.3.0", super::EXTENSION_VERSION));
         assert!(!super::older(super::EXTENSION_VERSION, super::EXTENSION_VERSION));
+    }
+
+    #[test]
+    fn a_relayed_live_passes_its_frames_and_ends_with_the_extension() {
+        let bridge = super::Bridge::default();
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        *bridge.link.borrow_mut() = Some(super::Link {
+            tx,
+            pending: Default::default(),
+            next: 0,
+            serial: 1,
+        });
+        bridge.relays.set(true);
+        let (sink, mut frames) = tokio::sync::mpsc::channel(RELAY_FRAMES);
+        *bridge.relay.borrow_mut() = Some(sink);
+        assert!(bridge.relayed(&serde_json::json!({"op": "relay_frame", "data": "AP8K"})));
+        assert!(matches!(frames.try_recv(), Ok(super::Relayed::Frame(b)) if b == [0, 255, 10]));
+        assert!(!bridge.relayed(&serde_json::json!({"id": 4})), "answers aren't pushes");
+        // Heartbeats and acks go out with no answer awaited.
+        bridge.relay_send(&[1, 2]);
+        let sent: serde_json::Value = serde_json::from_str(&wire.try_recv().unwrap()).unwrap();
+        assert_eq!(sent, serde_json::json!({"op": "relay_send", "data": "AQI="}));
+        // The extension going ends the relay.
+        bridge.disconnect();
+        assert!(matches!(frames.try_recv(), Ok(super::Relayed::Closed(_))));
+        assert!(!bridge.relays());
     }
 
     #[test]
@@ -1757,5 +2217,127 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
         assert_eq!(parsed["token"], c.tiktok.bridge_token);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moderation_handoff_validates_handles_capabilities_timeout_and_stale_sessions() {
+        assert_eq!(validate_tiktok_handle(" @Creator.1_ "), Some("Creator.1_".into()));
+        assert_eq!(validate_tiktok_handle(""), None);
+        assert_eq!(validate_tiktok_handle(".."), None);
+        assert_eq!(validate_tiktok_handle("a/b"), None);
+        assert_eq!(validate_tiktok_handle("a b"), None);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let bridge = Bridge::default();
+                assert_eq!(
+                    bridge
+                        .open_moderation_handoff("creator", HandoffTarget::Live, Duration::from_millis(50))
+                        .await,
+                    Err(HandoffError::NotConnected)
+                );
+
+                // Connected without moderation_handoff feature.
+                let _rx = bridge.test_handoff_link(true, false, "creator", false);
+                assert!(!bridge.supports_moderation_handoff());
+                assert_eq!(
+                    bridge
+                        .open_moderation_handoff("creator", HandoffTarget::Live, Duration::from_millis(50))
+                        .await,
+                    Err(HandoffError::UnsupportedExtension)
+                );
+
+                // Connected with feature, but signed out.
+                let _rx = bridge.test_handoff_link(true, true, "", true);
+                assert!(bridge.supports_moderation_handoff());
+                assert_eq!(
+                    bridge
+                        .open_moderation_handoff("creator", HandoffTarget::Live, Duration::from_millis(50))
+                        .await,
+                    Err(HandoffError::LoginRequired)
+                );
+
+                // Invalid channel or user handle.
+                let mut rx = bridge.test_handoff_link(true, false, "creator", true);
+                assert_eq!(
+                    bridge
+                        .open_moderation_handoff("../bad", HandoffTarget::Live, Duration::from_millis(50))
+                        .await,
+                    Err(HandoffError::InvalidTarget)
+                );
+                assert_eq!(
+                    bridge
+                        .open_moderation_handoff(
+                            "creator",
+                            HandoffTarget::UserProfile("bad user".into()),
+                            Duration::from_millis(50),
+                        )
+                        .await,
+                    Err(HandoffError::InvalidTarget)
+                );
+
+                // Successful handoff reusing an existing tab.
+                let call = bridge.open_moderation_handoff("creator", HandoffTarget::Live, Duration::from_millis(200));
+                let (res, ()) = tokio::join!(call, async {
+                    let raw = rx.recv().await.unwrap();
+                    let sent: Value = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(sent["op"], "moderation_handoff");
+                    assert_eq!(sent["channel"], "creator");
+                    assert_eq!(sent["target"], "live");
+                    let id = sent["id"].as_u64().unwrap();
+                    assert!(bridge.test_reply(
+                        id,
+                        json!({"id": id, "ok": true, "reused": true, "url": "https://www.tiktok.com/@creator/live"})
+                    ));
+                });
+                assert_eq!(
+                    res,
+                    Ok(HandoffOutcome {
+                        url: "https://www.tiktok.com/@creator/live".into(),
+                        reused_tab: true,
+                    })
+                );
+
+                // Timeout when extension does not answer.
+                assert_eq!(
+                    bridge
+                        .open_moderation_handoff("creator", HandoffTarget::Live, Duration::from_millis(20))
+                        .await,
+                    Err(HandoffError::Timeout)
+                );
+                let _ = rx.try_recv();
+
+                // Stale session mid-flight (session_epoch bumps before reply arrives).
+                let call = bridge.open_moderation_handoff(
+                    "creator",
+                    HandoffTarget::UserProfile("viewer".into()),
+                    Duration::from_millis(200),
+                );
+                let (res, ()) = tokio::join!(call, async {
+                    let raw = rx.recv().await.unwrap();
+                    let sent: Value = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(sent["target"], "user_profile");
+                    assert_eq!(sent["user"], "viewer");
+                    let id = sent["id"].as_u64().unwrap();
+                    bridge.test_bump_session_epoch();
+                    assert!(bridge.test_reply(
+                        id,
+                        json!({"id": id, "ok": true, "reused": false, "url": "https://www.tiktok.com/@viewer"})
+                    ));
+                });
+                assert_eq!(res, Err(HandoffError::StaleSession));
+
+                // Disconnect mid-flight resolves to StaleSession and clears handoff support.
+                let call = bridge.open_moderation_handoff("creator", HandoffTarget::Live, Duration::from_millis(200));
+                let (res, ()) = tokio::join!(call, async {
+                    let _ = rx.recv().await.unwrap();
+                    bridge.test_disconnect();
+                });
+                assert_eq!(res, Err(HandoffError::StaleSession));
+                assert!(!bridge.supports_moderation_handoff());
+            });
     }
 }

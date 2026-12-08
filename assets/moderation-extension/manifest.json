@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Streamerz Chat Moderation",
+  "version": "1.1.0",
+  "description": "Share raid highlights and held messages from moderator chat tabs you connect to Streamerz.",
+  "minimum_chrome_version": "116",
+  "permissions": ["activeTab", "scripting"],
+  "background": {"service_worker": "bridge.js"},
+  "action": {"default_title": "Connect this moderator chat to Streamerz"}
+}

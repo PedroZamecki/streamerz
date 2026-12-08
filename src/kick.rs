@@ -1773,12 +1773,27 @@ fn kick_chat_modes(value: &Value) -> Option<crate::engine::ChatModes> {
     Some(crate::engine::ChatModes {
         emote_only: enabled("emotes_mode")?,
         slow_seconds: if enabled("slow_mode")? {
-            value["message_interval"]
-                .as_u64()
-                .or_else(|| value["slow_mode"]["message_interval"].as_u64())
+            Some(
+                value["message_interval"]
+                    .as_u64()
+                    .or_else(|| value["slow_mode"]["message_interval"].as_u64())
+                    .unwrap_or(0),
+            )
         } else {
             None
         },
+        follower_minutes: if enabled("followers_mode").unwrap_or(false) {
+            Some(
+                value["following_min_duration"]
+                    .as_u64()
+                    .or_else(|| value["followers_mode"]["min_duration"].as_u64())
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        },
+        subscriber_only: enabled("subscribers_mode").unwrap_or(false),
+        ..Default::default()
     })
 }
 
@@ -1796,6 +1811,9 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
         "ChatroomUpdatedEvent" => {
             let modes = kick_chat_modes(data);
             engine.set_chat_modes("kick", modes);
+            if let Some(m) = modes {
+                crate::core::moderation_kick::chat_modes_event(engine, channel, &m);
+            }
             let enabled = |key: &str| data[key].as_bool().or_else(|| data[key]["enabled"].as_bool());
             if let Some(m) = modes {
                 args.insert("emoteMode".into(), m.emote_only.into());
@@ -2127,7 +2145,8 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 {
                     args.insert("duration".into(), dur.into());
                 }
-                engine.chat_pinned(p);
+                engine.chat_pinned(p.clone());
+                crate::core::moderation_kick::pin_event(engine, channel, true, &p.msg_id, &p.by);
                 kick(
                     engine,
                     T_KICK_MESSAGE_PINNED,
@@ -2139,9 +2158,11 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
         }
         "PinnedMessageDeletedEvent" => {
             engine.chat_unpinned("kick", "");
-            if let Some(id) = data.pointer("/message/id").and_then(Value::as_str) {
-                args.insert("messageId".into(), id.into());
+            let msg_id = data.pointer("/message/id").and_then(Value::as_str).unwrap_or("");
+            if !msg_id.is_empty() {
+                args.insert("messageId".into(), msg_id.into());
             }
+            crate::core::moderation_kick::pin_event(engine, channel, false, msg_id, "");
             kick(
                 engine,
                 T_KICK_MESSAGE_UNPINNED,
@@ -2151,6 +2172,7 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
             );
         }
         "MessageDeletedEvent" => {
+            crate::core::moderation_kick::message_deleted_event(engine, channel, data);
             let msg_id = data.pointer("/message/id").and_then(Value::as_str).unwrap_or("");
             engine.chat_remove("kick", msg_id, "");
             args.insert("messageId".into(), msg_id.into());
@@ -2345,25 +2367,120 @@ pub async fn kick_extras(engine: Rc<Engine>, channel: String, user_id: Option<u6
     }
 }
 
+/// What a channel's last live was called, from Kick's public list of past lives (no login): the
+/// official API says a title and category only while live.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LastLive {
+    pub title: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    /// When it started (Unix seconds).
+    pub since: Option<i64>,
+}
+
+/// The newest live in Kick's `videos` answer.
+fn last_live_from(videos: &Value) -> Option<LastLive> {
+    let live = videos.as_array()?.first()?;
+    let title = live["session_title"].as_str().unwrap_or_default().trim();
+    if title.is_empty() {
+        return None;
+    }
+    let texts = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().or_else(|| t["name"].as_str()))
+            .map(str::to_owned)
+            .collect()
+    };
+    // "2026-12-05 18:36:02", in UTC.
+    let since = live["start_time"]
+        .as_str()
+        .or_else(|| live["created_at"].as_str())
+        .and_then(|at| crate::fmt::parse_iso(&format!("{}Z", at.trim())));
+    Some(LastLive {
+        title: title.to_owned(),
+        category: texts(&live["categories"]).into_iter().next().unwrap_or_default(),
+        tags: texts(&live["tags"]),
+        since,
+    })
+}
+
+thread_local! {
+    static LAST_LIVE: std::cell::RefCell<Option<(String, std::time::Instant, Option<LastLive>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The channel's last live, asked at most every 10 minutes per channel.
+pub async fn last_live(channel: &str) -> Option<LastLive> {
+    let fresh = LAST_LIVE.with_borrow(|last| {
+        last.as_ref()
+            .filter(|(who, at, _)| {
+                who.eq_ignore_ascii_case(channel) && at.elapsed() < std::time::Duration::from_secs(600)
+            })
+            .map(|(_, _, live)| live.clone())
+    });
+    if let Some(live) = fresh {
+        return live;
+    }
+    let h = [("Accept".to_string(), "application/json".to_string())];
+    let url = format!(
+        "https://kick.com/api/v2/channels/{}/videos",
+        crate::commands::url_encode(channel)
+    );
+    let r = crate::http::request("GET", &url, &h, b"").await.ok()?;
+    let live = serde_json::from_slice::<Value>(&r.body)
+        .ok()
+        .and_then(|v| last_live_from(&v));
+    LAST_LIVE.with_borrow_mut(|last| *last = Some((channel.to_owned(), std::time::Instant::now(), live.clone())));
+    live
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_last_live_comes_from_the_newest_video() {
+        use super::*;
+        let videos = json!([{"session_title": "VOLTEEEEEI", "start_time": "2026-12-05 18:36:02",
+            "language": "Portuguese", "tags": ["lol"], "categories": [{"name": "League of Legends"}]},
+            {"session_title": "older"}]);
+        assert_eq!(
+            last_live_from(&videos),
+            Some(LastLive {
+                title: "VOLTEEEEEI".into(),
+                category: "League of Legends".into(),
+                tags: vec!["lol".into()],
+                since: crate::fmt::parse_iso("2026-12-05T18:36:02Z"),
+            })
+        );
+        assert!(last_live_from(&videos).and_then(|live| live.since).is_some());
+        assert_eq!(last_live_from(&json!([])), None);
+        assert_eq!(last_live_from(&json!({"message": "Not found"})), None);
+    }
+
+    #[test]
     fn chat_modes_read_initial_settings_and_updates() {
         use super::*;
-        let initial = json!({"emotes_mode": true, "slow_mode": true, "message_interval": 30});
-        let update = json!({"emotes_mode": {"enabled": false}, "slow_mode": {"enabled": true, "message_interval": 10}});
+        let initial = json!({"emotes_mode": true, "slow_mode": true, "message_interval": 30, "followers_mode": true, "following_min_duration": 10, "subscribers_mode": true});
+        let update = json!({"emotes_mode": {"enabled": false}, "slow_mode": {"enabled": true, "message_interval": 10}, "followers_mode": {"enabled": true, "min_duration": 0}, "subscribers_mode": {"enabled": false}});
         assert_eq!(
             kick_chat_modes(&initial),
             Some(crate::engine::ChatModes {
                 emote_only: true,
-                slow_seconds: Some(30)
+                slow_seconds: Some(30),
+                follower_minutes: Some(10),
+                subscriber_only: true,
+                ..Default::default()
             })
         );
         assert_eq!(
             kick_chat_modes(&update),
             Some(crate::engine::ChatModes {
                 emote_only: false,
-                slow_seconds: Some(10)
+                slow_seconds: Some(10),
+                follower_minutes: Some(0),
+                subscriber_only: false,
+                ..Default::default()
             })
         );
         assert_eq!(kick_chat_modes(&json!({})), None);

@@ -598,8 +598,27 @@ test("line renders tags and costs on messages and alerts", () => {
     assert.equal(line.children.find(e => e.className === "sz-tag").textContent, "First");
     const cost = line.children.find(e => e.className === "sz-cost");
     assert.equal(cost.children[0].className, "sz-icon");
-    assert.equal(cost.children[1], "500");
+    assert.equal(cost.children[1].className, "sz-count");
+    assert.equal(cost.children[1].textContent, "500");
   }
+});
+
+test("offEvent keeps other listeners and removes the topic from the connection after the last one", () => {
+  const { streamerz, state, flushNextTimer } = loadClient();
+  const a = () => assert.fail("removed likes listener called");
+  let count = 0;
+  const b = () => count++;
+  streamerz.event("TikTok.Like", a).event("TikTok.Like", b);
+  flushNextTimer();
+  const ws = state.sockets.at(-1);
+  streamerz.offEvent("TikTok.Like", a);
+  assert.equal(state.timers.size, 0);
+  ws.onmessage({data: JSON.stringify({event: {source:"TikTok", type:"Like"}, data: {likeCount:1}})});
+  assert.equal(count, 1);
+  streamerz.offEvent("TikTok.Like", b);
+  flushNextTimer();
+  assert.equal(ws.closed, true);
+  assert.ok(!new URL(state.sockets.at(-1).url).searchParams.getAll("event").includes("TikTok.Like"));
 });
 
 test("Play preserves exit direction and reveals hidden elements", () => {
@@ -678,4 +697,28 @@ test("events under their older names still reach the page, live and from Test", 
   got.length = 0;
   ws.onmessage({ data: JSON.stringify({ event: { source: "Test", type: "Demo" }, data: { events: [["ObsStudio.SceneChanged", { sceneName: "Intro" }]] } }) });
   assert.deepEqual(plain(got), [["ObsStudio.SceneChanged", { sceneName: "Intro" }, "Obs.SceneChanged"]]);
+});
+
+test("words applies emote modifiers, stacks zero-width overlays, and renders cheermote bits", () => {
+  const { streamerz } = loadClient();
+  const frag = streamerz.words({
+    parts: [
+      { e: "Kappa", u: "https://e/kappa", mods: ["flipX", "wide", "cursed"], over: [{ e: "PETPET", u: "https://e/pet" }] },
+      { t: " " },
+      { e: "Cheer100", u: "https://e/cheer", bits: 100, color: "#9c3ee8" },
+    ],
+  });
+  assert.equal(frag.children.length, 3);
+  const stack = frag.children[0];
+  assert.equal(stack.className, "sz-emote-stack");
+  assert.equal(stack.children.length, 2);
+  assert.equal(stack.children[0].style.transform, "scaleX(-1) scaleX(2)");
+  assert.ok(stack.children[0].style.filter.includes("contrast(2.5)"));
+  assert.equal(stack.children[1].className, "sz-emote sz-emote-over");
+  assert.equal(stack.children[1].style.transform, "scaleX(-1)");
+  const cheer = frag.children[2];
+  assert.equal(cheer.className, "sz-cheer");
+  assert.equal(cheer.children[1].className, "sz-bits");
+  assert.equal(cheer.children[1].textContent, "100");
+  assert.equal(cheer.children[1].style.color, "#9c3ee8");
 });

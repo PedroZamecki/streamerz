@@ -69,6 +69,7 @@ fn begin(engine: &Rc<Engine>) -> Result<(u64, crate::twitch::TwitchHandle), Stri
 }
 fn finish(engine: &Engine, generation: u64, result: Result<Value, String>) {
     let key = account(engine);
+    let mut synced = None;
     STATE.with_borrow_mut(|s| {
         if s.account != key || s.generation != generation {
             return;
@@ -76,6 +77,7 @@ fn finish(engine: &Engine, generation: u64, result: Result<Value, String>) {
         s.busy = false;
         match result {
             Ok(value) => {
+                synced = crate::twitch::twitch_chat_modes(&value).map(|m| (m, value["delay_available"] == true));
                 s.settings = Some(value);
                 s.error.clear();
             }
@@ -85,6 +87,9 @@ fn finish(engine: &Engine, generation: u64, result: Result<Value, String>) {
             }
         }
     });
+    if let Some((modes, has_delay)) = synced {
+        engine.update_twitch_chat_settings(modes, has_delay);
+    }
     crate::host::changed();
 }
 fn normalize(response: &Value) -> Result<Value, String> {

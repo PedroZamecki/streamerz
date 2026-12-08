@@ -1,5 +1,5 @@
 //! The inside of a button: a 14px icon in a quiet tone, then the label at 13px.
-use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::component::{button::Button, ActiveTheme, Icon};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -24,6 +24,44 @@ pub fn button_body(icon: Option<&str>, label: Option<String>, cx: &App) -> Div {
             )
         })
         .when_some(label, |body, label| body.child(label))
+}
+
+/// Gives a button its inside from `button_body`. Without a label it is a `CONTROL_HEIGHT` square with
+/// no side padding: the toolkit keeps a label's padding inside a button with children and clips what
+/// does not fit, so a fixed-width icon button showed only a sliver of its icon.
+pub fn with_body(button: Button, icon: Option<&str>, label: Option<String>, cx: &App) -> Button {
+    let icon_only = label.is_none();
+    let body = button_body(icon, label, cx);
+    // Unit tests see every inside its button cuts off (`clipped_bodies`); other builds have no probe.
+    #[cfg(all(test, feature = "test-support"))]
+    let body = body.relative().child(
+        canvas(
+            |_, _, _| {},
+            |bounds, _, window, _| {
+                if bounds.intersect(&window.content_mask().bounds) != bounds {
+                    CLIPPED.with(|clipped| clipped.borrow_mut().push(bounds));
+                }
+            },
+        )
+        .absolute()
+        .size_full(),
+    );
+    button
+        .when(icon_only, |button| {
+            button.w(px(crate::theme::CONTROL_HEIGHT)).px(px(0.))
+        })
+        .child(body)
+}
+
+#[cfg(all(test, feature = "test-support"))]
+thread_local! {
+    static CLIPPED: std::cell::RefCell<Vec<Bounds<Pixels>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The button insides cut off since the last call (test builds).
+#[cfg(all(test, feature = "test-support"))]
+pub fn clipped_bodies() -> Vec<Bounds<Pixels>> {
+    CLIPPED.with(|clipped| std::mem::take(&mut *clipped.borrow_mut()))
 }
 
 /// Logos drawn in one light grey (the coding agents, OBS): they take the text's colour instead, so they

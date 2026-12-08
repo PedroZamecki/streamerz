@@ -131,14 +131,20 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
         let state = match about["installed"]["state"].as_str() {
             Some("update") => tr("overlays.examples.update"),
             Some("same") => tr("overlays.examples.added"),
+            Some("downgrade") => tr("overlays.examples.newer"),
             _ => "",
         };
+        // What was changed here, which Update keeps and Replace changes puts back as it came.
+        let changed = ["kept", "filesKept"]
+            .iter()
+            .any(|k| about["plan"][k].as_array().is_some_and(|l| !l.is_empty()));
         let mut row = json!({
             "id": example.slug,
             "name": about["name"],
             "enabled": true,
             "can": {
-                "add_example": about["installed"]["state"] != "same",
+                "add_example": !["same", "downgrade"].contains(&about["installed"]["state"].as_str().unwrap_or_default()),
+                "replace_example": changed && about["installed"]["state"] != "downgrade",
                 "example_obs": about["pages"].as_array().is_some_and(|pages| pages.iter().any(|page| page["dock"] != true))
             },
             "detail": about["about"],
@@ -149,7 +155,14 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
         if !state.is_empty() {
             row["detailBadge"] = state.into();
         }
-        let summary = example_summary(&about);
+        let mut summary = example_summary(&about);
+        let plan: Vec<String> = serde_json::from_value::<Vec<String>>(about["planLines"].clone()).unwrap_or_default();
+        if about["installed"]["state"] != "new" && !plan.is_empty() {
+            if !summary.is_empty() {
+                summary.push('\n');
+            }
+            summary.push_str(&plan.join("\n"));
+        }
         if !summary.is_empty() {
             row["detailNote"] = summary.into();
         }
@@ -166,8 +179,10 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
     ],
     "rows": rows, "empty": "", "search": true, "showTitle": false,
     "actions": [button("add_example", "overlays.examples.add", "plus", true),
+        button("replace_example", "overlays.examples.replace", "refresh-cw", false),
         {"id":"example_obs", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "form":"overlay:example_obs:"}]});
-    table["perRow"] = 2.into();
+    // Add, Replace changes and Add to OBS on one line.
+    table["perRow"] = 3.into();
     table["titleless"] = true.into();
     table["selectFirst"] = true.into();
     table["dialogWidth"] = 760.into();
@@ -179,7 +194,14 @@ fn read_examples(engine: &Rc<Engine>) -> Result<Value, String> {
 /// Add a bundled example, or bring the one here up to the bundled version. Nothing is asked: it
 /// comes with Streamerz, and the values already set stay.
 pub fn add_example(engine: &Rc<Engine>, slug: &str) -> Result<String, String> {
+    add_example_with(engine, slug, package::Options::default())
+}
+
+/// [`add_example`], choosing what an update may do (`replace_changed` puts back the example's own
+/// pages and actions over the ones changed here). What the update kept or turned off is said.
+pub fn add_example_with(engine: &Rc<Engine>, slug: &str, options: package::Options) -> Result<String, String> {
     let package = crate::examples::package(slug)?;
+    let plan = package::plan(&engine.config(), &package, options).map(|plan| plan.lines());
     let about = package::describe(&engine.config(), &package);
     let mut result = Err(String::new());
     engine.change(|config| {
@@ -191,11 +213,21 @@ pub fn add_example(engine: &Rc<Engine>, slug: &str) -> Result<String, String> {
                 .unwrap_or_default();
             package::install_as(config, &package, &free)
         } else {
-            package::install(config, &package)
+            package::install_with(config, &package, options)
         };
     });
     let (group, _) = result?;
-    crate::say(trf("overlays.import.done", &[("group", &group)]));
+    match plan {
+        Ok(lines) if about["installed"]["state"] != "replaces" && !lines.is_empty() => super::prompts::notice(
+            tr("overlays.import.title").into(),
+            format!(
+                "{}\n\n{}",
+                trf("overlays.import.done", &[("group", &group)]),
+                lines.join("\n")
+            ),
+        ),
+        _ => crate::say(trf("overlays.import.done", &[("group", &group)])),
+    }
     Ok(group)
 }
 
@@ -1006,7 +1038,15 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
             crate::oauth::open_browser(&folder.display().to_string());
             accepted
         }
-        "add_example" => add_example(engine, id).map(|group| {
+        "add_example" | "replace_example" => add_example_with(
+            engine,
+            id,
+            package::Options {
+                replace_changed: action == "replace_example",
+                ..Default::default()
+            },
+        )
+        .map(|group| {
             let saved = overlays::list(&engine.config())
                 .into_iter()
                 .find(|(g, _)| g == &group)
@@ -1501,7 +1541,10 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             kind,
             tr("overlays.import.title").into(),
             tr("overlays.import.hint"),
-            vec![field("file", tr("overlays.import.file"), "text", "".into())],
+            vec![
+                field("file", tr("overlays.import.file"), "text", "".into()),
+                field("keepBoth", tr("overlays.import.keep_both"), "bool", false.into()),
+            ],
         )),
         "new" => Ok(form(
             kind,
@@ -1769,8 +1812,9 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
                 return Err(tr("overlays.import.no_file").into());
             }
             let engine = engine.clone();
+            let keep_both = item["keepBoth"] == true;
             tokio::task::spawn_local(async move {
-                if let Err(error) = import(&engine, &source).await {
+                if let Err(error) = import(&engine, &source, keep_both).await {
                     super::prompts::notice(tr("overlays.import.title").into(), error);
                 }
             });
@@ -1882,9 +1926,29 @@ pub fn import_question(about: &Value) -> String {
             ],
         ),
         "same" => trf("overlays.import.same", &[("group", group)]),
+        "downgrade" => trf(
+            "overlays.import.downgrade",
+            &[
+                ("group", group),
+                ("version", about["installed"]["version"].as_str().unwrap_or_default()),
+            ],
+        ),
         "replaces" => trf("overlays.import.replaces", &[("group", group)]),
+        "copy" => trf("overlays.import.copy_as", &[("group", group)]),
         _ => tr("overlays.import.new").to_owned(),
     });
+    // An update says, before anything changes, what it keeps, replaces and adds turned off.
+    if ["update", "same", "downgrade"].contains(&about["installed"]["state"].as_str().unwrap_or_default()) {
+        lines.extend(
+            about["planLines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned),
+        );
+    }
     let permissions: Vec<String> = about["permissions"]
         .as_array()
         .into_iter()
@@ -1933,7 +1997,7 @@ pub fn import_question(about: &Value) -> String {
 }
 
 /// Read a template from a file here or an `https` address, ask, and install it on a yes.
-async fn import(engine: &Rc<Engine>, source: &str) -> Result<(), String> {
+async fn import(engine: &Rc<Engine>, source: &str, keep_both: bool) -> Result<(), String> {
     let bytes = if source.starts_with("https://") || source.starts_with("http://") {
         package::download(source).await?
     } else {
@@ -1945,13 +2009,50 @@ async fn import(engine: &Rc<Engine>, source: &str) -> Result<(), String> {
         })?
     };
     let package = package::open(&bytes)?;
-    let about = package::describe(&engine.config(), &package);
-    let yes = crate::host::confirm(import_question(&about), tr("dialogs.cancel"), tr("btn.import"));
+    let mut about = package::describe(&engine.config(), &package);
+    if keep_both {
+        let group = package::copy_name(&engine.config(), &package)?;
+        about["installed"] = json!({"state": "copy", "group": group});
+        for permission in about["permissions"].as_array_mut().into_iter().flatten() {
+            permission["new"] = true.into();
+        }
+    }
+    let downgrade = about["installed"]["state"] == "downgrade";
+    if downgrade {
+        // Going back to an older version is its own question: the plan was made as if allowed.
+        about = package::describe_with(
+            &engine.config(),
+            &package,
+            package::Options {
+                allow_downgrade: true,
+                ..Default::default()
+            },
+        );
+    }
+    let label = match about["installed"]["state"].as_str() {
+        Some("downgrade") => tr("overlays.import.downgrade_button"),
+        Some("update" | "same" | "replaces") => tr("overlays.import.update_button"),
+        _ => tr("btn.import"),
+    };
+    let yes = crate::host::confirm(import_question(&about), tr("dialogs.cancel"), label);
     if !yes.await.unwrap_or(false) {
         return Ok(());
     }
     let mut result = Err(String::new());
-    engine.change(|config| result = package::install(config, &package));
+    engine.change(|config| {
+        result = if keep_both {
+            package::install_copy(config, &package)
+        } else {
+            package::install_with(
+                config,
+                &package,
+                package::Options {
+                    allow_downgrade: downgrade,
+                    ..Default::default()
+                },
+            )
+        }
+    });
     let (group, unsupported) = result?;
     if unsupported.is_empty() {
         crate::say(trf("overlays.import.done", &[("group", &group)]));
@@ -2348,7 +2449,8 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             Ok(json!({"examples": rows}))
         }
         "add_example" => {
-            let group = add_example(engine, &text("slug"))?;
+            let options = package::Options::from_request(req.as_object());
+            let group = add_example_with(engine, &text("slug"), options)?;
             Ok(described(&engine.config(), &group))
         }
         "shot" => {
@@ -3326,7 +3428,7 @@ mod tests {
             assert_eq!(table["selectFirst"], true);
             assert_eq!(table["detailSide"], true);
             assert_eq!(table["dialogWidth"], 760);
-            assert_eq!(table["perRow"], 2);
+            assert_eq!(table["perRow"], 3, "Add, Replace changes and Add to OBS share a line");
             assert_eq!(table["columns"][1]["key"], "about");
             assert_eq!(table["columns"][1]["hidden"], true);
             let rows = table["rows"].as_array().unwrap();

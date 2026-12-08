@@ -1,5 +1,85 @@
 # Streamerz plan
 
+## Version 1.12.0
+
+- [x] Chat can identify individual Twitch raiders from an explicitly connected browser moderator tab,
+  matched by Twitch message ID.
+- [x] Read YouTube's Live chat feed when the popout offers it. Handle approved replacements and keep
+  held messages in the moderator view. Approve through the browser tab, or ban through the connected
+  YouTube moderator account.
+- [x] Pass the playback estimate and requester to Spotify Song Requested. Update installed song
+  request steps in place and retain custom replies and commands.
+- [x] Preserve local template settings during package updates and let template authors carry renamed
+  settings forward from a specific installed version.
+- [x] Give the Chat overlay a fixed bottom TikTok like area with bounded rows and columns, avatars, and
+  an option to post the completed combo as a chat line.
+- [x] Translate shared form labels, show logos in the reward platform picker, and check translation keys
+  and catalog integrity in local verification and CI.
+- [x] Icon-only buttons show their whole icon: Save, Hide and Quit in a narrow window, the Log folder and
+  the section gear buttons had their icons cut down to a sliver by the label padding.
+- [x] Stream page off air: Kick, YouTube and TikTok show the last live's title (YouTube's next scheduled
+  one first), read with no login. TikTok keeps a title set off air for the next live and sets it through
+  the extension when the live starts; a Kick change off air shows as the next live's.
+- [x] TikTok reads a live up to three ways at once (its own connection, the extension's and, when turned
+  on, a hidden Chromium's), each message once; a way that keeps missing what the others got is
+  reconnected, the extension harder each time, and the extension reconnects to Streamerz within seconds.
+- [x] Lighter: the open window takes 39% less memory (135 to 83 MB on an Intel GPU), the hidden program
+  31% less of its own (PSS 9.1 to 6.3 MB). The window no longer loads OpenGL's driver beside Vulkan, big
+  logos are drawn from a small size, the translations are built into the program instead of read at start,
+  the relocations are packed and, hidden, library code is given back too and comes back a page at a time.
+- [x] Faster pages: a page shows in the first frame after the click (read when the button goes down, the
+  old page kept until the new one is ready), and under a flood of changes the open page is read a few times
+  a second instead of about a hundred. Under 400 chat messages a second a page switch took up to 24 s, now
+  about 0.2 s.
+- [x] Lighter under load: a client that stays far behind on events is let go (one that never read kept
+  every event: 422 MB after 12 minutes, now 132 MB), HTTP connections are capped, downloaded pictures are
+  kept within a budget and animated ones played by one clock, and Twitch pins are asked about only while
+  the chat shows. The chat keeps its scroll when a line is removed or changed.
+- [x] `dev/torture.py`: a stress test that drives everything at once and watches for leaks.
+- [x] Against Streamer.bot 1.0.7 (under Wine), the same server load for 10 minutes (20 subscribers, 2 that
+  never read, clients coming and going, DoAction over WebSocket and HTTP): Streamer.bot grew from 415 MB to
+  9 GB and kept it, used 5 cores and answered DoAction in 28 ms (WebSocket) and 62 ms (HTTP) at p95.
+  Streamerz peaked at 62 MB (250 MB with its window open), used a third of a core (1.4 cores with the
+  window, drawn in software) and answered in 1 and 2.6 ms; its memory after each quiet minute stayed level
+  (0.06 MB an hour). With every client reading, Streamer.bot still reached 2.9 GB and 5 cores (16 and 21 ms
+  at p95): the clients that never read cost it 6 GB, the rest is its own.
+- [x] The window draws only what changed: a page read again the same (a timer moving a counter the page
+  doesn't show) is not drawn again (25% of a core to 0.3% on a software renderer). A chat trimmed for its
+  limits sends the lines that went instead of the whole chat again, the narrow navigation follows the
+  window's width while folded, and pictures off screen are let go even when no new one comes.
+- [x] Moderation mode: the shield beside the fold button (or Settings, Appearance) keeps only Chat,
+  Moderation, Accounts, Community and Settings.
+- [x] Moderation rules (Moderation page): words or phrases that delete the message, time out or ban, per
+  platform, sparing VIPs or subscribers if asked. They start Off; Preview lists what they would do, Enforce
+  does it, at most 20 at once and 2 a second per platform and once a minute per person.
+- [x] The chat holds still under the mouse and shows how many new lines wait; they come in when it leaves.
+- [x] Attach to late and replaced moderator feeds. Keep Twitch raid sources in private chat and show
+  YouTube holds independently of the available approval controls. Report moderation results in the workspace.
+- [x] Let actions opt into Chat, user card, message and event quick actions. Use the selected line or user
+  for contextual arguments and give desktop and MCP the same operation.
+- [x] Moderate TikTok from the chat: a host, or a moderator TikTok gave those rights (read from the
+  account's own profile card on the live), mutes (5 s, 30 s, 1 min, 5 min or until the live ends), unmutes
+  and blocks from a line's hover bar, its right-click menu and the user card, through the extension's
+  signed requests. Phrase rules mute and block on TikTok too. A Twitch or Kick moderator lifts a ban from
+  the user card, and a Twitch one warns with a reason (they accept it before chatting again). TikTok has no message delete or pin on the web.
+- [x] TikTok usability: every TikTok message (command replies, Send Message, what is typed in Chat) goes
+  out in one line, in order, 2 s apart unless Accounts > TikTok > Settings says otherwise (500 ms at the
+  least), at most 10 waiting; what fails is said in the Chat tab instead of only the log. Song requests
+  answer on TikTok (template 2.1.0 adds the reply to older copies, their commands keep their platforms),
+  `!uptime` and `!title` answer there, and a command that answers on TikTok warns that TikTok may hide or
+  limit its replies. Chatting and moderating need an account, not the owner's: the "only the channel
+  owner can change it" warning stays on the owner's things (title, rewards), and TikTok's top gifters,
+  stream info and seen viewers need only the chat. A row's tooltip no longer shows over the dialog a
+  double-click opened. Checked against a public live: its chat ran a command 50 times in 80 s.
+- [ ] Send a paced reply on umananaai's live with the extension and check TikTok shows it (needs a live).
+- [x] Localize the bundled Chat overlay's like settings and summary default. Update liker rows by user
+  and unsubscribe while the feature is off.
+- [x] Bound pending external events by count and bytes, bound TikTok frame ingress, and skip creating
+  duplicate payloads. Keep modified emotes within their cache budget and transform them off the UI thread.
+
+- [ ] Verify Twitch and YouTube moderation in signed-in moderator tabs on live test channels.
+- [ ] Run the full release checks and measure a hidden window with Twitch and OBS connected.
+
 ## Version 1.10.2: bug fixes
 
 - [x] Preserve the UI process exit status and final diagnostic messages when its pipe closes.
@@ -168,7 +248,7 @@ See `docs/MODERATION-FEASIBILITY.md` for platform capabilities and verification 
 - [x] Add Twitch bans and timeouts, AutoMod review, unban requests, suspicious users and supported protection settings, using the documented APIs and EventSub.
 - [ ] Add Kick moderation actions and available activity, and investigate authenticated access to its dashboard lists and settings.
 - [x] Add YouTube moderation actions and locally known bans, preserving ban IDs and marking incomplete history.
-- [ ] Verify TikTok's authenticated LIVE moderation lists and actions, and integrate the verified capabilities through the browser bridge.
+- [ ] Verify TikTok's authenticated LIVE moderation lists and actions, and integrate the verified capabilities through the browser bridge. Mute, unmute and block are integrated (endpoints read from TikTok's web bundle: `/webcast/room/silence/`, `/webcast/room/unsilence/`, `/webcast/room/kick/user/`, rights from `/webcast/user/` `user_attr`); left: a live test on a moderated live, and the lists.
 - [x] Add explicitly linked platform identities and selected cross-platform actions with individual results.
 - [ ] Build the moderation workspace with shared controls, verify narrow and wide screenshots, test MCP and real services where available, and record results.
 
@@ -545,8 +625,14 @@ platform handles through channels, never through shared locks held across awaits
   card); badges as pictures, named when pointed at; the chatter's messages live in the chat's own view,
   with its actions (no box to write in); animated emotes (and an option to keep them still). Banners
   without a login for Twitch, Kick (kick.com's channel page) and YouTube (the channel's public page).
-- [x] Hover details: pointing at an emote or a badge in any chat shows its picture big, its name, where it
-  comes from (the source's icon: 7TV, BTTV, FFZ, the platform) and its id (`ui/tip.rs`).
+- [x] Hover details: pointing at an emote or a badge shows its picture and name. Emote previews load
+  the large animated picture on demand and show the provider and channel when known.
+- [x] Chat emote completion after a colon or with Tab, using the sending account's catalog.
+- [x] Messages of one to three emotes use double-size pictures by default, with a switch in Chat options.
+- [x] Emote modifiers, zero-width overlays and cheermotes: 7TV and BTTV zero-width emotes stack on the emote
+  before them, FFZ modifiers (`ffzX`, `ffzY`, `ffzW`, `ffzCursed`, `ffzHyper`, greyscale and sepia) transform
+  on-screen frames in a bounded cache while keeping animated emotes on the shared clock, Twitch modified emote
+  ids keep their suffix, and Twitch cheermotes render animated with their tier bits and colour.
 - [x] Pinned messages over the chat, with who pinned them and the time left (Twitch, Kick, YouTube).
 - [x] TikTok without a webview: the user's Chromium browser supplies the account through the extension.
   The older DevTools login driver is retired; wry, tao, WebKitGTK and the helper binary remain removed.
@@ -1160,8 +1246,8 @@ above need them.
 
 - [x] Add User to Group, Remove User from Group, User in Group, Add Random Users, Get User Info for
   Target (from what the chat has seen)
-- Later, its own version: Mute, Unmute, Remove from LIVE, Delete Comment, Add Moderator, Remove
-  Moderator. Each is captured from TikTok's own request on the user's live, acting only on a second test
+- [x] Mute, Unmute and Remove from LIVE (block) from the chat, 1.12.0 (live test pending).
+- Later, its own version: Add Moderator, Remove Moderator (TikTok's web has no Delete Comment). Each is captured from TikTok's own request on the user's live, acting only on a second test
   account, never on viewers.
 
 ### Chat page
