@@ -106,14 +106,18 @@ def main():
                 ImageDraw.Draw(image).rectangle([0, 0, w - 1, h - 1], outline=(255, 255, 255, 255))
                 image.save(folder_img / (hashlib.sha256(url.encode()).hexdigest()[:24] + ".png"))
                 pairs.append([name, url])
-            ws.ask({"request": "InjectChat", "platform": "twitch", "user": "emoter", "role": "viewer",
-                    "text": "look WIDE then SQUARE and TALL end", "emotes": pairs, "id": "e1"})
-            ws.ask({"request": "InjectChat", "platform": "twitch", "user": "giant", "role": "viewer",
-                    "text": "big SQUARE", "emotes": pairs, "args": {"rewardType": "gigantify_an_emote"}, "id": "e2"})
-            ws.ask({"request": "InjectChat", "platform": "twitch", "user": "giantwide", "role": "viewer",
-                    "text": "bigger WIDE", "emotes": pairs, "args": {"rewardType": "gigantify_an_emote"}, "id": "e3"})
             for platform, user, role, text in MESSAGES:
                 ws.ask({"request": "InjectChat", "platform": platform, "user": user, "role": role, "text": text, "id": "m"})
+            ws.ask({"request": "InjectChat", "platform": "twitch", "user": "emoter", "role": "viewer",
+                    "text": "look WIDE then SQUARE and TALL end", "emotes": pairs, "id": "e1"})
+            ws.ask({"request": "InjectChat", "platform": "twitch", "user": "regular", "role": "viewer",
+                    "text": "SQUARE SQUARE", "emotes": pairs, "id": "e4"})
+            ws.ask({"request": "InjectChat", "platform": "twitch", "user": "giant", "role": "viewer",
+                    "text": "SQUARE SQUARE", "emotes": pairs,
+                    "args": {"messageType": "power_ups_gigantified_emote"}, "id": "e2"})
+            ws.ask({"request": "InjectChat", "platform": "twitch", "user": "giantwide", "role": "viewer",
+                    "text": "wide WIDE", "emotes": pairs,
+                    "args": {"messageType": "power_ups_gigantified_emote"}, "id": "e3"})
             for number in range(args.lines):
                 ws.ask({"request": "InjectChat", "platform": "twitch", "user": f"user{number % 7}", "role": "viewer",
                         "text": f"message number {number}", "id": "m"})

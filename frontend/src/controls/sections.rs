@@ -932,9 +932,10 @@ impl Render for Sections {
         }
         // Cards sit side by side, two to a row when there is room.
         let width = f32::from(window.viewport_size().width);
-        let columns = if width >= 1000. { 2 } else { 1 };
+        let in_dialog = self.route.ends_with(":dialog");
+        let columns = if !in_dialog && width >= 1000. { 2 } else { 1 };
         // Cards of rows go two to a row only on a very wide window: their lines need the room.
-        let wide_columns = if width >= 1600. { 2 } else { 1 };
+        let wide_columns = if !in_dialog && width >= 1600. { 2 } else { 1 };
         let mut cards: Vec<AnyElement> = Vec::new();
         // Cards holding rows (an account's) are wider than the others.
         let mut wide = false;
@@ -1049,7 +1050,7 @@ impl Render for Sections {
             } else if let Some(icon) = section["icon"].as_str().filter(|icon| !icon.is_empty()) {
                 heading = heading.child(Icon::empty().path(format!("icons/{icon}.svg")).small());
             }
-            if !title.is_empty() && heading_shown && !self.route.ends_with(":dialog") {
+            if !title.is_empty() && heading_shown && !in_dialog {
                 if let (true, Some(first)) = (inline, rows.first().filter(|row| row["status"].is_object())) {
                     let (icon, color) =
                         super::health::appearance(first["status"]["health"].as_str().unwrap_or_default(), cx);
@@ -1528,7 +1529,7 @@ impl Render for Sections {
             }
             if boxed {
                 wide = true;
-                cards.push(card_frame(section_index, block, cx).into_any_element());
+                cards.push(card_frame(section_index, block, cx).test_support().into_any_element());
             } else {
                 parts.push((Part::Content, block.into_any_element()));
             }
@@ -1590,6 +1591,48 @@ mod tests {
         impl Render for SectionsHost {
             fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
                 div().size_full().p_4().children(self.0.clone())
+            }
+        }
+
+        #[gpui_kit::test]
+        fn a_card_fills_its_dialog_even_in_a_wide_window(cx: &mut TestAppContext) {
+            let (window, host) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(1700.), px(650.)),
+                };
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|_| DialogHost(None)),
+                )
+                .expect("open test window")
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                let model = json!({"domain": "tiktok_sending", "sections": [{"card": true, "rows": [
+                    {"about": "Extension setup"}, {"label": "Address", "value": "ws://127.0.0.1:8090"}
+                ]}, {"rows": [{"about": "Browser list"}]}]});
+                let sections = cx.new(|cx| Sections::new(model, "accounts:dialog".into(), window, cx));
+                host.update(cx, |host, cx| {
+                    host.0 = Some(sections);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert!(window.viewport_size().width >= px(1600.));
+                assert_eq!(window.find(("card", 0_usize)).bounds().size.width, px(520.));
+            })
+            .unwrap();
+        }
+
+        struct DialogHost(Option<Entity<Sections>>);
+        impl Render for DialogHost {
+            fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+                div().w(px(520.)).children(self.0.clone())
             }
         }
 

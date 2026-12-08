@@ -163,6 +163,17 @@ const AD_FIELDS: &[F] = &[
 const ONE_AD_FIELDS: &[F] = &[("duration", "Length", W::Pick(AD_NAMES))];
 const KICK_AD_FIELDS: &[F] = &[("duration", "Length", W::Pick(KICK_AD_NAMES))];
 const THUMBNAIL_FIELDS: &[F] = &[("file", "Image", W::Text)];
+const YOUTUBE_CREATE_FIELDS: &[F] = &[
+    ("title", "Title", W::Text),
+    ("description", "Description", W::Multi),
+    ("privacy", "Privacy", W::Text),
+    ("audience", "Audience", W::Text),
+    ("scheduled_start", "Scheduled start", W::Text),
+    ("auto_stop", "Stop when the encoder stops", W::Bool),
+];
+const YOUTUBE_BIND_FIELDS: &[F] = &[("stream_input", "YouTube stream key", W::Text)];
+const YOUTUBE_INPUTS: &str =
+    "liveStreams?part=snippet,contentDetails&mine=true&maxResults=50&fields=items(id,snippet(title),contentDetails(isReusable))";
 
 /// Twitch's limits (Helix "Modify Channel Information"), YouTube's (videos.update).
 const TWITCH_TITLE_MAX: usize = 140;
@@ -255,6 +266,8 @@ struct Info {
     issue: String,
     stream_status: String,
     stream_video: String,
+    bound_stream: String,
+    stream_inputs: Vec<(String, String)>,
     /// YouTube: not live, but changes go to its next broadcast (scheduled, or the ready one).
     upcoming: bool,
     /// YouTube: neither live nor anything to come, so there is nothing to change.
@@ -529,10 +542,7 @@ fn access(e: &Engine) -> Access {
                 .any(|mine| same(mine, &c.youtube.channel_id))
         })
     {
-        not_owner(
-            &youtube.map(|a| a.name.clone()).unwrap_or_default(),
-            &c.youtube.channel_id,
-        )
+        ("stream.state_read_only", tr("stream.youtube_studio_permissions").into())
     } else {
         fine.clone()
     };
@@ -601,6 +611,19 @@ enum Job {
     },
     /// YouTube metadata in one update (each costs quota).
     Video(VideoUpdate),
+    YouTubeCreate {
+        channel: String,
+        body: Value,
+    },
+    YouTubeBind {
+        broadcast: String,
+        input: String,
+    },
+    YouTubeLive {
+        broadcast: String,
+        input: String,
+        privacy: String,
+    },
     Ad(u64),
     Thumbnail(String),
     Marker,
@@ -672,6 +695,9 @@ impl Job {
                 "stream.job_clear_tags"
             }
             Job::Video(_) => "stream.job_video",
+            Job::YouTubeCreate { .. } => "stream.job_youtube_create",
+            Job::YouTubeBind { .. } => "stream.job_youtube_bind",
+            Job::YouTubeLive { .. } => "stream.job_youtube_live",
             Job::Ad(_) => "stream.job_ad",
             Job::Thumbnail(_) => "stream.job_thumbnail",
             Job::Marker => "stream.job_marker",
@@ -810,6 +836,60 @@ async fn run(e: &Rc<Engine>, platform: usize, job: &Job, youtube_id: &str) -> Re
         (YOUTUBE, _) => {
             let youtube = e.youtube().ok_or_else(off)?;
             match job {
+                Job::YouTubeCreate { channel, body } => {
+                    if !e
+                        .config()
+                        .youtube
+                        .broadcaster
+                        .as_ref()
+                        .is_some_and(|a| a.channel_id == *channel)
+                    {
+                        return Err(tr("stream.youtube_target_changed").into());
+                    }
+                    let created = youtube
+                        .data(
+                            "POST",
+                            "",
+                            "liveBroadcasts?part=snippet,status,contentDetails",
+                            Some(body.clone()),
+                        )
+                        .await?;
+                    if created["id"].as_str().is_none_or(str::is_empty) {
+                        return Err(tr("stream.youtube_create_unconfirmed").into());
+                    }
+                    return Ok(body["snippet"]["title"].as_str().unwrap_or_default().to_owned());
+                }
+                Job::YouTubeBind { broadcast, input } | Job::YouTubeLive { broadcast, input, .. } => {
+                    let id = crate::commands::url_encode(broadcast);
+                    let stream_id = crate::commands::url_encode(input);
+                    let current = youtube
+                        .api(&format!("liveBroadcasts?part=status,contentDetails&id={id}"))
+                        .await?;
+                    let current = &current["items"][0];
+                    let lifecycle = current["status"]["lifeCycleStatus"].as_str().unwrap_or_default();
+                    let bound = current["contentDetails"]["boundStreamId"].as_str().unwrap_or_default();
+                    if let Job::YouTubeLive { privacy, .. } = job {
+                        if !matches!(lifecycle, "ready" | "testing")
+                            || bound != input
+                            || current["status"]["privacyStatus"] != privacy.as_str()
+                        {
+                            return Err(tr("stream.youtube_target_changed").into());
+                        }
+                        let streams = youtube.api(&format!("liveStreams?part=status&id={stream_id}")).await?;
+                        if streams["items"][0]["status"]["streamStatus"] != "active" {
+                            return Err(tr("stream.youtube_encoder_needed").into());
+                        }
+                        let path = format!("liveBroadcasts/transition?broadcastStatus=live&part=status&id={id}");
+                        youtube.data("POST", "", &path, None).await?;
+                    } else {
+                        if !matches!(lifecycle, "created" | "ready") || !bound.is_empty() {
+                            return Err(tr("stream.youtube_target_changed").into());
+                        }
+                        let path = format!("liveBroadcasts/bind?part=contentDetails&id={id}&streamId={stream_id}");
+                        youtube.data("POST", "", &path, None).await?;
+                    }
+                    Ok(())
+                }
                 Job::Video(update) => youtube.update_video(youtube_id, update.clone()).await,
                 Job::Ad(length) => youtube.run_commercial(youtube_id, *length).await,
                 Job::Thumbnail(file) => youtube.set_thumbnail(youtube_id, file).await,
@@ -983,22 +1063,36 @@ const YOUTUBE_CATEGORIES: &[(&str, &str)] = &[
 
 /// From a liveBroadcasts list: the live one, else the soonest still to come.
 fn youtube_pick(items: &[Value]) -> Option<&Value> {
-    let state = |item: &Value| item["status"]["lifeCycleStatus"].as_str().unwrap_or("").to_owned();
+    fn state(item: &Value) -> &str {
+        item["status"]["lifeCycleStatus"].as_str().unwrap_or_default()
+    }
     items
         .iter()
-        .find(|item| matches!(state(item).as_str(), "live" | "liveStarting"))
+        .find(|item| matches!(state(item), "live" | "liveStarting"))
         .or_else(|| {
             items
                 .iter()
-                .filter(|item| matches!(state(item).as_str(), "ready" | "created" | "testing" | "testStarting"))
-                .min_by_key(|item| item["snippet"]["scheduledStartTime"].as_str().unwrap_or("~").to_owned())
+                .find(|item| matches!(state(item), "testing" | "testStarting"))
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .filter(|item| matches!(state(item), "ready" | "created"))
+                .min_by_key(|item| {
+                    let start = &item["snippet"]["scheduledStartTime"];
+                    start
+                        .as_str()
+                        .and_then(crate::fmt::parse_iso)
+                        .or_else(|| start.as_i64())
+                        .unwrap_or(i64::MAX)
+                })
         })
 }
 
 /// YouTube's broadcast and its video (videos.list) into `info`.
 fn youtube_broadcast(info: &mut Info, broadcast: &Value, video: &Value) {
     let lifecycle = broadcast["status"]["lifeCycleStatus"].as_str().unwrap_or_default();
-    let live = matches!(lifecycle, "live" | "liveStarting");
+    let live = lifecycle == "live";
     let snippet = if video["snippet"].is_object() {
         &video["snippet"]
     } else {
@@ -1026,11 +1120,12 @@ fn youtube_broadcast(info: &mut Info, broadcast: &Value, video: &Value) {
         .or_else(|| video["status"]["selfDeclaredMadeForKids"].as_bool());
     info.known = true;
     info.live = Some(live);
-    info.upcoming = !live;
+    info.upcoming = !live && lifecycle != "liveStarting";
     let details = &video["liveStreamingDetails"];
     info.scheduled_at =
         unix_time(&broadcast["snippet"]["scheduledStartTime"]).or_else(|| unix_time(&details["scheduledStartTime"]));
     let content = &broadcast["contentDetails"];
+    info.bound_stream = content["boundStreamId"].as_str().unwrap_or_default().into();
     info.latency = content["latencyPreference"].as_str().unwrap_or_default().into();
     info.dvr = content["enableDvr"].as_bool();
     info.auto_start = content["enableAutoStart"].as_bool();
@@ -1268,9 +1363,7 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
                         .map(|v| v["items"][0].clone())
                         .unwrap_or_default();
                     youtube_broadcast(&mut info, broadcast, &video);
-                    let bound = broadcast["contentDetails"]["boundStreamId"]
-                        .as_str()
-                        .unwrap_or_default();
+                    let bound = &info.bound_stream;
                     if matches!(
                         info.lifecycle.as_str(),
                         "live" | "liveStarting" | "testing" | "testStarting"
@@ -1278,6 +1371,20 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
                     {
                         if let Ok(streams) = youtube.api(&format!("liveStreams?part=status,cdn&id={bound}")).await {
                             youtube_health(&mut info, &streams["items"][0]);
+                        }
+                    } else if bound.is_empty() && matches!(info.lifecycle.as_str(), "created" | "ready") {
+                        if let Ok(result) = youtube.api(YOUTUBE_INPUTS).await {
+                            info.stream_inputs = result["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|item| {
+                                    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+                                    let name = item["snippet"]["title"].as_str().filter(|title| !title.is_empty())?;
+                                    (item["contentDetails"]["isReusable"] == true)
+                                        .then(|| (id.to_owned(), name.to_owned()))
+                                })
+                                .collect();
                         }
                     }
                 } else {
@@ -2053,6 +2160,8 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
         )
     } else if info.live == Some(true) {
         ("up", tr("stream.state_live"), String::new())
+    } else if i == YOUTUBE && info.lifecycle == "liveStarting" {
+        ("busy", tr("stream.youtube_starting"), String::new())
     } else if i == YOUTUBE && matches!(info.lifecycle.as_str(), "testing" | "testStarting") {
         (
             "busy",
@@ -2077,7 +2186,11 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
         "stream.state_disconnected" | "stream.state_login" | "stream.state_setup"
     ) {
         card["lines"] = json!([{"icon": "info", "text": access.why[i], "muted": true}]);
-        card["buttons"] = json!([accounts_button(&key("accounts"))]);
+        let mut list = vec![accounts_button(&key("accounts"))];
+        if i == YOUTUBE {
+            list.push(button(&key("studio"), tr("btn.youtube_studio"), "external-link"));
+        }
+        card["buttons"] = list.into();
         return card;
     }
     let mut lines = Vec::new();
@@ -2207,6 +2320,46 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
             "image",
             &why,
         ));
+        if ready || (info.nothing && access.state[i] == "stream.state_offline") {
+            let busy = if seen.busy { tr("stream.working") } else { "" };
+            list.insert(
+                0,
+                form_button(
+                    &key("create"),
+                    "stream_youtube_create",
+                    tr("btn.youtube_create"),
+                    "plus",
+                    busy,
+                ),
+            );
+            if !info.broadcast_id.is_empty() && matches!(info.lifecycle.as_str(), "created" | "ready" | "testing") {
+                let control = if info.bound_stream.is_empty() {
+                    form_button(
+                        &key("bind"),
+                        &format!("stream_youtube_bind:{}", info.broadcast_id),
+                        tr("btn.youtube_bind"),
+                        "link",
+                        if !busy.is_empty() {
+                            busy
+                        } else if info.stream_inputs.is_empty() {
+                            tr("stream.youtube_no_keys")
+                        } else {
+                            ""
+                        },
+                    )
+                } else {
+                    form_button(
+                        &key("live"),
+                        &format!("stream_youtube_live:{}:{}", info.broadcast_id, info.privacy),
+                        tr("btn.youtube_live"),
+                        "radio",
+                        busy,
+                    )
+                };
+                list.insert(1, control);
+            }
+        }
+        list.push(button(&key("studio"), tr("btn.youtube_studio"), "external-link"));
     }
     if i == KICK && info.ads_login {
         list.push(accounts_button(&key("accounts")));
@@ -2563,6 +2716,27 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     }
     let action = action.strip_prefix("twitch.").unwrap_or(action);
     match action {
+        "youtube.studio" => {
+            let c = engine.config();
+            let target = c.youtube.channel_id.trim();
+            let owner = c.youtube.broadcaster.as_ref().filter(|a| {
+                target.is_empty()
+                    || [&a.channel_id, &a.name, &a.handle]
+                        .iter()
+                        .any(|mine| same(mine, target))
+            });
+            let channel = owner.map_or(target, |a| a.channel_id.as_str());
+            let url = if channel.starts_with("UC") {
+                format!(
+                    "https://studio.youtube.com/channel/{}/livestreaming",
+                    crate::commands::url_encode(channel)
+                )
+            } else {
+                "https://studio.youtube.com/".to_owned()
+            };
+            crate::oauth::open_browser(&url);
+            Ok(json!({"opened": url}))
+        }
         "refresh" => {
             if ask_inner(engine, Vec::new(), true, true) {
                 ASKED.set(Some(Instant::now()));
@@ -2617,6 +2791,16 @@ fn kind_of(kind: &str) -> Option<(&str, Option<usize>)> {
 }
 
 pub fn external_fields(kind: &str) -> Option<&'static [F]> {
+    if kind == "stream_youtube_create" {
+        return Some(YOUTUBE_CREATE_FIELDS);
+    }
+    if let Some((base, _)) = kind.split_once(':').filter(|(_, target)| !target.is_empty()) {
+        return match base {
+            "stream_youtube_bind" => Some(YOUTUBE_BIND_FIELDS),
+            "stream_youtube_live" => Some(&[]),
+            _ => None,
+        };
+    }
     Some(match kind_of(kind)? {
         ("stream_info", None) => INFO_FIELDS,
         ("stream_info", Some(YOUTUBE)) => YOUTUBE_FIELDS,
@@ -2641,6 +2825,10 @@ fn form_json(kind: &str, title: &str, ok: &str, fields: &[(&F, String)], item: V
                 "category" => tr("stream.category"),
                 "tags" => tr("stream.tags_field"),
                 "description" => tr("stream.description"),
+                "audience" => tr("stream.youtube_audience"),
+                "scheduled_start" => tr("stream.youtube_start_time"),
+                "stream_input" => tr("stream.youtube_stream_key"),
+                "auto_stop" => tr("stream.youtube_auto_stop"),
                 "youtube_category" => tr("stream.youtube_category"),
                 "privacy" => tr("stream.privacy"),
                 "language" => tr("stream.language"),
@@ -2689,6 +2877,20 @@ fn form_json(kind: &str, title: &str, ok: &str, fields: &[(&F, String)], item: V
                     if key == "language" { field["section"] = tr("stream.twitch_options").into(); }
                 }
                 "delay" => field["tip"] = tr("stream.delay_tip").into(),
+                "scheduled_start" => {
+                    field["placeholder"] = "YYYY-MM-DD HH:MM".into();
+                    field["presets"] = json!([
+                        {"label": tr("forms.preset.in_15m"), "value": "+15m"},
+                        {"label": tr("forms.preset.in_1h"), "value": "+1h"}
+                    ]);
+                }
+                "audience" => {
+                    field["choices"] = json!([
+                        {"id": "kids", "label": tr("stream.youtube_kids_yes")},
+                        {"id": "general", "label": tr("stream.youtube_kids_no")}
+                    ]);
+                    field["strict"] = true.into();
+                }
                 "label_politics" => field["section"] = tr("stream.content_labels").into(),
                 "tags" => field["suggest"] = picks(KNOWN_TAGS),
                 "file" => {
@@ -2731,6 +2933,10 @@ fn current(seen: &Seen, platform: Option<usize>) -> (String, String, Vec<String>
 
 /// The form for one of the page's kinds, filled with what the platforms say now.
 pub fn external_form(kind: &str) -> Option<Result<Value, String>> {
+    if kind.starts_with("stream_youtube_") {
+        let fields = external_fields(kind)?;
+        return Some(youtube_form(kind, fields, &seen()));
+    }
     let (base, platform) = kind_of(kind)?;
     let fields = external_fields(kind)?;
     let now = seen();
@@ -2850,6 +3056,167 @@ pub fn external_form(kind: &str) -> Option<Result<Value, String>> {
         }
     }
     Some(Ok(form_json(kind, &title, ok, &labelled, item, notes)))
+}
+
+fn youtube_target<'a>(kind: &str, seen: &'a Seen) -> Result<&'a Info, String> {
+    let target = kind.split_once(':').map(|(_, target)| target);
+    let info = &seen.info[YOUTUBE];
+    if !seen.access.ready[YOUTUBE] {
+        return Err(seen.access.why[YOUTUBE].clone());
+    }
+    let matches_target = if kind.starts_with("stream_youtube_live:") {
+        target.and_then(|target| target.split_once(':')) == Some((info.broadcast_id.as_str(), info.privacy.as_str()))
+    } else {
+        target == Some(info.broadcast_id.as_str())
+    };
+    if !matches_target || !matches!(info.lifecycle.as_str(), "created" | "ready" | "testing") {
+        return Err(tr("stream.youtube_target_changed").into());
+    }
+    Ok(info)
+}
+
+fn youtube_form(kind: &str, fields: &[F], seen: &Seen) -> Result<Value, String> {
+    let fields: Vec<_> = fields.iter().map(|field| (field, String::new())).collect();
+    if kind == "stream_youtube_create" {
+        return Ok(form_json(
+            kind,
+            tr("btn.youtube_create"),
+            tr("btn.youtube_create"),
+            &fields,
+            json!({"privacy": "private", "auto_stop": true}),
+            vec![tr("stream.youtube_create_note").into()],
+        ));
+    }
+    let info = youtube_target(kind, seen)?;
+    let binding = kind.starts_with("stream_youtube_bind:");
+    if binding {
+        if !info.bound_stream.is_empty() || info.stream_inputs.is_empty() {
+            return Err(tr("stream.youtube_target_changed").into());
+        }
+        let title = trf("stream.youtube_bind_title", &[("title", &info.title)]);
+        let value = if let [(id, _)] = info.stream_inputs.as_slice() {
+            id
+        } else {
+            ""
+        };
+        let mut form = form_json(
+            kind,
+            &title,
+            tr("btn.youtube_bind"),
+            &fields,
+            json!({"stream_input": value}),
+            vec![tr("stream.youtube_bind_note").into()],
+        );
+        form["fields"][0]["strict"] = true.into();
+        form["fields"][0]["choices"] = json!(info
+            .stream_inputs
+            .iter()
+            .map(|(id, title)| json!({"id": id, "label": title}))
+            .collect::<Vec<_>>());
+        Ok(form)
+    } else if info.bound_stream.is_empty() {
+        Err(tr("stream.youtube_target_changed").into())
+    } else {
+        let title = trf("stream.youtube_live_title", &[("title", &info.title)]);
+        let label = match info.privacy.as_str() {
+            "public" => tr("stream.public"),
+            "unlisted" => tr("stream.unlisted"),
+            "private" => tr("stream.private"),
+            _ => return Err(tr("stream.youtube_target_changed").into()),
+        };
+        Ok(form_json(
+            kind,
+            &title,
+            tr("btn.youtube_live"),
+            &fields,
+            json!({}),
+            vec![trf("stream.youtube_live_note", &[("privacy", label)])],
+        ))
+    }
+}
+
+fn youtube_create_body(item: &Obj, now: i64) -> Result<Value, String> {
+    let title = text_field(item, "title");
+    let description = text_field(item, "description");
+    let privacy = text_field(item, "privacy");
+    let audience = text_field(item, "audience");
+    if title.is_empty() || title.chars().count() > YOUTUBE_TITLE_MAX {
+        return Err(tr("stream.youtube_create_title").into());
+    }
+    if description.chars().count() > YOUTUBE_DESCRIPTION_MAX {
+        return Err(tr("stream.youtube_create_description").into());
+    }
+    if title.contains(['<', '>']) || description.contains(['<', '>']) {
+        return Err(tr("stream.youtube_brackets").into());
+    }
+    if !matches!(privacy.as_str(), "public" | "unlisted" | "private") {
+        return Err(tr("stream.youtube_create_privacy").into());
+    }
+    if !matches!(audience.as_str(), "kids" | "general") {
+        return Err(tr("stream.youtube_create_audience").into());
+    }
+    let schedule = text_field(item, "scheduled_start");
+    let start = if schedule.is_empty() {
+        now + 60
+    } else {
+        let offset = schedule
+            .get(10..)
+            .is_some_and(|time| time.contains(['Z', 'z', '+', '-']));
+        let time = if offset {
+            crate::fmt::parse_iso(&schedule)
+        } else {
+            crate::groups::kinds::moment(&schedule).and_then(|ms| i64::try_from(ms / 1000).ok())
+        };
+        time.filter(|at| *at > now)
+            .ok_or_else(|| tr("stream.youtube_create_time").to_owned())?
+    };
+    Ok(json!({
+        "snippet": {"title": title, "description": description, "scheduledStartTime": crate::fmt::iso_utc(start)},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": audience == "kids"},
+        "contentDetails": {"enableAutoStart": false, "enableAutoStop": item.get("auto_stop").and_then(Value::as_bool).unwrap_or(true)}
+    }))
+}
+
+fn youtube_steps(engine: &Engine, kind: &str, item: &Obj, seen: &Seen) -> Result<Vec<Step>, String> {
+    let access = access(engine);
+    if !access.ready[YOUTUBE] {
+        return Err(if access.shown[YOUTUBE] {
+            access.why[YOUTUBE].clone()
+        } else {
+            tr("stream.not_set_up").into()
+        });
+    }
+    let job = if kind == "stream_youtube_create" {
+        let channel = engine
+            .config()
+            .youtube
+            .broadcaster
+            .as_ref()
+            .map(|a| a.channel_id.clone())
+            .unwrap_or_default();
+        let body = youtube_create_body(item, crate::oauth::now() as i64)?;
+        Job::YouTubeCreate { channel, body }
+    } else {
+        let info = youtube_target(kind, seen)?;
+        let broadcast = info.broadcast_id.clone();
+        if kind.starts_with("stream_youtube_bind:") {
+            let input = text_field(item, "stream_input");
+            if !info.bound_stream.is_empty() || !info.stream_inputs.iter().any(|(id, _)| *id == input) {
+                return Err(tr("stream.youtube_choose_key").into());
+            }
+            Job::YouTubeBind { broadcast, input }
+        } else {
+            if info.bound_stream.is_empty() || !matches!(info.lifecycle.as_str(), "ready" | "testing") {
+                return Err(tr("stream.youtube_target_changed").into());
+            }
+            Job::YouTubeLive {
+                broadcast,
+                input: info.bound_stream.clone(),
+                privacy: info.privacy.clone(),
+            }
+        }
+    };
+    Ok(vec![(YOUTUBE, job)])
 }
 
 /// The platforms a form picked, among the ready ones that take it (and are live/eligible, for an ad).
@@ -3081,6 +3448,16 @@ fn thumbnail_steps(item: &Obj, seen: &Seen) -> Result<Vec<Step>, String> {
 
 /// Run what a form describes; what is wrong with it comes back as the form's error.
 pub fn save_external(engine: &Rc<Engine>, kind: &str, mut item: Obj) -> Option<Result<Value, String>> {
+    if kind.starts_with("stream_youtube_") {
+        external_fields(kind)?;
+        return Some(youtube_steps(engine, kind, &item, &seen()).and_then(|steps| {
+            if ask(engine, steps, true) {
+                Ok(json!({"accepted": true}))
+            } else {
+                Err(tr("stream.working").into())
+            }
+        }));
+    }
     let (base, platform) = kind_of(kind)?;
     // One platform's form is for that platform alone.
     if let Some(i) = platform {
@@ -3322,7 +3699,7 @@ mod tests {
     }
 
     #[test]
-    fn youtube_with_no_live_and_nothing_scheduled_offers_nothing_that_would_fail() {
+    fn youtube_with_no_live_or_scheduled_broadcast_can_create_one() {
         let mut seen = ready([true; 4]);
         seen.info[YOUTUBE].upcoming = true;
         nothing_to_change(&mut seen);
@@ -3335,9 +3712,167 @@ mod tests {
         assert!(!seen.access.ready[YOUTUBE]);
         assert_eq!(seen.access.why[YOUTUBE], tr("stream.youtube_nothing"));
         let sections = model(&seen);
+        let create = find_button(&sections, "youtube.create");
+        assert_eq!(create["form"], "stream_youtube_create");
+        assert_ne!(create["enabled"], false);
         let thumbnail = find_button(&sections, "youtube.set_thumbnail");
         assert_eq!(thumbnail["enabled"], false);
         assert!(thumbnail_steps(&item(json!({"file": "a.png"})), &seen).is_err());
+    }
+
+    #[test]
+    fn youtube_creation_validates_the_schedule_and_audience() {
+        let now = crate::fmt::parse_iso("2026-12-08T16:00:00Z").unwrap();
+        let valid = &item(json!({"title": "First live", "privacy": "private", "audience": "general"}));
+        let body = youtube_create_body(valid, now).unwrap();
+        assert_eq!(body["snippet"]["scheduledStartTime"], "2026-12-08T16:01:00Z");
+        assert_eq!(
+            body["contentDetails"],
+            json!({"enableAutoStart": false, "enableAutoStop": true})
+        );
+        let mut later = valid.clone();
+        later.insert("scheduled_start".into(), "2026-12-09T18:00:00-03:00".into());
+        later.insert("auto_stop".into(), false.into());
+        let body = youtube_create_body(&later, now).unwrap();
+        assert_eq!(body["snippet"]["scheduledStartTime"], "2026-12-09T21:00:00Z");
+        assert_eq!(body["contentDetails"]["enableAutoStop"], false);
+        for (field, input, key) in [
+            ("scheduled_start", "2026-12-07T20:00:00Z", "stream.youtube_create_time"),
+            ("title", "", "stream.youtube_create_title"),
+            ("title", "<test>", "stream.youtube_brackets"),
+            ("audience", "", "stream.youtube_create_audience"),
+            ("privacy", "everyone", "stream.youtube_create_privacy"),
+        ] {
+            let mut invalid = valid.clone();
+            invalid.insert(field.into(), input.into());
+            assert_eq!(youtube_create_body(&invalid, now).unwrap_err(), tr(key));
+        }
+    }
+
+    #[test]
+    fn youtube_forms_create_bind_and_check_the_encoder_before_going_live() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config = serde_json::from_value(json!({"youtube": {
+                "broadcaster": {"channelId": "UCowner", "name": "Owner", "token": {
+                    "accessToken": "a", "refreshToken": "r", "expiresAt": u64::MAX / 2
+                }}
+            }}))
+            .unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let created = json!({"id": "video1", "snippet": {"title": "First live"},
+                "status": {"lifeCycleStatus": "created", "privacyStatus": "private"}});
+            let mut bound = created.clone();
+            bound["status"]["lifeCycleStatus"] = "ready".into();
+            bound["contentDetails"] = json!({"boundStreamId": "stream1"});
+            let mut starting = bound.clone();
+            starting["status"]["lifeCycleStatus"] = "liveStarting".into();
+            let fakes = crate::scenario::fakes::install(
+                &engine,
+                &json!({"youtube": {
+                    "GET liveBroadcasts?part=snippet,status,contentDetails&mine=true&maxResults=10": {"$seq": [
+                        {"items": []}, {"items": [created]}, {"items": [bound]}, {"items": [bound]}, {"items": [starting]}
+                    ]},
+                    "POST liveBroadcasts?part=snippet,status,contentDetails": created,
+                    (format!("GET {YOUTUBE_INPUTS}")): {"items": [
+                        {"id": "stream1", "snippet": {"title": "My encoder"}, "contentDetails": {"isReusable": true}},
+                        {"id": "temporary", "snippet": {"title": "Single use"}, "contentDetails": {"isReusable": false}}
+                    ]},
+                    "GET liveBroadcasts?part=status,contentDetails&id=video1": {"$seq": [
+                        {"items": [created]}, {"items": [bound]}
+                    ]},
+                    "POST liveBroadcasts/bind?part=contentDetails&id=video1&streamId=stream1": bound,
+                    "GET liveStreams?part=status&id=stream1": {"$seq": [
+                        {"items": [{"status": {"streamStatus": "inactive"}}]},
+                        {"items": [{"status": {"streamStatus": "active"}}]}
+                    ]},
+                    "POST liveBroadcasts/transition?broadcastStatus=live&part=status&id=video1": starting
+                }}),
+                None,
+            );
+            let settle = || async {
+                for _ in 0..50 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!seen().busy);
+            };
+            let form = |kind| {
+                crate::servers::answer(&engine, &json!({"request": "StreamerzEntityForm", "kind": kind}), true).unwrap()
+            };
+            let save = |kind, changes| {
+                crate::servers::answer(
+                    &engine,
+                    &json!({"request": "StreamerzEditEntity", "kind": kind, "changes": changes}),
+                    true,
+                )
+                .unwrap()
+            };
+            reset(Seen::default());
+            act(&engine, "refresh").unwrap();
+            settle().await;
+            assert!(seen().info[YOUTUBE].nothing);
+            let kind = "stream_youtube_create";
+            let form_created = form(kind);
+            assert_eq!(form_created["item"]["privacy"], "private");
+            let index = |key| {
+                form_created["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|field| field["key"] == key)
+                    .unwrap()
+            };
+            let saved = save(
+                kind,
+                json!([
+                    {"field": index("title"), "value": "First live"},
+                    {"field": index("audience"), "value": "general"}
+                ]),
+            );
+            assert_eq!(saved["status"], "ok", "{saved}");
+            settle().await;
+            assert_eq!(seen().info[YOUTUBE].broadcast_id, "video1");
+            let kind = "stream_youtube_bind:video1";
+            assert_eq!(
+                form(kind)["fields"][0]["choices"],
+                json!([{"id": "stream1", "label": "My encoder"}])
+            );
+            assert_eq!(save(kind, json!([]))["status"], "ok");
+            settle().await;
+            let kind = "stream_youtube_live:video1:private";
+            assert_eq!(form(kind)["status"], "ok");
+            assert_eq!(save("stream_youtube_live:video1:public", json!([]))["status"], "error");
+            assert_eq!(save(kind, json!([]))["status"], "ok");
+            settle().await;
+            assert!(seen().note.contains(tr("stream.youtube_encoder_needed")));
+            assert!(fakes
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call["call"].as_str().unwrap().contains("transition")));
+            assert_eq!(save(kind, json!([]))["status"], "ok");
+            settle().await;
+            let now = seen();
+            assert_eq!(now.info[YOUTUBE].live, Some(false));
+            assert_eq!(now.info[YOUTUBE].lifecycle, "liveStarting");
+            assert!(!now.trouble, "{}", now.note);
+            let calls = fakes.calls.borrow();
+            let writes: Vec<_> = calls
+                .iter()
+                .filter(|call| call["call"].as_str().unwrap().starts_with("POST"))
+                .collect();
+            assert_eq!(writes.len(), 3, "{writes:?}");
+            assert_eq!(writes[0]["body"]["snippet"]["title"], "First live");
+            assert!(writes[1]["call"]
+                .as_str()
+                .unwrap()
+                .starts_with("POST liveBroadcasts/bind"));
+            assert!(writes[2]["call"]
+                .as_str()
+                .unwrap()
+                .starts_with("POST liveBroadcasts/transition"));
+            reset(Seen::default());
+        });
     }
 
     #[test]
@@ -3534,8 +4069,9 @@ mod tests {
         let youtube = card(&sections, "youtube");
         assert!(youtube["headline"].is_null());
         assert_eq!(youtube["lines"][0]["text"], "connect it");
-        assert_eq!(youtube["buttons"].as_array().unwrap().len(), 1);
+        assert_eq!(youtube["buttons"].as_array().unwrap().len(), 2);
         assert_eq!(youtube["buttons"][0]["go"], "Accounts");
+        assert_eq!(youtube["buttons"][1]["id"], "youtube.studio");
         // TikTok offline: its card says so, and that it isn't live (not that the title is unknown).
         let tiktok = card(&sections, "tiktok");
         assert_eq!(tiktok["state"]["text"], tr("stream.state_offline"));

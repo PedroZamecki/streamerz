@@ -15,6 +15,8 @@ How the chat page behaves. For what each trigger and sub-action does, see the re
   comes back (a failed send takes the line away and says why). The log says how long each send took.
 - An `@name` that names one of our logged-in accounts sits on a chip, so it stands out. The chip follows
   the theme (light and dark).
+- Ordinary emotes use the same height in messages with or without text. Twitch's Gigantify an Emote
+  power-up enlarges the emote marked by the power-up.
 
 ## TikTok account and search
 
@@ -134,6 +136,25 @@ connected and can still take messages) and Hide chat. A hidden chat leaves every
 polls go with it; Options > "Show ... chat" puts it back.
 
 ## Our role
+
+YouTube Studio access and a live chat moderator's permissions are separate. Connect your personal
+YouTube channel in Streamerz and select the channel you moderate. Deleting live chat messages and
+timing out or banning chatters can use the official API with a live chat moderator's OAuth account.
+Approving held YouTube chat messages still uses Studio or the optional connected browser tab.
+[Delete a message](https://developers.google.com/youtube/data/reference/rest/v3/liveChatMessages/delete),
+[apply a timeout or ban](https://developers.google.com/youtube/data/reference/rest/v3/liveChatBans/insert),
+[live chat API](https://developers.google.com/youtube/data/reference/rest/v3/liveChatMessages).
+
+Google documents a list of standard live chat moderators for owners and accounts with channel-level
+comment management permissions. It omits managing moderators and inactive channels, so the list
+cannot establish every moderator's role. [List chat moderators](https://developers.google.com/youtube/data/reference/rest/v3/liveChatModerators/list).
+
+Twitch's AutoMod approval and other supported moderation tools use Twitch directly. Twitch's public
+raid event supplies the source channel and viewer count. The optional browser tab supplies the
+individual raid markers shown in Twitch's moderator chat. TikTok has a separate browser account for
+signed chat and moderation operations, which you can also perform in TikTok's own interface.
+[Twitch moderation API](https://dev.twitch.tv/docs/api/reference/moderation),
+[Twitch raid event](https://dev.twitch.tv/docs/eventsub/reference/channel/#channel-raid).
 
 Streamerz asks for what the logged-in account is in each channel as it connects: Twitch's list of the
 channel's moderators, Kick's own user endpoint (moderator or owner, no login needed); for YouTube it comes

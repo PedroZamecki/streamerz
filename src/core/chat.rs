@@ -639,11 +639,7 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
         }
         put("sourceChannel", ch);
     }
-    let parts = parts(line);
-    if show.bigger_emotes && line.gif.is_empty() && line.event.is_empty() && emote_only(&parts) {
-        put("emoteOnly", true.into());
-    }
-    put("parts", parts.into());
+    put("parts", parts(line).into());
     if !line.gif.is_empty() {
         put("gif", line.gif.clone().into());
     }
@@ -699,7 +695,6 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
     let show = Show {
         time: true,
         badges: true,
-        bigger_emotes: false,
     };
     let mut model = line_model(engine, line, youtube_tag, false, &show);
     if let Some(model) = model.as_object_mut() {
@@ -733,28 +728,6 @@ pub fn overlay_line(engine: &Rc<Engine>, line: &Line, avatar: &str) -> Value {
 struct Show {
     time: bool,
     badges: bool,
-    bigger_emotes: bool,
-}
-
-fn emote_only(parts: &[Value]) -> bool {
-    let mut count = 0;
-    for part in parts {
-        if part["bits"].is_u64() {
-            return false;
-        }
-        if part["e"].is_string() {
-            count += 1;
-            if count > 3 {
-                return false;
-            }
-        } else if !part["t"]
-            .as_str()
-            .is_some_and(|text| text.chars().all(|ch| ch.is_whitespace() || is_invisible_sep(ch)))
-        {
-            return false;
-        }
-    }
-    count > 0
 }
 
 fn word_start(text: &str) -> usize {
@@ -1288,7 +1261,6 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         | u64::from(!config.window.chat_no_time)
         | u64::from(!config.window.chat_no_badges) << 1
         | u64::from(config.window.chat_youtube_tag) << 2
-        | (u64::from(!config.window.chat_small_emotes) << 8)
         | (emote_rev << 16);
     let (generation, mut reset, mut lines) = engine.chat_sync(client_gen, asked.unwrap_or(0).max(cleared));
     // The lines the view holds that were trimmed off for the limits since its last read: it drops just
@@ -1324,7 +1296,6 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let show = Show {
         time: !config.window.chat_no_time,
         badges: !config.window.chat_no_badges,
-        bigger_emotes: !config.window.chat_small_emotes,
     };
     let can_reply = config.window.chat.save_history && !crate::memory_saver();
     let youtube_tag = config.window.chat_youtube_tag;
@@ -2555,7 +2526,6 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let show = Show {
         time: !config.window.chat_no_time,
         badges: !config.window.chat_no_badges,
-        bigger_emotes: !config.window.chat_small_emotes,
     };
     let messages: Vec<Value> = said
         .iter()
@@ -2672,12 +2642,6 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
             json!({"type": "switch", "value": !window.chat_no_hover_pause}),
         ),
         row(
-            "chat_bigger_emotes",
-            tr("chat.opt_bigger_emotes"),
-            "",
-            json!({"type": "switch", "value": !window.chat_small_emotes}),
-        ),
-        row(
             "chat_youtube_tag",
             tr("chat.opt_yt_tag"),
             "",
@@ -2774,10 +2738,6 @@ pub fn set_option(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value
         "chat_hover_pause" => {
             let on = on()?;
             engine.change(|config| config.window.chat_no_hover_pause = !on);
-        }
-        "chat_bigger_emotes" => {
-            let on = on()?;
-            engine.change(|config| config.window.chat_small_emotes = !on);
         }
         "chat_youtube_tag" => {
             let on = on()?;
@@ -2906,18 +2866,6 @@ mod tests {
             ["WowCat", "BigCat", "CatFive", "CatFour", "CatOne", "CatSeven", "CatSix", "CatThree"]
         );
         assert_eq!(rows[4]["url"], "https://example.test/CatOne");
-    }
-
-    #[test]
-    fn only_one_to_three_emotes_and_whitespace_are_emote_only() {
-        let emote = json!({"e": "Kappa", "u": "https://example.test/kappa"});
-        let space = json!({"t": " \t\u{200b}"});
-        assert!(!emote_only(&[]));
-        assert!(!emote_only(std::slice::from_ref(&space)));
-        assert!(emote_only(std::slice::from_ref(&emote)));
-        assert!(emote_only(&[emote.clone(), space, emote.clone(), emote.clone()]));
-        assert!(!emote_only(&[emote.clone(), json!({"t": "!"})]));
-        assert!(!emote_only(&[emote.clone(), emote.clone(), emote.clone(), emote]));
     }
 
     #[test]
@@ -3825,33 +3773,37 @@ mod tests {
     }
 
     #[test]
-    fn toggling_bigger_emotes_refreshes_chat_lines() {
+    fn only_the_twitch_power_up_marks_an_emote_as_big() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         crate::engine::tests::run(async {
-            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let engine = crate::engine::tests::engine(json!({"actions": [], "window": {"chatSmallEmotes": false}}));
             engine.change(|config| config.window.chat.save_history = true);
-            engine
-                .inject_chat(
-                    "twitch",
-                    "chatter",
-                    "",
-                    "",
-                    "Kappa Kappa",
-                    &json!({"emotes": [["Kappa", "https://example.test/kappa"]]}),
-                )
-                .unwrap();
-            let before = read(&engine, &json!({})).unwrap();
-            let chat = &before["chat"];
-            assert_eq!(chat["lines"].as_array().unwrap().last().unwrap()["emoteOnly"], true);
-            set_option(&engine, "chat_bigger_emotes", &json!(false)).unwrap();
-            let after = read(
-                &engine,
-                &json!({"look": chat["look"], "seq": chat["seq"],
-                "gen": chat["gen"], "have": chat["lines"].as_array().unwrap().len()}),
-            )
-            .unwrap();
-            assert_eq!(after["chat"]["reset"], true);
-            assert!(after["chat"]["lines"].as_array().unwrap().last().unwrap()["emoteOnly"].is_null());
+            for kind in ["text", "power_ups_gigantified_emote"] {
+                engine
+                    .inject_chat(
+                        "twitch",
+                        "chatter",
+                        "",
+                        "",
+                        "Kappa Kappa",
+                        &json!({
+                            "args": {"messageType": kind}, "emotes": [["Kappa", "https://example.test/kappa"]]
+                        }),
+                    )
+                    .unwrap();
+            }
+            let model = read(&engine, &json!({})).unwrap();
+            let sizes = |at: usize| {
+                model["chat"]["lines"][at]["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|part| part["e"] == "Kappa")
+                    .map(|part| part["big"] == true)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(sizes(0), [false, false]);
+            assert_eq!(sizes(1), [false, true]);
         });
     }
 
@@ -4395,7 +4347,6 @@ mod tests {
                 &Show {
                     time: true,
                     badges: true,
-                    bigger_emotes: false,
                 },
             );
             assert!(
@@ -4558,7 +4509,6 @@ mod tests {
             parts[0]["over"],
             json!([{"e": "PETPET", "u": zw}, {"e": "SantaHat", "u": zw2}])
         );
-        assert!(emote_only(&parts));
 
         // Composer preview (`fold = false`) keeps 1:1 text/emote spans for inline tokens and usage counting.
         let flat_parts = build_parts_with("Kappa ffzX PETPET", &lookup, None, false);
@@ -4586,12 +4536,11 @@ mod tests {
         assert_eq!(solo_zw[0]["e"], "PETPET");
         assert!(solo_zw[0]["over"].is_null());
 
-        // A cheermote carries its bits count and colour, does not accept modifiers, and is not emote-only.
+        // A cheermote carries its bits count and colour and leaves modifiers as text.
         let cheered = build_parts("Cheer100 ffzX hype", &lookup, None);
         assert_eq!(cheered[0]["e"], "Cheer100");
         assert_eq!(cheered[0]["bits"], 100);
         assert_eq!(cheered[0]["color"], "#9c3ee8");
         assert_eq!(cheered[1]["t"], " ffzX hype");
-        assert!(!emote_only(&build_parts("Cheer100", &lookup, None)));
     }
 }

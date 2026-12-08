@@ -977,3 +977,26 @@ and its full ancestry. The staged scan and commitlint also passed.
 
 Native Windows runtime, live moderation sessions, hidden performance with Twitch and OBS connected,
 release signing, store publishing and GitHub Actions artifact reuse were outside this local run.
+
+## Version 1.13.0 local verification
+
+Linux, 2026-12-08. The Stream page tests exercised creation from an empty broadcast list, linking a
+reusable stream key, rejecting an inactive encoder and starting a broadcast through the WebSocket
+forms used by the app and MCP. They used a simulated YouTube API.
+
+| Check | Result |
+| --- | --- |
+| `cargo test --profile ci-test --locked` | 1,428 passed and 14 ignored. |
+| `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked` | 187 passed after correcting the new dialog fixture and rerunning the compiled suite. |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed. |
+| `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin` | Passed. |
+| `cargo build --profile fast --features dev-ui --locked` and `DISPLAY=:99 python3 -P dev/ui-smoke.py` | Passed on Linux. The smoke fixture's hidden backend used 9,280 KiB RSS and 0.00% idle CPU with its isolated settings. |
+| `dev/ui-shot.py` and `dev/ui-chat.py` on `DISPLAY=:99` | Captured the TikTok account dialog at 640 and 1700 px, and the YouTube form and emote sizes at 540 and 1100 px. The TikTok card spans the dialog and the full WebSocket address is visible. |
+| `DISPLAY=:99 python3 -P dev/ui-smoke.py --layout-only --locale pt_BR --page Stream` | Passed at 540 and 1100 px. |
+| `LC_ALL=C target/fast/Streamerz --scenario tests/scenarios` | Passed all 192 scenarios. |
+| Voice, Node and Python suites, locales, `actionlint` and extension packaging | Passed. Five voice tests, 98 Node tests and 61 Python tests passed. |
+| `cargo audit` | Passed with ten allowed warnings. |
+| `python3 -P dev/scan_secrets.py` and `python3 -P dev/scan_secrets.py --history` | Passed. The history scan initially flagged stale local checkpoints. After archiving them and removing the local refs, it reported nine reviewed legacy occurrences. |
+
+Real YouTube broadcast creation and live moderation, hidden performance with Twitch and OBS connected,
+Windows runtime, release packaging and signing, store publishing and GitHub artifact reuse remain open.
