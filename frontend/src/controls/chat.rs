@@ -161,6 +161,9 @@ struct Pane {
     paused: Option<u64>,
     /// Lines that came while it was paused.
     held: usize,
+    /// The mouse is over it. An empty pane has nothing to read yet, so the first lines show and it
+    /// holds still from then on.
+    hovered: bool,
 }
 
 /// Draft held across a `"send"` round trip so a validation error restores what the user typed.
@@ -248,6 +251,7 @@ impl ChatView {
                 input,
                 paused: None,
                 held: 0,
+                hovered: false,
             });
         }
         let all_input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -531,6 +535,7 @@ impl ChatView {
     /// pane with nothing in common with before starts over at the newest line.
     fn sync_panes(&mut self, replaced: bool, cx: &mut Context<Self>) {
         let lines = &self.lines;
+        let hover_pause = self.model["chat"]["hoverPause"] != false;
         for pane in &mut self.panes {
             let (mut at, mut seqs): (Vec<usize>, Vec<u64>) = lines
                 .iter()
@@ -545,6 +550,9 @@ impl ChatView {
                 pane.held = seqs.len() - shown;
                 seqs.truncate(shown);
                 at.truncate(shown);
+            }
+            if hover_pause && pane.hovered && pane.paused.is_none() && pane.seqs.is_empty() {
+                pane.paused = seqs.last().copied();
             }
             let old = std::mem::replace(&mut pane.seqs, seqs);
             pane.at = at;
@@ -593,6 +601,7 @@ impl ChatView {
 
     /// An append leaves every existing index and scroll measurement valid.
     fn append_panes(&mut self, start: usize, cx: &mut Context<Self>) {
+        let hover_pause = self.model["chat"]["hoverPause"] != false;
         for pane in &mut self.panes {
             let before = pane.seqs.len();
             for (at, line) in self.lines.iter().enumerate().skip(start) {
@@ -608,6 +617,9 @@ impl ChatView {
                 }
             }
             let added = pane.seqs.len() - before;
+            if hover_pause && pane.hovered && pane.paused.is_none() && before == 0 {
+                pane.paused = pane.seqs.last().copied();
+            }
             if added > 0 {
                 pane.scroller.update(cx, |scroller, cx| scroller.append(added, cx));
             }
@@ -618,11 +630,13 @@ impl ChatView {
     /// there, so a line can be read and clicked in a busy chat, and catches up when it leaves.
     fn hover_pane(&mut self, pane: usize, hovered: bool, cx: &mut Context<Self>) {
         let Some(shown) = self.panes.get_mut(pane) else { return };
+        shown.hovered = hovered;
         if hovered {
-            // Off in the chat options: it goes on under the mouse too.
-            let newest = shown.seqs.last().copied().unwrap_or(self.seq);
-            shown.paused = (self.model["chat"]["hoverPause"] != false && shown.scroller.read(cx).is_following_tail())
-                .then_some(newest);
+            // Off in the chat options: it goes on under the mouse too. An empty pane waits for its first
+            // lines (`append_panes`), or it would hold them out of sight.
+            let newest = shown.seqs.last().copied();
+            shown.paused = newest
+                .filter(|_| self.model["chat"]["hoverPause"] != false && shown.scroller.read(cx).is_following_tail());
             return;
         }
         if shown.paused.take().is_some() {
@@ -4561,22 +4575,25 @@ mod tests {
             .unwrap();
         }
 
-        // A pane paused while empty let the first line through, and one whose shown lines were all trimmed
-        // jumped to the newest with the mouse still on it.
+        // A pane hovered while empty held every line out of sight ("2 new" over nothing): its first lines
+        // show and the ones after wait.
         #[gpui_kit::test]
-        fn a_pane_paused_empty_holds_the_lines_that_come(cx: &mut TestAppContext) {
+        fn a_pane_hovered_empty_shows_its_first_lines_and_holds_the_rest(cx: &mut TestAppContext) {
             let (window, chat) = new_chat(cx);
             let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
             cx.update_window(window.into(), |_, window, cx| {
                 chat.update(cx, |view, cx| {
                     view.update_model(base_chat(vec![], true, 0), window, cx);
                     view.hover_pane(0, true, cx);
-                    assert_eq!(view.panes[0].paused, Some(0));
+                    assert_eq!(view.panes[0].paused, None);
                     view.update_model(base_chat((1..=2).map(line).collect(), false, 2), window, cx);
-                    assert!(view.panes[0].seqs.is_empty());
+                    assert_eq!(view.panes[0].seqs, [1, 2]);
+                    assert_eq!(view.panes[0].paused, Some(2));
+                    view.update_model(base_chat((3..=4).map(line).collect(), false, 4), window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2]);
                     assert_eq!(view.panes[0].held, 2);
                     view.hover_pane(0, false, cx);
-                    assert_eq!(view.panes[0].seqs, [1, 2]);
+                    assert_eq!(view.panes[0].seqs, [1, 2, 3, 4]);
                 });
             })
             .unwrap();
