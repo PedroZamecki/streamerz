@@ -243,7 +243,11 @@ mod tests {
             assert!(catalog(0).get(key).is_some(), "tr(\"{key}\") is not in en_US.json");
         }
         for (key, _) in catalog(0).iter() {
-            if key != "locale.name" {
+            // A key looked up as `format!("pear.type.{code}")` counts as used by its prefix.
+            let formatted = key
+                .rsplit_once('.')
+                .is_some_and(|(prefix, _)| code.contains(&format!("\"{prefix}.{{")));
+            if key != "locale.name" && !formatted {
                 assert!(
                     code.contains(&format!("\"{key}\"")),
                     "\"{key}\" is in en_US.json but unused"

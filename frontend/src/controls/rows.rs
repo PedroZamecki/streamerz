@@ -1078,6 +1078,7 @@ impl TableDelegate for Rows {
                             .small()
                             .checked(on == Some(total))
                             .disabled(disabled)
+                            .when(ops.filtered, |switch| switch.tooltip(tr("lists.group_filtered")))
                             .accessibility_label(label.clone())
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
@@ -1090,6 +1091,7 @@ impl TableDelegate for Rows {
                             .small()
                             .label(tip)
                             .disabled(disabled)
+                            .when(ops.filtered, |button| button.tooltip(tr("lists.group_filtered")))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 ops.group(&id, &action)
