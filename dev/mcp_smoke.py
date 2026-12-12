@@ -129,6 +129,12 @@ def check_core(call, active_config):
     assert [step['id'] for step in setup['steps']] == ['channels', 'obs', 'extras', 'check'], setup
     assert call('core_view', domain='quick_configure', view={'tab': 'ai'})['tab'] == 'ai'
 
+    layout = call('table_action', tableId='commands.command', op='layout', mode='flat')
+    assert layout['layout']['mode'] == 'flat', layout
+    assert call('table_action', tableId='commands.command', op='layout', mode='grouped')['layout']['mode'] == 'grouped'
+    reset = call('table_action', tableId='commands.command', op='resetColumns')
+    assert reset['accepted'] is True and reset['layout']['order'][1] == 'name', reset
+
     for keep_history in [False, True]:
         setting = call('core_setting', domain='chat_options', key='keep_history', value=keep_history)
         assert setting['accepted'] is True, setting
@@ -213,6 +219,8 @@ def check_overlays(call, scratch, http_port):
     call('overlay_read', expected_error=f'no overlay named {overlay}', overlay=overlay)
     assert call('overlay_read', overlay=new_name, file=file)['text'] == html
     call('overlay_test', expected_error='Open this overlay first', overlay=new_name)
+    preview = call('overlay_preview', op='status')
+    assert preview['running'] is False, preview
 
     path = scratch / 'overlay.png'
     shot = call('overlay_shot', allowed_error='This needs Chrome, Chromium, Brave or Edge',
@@ -301,6 +309,8 @@ def check_template(call, scratch):
     copied = call('template_import', path=str(path), keepBoth=True)
     assert copied['group'] == group + ' 2' and copied['unsupported'] == [], copied
     assert call('template_inspect', path=str(path))['template']['installed']['group'] == group
+    copied_action = next(item for item in call('get', what='action')['items'] if item.get('group') == copied['group'])
+    call('delete', what='action', id=copied_action['id'])
     call('manage_action_group', operation='delete', group=copied['group'])
     call('delete', what='action', id=restored['id'])
     call('manage_action_group', operation='delete', group=group)
