@@ -328,16 +328,16 @@ fn alerts_card(engine: &Rc<Engine>, provider: Provider) -> Value {
                     }
                     _ => None,
                 };
-                c["detail"] = if method == AuthMethod::Hosted {
-                    tr("integrations.auth.hosted_hint").to_owned()
-                } else {
-                    summary
+                // Without the Streamerz sign-in in this build, the card says only why (not both).
+                c["detail"] = match &missing {
+                    Some(why) => why.clone(),
+                    None if method == AuthMethod::Hosted => tr("integrations.auth.hosted_hint").to_owned(),
+                    None => summary,
                 }
                 .into();
                 if let Some(why) = missing {
                     sign_in["enabled"] = false.into();
-                    sign_in["tooltip"] = why.clone().into();
-                    c["note"] = why.into();
+                    sign_in["tooltip"] = why.into();
                 }
                 c["buttons"] = json!([sign_in, settings]);
             }
@@ -773,6 +773,24 @@ mod tests {
             .iter()
             .map(|s| s["id"].as_str().unwrap_or_default().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_build_without_the_streamerz_sign_in_says_only_why() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions":[]}));
+            for provider in [Provider::Streamlabs, Provider::StreamElements] {
+                if provider.hosted().is_some() {
+                    continue; // a build made with the client IDs
+                }
+                let card = alerts_card(&e, provider);
+                let why = crate::donations::auth::hosted_missing(provider);
+                assert_eq!(card["detail"], why.as_str());
+                assert!(card["note"].is_null(), "{card}");
+                assert_eq!(card["buttons"][0]["enabled"], false);
+            }
+        });
     }
 
     #[test]
