@@ -1,5 +1,8 @@
 //! Pages of sections of labelled rows, drawn from a core model. Every change is a core request.
-use super::form::Form;
+use super::{
+    form::Form,
+    rows::{KeyMenu, Rows},
+};
 use crate::send;
 use crate::theme::{
     self, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, FONT_SECTION_TITLE, LINE_BODY, LINE_CAPTION, LINE_SECTION_TITLE,
@@ -11,6 +14,11 @@ use gpui_kit::component::{
     select::{Select, SelectEvent, SelectState},
     switch::Switch,
     ActiveTheme, Disableable, Icon, IndexPath, Sizable, WindowExt,
+};
+use gpui_kit::component::{
+    button::ButtonVariants,
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    table::{DataTable, TableState},
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -29,7 +37,13 @@ const TEXT_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(25
 pub struct Navigate(pub String);
 impl EventEmitter<Navigate> for Sections {}
 
+pub struct Query(pub String);
+impl EventEmitter<Query> for Sections {}
 pub struct Sections {
+    fit: f32,
+    key_menu: KeyMenu,
+    menu_id: String,
+    endpoints: Option<Entity<TableState<Rows>>>,
     model: Value,
     domain: String,
     /// Where responses to this page's requests come back, as an id prefix.
@@ -66,7 +80,16 @@ impl Sections {
         let search = model["searchHint"]
             .as_str()
             .map(|hint| cx.new(|cx| InputState::new(window, cx).placeholder(hint.to_owned())));
+        if let Some(input) = &search {
+            if let Some(query) = model["query"].as_str().filter(|q| !q.is_empty()) {
+                input.update(cx, |i, cx| i.set_value(query.to_owned(), window, cx));
+            }
+        }
         let mut this = Self {
+            fit: 0.,
+            key_menu: KeyMenu::default(),
+            menu_id: String::new(),
+            endpoints: None,
             domain: model["domain"].as_str().unwrap_or_default().to_owned(),
             model: Value::Null,
             route,
@@ -90,8 +113,11 @@ impl Sections {
         };
         if let Some(search) = this.search.clone() {
             this.subscriptions
-                .push(cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                .push(cx.subscribe(&search, |s, input, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
+                        if s.model["coreSearch"] == true {
+                            cx.emit(Query(input.read(cx).value().to_string()));
+                        }
                         cx.notify();
                     }
                 }));
@@ -244,6 +270,18 @@ impl Sections {
                 }
             }
         }
+        let endpoints = |v: &Value| {
+            v["sections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|s| s["kind"] == "endpoints")
+                .cloned()
+        };
+        let next = endpoints(&model);
+        if next != endpoints(&self.model) {
+            self.endpoints = next.map(|section| self.endpoint_table(&section, window, cx));
+        }
         self.model = model;
         // An open dialog follows the core too (a login finishing, an extension connecting).
         if !window.has_active_dialog(cx) {
@@ -266,6 +304,15 @@ impl Sections {
     }
 
     fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if button["disabled"] == true || button["enabled"] == false {
+            return;
+        }
+        if button["id"] == "clear_search" {
+            if let Some(search) = &self.search {
+                search.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            return;
+        }
         if let Some(page) = button["go"].as_str() {
             cx.emit(Navigate(page.to_owned()));
         } else if let Some(domain) = button["dialog"].as_str() {
@@ -281,7 +328,7 @@ impl Sections {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
             }
             send(
-                json!({"request": "StreamerzCoreAction", "domain": self.domain, "action": button["id"], "id": format!("{}:act", self.route)}),
+                json!({"request": "StreamerzCoreAction", "domain": button["domain"].as_str().unwrap_or(&self.domain), "itemId":button["itemId"],"action": button["id"], "id": format!("{}:act", self.route)}),
             );
         }
         let _ = window;
@@ -466,12 +513,292 @@ impl Sections {
         }
     }
 
+    pub fn toolbar_search(&self) -> Option<AnyElement> {
+        if self.model["coreSearch"] != true {
+            return None;
+        }
+        Some(
+            Input::new(self.search.as_ref()?)
+                .small()
+                .min_h(px(CONTROL_HEIGHT))
+                .prefix(Icon::empty().path("icons/search.svg").small())
+                .aria_label(self.model["searchHint"].as_str().unwrap_or_default().to_owned())
+                .into_any_element(),
+        )
+    }
+
+    pub fn set_fit(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.fit == width {
+            return;
+        }
+        self.fit = width;
+        if let Some(table) = &self.endpoints {
+            table.update(cx, |table, cx| {
+                table.delegate_mut().fit = width;
+                table.delegate_mut().layout();
+                table.refresh(cx);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn endpoint_table(&self, section: &Value, window: &mut Window, cx: &mut Context<Self>) -> Entity<TableState<Rows>> {
+        let columns: Vec<_> = ["name", "url", "status", "action"]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| json!({"key":key,"label":section["columns"][i],"width":([160,350,110,135][i])}))
+            .collect();
+        let rows: Vec<_> = section["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let button = &r["control"]["buttons"][0];
+                json!({"id":r["key"],"name":r["label"],"cells":[{"text":r["label"],"icon":r["icon"],"brand":r["brand"]},
+                r["value"],r["status"],{"button":0,"text":button["label"],"tip":button["tooltip"]}]})
+            })
+            .collect();
+        let action = &section["rows"][0]["control"]["buttons"][0];
+        let model = json!({"columns":columns,"rows":rows,"actions":[{"id":"copy","needs":"row","label":action["label"],"icon":"copy"}]});
+        let owner = cx.entity().downgrade();
+        let buttons: Vec<_> = section["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| r["control"]["buttons"][0].clone())
+            .collect();
+        let handler = std::rc::Rc::new(move |_, row: usize, window: &mut Window, cx: &mut App| {
+            if let Some(button) = buttons.get(row) {
+                let _ = owner.update(cx, |s, cx| s.press(button.clone(), window, cx));
+            }
+        });
+        cx.new(|cx| {
+            let mut rows = Rows::new(model, handler, std::rc::Rc::new(|_, _, _, _| {}));
+            rows.fit = self.fit;
+            rows.layout();
+            TableState::new(rows, window, cx)
+                .row_selectable(true)
+                .col_selectable(false)
+                .sortable(false)
+        })
+    }
+
+    pub fn workspace_block(&self, section: &Value, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let id = section["id"].as_str().unwrap_or_default();
+        let card = section["card"] == true;
+        let connection = section["kind"] == "connection" || section["kind"] == "banner";
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(px(SPACE_SM))
+            .text_size(px(FONT_BODY))
+            .line_height(px(LINE_BODY));
+        let mut header = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(SPACE_SM))
+            .min_w_0()
+            .when_some(section["brand"].as_str(), |el, brand| {
+                el.child(super::body::brand_logo(("workspace-brand", index), brand, px(20.), cx))
+            })
+            .when_some(section["icon"].as_str().filter(|icon| !icon.is_empty()), |el, icon| {
+                el.child(Icon::empty().path(format!("icons/{icon}.svg")).small())
+            })
+            .when_some(section["title"].as_str(), |el, title| {
+                el.child(
+                    div()
+                        .text_size(px(FONT_SECTION_TITLE))
+                        .font_weight(FontWeight::BOLD)
+                        .line_height(px(LINE_SECTION_TITLE))
+                        .text_color(theme::strong(cx))
+                        .child(title.to_owned()),
+                )
+            });
+        let state = &section["state"];
+        if let Some(health) = state["health"].as_str() {
+            let (icon, color) = super::health::appearance(health, cx);
+            let text = state["text"].as_str().unwrap_or_default().to_owned();
+            let tip = state["tip"].as_str().unwrap_or(&text).to_owned();
+            header = header.child(
+                div()
+                    .id(("workspace-health", index))
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(px(SPACE_XS))
+                    .text_color(color)
+                    .text_size(px(FONT_CAPTION))
+                    .line_height(px(LINE_CAPTION))
+                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
+                    .child(text)
+                    .tooltip(super::tip::tip(tip, true)),
+            );
+        }
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(SPACE_SM))
+            .items_center()
+            .min_w_0()
+            .max_w_full();
+        let buttons = section["buttons"].as_array().map_or(&[][..], Vec::as_slice);
+        let switch = &section["rows"][0];
+        for gear in [false, true] {
+            if gear && switch["control"]["type"] == "switch" {
+                let key = switch["key"].as_str().unwrap_or_default();
+                actions = actions.child(
+                    div()
+                        .id(("switch-label", index))
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .child(switch["label"].as_str().unwrap_or_default().to_owned())
+                        .child(self.control(switch, key, cx))
+                        .tooltip(super::tip::tip(
+                            switch["tip"].as_str().unwrap_or_default().to_owned(),
+                            true,
+                        )),
+                );
+            }
+            for b in buttons.iter().filter(|b| (b["icon_only"] == true) == gear) {
+                actions = actions.child(self.control(&json!({"control":{"type":"buttons","buttons":[b]}}), id, cx));
+            }
+        }
+        let has_actions = !buttons.is_empty() || switch["control"]["type"] == "switch";
+        let inline = connection && self.fit >= 752.;
+        let mut footer = Some(actions);
+        if inline && has_actions {
+            header = header.child(footer.take().unwrap())
+        }
+        if section["title"].is_string() || state.is_object() {
+            body = body.child(header)
+        }
+        let identity = &section["identity"];
+        if let Some(name) = identity["name"].as_str().filter(|n| !n.is_empty()) {
+            let size = px(if !card {
+                28.
+            } else if self.fit < 752. {
+                32.
+            } else {
+                40.
+            });
+            let mut person = div().flex().items_center().gap(px(SPACE_SM)).min_w_0().flex_wrap();
+            person = if let Some(file) = identity["picture"].as_str().filter(|f| !f.is_empty()) {
+                person.child(img(std::path::PathBuf::from(file)).size(size).rounded_full())
+            } else {
+                person.child(Icon::empty().path("icons/user.svg").size(size))
+            };
+            person = person
+                .child(div().font_weight(FontWeight::BOLD).child(name.to_owned()))
+                .when_some(identity["handle"].as_str(), |p, handle| {
+                    p.child(div().text_color(theme::quiet(cx)).child(handle.to_owned()))
+                });
+            if !card && has_actions {
+                person = person.child(footer.take().unwrap())
+            }
+            body = body.child(person);
+        }
+        for key in ["about", "detail", "note"] {
+            if let Some(text) = section[key].as_str().filter(|t| !t.is_empty()) {
+                body = body.child(quiet_lines(
+                    text,
+                    if key == "about" { FONT_BODY } else { FONT_CAPTION },
+                    if key == "about" { LINE_BODY } else { LINE_CAPTION },
+                    cx,
+                ));
+            }
+        }
+        if section["kind"] == "endpoints" {
+            if let Some(table) = &self.endpoints {
+                let count = section["rows"].as_array().map_or(0, Vec::len);
+                body = body.child(
+                    div()
+                        .id("webhooks-table")
+                        .w_full()
+                        .h(px((count + 1) as f32 * CONTROL_HEIGHT + 4.))
+                        .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                            if KeyMenu::wanted(&event.keystroke)
+                                && s.endpoints.as_ref().is_some_and(|t| Rows::open_key_menu(t, window, cx))
+                            {
+                                cx.stop_propagation()
+                            }
+                        }))
+                        .child(
+                            DataTable::new(table)
+                                .bordered(false)
+                                .scrollbar_visible(true, false)
+                                .header_row_height(px(CONTROL_HEIGHT))
+                                .with_size(gpui_kit::component::Size::Size(px(CONTROL_HEIGHT))),
+                        ),
+                );
+            }
+        }
+        if let Some(actions) = footer.filter(|_| has_actions) {
+            if card {
+                body = body.flex_1().child(div().flex_1()).child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt(px(SPACE_SM))
+                        .child(actions),
+                )
+            } else {
+                body = body.child(actions)
+            }
+        }
+        let frame = if card {
+            card_frame(index, body, cx)
+        } else {
+            body.id(SharedString::from(format!("block-{id}")))
+        };
+        let mut items = buttons.to_vec();
+        items.extend(section["menu"].as_array().into_iter().flatten().cloned());
+        if items.is_empty() {
+            return frame.test_support().into_any_element();
+        }
+        let owner = cx.entity().downgrade();
+        let items = std::rc::Rc::new(items);
+        let build = move |mut menu: PopupMenu| {
+            for b in items.iter() {
+                let owner = owner.clone();
+                let spec = b.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(b["label"].as_str().unwrap_or_default().to_owned())
+                        .disabled(b["disabled"] == true || b["enabled"] == false)
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |s, cx| s.press(spec.clone(), window, cx));
+                        }),
+                );
+            }
+            menu
+        };
+        let keyboard = build.clone();
+        let key = id.to_owned();
+        frame
+            .test_support()
+            .when(self.menu_id == id, |frame| frame.children(self.key_menu.element()))
+            .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                if KeyMenu::wanted(&event.keystroke) && !window.has_active_dialog(cx) {
+                    s.menu_id.clone_from(&key);
+                    s.key_menu.open(|menu, _, _| keyboard(menu), window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .context_menu(move |menu, _, _| build(menu))
+            .into_any_element()
+    }
+
     fn control(&self, row: &Value, key: &str, cx: &mut Context<Self>) -> AnyElement {
         let control = &row["control"];
         let roomy = self.domain == "settings";
         let compact = roomy && self.compact;
         // A narrow window folds the long buttons of an account's lines to their icon.
-        let fold = !roomy && self.compact;
+        let workspace = self.model["tabs"].is_object();
+        let fold = !roomy && self.compact && !workspace;
         let buttons = |list: &[Value], cx: &mut Context<Self>| {
             // Never wider than its place: buttons that don't fit on one line go on the next, at the right.
             let mut line = div()
@@ -499,7 +826,9 @@ impl Sections {
                 .small()
                 .h(px(CONTROL_HEIGHT))
                 .font_weight(FontWeight::NORMAL)
-                .min_w(px(if icon_only {
+                .min_w(px(if workspace && !icon_only {
+                    0.
+                } else if icon_only {
                     CONTROL_HEIGHT
                 } else if label.chars().count() > 5 {
                     120.
@@ -515,7 +844,8 @@ impl Sections {
                     super::body::with_body(button, spec["icon"].as_str(), (!icon_only).then(|| label.clone()), cx)
                 })
                 .when(icon_only, |button| button.tooltip(label.clone()))
-                .disabled(spec["enabled"] == false)
+                .when(spec["primary"] == true, |b| b.primary())
+                .disabled(spec["enabled"] == false || spec["disabled"] == true)
                 .accessibility_label(label);
                 if let Some(tip) = spec["tooltip"].as_str() {
                     widget = widget.tooltip(tip.to_owned());
@@ -887,7 +1217,7 @@ impl Render for Sections {
             parts.push((Part::Error, super::notice::error(err, cx).into_any_element()));
         }
         let mut sections = self.model["sections"].as_array().cloned().unwrap_or_default();
-        if let Some(search) = &self.search {
+        if let Some(search) = self.search.as_ref().filter(|_| self.model["coreSearch"] != true) {
             parts.push((
                 Part::Toolbar,
                 Input::new(search)
@@ -933,7 +1263,16 @@ impl Render for Sections {
         // Cards sit side by side, two to a row when there is room.
         let width = f32::from(window.viewport_size().width);
         let in_dialog = self.route.ends_with(":dialog");
-        let columns = if !in_dialog && width >= 1000. { 2 } else { 1 };
+        let columns = if !in_dialog
+            && (if self.model["tabs"].is_object() {
+                self.fit >= 752.
+            } else {
+                width >= 1000.
+            }) {
+            2
+        } else {
+            1
+        };
         // Cards of rows go two to a row only on a very wide window: their lines need the room.
         let wide_columns = if !in_dialog && width >= 1600. { 2 } else { 1 };
         let mut cards: Vec<AnyElement> = Vec::new();
@@ -963,6 +1302,23 @@ impl Render for Sections {
             grid.into_any_element()
         };
         for (section_index, section) in sections.iter().enumerate() {
+            if matches!(
+                section["kind"].as_str(),
+                Some("connection" | "identity" | "channel" | "service" | "heading" | "endpoints" | "empty" | "banner")
+            ) {
+                if !cards.is_empty()
+                    && (section["card"] != true || sections[section_index - 1]["group"] != section["group"])
+                {
+                    parts.push((Part::Content, grid(&mut cards, &mut wide)));
+                }
+                let block = self.workspace_block(section, section_index, cx);
+                if section["card"] == true {
+                    cards.push(block)
+                } else {
+                    parts.push((Part::Content, block))
+                }
+                continue;
+            }
             // A card of rows draws its section as usual, inside the card's frame.
             let boxed = section["card"] == true && section["rows"].is_array();
             let after_cards = section_index > 0 && sections[section_index - 1]["card"] == true;

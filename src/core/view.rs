@@ -188,9 +188,20 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
             super::moderation::read(engine)
         };
     }
+    if domain == "accounts" && request["view"]["tab"].is_string() {
+        // One platform's workspace under the five tabs; without a tab, the page reads as it used to.
+        return Ok(super::accounts::read_view(
+            engine,
+            &request["view"],
+            request["peek"] == true,
+        ));
+    }
     if super::accounts::supports(domain) {
         // A peek (an assistant's read) starts no profile lookup and writes no file.
         return super::accounts::read_with(engine, domain, request["peek"] == true);
+    }
+    if domain == "integrations" && super::integrations::wants_view(&request["view"]) {
+        return Ok(super::integrations::read_view(engine, &request["view"]));
     }
     if super::stream::supports(domain) {
         return super::stream::read(engine, request["ahead"] != true);

@@ -9,6 +9,7 @@ pub mod connections;
 pub mod doctor;
 pub mod frontend;
 pub mod images;
+pub mod integrations;
 pub mod log;
 pub mod login;
 pub mod moderation;

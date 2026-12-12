@@ -422,6 +422,7 @@ pub fn form(config: &crate::Config, kind: &str, item_id: &str) -> Result<Value, 
     Ok(match kind {
         "timer" => crate::core::timers::decorate(config, form),
         "command" => tiktok_note(config, form),
+        kind if kind.starts_with("donations_") => crate::core::settings::decorate(kind, form),
         _ => form,
     })
 }

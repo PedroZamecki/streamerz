@@ -108,7 +108,7 @@ fn page_of(service: Service) -> (&'static str, &'static str) {
         Service::Obs | Service::Slobs => ("nav.page.stream_apps", "Stream Apps"),
         Service::Spotify | Service::Pear => ("nav.page.integrations", "Integrations"),
         Service::Twitch | Service::Kick | Service::YouTube | Service::TikTok => ("nav.page.accounts", "Accounts"),
-        _ => ("nav.page.donations", "Donations"),
+        _ => ("nav.page.integrations", "Integrations"),
     }
 }
 
@@ -255,12 +255,12 @@ impl Readiness {
         for (service, set_up, up) in [
             (
                 Service::StreamElements,
-                token(&donations.streamelements_token),
+                donations.wants(crate::donations::auth::Provider::StreamElements),
                 live.streamelements.get(),
             ),
             (
                 Service::Streamlabs,
-                token(&donations.streamlabs_token),
+                donations.wants(crate::donations::auth::Provider::Streamlabs),
                 live.streamlabs.get(),
             ),
             (

@@ -9,6 +9,14 @@ use serde_json::{json, Value};
 use std::rc::Rc;
 
 pub fn section(engine: &Engine, peek: bool) -> Value {
+    model(engine, peek, false, true).remove(0)
+}
+
+pub fn workspace(engine: &Engine, peek: bool, selected: bool) -> Vec<Value> {
+    model(engine, peek, true, selected)
+}
+
+fn model(engine: &Engine, peek: bool, workspace: bool, selected: bool) -> Vec<Value> {
     let status = engine.cloud.status();
     let mut buttons = Vec::new();
     let (health, text) = if let Some(account) = &status.account {
@@ -31,10 +39,37 @@ pub fn section(engine: &Engine, peek: bool) -> Value {
         buttons.push(button("login", "cloud.sign_in", "log-in"));
         ("off", tr("cloud.signed_out").into())
     };
-    let mut rows = vec![json!({
-        "status": {"health": health, "text": text},
-        "control": {"type": "buttons", "buttons": buttons},
-    })];
+    let mut result = Vec::new();
+    let mut backups = Vec::new();
+    let mut library = Vec::new();
+    if workspace {
+        buttons.retain(|b| match b["id"].as_str() {
+            Some("cloud.backup" | "cloud.snapshots") => {
+                backups.push(b.clone());
+                false
+            }
+            Some("cloud.packs") => {
+                library.push(b.clone());
+                false
+            }
+            _ => true,
+        });
+        result.push(
+            json!({"kind":"connection","id":"cloud.connection","title":tr("cloud.title"),"icon":"user",
+            "state":{"health":health,"text":text},"buttons":buttons}),
+        );
+        if !selected {
+            return result;
+        }
+    }
+    let mut rows = if workspace {
+        Vec::new()
+    } else {
+        vec![json!({
+            "status": {"health": health, "text": text},
+            "control": {"type": "buttons", "buttons": buttons},
+        })]
+    };
     if let Some(backup) = &status.last_backup_at {
         rows.push(json!({"label": tr("cloud.last_backup"), "value": crate::fmt::shown_iso(backup, true)}));
     }
@@ -50,6 +85,17 @@ pub fn section(engine: &Engine, peek: bool) -> Value {
             }));
         }
     }
+    if workspace {
+        if !backups.is_empty() {
+            rows.insert(0, json!({"control":{"type":"buttons","buttons":backups}}))
+        }
+        result.push(json!({"id":"cloud.backups","title":tr("nav.page.backups"),"rows":rows}));
+        rows.clear();
+        if !library.is_empty() {
+            rows.push(json!({"control":{"type":"buttons","buttons":library}}))
+        }
+        rows.push(json!({"control":{"type":"buttons","buttons":[button("free_packs","cloud.free_packs","download")]}}));
+    }
     if let Some(packs) = &status.packs {
         if packs.is_empty() {
             rows.push(json!({"about": tr("cloud.no_packs")}));
@@ -61,7 +107,12 @@ pub fn section(engine: &Engine, peek: bool) -> Value {
             }));
         }
     }
-    json!({"title": tr("cloud.title"), "icon": "user", "card": true, "rows": rows})
+    result.push(if workspace {
+        json!({"id":"cloud.packs","title":tr("cloud.packs"),"rows":rows})
+    } else {
+        json!({"title": tr("cloud.title"), "icon": "user", "card": true, "rows": rows})
+    });
+    result
 }
 
 fn button(id: &str, key: &'static str, icon: &str) -> Value {

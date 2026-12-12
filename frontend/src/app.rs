@@ -23,6 +23,15 @@ use gpui_kit::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+fn workspace(page: &str) -> (&str, Value) {
+    match page {
+        "Donations" => ("Integrations", json!({"tab":"donations","query":""})),
+        "Accounts" => (page, json!({"tab":"twitch"})),
+        "Integrations" => (page, json!({"tab":"all","query":""})),
+        _ => (page, json!({})),
+    }
+}
+
 pub struct Frontend {
     pub navigation: Value,
     /// "Streamerz vX": the app name and its version, for the sidebar footer.
@@ -37,6 +46,9 @@ pub struct Frontend {
     list_subscriptions: HashMap<String, [Subscription; 2]>,
     /// The page's view state sent with every read: the shown tab and each table's sort and filter.
     view: Value,
+    workspace_views: HashMap<String, Value>,
+    reading_workspace: Option<Value>,
+    query_subscription: Option<Subscription>,
     log: Option<Entity<LogView>>,
     chat: Option<Entity<ChatView>>,
     chat_subscription: Option<Subscription>,
@@ -102,6 +114,8 @@ impl Frontend {
         active_errors: Vec<crate::error::ActiveError>,
     ) -> Self {
         let selected = if tab.is_empty() { "Chat".to_string() } else { tab };
+        let (page, view) = workspace(&selected);
+        let selected = page.to_owned();
         Self {
             navigation,
             version,
@@ -113,7 +127,10 @@ impl Frontend {
             data: Value::Null,
             lists: Vec::new(),
             list_subscriptions: HashMap::new(),
-            view: json!({}),
+            view,
+            workspace_views: HashMap::new(),
+            reading_workspace: None,
+            query_subscription: None,
             log: None,
             log_filter: (1, String::new()),
             log_subscription: None,
@@ -177,6 +194,8 @@ impl Frontend {
             return;
         }
         self.read_pending = true;
+        self.reading_workspace =
+            matches!(self.selected.as_str(), "Accounts" | "Integrations").then(|| self.view.clone());
         send(self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone()));
     }
     /// The request that reads `page` (its model when the core has one).
@@ -320,6 +339,7 @@ impl Frontend {
                 );
             }
             for (index, item) in items.iter().enumerate() {
+                let target=item["key"].as_str().unwrap_or_default().to_owned();
                 let page = item["page"].as_str().unwrap_or_default().to_owned();
                 let owner = owner.clone();
                 let key = item["key"].as_str().unwrap_or_default().to_owned();
@@ -401,7 +421,13 @@ impl Frontend {
                                 .accessibility_label(settings)
                                 .on_click(move |_, window, cx| {
                                     let page = page.clone();
-                                    let _ = owner.update(cx, |this, cx| this.select(&page, window, cx));
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.select(&page, window, cx);
+                                        if page=="Accounts" && matches!(target.as_str(),"twitch"|"youtube"|"kick"|"tiktok"){
+                                            this.view["tab"]=target.clone().into();
+                                            this.request_read();
+                                        }
+                                    });
                                     window.close_dialog(cx);
                                 }),
                         ),
@@ -464,7 +490,12 @@ impl Frontend {
         cx.notify();
     }
     fn navigate_to(&mut self, page: &str, record_history: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if page != self.selected {
+        let legacy = page == "Donations";
+        let (page, initial) = workspace(page);
+        if page != self.selected || legacy {
+            if matches!(self.selected.as_str(), "Accounts" | "Integrations") {
+                self.workspace_views.insert(self.selected.clone(), self.view.clone());
+            }
             self.selected = page.to_owned();
             // Deferred: the click that chose the page may come from the sidebar itself.
             if let Some(sidebar) = self.sidebar.clone() {
@@ -487,7 +518,11 @@ impl Frontend {
             if record_history {
                 self.history.push(page);
             }
-            self.view = json!({});
+            self.view = if legacy {
+                initial
+            } else {
+                self.workspace_views.remove(page).unwrap_or(initial)
+            };
             self.generation += 1;
             self.read_pending = false;
             self.read_again = false;
@@ -523,6 +558,7 @@ impl Frontend {
         self.list_subscriptions.clear();
         self.sections = None;
         self.sections_subscription = None;
+        self.query_subscription = None;
         self.overlay = None;
         self.overlay_subscription = None;
         self.log = None;
@@ -720,6 +756,11 @@ impl Frontend {
             return;
         }
         self.read_pending = false;
+        if self.reading_workspace.take().is_some_and(|view| view != self.view) {
+            self.read_again = false;
+            self.request_read();
+            return;
+        }
         // The same answer again (a change somewhere the page doesn't show): nothing to draw.
         if !self.leaving && self.error.is_none() && value == self.data {
             if std::mem::take(&mut self.read_again) {
@@ -824,6 +865,18 @@ impl Frontend {
                                     this.select(&event.0, window, cx);
                                 }),
                             );
+                        if value["coreSearch"] == true {
+                            self.query_subscription = Some(cx.subscribe(
+                                &sections,
+                                |this, _, query: &crate::controls::sections::Query, cx| {
+                                    if this.view["query"] != query.0 {
+                                        this.view["query"] = query.0.clone().into();
+                                        this.request_read();
+                                        cx.notify();
+                                    }
+                                },
+                            ));
+                        }
                         self.sections = Some(sections);
                     }
                 }
@@ -1175,20 +1228,50 @@ impl Render for Frontend {
             head_parts += 1;
             head = head.child(crate::controls::notice::error(err, cx));
         }
-        if visible.len() != 1 && self.data["tabs"].is_object() && self.data["domain"].as_str() == Some(page.as_str()) {
+        if let Some(sections) = &self.sections {
+            sections.update(cx, |sections, cx| sections.set_fit(content_width, cx));
+        }
+        if (visible.len() != 1 || self.sections.is_some())
+            && self.data["tabs"].is_object()
+            && self.data["domain"].as_str() == Some(page.as_str())
+        {
+            if self.data["banner"].is_object() {
+                if let Some(sections) = &self.sections {
+                    head = head
+                        .child(sections.update(cx, |s, cx| s.workspace_block(&self.data["banner"], usize::MAX, cx)));
+                    head_parts += 1;
+                }
+            }
             let mut tabs = self.data["tabs"].clone();
+            tabs["availableWidth"] = json!(content_width);
             if let Some(kind) = self.view["tab"].as_str() {
                 tabs["selected"] = kind.into();
             }
             let owner = cx.entity().downgrade();
             head_parts += 1;
-            head = head.child(crate::controls::tabs::bar(&tabs, window, cx, move |kind, _, cx| {
+            let bar = crate::controls::tabs::bar(&tabs, window, cx, move |kind, _, cx| {
                 let _ = owner.update(cx, |this, cx| {
                     this.view["tab"] = kind.into();
                     this.request_read();
                     cx.notify();
                 });
-            }));
+            });
+            let search = self.sections.as_ref().and_then(|s| s.read(cx).toolbar_search());
+            head = head.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_SM))
+                    .w_full()
+                    .when(
+                        search.is_some() && content_width < crate::controls::tabs::inline_width(&tabs) + 208.,
+                        |row| row.flex_col(),
+                    )
+                    .child(bar)
+                    .when_some(search, |row, input| {
+                        row.child(div().flex_1().min_w(px(200.)).w_full().child(input))
+                    }),
+            );
         }
         // The body takes the frame's right padding inside its own box, so a scrollbar draws within it.
         let body = || div().flex_1().min_h_0().pr(px(theme::PAGE_PAD_X));
@@ -1204,9 +1287,17 @@ impl Render for Frontend {
         } else if let Some(sections) = &self.sections {
             body_view = Some(
                 body()
-                    .id("page-scroll")
+                    .id(SharedString::from(format!(
+                        "page-scroll-{}",
+                        self.data["tabs"]["selected"].as_str().unwrap_or_default()
+                    )))
                     .overflow_y_scrollbar()
-                    .child(sections.clone())
+                    .when(
+                        !self.data["tabs"].is_object()
+                            || (self.view["tab"] == self.data["tabs"]["selected"]
+                                && self.view["query"] == self.data["query"]),
+                        |body| body.child(sections.clone()),
+                    )
                     .into_any_element(),
             );
         } else if visible.len() == 1 {
@@ -1882,5 +1973,16 @@ mod tests {
         assert_eq!(super::content_width_for(1100., false), 892.);
         assert_eq!(super::content_width_for(1100., true), 1016.);
         assert_eq!(super::content_width_for(540., false), 456.);
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    #[test]
+    fn old_donations_page_selects_the_catalog_tab() {
+        let (page, view) = super::workspace("Donations");
+        assert_eq!(page, "Integrations");
+        assert_eq!(view["tab"], "donations");
+        assert_eq!(view["query"], "");
     }
 }

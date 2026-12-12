@@ -242,7 +242,7 @@ def main():
                     close = strings["dialogs.close"]
                     return [e for e in json.loads(ui("bounds " + close)) if e["label"] == close and e["w"] > 30]
                 def layout_pass():
-                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "Donations", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
+                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
                         if args.page and page.casefold() != args.page.casefold():
                             continue
                         for width, height in ((1100, 800), (540, 700)):
@@ -405,6 +405,7 @@ def main():
                     # Close (that Close once skipped the dialog's cancel, and the page never opened it again).
                     resize(1100, 1000)
                     load_page("Accounts")
+                    click("TikTok")
                     for attempt in range(2):
                         resize(1100 if attempt == 0 else 640, 1000 if attempt == 0 else 900)
                         click(strings["btn.set_up"])
@@ -465,20 +466,20 @@ def main():
                             red, green, blue = captured.convert("RGB").getpixel((width - 3, height // 2))
                             assert (min(red, green, blue) > 200) if args.theme == "light" else (max(red, green, blue) < 80), (args.theme, red, green, blue)
                 # Pages built on the core's table and section models: each loads, draws and keeps its window size.
-                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "Donations", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
+                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
                     for width, height in ((1100, 800), (540, 700)):
                         resize(width, height)
                         load_page(page)
                         assert shot(f"{page.lower()}-{width}") == (width, height), page
-                # Donations: three rows each have their own Configure button (they once shared one element id, and only
-                # the last answered); the MCP connection's fields are inline.
+                # Provider settings open independently, including after returning from a dialog.
                 resize(1100, 800)
-                load_page("Donations")
-                edits = [entry for entry in json.loads(ui("bounds Configure")) if entry["label"] == "Configure"]
-                assert len(edits) == 3, edits
-                for _ in range(2):
-                    click("Configure", occurrence=0)
+                load_page("Integrations")
+                click("Donations & alerts")
+                for service in ("Streamlabs", "StreamElements"):
+                    click(service + " settings")
                     click("Cancel")
+                click("Webhooks")
+                click("Copy URL")
                 load_page("MCP")
                 assert any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))), "MCP port field"
                 # Actions: the tree, the open action's editor, the pickers, the forms and the operations are the core's.

@@ -143,14 +143,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
 | A tooltip on a page's row, line or cell | `tip.rs` (`tip(text, on_page)`, with `on_page` read once per render): hidden when a dialog opened while it waited (a double-click that opens an editor) | `Tooltip::new(..).build` in a closure, which GPUI shows over the dialog |
 
-Cards: a section with `"card": true` draws as a rounded, bordered panel, two to a row when the window is
-wide (one when narrow): its logo and title with a short state at the right (`state`: health, text, and a
-`tip` with the reason), then a `headline` (large, quiet with `headlineMuted`), `chips` (small rounded tags, an
-optional icon) and `lines` (an icon and a quiet sentence), and its `buttons` under a line. A card with
-`rows` instead draws them as an ordinary section inside the frame (Accounts: a platform's state, account,
-channel and bot); those take the page's width, two to a row only on a very wide window. In a dialog,
-cards always take the dialog's width. Use cards for
-things that stand side by side (platforms); keep plain labelled rows for settings.
+A section with `"card": true` uses the shared bordered frame, 16px padding and 12px between cards. Use a logo or Lucide icon, a heading and optional Health with the reason on hover. Summary cards keep their headline, chips, lines and footer buttons. Identity and service cards show a name or purpose, a short detail and their own actions below a divider. At 752px of available content width they use two equal columns. Below that they stack. Keep an odd last card one column wide. Cards of labelled rows use the wider layout. A dialog always has one column. Use plain labelled rows for settings.
 
 Scrolling: the wheel scrolls what is under the pointer when it can scroll (a list, a text view), else the
 page. A list that has nothing to scroll passes the wheel on. A page never has blank room to scroll into.
@@ -453,9 +446,17 @@ app's settings), it asks first: one button that says what it will do, and a note
 (what it writes, where, what it opens). The steps only the user can take there are shown in order, and
 each is ticked off as it happens. Never change another program's files or settings behind the user's back.
 
+## Accounts and integrations
+
+Accounts shows Twitch, YouTube, Kick, TikTok and Streamerz in the shared tabs. Keep each name and Health visible. Drop the leading logos together before wrapping tabs. Show one unlock notice above the tabs when saved logins are locked. Keep connection state, Connect or Disconnect, the labelled Autostart switch and Settings together. Put login actions on the identity they affect. Show the watched channel and the user's role together. Reading chat can work while signed out. TikTok pairs Channel to read with Browser account. Streamerz holds sign-in, backups and packs.
+
+Integrations groups Music, Donations & alerts and Webhooks. All shows the groups in that order. Search narrows the current tab and keeps matching cards whole. Each service shows its purpose, current state and next action. Show the chosen sign-in method. Keep local app and token options visible in Settings. Show inbound URLs in Rows with one shared HTTP server state. Copy the complete URL for the chosen service. Ready means the local server is listening. Remote delivery needs a reachable address.
+
+Wrap controls under their subject before clipping text. Keep switch and label together. Use the same buttons for context menus. Reads and filters never start a connection. Check both pages with long translated labels, missing credentials and active connections.
+
 ## Browser accounts
 
-When an integration uses a browser extension as its account, show one Browser account row with the
+When an integration uses a browser extension as its account, show one Browser account block with the
 shared Health state and Set up action. Do not also show independent account or bot logins. Distinguish
 extension unavailable, page loading, login required and account ready. Disable sending while the account
 is unavailable. Setup lists the Chromium and Firefox browsers found (and whether the extension is in them). Set up on a

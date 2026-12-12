@@ -40,7 +40,6 @@ pub const NAV: &[Section] = &[
             ("Servers", "nav.page.servers", "server"),
             ("Stream Apps", "nav.page.stream_apps", "monitor-play"),
             ("Integrations", "nav.page.integrations", "plug"),
-            ("Donations", "nav.page.donations", "heart"),
         ],
     ),
     (
@@ -94,6 +93,9 @@ pub fn domain(page: &str) -> String {
 
 /// The sidebar page a domain belongs to, if it is one (a dialog's or a popup's domain isn't).
 pub fn page_of(domain: &str) -> Option<&'static str> {
+    if domain == "donations" {
+        return Some("Integrations");
+    }
     NAV.iter()
         .flat_map(|(_, _, pages)| pages.iter())
         .map(|(id, _, _)| *id)
@@ -132,6 +134,8 @@ mod tests {
         assert_eq!(page_of("stream_apps"), Some("Stream Apps"));
         assert_eq!(page_of("user_card"), None);
         assert_eq!(page_of(""), None);
+        assert_eq!(page_of("donations"), Some("Integrations"));
+        assert!(!pages.contains(&"Donations"));
     }
 
     #[test]

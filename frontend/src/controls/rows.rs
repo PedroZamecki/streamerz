@@ -866,6 +866,18 @@ impl TableDelegate for Rows {
             };
             let record = &self.model["rows"][row];
             let value = &record["cells"][column];
+            if let Some(index) = value["button"].as_u64() {
+                let action = Action::Custom(index as usize);
+                let handler = self.action.clone();
+                return gpui_kit::component::button::Button::new(("cell-action", row))
+                    .small()
+                    .label(action.row_label(&self.model, Some(row)))
+                    .icon(action.row_icon(&self.model, Some(row)))
+                    .tooltip(value["tip"].as_str().unwrap_or_default().to_owned())
+                    .disabled(!action.enabled(&self.model, Some(row)))
+                    .on_click(move |_, window, cx| handler(action, row, window, cx))
+                    .into_any_element();
+            }
             if let Some(checked) = value.as_bool() {
                 let action = self.action.clone();
                 return Switch::new(("row-switch", row))

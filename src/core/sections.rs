@@ -1,4 +1,5 @@
-//! Pages made of sections of labelled rows: Settings, Notifications and Donations.
+//! Pages made of sections of labelled rows: Settings, Notifications, Integrations and the legacy
+//! Donations domain.
 //!
 //! A row has a label and an explanation, then optionally a status line and one control: a switch, a
 //! choice (stored as its index), text, or buttons. Frontends draw them; `set` and `act` change things,
@@ -767,9 +768,12 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
     let accepted = Ok(json!({"accepted": true}));
     match (domain, action) {
         ("obs_companion", _) => super::preflight::act(engine, action),
-        ("integrations", "pear.connect") => crate::pear::connect(engine),
+        ("integrations", "pear.connect") | ("integrations", "pear.retry") => crate::pear::connect(engine),
         ("integrations", "pear.cancel") => crate::pear::cancel(engine),
         ("integrations", "pear.disconnect") => crate::pear::disconnect(engine),
+        ("integrations", _) => super::integrations::act(engine, action),
+        // The old Donations page's buttons, for callers that still use its domain.
+        ("donations", _) => super::integrations::act(engine, action),
         ("spotify", "open_dashboard") => {
             crate::oauth::open_browser("https://developer.spotify.com/dashboard");
             accepted

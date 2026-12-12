@@ -50,6 +50,12 @@ pub fn clear_failure(key: &str) {
 pub fn failure(key: &str) -> Option<Value> {
     FAILURES.with_borrow(|items| {
         items.iter().find(|(id, _, _)| id == key).map(|(_, reason, when)| {
+            let kind = match reason {
+                Failure::Connect => "connect",
+                Failure::Handshake => "handshake",
+                Failure::Closed => "closed",
+                Failure::Bind => "bind",
+            };
             let reason = tr(match reason {
                 Failure::Connect => "conns.failure.connect",
                 Failure::Handshake => "conns.failure.handshake",
@@ -57,7 +63,7 @@ pub fn failure(key: &str) -> Option<Value> {
                 Failure::Bind => "conns.failure.bind",
             });
             let time = crate::fmt::shown_clock(*when);
-            json!({"reason": reason, "at": when, "text": trf("conns.failure.at", &[("reason", reason), ("time", &time)])})
+            json!({"kind": kind, "reason": reason, "at": when, "text": trf("conns.failure.at", &[("reason", reason), ("time", &time)])})
         })
     })
 }
@@ -157,28 +163,22 @@ fn list(engine: &Rc<Engine>) -> Vec<Connection> {
     }
     let donations = &config.donations;
     let live = engine.donations.borrow();
-    for (set_up, up, name, brand) in [
+    for (provider, up) in [
         (
-            !donations.streamelements_token.trim().is_empty(),
+            crate::donations::auth::Provider::StreamElements,
             live.streamelements.get(),
-            "StreamElements",
-            "streamelements",
         ),
-        (
-            !donations.streamlabs_token.trim().is_empty(),
-            live.streamlabs.get(),
-            "Streamlabs",
-            "streamlabs",
-        ),
+        (crate::donations::auth::Provider::Streamlabs, live.streamlabs.get()),
     ] {
-        if set_up {
+        // A provider disconnected by hand isn't one that should be connected.
+        if donations.wants(provider) {
             out.push(Connection {
-                name: name.into(),
-                brand,
+                name: provider.name().into(),
+                brand: provider.slug(),
                 up,
                 standby: false,
-                page: "Donations",
-                key: brand.into(),
+                page: "Integrations",
+                key: provider.slug().into(),
             });
         }
     }
