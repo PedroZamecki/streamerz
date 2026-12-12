@@ -475,11 +475,16 @@ mod tests {
                 continue;
             }
             let top = category.split('/').next().unwrap_or_default();
-            let local = category.ends_with("/User Groups") || category == "Twitch/Sub Counter" || code == 550;
+            // The Pear Desktop requests' switches change the template's group, not Pear Desktop.
+            let local = category.ends_with("/User Groups")
+                || category == "Twitch/Sub Counter"
+                || code == 550
+                || (99930..=99932).contains(&code);
             let wanted = matches!(
                 top,
                 "Twitch" | "Kick" | "YouTube" | "TikTok" | "OBS Studio" | "Streamlabs Desktop"
-            ) || category.starts_with("Integrations/Spotify");
+            ) || category.starts_with("Integrations/Spotify")
+                || category.starts_with("Integrations/Pear Desktop");
             assert_eq!(!sub_action(code).is_empty(), wanted && !local, "{code} {category}");
         }
     }

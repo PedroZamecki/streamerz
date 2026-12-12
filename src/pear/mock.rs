@@ -798,3 +798,115 @@ fn requests_apply_rules_and_publish_only_waiting_songs() {
         super::disconnect(&e).unwrap();
     });
 }
+
+#[test]
+fn every_step_reaches_pear_desktop_and_every_trigger_fires() {
+    test(async {
+        let (e, m) = setup(Auth::Allow).await;
+        e.change(|c| crate::templates::pear_songs::made().add_to(c).unwrap());
+        let group = crate::templates::pear_songs::NAME.to_string();
+        let songs: Vec<Item> = (1..=8)
+            .map(|n| item(&format!("queued{n:05}"), &format!("Song {n}"), "Band", 100))
+            .collect();
+        m.borrow_mut().with_queue(songs, Some(0));
+        m.borrow_mut()
+            .know(&[item("dQw4w9WgXcQ", "Never Gonna Give You Up", "Rick Astley", 214)]);
+        m.borrow_mut().search = parse::tests::search_answer();
+        m.borrow_mut().ws_script = vec![
+            json!({"type":"VIDEO_CHANGED","song":{"videoId":"queued00002","title":"Song 2","artist":"Band","isPaused":false,"songDuration":100}}),
+            json!({"type":"PLAYER_STATE_CHANGED","isPlaying":false,"position":1}),
+            json!({"type":"PLAYER_STATE_CHANGED","isPlaying":true,"position":2}),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let subs = [("Pear".to_string(), ["*".to_string()].into_iter().collect())]
+            .into_iter()
+            .collect();
+        e.listen(1, &subs, &tx);
+        super::connect(&e).unwrap();
+        until(|| e.pear.connected() && e.pear.now.borrow().playing).await;
+        let run = async |kind: u64, fields: Value| {
+            e.execute_with(
+                kind,
+                fields.as_object().unwrap().clone(),
+                json!({"user":"Ana","userId":"1"}).as_object().unwrap().clone(),
+                group.clone(),
+            )
+            .await
+            .0
+        };
+        let rick = "Never Gonna Give You Up";
+        // The song requests: refused, asked, taken back, skipped, voted off, liked and blocked.
+        assert_eq!(
+            run(99910, json!({"query": rick, "open": false})).await["pearOk"],
+            "false"
+        );
+        assert_eq!(run(99910, json!({"query": rick})).await["pearOk"], "true");
+        assert_eq!(run(99910, json!({"operation": "remove"})).await["pearOk"], "true");
+        for operation in ["like", "skip", "voteskip", "bansong"] {
+            let done = run(99910, json!({"operation": operation, "votesNeeded": 1})).await;
+            assert_eq!(done["pearOk"], "true", "{operation}: {done:?}");
+        }
+        // The player, the queue and the requests' own switches.
+        for (kind, fields) in [
+            (99911, json!({})),
+            (99912, json!({})),
+            (99913, json!({})),
+            (99914, json!({})),
+            (99915, json!({})),
+            (99916, json!({"value": "+10"})),
+            (99917, json!({"value": "40%"})),
+            (99918, json!({"value": "-5"})),
+            (99919, json!({})),
+            (99920, json!({"value": "dQw4w9WgXcQ", "extra": "end"})),
+            (99921, json!({"value": "dQw4w9WgXcQ"})),
+            (99923, json!({})),
+            (99924, json!({})),
+            (99925, json!({"value": "Never"})),
+            (99926, json!({})),
+            (99927, json!({})),
+            (99928, json!({})),
+            (99929, json!({"value": "2"})),
+            (99922, json!({})),
+        ] {
+            let done = run(kind, fields).await;
+            assert_eq!(done["pearOk"], "true", "{kind}: {done:?}");
+        }
+        assert_eq!(run(99918, json!({"value": "0"})).await["pearVolume"], "35");
+        assert_eq!(run(99930, json!({"state": 1})).await["pearRequestsOpen"], "false");
+        assert_eq!(crate::groups::values(&e.config(), &group)["open"], false);
+        assert_eq!(run(99931, json!({})).await["pearOk"], "true");
+        assert_eq!(
+            run(99932, json!({"rule": 1, "value": "3"})).await["pearRule"],
+            "maxPerUser"
+        );
+        for call in [
+            "POST /api/v1/play",
+            "POST /api/v1/pause",
+            "POST /api/v1/toggle-play",
+            "POST /api/v1/previous",
+            "POST /api/v1/go-forward",
+            "POST /api/v1/toggle-mute",
+            "POST /api/v1/dislike",
+            "POST /api/v1/shuffle",
+            "POST /api/v1/switch-repeat",
+            "DELETE /api/v1/queue",
+        ] {
+            assert!(m.borrow().calls(call) > 0, "{call}");
+        }
+        // A step that fails says so, and the end of the connection is heard.
+        assert_eq!(run(99921, json!({"value": "missing0001"})).await["pearOk"], "false");
+        super::disconnect(&e).unwrap();
+        let mut events = std::collections::BTreeSet::new();
+        while let Ok(event) = rx.try_recv() {
+            let value: Value = serde_json::from_str(&event).unwrap();
+            events.insert(value["event"]["type"].as_str().unwrap_or_default().to_owned());
+        }
+        for kind in super::T_CONNECTED..=super::T_SHUFFLE_CHANGED {
+            if matches!(kind, super::T_VOLUME_CHANGED..=super::T_SHUFFLE_CHANGED) {
+                continue; // websocket_updates_song_and_player_without_polling
+            }
+            let (_, event) = super::trigger(kind).unwrap();
+            assert!(events.contains(event), "{event} did not fire: {events:?}");
+        }
+    });
+}
