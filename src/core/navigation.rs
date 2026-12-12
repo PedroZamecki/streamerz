@@ -23,6 +23,7 @@ pub const NAV: &[Section] = &[
         "nav.section.automation",
         &[
             ("Actions", "nav.page.actions", "zap"),
+            ("Templates", "nav.page.templates", "layout-template"),
             ("Commands", "nav.page.commands", "terminal"),
             ("Timers", "nav.page.timers", "timer"),
             ("Files", "nav.page.files", "file-text"),

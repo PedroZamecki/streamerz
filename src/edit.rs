@@ -329,6 +329,17 @@ pub fn export(c: &Config, ids: &[String], meta: [&str; 4]) -> Obj {
     export_groups(c, ids, &[], meta)
 }
 
+/// Why these actions or groups can't be exported: one of them is protected by its creator.
+pub fn export_problem(c: &Config, ids: &[String], groups: &[String]) -> Option<String> {
+    let protected = |g: &str| !g.is_empty() && crate::groups::is_protected(&crate::groups::meta(c, g));
+    let hit = groups.iter().any(|g| protected(g))
+        || c.actions
+            .actions
+            .iter()
+            .any(|a| ids.contains(&a.id) && protected(&a.group));
+    hit.then(|| crate::i18n::tr("templates.locked_export").into())
+}
+
 /// Export a whole group: its actions, commands, timers, settings, files and icon.
 pub fn export_group(c: &Config, group: &str, meta: [&str; 4]) -> Obj {
     export_with(c, &[], &[group.to_string()], meta)
@@ -349,13 +360,17 @@ pub fn export_with(c: &Config, ids: &[String], groups: &[String], meta: [&str; 4
 /// Like [`export`], and also these groups (besides those of the actions) with what they hold: their
 /// settings, files, icon and the commands and timers they list.
 pub fn export_groups(c: &Config, ids: &[String], extra: &[String], meta: [&str; 4]) -> Obj {
+    // What a creator protects never leaves in an export, whatever asked for it.
+    let protected = |g: &str| !g.is_empty() && crate::groups::is_protected(&crate::groups::meta(c, g));
     let actions: Vec<Action> = c
         .actions
         .actions
         .iter()
-        .filter(|a| ids.contains(&a.id))
+        .filter(|a| ids.contains(&a.id) && !protected(&a.group))
         .cloned()
         .collect();
+    let extra: Vec<String> = extra.iter().filter(|g| !protected(g)).cloned().collect();
+    let extra = extra.as_slice();
     let mut groups: Vec<String> = actions
         .iter()
         .map(|a| a.group.clone())

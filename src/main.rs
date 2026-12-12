@@ -223,6 +223,10 @@ pub struct Config {
     action_group_icons: model::Obj,
     /// What each action group declares besides its values: settings, files, commands and timers.
     action_groups: model::Obj,
+    /// Installed templates switched off (by group): their own actions, commands and timers stay as
+    /// they were set, but nothing of theirs starts until the template is switched on again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    template_off: std::collections::BTreeSet<String>,
     /// The Output settings of the Sounds page: the default and monitor devices, the master volume.
     #[serde(default)]
     sounds: sound::Settings,
@@ -351,6 +355,7 @@ impl Default for Config {
             globals: Map::new(),
             action_group_variables: Map::new(),
             action_group_icons: Map::new(),
+            template_off: Default::default(),
             action_groups: Map::new(),
             sounds: sound::Settings::default(),
             voices: voice::Settings::default(),

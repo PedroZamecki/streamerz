@@ -46,7 +46,17 @@ pub(crate) fn mcp_url(host: &str, port: u64, path: &str) -> String {
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     let config = engine.config();
     let data = match domain {
-        "actions" => json!(config.actions.actions),
+        // A protected template's actions are read as what anyone may see of them.
+        "actions" => json!(config
+            .actions
+            .actions
+            .iter()
+            .map(|action| if crate::groups::group_protected(&config, &action.group) {
+                crate::groups::public_action(action)
+            } else {
+                json!(action)
+            })
+            .collect::<Vec<_>>()),
         "commands" => json!(config.commands),
         "timers" => json!(config.timers),
         "files" => json!({"watchers": config.file_watchers, "tails": config.file_tails}),

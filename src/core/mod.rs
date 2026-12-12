@@ -46,6 +46,7 @@ pub mod sounds;
 pub mod status;
 pub mod stream;
 pub mod table;
+pub mod templates;
 pub mod timers;
 pub mod undo;
 pub mod view;

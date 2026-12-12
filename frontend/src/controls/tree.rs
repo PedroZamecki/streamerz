@@ -150,6 +150,8 @@ struct RowVisual {
     count: Option<String>,
     note_text: Option<SharedString>,
     note_icon: SharedString,
+    /// A word in a pill after the label (a template's group).
+    pill: Option<SharedString>,
     warn: bool,
     off: bool,
 }
@@ -173,6 +175,7 @@ impl RowVisual {
                 count: None,
                 note_text: None,
                 note_icon: icon_path(None),
+                pill: None,
                 warn: false,
                 off: false,
             };
@@ -202,6 +205,7 @@ impl RowVisual {
             }),
             note_text: text(&value["note"]["text"]),
             note_icon: icon_path(value["note"]["icon"].as_str()),
+            pill: text(&value["pill"]),
             warn: value["warn"] == true,
             off: (value["kind"] == "trigger" && muted) || value["off"] == true,
         }
@@ -665,7 +669,13 @@ impl TreePane {
             .filter(|spec| !(self.options.in_header && spec["header"] == true))
             .filter(|spec| !empty || enabled(spec, None))
             .filter(|spec| spec["hidden"] != true || enabled(spec, self.selected.as_ref()))
-            .filter(|spec| !empty || matches!(spec["id"].as_str(), Some("add" | "templates" | "import")))
+            .filter(|spec| {
+                !empty
+                    || matches!(
+                        spec["id"].as_str(),
+                        Some("add" | "templates" | "import" | "templates_show" | "templates_back")
+                    )
+            })
             .cloned()
             .collect();
         if specs.is_empty() {
@@ -858,6 +868,10 @@ impl Render for TreePane {
                             .child(label)
                             .when_some(visual.count.clone(), |row, count| {
                                 row.child(super::list::pill(("action-count", ix), None, Some(count), cx))
+                            })
+                            // A template's group says so (Show template actions).
+                            .when_some(visual.pill.clone(), |row, text| {
+                                row.child(super::list::pill(("row-pill", ix), None, Some(text.to_string()), cx))
                             })
                             // A quiet count at the right (an action's sub-actions).
                             .when_some(visual.note_text.clone(), |row, text| {

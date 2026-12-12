@@ -268,6 +268,7 @@ impl Engine {
                 .filter_map(|c| {
                     let enabled = c.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                     if !enabled
+                        || crate::groups::member_off(&cfg, c)
                         || (n(c, "sources") as u64 & chat.source) == 0
                         || (chat.bot && b(c, "ignoreBotAccount", true))
                         || (chat.internal && b(c, "ignoreInternal", true))
@@ -598,7 +599,15 @@ impl Engine {
         for h in old {
             h.abort();
         }
-        let timers: Vec<Obj> = self.cfg.borrow().timers.clone();
+        let timers: Vec<Obj> = {
+            let c = self.cfg.borrow();
+            // A template switched off schedules none of its own timers (no missed ticks are replayed).
+            c.timers
+                .iter()
+                .filter(|t| !crate::groups::member_off(&c, t))
+                .cloned()
+                .collect()
+        };
         for t in timers.into_iter().filter(|t| b(t, "enabled", false)) {
             let me = self.clone();
             let h = tokio::task::spawn_local(async move { me.timer(t).await });

@@ -168,13 +168,70 @@ fn action_row(action: &Action, names: &labels::Names, ready: &super::requirement
     row
 }
 
+/// How the Actions page shows template groups: hidden by default; shown when asked (only those
+/// that allow it), with one focused after Inspect actions on the Templates page. Presentation only,
+/// for this run of Streamerz.
+#[derive(Clone, Default)]
+pub(crate) struct Reveal {
+    pub shown: bool,
+    /// The row to select and open once (`g:<group>`).
+    pub focus: String,
+    /// Came from the Templates page: offer the way back.
+    pub back: bool,
+}
+
+thread_local! {
+    static REVEAL: std::cell::RefCell<Reveal> = std::cell::RefCell::new(Reveal::default());
+}
+
+pub(crate) fn reveal() -> Reveal {
+    REVEAL.with_borrow(Reveal::clone)
+}
+
+pub(crate) fn set_reveal(change: impl FnOnce(&mut Reveal)) {
+    REVEAL.with_borrow_mut(change);
+}
+
+/// Groups the Actions page keeps out of sight: a template's hidden actions, and always the ones
+/// its creator protects. The second says whether it may be shown on request.
+fn hidden_group(config: &crate::Config, group: &str) -> Option<bool> {
+    let meta = crate::groups::meta(config, group);
+    crate::groups::hides_actions(&meta).then(|| !crate::groups::is_protected(&meta))
+}
+
+/// How many hidden template groups may be shown (protected ones never count).
+pub(crate) fn revealable(config: &crate::Config) -> usize {
+    group_names(config)
+        .iter()
+        .filter(|group| hidden_group(config, group) == Some(true))
+        .count()
+}
+
 fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -> Value {
-    let mut sorted: Vec<&Action> = config.actions.actions.iter().collect();
+    let reveal = reveal();
+    // Hidden groups' actions are left out before anything is built from them: rows, search and editor.
+    let hidden: std::collections::HashSet<String> = group_names(config)
+        .into_iter()
+        .filter(|group| match hidden_group(config, group) {
+            Some(allowed) => !(allowed && reveal.shown),
+            None => false,
+        })
+        .collect();
+    let revealable = revealable(config);
+    let mut sorted: Vec<&Action> = config
+        .actions
+        .actions
+        .iter()
+        .filter(|action| !hidden.contains(&action.group))
+        .collect();
     sorted.sort_by_key(|action| action.name.to_lowercase());
     let names = labels::names(config);
     let row = |action: &&Action| action_row(action, &names, ready);
     let mut nodes = Vec::new();
     for group in group_names(config) {
+        if hidden.contains(&group) {
+            continue;
+        }
         let members: Vec<&&Action> = sorted.iter().filter(|action| action.group == group).collect();
         let children = members.iter().copied().map(row).collect();
         let on = members.iter().filter(|action| action.enabled).count();
@@ -201,6 +258,10 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
             group_node["confirm"] =
                 json!({"group_delete": trf("actions.delete_linked_group_confirm", &[("name", &group)])});
         }
+        if hidden_group(config, &group).is_some() {
+            group_node["pill"] = tr("templates.pill").into();
+            group_node["template"] = true.into();
+        }
         nodes.push(group_node);
     }
     nodes.extend(sorted.iter().filter(|action| action.group.is_empty()).map(row));
@@ -224,10 +285,11 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
         op(button("test", "btn.test", "play", &["action"]), "action_run"),
         header(form(button("import", "btn.import", "download", &[]), "act:import")),
         form(button("export", "btn.export", "upload", &[]), "act:export"),
+        // The Templates page's library; the picker (`actions_picker` template) stays for other clients.
         header(with(
-            form(
-                picker_for(button("templates", "btn.templates", "layout-template", &[]), "template"),
-                "act:template_add",
+            op(
+                button("templates", "btn.templates", "layout-template", &[]),
+                "templates_library",
             ),
             "tooltip",
             tr("actions.templates_tooltip"),
@@ -260,6 +322,10 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
             button("group_rename", "btn.rename_group", "pencil", &["group"]),
             "act:group_rename",
         )),
+        menu_only(form(
+            button("template_convert", "templates.convert", "layout-template", &["group"]),
+            "template:create",
+        )),
         only(confirm(
             op(
                 button("group_delete", "btn.delete_group", "folder-x", &["group"]),
@@ -269,7 +335,31 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
             "btn.delete_group",
         )),
     ];
-    json!({"title": tr("actions.heading"), "searchHint": tr("actions.search_actions"), "empty": tr("actions.empty_actions"), "perRow": 6,
+    let mut buttons = buttons;
+    if revealable > 0 {
+        buttons.push(header(if reveal.shown {
+            op(
+                button("templates_hide", "actions.hide_templates", "eye-off", &[]),
+                "templates_hide",
+            )
+        } else {
+            let mut shown = op(button("templates_show", "", "eye", &[]), "templates_show");
+            shown["label"] = trf("actions.reveal_templates", &[("count", &revealable.to_string())]).into();
+            shown
+        }));
+    }
+    if reveal.back {
+        buttons.push(header(op(
+            button("templates_back", "actions.back_templates", "arrow-left", &[]),
+            "templates_back",
+        )));
+    }
+    let empty = if nodes.is_empty() && revealable > 0 && !reveal.shown {
+        tr("actions.hidden_templates")
+    } else {
+        tr("actions.empty_actions")
+    };
+    json!({"title": tr("actions.heading"), "searchHint": tr("actions.search_actions"), "empty": empty, "perRow": 6,
         "nodes": nodes, "buttons": buttons.into_iter().map(plain).collect::<Vec<_>>()})
 }
 
@@ -497,12 +587,28 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     } else {
         text(request, "actionId")
     });
-    let open = config_action(&config, open);
+    // An action of a group kept out of sight doesn't open either.
+    let shown = reveal().shown;
+    let open = config_action(&config, open).filter(|action| match hidden_group(&config, &action.group) {
+        Some(allowed) => allowed && shown,
+        None => true,
+    });
     let ready = super::requirements::Readiness::capture(engine);
     let mut tree = action_tree(&config, &ready);
     // The folded groups, kept by node id as the other grouped tables keep theirs.
     tree["tableId"] = "actions.tree".into();
-    tree["layout"] = json!({"collapsed": super::table::saved(engine, "actions.tree").collapsed});
+    let mut collapsed = super::table::saved(engine, "actions.tree").collapsed;
+    // The group Inspect actions asked for is selected once, and shown open.
+    let focus = if request["peek"] == true {
+        reveal().focus
+    } else {
+        REVEAL.with_borrow_mut(|reveal| std::mem::take(&mut reveal.focus))
+    };
+    if !focus.is_empty() {
+        collapsed.retain(|id| *id != focus);
+        tree["focus"] = focus.into();
+    }
+    tree["layout"] = json!({"collapsed": collapsed});
     Ok(json!({"domain": "actions", "actions": {
         "tree": tree,
         "empty": tr("actions.pick_to_edit"),
@@ -1388,6 +1494,28 @@ fn automation_form(
 
 /// The form for a button of this page, with its current values.
 pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    {
+        let parts = context(request);
+        let form = parts.get(1).map(String::as_str).unwrap_or_default();
+        // The settings of a protected template stay open; nothing else of it does.
+        if form != "group_settings" {
+            let config = engine.config();
+            let named = parts.get(2).map(String::as_str).unwrap_or_default();
+            let editor = matches!(
+                form,
+                "trigger_add" | "trigger_edit" | "trigger_test" | "sub_add" | "sub_edit"
+            );
+            let item = match form {
+                _ if editor => String::new(),
+                "group_rename" | "group_icon" if !named.starts_with("g:") => format!("g:{named}"),
+                _ => named.to_owned(),
+            };
+            let action = if editor { named } else { "" };
+            if let Some(problem) = protected_problem(&config, &item, action) {
+                return Err(problem);
+            }
+        }
+    }
     let parts = context(request);
     let config = engine.config();
     let part = |at: usize| parts.get(at).map(String::as_str).unwrap_or_default();
@@ -2795,11 +2923,55 @@ pub fn group_enable(engine: &Rc<Engine>, node: &str, action: &str) -> Result<Val
     Ok(json!({"accepted": true, "changed": changed}))
 }
 
+/// Why an operation or form can't touch what it names: the action, or the group, belongs to a
+/// template its creator protects. Its settings stay open (the Configure form).
+pub(crate) fn protected_problem(config: &crate::Config, item: &str, action_id: &str) -> Option<String> {
+    let group_of = |id: &str| -> Option<String> {
+        if let Some(group) = id.strip_prefix("g:") {
+            return Some(group.to_owned());
+        }
+        config_action(config, plain_id(id)).map(|action| action.group.clone())
+    };
+    let hit = [item, action_id]
+        .iter()
+        .filter(|id| !id.is_empty())
+        .filter_map(|id| group_of(id))
+        .any(|group| crate::groups::group_protected(config, &group));
+    hit.then(|| tr("templates.locked_edit").into())
+}
+
 pub fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let operation = text(request, "action");
     let item = text(request, "itemId");
     let action_id = plain_id(text(request, "actionId")).to_owned();
+    if !matches!(
+        operation,
+        "refresh" | "run_details" | "group_enable_all" | "group_disable_all"
+    ) {
+        if let Some(problem) = protected_problem(&engine.config(), item, &action_id) {
+            return Err(problem);
+        }
+    }
     match operation {
+        "templates_show" | "templates_hide" => {
+            let shown = operation == "templates_show";
+            set_reveal(|reveal| {
+                reveal.shown = shown;
+                if !shown {
+                    reveal.focus.clear();
+                }
+            });
+            accepted()
+        }
+        "templates_library" => {
+            super::templates::open_library();
+            Ok(json!({"accepted": true, "navigate": "Templates"}))
+        }
+        "templates_back" => {
+            // Back where Inspect actions came from: the template actions go out of sight again.
+            set_reveal(|reveal| *reveal = Reveal::default());
+            Ok(json!({"accepted": true, "navigate": "Templates"}))
+        }
         "run_details" => {
             let runs = engine.history();
             let run = runs

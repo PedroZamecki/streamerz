@@ -699,6 +699,24 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(message) => error(&id, &message),
             }
         }
+        "StreamerzEntityForm" if crate::core::templates::handles(get("kind")) => {
+            match crate::core::templates::form_for(e, req) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzEditEntity" | "StreamerzEntityDraft" if crate::core::templates::handles(get("kind")) => {
+            match crate::core::templates::edit_form(e, req, get("request") == "StreamerzEntityDraft") {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzToggleEntity" if get("kind") == "template_installed" => {
+            match crate::core::templates::set_enabled(e, get("itemId"), None) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzEntityForm" if crate::core::actions::handles(get("kind")) => {
             match crate::core::actions::form_for(e, req) {
                 Ok(value) => ok(&id, value),
@@ -914,6 +932,8 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 crate::core::sections::act(e, get("domain"), get("action"))
             } else if crate::core::actions::supports(get("domain")) {
                 crate::core::actions::act(e, req)
+            } else if crate::core::templates::supports(get("domain")) {
+                crate::core::templates::act(e, req)
             } else if crate::core::overlays::supports(get("domain")) && crate::core::overlays::is_press(get("action")) {
                 crate::core::overlays::press(e, req)
             } else if crate::core::overlays::supports(get("domain")) {
@@ -1224,6 +1244,9 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 .collect();
             let meta = &req["meta"];
             let get_meta = |k| meta.get(k).and_then(Value::as_str).unwrap_or("");
+            if let Some(problem) = crate::edit::export_problem(&e.config(), &ids, &[]) {
+                return Some(error(&id, &problem));
+            }
             let export = crate::edit::export(
                 &e.config(),
                 &ids,
@@ -1250,6 +1273,11 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                             programs.join("\n")
                         ),
                     )
+                } else if let Some(Err(problem)) = x["streamerz"]["groups"]
+                    .as_object()
+                    .map(|groups| crate::groups::import_claims(&e.config(), groups))
+                {
+                    error(&id, &problem)
                 } else {
                     let mut result = Ok(Vec::new());
                     e.change(|c| result = crate::edit::import(c, x));
@@ -1633,17 +1661,35 @@ fn group_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             let c = e.config();
             let (commands, timers) = groups::members(&c, group);
             // The files' contents (base64) only when asked for: they can be large.
+            let protected = groups::is_protected(&groups::meta(&c, group));
+            if protected && req["files"].as_bool() == Some(true) {
+                return Err(crate::i18n::tr("templates.locked_read").into());
+            }
             let meta = if req["files"].as_bool() == Some(true) {
                 groups::meta_with_files(&c, group)
             } else {
                 groups::meta(&c, group)
             };
+            if protected {
+                // Its settings and what it says about itself; never what its actions are made of.
+                return Ok(
+                    json!({"meta": {"description": meta.description, "variables": meta.variables,
+                    "template": meta.template}, "protected": true}),
+                );
+            }
             Ok(json!({"meta": meta, "commands": commands, "timers": timers}))
         }
         "StreamerzSetGroupMeta" => {
             known(e)?;
             let meta: groups::Meta =
                 serde_json::from_value(req["meta"].clone()).map_err(|err| format!("invalid meta: {err}"))?;
+            let was = groups::meta(&e.config(), group);
+            if let Some(problem) = groups::claim_problem(&was, &meta) {
+                return Err(problem);
+            }
+            if groups::is_protected(&was) {
+                return Err(crate::i18n::tr("templates.locked_edit").into());
+            }
             let mut result = Ok(());
             e.change(|c| {
                 let ids = |list: &[crate::model::Obj]| -> Vec<String> {
@@ -1669,6 +1715,9 @@ fn group_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         }
         "StreamerzGroupExport" => {
             known(e)?;
+            if let Some(problem) = crate::edit::export_problem(&e.config(), &[], &[group.to_owned()]) {
+                return Err(problem);
+            }
             let m = &req["meta"];
             let get = |k| m.get(k).and_then(Value::as_str).unwrap_or("");
             let export = crate::edit::export_group(
@@ -1747,7 +1796,13 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
                 .actions
                 .actions
                 .iter()
-                .filter_map(|a| serde_json::to_value(a).ok())
+                .filter_map(|a| {
+                    if crate::groups::group_protected(c, &a.group) {
+                        Some(crate::groups::public_action(a))
+                    } else {
+                        serde_json::to_value(a).ok()
+                    }
+                })
                 .collect(),
             "command" => c.commands.iter().cloned().map(Value::Object).collect(),
             "timer" => c.timers.iter().cloned().map(Value::Object).collect(),
@@ -1789,6 +1844,17 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
             };
             if what == "timer" {
                 return crate::core::timers::save(e, item);
+            }
+            if what == "action" {
+                let c = e.config();
+                let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                let group = item.get("group").and_then(Value::as_str).unwrap_or_default();
+                let was = c.actions.actions.iter().find(|a| !id.is_empty() && a.id == id);
+                if crate::groups::group_protected(&c, group)
+                    || was.is_some_and(|a| crate::groups::group_protected(&c, &a.group))
+                {
+                    return Err(crate::i18n::tr("templates.locked_edit").into());
+                }
             }
             if item.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
                 item.insert("id".into(), crate::engine::uuid().into());
@@ -1841,6 +1907,16 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
         _ => {
             if want_id.is_empty() {
                 return Err("id: the one to delete".into());
+            }
+            if what == "action" {
+                let c = e.config();
+                if c.actions
+                    .actions
+                    .iter()
+                    .any(|a| a.id == want_id && crate::groups::group_protected(&c, &a.group))
+                {
+                    return Err(crate::i18n::tr("templates.locked_edit").into());
+                }
             }
             let mut gone = false;
             e.change(|c| {

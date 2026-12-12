@@ -66,7 +66,7 @@ pub fn pack(c: &Config, group: &str, values: bool) -> Result<Vec<u8>, String> {
         return Err(format!("no group named {group}"));
     }
     let mut meta = groups::meta(c, group);
-    if is_marketplace(&meta) {
+    if groups::is_protected(&meta) || meta.template.locked {
         return Err(crate::i18n::tr("cloud.pack_export_unavailable").into());
     }
     meta.store.clear();
@@ -101,9 +101,15 @@ pub(crate) fn is_marketplace(meta: &Meta) -> bool {
 }
 
 /// Read a `.streamerz` file and check all of it. Nothing is changed.
+/// A file from this computer or the web is never trusted to protect its actions: only the Streamerz
+/// library's verified packs are (`cloud.rs`).
 pub fn open(bytes: &[u8]) -> Result<Package, String> {
     let entries = crate::zip::read(bytes, LIMIT).map_err(|e| format!("this is not a template file ({e})"))?;
-    unpacked(&entries)
+    let package = unpacked(&entries)?;
+    if package.meta.template.locked || is_marketplace(&package.meta) {
+        return Err(crate::i18n::tr("templates.lock_claim").into());
+    }
+    Ok(package)
 }
 
 /// A template from the files of its archive (name, contents), wherever they came from: a
@@ -1785,6 +1791,31 @@ mod tests {
         ] {
             assert!(!allowed_download_url(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_local_file_cannot_claim_protection() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut c = wheel();
+        let bytes = pack(&c, "Wheel", false).unwrap();
+        assert!(open(&bytes).is_ok());
+        let rewrite = |change: &dyn Fn(&mut Value)| {
+            let mut entries = crate::zip::read(&bytes, LIMIT).unwrap();
+            let about = entries.iter_mut().find(|(n, _)| n == "template.json").unwrap();
+            let mut json: Value = serde_json::from_slice(&about.1).unwrap();
+            change(&mut json);
+            about.1 = serde_json::to_vec(&json).unwrap();
+            crate::zip::write(&entries).unwrap()
+        };
+        let locked = rewrite(&|j| j["meta"]["template"]["locked"] = true.into());
+        assert_eq!(open(&locked).unwrap_err(), crate::i18n::tr("templates.lock_claim"));
+        let market = rewrite(&|j| j["meta"]["template"]["id"] = format!("{MARKETPLACE_ID_PREFIX}x").into());
+        assert!(open(&market).is_err());
+        // A group that claims it is not packed either.
+        let mut m = groups::meta(&c, "Wheel");
+        m.template.locked = true;
+        groups::set_meta(&mut c, "Wheel", m).unwrap();
+        assert!(pack(&c, "Wheel", false).is_err());
     }
 
     #[test]

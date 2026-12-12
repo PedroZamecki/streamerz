@@ -60,6 +60,7 @@ pub fn supports(domain: &str) -> bool {
         "commands" | "timers" | "files" | "stream_apps" | "servers" | "log"
     ) || super::accounts::supports(domain)
         || super::actions::supports(domain)
+        || super::templates::supports(domain)
         || super::chat::supports(domain)
         || super::pages::supports(domain)
         || super::overlays::supports(domain)
@@ -169,6 +170,9 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     if super::actions::supports(domain) {
         return super::actions::read(engine, request);
     }
+    if super::templates::supports(domain) {
+        return super::templates::read(engine, &request["view"]);
+    }
     if domain == "group_members" {
         return super::pages::group_members(engine, request["itemId"].as_str().unwrap_or_default());
     }
@@ -210,6 +214,9 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
 }
 
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
+    if super::templates::supports(domain) {
+        return super::templates::read(engine, &Value::Null);
+    }
     if super::moderation::supports(domain) {
         return super::moderation::read(engine);
     }

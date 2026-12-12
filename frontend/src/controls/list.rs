@@ -1106,6 +1106,10 @@ impl List {
                 if value["values"].is_object() {
                     show_values(&value["values"], window, cx);
                 }
+                // An operation that leads to another page (Inspect actions, Set up).
+                if let Some(page) = value["navigate"].as_str() {
+                    cx.emit(super::sections::Navigate(page.to_owned()));
+                }
                 if let Some(text) = value["copy"].as_str() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
                     if let Some(message) = value["message"].as_str() {

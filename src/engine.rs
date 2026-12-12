@@ -1427,7 +1427,7 @@ impl Engine {
             c.actions
                 .actions
                 .iter()
-                .filter(|a| a.enabled)
+                .filter(|a| a.enabled && !crate::groups::template_off(&c, &a.group))
                 .flat_map(|a| {
                     a.triggers
                         .iter()
@@ -1451,11 +1451,16 @@ impl Engine {
 
     /// Whether an enabled action has an enabled trigger of `kind` (what's polled only when used).
     pub fn uses_trigger(&self, kind: u32) -> bool {
-        self.cfg.borrow().actions.actions.iter().filter(|a| a.enabled).any(|a| {
-            a.triggers
-                .iter()
-                .any(|t| t.get("type").and_then(Value::as_u64) == Some(kind as u64) && b(t, "enabled", true))
-        })
+        let c = self.cfg.borrow();
+        c.actions
+            .actions
+            .iter()
+            .filter(|a| a.enabled && !crate::groups::template_off(&c, &a.group))
+            .any(|a| {
+                a.triggers
+                    .iter()
+                    .any(|t| t.get("type").and_then(Value::as_u64) == Some(kind as u64) && b(t, "enabled", true))
+            })
     }
 
     /// Streamerz started (Streamer.bot's Started trigger).
@@ -1494,7 +1499,8 @@ impl Engine {
                 .iter()
                 .find(|a| a.id == action)
                 .or_else(|| c.actions.actions.iter().find(|a| a.name == action))?;
-            if !a.enabled {
+            // A template switched off starts nothing of its own (its actions keep their own switch).
+            if !a.enabled || crate::groups::template_off(&c, &a.group) {
                 return None;
             }
             let q = a

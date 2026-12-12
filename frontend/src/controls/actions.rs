@@ -108,6 +108,10 @@ impl ActionsPage {
     pub fn update_model(&mut self, model: Value, window: &mut Window, cx: &mut Context<Self>) {
         self.actions
             .update(cx, |pane, cx| pane.set_model(model["actions"]["tree"].clone(), cx));
+        // The group Inspect actions asked for (on the Templates page) is selected once.
+        if let Some(focus) = model["actions"]["tree"]["focus"].as_str().filter(|id| !id.is_empty()) {
+            self.select_after = Some(focus.to_owned());
+        }
         self.model = model;
         self.sync_editor(window, cx);
         if let Some(id) = self.select_after.take() {
@@ -448,6 +452,10 @@ impl ActionsPage {
                 }
                 self.error = None;
                 self.select_after = value["saved"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                // Back to Templates, and any other operation that leads to another page.
+                if let Some(page) = value["navigate"].as_str() {
+                    cx.emit(super::sections::Navigate(page.to_owned()));
+                }
                 return true;
             }
             _ => {}

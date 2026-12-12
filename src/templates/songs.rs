@@ -237,6 +237,9 @@ pub(super) fn meta() -> Meta {
             version: VERSION.into(),
             author: "Streamerz".into(),
             requires: vec!["spotify".into()],
+            hide_actions: true,
+            icon: "brand:spotify".into(),
+            category: "music".into(),
             ..Default::default()
         },
         ..Default::default()

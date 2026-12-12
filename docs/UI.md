@@ -299,6 +299,16 @@ Keep the Actions tree and its trigger/sub-action editor visible together. Below 
 width, stack the existing panes, with about one third of the height for the action tree. Use compact,
 scrollable trigger rows to keep the sub-action editor usable. Preserve selection and filters on resize.
 
+Templates follows Actions in Automation. Installed and Library use the shared list, selected details and the
+same actions in the menu. Configure edits values. Edit template changes the definition. Show requirements
+with Health and offer a direct setup action. Use a switch for runnable templates and retain individual
+member choices. Keep page-only overlays out of the Actions tree.
+
+Show template actions reveals only hidden groups that allow inspection. Count groups. Inspect actions opens
+and focuses one group. Preserve linked overlay indicators. Protected entries expose only allowed controls.
+Uninstall names everything it removes and preserves shared items. Authoring uses Details, Settings, Preview
+and Checks in one dialog. Preview has no side effects. Export uses saved defaults.
+
 ## Forms and dialogs
 
 Use `dialog::shell`, `dialog::body`, `dialog::footer` and the form helpers in `controls/form.rs`.

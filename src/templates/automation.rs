@@ -17,6 +17,20 @@ fn setting(name: &str, label: &'static str, kind: Kind, default: serde_json::Val
     }
 }
 
+/// What a built-in recipe says about itself as a template: its actions stay out of the way.
+fn built_in(id: &str, requires: &[&str], icon: &str, category: &str) -> crate::groups::Template {
+    crate::groups::Template {
+        id: id.into(),
+        version: "1.0.0".into(),
+        author: "Streamerz".into(),
+        requires: requires.iter().map(|r| r.to_string()).collect(),
+        hide_actions: true,
+        icon: icon.into(),
+        category: category.into(),
+        ..Default::default()
+    }
+}
+
 pub fn gift_thanks() -> Made {
     let group = tr("automation.template_gifts");
     let mut gift = action(
@@ -34,6 +48,7 @@ pub fn gift_thanks() -> Made {
             Kind::Text,
             json!(tr("automation.default_gift_reply")),
         )],
+        template: built_in("streamerz.tiktok-gift-thanks", &["tiktok"], "brand:tiktok", "alerts"),
         ..Default::default()
     };
     Made {
@@ -69,6 +84,12 @@ pub fn reward_source() -> Made {
             setting("source", "automation.source", Kind::Text, json!("")),
             setting("duration", "automation.visible_for", Kind::Duration, json!(10000)),
         ],
+        template: built_in(
+            "streamerz.reward-obs-source",
+            &["twitch", "obs"],
+            "brand:obsstudio",
+            "alerts",
+        ),
         ..Default::default()
     };
     Made {
