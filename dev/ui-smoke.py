@@ -107,11 +107,12 @@ def main():
                     while ui("pageready") != "true":
                         if time.monotonic() >= deadline: raise RuntimeError(f"page did not load: {name}")
                         time.sleep(.05)
-                def click(label, occurrence=0, role=None, button=1, count=1, min_height=0):
+                def click(label, occurrence=0, role=None, button=1, count=1, min_height=0, stated=False):
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
                         found = json.loads(ui("bounds " + label))
-                        matches = [entry for entry in found if entry["label"] == label and entry.get("enabled", True) and (role is None or role in entry["role"]) and entry["h"] >= min_height]
+                        # stated: a tab that also says its state ("TikTok, Not set up").
+                        matches = [entry for entry in found if (entry["label"] == label or stated and entry["label"].startswith(label + ", ")) and entry.get("enabled", True) and (role is None or role in entry["role"]) and entry["h"] >= min_height]
                         if len(matches) > occurrence:
                             entry = matches[occurrence]
                             # A form can recenter after a reply or validation message. Use the current
@@ -242,7 +243,7 @@ def main():
                     close = strings["dialogs.close"]
                     return [e for e in json.loads(ui("bounds " + close)) if e["label"] == close and e["w"] > 30]
                 def layout_pass():
-                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
+                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
                             continue
                         for width, height in ((1100, 800), (540, 700)):
@@ -405,7 +406,7 @@ def main():
                     # Close (that Close once skipped the dialog's cancel, and the page never opened it again).
                     resize(1100, 1000)
                     load_page("Accounts")
-                    click("TikTok")
+                    click("TikTok", stated=True)
                     for attempt in range(2):
                         resize(1100 if attempt == 0 else 640, 1000 if attempt == 0 else 900)
                         click(strings["btn.set_up"])
@@ -466,7 +467,7 @@ def main():
                             red, green, blue = captured.convert("RGB").getpixel((width - 3, height // 2))
                             assert (min(red, green, blue) > 200) if args.theme == "light" else (max(red, green, blue) < 80), (args.theme, red, green, blue)
                 # Pages built on the core's table and section models: each loads, draws and keeps its window size.
-                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
+                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                     for width, height in ((1100, 800), (540, 700)):
                         resize(width, height)
                         load_page(page)
