@@ -1332,6 +1332,10 @@ Message, Timeout, Ban and Unban are Core / Moderation's (99700 to 99706); Remove
 The design, with the costs, codes and open questions, is in [docs/STUDIO_PLAN.md](docs/STUDIO_PLAN.md).
 Nothing loads until it is used: no thread, device, browser or download for someone who never uses it.
 
+- [ ] Check the editor at both widths. Start with Transparent and Fit, keep Test and its destination
+  beside the preview, and confirm live editing. Check OBS snapshot and page reload separately.
+- [ ] Verify group menus, saved folds, column dragging and hidden columns on Commands, Timers,
+  Rewards and Overlays, and saved folds in Actions.
 - [x] 1. The overlay page: the Overlays list opens an overlay's own page (Back to the list), with the
   preview beside the tabs (Settings, Test, Media, Live, Alerts, Code) wide and above them narrow; a core
   view (`overlay:<group>`) for MCP.
@@ -1339,9 +1343,9 @@ Nothing loads until it is used: no thread, device, browser or download for someo
   the preview is on screen, clicks and keys passed on, backgrounds (see-through, dark, light, a picture,
   the OBS scene once), Open preview in browser; closed when hidden. Done: `src/overlay_preview.rs` (the
   browser's first tab, at most 30 pictures a second, each acknowledged; JPEG, PNG when see-through),
-  `StreamerzPreview`, clicks and the wheel, Fit and 100%, see-through, dark, light and Your scene (one
+  `StreamerzPreview`, clicks and the wheel, Fit and 100%, see-through, dark, light and OBS snapshot (one
   OBS picture when asked), closed on Back, another overlay and the window's close. A picture of the
-  user's choice behind it is left out (Your scene covers the need); the preview's sound is untested.
+  user's choice behind it is left out (OBS snapshot covers the need); the preview's sound is untested.
 - [x] 3. Drafts: every settings change goes to preview pages at once (reloading pages that don't use
   `onSettings`), Save sends it to OBS, Revert drops it, leaving asks; Show on OBS while I edit. Done in
   the core: `?preview=1` pages, the `Draft` feed, `streamerz.preview`, the request op `draft` and MCP

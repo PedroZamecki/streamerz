@@ -147,6 +147,7 @@ struct RowVisual {
     toggle: Option<(bool, SharedString, SharedString)>,
     logo: Option<SharedString>,
     icon_file: Option<Arc<Path>>,
+    count: Option<String>,
     note_text: Option<SharedString>,
     note_icon: SharedString,
     warn: bool,
@@ -169,6 +170,7 @@ impl RowVisual {
                 toggle: None,
                 logo: None,
                 icon_file: None,
+                count: None,
                 note_text: None,
                 note_icon: icon_path(None),
                 warn: false,
@@ -192,6 +194,12 @@ impl RowVisual {
             }),
             logo: text(&value["logo"]),
             icon_file: value["iconFile"].as_str().map(|file| Arc::from(Path::new(file))),
+            count: value["count"]["total"].as_u64().map(|total| {
+                crate::i18n::trf(
+                    "lists.enabled_count",
+                    &[("on", &value["count"]["on"].to_string()), ("total", &total.to_string())],
+                )
+            }),
             note_text: text(&value["note"]["text"]),
             note_icon: icon_path(value["note"]["icon"].as_str()),
             warn: value["warn"] == true,
@@ -326,8 +334,9 @@ impl TreePane {
             if open == !pane.options.closed {
                 pane.toggled.remove(&id);
             } else {
-                pane.toggled.insert(id);
+                pane.toggled.insert(id.clone());
             }
+            pane.persist_folds(Some((&id, open)));
         }));
         if let Some(search) = &search {
             subscriptions.push(cx.subscribe(search, |pane, search, event, cx| {
@@ -357,6 +366,7 @@ impl TreePane {
             id: id.into(),
             _subscriptions: subscriptions,
         };
+        pane.load_folds();
         pane.visuals = Self::visuals(&pane.model);
         pane.rebuild(cx);
         pane
@@ -390,6 +400,48 @@ impl TreePane {
             self.rebuild(cx);
         }
     }
+    fn load_folds(&mut self) {
+        if self.model["tableId"] != "actions.tree" {
+            return;
+        }
+        let closed = &self.model["layout"]["collapsed"];
+        self.toggled = self.model["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|node| node["kind"] == "group")
+            .filter(|node| closed.as_array().is_some_and(|ids| ids.contains(&node["id"])) != self.options.closed)
+            .filter_map(|node| node["id"].as_str().map(str::to_owned))
+            .collect();
+    }
+    fn persist_folds(&mut self, change: Option<(&str, bool)>) {
+        if self.model["tableId"] != "actions.tree" {
+            return;
+        }
+        let mut ids = Vec::new();
+        for node in self.model["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|n| n["kind"] == "group")
+        {
+            let Some(id) = node["id"].as_str() else { continue };
+            let closed = match change {
+                Some((changed, open)) if id == changed => !open,
+                Some(_) => self.model["layout"]["collapsed"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&node["id"])),
+                None => self.toggled.contains(id) != self.options.closed,
+            };
+            if closed {
+                ids.push(id.to_owned());
+            }
+        }
+        self.model["layout"]["collapsed"] = serde_json::json!(ids);
+        crate::send(
+            serde_json::json!({"request":"StreamerzTable","tableId":"actions.tree","op":"layout","collapsed":ids,"id":"actions-folds"}),
+        );
+    }
     /// Open (or close) every folder.
     pub fn open_all(&mut self, open: bool, cx: &mut Context<Self>) {
         fn folders(nodes: &Value, out: &mut HashSet<String>) {
@@ -402,15 +454,23 @@ impl TreePane {
                 }
             }
         }
+        if self.model["tableId"] == "actions.tree" && !self.query(cx).is_empty() {
+            return;
+        }
         self.toggled.clear();
         // Folders start closed in a picker: opening all turns every one away from that.
         if open == self.options.closed {
             folders(&self.model["nodes"], &mut self.toggled);
         }
+        self.persist_folds(None);
         self.rebuild(cx);
     }
     pub fn set_model(&mut self, model: Value, cx: &mut Context<Self>) {
+        let changed = self.model["layout"] != model["layout"];
         self.model = model;
+        if changed {
+            self.load_folds();
+        }
         self.visuals = Self::visuals(&self.model);
         self.rebuild(cx);
     }
@@ -543,6 +603,9 @@ impl TreePane {
     }
 
     pub fn press(&mut self, spec: Value, node: Option<Node>, cx: &mut Context<Self>) {
+        if matches!(spec["id"].as_str(), Some("group_enable_all" | "group_disable_all")) && !self.query(cx).is_empty() {
+            return;
+        }
         if !self.options.idle && enabled(&spec, node.as_ref()) {
             cx.emit(PaneEvent::Press { spec, node });
         }
@@ -793,6 +856,9 @@ impl Render for TreePane {
                                 None => Icon::empty().path(visual.icon.clone()).small().into_any_element(),
                             })
                             .child(label)
+                            .when_some(visual.count.clone(), |row, count| {
+                                row.child(super::list::pill(("action-count", ix), None, Some(count), cx))
+                            })
                             // A quiet count at the right (an action's sub-actions).
                             .when_some(visual.note_text.clone(), |row, text| {
                                 row.child(

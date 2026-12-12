@@ -87,8 +87,10 @@ pub fn form(kind: String) -> Value {
         field("values", tr("overlays.test.values"), json!({"kind": "multi"}), json!("")),
         field("count", tr("overlays.test.count"), json!({"kind": "text"}), json!("1")),
         field("gap", tr("overlays.test.gap"), json!({"kind": "text"}), json!("1")),
+        // The editor's preview is last, so the older targets keep their numbers; it is the default.
         field("target", tr("overlays.test.target"), json!({"kind": "pick", "options": [
-            tr("overlays.test.this"), tr("overlays.test.every"), tr("overlays.test.real")]}), json!(0)),
+            tr("overlays.test.this"), tr("overlays.test.every"), tr("overlays.test.real"), tr("overlays.preview.only")]}),
+            json!(PREVIEW_TARGET)),
         field("confirm", tr("overlays.test.confirm"), json!({"kind": "bool"}), json!(false)),
     ]})
 }
@@ -101,34 +103,202 @@ fn alert_for(engine: &Rc<Engine>, code: u32, args: &Obj) -> Option<Value> {
     Some(json!(["Chat.Alert", alert_value(engine, code, args, &line, &avatar)]))
 }
 
-/// Sends one made-up event to this overlay's pages (Play this rule).
-pub fn play(engine: &Rc<Engine>, group: &str, code: u32, args: &Obj) -> Result<(), String> {
-    send_one(engine, group, code, args, 0)
+/// The test form's target for the editor's preview alone (0 this overlay, 1 every overlay and 2 a
+/// real event keep their numbers).
+pub const PREVIEW_TARGET: u64 = 3;
+
+/// Where a test goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dest {
+    /// The editor's preview page alone.
+    Preview,
+    /// Every open page of the overlay (OBS, browsers, the preview).
+    Pages,
+    /// Every open page of every overlay.
+    Every,
+    /// A real event, through the actions too.
+    Real,
 }
 
-/// Sends `code` with `args` to `target` (0 this overlay, 1 every overlay, 2 a real event).
-fn send_one(engine: &Rc<Engine>, group: &str, code: u32, args: &Obj, target: u64) -> Result<(), String> {
-    if target == 2 {
+impl Dest {
+    /// A test form's target, by its number.
+    pub fn from_target(target: u64) -> Self {
+        match target {
+            1 => Self::Every,
+            2 => Self::Real,
+            PREVIEW_TARGET => Self::Preview,
+            _ => Self::Pages,
+        }
+    }
+
+    /// Where a sample from the overlay's editor goes: its preview, or every open page of the
+    /// overlay while Show on OBS while I edit is on.
+    pub fn editor(group: &str) -> Self {
+        if super::overlays::live_edit_on(group) {
+            Self::Pages
+        } else {
+            Self::Preview
+        }
+    }
+}
+
+/// Hands one test (`{events, topics}`) to `dest`. A real event is not a payload: see `send_one`.
+pub fn deliver(engine: &Rc<Engine>, group: &str, dest: Dest, payload: Value) -> Result<(), String> {
+    match dest {
+        Dest::Preview => {
+            if !super::overlays::showing_group(group) {
+                return Err(tr("overlays.preview.unavailable").into());
+            }
+            crate::overlay_preview::test(payload)
+        }
+        Dest::Pages => {
+            if crate::overlays::open_pages(group) == 0 {
+                return Err(tr("overlays.test.closed").into());
+            }
+            engine.emit("Test", group, || payload);
+            Ok(())
+        }
+        Dest::Every => {
+            let mut all: Vec<String> = crate::overlays::list(&engine.config())
+                .into_iter()
+                .map(|(g, _)| g)
+                .collect();
+            all.dedup();
+            for g in all {
+                let payload = payload.clone();
+                engine.emit("Test", &g, || payload);
+            }
+            Ok(())
+        }
+        Dest::Real => Err("a real event is fired, not sent".into()),
+    }
+}
+
+/// What a page gets for one made-up event, if it is one a page shows.
+pub fn event_payload(engine: &Rc<Engine>, code: u32, args: &Obj) -> Result<Value, String> {
+    let alert = alert_for(engine, code, args).ok_or_else(|| tr("overlays.test.not_shown").to_owned())?;
+    if code == 41002 {
+        let mut gift = json!(args);
+        if !gift["giftPictureUrl"].is_string() {
+            gift["giftPictureUrl"] = format!(
+                "{}/overlays/-/icons/ff5c8a/gift.svg",
+                crate::overlays::base(&engine.config())
+            )
+            .into();
+        }
+        return Ok(json!({"events":[alert,["TikTok.Gift",gift]]}));
+    }
+    Ok(json!({"events": [alert]}))
+}
+
+/// Sends one made-up event from the editor (Play this rule): to its preview, or to every open page
+/// while Show on OBS while I edit is on.
+pub fn play(engine: &Rc<Engine>, group: &str, code: u32, args: &Obj) -> Result<(), String> {
+    cancel();
+    send_one(engine, group, code, args, Dest::editor(group))
+}
+
+/// Sends `code` with `args` to `dest`.
+fn send_one(engine: &Rc<Engine>, group: &str, code: u32, args: &Obj, dest: Dest) -> Result<(), String> {
+    if dest == Dest::Real {
         let name = crate::types::name(crate::types::TRIGGERS, code).unwrap_or("Test");
         engine.fire(code, name, "Test", "test", args, |_| true);
         return Ok(());
     }
-    let alert = alert_for(engine, code, args).ok_or_else(|| tr("overlays.test.not_shown").to_owned())?;
-    let groups: Vec<String> = if target == 1 {
-        let mut all: Vec<String> = crate::overlays::list(&engine.config())
-            .into_iter()
-            .map(|(g, _)| g)
-            .collect();
-        all.dedup();
-        all
-    } else {
-        vec![group.to_owned()]
+    deliver(engine, group, dest, event_payload(engine, code, args)?)
+}
+
+thread_local! {
+    /// The running sample's number: a newer play, a change of destination or the editor closing
+    /// ends the older one at its next step. One sequence at a time.
+    static SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Ends the running sample sequence, if any.
+pub fn cancel() {
+    SEQUENCE.set(SEQUENCE.get() + 1);
+}
+
+/// Plays `steps` (each after its pause, in ms) to `dest`: the first now, so a failure is told, the
+/// rest in a task that stops when a newer sample starts or the sequence is cancelled.
+pub fn play_steps(engine: &Rc<Engine>, group: &str, dest: Dest, steps: Vec<(u64, Value)>) -> Result<(), String> {
+    cancel();
+    let mine = SEQUENCE.get();
+    let mut steps = steps.into_iter();
+    let Some((_, first)) = steps.next() else {
+        return Ok(());
     };
-    for g in groups {
-        let alert = alert.clone();
-        engine.emit("Test", &g, || json!({"events": [alert]}));
+    deliver(engine, group, dest, first)?;
+    if steps.len() == 0 {
+        return Ok(());
     }
+    let (engine, group) = (engine.clone(), group.to_owned());
+    tokio::task::spawn_local(async move {
+        for (pause, payload) in steps {
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            if SEQUENCE.get() != mine || deliver(&engine, &group, dest, payload).is_err() {
+                break;
+            }
+        }
+    });
     Ok(())
+}
+
+/// The samples a preset plays, each after its pause in ms: `test` (the overlay's own sample),
+/// a ready-made set, `song` or a remembered event (`replay:<id>`).
+pub fn steps(engine: &Rc<Engine>, group: &str, preset: &str) -> Result<Vec<(u64, Value)>, String> {
+    let event = |code: u32, args: Obj| event_payload(engine, code, &args);
+    Ok(match preset {
+        "test" => vec![(0, super::overlays::sample(engine, group))],
+        "song" => vec![(0, song_payload(true))],
+        "set:each" => {
+            let mut out = Vec::new();
+            for (round, code) in EVENTS.iter().enumerate() {
+                if let Ok(payload) = event(*code, made_up(*code, round)) {
+                    out.push((if out.is_empty() { 0 } else { 1500 }, payload));
+                }
+            }
+            out
+        }
+        "set:giftbomb" => vec![(
+            0,
+            event(106, with_values(made_up(106, 0), "gifts=20\ntotalGifts=20\ncount=20"))?,
+        )],
+        "set:raid" => vec![(
+            0,
+            event(107, with_values(made_up(107, 0), "viewers=500\nviewerCount=500"))?,
+        )],
+        "set:combo" => (1..=10)
+            .map(|press| {
+                let lines = format!("repeatCount={press}\ncoins={press}\nrepeatEnd={}", press == 10);
+                event(41002, with_values(made_up(41002, 0), &lines)).map(|p| (if press == 1 { 0 } else { 300 }, p))
+            })
+            .collect::<Result<_, _>>()?,
+        "set:flood" => (0..50usize)
+            .map(|round| {
+                let line = crate::engine::chatlog::Line {
+                    platform: ["twitch", "youtube", "kick", "tiktok"][round % 4].into(),
+                    msg_id: crate::engine::uuid(),
+                    time: crate::fmt::shown_time(&crate::fmt::now()),
+                    user: person(round as u32 * 1000, round).0.into(),
+                    user_id: format!("test-{}", round % 2),
+                    text: format!("{} {}", tr("overlays.test.chat"), round + 1),
+                    ..Default::default()
+                };
+                let value = crate::core::chat::overlay_line(engine, &line, "");
+                (
+                    if round == 0 { 0 } else { 120 },
+                    json!({"events": [["Chat.Line", value]]}),
+                )
+            })
+            .collect(),
+        replay if replay.starts_with("replay:") => {
+            let (code, mut args) = remembered(replay)?;
+            args.insert("isTest".into(), true.into());
+            vec![(0, event(code, args)?)]
+        }
+        other => return Err(format!("no test preset {other}")),
+    })
 }
 
 /// The actions a real `code` would run that send chat or change OBS, by name.
@@ -226,15 +396,22 @@ pub fn send(engine: &Rc<Engine>, group: &str, request: &Value) -> Result<Value, 
         }
     }
     let lines = text(2);
+    let dest = if target == PREVIEW_TARGET {
+        Dest::editor(group)
+    } else {
+        Dest::from_target(target)
+    };
+    cancel();
     let first = with_values(made_up(code, 0), &lines);
-    send_one(engine, group, code, &first, target)?;
+    send_one(engine, group, code, &first, dest)?;
     if count > 1 {
+        let mine = SEQUENCE.get();
         let (engine, group) = (engine.clone(), group.to_owned());
         tokio::task::spawn_local(async move {
             for round in 1..count as usize {
                 tokio::time::sleep(std::time::Duration::from_secs_f64(gap)).await;
                 let args = with_values(made_up(code, round), &lines);
-                if send_one(&engine, &group, code, &args, target).is_err() {
+                if SEQUENCE.get() != mine || send_one(&engine, &group, code, &args, dest).is_err() {
                     break;
                 }
             }
@@ -252,62 +429,26 @@ pub const SETS: &[(&str, &str)] = &[
     ("set:flood", "overlays.test.set_flood"),
 ];
 
-/// Runs a ready-made test set on the overlay's pages.
+/// Runs a ready-made test set from the editor: on its preview, or every open page while Show on OBS
+/// while I edit is on.
 pub fn run_set(engine: &Rc<Engine>, group: &str, id: &str) -> Result<Value, String> {
-    let (engine, group) = (engine.clone(), group.to_owned());
-    let set = id.to_owned();
-    tokio::task::spawn_local(async move {
-        let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
-        match set.as_str() {
-            "set:each" => {
-                for (round, code) in EVENTS.iter().enumerate() {
-                    let _ = send_one(&engine, &group, *code, &made_up(*code, round), 0);
-                    pause(1500).await;
-                }
-            }
-            "set:giftbomb" => {
-                let args = with_values(made_up(106, 0), "gifts=20\ntotalGifts=20\ncount=20");
-                let _ = send_one(&engine, &group, 106, &args, 0);
-            }
-            "set:raid" => {
-                let args = with_values(made_up(107, 0), "viewers=500\nviewerCount=500");
-                let _ = send_one(&engine, &group, 107, &args, 0);
-            }
-            "set:combo" => {
-                for press in 1..=10 {
-                    let lines = format!("repeatCount={press}\ncoins={press}\nrepeatEnd={}", press == 10);
-                    let _ = send_one(&engine, &group, 41002, &with_values(made_up(41002, 0), &lines), 0);
-                    pause(300).await;
-                }
-            }
-            _ => {
-                for round in 0..50usize {
-                    let line = crate::engine::chatlog::Line {
-                        platform: ["twitch", "youtube", "kick", "tiktok"][round % 4].into(),
-                        msg_id: crate::engine::uuid(),
-                        time: crate::fmt::shown_time(&crate::fmt::now()),
-                        user: person(round as u32 * 1000, round).0.into(),
-                        user_id: format!("test-{}", round % 2),
-                        text: format!("{} {}", tr("overlays.test.chat"), round + 1),
-                        ..Default::default()
-                    };
-                    let value = crate::core::chat::overlay_line(&engine, &line, "");
-                    engine.emit("Test", &group, || json!({"events": [["Chat.Line", value]]}));
-                    pause(120).await;
-                }
-            }
-        }
-    });
+    play_steps(engine, group, Dest::editor(group), steps(engine, group, id)?)?;
     Ok(json!({"accepted": true, "message": tr("overlays.test.done")}))
 }
 
 /// A made-up song, playing or paused, for pages that show what plays.
-pub fn song(engine: &Rc<Engine>, group: &str, playing: bool) -> Value {
+fn song_payload(playing: bool) -> Value {
     let now = crate::fmt::now_ms();
     let song = json!({"title": tr("overlays.test.song"), "artist": "Streamerz", "album": tr("overlays.test.album"),
         "playing": playing, "durationMs": 215_000, "positionMs": 42_000, "at": now});
-    engine.emit("Test", group, || json!({"events": [], "topics": {"song": song}}));
-    json!({"accepted": true, "message": tr("overlays.test.done")})
+    json!({"events": [], "topics": {"song": song}})
+}
+
+/// A made-up song from the editor, playing or paused.
+pub fn song(engine: &Rc<Engine>, group: &str, playing: bool) -> Result<Value, String> {
+    cancel();
+    deliver(engine, group, Dest::editor(group), song_payload(playing))?;
+    Ok(json!({"accepted": true, "message": tr("overlays.test.done")}))
 }
 
 /// A real event kept for Replay: its own number (it keeps it while newer ones push older ones out),
@@ -373,12 +514,24 @@ fn remembered(id: &str) -> Result<(u32, Obj), String> {
         .ok_or_else(|| tr("overlays.test.replay_gone").to_owned())
 }
 
-/// Shows a remembered real event again on this overlay's pages.
+/// Shows a remembered real event again from the editor (its stable id is looked up again now).
 pub fn replay(engine: &Rc<Engine>, group: &str, id: &str) -> Result<Value, String> {
-    let (code, mut args) = remembered(id)?;
-    args.insert("isTest".into(), true.into());
-    send_one(engine, group, code, &args, 0)?;
+    play_steps(engine, group, Dest::editor(group), steps(engine, group, id)?)?;
     Ok(json!({"accepted": true, "message": tr("overlays.test.done")}))
+}
+
+/// The newest remembered event a page of `group` would show, for Replay last.
+pub fn last_shown(engine: &Rc<Engine>, tiktok: bool, twitch: bool) -> Option<String> {
+    RECENT.with_borrow(|recent| {
+        recent
+            .iter()
+            .rev()
+            .find(|e| {
+                (tiktok && e.code == 41002 || twitch && EVENTS.contains(&e.code))
+                    && alert_for(engine, e.code, &e.args).is_some()
+            })
+            .map(|e| format!("replay:{}", e.id))
+    })
 }
 
 #[cfg(test)]

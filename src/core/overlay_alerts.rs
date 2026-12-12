@@ -434,7 +434,10 @@ mod tests {
             assert_eq!(rules(&e, &group)[last - 1]["text"], "new one");
             act(&e, &group, &format!("rule_delete:{}", last - 1)).unwrap();
             assert_eq!(rules(&e, &group).len(), saved);
-            act(&e, &group, "rule_play:0").unwrap();
+            assert_eq!(
+                act(&e, &group, "rule_play:0").unwrap_err(),
+                tr("overlays.preview.unavailable")
+            );
             assert!(act(&e, &group, "rule_play:99").is_err());
             let _ = crate::groups::set_meta(&mut crate::Config::default(), &group, crate::groups::Meta::default());
         });

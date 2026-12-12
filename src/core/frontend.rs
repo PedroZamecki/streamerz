@@ -574,7 +574,7 @@ impl Frontend {
         drop(self.input);
         let result = finish_session(&mut self.child, pid, &mut self.output, result, &mut crash_info).await;
         // The overlay preview is drawn only by the window: it goes with it.
-        crate::overlay_preview::stop();
+        super::overlays::stop_preview();
         let (success, stopped, summary) = result?;
         if stopped && crash_info.is_none() {
             crate::say(format!("The window was closed from outside Streamerz ({summary})"));

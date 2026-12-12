@@ -35,6 +35,10 @@ pub fn handles(kind: &str) -> bool {
     kind.starts_with(FORMS)
 }
 
+pub(super) fn showing_group(group: &str) -> bool {
+    crate::overlay_preview::item().is_some_and(|item| item.split_once(':').is_some_and(|(id, _)| dec(id) == group))
+}
+
 fn row_id(group: &str, file: &str) -> String {
     format!("{}:{}", enc(group), enc(file))
 }
@@ -263,7 +267,7 @@ const SLEEVE: &str = "%3Ccircle cx='48' cy='48' r='30' fill='%23000' fill-opacit
 /// song, different at each press (the next platform, the next kind of event), then what the overlay's
 /// own `template.test` adds. They are built as the real ones are (the same lines the chat makes), and
 /// only that overlay's pages get them: nothing reaches the chat, the actions or other overlays.
-fn sample(engine: &Rc<Engine>, group: &str) -> Value {
+pub(super) fn sample(engine: &Rc<Engine>, group: &str) -> Value {
     use crate::engine::chatlog::{alert_value, event_line, Line};
     let round = ROUNDS.with_borrow_mut(|rounds| {
         let round = rounds.entry(group.to_string()).or_default();
@@ -419,7 +423,8 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             json!({"id": row_id(&group, &file), "name": overlays::page_name(&page), "enabled": true,
                 "can": {"connect": !connected, "disconnect": connected, "obs_setup": !page.dock, "add_to_obs": page.dock,
                     "export": !package::is_marketplace(&meta)},
-                "confirm": {"delete": delete, "disconnect": trf("overlays.disconnect_confirm", &[("name", &group)])},
+                "confirm": {"delete": delete, "disconnect": trf("overlays.disconnect_confirm", &[("name", &group)]),
+                    "test": trf("overlays.preview.send_confirm", &[("name", &group)])},
                 "detail": if meta.description.is_empty() { address.clone() } else { format!("{}\n{address}", meta.description) },
                 "detailOk": true,
                 "cells": [overlays::page_name(&page), group, kind, actions, open, address]})
@@ -477,7 +482,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         {"id": "open_page", "label": tr("overlays.btn.open_page"), "icon": "panel-right-open", "needs": "row", "view": "overlay"},
         button("copy_url", "overlays.btn.copy_url", "copy", true),
         button("open", "overlays.btn.open", "external-link", true),
-        tip(button("test", "overlays.btn.test", "play", true), "overlays.test.tip"),
+        tip(button("test", "overlays.preview.list_test", "play", true), "overlays.preview.list_test"),
         tip(button("inspect", "overlays.btn.inspect", "activity", true), "overlays.inspect.tip"),
         form_button("rename", "btn.rename", "pencil", true),
         form_button("settings", "btn.settings", "settings", true),
@@ -503,6 +508,13 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         // Free packs need no account: they are signed static files on the Streamerz site.
         actions.insert(1, top(button("cloud.free_packs", "cloud.free_packs", "gift", false)));
     }
+    // Pages by pack: grouped once a pack has several pages.
+    let groups = match table["rows"].as_array_mut() {
+        Some(rows) => super::table::packs(rows, &config),
+        None => None,
+    };
+    drop(config);
+    super::table::decorate(engine, &mut table, "overlays.overlay", groups);
     Ok(json!({"domain": DOMAIN, "tables": [table]}))
 }
 
@@ -518,6 +530,9 @@ fn live_edit(group: &str) -> bool {
 thread_local! {
     /// The overlays edited with Show on OBS while I edit on.
     static LIVE_EDIT: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// A still of the OBS scene is on its way (one at a time).
+    static SCENE_GENERATION:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
+    static SCENE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The tab each overlay's page showed last, by group.
     static LAST_TAB: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
 }
@@ -602,6 +617,10 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
         if b["form"].is_string() {
             b["form"] = format!("{}{id}", b["form"].as_str().unwrap_or_default()).into();
         }
+        // The lesser ones go under More, in this order.
+        if matches!(b["id"].as_str(), Some("open" | "open_folder" | "export")) {
+            b["overflow"] = true.into();
+        }
     }
     let section = |title: &str, body: Value| {
         let mut section = body;
@@ -629,7 +648,11 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
                 "buttons": [button("inspect", "overlays.btn.inspect", "activity", true)]})]
         }
         "test" => {
-            let mut sets = vec![button("test", "overlays.test.quick", "play", true)];
+            // One sample to every open page of the overlay (OBS too), asked first: the stage's Test
+            // stays in the preview.
+            let mut send = button("send_open", "overlays.preview.send", "radio", true);
+            send["confirm"] = trf("overlays.preview.send_confirm", &[("name", &group)]).into();
+            let mut sets = vec![button("test", "overlays.test.quick", "play", true), send];
             sets.extend(
                 super::overlay_test::SETS
                     .iter()
@@ -701,43 +724,162 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
         "toolbar": toolbar,
         "draft": engine.overlay_draft(&group).len(),
         "live": live_edit(&group),
+        "quickTest": quick_test(engine, &meta,live_edit(&group)),
+        "snapshot": snapshot(engine),
         "tabs": {"options": options, "selected": tab},
         "tab": tab,
         "sections": sections,
     }}))
 }
 
+/// The Test beside the preview: its default sample and the presets this page can show. A page of
+/// unknown kind gets the overlay's own sample alone; long sequences and custom values stay in Test.
+fn quick_test(engine: &Rc<Engine>, meta: &groups::Meta, live: bool) -> Value {
+    let template = &meta.template;
+    let wants = |what: &str| template.requires.iter().any(|r| r == what);
+    let named = |words: &[&str]| words.iter().any(|w| template.id.contains(w));
+    let tiktok = wants("tiktok") || named(&["tiktok", "gift"]);
+    let twitch = wants("twitch") || named(&["alert", "event"]);
+    let song = wants("spotify") || named(&["song", "playing", "music"]) || template.test["topics"]["song"].is_object();
+    let choice = |id: &str, label: &'static str| json!({"id": id, "label": tr(label), "icon": "play"});
+    let mut choices = Vec::new();
+    if tiktok {
+        choices.push(choice("set:combo", "overlays.test.set_combo"));
+    }
+    if twitch {
+        choices.push(choice("set:giftbomb", "overlays.test.set_giftbomb"));
+        choices.push(choice("set:raid", "overlays.test.set_raid"));
+    }
+    if song {
+        choices.push(choice("song", "overlays.test.song_play"));
+    }
+    if let Some(last) = super::overlay_test::last_shown(engine, tiktok, twitch) {
+        choices.push(json!({"id": last, "label": tr("overlays.preview.replay_last"), "icon": "rotate-ccw"}));
+    }
+    json!({"default": {"id": "test", "label": tr("overlays.test.short"), "icon": "play"},
+        "choices": choices, "scope": if live{"openPages"}else{"preview"}, "ready": crate::overlay_preview::ready()})
+}
+
+/// The OBS still behind the preview: whether one can be taken (OBS connected), and whether one is
+/// on its way.
+fn snapshot(engine: &Rc<Engine>) -> Value {
+    let available = engine.obs_connected(None);
+    let mut out = json!({"available": available, "pending": SCENE_PENDING.get()});
+    if available {
+        out["connections"] = engine
+            .config()
+            .obs
+            .connections
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id")?.as_str()?;
+                engine
+                    .obs_connected(Some(id))
+                    .then(|| json!({"id":id,"name":item.get("name").and_then(Value::as_str).unwrap_or(id)}))
+            })
+            .collect();
+        out["tip"] = tr("overlays.preview.scene_tip").into();
+    } else {
+        out["reason"] = tr("overlays.preview.no_obs").into();
+    }
+    out
+}
+
+/// The renderer can disappear without sending its last stop request.
+pub fn stop_preview() {
+    crate::overlay_preview::stop();
+    super::overlay_test::cancel();
+    SCENE_PENDING.set(false);
+    LIVE_EDIT.with_borrow_mut(|live| live.clear());
+}
+
 /// `StreamerzPreview`: the live preview of an overlay's page. `op` start (`itemId`, `background`),
 /// stop, frame (`have`: the newest picture after that one) or input (`event`, at the page's own
 /// coordinates).
 pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    let item = request["itemId"].as_str().unwrap_or_default();
     match request["op"].as_str().unwrap_or_default() {
-        "start" => {
-            let (group, file) = row(engine, request["itemId"].as_str().unwrap_or_default())?;
+        "start" | "restart" => {
+            let (group, file) = row(engine, item)?;
             server_on(engine)?;
             let config = engine.config();
             let page = overlays::page_of(&config, &group, &file);
-            crate::overlay_preview::start(crate::overlay_preview::Ask {
-                // A preview page shows the editor's draft; OBS keeps the saved settings.
-                url: overlays::preview_url(&config, &group, &file),
-                width: if page.width == 0 { 1920 } else { page.width },
-                height: if page.height == 0 { 1080 } else { page.height },
-                background: request["background"].as_str().unwrap_or_default().to_owned(),
-            });
+            if crate::overlay_preview::item().is_some_and(|active| active != item) {
+                stop_preview();
+            }
+            crate::overlay_preview::start_with(
+                item,
+                crate::overlay_preview::Ask {
+                    // A preview page shows the editor's draft; OBS keeps the saved settings.
+                    url: overlays::preview_url(&config, &group, &file),
+                    width: if page.width == 0 { 1920 } else { page.width },
+                    height: if page.height == 0 { 1080 } else { page.height },
+                    background: request["background"].as_str().unwrap_or_default().to_owned(),
+                },
+                request["op"] == "restart",
+            );
             Ok(json!({"accepted": true}))
         }
+        // The editor closed (or the window went): the preview, its sample and live editing end.
         "stop" => {
-            crate::overlay_preview::stop();
+            stop_preview();
             Ok(json!({"accepted": true}))
+        }
+        "status" => {
+            let mut status = crate::overlay_preview::status();
+            let group = row(engine, status["item"].as_str().unwrap_or_default())
+                .ok()
+                .map(|(g, _)| g);
+            status["live"] = group.as_deref().is_some_and(live_edit).into();
+            Ok(status)
         }
         "input" => {
             crate::overlay_preview::input(request["event"].clone());
             Ok(json!({"accepted": true}))
         }
+        // Loads the preview page again. No preview yet (it stopped, the browser went): one starts.
+        "reload" => {
+            row(engine, item)?;
+            if crate::overlay_preview::item().is_some_and(|active| active != item) {
+                return Err(gone());
+            }
+            super::overlay_test::cancel();
+            if crate::overlay_preview::item().is_some_and(|shown| shown == item) && crate::overlay_preview::reload() {
+                return Ok(json!({"accepted": true, "restarted": false}));
+            }
+            let mut again = request.clone();
+            again["op"] = "restart".into();
+            preview(engine, &again)?;
+            Ok(json!({"accepted": true, "restarted": true}))
+        }
+        // A sample from the stage: the preview alone unless the user said all open pages.
+        "test" => {
+            let (group, _) = row(engine, item)?;
+            let scope = request["scope"].as_str().unwrap_or("preview");
+            let dest = match scope {
+                "preview" => {
+                    if crate::overlay_preview::item().as_deref() != Some(item) {
+                        return Err(tr("overlays.preview.unavailable").into());
+                    }
+                    super::overlay_test::Dest::Preview
+                }
+                "openPages" => {
+                    if request["confirmed"] != true && !live_edit(&group) {
+                        return Err(tr("overlays.preview.send_needs_confirm").into());
+                    }
+                    super::overlay_test::Dest::Pages
+                }
+                other => return Err(format!("no test scope {other}")),
+            };
+            let preset = request["preset"].as_str().filter(|p| !p.is_empty()).unwrap_or("test");
+            let steps = super::overlay_test::steps(engine, &group, preset)?;
+            super::overlay_test::play_steps(engine, &group, dest, steps)?;
+            Ok(json!({"accepted": true, "scope": scope}))
+        }
         // The settings form's changes as a draft: preview pages show them at once. With Show on OBS
         // while I edit, they are kept at once and every page shows them.
         "draft" => {
-            let (group, _) = row(engine, request["itemId"].as_str().unwrap_or_default())?;
+            let (group, _) = row(engine, item)?;
             let mut meta = groups::meta(&engine.config(), &group);
             let mut current = groups::values(&engine.config(), &group);
             current.extend(engine.overlay_draft(&group));
@@ -773,32 +915,36 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             Ok(json!({"draft": engine.overlay_draft(&group).len(), "shown": shown}))
         }
         "controls" => {
-            let (group, _) = row(engine, request["itemId"].as_str().unwrap_or_default())?;
+            let (group, _) = row(engine, item)?;
             live_changes(engine, &group, request)
         }
         "revert" => {
-            let (group, _) = row(engine, request["itemId"].as_str().unwrap_or_default())?;
+            let (group, _) = row(engine, item)?;
             engine.overlay_draft_revert(&group, None);
             Ok(json!({"accepted": true, "draft": 0}))
         }
         "save" => {
-            let (group, _) = row(engine, request["itemId"].as_str().unwrap_or_default())?;
+            let (group, _) = row(engine, item)?;
             let saved = engine.overlay_draft_save(&group)?;
             Ok(json!({"accepted": true, "saved": saved, "draft": 0}))
         }
+        // Show on OBS while I edit: confirmed once, the draft is saved first, and only then is it on.
         "live" => {
-            let (group, _) = row(engine, request["itemId"].as_str().unwrap_or_default())?;
+            let (group, _) = row(engine, item)?;
             let on = request["on"].as_bool().unwrap_or(false);
-            LIVE_EDIT.with_borrow_mut(|live| {
-                if on {
-                    live.insert(group.clone());
-                } else {
-                    live.remove(&group);
-                }
-            });
-            // Turned on with a draft: OBS shows it now.
+            // A sample on its way goes where it was sent, not to the new destination.
+            super::overlay_test::cancel();
             if on {
+                if request["confirmed"] != true {
+                    return Err(tr("overlays.preview.live_needs_confirm").into());
+                }
+                if crate::overlay_preview::item().as_deref() != Some(item) {
+                    return Err(tr("overlays.preview.unavailable").into());
+                }
                 engine.overlay_draft_save(&group)?;
+                LIVE_EDIT.with_borrow_mut(|live| live.insert(group));
+            } else {
+                LIVE_EDIT.with_borrow_mut(|live| live.remove(&group));
             }
             Ok(json!({"accepted": true, "live": on}))
         }
@@ -810,32 +956,76 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             ) {
                 out.extend(scene);
             }
+            if let Some(out) = out.as_object_mut() {
+                out.insert("scenePending".into(), SCENE_PENDING.get().into());
+            }
             Ok(out)
         }
-        // Your scene: one picture of what OBS shows now, taken when asked (no timer).
+        // Your scene: one still of what OBS shows now, taken when asked (no timer, one at a time).
         "scene" => {
-            if engine.config().obs.connections.is_empty() {
-                return Err(tr("overlays.obs.none").into());
+            if crate::overlay_preview::item().as_deref() != Some(item) {
+                return Err(tr("overlays.preview.unavailable").into());
             }
+            let connection = request["connection"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            if !engine.obs_connected(connection.as_deref()) {
+                return Err(tr("overlays.preview.no_obs").into());
+            }
+            if SCENE_PENDING.get() {
+                return Ok(json!({"accepted": true, "pending": true}));
+            }
+            let generation = SCENE_GENERATION.get().wrapping_add(1);
+            SCENE_GENERATION.set(generation);
+            SCENE_PENDING.set(true);
             let width = request["width"].as_u64().unwrap_or(1280).clamp(8, 3840);
-            let engine = engine.clone();
+            let (engine, item) = (engine.clone(), item.to_owned());
             tokio::task::spawn_local(async move {
+                let connection = connection.as_deref();
                 let obs = engine.obs_start();
                 let shot = async {
-                    let now = obs.send_request(None, "GetCurrentProgramScene", json!({})).await?;
+                    let now = obs
+                        .send_request(connection, "GetCurrentProgramScene", json!({}))
+                        .await?;
                     let scene = now["currentProgramSceneName"].as_str().unwrap_or_default().to_owned();
                     obs.send_request(
-                        None,
+                        connection,
                         "GetSourceScreenshot",
                         json!({"sourceName": scene, "imageFormat": "jpg", "imageWidth": width, "imageCompressionQuality": 80}),
                     )
                     .await
                 };
-                match shot.await {
-                    Ok(v) => crate::overlay_preview::set_scene(v["imageData"].as_str().unwrap_or_default()),
-                    Err(e) => crate::warn(format!("Overlay preview: no picture of the scene: {e}")),
+                let result = shot.await;
+                if SCENE_GENERATION.get() != generation {
+                    return;
+                }
+                // A still that comes after the editor closed or moved on is dropped.
+                let wanted =
+                    SCENE_PENDING.replace(false) && crate::overlay_preview::item().as_deref() == Some(item.as_str());
+                match result {
+                    Ok(v) if wanted => match v["imageData"]
+                        .as_str()
+                        .filter(|data| !data.is_empty() && engine.obs_connected(connection))
+                    {
+                        Some(data) => crate::overlay_preview::set_scene(data),
+                        None => crate::overlay_preview::scene_failed(tr("overlays.preview.scene_failed").into()),
+                    },
+                    Ok(_) => {}
+                    Err(e) => {
+                        crate::warn(format!("Overlay preview: no picture of the scene: {e}"));
+                        if wanted {
+                            crate::overlay_preview::scene_failed(tr("overlays.preview.scene_failed").into());
+                        }
+                    }
                 }
             });
+            Ok(json!({"accepted": true}))
+        }
+        // Back to the checkerboard: the still goes.
+        "forget_scene" => {
+            SCENE_PENDING.set(false);
+            crate::overlay_preview::forget_scene();
             Ok(json!({"accepted": true}))
         }
         other => Err(format!("no preview operation {other}")),
@@ -986,8 +1176,8 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
     if action.starts_with("set:") || action.starts_with("replay:") || action.starts_with("song_") {
         let (group, _) = row(engine, id)?;
         return match action {
-            "song_play" => Ok(super::overlay_test::song(engine, &group, true)),
-            "song_pause" => Ok(super::overlay_test::song(engine, &group, false)),
+            "song_play" => super::overlay_test::song(engine, &group, true),
+            "song_pause" => super::overlay_test::song(engine, &group, false),
             a if a.starts_with("set:") => super::overlay_test::run_set(engine, &group, a),
             a => super::overlay_test::replay(engine, &group, a),
         };
@@ -1054,7 +1244,9 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
                 .unwrap_or_default();
             json!({"accepted": true, "saved": saved})
         }),
-        "test" => {
+        // Test on open pages (the list's Play) and Send to open pages (the Test tab): asked first in
+        // the window, one sample to every open page of the overlay.
+        "test" | "send_open" => {
             let (group, _) = row(engine, id)?;
             if overlays::open_pages(&group) == 0 {
                 return Err(tr("overlays.test.closed").into());
@@ -2863,9 +3055,19 @@ mod tests {
                 .iter()
                 .any(|b| b["id"] == "set:raid"));
             assert_eq!(sections[2]["buttons"][2]["form"], format!("overlay:topic:{id}"));
+            let custom = json!({"kind":format!("overlay:test:{id}"),"changes":[]});
+            assert!(edit_form(&e, &custom, true).is_ok());
+            assert!(
+                edit_form(&e, &custom, false).is_err(),
+                "the editor never falls back to broadcasting"
+            );
+            assert!(preview(&e, &json!({"op":"test","itemId":id})).is_err());
+            assert!(preview(&e, &json!({"op":"test","itemId":id,"scope":"openPages"})).is_err());
+            assert!(preview(&e, &json!({"op":"live","itemId":id,"on":true})).is_err());
+            assert!(!live_edit("Clock"));
             let sent = edit_form(
                 &e,
-                &json!({"kind": format!("overlay:test:{id}"), "changes": [{"field": 3, "value": "1"}]}),
+                &json!({"kind": format!("overlay:test:{id}"), "changes": [{"field": 3, "value": "1"},{"field":5,"value":1}]}),
                 false,
             )
             .unwrap();

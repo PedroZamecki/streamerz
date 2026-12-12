@@ -19,7 +19,7 @@ use gpui_kit::base::ElementExt;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     switch::Switch,
     table::{DataTable, TableEvent, TableState},
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -240,7 +240,11 @@ impl List {
                         list.selected_id = table.read(cx).delegate().id(*row).unwrap_or_default().to_owned();
                         cx.notify();
                     }
+                    TableEvent::MoveColumn(_, _) => table.read(cx).delegate().persist_order(),
                     TableEvent::DoubleClickedRow(row) => {
+                        let Some(item) = table.read(cx).delegate().item(*row) else {
+                            return;
+                        };
                         // A model can name the action a double click runs (the person's card); else edit.
                         let open = list.model["open"].as_str().and_then(|id| {
                             list.model["actions"]
@@ -248,7 +252,7 @@ impl List {
                                 .iter()
                                 .position(|action| action["id"] == id)
                         });
-                        list.action(open.map_or(Action::Edit, Action::Custom), Some(*row), window, cx)
+                        list.action(open.map_or(Action::Edit, Action::Custom), Some(item), window, cx)
                     }
                     _ => {}
                 }),
@@ -654,8 +658,22 @@ impl List {
             .unwrap_or_default();
         let mut model = self.model.clone();
         if !query.is_empty() {
+            let matched: std::collections::HashSet<_> = self.model["grouping"]["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| {
+                    g["label"]
+                        .as_str()
+                        .is_some_and(|label| label.to_lowercase().contains(&query))
+                })
+                .filter_map(|g| g["id"].as_str())
+                .collect();
             if let Some(rows) = model["rows"].as_array_mut() {
                 rows.retain(|row| {
+                    if row["groupId"].as_str().is_some_and(|id| matched.contains(id)) {
+                        return true;
+                    }
                     row["cells"].as_array().into_iter().flatten().any(|cell| {
                         cell.as_str()
                             .or_else(|| cell["text"].as_str())
@@ -691,6 +709,11 @@ impl List {
         if let Some(table) = &self.table {
             table.update(cx, |table, cx| {
                 table.delegate_mut().model = model;
+                table.delegate_mut().project(&self.route, !query.is_empty());
+                selection = selection.and_then(|i| table.delegate().position(i));
+                if selection.is_none() {
+                    self.selected_id.clear();
+                }
                 table.delegate_mut().layout();
                 table.refresh(cx);
                 cx.notify();
@@ -880,6 +903,14 @@ impl List {
                 form.update(cx, |form, cx| form.press_reply(index, &value, window, cx));
             }
             return false;
+        }
+        if operation == "table" {
+            self.error = crate::error::StreamerzError::from_response(&value);
+            if value["layout"].is_object() {
+                self.model["layout"] = value["layout"].clone();
+            }
+            self.refresh(cx);
+            return self.error.is_none() && !value["layout"].is_object();
         }
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
             if matches!(operation, "save" | "json") {
@@ -2297,7 +2328,12 @@ impl Render for List {
             }
             return body.into_any_element();
         }
-        if self.search.is_some() || !options.is_empty() || self.show.is_some() || !top.is_empty() {
+        let groups = self
+            .table
+            .as_ref()
+            .map(|t| t.read(cx).delegate().ops.clone())
+            .filter(|ops| !ops.groups.is_empty());
+        if groups.is_some() || self.search.is_some() || !options.is_empty() || self.show.is_some() || !top.is_empty() {
             let mut line = div()
                 .flex()
                 .items_center()
@@ -2333,6 +2369,54 @@ impl Render for List {
                             ),
                     ),
                 );
+            }
+            if let Some(ops) = groups {
+                let grouped = self.model["layout"]["mode"] == "grouped";
+                let actions = ops.clone();
+                line = line.child(
+                    Button::new("groups")
+                        .small()
+                        .h(px(CONTROL_HEIGHT))
+                        .label(tr("lists.groups_menu"))
+                        .icon(Icon::empty().path("icons/chevron-down.svg"))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (key, mode) in [("lists.grouped", "grouped"), ("lists.flat", "flat")] {
+                                let ops = actions.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr(key))
+                                        .checked(grouped == (mode == "grouped"))
+                                        .on_click(move |_, _, _| ops.send(json!({"op":"layout","mode":mode}))),
+                                );
+                            }
+                            for (key, open) in [("lists.expand_all", true), ("lists.collapse_all", false)] {
+                                let ops = actions.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr(key))
+                                        .disabled(ops.filtered)
+                                        .on_click(move |_, _, _| ops.fold_all(open)),
+                                );
+                            }
+                            menu
+                        }),
+                );
+                if grouped && self.available_width(window, cx) > 760. + top.len() as f32 * 80. {
+                    for (key, icon, open) in [
+                        ("lists.expand_all", "chevrons-up-down", true),
+                        ("lists.collapse_all", "chevrons-down-up", false),
+                    ] {
+                        let ops = ops.clone();
+                        line = line.child(
+                            Button::new(key)
+                                .small()
+                                .h(px(CONTROL_HEIGHT))
+                                .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                                .tooltip(tr(key))
+                                .accessibility_label(tr(key))
+                                .disabled(ops.filtered)
+                                .on_click(move |_, _, _| ops.fold_all(open)),
+                        );
+                    }
+                }
             }
             // Filter chips beside Search: brand logos (platforms) or icon+label toggles (catalog filters).
             let toggles = self.model["filter"]["mode"] == "toggles";
@@ -2450,7 +2534,7 @@ impl Render for List {
         } else if let Some(table) = &self.table {
             // A table sized to its rows (a few at least, `tableRows` at most) when it shares the page
             // with other sections or with a detail; the only one on its page takes what is left.
-            let shown = table.read(cx).delegate().model["rows"].as_array().map_or(0, Vec::len);
+            let shown = table.read(cx).delegate().count();
             let side_by_side = detail_beside(detail_side, self.list_width(window));
             let size_to_rows = hugs || self.model["tableRows"].is_u64();
             let most = self.model["tableRows"]

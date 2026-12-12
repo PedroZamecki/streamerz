@@ -300,6 +300,7 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
                 column("lines", "lists.timers.lines", 120),
                 column("counter", "lists.timers.runs", 100),
                 column("actions", "automation.timer_actions", 220),
+                column("group", "lists.timers.group", 120),
             ];
             let rows = config.timers.iter().map(|item| {
                 let random = flag(item, "randomInterval");
@@ -309,7 +310,7 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
                 let linked = crate::core::timers::linked(&config, text(item, "id"));
                 let actions = config.actions.actions.iter().filter(|a| linked.contains(&a.id))
                     .map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-                json!({"id": text(item, "id"), "name": text(item, "name"), "enabled": flag(item, "enabled"), "cells": [flag(item, "enabled"), text(item, "name"), note(if random { "shuffle" } else { "timer" }, every), note(if flag(item, "repeat") { "repeat" } else { "play" }, tr(if flag(item, "repeat") { "lists.timers.repeats" } else { "lists.timers.once" })), note("message-square", if lines > 0 { trf("lists.timers.lines_count", &[("count", &lines.to_string())]) } else { String::new() }), note("hash", trf("lists.timers.ran_count", &[("count", &signed(item, "counter").to_string())])), actions]})
+                json!({"id": text(item, "id"), "name": text(item, "name"), "enabled": flag(item, "enabled"), "cells": [flag(item, "enabled"), text(item, "name"), note(if random { "shuffle" } else { "timer" }, every), note(if flag(item, "repeat") { "repeat" } else { "play" }, tr(if flag(item, "repeat") { "lists.timers.repeats" } else { "lists.timers.once" })), note("message-square", if lines > 0 { trf("lists.timers.lines_count", &[("count", &lines.to_string())]) } else { String::new() }), note("hash", trf("lists.timers.ran_count", &[("count", &signed(item, "counter").to_string())])), actions, note("folder", text(item, "group"))]})
             }).collect::<Vec<_>>();
             ("lists.timers.empty", "lists.timers.what", "", columns, rows)
         }
@@ -493,6 +494,19 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
     if matches!(kind, "command" | "timer") {
         model["addTop"] = true.into();
         model["strip"] = true.into();
+        // Grouped by category: one band a group, its switch for all of them.
+        let (items, what, id) = if kind == "command" {
+            (&config.commands, "commands", "commands.command")
+        } else {
+            (&config.timers, "timers", "timers.timer")
+        };
+        let groups = match model["rows"].as_array_mut() {
+            Some(rows) => super::table::categories(rows, what, items),
+            None => None,
+        };
+        model["columns"][0]["role"] = "switch".into();
+        drop(config);
+        super::table::decorate(engine, &mut model, id, groups);
     }
     if !icon.is_empty() {
         model["icon"] = icon.into();

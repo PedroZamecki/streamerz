@@ -3952,7 +3952,10 @@ mod tests {
             assert_eq!(got[0].1["kind"], "reward");
             assert_eq!(got[0].1["text"], args["rawInput"]);
             assert!(e.chat_sync(u64::MAX, 0).2.is_empty());
+            let mut preview_rx = crate::overlay_preview::test_preview("Reward Box:index.html");
             crate::core::overlay_test::play(&e, "Reward Box", 112, &args).unwrap();
+            assert!(preview_rx.try_recv().is_ok());
+            crate::overlay_preview::stop();
         });
     }
 

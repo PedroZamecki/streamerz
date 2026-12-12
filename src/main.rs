@@ -446,6 +446,36 @@ pub struct WindowState {
     /// How many chat lines are kept, for how long, and how they come and go.
     #[serde(skip_serializing_if = "ChatLimits::is_default")]
     pub chat: ChatLimits,
+    /// How each table is laid out, by its core table id (`commands.command`): grouped or flat, the
+    /// folded groups and the column order. Only what differs from the defaults is kept.
+    #[serde(
+        default,
+        rename = "tableLayouts",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub table_layouts: std::collections::BTreeMap<String, TableLayout>,
+}
+
+/// A table's layout as the user left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TableLayout {
+    /// `grouped` or `flat`, when the user picked one; else the table's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The folded groups, by their stable ids.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collapsed: Vec<String>,
+    /// Every column key in the order the user put them (empty: the table's own order).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
+impl TableLayout {
+    /// Nothing differs from the table's defaults.
+    pub fn is_default(&self) -> bool {
+        self.mode.is_none() && self.collapsed.is_empty() && self.order.is_empty()
+    }
 }
 
 /// An emote (or emoji) the user sent on a platform, and how many times.
@@ -484,6 +514,7 @@ impl Default for WindowState {
             emote_use: Vec::new(),
             nav_collapsed: false,
             chat: ChatLimits::default(),
+            table_layouts: Default::default(),
         }
     }
 }

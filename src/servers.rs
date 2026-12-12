@@ -946,6 +946,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
         },
+        "StreamerzTable" => match crate::core::table::request(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzCoreView" => match crate::core::view::read_request(e, req) {
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),

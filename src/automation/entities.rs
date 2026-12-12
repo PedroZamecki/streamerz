@@ -71,6 +71,8 @@ pub const TIMERS_FIELDS: &[F] = &[
     ("randomInterval", "automation.timer_random", Bool),
     ("upperInterval", "automation.timer_upper", Duration(1000)),
     ("lines", "automation.timer_lines", Int),
+    // Last, so the fields before it keep their places.
+    ("group", "automation.timer_group", Text),
 ];
 
 pub fn timer_default() -> Value {
@@ -411,11 +413,36 @@ pub fn form(config: &crate::Config, kind: &str, item_id: &str) -> Result<Value, 
             .into();
         form["fields"][index]["holds"] = "user group names".into();
     }
+    if let Some(items) = matches!(kind, "command" | "timer")
+        .then(|| items(config, kind))
+        .flatten()
+    {
+        group_choices(&mut form, items);
+    }
     Ok(match kind {
         "timer" => crate::core::timers::decorate(config, form),
         "command" => tiktok_note(config, form),
         _ => form,
     })
+}
+
+/// The group field picks one of the groups `items` already have, or takes a new name typed in.
+fn group_choices(form: &mut Value, items: &[crate::model::Obj]) {
+    let Some(at) = form["fields"]
+        .as_array()
+        .and_then(|fields| fields.iter().position(|field| field["key"] == "group"))
+    else {
+        return;
+    };
+    let mut names: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.get("group").and_then(Value::as_str))
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    form["fields"][at]["choices"] = names.iter().map(|name| json!({"id": name, "label": name})).collect();
+    form["fields"][at]["strict"] = false.into();
 }
 
 /// A command answers on TikTok through the browser extension, paced and at TikTok's mercy: its

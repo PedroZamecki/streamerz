@@ -175,8 +175,17 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
     let row = |action: &&Action| action_row(action, &names, ready);
     let mut nodes = Vec::new();
     for group in group_names(config) {
-        let children = sorted.iter().filter(|action| action.group == group).map(row).collect();
+        let members: Vec<&&Action> = sorted.iter().filter(|action| action.group == group).collect();
+        let children = members.iter().copied().map(row).collect();
+        let on = members.iter().filter(|action| action.enabled).count();
         let mut group_node = node(format!("g:{group}"), "group", group.clone(), "folder", false, children);
+        if !members.is_empty() {
+            group_node["count"] = json!({"on": on, "total": members.len()});
+            if on == 0 || on == members.len() {
+                group_node["toggle"] =
+                    json!({"checked":on>0,"label":group,"action":if on>0{"group_disable_all"}else{"group_enable_all"}});
+            }
+        }
         if let Some(icon) = config.action_group_icons.get(&group) {
             group_node["hasIcon"] = true.into();
             if let Some(file) = group_icon_file(icon) {
@@ -238,6 +247,14 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
         only(op(
             button("group_icon_clear", "btn.clear_group_icon", "image-off", &["group"]),
             "group_icon_clear",
+        )),
+        only(op(
+            button("group_enable_all", "lists.enable_all", "power", &["group"]),
+            "group_enable_all",
+        )),
+        only(op(
+            button("group_disable_all", "lists.disable_all", "power-off", &["group"]),
+            "group_disable_all",
         )),
         only(form(
             button("group_rename", "btn.rename_group", "pencil", &["group"]),
@@ -482,8 +499,12 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     });
     let open = config_action(&config, open);
     let ready = super::requirements::Readiness::capture(engine);
+    let mut tree = action_tree(&config, &ready);
+    // The folded groups, kept by node id as the other grouped tables keep theirs.
+    tree["tableId"] = "actions.tree".into();
+    tree["layout"] = json!({"collapsed": super::table::saved(engine, "actions.tree").collapsed});
     Ok(json!({"domain": "actions", "actions": {
-        "tree": action_tree(&config, &ready),
+        "tree": tree,
         "empty": tr("actions.pick_to_edit"),
         "detail": {"title": tr("actions.details"), "text": tr("actions.details_empty")},
         "editor": open.map(|action| {
@@ -2747,6 +2768,33 @@ fn help(kind: &str, code: u32, fallback: String) -> Result<Value, String> {
 }
 
 /// One operation of the page. Row ids come from the models above.
+/// Turns every action of a group on (`enableAll`) or off (`disableAll`): one value set across the
+/// group, in one change. Only the actions: the group's settings, files and icon stay.
+pub fn group_enable(engine: &Rc<Engine>, node: &str, action: &str) -> Result<Value, String> {
+    let on = match action {
+        "enableAll" => true,
+        "disableAll" => false,
+        other => return Err(format!("no group action {other}")),
+    };
+    let group = node.strip_prefix("g:").unwrap_or(node).to_owned();
+    if group.is_empty() || !engine.config().actions.actions.iter().any(|a| a.group == group) {
+        return Err(item_gone());
+    }
+    let mut changed = 0;
+    engine.change(|config| {
+        for a in config
+            .actions
+            .actions
+            .iter_mut()
+            .filter(|a| a.group == group && a.enabled != on)
+        {
+            a.enabled = on;
+            changed += 1;
+        }
+    });
+    Ok(json!({"accepted": true, "changed": changed}))
+}
+
 pub fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let operation = text(request, "action");
     let item = text(request, "itemId");
@@ -2814,6 +2862,8 @@ pub fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             });
             accepted()
         }
+        "group_enable_all" => group_enable(engine, item, "enableAll"),
+        "group_disable_all" => group_enable(engine, item, "disableAll"),
         "group_icon_clear" => {
             let group = plain_id(item).to_owned();
             engine.change(|config| {

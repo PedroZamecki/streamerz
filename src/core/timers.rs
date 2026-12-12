@@ -146,6 +146,22 @@ pub fn save(engine: &Rc<Engine>, mut item: Obj) -> Result<Value, String> {
 mod tests {
     use super::*;
     #[test]
+    fn timer_group_round_trips_without_replacing_action_links() {
+        let config = crate::Config::default();
+        let form = entities::form(&config, "timer", "").unwrap();
+        let fields = form["fields"].as_array().unwrap();
+        let group = fields.iter().position(|f| f["key"] == "group").unwrap();
+        assert_eq!(fields[group + 1]["key"], LINKS);
+        let draft = draft(
+            form,
+            &json!({"changes":[{"field":group,"value":"Reminders"},{"field":group+1,"value":["a"]}]}),
+        )
+        .unwrap();
+        assert_eq!(draft["group"], "Reminders");
+        assert_eq!(draft[LINKS], json!(["a"]));
+    }
+
+    #[test]
     fn timer_form_edits_parse_durations_and_reject_unlinked_activation() {
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions":[]}));

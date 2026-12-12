@@ -68,23 +68,7 @@
         fire(e.type, d.data, !!d.replay);
         if (e.type !== "*") fire("*", d.data, !!d.replay);
       } else if (e.source === "Test") {
-        // Test on the Overlays page: made-up topics and events, handed to whatever this page listens to.
-        // While it runs streamerz.testing is true, so a page that keeps what it counts can leave it out.
-        streamerz.testing = true;
-        try {
-          for (const [topic, value] of Object.entries((d.data && d.data.topics) || {})) {
-            fire(topic, value);
-            if (topic !== "*") fire("*", value);
-          }
-          for (const [given, data] of (d.data && d.data.events) || []) {
-            const name = current(given);
-            fire("event:" + name, data, name);
-            fire("event:" + name.split(".")[0] + ".*", data, name);
-            fire("event:" + name.split(".")[0], data, name);
-          }
-        } finally {
-          streamerz.testing = false;
-        }
+        playTest(d.data);
       } else if (e.source === "Control") {
         // A live control was set (the Live tab, a dock, an action, a page).
         const { name, value, old } = d.data || {};
@@ -624,6 +608,27 @@
       return streamerz;
     },
   };
+  function playTest(data) {
+    // Test on the Overlays page: made-up topics and events, handed to whatever this page listens to.
+    // While it runs streamerz.testing is true, so a page that keeps what it counts can leave it out.
+    streamerz.testing = true;
+    try {
+      for (const [topic, value] of Object.entries((data && data.topics) || {})) {
+        fire(topic, value);
+        if (topic !== "*") fire("*", value);
+      }
+      for (const [given, args] of (data && data.events) || []) {
+        const name = current(given);
+        fire("event:" + name, args, name);
+        fire("event:" + name.split(".")[0] + ".*", args, name);
+        fire("event:" + name.split(".")[0], args, name);
+      }
+    } finally {
+      streamerz.testing = false;
+    }
+  }
+
+  if (preview) window.__streamerzPreviewTest = playTest;
   streamerz.preview = preview;
   window.streamerz = streamerz;
   // A preview listens for the editor's draft even when the page asks for nothing else.

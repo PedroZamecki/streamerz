@@ -61,8 +61,9 @@ the same page.
 
 Its tabs show rows (a file, a rule, a made-up event) with a picture or an icon, a line of detail and
 their buttons; a row's lesser buttons are their icon only, named on hover (`iconOnly`), and every row has
-a right-click menu with all its buttons. A tab whose changes are settings (Settings, Alerts) keeps them
-as a draft, with Revert and Save at the top; a tab of live controls (Live) sets each at once.
+a right-click menu with all its buttons. Settings and Alerts keep a draft. Show one footer with Edit JSON when available, the unsaved count, Revert and Save. Keep it outside the scrolling fields. Live controls apply at once.
+
+An overlay keeps Test and its destination beside the preview on every tab. Test starts in the editor alone. Explain and confirm live editing before saving a draft and sending later edits and tests to all open pages of the overlay. Keep the destination visible. Place the preview beside the inspector at 960px of content width and above it below that. Start with Transparent and Fit. OBS snapshot is a still taken on request. Refresh snapshot takes another still. Reload reloads the preview page.
 
 ## Page frame, spacing and typography
 
@@ -260,6 +261,14 @@ Triggers and sub-actions wear an icon: the logo of their service, else a Lucide 
 An action's row says what starts it and what it runs: its first trigger's logo or icon (a dashed circle when
 nothing starts it), its name, its count of sub-actions in quiet text at the right, and on hover the triggers
 that run it. A switched off action is dimmed with `power-off` at the right, like a trigger.
+
+### Grouped tables
+
+Rows and List share one table for flat and grouped views. A group takes one 28px row with a chevron, icon, bold name, count and available actions. Keep group controls out of item selection. Clicking the band folds it. Every action also appears in its menu. Show a switch for a uniform group and an explicit action for a mixed group. Explain what a bulk change affects.
+
+Hide the repeated Group column while grouped. Put Ungrouped last. Search opens matching groups temporarily and shows the match count. Keep folds and column order by stable ID in the core. Actions uses the same fold preferences in its tree. Overlay packs and action groups keep their own operations.
+
+A leading switch stays at the left under a power icon named Enabled. Drag data headings to reorder columns. Show the insertion point. The header menu also moves columns and resets their order. Keep hidden columns in their saved slots and preserve sorting by key.
 
 ## Trees and pickers
 
@@ -483,3 +492,4 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   happened and what to try, never a bare string.
 - Exercise the main task, cancellation and validation by hand. Add a regression test for each bug fixed,
   or a smoke step when a unit test is not suitable. Run `dev/ui-smoke.py` before closing the version.
+- Test a draft sample with a separate open page. Verify the destination, snapshot refresh and page reload independently. Check group search, mixed states, menus, column dragging in both directions and restored layout after reopening in English and Portuguese.

@@ -609,8 +609,6 @@ pub const SUB_ACTIONS: &[(u32, &str)] = &[
     (99902, "IfFalseGroup"),
     (99903, "SwitchCaseGroup"),
     (99904, "SwitchDefaultGroup"),
-    (99998, "ExecuteMethod"),
-    (99999, "ExecuteCode"),
     (99910, "PearSongRequest"),
     (99911, "PearPlay"),
     (99912, "PearPause"),
@@ -634,6 +632,8 @@ pub const SUB_ACTIONS: &[(u32, &str)] = &[
     (99930, "PearOpenorCloseSongRequests"),
     (99931, "PearClearSongRequests"),
     (99932, "PearChangeRequestRule"),
+    (99998, "ExecuteMethod"),
+    (99999, "ExecuteCode"),
 ];
 
 /// Trigger `type` codes (`triggers[].type`).
@@ -3321,33 +3321,6 @@ pub const SUB_ACTION_INFO: &[(u32, &str, &str, &[&str])] = &[
         &["subActions", "random", "caseSensitive", "values"],
     ),
     (
-        99998,
-        "Execute C# Method",
-        "Core/C#",
-        &[
-            "executeCodeId",
-            "method",
-            "runOnUiThread",
-            "saveResultToVariable",
-            "saveToVariable",
-        ],
-    ),
-    (
-        99999,
-        "Execute C# Code",
-        "Core/C#",
-        &[
-            "name",
-            "description",
-            "references",
-            "byteCode",
-            "precompile",
-            "delayStart",
-            "saveResultToVariable",
-            "saveToVariable",
-        ],
-    ),
-    (
         99910,
         "Pear Desktop Song Request",
         "Integrations/Pear Desktop",
@@ -3437,6 +3410,33 @@ pub const SUB_ACTION_INFO: &[(u32, &str, &str, &[&str])] = &[
         "Change Request Rule",
         "Integrations/Pear Desktop/Song Requests",
         &["rule", "value"],
+    ),
+    (
+        99998,
+        "Execute C# Method",
+        "Core/C#",
+        &[
+            "executeCodeId",
+            "method",
+            "runOnUiThread",
+            "saveResultToVariable",
+            "saveToVariable",
+        ],
+    ),
+    (
+        99999,
+        "Execute C# Code",
+        "Core/C#",
+        &[
+            "name",
+            "description",
+            "references",
+            "byteCode",
+            "precompile",
+            "delayStart",
+            "saveResultToVariable",
+            "saveToVariable",
+        ],
     ),
 ];
 
