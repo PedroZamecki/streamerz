@@ -55,6 +55,7 @@ pub const NAV: &[Section] = &[
         "App",
         "nav.section.app",
         &[
+            ("Quick Configure", "nav.page.quick_configure", "sliders-horizontal"),
             ("Settings", "nav.page.settings", "settings"),
             ("MCP", "nav.page.mcp", "bot"),
             ("Log", "nav.page.log", "scroll-text"),
@@ -136,6 +137,8 @@ mod tests {
         assert_eq!(page_of("user_card"), None);
         assert_eq!(page_of(""), None);
         assert_eq!(page_of("donations"), Some("Integrations"));
+        assert_eq!(page_of("quick_configure"), Some("Quick Configure"));
+        assert_eq!(NAV[4].2[0].0, "Quick Configure", "first under App");
         assert!(!pages.contains(&"Donations"));
     }
 
@@ -161,5 +164,6 @@ mod tests {
         assert_eq!(sections, ["Live", "App"]);
         assert!(shows(Workspace::Moderation, "Chat") && !shows(Workspace::Moderation, "Actions"));
         assert!(shows(Workspace::Automation, "Actions"));
+        assert!(!shows(Workspace::Moderation, "Quick Configure"));
     }
 }

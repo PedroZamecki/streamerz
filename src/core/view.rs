@@ -70,6 +70,7 @@ pub fn supports(domain: &str) -> bool {
         || super::sections::supports(domain)
         || super::rewards::supports(domain)
         || super::sounds::supports(domain)
+        || super::setup::supports(domain)
 }
 
 /// The crash report's trail: the page the frontend opened last, noted when it changes. Whether the
@@ -152,6 +153,9 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     if domain == "chat" {
         return super::chat::read(engine, request);
     }
+    if super::setup::supports(domain) {
+        return Ok(super::setup::read(engine, &request["view"]));
+    }
     // An overlay's own page: opened from the Overlays list, or asked by its group (`overlay:<group>`).
     let opened = request["view"]["overlay"].as_str().filter(|id| !id.is_empty());
     if let (super::overlays::DOMAIN, Some(id)) = (domain, opened) {
@@ -216,6 +220,9 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     if super::templates::supports(domain) {
         return super::templates::read(engine, &Value::Null);
+    }
+    if super::setup::supports(domain) {
+        return Ok(super::setup::read(engine, &Value::Null));
     }
     if super::moderation::supports(domain) {
         return super::moderation::read(engine);

@@ -488,7 +488,8 @@ impl Frontend {
             "appearance": crate::host::appearance(&engine.config()),
             // The window reads the texts from the same program file: only the language goes.
             "locale": crate::i18n::active(),
-            "window": &engine.config().window,
+            "window": super::setup::first_window(&engine.config()),
+            "setupCompleted": engine.config().setup_completed,
             "logDir": crate::crash::folder(),
             "version": crate::brand::VERSION,
             "debugLog": crate::debug_log(),

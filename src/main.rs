@@ -202,6 +202,9 @@ pub struct Config {
     /// The language of the app (a code from `i18n`); empty follows the system's.
     locale: String,
     start_hidden: bool,
+    /// Quick Configure was finished or skipped. A new profile starts without it; a profile saved
+    /// before it existed reads as done, so an upgrade never opens the setup by itself.
+    pub(crate) setup_completed: bool,
     /// Aggressive background mode, applied on restart. Existing Community files stay untouched.
     memory_saver: bool,
     /// Dialogs, menus and floating panels move as they come and go (Settings, Appearance).
@@ -345,6 +348,7 @@ impl Default for Config {
             theme: Some(host::Theme::System),
             locale: String::new(),
             start_hidden: true,
+            setup_completed: false,
             memory_saver: false,
             animations: true,
             software_render: false,
@@ -1180,6 +1184,7 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     let read = |p: &Path| -> Result<Config, ReadConfigError> {
         let text = std::fs::read_to_string(p).map_err(ReadConfigError::Io)?;
         let mut value = serde_json::from_str::<serde_json::Value>(&text).map_err(ReadConfigError::Parse)?;
+        mark_setup_done(&mut value);
         secrets::open(&mut value);
         serde_json::from_value::<Config>(value).map_err(ReadConfigError::Parse)
     };
@@ -1202,7 +1207,12 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
             }
             Err(_) => {
                 warn("using the defaults".into());
-                (Config::default(), Some(report(false)))
+                // A profile was there: its owner isn't new, so Quick Configure doesn't open by itself.
+                let defaults = Config {
+                    setup_completed: true,
+                    ..Config::default()
+                };
+                (defaults, Some(report(false)))
             }
         }
     };
@@ -1223,6 +1233,13 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     }
     let _ = save_to(path, &c);
     (c, None)
+}
+
+/// A profile saved before Quick Configure existed was set up already: it reads as done.
+fn mark_setup_done(value: &mut serde_json::Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.entry("setup_completed").or_insert(true.into());
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1964,6 +1981,37 @@ mod tests {
         std::fs::write(&path, "{broken").unwrap();
         assert!(!load_from(&path).dark);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        crate::error::clear_all_active_for_test();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_profile_starts_setup_and_an_upgraded_one_reads_as_done() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::error::clear_all_active_for_test();
+        let (dir, path) = damaged_dir("setup-completed");
+        // No file: a new profile, saved with the setup still to do.
+        assert!(!load_from(&path).setup_completed);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["setup_completed"], false);
+        assert!(
+            !load_from(&path).setup_completed,
+            "a new profile stays unfinished until setup ends"
+        );
+        // A profile from before Quick Configure: done, and saved so.
+        std::fs::write(&path, r#"{"dark":false}"#).unwrap();
+        assert!(load_from(&path).setup_completed);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"setup_completed\": true"));
+        // A finished one stays finished.
+        std::fs::write(&path, r#"{"setup_completed":true}"#).unwrap();
+        assert!(load_from(&path).setup_completed);
+        // A damaged profile with no backup is recovered as an existing user's: never ambushed.
+        std::fs::write(&path, "{broken").unwrap();
+        let _ = std::fs::remove_file(with(&path, ".bak"));
+        let (config, report) = load_from_with_report(&path);
+        assert!(report.is_some() && config.setup_completed);
         crate::error::clear_all_active_for_test();
         std::fs::remove_dir_all(&dir).unwrap();
     }

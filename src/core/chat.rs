@@ -1315,6 +1315,10 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .any(|platform| platform["present"] == true && platform["connected"] == true);
     let history_off = !config.window.chat.save_history || crate::memory_saver();
     let mut texts = texts();
+    // An empty chat offers the setup too, where the window has it.
+    if config.workspace.is_automation() {
+        texts["quickConfigure"] = tr("nav.page.quick_configure").into();
+    }
     // A connected chat with nothing to show isn't missing a login: its lines just aren't kept.
     if connected && history_off {
         texts["empty"] = tr("chat.history_disabled_title").into();

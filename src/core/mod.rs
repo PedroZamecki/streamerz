@@ -42,6 +42,7 @@ pub mod rewards;
 pub mod sections;
 pub mod setting_fields;
 pub mod settings;
+pub mod setup;
 pub mod sounds;
 pub mod status;
 pub mod stream;

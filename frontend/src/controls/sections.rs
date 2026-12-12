@@ -28,6 +28,8 @@ use std::collections::HashMap;
 /// The quiet column of labels in an account's lines, and the width of a platform's name on its card.
 const LABEL_WIDTH: f32 = 112.;
 const PLATFORM_NAME_WIDTH: f32 = 96.;
+/// How far a line under a step's heading sits in: past the step's number.
+const INDENT: f32 = 20.;
 /// A person's picture beside a value.
 const PICTURE: f32 = 24.;
 /// How long typing rests in a text setting before it is sent to the core.
@@ -314,6 +316,12 @@ impl Sections {
             return;
         }
         if let Some(page) = button["go"].as_str() {
+            // A button that also does something (Skip setup) tells the core before the page goes.
+            if button["act"] == true {
+                send(
+                    json!({"request": "StreamerzCoreAction", "domain": button["domain"].as_str().unwrap_or(&self.domain), "itemId":button["itemId"],"action": button["id"], "id": format!("{}:act", self.route)}),
+                );
+            }
             cx.emit(Navigate(page.to_owned()));
         } else if let Some(domain) = button["dialog"].as_str() {
             self.opening = true;
@@ -513,6 +521,28 @@ impl Sections {
         }
     }
 
+    /// The page's own buttons (`buttons`): those placed in the toolbar beside the tabs, or the rest in
+    /// the page's header. A narrow window keeps their words: there are only one or two.
+    pub fn page_buttons(&self, toolbar: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let list: Vec<Value> = self.model["buttons"]
+            .as_array()?
+            .iter()
+            .filter(|b| (b["place"] == "toolbar") == toolbar)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            return None;
+        }
+        let key = if toolbar { "~toolbar" } else { "~header" };
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .child(self.control(&json!({"control": {"type": "buttons", "buttons": list}}), key, cx))
+                .into_any_element(),
+        )
+    }
+
     pub fn toolbar_search(&self) -> Option<AnyElement> {
         if self.model["coreSearch"] != true {
             return None;
@@ -643,7 +673,8 @@ impl Sections {
             .gap(px(SPACE_SM))
             .items_center()
             .min_w_0()
-            .max_w_full();
+            .max_w_full()
+            .when(section["end"] == true, |actions| actions.w_full().justify_end());
         let buttons = section["buttons"].as_array().map_or(&[][..], Vec::as_slice);
         let switch = &section["rows"][0];
         for gear in [false, true] {
@@ -668,12 +699,22 @@ impl Sections {
             }
         }
         let has_actions = !buttons.is_empty() || switch["control"]["type"] == "switch";
-        let inline = connection && self.fit >= 752.;
+        // Only a block with a heading line can take its buttons onto it: one without (a step's footer)
+        // keeps them below.
+        let headed = section["title"].is_string() || state.is_object();
+        let inline = connection && headed && self.fit >= 752.;
         let mut footer = Some(actions);
         if inline && has_actions {
-            header = header.child(footer.take().unwrap())
+            // A step's heading and lines keep their buttons at the right edge, lined up with each other.
+            let actions = footer
+                .take()
+                .unwrap()
+                .when(section["indent"] == true || section["step"].is_string(), |actions| {
+                    actions.ml_auto()
+                });
+            header = header.child(actions)
         }
-        if section["title"].is_string() || state.is_object() {
+        if headed {
             body = body.child(header)
         }
         let identity = &section["identity"];
@@ -749,6 +790,8 @@ impl Sections {
                 body = body.child(actions)
             }
         }
+        // A line under a heading (a step's services) sits in from it, under the heading's text.
+        let body = body.when(section["indent"] == true && !card, |body| body.pl(px(INDENT)));
         let frame = if card {
             card_frame(index, body, cx)
         } else {

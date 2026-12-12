@@ -3733,13 +3733,32 @@ impl ChatView {
                 .px(px(SPACE_LG))
                 .text_color(theme.muted_foreground);
             if empty {
+                // Accounts, and in the automation workspace Quick Configure beside it.
+                let setup = text("quickConfigure");
                 state = state.child(super::notice::info(&text("empty"), cx)).child(
-                    Button::new(SharedString::from(format!("chat-accounts-{pane}")))
-                        .small()
-                        .h(px(CONTROL_HEIGHT))
-                        .icon(Icon::empty().path("icons/user.svg"))
-                        .label(text("accounts"))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Go("Accounts".into())))),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(SPACE_SM))
+                        .child(
+                            Button::new(SharedString::from(format!("chat-accounts-{pane}")))
+                                .small()
+                                .h(px(CONTROL_HEIGHT))
+                                .icon(Icon::empty().path("icons/user.svg"))
+                                .label(text("accounts"))
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Go("Accounts".into())))),
+                        )
+                        .when(!setup.is_empty(), |line| {
+                            line.child(
+                                Button::new(SharedString::from(format!("chat-setup-{pane}")))
+                                    .small()
+                                    .h(px(CONTROL_HEIGHT))
+                                    .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                                    .label(setup)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Go("Quick Configure".into())))),
+                            )
+                        }),
                 );
             }
             if chat["history"] == false {

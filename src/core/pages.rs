@@ -1114,7 +1114,7 @@ fn mcp_server(engine: &Rc<Engine>) -> crate::agents::Server {
 }
 
 /// The logo file of an agent, when it has one.
-fn agent_logo(id: &str) -> Option<&'static str> {
+pub(crate) fn agent_logo(id: &str) -> Option<&'static str> {
     Some(match id {
         "claude" | "claude-desktop" => "claude",
         "roo-code" => "roocode",

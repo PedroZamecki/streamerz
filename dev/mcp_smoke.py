@@ -124,6 +124,11 @@ def check_core(call, active_config):
                for action in queue_table['actions']), queue_table
     assert call('core_action', domain='queues', action='resume_all')['accepted'] is True
 
+    setup = call('core_view', domain='quick_configure', view={'tab': 'guided', 'step': 'check'})
+    assert setup['domain'] == 'quick_configure' and setup['step'] == 'check', setup
+    assert [step['id'] for step in setup['steps']] == ['channels', 'obs', 'extras', 'check'], setup
+    assert call('core_view', domain='quick_configure', view={'tab': 'ai'})['tab'] == 'ai'
+
     for keep_history in [False, True]:
         setting = call('core_setting', domain='chat_options', key='keep_history', value=keep_history)
         assert setting['accepted'] is True, setting

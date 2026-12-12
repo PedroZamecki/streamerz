@@ -928,7 +928,9 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             ok(&id, json!({"saved": true}))
         }
         "StreamerzCoreAction" => {
-            let result = if crate::core::sections::supports(get("domain")) {
+            let result = if crate::core::setup::supports(get("domain")) {
+                crate::core::setup::act(e, get("action"), get("itemId"), &req["value"])
+            } else if crate::core::sections::supports(get("domain")) {
                 crate::core::sections::act(e, get("domain"), get("action"))
             } else if crate::core::actions::supports(get("domain")) {
                 crate::core::actions::act(e, req)
@@ -2002,7 +2004,7 @@ fn patch_entity(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value
 
 /// StreamerzObsQuickstart {name?, host?, port?, password?, connect?}: adds or updates the OBS connection,
 /// filling in what OBS's own settings say, and connects it unless told not to.
-fn obs_quickstart(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
+pub(crate) fn obs_quickstart(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
     let local = crate::core::doctor::obs_local(&crate::agents::Places::here());
     let (item, password) = crate::core::quick::obs_item(&e.config(), req, &local)?;
     let saved = authoring_for(

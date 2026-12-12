@@ -102,7 +102,15 @@ pub async fn run(
         }
     });
     let cli_hidden = std::env::args_os().any(|a| a == "--hidden");
-    let show = (!engine.config().start_hidden && !cli_hidden) || !super::prompts::list().is_empty();
+    let show = {
+        let config = engine.config();
+        opens_at_start(
+            config.start_hidden,
+            config.setup_completed,
+            cli_hidden,
+            !super::prompts::list().is_empty(),
+        )
+    };
     let mut renderer = if show {
         to_front(&changes);
         open(engine.clone(), changes.clone(), requests_tx.clone(), None)
@@ -265,6 +273,13 @@ pub async fn run(
 /// The user asked for the window (a start, the tray, another start): it comes to the front. A window
 /// opened for a question (a Get Input) doesn't, so it never takes the focus from a game. Windows lets
 /// only the process the user acted on take the front, so this one hands that on to the window's.
+/// Whether the window opens as Streamerz starts: when it isn't set to start hidden, when something
+/// waits for an answer, and on a new profile's first ordinary start (Quick Configure), even though
+/// starting hidden is the default. An explicit `--hidden` keeps it closed.
+pub(crate) fn opens_at_start(start_hidden: bool, setup_completed: bool, cli_hidden: bool, prompts: bool) -> bool {
+    prompts || (!cli_hidden && (!start_hidden || !setup_completed))
+}
+
 fn to_front(changes: &super::frontend::Changes) {
     #[cfg(windows)]
     // SAFETY: no pointers; ASFW_ANY lets the window's process take the front.
@@ -279,6 +294,20 @@ fn to_front(changes: &super::frontend::Changes) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_profile_opens_the_window_once_unless_started_hidden() {
+        // New profile, default start hidden: the window opens for Quick Configure.
+        assert!(opens_at_start(true, false, false, false));
+        // Finished or upgraded: hidden as before.
+        assert!(!opens_at_start(true, true, false, false));
+        // --hidden always wins over the setup, but not over a waiting prompt.
+        assert!(!opens_at_start(true, false, true, false));
+        assert!(!opens_at_start(false, false, true, false));
+        assert!(opens_at_start(true, true, true, true));
+        // Not set to start hidden: open, as before.
+        assert!(opens_at_start(false, true, false, false));
+    }
 
     #[test]
     fn crash_recovery_respawns_twice_then_stops_until_window_expires_or_reset() {

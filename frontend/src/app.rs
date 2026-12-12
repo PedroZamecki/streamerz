@@ -28,6 +28,7 @@ fn workspace(page: &str) -> (&str, Value) {
         "Donations" => ("Integrations", json!({"tab":"donations","query":""})),
         "Accounts" => (page, json!({"tab":"twitch"})),
         "Integrations" => (page, json!({"tab":"all","query":""})),
+        "Quick Configure" => (page, json!({"tab":"guided"})),
         _ => (page, json!({})),
     }
 }
@@ -194,8 +195,8 @@ impl Frontend {
             return;
         }
         self.read_pending = true;
-        self.reading_workspace =
-            matches!(self.selected.as_str(), "Accounts" | "Integrations").then(|| self.view.clone());
+        self.reading_workspace = matches!(self.selected.as_str(), "Accounts" | "Integrations" | "Quick Configure")
+            .then(|| self.view.clone());
         send(self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone()));
     }
     /// The request that reads `page` (its model when the core has one).
@@ -471,6 +472,14 @@ impl Frontend {
             .into_any_element()
     }
     pub fn select(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // "back": the page before this one (Done in Quick Configure), else the chat.
+        if page == "back" {
+            match self.history.back() {
+                Some(target) => self.navigate_to(&target, false, window, cx),
+                None => self.navigate_to("Chat", true, window, cx),
+            }
+            return;
+        }
         self.navigate_to(page, true, window, cx);
     }
     /// The workspace changed: its pages take the navigation's place, and a page no longer in it gives way
@@ -493,7 +502,7 @@ impl Frontend {
         let legacy = page == "Donations";
         let (page, initial) = workspace(page);
         if page != self.selected || legacy {
-            if matches!(self.selected.as_str(), "Accounts" | "Integrations") {
+            if matches!(self.selected.as_str(), "Accounts" | "Integrations" | "Quick Configure") {
                 self.workspace_views.insert(self.selected.clone(), self.view.clone());
             }
             self.selected = page.to_owned();
@@ -1085,6 +1094,9 @@ impl Render for Frontend {
         if let Some(actions) = &self.actions {
             header_actions = Some(actions.read(cx).header_actions_view(cx).into_any_element());
         }
+        if let Some(sections) = self.sections.clone().filter(|_| header_actions.is_none()) {
+            header_actions = sections.update(cx, |sections, cx| sections.page_buttons(false, cx));
+        }
         if self.chat.is_none() && self.overlay.is_none() {
             head = head.child(crate::controls::page::header(
                 page_icon.as_deref(),
@@ -1257,6 +1269,15 @@ impl Render for Frontend {
                 });
             });
             let search = self.sections.as_ref().and_then(|s| s.read(cx).toolbar_search());
+            let toolbar = self
+                .sections
+                .clone()
+                .and_then(|s| s.update(cx, |s, cx| s.page_buttons(true, cx)));
+            // The page's guide goes above its tabs.
+            if let Some(guide) = self.data["guide"].as_str().filter(|g| !g.is_empty()) {
+                head = head.child(crate::controls::page::guide(guide, cx));
+                head_parts += 1;
+            }
             head = head.child(
                 div()
                     .flex()
@@ -1270,6 +1291,9 @@ impl Render for Frontend {
                     .child(bar)
                     .when_some(search, |row, input| {
                         row.child(div().flex_1().min_w(px(200.)).w_full().child(input))
+                    })
+                    .when_some(toolbar, |row, buttons| {
+                        row.flex_wrap().child(div().ml_auto().child(buttons))
                     }),
             );
         }

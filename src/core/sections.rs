@@ -174,8 +174,20 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
         button("open_github", tr("btn.open_github"), "external-link"),
     );
     about["logo"] = true.into();
+    let mut first = vec![about, updates];
+    // Quick Configure, found by searching Settings too.
+    if config.workspace.is_automation() {
+        let mut open = button("quick_configure", tr("setup.open"), "sliders-horizontal");
+        open["buttons"][0]["go"] = super::setup::PAGE.into();
+        first.push(row(
+            "quick_configure",
+            tr("nav.page.quick_configure"),
+            tr("setup.settings_about"),
+            open,
+        ));
+    }
     let mut blocks = vec![
-        section(tr("settings.about"), "info", vec![about, updates]),
+        section(tr("settings.about"), "info", first),
         section(
             tr("settings.appearance"),
             "sun",
@@ -592,6 +604,9 @@ pub fn mcp_connection(config: &crate::Config, about: &str) -> Value {
 
 /// Change one setting by its row key. Choices arrive as their index.
 pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Result<Value, String> {
+    if super::setup::supports(domain) {
+        return super::setup::set(key, value);
+    }
     if domain == "settings" {
         if let Some(key) = key.strip_prefix("notification.") {
             return set(engine, "notifications", key, value);

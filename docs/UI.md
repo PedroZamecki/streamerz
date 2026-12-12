@@ -410,7 +410,8 @@ state in a word ("Ready", "Read only", "Offline") with the full reason on hover 
 large, the category and tags as chips, then its buttons. A platform that isn't connected shows only why and
 an Accounts button. Edit stream and Run ad at the top act on every platform, picked with logo check boxes
 that grey out with the reason on hover; a card's Edit opens a form with only the fields that platform takes.
-An empty field keeps what is there. A chat view with no chat set up (Side by side too) shows the same note and Accounts button.
+An empty field keeps what is there. A chat view with no chat set up (Side by side too) shows the same note.
+Both empty Chat layouts offer Accounts and, in the automation workspace, Quick Configure.
 
 YouTube offers Create broadcast even when there is no upcoming stream. The form sets the title,
 description, visibility, audience, optional local start time and whether to stop when the encoder stops.
@@ -455,6 +456,18 @@ itself when a step is done. When the setting lives in another program (a browser
 app's settings), it asks first: one button that says what it will do, and a note explaining all of it
 (what it writes, where, what it opens). The steps only the user can take there are shown in order, and
 each is ticked off as it happens. Never change another program's files or settings behind the user's back.
+
+Quick Configure opens on the first interactive launch of a new profile. It stays available in App, Settings and empty
+Chat. Keep Guided setup and Set up with AI visible above the scrolling steps. Expand one task at a time. Let people
+skip steps and return without losing changes. Show what was found separately from what works. Review every external
+change by destination before applying it. Check selected services on demand and on relevant events. Finishing setup
+never requires a connection.
+
+In the model, a step's heading and its lines are `"kind": "connection"` sections: the open step has `about` and its
+lines (`"indent": true`, the buttons of the page that owns them, with their `domain`), and a footer line
+(`"end": true`) with Skip step and Continue; a closed step shows only its state and Review. The page's own
+`buttons` go in its header, the one with `"place": "toolbar"` beside the tabs, and `guide` above the tabs. A button
+with `go` and `"act": true` tells the core, then leaves the page (`go: "back"` returns to the page before).
 
 ## Accounts and integrations
 

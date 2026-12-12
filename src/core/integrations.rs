@@ -596,7 +596,7 @@ fn pear_card(engine: &Rc<Engine>) -> Value {
 }
 
 /// Every service's card, in the page's order. Adding a service is one more push here.
-fn cards(engine: &Rc<Engine>) -> Vec<Value> {
+pub(crate) fn cards(engine: &Rc<Engine>) -> Vec<Value> {
     vec![
         spotify_card(engine),
         pear_card(engine),

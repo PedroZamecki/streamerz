@@ -855,17 +855,7 @@ pub fn setup_overview(engine: &Rc<Engine>) -> Value {
             &c.websockets.endpoint,
         ));
         let overlays = overlay_groups(&c);
-        let any_account = c.twitch.broadcaster.is_some()
-            || !c.twitch.channel.is_empty()
-            || c.kick.broadcaster.is_some()
-            || !c.kick.channel.is_empty()
-            || c.youtube.broadcaster.is_some()
-            || !c.tiktok.channel.is_empty();
-        let setup_completed = c
-            .rest
-            .get("setupCompleted")
-            .and_then(Value::as_bool)
-            .unwrap_or(any_account);
+        let setup_completed = c.setup_completed;
         let servers = json!({
             "websocket": {"enabled": c.websockets.auto_start, "address": c.websockets.address, "port": c.websockets.port,
                 "authentication": c.websockets.enable_auth},
