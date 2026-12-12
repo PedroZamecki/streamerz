@@ -11,15 +11,29 @@ Streamlabs Desktop trigger and sub-action of Streamer.bot works, with the same a
 Set Browser Source URL and Set GDI Text work (in Streamer.bot 1.0.7 they do nothing), and in a
 dual-output scene a source's horizontal and vertical copies both change unless "Display" picks one.
 
+## Music: Spotify and Pear Desktop
+
+In the Integrations page (Music):
+
+- **Spotify**: connect your Spotify account to control playback, update Now Playing overlays and take
+  song requests from chat (Spotify Premium is required for playback control).
+- **Pear Desktop**: enable the **API Server** plugin in Pear Desktop (default address
+  `127.0.0.1:26538`), click **Connect** in Streamerz and approve access in Pear Desktop. Install the
+  built-in **Song requests (Pear Desktop)** template from **Templates -> Library** to take `!sr`
+  requests and manage the queue from chat.
+
 ## Donations: StreamElements, Streamlabs, DonorDrive
 
-In the Donations tab:
+In the Integrations page (Donations & alerts):
 
-- **StreamElements**: paste the JWT token (StreamElements dashboard → your account → Channels → Show
-  secrets). Streamer.bot logs in with OAuth instead; the token does the same. Tips and merch arrive
-  live, including the dashboard's Emulate buttons.
-- **Streamlabs**: paste Your Socket API Token (Dashboard → Settings → API Settings → API Tokens).
-  Donations, charity donations and merch arrive live, including test alerts.
+- **StreamElements**: sign in with OAuth2 (via Streamerz when configured, or with your own app using
+  redirect URI `http://127.0.0.1:45566/callback`), or paste a legacy JWT token (StreamElements
+  dashboard -> your account -> Channels -> Show secrets). Tips and merch arrive live, including the
+  dashboard's Emulate buttons.
+- **Streamlabs**: sign in with OAuth2 (via Streamerz when configured, or with your own app using
+  redirect URI `http://127.0.0.1:45565/callback`), or paste a legacy Socket API Token (Dashboard ->
+  Settings -> API Settings -> API Tokens). Donations, charity donations and merch arrive live,
+  including test alerts.
 - **DonorDrive** (Extra Life and other charities on DonorDrive): the site and your participant ID.
   Streamerz asks every 15 s whether your page changed (what DonorDrive asks for), so a donation
   shows up within 15 s.
