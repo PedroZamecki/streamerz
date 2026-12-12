@@ -526,7 +526,7 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
             (&config.timers, "timers", "timers.timer")
         };
         let groups = match model["rows"].as_array_mut() {
-            Some(rows) => super::table::categories(rows, what, items),
+            Some(rows) => super::table::categories(&config, rows, what, items),
             None => None,
         };
         model["columns"][0]["role"] = "switch".into();

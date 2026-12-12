@@ -54,6 +54,8 @@ pub struct Group {
     pub on: Option<usize>,
     pub badge: Option<Value>,
     pub image: Option<Value>,
+    /// A word in a pill after the count (Template).
+    pub pill: Option<String>,
     pub buttons: Vec<Value>,
 }
 
@@ -69,6 +71,9 @@ impl Group {
         }
         if let Some(image) = &self.image {
             group["image"] = image.clone();
+        }
+        if let Some(pill) = &self.pill {
+            group["pill"] = pill.clone().into();
         }
         group
     }
@@ -175,7 +180,7 @@ pub fn decorate(engine: &Rc<Engine>, model: &mut Value, table: &str, groups: Opt
 
 /// Groups of rows by category (commands and timers): named ones by name, then Ungrouped when some
 /// rows have none. Each row gets its `groupId`. Whether grouped is the default: a named one exists.
-pub fn categories(rows: &mut [Value], what: &str, items: &[Obj]) -> Option<(Vec<Group>, bool)> {
+pub fn categories(config: &crate::Config, rows: &mut [Value], what: &str, items: &[Obj]) -> Option<(Vec<Group>, bool)> {
     if rows.is_empty() {
         return None;
     }
@@ -191,12 +196,15 @@ pub fn categories(rows: &mut [Value], what: &str, items: &[Obj]) -> Option<(Vec<
         return None;
     }
     names.sort_by_key(|name| name.to_lowercase());
-    let mut groups: Vec<Group> = names.iter().map(|name| category_group(name, what, items)).collect();
+    let mut groups: Vec<Group> = names
+        .iter()
+        .map(|name| category_group(config, name, what, items))
+        .collect();
     if items
         .iter()
         .any(|item| item.get("group").and_then(Value::as_str).unwrap_or_default().is_empty())
     {
-        groups.push(category_group("", what, items));
+        groups.push(category_group(config, "", what, items));
     }
     Some((groups, true))
 }
@@ -209,7 +217,7 @@ fn enabled(item: &Obj) -> bool {
     item.get("enabled").and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn category_group(label: &str, what: &str, items: &[Obj]) -> Group {
+fn category_group(config: &crate::Config, label: &str, what: &str, items: &[Obj]) -> Group {
     let members: Vec<&Obj> = items.iter().filter(|item| in_category(item, label)).collect();
     let total = members.len();
     let on = members.iter().filter(|item| enabled(item)).count();
@@ -235,7 +243,15 @@ fn category_group(label: &str, what: &str, items: &[Obj]) -> Group {
         total,
         on: Some(on),
         badge: None,
-        image: None,
+        // A template's commands and timers are in its group's name: the band wears that group's
+        // picture and Template, as the Actions tree does.
+        image: config
+            .action_group_icons
+            .get(label)
+            .and_then(super::actions::group_icon_file)
+            .map(Value::from),
+        pill: (!label.is_empty() && super::actions::hidden_group(config, label).is_some())
+            .then(|| tr("templates.pill").to_owned()),
         buttons,
     }
 }
@@ -681,6 +697,7 @@ pub fn reward_groups(rows: &mut [Value], book: &crate::rewards::Book) -> Option<
             on: None,
             badge: None,
             image: None,
+            pill: None,
             buttons: vec![
                 button("rename", tr("lists.group_rename").into(), "pencil", true, None),
                 ungroup,
@@ -698,6 +715,7 @@ pub fn reward_groups(rows: &mut [Value], book: &crate::rewards::Book) -> Option<
             on: None,
             badge: None,
             image: None,
+            pill: None,
             buttons: Vec::new(),
         });
     }
@@ -818,6 +836,7 @@ pub fn packs(rows: &mut [Value], config: &crate::Config) -> Option<(Vec<Group>, 
                 total: 1,
                 on: None,
                 image: None,
+                pill: None,
                 buttons: Vec::new(),
             }),
         }
@@ -906,6 +925,26 @@ mod tests {
             assert_eq!(table["layout"]["mode"], "grouped");
             assert_eq!(table["rows"][0]["groupId"], "category:Games");
             assert_eq!(table["rows"][2]["groupId"], "none:");
+        });
+    }
+
+    #[test]
+    fn a_template_s_commands_wear_its_picture_and_template_pill() {
+        let _guard = lock();
+        crate::engine::tests::run(async {
+            let engine = engine(commands());
+            engine.change(|c| crate::templates::pear_songs::made().add_to(c).unwrap());
+            let table = table_of(&engine, "commands");
+            let groups = table["grouping"]["groups"].as_array().unwrap();
+            let named = |label: &str| groups.iter().find(|g| g["label"] == label).unwrap().clone();
+            let pear = named(crate::templates::pear_songs::NAME);
+            assert_eq!(pear["pill"], tr("templates.pill"));
+            assert!(
+                std::path::Path::new(pear["image"].as_str().unwrap()).is_file(),
+                "{pear}"
+            );
+            let games = named("Games");
+            assert!(games["pill"].is_null() && games["image"].is_null());
         });
     }
 

@@ -7,10 +7,10 @@ use crate::theme::{
     CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, LINE_BODY, LINE_CAPTION, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
 };
 use gpui_kit::component::{
-    button::Button,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     list::ListItem,
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     switch::Switch,
     tree::{tree, TreeItem, TreeState},
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -765,16 +765,48 @@ impl Render for TreePane {
                 } else {
                     cx.theme().foreground
                 };
-                let mut label = div().flex_1().min_w_0().truncate().child(item.label.to_string());
+                let folder = entry.is_folder();
+                let band = folder && visuals.get(&item.id).is_some_and(|v| v.count.is_some());
+                let mut label = div()
+                    .when(!band, |label| label.flex_1())
+                    .min_w_0()
+                    .truncate()
+                    .child(item.label.to_string());
                 if visual.italic {
                     label = label.italic();
                 }
                 if visual.bold {
                     label = label.font_weight(FontWeight::BOLD);
                 }
-                let folder = entry.is_folder();
                 let weak = weak.clone();
                 let toggle_owner = weak.clone();
+                let switch = visual.toggle.clone().map(|(checked, toggle_label, action)| {
+                    let weak = toggle_owner.clone();
+                    let node_id = item.id.clone();
+                    Switch::new(SharedString::from(format!("{id}-toggle-{ix}")))
+                        .small()
+                        .checked(checked)
+                        .accessibility_label(toggle_label)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = weak.update(cx, |pane, cx| {
+                                let spec = pane.model["buttons"]
+                                    .as_array()
+                                    .and_then(|buttons| buttons.iter().find(|spec| spec["id"] == action.as_ref()))
+                                    .cloned();
+                                let node = find(&pane.model["nodes"], &node_id).map(node_of);
+                                if let Some(spec) = spec {
+                                    pane.press(spec, node, cx);
+                                }
+                            });
+                        })
+                });
+                // A group of items wears the grouped tables' band: chevron, icon, name, count and pills,
+                // then its switch and its menu at the right (docs/UI.md, Grouped tables).
+                let band = folder && visual.count.is_some();
+                let (lead, trail) = if band { (None, switch) } else { (switch, None) };
+                let menu_owner = weak.clone();
+                let menu_id = item.id.to_string();
                 let tip = visual.tip.clone().or_else(|| {
                     let s = item.label.to_string();
                     (!s.is_empty()).then(|| SharedString::from(s))
@@ -804,31 +836,7 @@ impl Render for TreePane {
                             .line_height(px(LINE_BODY))
                             .pl(px(entry.depth() as f32 * SPACE_LG))
                             .text_color(color)
-                            .when_some(visual.toggle.clone(), |line, (checked, toggle_label, action)| {
-                                let weak = toggle_owner.clone();
-                                let node_id = item.id.clone();
-                                line.child(
-                                    Switch::new(SharedString::from(format!("{id}-toggle-{ix}")))
-                                        .small()
-                                        .checked(checked)
-                                        .accessibility_label(toggle_label)
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = weak.update(cx, |pane, cx| {
-                                                let spec = pane.model["buttons"]
-                                                    .as_array()
-                                                    .and_then(|buttons| {
-                                                        buttons.iter().find(|spec| spec["id"] == action.as_ref())
-                                                    })
-                                                    .cloned();
-                                                let node = find(&pane.model["nodes"], &node_id).map(node_of);
-                                                if let Some(spec) = spec {
-                                                    pane.press(spec, node, cx);
-                                                }
-                                            });
-                                        }),
-                                )
-                            })
+                            .children(lead)
                             .child(
                                 div()
                                     .w(px(SPACE_LG))
@@ -873,6 +881,7 @@ impl Render for TreePane {
                             .when_some(visual.pill.clone(), |row, text| {
                                 row.child(super::list::pill(("row-pill", ix), None, Some(text.to_string()), cx))
                             })
+                            .when(band, |row| row.child(div().flex_1()))
                             // A quiet count at the right (an action's sub-actions).
                             .when_some(visual.note_text.clone(), |row, text| {
                                 row.child(
@@ -900,6 +909,20 @@ impl Render for TreePane {
                             .when(visual.off, |row| {
                                 row.pr(px(SPACE_LG))
                                     .child(Icon::empty().path("icons/power-off.svg").small())
+                            })
+                            .children(trail)
+                            .when(band, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!("{id}-more-{ix}")))
+                                        .small()
+                                        .ghost()
+                                        .icon(Icon::empty().path("icons/ellipsis.svg"))
+                                        .accessibility_label(tr("lists.groups_menu"))
+                                        .dropdown_menu(move |menu, _, cx| match menu_owner.upgrade() {
+                                            Some(pane) => row_menu(pane.read(cx), &menu_owner, &menu_id, menu),
+                                            None => menu,
+                                        }),
+                                )
                             }),
                     )
             }

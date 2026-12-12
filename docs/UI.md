@@ -259,6 +259,8 @@ that run it. A switched off action is dimmed with `power-off` at the right, like
 
 Rows and List share one table for flat and grouped views. A group takes one 28px row with a chevron, icon, bold name, count and available actions. Keep group controls out of item selection. Clicking the band folds it. Every action also appears in its menu. Show a switch for a uniform group and an explicit action for a mixed group. Explain what a bulk change affects.
 
+The Actions tree draws its groups the same way, in the same order: chevron, the group's picture (else a folder), bold name, count, then pills such as Template, and the switch and the menu button at the right; its actions keep their switch at the left, as a table's rows do. A command or timer group named after an action group wears that group's picture and pills.
+
 Hide the repeated Group column while grouped. Put Ungrouped last. Search opens matching groups temporarily and shows the match count. Keep folds and column order by stable ID in the core. Actions uses the same fold preferences in its tree. Overlay packs and action groups keep their own operations.
 
 A leading switch stays at the left under a power icon named Enabled. Drag data headings to reorder columns. Show the insertion point. The header menu also moves columns and resets their order. Keep hidden columns in their saved slots and preserve sorting by key.

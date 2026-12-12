@@ -41,7 +41,7 @@ fn plain_id(node: &str) -> &str {
 
 /// The file a group's picture is kept in, written once from the saved icon (named by its digest) so a
 /// frontend can draw it. `None` when the icon is not a valid picture.
-fn group_icon_file(icon: &Value) -> Option<String> {
+pub(crate) fn group_icon_file(icon: &Value) -> Option<String> {
     let bytes = crate::group_icons::decode(icon)?;
     let extension = if icon["format"] == "png" { "png" } else { "jpg" };
     let digest = icon["sha256"]
@@ -194,7 +194,7 @@ pub(crate) fn set_reveal(change: impl FnOnce(&mut Reveal)) {
 
 /// Groups the Actions page keeps out of sight: a template's hidden actions, and always the ones
 /// its creator protects. The second says whether it may be shown on request.
-fn hidden_group(config: &crate::Config, group: &str) -> Option<bool> {
+pub(crate) fn hidden_group(config: &crate::Config, group: &str) -> Option<bool> {
     let meta = crate::groups::meta(config, group);
     crate::groups::hides_actions(&meta).then(|| !crate::groups::is_protected(&meta))
 }

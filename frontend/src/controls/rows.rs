@@ -1031,11 +1031,19 @@ impl TableDelegate for Rows {
                             })
                             .size_3(),
                     )
-                    .child(
-                        Icon::empty()
+                    // A group's own picture replaces the folder (as in the Actions tree).
+                    .child(match group["image"].as_str() {
+                        Some(file) => img(std::path::PathBuf::from(file))
+                            .size_4()
+                            .rounded_sm()
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element(),
+                        None => Icon::empty()
                             .path(format!("icons/{}.svg", group["icon"].as_str().unwrap_or("folder")))
-                            .size_4(),
-                    )
+                            .size_4()
+                            .into_any_element(),
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -1044,6 +1052,9 @@ impl TableDelegate for Rows {
                             .child(name.to_owned()),
                     )
                     .child(super::list::pill(("group-count", row), None, Some(count), cx))
+                    .when_some(group["pill"].as_str(), |b, text| {
+                        b.child(super::list::pill(("group-pill", row), None, Some(text.to_owned()), cx))
+                    })
                     .when_some(group["badge"]["tip"].as_str(), |b, tip| {
                         b.child(
                             super::list::pill(("group-link", row), Some("link"), None, cx)
