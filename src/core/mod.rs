@@ -6,6 +6,7 @@ pub mod chat;
 pub mod clipboard;
 pub mod cloud;
 pub mod connections;
+pub mod doctor;
 pub mod frontend;
 pub mod images;
 pub mod log;
@@ -30,6 +31,7 @@ pub mod polls;
 pub mod preflight;
 pub mod prompts;
 pub mod protocol;
+pub mod quick;
 pub mod read;
 #[cfg(windows)]
 pub(crate) mod renderer_job;

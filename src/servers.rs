@@ -792,6 +792,26 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             }
         }
         "StreamerzCoreStatus" => ok(&id, crate::core::status::summary(e)),
+        "StreamerzSetupOverview" | "StreamerzDoctor" => match crate::core::doctor::request(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzCreateCommand" => match crate::core::quick::create_command(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzCreateAutomation" => match crate::core::quick::automation(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzPatchEntity" => match patch_entity(e, req, private_pipe) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzObsQuickstart" => match obs_quickstart(e, req, private_pipe) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzAutomationWarnings" => {
             let kind = crate::automation::requirements::Kind::parse(get("kind"));
             // A code that isn't a type's (negative, or past 32 bits) is refused, never cut to another type's.
@@ -1864,6 +1884,74 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
     }
 }
 
+/// StreamerzPatchEntity {what, itemId, patch}: merges the named fields into the item and saves it as
+/// StreamerzSave does, then says what the checkup finds about it.
+fn patch_entity(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
+    let get = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
+    let (kind, item) = crate::core::quick::patched(&e.config(), get("what"), get("itemId"), &req["patch"])?;
+    let saved = authoring_for(
+        e,
+        &json!({"request": "StreamerzSave", "what": kind, "item": item}),
+        private_pipe,
+    )?;
+    let id = saved["saved"].as_str().unwrap_or(get("itemId")).to_owned();
+    let warnings: Vec<Value> =
+        {
+            let config = e.config();
+            let overlays = crate::core::doctor::overlay_groups(&config);
+            crate::core::doctor::structure(&config, &overlays)
+            .into_iter()
+            .filter(|check| {
+                check["target"]["id"] == id.as_str()
+                    || check["target"]["ids"].as_array().is_some_and(|ids| ids.iter().any(|i| i == id.as_str()))
+            })
+            .map(|check| json!({"code": check["code"], "text": check["state"]["text"], "tip": check["state"]["tip"]}))
+            .collect()
+        };
+    let mut shown = authoring_for(
+        e,
+        &json!({"request": "StreamerzGet", "what": kind, "itemId": id}),
+        false,
+    )?;
+    let item = shown["item"].take();
+    Ok(
+        json!({"what": get("what"), "itemId": id, "changed": req["patch"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>()),
+        "item": item, "warnings": warnings}),
+    )
+}
+
+/// StreamerzObsQuickstart {name?, host?, port?, password?, connect?}: adds or updates the OBS connection,
+/// filling in what OBS's own settings say, and connects it unless told not to.
+fn obs_quickstart(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
+    let local = crate::core::doctor::obs_local(&crate::agents::Places::here());
+    let (item, password) = crate::core::quick::obs_item(&e.config(), req, &local)?;
+    let saved = authoring_for(
+        e,
+        &json!({"request": "StreamerzSave", "what": "obs_connection", "item": item}),
+        private_pipe,
+    )?;
+    let id = saved["saved"].as_str().unwrap_or_default().to_owned();
+    let connect = req["connect"].as_bool().unwrap_or(true);
+    let connection = if connect {
+        crate::core::connections::apply(e, "obs_connection", &id, "connect")?;
+        "connecting"
+    } else {
+        "saved"
+    };
+    let config = e.config();
+    let item = config
+        .obs
+        .connections
+        .iter()
+        .find(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()));
+    let field = |k: &str| item.and_then(|i| i.get(k)).cloned().unwrap_or_default();
+    Ok(
+        json!({"itemId": id, "name": field("name"), "host": field("host"), "port": field("port"),
+        "password": password, "connection": connection, "obs": local.json(),
+        "nextSteps": crate::core::quick::obs_next_steps(&local, password)}),
+    )
+}
+
 async fn websocket(e: Rc<Engine>, s: WsSettings) {
     let reserved = if crate::brand::IS_DEV {
         crate::take_dev_listener(s.port)
@@ -2158,6 +2246,14 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        "StreamerzDoctor"
+            if matches!(req["scope"].as_str(), None | Some("" | "all" | "obs")) && e.obs_connected(None) =>
+        {
+            if let Err(message) = crate::core::preflight::check(e, &Value::Null).await {
+                return error(&id, &message);
+            }
+            answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
+        }
         "StreamerzPreflight" => match crate::core::preflight::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),

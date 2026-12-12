@@ -34,6 +34,12 @@ fn server() -> crate::agents::Server {
 
 /// (name, description, input schema properties, required)
 const TOOLS: &[(&str, &str, &str, &[&str])] = &[
+    ("setup_overview", "Start here. One snapshot of the whole setup without secrets: version, workspace, what is installed on this computer (OBS and its WebSocket server, Pear Desktop, assistants and their setup guide, browsers), accounts and channels, servers (flags overlays with the HTTP server off), OBS and Streamlabs Desktop connections, integrations, counts of actions, commands, timers and overlays, and the doctor's totals. Works on normal installs; if Streamerz is not running it still reports what is installed.", "{}", &[]),
+    ("doctor", "Check the whole setup end to end and list what to fix, most urgent first: missing logins and scopes, disconnected services used by actions, OBS readiness, overlays with the HTTP server off, actions nothing starts or that do nothing, steps naming actions, queues, commands, timers or OBS connections that are gone, commands that do nothing or listen nowhere, duplicate aliases, timers that run nothing, outdated assistant entries. Each check has severity (blocker, warning, info, ok), state {health, text, tip}, target, uiFix and mcpFix (the tool call that fixes it). Read-only: opens no connection. Run it at the end of every setup or change. scope narrows it; selected lists services (obs, twitch, overlays...) to report even when not set up.", r#"{"scope": {"type": "string", "enum": ["all", "accounts", "obs", "overlays", "automations", "servers", "agents", "integrations"]}, "selected": {"type": "array", "items": {"type": "string"}}}"#, &[]),
+    ("create_chat_command", "Make a chat command in one call, with readable values instead of bit masks: name, aliases (like [\"!discord\", \"!dc\"]), reply (chat text; %user% is who wrote, %rawInput% the text after the command), platforms (default all), permission (everyone, subscribers, vips, moderators, broadcaster; default everyone), cooldownSecs per user (default 5), globalCooldownSecs (default 0), replyAll, group, enabled (default true), caseSensitive. Refuses an alias another enabled command uses. Returns id, name, aliases and warnings.", r#"{"name": {"type": "string"}, "aliases": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "reply": {"type": "string"}, "platforms": {"type": "array", "items": {"type": "string", "enum": ["twitch", "youtube", "kick", "tiktok"]}}, "permission": {"type": "string", "enum": ["everyone", "subscribers", "vips", "moderators", "broadcaster"]}, "cooldownSecs": {"type": "number", "minimum": 0}, "globalCooldownSecs": {"type": "number", "minimum": 0}, "replyAll": {"type": "boolean"}, "group": {"type": "string"}, "enabled": {"type": "boolean"}, "caseSensitive": {"type": "boolean"}}"#, &["name", "aliases", "reply"]),
+    ("create_simple_automation", "Make an action (when this happens, do that) in one call without type codes. trigger is one of {\"event\": \"twitch.follow|twitch.sub|twitch.resub|twitch.giftsub|twitch.cheer|twitch.raid|twitch.reward|youtube.superchat|kick.follow|kick.sub|tiktok.gift|tiktok.follow|streamlabs.donation|streamelements.tip\"}, {\"command\": \"!alias or command id\"} (a new alias makes the command), {\"timer\": \"timer id or name\"} or {\"code\": 101, \"fields\": {}}. steps, in order: {\"say\": \"text\", \"platform\": \"auto|twitch|youtube|kick|tiktok\"} (auto answers where the event came from), {\"delayMs\": 1000}, {\"playSound\": \"file\", \"volume\": 1.0}, {\"speak\": \"text\"}, {\"obsScene\": \"Scene\", \"connection\": \"name\"}, {\"obsSourceVisible\": {\"scene\", \"source\", \"visible\"}}, {\"setGlobal\": {\"name\", \"value\", \"persisted\"}}, {\"runAction\": \"name or id\"}, {\"discordWebhook\": {\"url\", \"message\"}} or {\"code\": 10, \"fields\": {}}. dryRun (default true) tests the action offline first (running chat, delay and variable steps in a sandbox) and saves nothing when the test fails. Returns actionId, commandId, dryRun and warnings.", r#"{"name": {"type": "string"}, "group": {"type": "string"}, "enabled": {"type": "boolean"}, "trigger": {"type": "object"}, "steps": {"type": "array", "items": {"type": "object"}, "minItems": 1}, "dryRun": {"type": "boolean"}}"#, &["name", "trigger", "steps"]),
+    ("patch_entity", "Change some fields of an existing item by field name, keeping everything else: what is action, command, timer, queue, user_group, obs_connection or slobs_connection; id is its id (or name); patch is {field: value} (for example {\"enabled\": false} or {\"response\": \"new text\"}). Unknown fields, a changed id, values of the wrong kind and aliases already in use are refused with the reason. A masked secret keeps the stored one. Returns the item as saved and the doctor's warnings about it.", r#"{"what": {"type": "string", "enum": ["action", "command", "timer", "queue", "user_group", "obs_connection", "slobs_connection"]}, "id": {"type": "string"}, "patch": {"type": "object"}}"#, &["what", "id", "patch"]),
+    ("configure_obs_quickstart", "Add or update the OBS Studio connection in one call. Host, port and password default to what OBS's own WebSocket settings on this computer say (the password is used, never shown), else 127.0.0.1:4455. connect (default true) connects at once. Returns the connection, where the password came from (given, obs_settings, kept or none), the connection state, what was found about OBS and next steps (such as enabling OBS's WebSocket server). Ask the user before connecting to an OBS on another computer.", r#"{"name": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "password": {"type": "string"}, "connect": {"type": "boolean"}}"#, &[]),
     ("prompts", "Read pending input, confirm, choice, wait and notice prompts. Prompts survive closing the window. Twitch device login codes appear in the window.", "{}", &[]),
     ("answer_prompt", "Answer a pending prompt once. Send a string for input, a boolean for confirm or an option ID for choice. Null cancels input or choice. Any value cancels a wait (including Twitch device login) or closes a notice.", r#"{"promptId":{"type":"integer"},"value":{}}"#, &["promptId","value"]),
     ("connection", "Connect, disconnect or refresh OBS Studio or Streamlabs Desktop. Omit itemId for all configured connections. Connect and disconnect require a configured connection. Refresh returns kind and connections with id, name, connected, failure, address, autoConnect, reconnect, retryInterval and secret (a boolean). Streamlabs Desktop also includes default.", r#"{"kind":{"type":"string","enum":["obs_connection","slobs_connection"]},"action":{"type":"string","enum":["connect","disconnect","refresh"]},"itemId":{"type":"string"}}"#, &["kind","action"]),
@@ -131,7 +137,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("guide", "Streamerz's guides: with no name, their list (README, CHAT, docs/CHAT, plugins, commands, integrations, reference/README...); with one, its text.", r#"{"name": {"type": "string"}}"#, &[]),
     ("run_scenario", "Test actions with no running app: a scenario (actions, optional config with commands or globals, steps that fire triggers, send chat or run actions, and what must come of it: chat sent, log lines, globals) runs on a fresh engine here, nothing sent anywhere. Returns what failed. Format: guide scenarios, or tests/scenarios in the repo.", r#"{"scenario": {"type": "object", "description": "{name, actions: [...], config: {...}, steps: [{fire: 101, args: {...}, ran: 1}, {chat: {platform, user, text, role}}, {run: \"name\", args: {...}}, {wait: ms}], expect: {chat: [...], log: [...], notLog: [...], globals: {...}}}"}}"#, &["scenario"]),
     ("agents", "The AI agents installed on this computer (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Cursor...): id, name, whether Streamerz's MCP server is in its config (ready, added, outdated), its config file and whether it has a terminal command.", "{}", &[]),
-    ("agent_setup", "Add Streamerz's MCP server to an installed agent's config (or remove it with on: false), as the MCP page does. Everything else in the file is kept.", r#"{"agent": {"type": "string", "description": "Its id, from agents"}, "on": {"type": "boolean", "description": "Default true"}}"#, &["agent"]),
+    ("agent_setup", "Add Streamerz's MCP server to an installed agent's config (or remove it with on: false), as the MCP page does, and its setup guide (a skill telling it how to use these tools safely) where the agent reads one. Ask the user first: it changes another program's files. Everything else in the file is kept. installGuide (default false) adds or updates the guide; removing takes out only a guide Streamerz wrote. Returns every file touched: path, op (create, update, unchanged, remove) and what (mcp or guide).", r#"{"agent": {"type": "string", "description": "Its id, from agents"}, "on": {"type": "boolean", "description": "Default true"}, "installGuide": {"type": "boolean", "description": "Default false"}}"#, &["agent"]),
     ("request", "Any Streamer.bot WebSocket request, as JSON (e.g. {\"request\": \"GetGlobals\"}).", r#"{"json": {"type": "object"}}"#, &["json"]),
 ];
 
@@ -491,16 +497,35 @@ impl Client {
                 crate::automation::describe(&s("kind"), code).map_err(Into::into)
             }
             "run_scenario" => {
-                let sc = a["scenario"].clone();
-                // Its own engine and runtime, off this one.
-                let o = std::thread::spawn(move || {
-                    crate::set_quiet(true);
-                    crate::scenario::run(&sc)
-                })
-                .join()
-                .map_err(|_| crate::error::StreamerzError::unexpected("the scenario crashed"))?;
+                let o = scenario(a["scenario"].clone())?;
                 Ok(json!({"name": o.name, "passed": o.failures.is_empty(), "failures": o.failures}))
             }
+            "setup_overview" => match self.ask(json!({"request": "StreamerzSetupOverview"})).await {
+                Err(error) if error.code == "network" => Ok(json!({
+                    "running": false, "reason": error.description,
+                    "detected": crate::core::doctor::detected(&crate::agents::Places::here(), &server()),
+                    "next": "Start Streamerz, then call setup_overview again for accounts, servers and the checkup.",
+                })),
+                other => other,
+            },
+            "doctor" => self.ask(json!({"request": "StreamerzDoctor", "scope": s("scope"), "selected": a["selected"]})).await,
+            "create_chat_command" | "patch_entity" | "configure_obs_quickstart" => {
+                let mut req = a.clone();
+                req["request"] = match name {
+                    "create_chat_command" => "StreamerzCreateCommand",
+                    "patch_entity" => {
+                        req["itemId"] = s("id").into();
+                        "StreamerzPatchEntity"
+                    }
+                    _ => "StreamerzObsQuickstart",
+                }.into();
+                let mut reply = self.ask(req).await?;
+                if let Some(item_id) = reply.as_object_mut().and_then(|o| o.remove("itemId")) {
+                    reply["id"] = item_id;
+                }
+                Ok(reply)
+            }
+            "create_simple_automation" => self.automation(a).await,
             "docs" => {
                 let code = a["code"]
                     .as_u64()
@@ -526,7 +551,8 @@ impl Client {
                     .iter()
                     .map(|f| {
                         json!({"id": f.kind.id, "name": f.kind.name, "state": format!("{:?}", f.state).to_lowercase(),
-                            "config": f.file.display().to_string(), "terminal": f.cli.is_some()})
+                            "config": f.file.display().to_string(), "terminal": f.cli.is_some(), "guide": f.guide.id(),
+                            "guidePath": f.kind.skill_path(&crate::agents::Places::here())})
                     })
                     .collect();
                 Ok(json!({ "agents": list }))
@@ -537,8 +563,10 @@ impl Client {
                     .find(|k| k.id == s("agent"))
                     .ok_or_else(|| crate::error::StreamerzError::not_found(format!("no agent {}; see agents", s("agent"))))?;
                 let on = a["on"].as_bool().unwrap_or(true);
-                crate::agents::set(kind, &crate::agents::Places::here(), &server(), on)?;
-                Ok(json!({ "ok": true }))
+                let guide = a["installGuide"].as_bool().unwrap_or(false);
+                let done = crate::agents::apply_setup(kind, &crate::agents::Places::here(), &server(), on, guide)?;
+                let restart = done.iter().any(|step| step.op != "unchanged");
+                Ok(json!({"ok": true, "changes": done, "restart": restart.then_some("Restart the assistant so it loads the change.")}))
             }
             "guide" => match s("name").trim() {
                 "" => Ok(json!({ "guides": crate::docs::guides() })),
@@ -715,6 +743,225 @@ impl Client {
     }
 }
 
+impl Client {
+    /// create_simple_automation: built by the running app, tried offline here (a dry run never reaches
+    /// a real service), then saved exactly as it was tried.
+    #[allow(clippy::result_large_err)]
+    async fn automation(&mut self, a: &Value) -> crate::error::Result<Value> {
+        let mut req = a.clone();
+        req["request"] = "StreamerzCreateAutomation".into();
+        if let Some(o) = req.as_object_mut() {
+            o.remove("dryRun");
+            o.remove("save");
+            o.remove("built");
+        }
+        if a["dryRun"] == false {
+            req["save"] = true.into();
+            return self.ask(req).await;
+        }
+        let preview = self.ask(req).await?;
+        let action = &preview["action"];
+        let dry_run = if !action.is_object() {
+            json!({"ran": false, "why": "nothing to try"})
+        } else if crate::core::quick::offline_safe(action) {
+            let o = scenario(json!({"name": "dry run", "actions": [action], "steps": [{"run": action["name"]}]}))?;
+            if !o.failures.is_empty() {
+                return Err(crate::error::StreamerzError::validation(format!(
+                    "the dry run failed, so nothing was saved: {}",
+                    o.failures.join("; ")
+                )));
+            }
+            json!({"ran": true, "passed": true})
+        } else {
+            json!({"ran": false, "why": "its steps reach real services or speakers, so it was checked without running"})
+        };
+        let mut saved = self
+            .ask(json!({"request": "StreamerzCreateAutomation", "save": true,
+                "built": {"action": preview["action"], "command": preview["command"]}}))
+            .await?;
+        saved["dryRun"] = dry_run;
+        if let Some(o) = saved.as_object_mut() {
+            o.remove("action");
+            o.remove("command");
+        }
+        Ok(saved)
+    }
+}
+
+/// Runs a scenario on its own engine and runtime, off this one.
+#[allow(clippy::result_large_err)]
+fn scenario(sc: Value) -> crate::error::Result<crate::scenario::Outcome> {
+    std::thread::spawn(move || {
+        crate::set_quiet(true);
+        crate::scenario::run(&sc)
+    })
+    .join()
+    .map_err(|_| crate::error::StreamerzError::unexpected("the scenario crashed"))
+}
+
+/// What every assistant reads first.
+const INSTRUCTIONS: &str =
+    "Start with setup_overview: it shows what is set up, connected and installed, and works on normal \
+installs (never call the dev-only status, log, fire_trigger, inject_chat or chat_out unless Streamerz runs with \
+STREAMERZ_DEV=1). Prefer the high-level tools over assembling JSON: list_templates and add_template, \
+create_chat_command, create_simple_automation (keep dryRun true), patch_entity and configure_obs_quickstart. \
+Use describe and docs before writing a type code yourself, and get before save (save replaces the whole item). \
+ALWAYS run doctor at the end of any setup or change, fix its blockers and explain its warnings. Ask before deleting \
+anything or changing another program (OBS, a browser, an assistant's config). Local tools (guide, docs, \
+docs_search, list_triggers, list_subactions, describe, describe_entity, new_action, list_templates, run_scenario, \
+preview_gift_trigger, agents, agent_setup) work without a running app. The prompts and the streamerz://cheatsheet \
+resource have step-by-step workflows.";
+
+type PromptArg = (&'static str, &'static str);
+type PromptDef = (&'static str, &'static str, &'static [PromptArg]);
+
+/// The workflows offered as MCP prompts: (name, description, arguments).
+const PROMPTS: &[PromptDef] = &[
+    (
+        "setup-streamerz",
+        "Set up Streamerz for a stream step by step: look, connect platforms, OBS and overlays, then check.",
+        &[("goal", "What the stream needs, in the user's words")],
+    ),
+    (
+        "create-command",
+        "Make a chat command safely and check it.",
+        &[("alias", "The command, such as !discord"), ("reply", "What it answers")],
+    ),
+    (
+        "create-automation",
+        "Make a \"when this happens, do that\" action from a template or the simple builder, and check it.",
+        &[("goal", "What should happen and when")],
+    ),
+    (
+        "create-overlay",
+        "Make an overlay, show it in OBS and check it.",
+        &[("goal", "What the overlay shows")],
+    ),
+    (
+        "diagnose-setup",
+        "Find out why something doesn't work and fix it in order.",
+        &[("problem", "What is not working")],
+    ),
+];
+
+/// A prompt's text, with its arguments filled in.
+fn prompt_text(name: &str, args: &Value) -> String {
+    let arg = |k: &str, default: &str| -> String {
+        args[k]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(default)
+            .to_owned()
+    };
+    match name {
+        "setup-streamerz" => format!(
+            "Help me set up Streamerz for my stream. Goal: {}.\n\
+             1. Call setup_overview and tell me in a few lines what is set up, what is missing and what was found on this computer.\n\
+             2. Ask which platforms I stream on. For each one not connected, tell me to log in on the Accounts page (logins happen in the Streamerz window, never in chat).\n\
+             3. If OBS was found, ask before calling configure_obs_quickstart. If its WebSocket server is off, tell me how to turn it on.\n\
+             4. Offer templates from list_templates (thank follows, socials timer, !discord) and add the ones I pick with add_template.\n\
+             5. For overlays, check the HTTP server is on before adding one.\n\
+             6. Call doctor. Fix every blocker with its mcpFix, explain the warnings, and call doctor again until it is clean.\n\
+             Ask before deleting anything or changing another program.",
+            arg("goal", "a working stream setup")
+        ),
+        "create-command" => format!(
+            "Make the chat command {} that answers: {}.\n\
+             1. Call setup_overview to see which platforms are connected.\n\
+             2. Call create_chat_command with name, aliases and reply (use %user% for who wrote, %rawInput% for the text after the command). Keep the default permission and cooldown unless I asked otherwise.\n\
+             3. If the alias is taken, show me which command has it and ask whether to pick another alias or change that command with patch_entity.\n\
+             4. Call doctor with scope automations and fix what it says about the new command.",
+            arg("alias", "!discord"),
+            arg("reply", "the text I give you")
+        ),
+        "create-automation" => format!(
+            "Make an action for this: {}.\n\
+             1. Call list_templates. If one fits, add it with add_template and adjust it with patch_entity.\n\
+             2. Otherwise call create_simple_automation with a readable trigger ({{\"event\": \"twitch.follow\"}}, {{\"command\": \"!alias\"}} or {{\"timer\": \"name\"}}) and readable steps ({{\"say\": \"...\"}}, {{\"delayMs\": 1000}}...). Keep dryRun true.\n\
+             3. Only use type codes from list_triggers, list_subactions and describe.\n\
+             4. Call doctor with scope automations and fix every blocker before saying it is done.",
+            arg("goal", "what I describe")
+        ),
+        "create-overlay" => format!(
+            "Make an overlay that shows: {}.\n\
+             1. Call setup_overview. If servers.http is off, ask me before turning it on (core_action overlays enable_server).\n\
+             2. Call overlay_examples and start from the closest example, or write one with overlay_save.\n\
+             3. Check it looks right with overlay_test and overlay_shot.\n\
+             4. Ask before calling overlay_add_to_obs (it changes the scene in OBS).\n\
+             5. Call doctor with scope overlays and fix what it reports.",
+            arg("goal", "what I describe")
+        ),
+        _ => format!(
+            "Something doesn't work: {}.\n\
+             1. Call doctor and read the blockers first, then the warnings.\n\
+             2. Call action_history to see recent runs and the steps that failed or were skipped, and automation_warnings for the action involved.\n\
+             3. Explain the causes in order of importance, in plain words, with the fix for each (its mcpFix or the page in the window).\n\
+             4. Ask before applying fixes that change other programs or delete anything, then call doctor again.",
+            arg("problem", "tell me what you see")
+        ),
+    }
+}
+
+/// The resources an assistant can read: (uri, name, description).
+const RESOURCES: &[(&str, &str, &str)] = &[
+    (
+        "streamerz://overview",
+        "Setup overview",
+        "The live setup_overview snapshot.",
+    ),
+    (
+        "streamerz://doctor",
+        "Checkup",
+        "The live doctor report: what to fix, most urgent first.",
+    ),
+    (
+        "streamerz://cheatsheet",
+        "Cheat sheet",
+        "The main tools, variables, step formats and common mistakes.",
+    ),
+    (
+        "streamerz://templates",
+        "Templates",
+        "The ready-made templates add_template installs.",
+    ),
+];
+
+/// A short reference small models can keep in mind.
+const CHEATSHEET: &str = "# Streamerz cheat sheet
+
+Order: setup_overview, then high-level tools, then doctor (always last; fix blockers, rerun).
+
+## Tools
+- setup_overview: what is set up, connected and installed. Use it, not the dev-only status.
+- doctor {scope?}: what to fix; each check has mcpFix, the call that fixes it.
+- list_templates / add_template {name}: ready-made actions (thank follows, socials, !discord).
+- create_chat_command {name, aliases, reply, platforms?, permission?, cooldownSecs?}
+- create_simple_automation {name, trigger, steps, dryRun: true}
+- patch_entity {what, id, patch}: change fields by name, keeps the rest.
+- configure_obs_quickstart {connect?}: OBS connection from OBS's own settings.
+- get before save: save replaces the whole item.
+
+## Triggers
+{\"event\": \"twitch.follow\"} twitch.sub twitch.cheer twitch.raid youtube.superchat kick.follow kick.sub
+tiktok.gift tiktok.follow streamlabs.donation streamelements.tip; {\"command\": \"!hi\"}; {\"timer\": \"Socials\"};
+{\"code\": 101, \"fields\": {}} (codes from list_triggers).
+
+## Steps
+{\"say\": \"Thanks %user%!\", \"platform\": \"auto\"} {\"delayMs\": 1000} {\"playSound\": \"C:/a.wav\", \"volume\": 0.8}
+{\"speak\": \"text\"} {\"obsScene\": \"Live\"} {\"obsSourceVisible\": {\"scene\": \"Live\", \"source\": \"Cam\", \"visible\": true}}
+{\"setGlobal\": {\"name\": \"count\", \"value\": \"1\"}} {\"runAction\": \"Name\"} {\"discordWebhook\": {\"url\": \"https://...\", \"message\": \"Live!\"}}
+
+## Variables
+%user% who wrote or did it; %rawInput% text after the command; %commandSource% platform; %input0% first word.
+describe and docs list each type's own variables (%bits%, %amount%, %viewers%...).
+
+## Gotchas
+- Overlays need the HTTP server on (doctor: overlays_http_off).
+- An alias belongs to one command; a taken alias is refused.
+- A platform that isn't connected skips its steps; logins happen in the Streamerz window.
+- Never print passwords or tokens. Ask before deleting or changing OBS, browsers or assistants.
+";
+
 /// Answer one JSON-RPC message; None for notifications.
 async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
     if !m.is_object()
@@ -732,16 +979,52 @@ async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
     let result = match m["method"].as_str().unwrap_or("") {
         "initialize" => json!({
             "protocolVersion": protocol_version(&m["params"]["protocolVersion"]),
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
             "serverInfo": {"name": "Streamerz", "version": crate::brand::VERSION},
-            "instructions": "Use guide MCP for setup, tool workflows and limitations. Local tools (guide, docs, \
-                docs_search, list_triggers, list_subactions, describe, describe_entity, new_action, list_templates, \
-                song_request_template, run_scenario, preview_gift_trigger, agents, agent_setup) work without a running app. Build actions with describe \
-                and new_action, then test offline with run_scenario before save. Other tools drive the instance \
-                selected by STREAMERZ_URL. Live tests (fire_trigger, inject_chat, chat_out, status, log, ui, \
-                obs_request, platform_api) require STREAMERZ_DEV=1. Dev mode captures chat; OBS, Spotify and \
-                platform_api writes still affect real applications. Read get before save: save replaces the whole item."
+            "instructions": INSTRUCTIONS,
         }),
+        "prompts/list" => {
+            json!({"prompts": PROMPTS.iter().map(|(name, about, args)| json!({"name": name, "description": about,
+            "arguments": args.iter().map(|(arg, what)| json!({"name": arg, "description": what, "required": false})).collect::<Vec<_>>()}))
+            .collect::<Vec<_>>()})
+        }
+        "prompts/get" => {
+            let p = &m["params"];
+            let name = p["name"].as_str().unwrap_or_default();
+            let Some((_, about, _)) = PROMPTS.iter().find(|prompt| prompt.0 == name) else {
+                return Some(rpc_error(id, -32602, &format!("no prompt {name}; see prompts/list")));
+            };
+            let text = prompt_text(name, &p["arguments"]);
+            json!({"description": about, "messages": [{"role": "user", "content": {"type": "text", "text": text}}]})
+        }
+        "resources/list" => {
+            json!({"resources": RESOURCES.iter().map(|(uri, name, about)| json!({"uri": uri, "name": name,
+            "description": about, "mimeType": if *uri == "streamerz://cheatsheet" { "text/markdown" } else { "application/json" }}))
+            .collect::<Vec<_>>()})
+        }
+        "resources/read" => {
+            let uri = m["params"]["uri"].as_str().unwrap_or_default();
+            let read = match uri {
+                "streamerz://cheatsheet" => Ok((CHEATSHEET.to_owned(), "text/markdown")),
+                "streamerz://templates" => c
+                    .call("list_templates", &json!({}))
+                    .await
+                    .map(|v| (v.to_string(), "application/json")),
+                "streamerz://overview" => c
+                    .call("setup_overview", &json!({}))
+                    .await
+                    .map(|v| (v.to_string(), "application/json")),
+                "streamerz://doctor" => c
+                    .call("doctor", &json!({}))
+                    .await
+                    .map(|v| (v.to_string(), "application/json")),
+                _ => return Some(rpc_error(id, -32602, &format!("no resource {uri}; see resources/list"))),
+            };
+            match read {
+                Ok((text, mime)) => json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}),
+                Err(error) => return Some(rpc_error(id, -32603, &error.format_mcp())),
+            }
+        }
         "ping" => json!({}),
         "tools/list" => tools(),
         "tools/call" => {
@@ -1538,6 +1821,9 @@ mod tests {
                 .unwrap();
                 assert_eq!(reply["id"], "init");
                 assert_eq!(reply["result"]["protocolVersion"], expected);
+                for key in ["tools", "prompts", "resources"] {
+                    assert!(reply["result"]["capabilities"][key].is_object());
+                }
             }
         });
     }

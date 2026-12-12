@@ -595,6 +595,222 @@ pub struct Found {
     /// Its command, when it has one installed.
     pub cli: Option<PathBuf>,
     pub file: PathBuf,
+    /// Whether its setup guide (the bundled skill) is there.
+    pub guide: GuideState,
+}
+
+/// The setup guide every supported agent gets: how to use Streamerz's tools without mistakes.
+pub const SKILL: &str = include_str!("../assets/skills/streamerz/SKILL.md");
+
+/// Whether an agent's setup guide is there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GuideState {
+    /// The agent has no place for one.
+    Unsupported,
+    /// It can have one; it isn't there.
+    Available,
+    /// It is there, as this Streamerz writes it.
+    Installed,
+    /// A file is there with other content (an older guide, or edited by hand).
+    Outdated,
+}
+
+impl GuideState {
+    pub fn id(self) -> &'static str {
+        match self {
+            GuideState::Unsupported => "unsupported",
+            GuideState::Available => "available",
+            GuideState::Installed => "installed",
+            GuideState::Outdated => "outdated",
+        }
+    }
+}
+
+impl Kind {
+    /// Where its setup guide goes, for the agents that read one.
+    pub fn skill_path(&self, p: &Places) -> Option<PathBuf> {
+        let skill = |dir: PathBuf| dir.join("skills").join("streamerz").join("SKILL.md");
+        Some(match self.id {
+            "claude" => skill(p.claude_dir.clone().unwrap_or_else(|| p.home.join(".claude"))),
+            "codex" => skill(p.codex_home.clone().unwrap_or_else(|| p.home.join(".codex"))),
+            "antigravity" => skill(p.home.join(".gemini").join("antigravity")),
+            "opencode" => skill(opencode_file(p).parent()?.to_owned()),
+            "gemini" => skill(p.home.join(".gemini")),
+            "cursor" => p.home.join(".cursor").join("rules").join("streamerz.mdc"),
+            _ => return None,
+        })
+    }
+
+    /// The guide's text as this agent reads it: Cursor's rules have their own header.
+    pub fn skill_text(&self) -> String {
+        if self.id != "cursor" {
+            return SKILL.to_owned();
+        }
+        let (head, body) = split_front_matter(SKILL);
+        let description = head
+            .lines()
+            .find_map(|line| line.strip_prefix("description:"))
+            .unwrap_or_default()
+            .trim();
+        format!("---\ndescription: {description}\nalwaysApply: false\n---\n{body}")
+    }
+
+    /// Whether its guide is there, by comparing the file with what would be written.
+    pub fn skill_state(&self, places: &Places) -> GuideState {
+        let Some(path) = self.skill_path(places) else {
+            return GuideState::Unsupported;
+        };
+        match std::fs::read(&path) {
+            Ok(have) if have == self.skill_text().as_bytes() => GuideState::Installed,
+            Ok(_) => GuideState::Outdated,
+            Err(_) => GuideState::Available,
+        }
+    }
+}
+
+/// A Markdown file's `---` header and what follows it.
+fn split_front_matter(text: &str) -> (&str, &str) {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return ("", text);
+    };
+    match rest.find("\n---\n") {
+        Some(end) => (&rest[..end], &rest[end + 5..]),
+        None => ("", text),
+    }
+}
+
+/// One file a setup would touch, for a consent dialog: its absolute path, what happens to it and why.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Planned {
+    pub path: PathBuf,
+    /// `create`, `update`, `unchanged` or `remove`.
+    pub op: &'static str,
+    /// `mcp` (the agent's MCP config) or `guide` (its setup guide).
+    pub what: &'static str,
+}
+
+/// What `set`ting up `kind` would do, file by file, without changing anything. `on: false` plans the
+/// removal; a guide is removed only when it is still the one Streamerz wrote.
+pub fn plan_setup(kind: &Kind, places: &Places, server: &Server, on: bool, install_guide: bool) -> Vec<Planned> {
+    let file = (kind.file)(places);
+    let config = match (on, state(kind.format, &file, server)) {
+        (true, State::Added) | (false, State::Ready) => "unchanged",
+        (true, State::Ready) if !file.is_file() => "create",
+        (true, _) => "update",
+        (false, _) => "remove",
+    };
+    let mut out = vec![Planned {
+        path: file,
+        op: config,
+        what: "mcp",
+    }];
+    if let Some(path) = kind.skill_path(places) {
+        let op = match (on, kind.skill_state(places)) {
+            (true, GuideState::Installed) => "unchanged",
+            (true, GuideState::Available) if install_guide => "create",
+            (true, GuideState::Outdated) if install_guide => "update",
+            (false, GuideState::Installed) => "remove",
+            _ => "",
+        };
+        if !op.is_empty() {
+            out.push(Planned {
+                path,
+                op,
+                what: "guide",
+            });
+        }
+    }
+    out
+}
+
+/// Writes `kind`'s setup guide (replacing an older one), the same safe way as its config.
+pub fn install_skill(kind: &Kind, places: &Places) -> Result<PathBuf, String> {
+    let path = kind
+        .skill_path(places)
+        .ok_or_else(|| format!("{} has no place for a setup guide", kind.name))?;
+    write(&path, &kind.skill_text())?;
+    Ok(path)
+}
+
+/// Removes `kind`'s setup guide when it is the one Streamerz wrote (an edited one stays), and its
+/// folder when nothing else is in it. True when a file was removed.
+pub fn remove_skill(kind: &Kind, places: &Places) -> Result<bool, String> {
+    let Some(path) = kind.skill_path(places) else {
+        return Ok(false);
+    };
+    if kind.skill_state(places) != GuideState::Installed {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if path.file_name().is_some_and(|n| n == "SKILL.md") {
+        if let Some(dir) = path.parent() {
+            // Only when empty: anything the user put there stays.
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    Ok(true)
+}
+
+/// Sets up `kind` as `plan_setup` says, then reads it back: what was done, file by file.
+pub fn apply_setup(
+    kind: &Kind,
+    places: &Places,
+    server: &Server,
+    on: bool,
+    install_guide: bool,
+) -> Result<Vec<Planned>, String> {
+    let plan = plan_setup(kind, places, server, on, install_guide);
+    let config = &plan[0];
+    // Refuse unreadable files before touching either target.
+    if matches!(kind.format, Format::Json(..)) {
+        read_json(&config.path)?;
+    }
+    let guide = plan.get(1).filter(|step| step.op != "unchanged");
+    let previous = if let Some(step) = guide {
+        let previous = match std::fs::read_to_string(&step.path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", step.path.display())),
+        };
+        if step.op == "remove" {
+            if !remove_skill(kind, places)? {
+                return Err(format!("{} changed during setup", step.path.display()));
+            }
+        } else {
+            install_skill(kind, places)?;
+        }
+        previous
+    } else {
+        None
+    };
+    if config.op != "unchanged" {
+        if let Err(error) = set(kind, places, server, on) {
+            if let Some(step) = guide {
+                let restored = match previous {
+                    Some(text) => write(&step.path, &text),
+                    None => remove_skill(kind, places).map(|_| ()),
+                };
+                if let Err(reason) = restored {
+                    return Err(format!("{error}. Could not restore {}: {reason}", step.path.display()));
+                }
+            }
+            return Err(error);
+        }
+    }
+    let expected = if on { State::Added } else { State::Ready };
+    if state(kind.format, &config.path, server) != expected {
+        return Err(format!("{}: the change did not stick", config.path.display()));
+    }
+    if let Some(step) = guide {
+        if (kind.skill_state(places) == GuideState::Installed) != on {
+            return Err(format!(
+                "{}: the guide change did not stick. Check {}",
+                step.path.display(),
+                config.path.display()
+            ));
+        }
+    }
+    Ok(plan)
 }
 
 /// The agents installed, in [`KINDS`]' order.
@@ -608,7 +824,14 @@ pub fn found(places: &Places, server: &Server) -> Vec<Found> {
                 return None;
             }
             let state = state(kind.format, &file, server);
-            Some(Found { kind, state, cli, file })
+            let guide = kind.skill_state(places);
+            Some(Found {
+                kind,
+                state,
+                cli,
+                file,
+                guide,
+            })
         })
         .collect()
 }
@@ -946,12 +1169,13 @@ pub fn workspace(server: &Server) -> Result<PathBuf, String> {
     let dir = crate::config_path().with_file_name("assistant");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let notes = format!(
-        "# Streamerz\n\nYou are helping a streamer set up Streamerz, a Streamer.bot compatible app for \
+        "# Streamerz\n\nYou are helping a streamer set up Streamerz, a stream automation app for \
          Twitch, YouTube, Kick and TikTok. Use the `{}` MCP server's tools to look at and change it: \
-         start with `guide` and `status`; find types with `list_triggers`, `list_subactions` and \
-         `docs_search`; read `describe` and `docs` before writing one; build with `new_action` and \
-         `save`. Changes apply at once, so say what you will change and ask before deleting \
-         anything. Answer in the language the user writes in.\n",
+         start with `setup_overview`; prefer `list_templates` and `add_template`, `create_chat_command`, \
+         `create_simple_automation` and `patch_entity` over writing JSON by hand; read `describe` and \
+         `docs` before using a type code. Run `doctor` at the end of every task and fix what it reports. \
+         Changes apply at once, so say what you will change and ask before deleting anything or changing \
+         another program. Answer in the language the user writes in.\n",
         server.name
     );
     for f in [
@@ -1094,6 +1318,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn setup_guides_are_optional_and_edited_guides_survive_removal() {
+        let dir = tmp("guide");
+        let p = places(&dir);
+        let server = server(None);
+        for id in ["claude", "codex", "antigravity", "opencode", "gemini", "cursor"] {
+            let k = kind(id);
+            let path = k.skill_path(&p).unwrap();
+            assert!(path.starts_with(&dir));
+            assert_eq!(k.skill_state(&p), GuideState::Available);
+            assert_eq!(plan_setup(k, &p, &server, true, false).len(), 1);
+            assert!(!path.exists());
+            let plan = plan_setup(k, &p, &server, true, true);
+            assert_eq!(plan[1].op, "create");
+            assert_eq!(apply_setup(k, &p, &server, true, true).unwrap(), plan);
+            assert_eq!(k.skill_state(&p), GuideState::Installed);
+            assert!(plan_setup(k, &p, &server, true, true)
+                .iter()
+                .all(|step| step.op == "unchanged"));
+            assert!(std::fs::read_to_string(&path).unwrap().contains("setup_overview"));
+            std::fs::write(&path, "custom").unwrap();
+            apply_setup(k, &p, &server, false, false).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom");
+            assert_eq!(k.skill_state(&p), GuideState::Outdated);
+            install_skill(k, &p).unwrap();
+            assert!(remove_skill(k, &p).unwrap());
+            assert!(!path.exists());
+        }
+        assert_eq!(kind("zed").skill_state(&p), GuideState::Unsupported);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_config_write_restores_the_guide() {
+        let dir = tmp("failed-setup");
+        let p = places(&dir);
+        let k = kind("codex");
+        std::fs::create_dir_all((k.file)(&p)).unwrap();
+        let path = install_skill(k, &p).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        assert!(apply_setup(k, &p, &server(None), true, true).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
