@@ -52,6 +52,7 @@ mod overlay_preview;
 mod overlay_shot;
 mod overlays;
 mod package;
+mod pear;
 mod platform_args;
 pub mod ports;
 pub mod remote;
@@ -296,6 +297,9 @@ pub struct Config {
     /// Spotify is opt-in and makes requests only when used.
     #[serde(default)]
     pub spotify: spotify::SpotifyConfig,
+    /// Pear Desktop is opt-in: nothing connects until the streamer presses Connect.
+    #[serde(default)]
+    pub pear: pear::PearConfig,
     /// TikTok configuration.
     #[serde(default)]
     pub tiktok: tiktok::TikTokConfig,
@@ -380,6 +384,7 @@ impl Default for Config {
             moderation_rules: Default::default(),
             workspace: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
+            pear: pear::PearConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
             donations: donations::DonationsConfig::default(),
             builtins: false,

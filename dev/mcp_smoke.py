@@ -382,7 +382,7 @@ def main():
             status = call('status')
             assert status['info']['name'] == instance, status
             for name in ['log', 'connectors', 'list_actions', 'list_action_groups', 'list_plugins',
-                         'agents', 'list_templates', 'song_request_template', 'overlays',
+                         'agents', 'list_templates', 'pear_status', 'pear_song_request_template', 'song_request_template', 'overlays',
                          'list_triggers', 'list_subactions', 'chat_out']:
                 call(name)
             call('guide', name='MCP')
@@ -447,6 +447,7 @@ def main():
             # Exercise integration failures without starting connections or changing the browser.
             for name, args in [
                 ('obs_request', {'requestType': 'GetSceneList'}),
+                ('pear_player', {'op': 'get_queue'}), ('pear_connection', {'op': 'cancel'}),
                 ('spotify_find', {'query': 'test'}),
                 ('spotify_player', {}), ('spotify_queue', {'query': 'test'}),
                 ('spotify_playback', {'command': 'pause'}),

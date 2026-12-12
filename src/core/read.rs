@@ -75,7 +75,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             "obs": public_connections("obs_connection", &config.obs.connections),
             "streamlabs": public_connections("slobs_connection", &config.slobs.connections),
         }),
-        "integrations" => json!({"spotify": {"enabled": config.spotify.enabled, "localMonitor": config.spotify.local_monitor}}),
+        "integrations" => json!({"pear":crate::pear::status(engine),"spotify": {"enabled": config.spotify.enabled, "localMonitor": config.spotify.local_monitor}}),
         "donations" => json!({"streamElements": engine.donations.borrow().streamelements.get(), "streamlabs": engine.donations.borrow().streamlabs.get()}),
         "plugins" => json!(engine.plugins_on().iter().map(|(id, manifest)| json!({"id": id, "manifest": manifest})).collect::<Vec<_>>()),
         "settings" => json!({"theme": config.theme, "locale": config.locale, "animations": config.animations, "startHidden": config.start_hidden,

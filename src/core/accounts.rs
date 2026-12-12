@@ -1847,6 +1847,8 @@ fn retry(engine: &Rc<Engine>, action: &str, key: &str) -> Result<Value, String> 
         super::connections::apply(engine, "obs_connection", id, "connect")?
     } else if let Some(id) = key.strip_prefix("slobs:") {
         super::connections::apply(engine, "slobs_connection", id, "connect")?
+    } else if key == "pear" {
+        crate::pear::connect(engine)?
     } else if matches!(key, "streamelements" | "streamlabs") {
         engine.donations_retry_one(key);
         json!({"accepted": true})

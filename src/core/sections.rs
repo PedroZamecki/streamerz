@@ -400,7 +400,50 @@ fn integrations(engine: &Rc<Engine>) -> Vec<Value> {
     vec![
         section("", "", vec![json!({"about": tr("accounts.integrations.intro")})]),
         block,
+        pear_card(engine),
     ]
+}
+
+fn pear_card(engine: &Rc<Engine>) -> Value {
+    use crate::pear::State;
+    let (health, text, action, label, icon) = match engine.pear.state() {
+        State::Off => ("off", tr("conns.off"), "pear.connect", tr("btn.connect"), "plug"),
+        State::Connected => (
+            "up",
+            tr("conns.connected"),
+            "pear.disconnect",
+            tr("btn.disconnect"),
+            "unplug",
+        ),
+        State::Waiting => ("standby", tr("pear.waiting"), "pear.cancel", tr("dialogs.cancel"), "x"),
+        State::Connecting | State::Reconnecting => (
+            "standby",
+            tr("pear.connecting"),
+            "pear.disconnect",
+            tr("btn.disconnect"),
+            "unplug",
+        ),
+        State::Attention(_) => ("down", tr("pear.failed"), "pear.connect", tr("btn.connect"), "plug"),
+    };
+    let about = match engine.pear.state() {
+        State::Attention(p) => tr(p.key()),
+        _ => tr("pear.about"),
+    };
+    let mut block = section(
+        "Pear Desktop",
+        "",
+        vec![
+            json!({"status":{"health":health,"text":text},"control":{"type":"buttons","buttons":[
+                {"id":action,"label":label,"icon":icon,"keepLabel":true},
+                {"id":"pear.configure","label":tr("btn.configure"),"icon":"sliders-horizontal","form":"integration_pear","iconOnly":true}
+            ]}}),
+            json!({"about":about}),
+        ],
+    );
+    block["brand"] = "peardesktop".into();
+    block["inline"] = true.into();
+    block["card"] = true.into();
+    block
 }
 
 fn spotify(engine: &Rc<Engine>) -> Vec<Value> {
@@ -724,6 +767,9 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
     let accepted = Ok(json!({"accepted": true}));
     match (domain, action) {
         ("obs_companion", _) => super::preflight::act(engine, action),
+        ("integrations", "pear.connect") => crate::pear::connect(engine),
+        ("integrations", "pear.cancel") => crate::pear::cancel(engine),
+        ("integrations", "pear.disconnect") => crate::pear::disconnect(engine),
         ("spotify", "open_dashboard") => {
             crate::oauth::open_browser("https://developer.spotify.com/dashboard");
             accepted

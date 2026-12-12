@@ -791,13 +791,15 @@ pub(crate) fn add_template_with(
     update: crate::package::Options,
     preview: bool,
 ) -> Result<Value, String> {
-    if template.name == "Song requests (Spotify)" && preview {
-        let plan = crate::templates::songs::preview(&engine.config(), update)?;
+    let mut made = (template.make)();
+    if let Some(spec) = template.song_spec().filter(|_| preview) {
+        let plan = crate::templates::songs::decide(&engine.config(), &made, update, spec)?.plan;
         return Ok(json!({"accepted": false, "plan": plan.to_value(), "notes": plan.lines()}));
     }
-    let mut made = (template.make)();
-    let updating_songs =
-        template.name == "Song requests (Spotify)" && crate::templates::songs::installed(&engine.config()).is_some();
+    let updating_songs = template
+        .song_spec()
+        .and_then(|spec| crate::templates::songs::installed_of(&engine.config(), spec))
+        .is_some();
     if !updating_songs {
         if let Some(options) = options {
             let enabled = options.get("enable").and_then(Value::as_bool) == Some(true);
@@ -874,9 +876,9 @@ pub(crate) fn add_template_with(
             }
         }
     }
-    if template.name == "Song requests (Spotify)" {
+    if let Some(spec) = template.song_spec() {
         let mut result = Err(String::new());
-        engine.change(|config| result = crate::templates::songs::install_with(config, made, update));
+        engine.change(|config| result = crate::templates::songs::install_with_of(config, made, update, spec));
         let (first, plan) = result?;
         return Ok(
             json!({"accepted": true, "saved": format!("a:{first}"), "plan": plan.to_value(), "notes": plan.lines()}),
@@ -1418,8 +1420,8 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 }
                 .into();
             }
-            if template.name == "Song requests (Spotify)" {
-                if let Some((group, version)) = crate::templates::songs::installed(&config) {
+            if let Some(spec) = template.song_spec() {
+                if let Some((group, version)) = crate::templates::songs::installed_of(&config, spec) {
                     let mut form = simple(
                         &parts,
                         template.title().into(),
@@ -1434,7 +1436,9 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                         &[("group", &group), ("version", &version)],
                     )];
                     // What the update does to each action, before anything changes.
-                    match crate::templates::songs::preview(&config, crate::package::Options::default()) {
+                    match crate::templates::songs::decide(&config, &made, crate::package::Options::default(), spec)
+                        .map(|d| d.plan)
+                    {
                         Ok(plan) => notes.extend(plan.lines()),
                         Err(blocked) => notes = vec![blocked],
                     }

@@ -641,7 +641,7 @@ pub struct Template {
     pub picture: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
-    /// What has to be set up for it to work: twitch, youtube, kick, tiktok, obs, spotify.
+    /// What has to be set up for it to work: twitch, youtube, kick, tiktok, obs, spotify, pear.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
     /// What Test on the Overlays page sends its pages besides the usual made-up chat, events and
@@ -656,6 +656,18 @@ pub struct Template {
     /// longer matches was changed here, and an update keeps it. Never shared in a package.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub installed: std::collections::BTreeMap<String, String>,
+    /// Shown as its settings, with its actions out of the way (they are still there to open).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub hide_actions: bool,
+    /// The creator protects its actions. Only a verified origin can set it (see `validate`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub locked: bool,
+    /// `lucide:<name>`, `brand:<asset id>` or `file:<one of its files>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// Unknown categories are kept as supplied.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
 }
 
 /// A live control of an overlay: `{"name": "show", "label": "Show", "kind": "toggle", "default": true}`.
@@ -791,7 +803,7 @@ pub fn control_values(c: &Config, group: &str) -> Value {
     )
 }
 
-pub const REQUIRES: &[&str] = &["twitch", "youtube", "kick", "tiktok", "obs", "spotify"];
+pub const REQUIRES: &[&str] = &["twitch", "youtube", "kick", "tiktok", "obs", "spotify", "pear"];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

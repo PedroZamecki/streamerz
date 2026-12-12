@@ -121,6 +121,16 @@ fn list(engine: &Rc<Engine>) -> Vec<Connection> {
             });
         }
     }
+    if config.pear.set_up() {
+        out.push(Connection {
+            name: "Pear Desktop".into(),
+            brand: "peardesktop",
+            up: engine.pear.connected(),
+            standby: false,
+            page: "Integrations",
+            key: "pear".into(),
+        });
+    }
     let named =
         |item: &crate::model::Obj, key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
     for item in &config.obs.connections {

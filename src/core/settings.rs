@@ -51,6 +51,12 @@ pub fn shared_secret_keys(kind: &str) -> &'static [&'static str] {
 pub const KINDS: &[&str] = &["server_websocket", "server_http", "server_udp", "server_stream_deck"];
 pub fn fields(kind: &str) -> Option<&'static [F]> {
     match kind {
+        "integration_pear" => Some(&[
+            ("host", "pear.host", Text),
+            ("port", "field.port", Int),
+            ("https", "pear.https", Bool),
+            ("autoConnect", "pear.auto", Bool),
+        ]),
         "mcp_connection" => Some(crate::core::pages::MCP_FIELDS),
         "donations_streamelements" => Some(STREAMELEMENTS),
         "donations_streamlabs" => Some(STREAMLABS),
@@ -67,6 +73,7 @@ pub fn title(kind: &str) -> &'static str {
         "server_http" => "lists.servers.http_server",
         "server_udp" => "lists.servers.udp_server",
         "server_stream_deck" => "lists.servers.stream_deck_server",
+        "integration_pear" => return "Pear Desktop",
         "mcp_connection" => "agents.cfg.title",
         "donations_streamelements" => return "StreamElements",
         "donations_streamlabs" => return "Streamlabs",
@@ -76,6 +83,11 @@ pub fn title(kind: &str) -> &'static str {
 }
 pub fn read(config: &Config, kind: &str) -> Option<Value> {
     let value = match kind {
+        "integration_pear" => {
+            return Some(
+                json!({"host":config.pear.host,"port":config.pear.port,"https":config.pear.https,"autoConnect":config.pear.auto_connect}),
+            )
+        }
         "server_websocket" => serde_json::to_value(&config.websockets),
         "server_http" => serde_json::to_value(&config.http),
         "server_udp" => serde_json::to_value(&config.udp),
@@ -101,6 +113,15 @@ pub fn save(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -> Result<
     let port = item.get("port").and_then(Value::as_u64).unwrap_or(0);
     if !(1..=65535).contains(&port) {
         return Err(tr("lists.servers.port_range_warning").into());
+    }
+    if kind == "integration_pear" {
+        return crate::pear::save_settings(
+            engine,
+            item.get("host").and_then(Value::as_str).unwrap_or_default(),
+            port,
+            item.get("https").and_then(Value::as_bool).unwrap_or_default(),
+            item.get("autoConnect").and_then(Value::as_bool).unwrap_or_default(),
+        );
     }
     // Decode before publishing the config, so an invalid draft never notifies or restarts a server.
     let value = Value::Object(item);

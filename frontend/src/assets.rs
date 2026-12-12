@@ -151,6 +151,10 @@ const BUNDLED: &[(&str, &[u8])] = &[
     ("brands/operagx.svg", include_bytes!("../../assets/icons/operagx.svg")),
     ("brands/pallygg.svg", include_bytes!("../../assets/icons/pallygg.svg")),
     ("brands/patreon.svg", include_bytes!("../../assets/icons/patreon.svg")),
+    (
+        "brands/peardesktop.svg",
+        include_bytes!("../../assets/icons/peardesktop.svg"),
+    ),
     ("brands/polypop.png", include_bytes!("../../assets/icons/polypop.png")),
     ("brands/pulsoid.png", include_bytes!("../../assets/icons/pulsoid.png")),
     ("brands/qwen.svg", include_bytes!("../../assets/icons/qwen.svg")),

@@ -2012,6 +2012,7 @@ pub(crate) fn connectors(e: &Rc<Engine>) -> Value {
         .collect();
     json!({
         "obs": {"started": e.obs().is_some(), "connections": obs},
+        "pear": {"enabled":c.pear.enabled,"connected":e.pear.connected(),"approved":c.pear.approved()},
         "spotify": {
             "enabled": spotify.enabled, "signedIn": spotify.signed_in, "apiReady": spotify.api_ready,
             "expired": spotify.expired, "localMonitor": spotify.local_monitor,
@@ -2126,6 +2127,60 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
     Ok(json!({"responseData": response}))
 }
 
+pub(crate) async fn pear_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    use crate::pear;
+    let op = req["op"].as_str().unwrap_or_default();
+    match op {
+        "status" => Ok(pear::status(e)),
+        "connect" => pear::connect(e),
+        "cancel" => pear::cancel(e),
+        "disconnect" => pear::disconnect(e),
+        "player" => {
+            let client = pear::client(e)?;
+            let result: Result<Value, pear::Error> = async {
+                Ok(json!({"song":client.song().await?, "queue":client.queue().await?,
+                    "next":client.next_song().await?, "shuffle":client.shuffle_state().await?,
+                    "repeat":client.repeat_mode().await?, "requests":e.pear_requests()}))
+            }
+            .await;
+            result.map_err(|err| pear::failed(e, err))
+        }
+        _ => {
+            let code = match op {
+                "play" => 99911,
+                "pause" => 99912,
+                "toggle" => 99913,
+                "next" => 99914,
+                "previous" => 99915,
+                "seek" => 99916,
+                "volume" => 99917,
+                "change_volume" => 99918,
+                "mute" => 99919,
+                "add_to_queue" => 99920,
+                "remove_from_queue" => 99921,
+                "clear_queue" => 99922,
+                "song" => 99923,
+                "get_queue" => 99924,
+                "search" => 99925,
+                "like" => 99926,
+                "dislike" => 99927,
+                "shuffle" => 99928,
+                "repeat" => 99929,
+                _ => return Err("Unknown Pear Desktop operation".into()),
+            };
+            let mut fields = crate::model::Obj::new();
+            fields.insert("value".into(), req["value"].as_str().unwrap_or_default().into());
+            fields.insert("extra".into(), req["insert"].as_str().unwrap_or_default().into());
+            let args = e.execute_one(code, fields).await.0;
+            if args["pearOk"] == "true" {
+                Ok(Value::Object(args))
+            } else {
+                Err(crate::vars::text(&args["pearError"]))
+            }
+        }
+    }
+}
+
 pub(crate) async fn spotify_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let music = e.music();
     match req["request"].as_str().unwrap_or("") {
@@ -2202,6 +2257,10 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
         "StreamerzTikTokBridge" if req["action"] == "login" => match e.tiktok_bridge.login().await {
             Ok(()) => ok(&id, crate::tiktok_bridge::status(e)),
             Err(err) => error(&id, &err),
+        },
+        "StreamerzPear" => match pear_request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
         },
         "StreamerzSpotifyLocal"
         | "StreamerzSpotifyCurrent"
