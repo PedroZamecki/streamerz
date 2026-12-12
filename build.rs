@@ -2,6 +2,12 @@ use std::fmt::Write;
 
 // Puts assets/brand/streamerz.ico into the Windows exe (Explorer, taskbar); no-op on other targets.
 // And lists the languages: every assets/locales/<code>.json is built in, so a new language is just a file.
+/// The checkout being built, as Cargo says when the script runs. Not `env!`: that is the folder the
+/// script was compiled in, and checkouts sharing one target folder would read each other's files.
+fn root() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"))
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=STREAMERZ_VOICE_SHA256");
     println!("cargo:rerun-if-env-changed=STREAMERZ_VOICE_SIZE");
@@ -9,7 +15,7 @@ fn main() {
     windows_resources();
 
     println!("cargo:rerun-if-changed=assets/locales");
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/locales");
+    let dir = root().join("assets/locales");
     let mut codes: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
@@ -85,7 +91,7 @@ fn windows_resources() {
     };
     let numeric = format!("{major},{minor},{patch},0");
     let shown = format!("{major}.{minor}.{patch}.0");
-    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let icon = root()
         .join("assets/brand/streamerz.ico")
         .to_string_lossy()
         .replace('\\', "/");
@@ -129,7 +135,7 @@ END
 
 // The reference and the public guides built in for the MCP server (src/docs.rs).
 fn docs() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = &root();
     let guides = [
         ("README.md", "README.md"),
         ("CHAT.md", "CHAT.md"),
