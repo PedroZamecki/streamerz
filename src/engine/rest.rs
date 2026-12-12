@@ -490,7 +490,13 @@ impl Engine {
                 let mut emotes = if platform == "kick" {
                     crate::kick::kick_emotes(text)
                 } else if platform == "tiktok" {
-                    crate::tiktok::tiktok_emotes(with.unwrap_or(extra))
+                    let mut found = crate::tiktok::tiktok_emotes(with.unwrap_or(extra));
+                    for smiley in crate::tiktok::tiktok_smileys(text) {
+                        if !found.contains(&smiley) {
+                            found.push(smiley);
+                        }
+                    }
+                    found
                 } else {
                     Vec::new()
                 };

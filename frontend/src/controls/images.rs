@@ -53,9 +53,9 @@ impl Pictures {
         self.files.insert(url, path);
     }
 
-    /// Queue an HTTP(S) picture URL if it is neither cached nor already queued.
+    /// Queue a picture URL the core can give a file for if it is neither cached nor already queued.
     pub fn want(&mut self, url: &str) {
-        if !url.starts_with("http") || self.files.contains_key(url) || self.pending.contains(url) {
+        if !askable(url) || self.files.contains_key(url) || self.pending.contains(url) {
             return;
         }
         while self.unasked.len() + self.asked.len() >= self.max_pending {
@@ -124,7 +124,7 @@ impl Pictures {
         true
     }
 
-    /// Build an `"images"` request for any missing HTTP(S) URLs in a computed set, respecting
+    /// Build an `"images"` request for any missing picture URLs in a computed set, respecting
     /// `asking` and `batch`.
     pub fn request_for<'a>(&self, urls: impl IntoIterator<Item = &'a str>) -> Option<Value> {
         if self.asking {
@@ -133,7 +133,7 @@ impl Pictures {
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
         for url in urls {
-            if url.starts_with("http") && !self.files.contains_key(url) && seen.insert(url) {
+            if askable(url) && !self.files.contains_key(url) && seen.insert(url) {
                 missing.push(url.to_owned());
                 if missing.len() >= self.batch {
                     break;
@@ -192,9 +192,15 @@ impl Pictures {
     }
 }
 
+/// A picture the core has a file for: one on the web, or one the program has on the overlay server's
+/// built-in folder (TikTok's smileys).
+fn askable(url: &str) -> bool {
+    url.starts_with("http") || url.starts_with("/overlays/-/")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Pictures;
+    use super::{askable, Pictures};
     use serde_json::json;
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -204,6 +210,7 @@ mod tests {
         let mut pictures = Pictures::new("chat:emoteimages", 2, 10, 10);
         pictures.want("");
         pictures.want("coins");
+        assert!(askable("/overlays/-/emotes/tiktok/laughcry.png"));
         pictures.want_all(["https://a/1", "https://a/2", "https://a/3", "https://a/1"]);
 
         // First batch takes 1 and 2; if neither resolves (e.g. 404), next batch still reaches 3.

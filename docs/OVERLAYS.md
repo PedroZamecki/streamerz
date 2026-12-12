@@ -344,6 +344,7 @@ A page may use the pictures Streamerz is drawn with, at `/overlays/-/...`:
 | --- | --- |
 | `brands/<name>.svg` | a platform's or an app's logo: `twitch`, `youtube`, `kick`, `tiktok`, `spotify`... |
 | `badges/<platform>-<role>.svg` | a chat badge the platform gives no picture for |
+| `emotes/tiktok/<name>.png` | a TikTok chat smiley (`[laughcry]`, `[heart]`...), which TikTok sends as a word |
 | `icons/<name>.svg` | a [Lucide](https://lucide.dev) icon in white; `icons/<rrggbb>/<name>.svg` in that color |
 | `cover` | the cover of the song, where the player hands it over as a picture (Windows) |
 | `guide` | this guide, as a page |

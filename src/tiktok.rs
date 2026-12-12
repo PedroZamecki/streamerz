@@ -1089,7 +1089,56 @@ pub fn tiktok_badges_and_color(channel: &str, d: &Value) -> (Vec<(String, String
     (badges, color.to_string())
 }
 
-pub(crate) fn tiktok_emotes(d: &Value) -> Vec<(String, String)> {
+/// TikTok's chat smileys: a viewer's `[laughcry]` comes as that text, and TikTok's own app draws the
+/// picture it keeps for the word. Streamerz has the same pictures (`assets/emotes/tiktok`).
+pub(crate) const SMILEYS: [&str; 24] = [
+    "congrat",
+    "heart",
+    "hi",
+    "jolliekissingface",
+    "jolliesatisfied",
+    "jolliespeechless",
+    "jolliewow",
+    "laugh",
+    "laughcry",
+    "rockycool",
+    "rockyloveit",
+    "rockyproud",
+    "rockyserious",
+    "rosieawkward",
+    "rosiecute",
+    "rosiedislike",
+    "rosiekisskiss",
+    "sageclever",
+    "sagefulfilled",
+    "sagemoney",
+    "sagethink",
+    "thanks",
+    "thumb",
+    "wow",
+];
+
+/// Where a smiley's picture is: on the overlay server's built-in folder, so an overlay page draws it
+/// as it is and the core's picture cache reads it from the program.
+pub(crate) fn smiley_url(name: &str) -> String {
+    format!("/overlays/-/emotes/tiktok/{name}.png")
+}
+
+/// The smileys in `text`, as (`[name]`, picture) pairs, each once.
+pub(crate) fn tiktok_smileys(text: &str) -> Vec<(String, String)> {
+    if !text.contains('[') {
+        return Vec::new();
+    }
+    SMILEYS
+        .iter()
+        .map(|name| (format!("[{name}]"), *name))
+        .filter(|(token, _)| text.contains(token.as_str()))
+        .map(|(token, name)| (token, smiley_url(name)))
+        .collect()
+}
+
+/// The stickers of a comment (the subscriber emotes TikTok sends with a picture address).
+fn tiktok_stickers(d: &Value) -> Vec<(String, String)> {
     d["emotes"]
         .as_array()
         .into_iter()
@@ -1100,6 +1149,13 @@ pub(crate) fn tiktok_emotes(d: &Value) -> Vec<(String, String)> {
             (!tok.is_empty() && url.starts_with("https://")).then(|| (tok.to_string(), url.to_string()))
         })
         .collect()
+}
+
+/// Every picture of a comment: its stickers, then the smileys typed in it.
+pub(crate) fn tiktok_emotes(d: &Value) -> Vec<(String, String)> {
+    let mut emotes = tiktok_stickers(d);
+    emotes.extend(tiktok_smileys(d["comment"].as_str().unwrap_or_default()));
+    emotes
 }
 
 fn tiktok_chat_line(channel: &str, d: &Value) -> Option<Line> {
@@ -1352,7 +1408,7 @@ fn presentation_event(engine: &Rc<Engine>, channel: &str, event: &str, d: &Value
                 Some(1) if !msg_id.is_empty() && chat["comment"].as_str().is_some_and(|s| !s.is_empty()) => {
                     STREAM.with_borrow_mut(|s| s.pin_id = pin_msg_id.into());
                     let mut text = chat["comment"].as_str().unwrap_or_default().to_string();
-                    for (token, _) in tiktok_emotes(chat) {
+                    for (token, _) in tiktok_stickers(chat) {
                         text = text.replace(&token, crate::i18n::tr("tip.tiktok_emote"));
                     }
                     engine.chat_pinned(crate::engine::chatlog::Pin {
@@ -1780,5 +1836,32 @@ pub mod tests {
         assert_eq!(line.ts, i64::MAX);
         assert!(!line.broadcaster);
         assert_eq!(clean_tiktok_channel("HTTPS://M.TIKTOK.COM/@Creator/live"), "Creator");
+    }
+
+    #[test]
+    fn smileys_typed_as_words_show_as_their_pictures() {
+        let line = tiktok_chat_line(
+            "",
+            &json!({"nickname": "Aline", "comment": "[laughcry][laughcry] ok [heart] [notone] [laugh"}),
+        )
+        .unwrap();
+        assert_eq!(line.text, "[laughcry] [laughcry] ok [heart] [notone] [laugh");
+        assert_eq!(
+            line.emotes,
+            vec![
+                ("[heart]".to_string(), "/overlays/-/emotes/tiktok/heart.png".to_string()),
+                (
+                    "[laughcry]".to_string(),
+                    "/overlays/-/emotes/tiktok/laughcry.png".to_string()
+                ),
+            ]
+        );
+        // A pin keeps the smiley's word: only stickers become "TikTok emote".
+        assert!(tiktok_stickers(&json!({"comment": "[heart]"})).is_empty());
+        for name in SMILEYS {
+            let file =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("assets/emotes/tiktok/{name}.png"));
+            assert!(file.is_file(), "{name}");
+        }
     }
 }

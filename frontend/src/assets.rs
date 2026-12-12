@@ -199,7 +199,103 @@ const BUNDLED: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/icons/librewolf.svg"),
     ),
     ("brands/waterfox.svg", include_bytes!("../../assets/icons/waterfox.svg")),
-    ("brands/browser.svg", include_bytes!("../../assets/icons/browser.svg")),
+    ("brands/browser.svg", include_bytes!("../../assets/icons/browser.svg")), // TikTok's chat smileys ([laughcry], [heart]...): TikTok sends only the word, its app has the picture.
+    (
+        "emotes/tiktok/congrat.png",
+        include_bytes!("../../assets/emotes/tiktok/congrat.png"),
+    ),
+    (
+        "emotes/tiktok/heart.png",
+        include_bytes!("../../assets/emotes/tiktok/heart.png"),
+    ),
+    (
+        "emotes/tiktok/hi.png",
+        include_bytes!("../../assets/emotes/tiktok/hi.png"),
+    ),
+    (
+        "emotes/tiktok/jolliekissingface.png",
+        include_bytes!("../../assets/emotes/tiktok/jolliekissingface.png"),
+    ),
+    (
+        "emotes/tiktok/jolliesatisfied.png",
+        include_bytes!("../../assets/emotes/tiktok/jolliesatisfied.png"),
+    ),
+    (
+        "emotes/tiktok/jolliespeechless.png",
+        include_bytes!("../../assets/emotes/tiktok/jolliespeechless.png"),
+    ),
+    (
+        "emotes/tiktok/jolliewow.png",
+        include_bytes!("../../assets/emotes/tiktok/jolliewow.png"),
+    ),
+    (
+        "emotes/tiktok/laugh.png",
+        include_bytes!("../../assets/emotes/tiktok/laugh.png"),
+    ),
+    (
+        "emotes/tiktok/laughcry.png",
+        include_bytes!("../../assets/emotes/tiktok/laughcry.png"),
+    ),
+    (
+        "emotes/tiktok/rockycool.png",
+        include_bytes!("../../assets/emotes/tiktok/rockycool.png"),
+    ),
+    (
+        "emotes/tiktok/rockyloveit.png",
+        include_bytes!("../../assets/emotes/tiktok/rockyloveit.png"),
+    ),
+    (
+        "emotes/tiktok/rockyproud.png",
+        include_bytes!("../../assets/emotes/tiktok/rockyproud.png"),
+    ),
+    (
+        "emotes/tiktok/rockyserious.png",
+        include_bytes!("../../assets/emotes/tiktok/rockyserious.png"),
+    ),
+    (
+        "emotes/tiktok/rosieawkward.png",
+        include_bytes!("../../assets/emotes/tiktok/rosieawkward.png"),
+    ),
+    (
+        "emotes/tiktok/rosiecute.png",
+        include_bytes!("../../assets/emotes/tiktok/rosiecute.png"),
+    ),
+    (
+        "emotes/tiktok/rosiedislike.png",
+        include_bytes!("../../assets/emotes/tiktok/rosiedislike.png"),
+    ),
+    (
+        "emotes/tiktok/rosiekisskiss.png",
+        include_bytes!("../../assets/emotes/tiktok/rosiekisskiss.png"),
+    ),
+    (
+        "emotes/tiktok/sageclever.png",
+        include_bytes!("../../assets/emotes/tiktok/sageclever.png"),
+    ),
+    (
+        "emotes/tiktok/sagefulfilled.png",
+        include_bytes!("../../assets/emotes/tiktok/sagefulfilled.png"),
+    ),
+    (
+        "emotes/tiktok/sagemoney.png",
+        include_bytes!("../../assets/emotes/tiktok/sagemoney.png"),
+    ),
+    (
+        "emotes/tiktok/sagethink.png",
+        include_bytes!("../../assets/emotes/tiktok/sagethink.png"),
+    ),
+    (
+        "emotes/tiktok/thanks.png",
+        include_bytes!("../../assets/emotes/tiktok/thanks.png"),
+    ),
+    (
+        "emotes/tiktok/thumb.png",
+        include_bytes!("../../assets/emotes/tiktok/thumb.png"),
+    ),
+    (
+        "emotes/tiktok/wow.png",
+        include_bytes!("../../assets/emotes/tiktok/wow.png"),
+    ),
 ];
 
 pub struct Assets;
@@ -322,6 +418,11 @@ mod tests {
             .unwrap()
             .iter()
             .any(|name| name == "badges/kick-vip.svg"));
+        assert!(Assets
+            .list("emotes/tiktok/")
+            .unwrap()
+            .iter()
+            .any(|name| name == "emotes/tiktok/laughcry.png"));
     }
 
     #[test]

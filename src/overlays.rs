@@ -1036,6 +1036,22 @@ pub fn pictures(from: Pictures) {
     let _ = PICTURES.set(from);
 }
 
+/// A picture the program has, by its address on the overlay server (`/overlays/-/emotes/...`).
+pub fn bundled_picture(url: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+    let path = url
+        .strip_prefix("/overlays/")?
+        .strip_prefix(BUILT_IN)?
+        .strip_prefix('/')?;
+    if path.contains("..")
+        || !["brands/", "badges/", "emotes/"]
+            .iter()
+            .any(|folder| path.starts_with(folder))
+    {
+        return None;
+    }
+    PICTURES.get()?(path)
+}
+
 /// The folder of what every page can use, in place of a group's name: `/overlays/-/...`.
 pub const BUILT_IN: &str = "-";
 
@@ -1046,6 +1062,7 @@ pub const BUILT_IN: &str = "-";
 /// |---|---|
 /// | `brands/<name>.svg` | a platform's or an app's logo (twitch, youtube, kick, tiktok, spotify...) |
 /// | `badges/<platform>-<role>.svg` | a chat badge the platform has no picture address for |
+/// | `emotes/tiktok/<name>.png` | a TikTok chat smiley (`[laughcry]`), which TikTok sends as a word |
 /// | `icons/<name>.svg` | a Lucide icon in white, `icons/<rrggbb>/<name>.svg` in that colour |
 /// | `cover` | the cover of the song playing (the `song` topic gives its address) |
 /// | `guide` | the guide to making overlays, as a page |
@@ -1079,7 +1096,7 @@ fn built_in(name: &str) -> Option<Served> {
         Some((hex, icon)) if groups::is_color(&format!("#{hex}")) => (format!("icons/{icon}"), hex),
         _ => (name.to_string(), "ffffff"),
     };
-    if !["icons/", "brands/", "badges/"]
+    if !["icons/", "brands/", "badges/", "emotes/"]
         .iter()
         .any(|folder| path.starts_with(folder))
     {
@@ -1923,13 +1940,22 @@ mod tests {
         pictures(|path| match path {
             "icons/heart.svg" => Some(std::borrow::Cow::Borrowed(b"<svg stroke=\"black\"/>")),
             "brands/twitch.svg" => Some(std::borrow::Cow::Borrowed(b"<svg/>")),
+            "emotes/tiktok/laughcry.png" => Some(std::borrow::Cow::Borrowed(b"\x89PNG")),
             _ => None,
         });
         let c = Config::default();
         let get = |path: &str| {
             let (status, kind, body) = file(&c, path).read();
-            (status, kind, String::from_utf8(body).unwrap())
+            (status, kind, String::from_utf8_lossy(&body).into_owned())
         };
+        // A TikTok smiley, for an overlay page and for the window's picture cache alike.
+        assert_eq!(get("/overlays/-/emotes/tiktok/laughcry.png").1, "image/png");
+        assert_eq!(
+            bundled_picture(&crate::tiktok::smiley_url("laughcry")).as_deref(),
+            Some(&b"\x89PNG"[..])
+        );
+        assert!(bundled_picture("/overlays/-/emotes/../icons/heart.svg").is_none());
+        assert!(bundled_picture("/overlays/group/emotes/tiktok/laughcry.png").is_none());
         // An icon is white unless the address names a colour.
         let (status, kind, body) = get("/overlays/-/icons/heart.svg");
         assert_eq!((status, kind), (200, "image/svg+xml"));
