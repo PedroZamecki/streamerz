@@ -299,6 +299,27 @@ fn key_spec(key: &str, buttons: &[Value], node: &Node) -> Option<Value> {
         .cloned()
 }
 
+/// Whether header buttons fit beside `title`, need secondary buttons folded to icons, or fold all buttons.
+fn header_fold(title: &str, specs: &[Value], viewport: f32) -> (bool, bool) {
+    let sidebar = if crate::app::sidebar_small(viewport) {
+        crate::theme::SIDEBAR_FOLDED_WIDTH
+    } else {
+        crate::theme::SIDEBAR_WIDTH
+    };
+    let room = (viewport - sidebar - 2. * crate::theme::PAGE_PAD_X - super::page::title_room(title) - SPACE_SM).max(0.);
+    let width_of = |spec: &Value| super::page::label_width(spec["label"].as_str().unwrap_or_default());
+    let gaps = SPACE_SM * specs.len().saturating_sub(1) as f32;
+    let full_w: f32 = specs.iter().map(width_of).sum::<f32>() + gaps;
+    let fold_secondary = full_w > room;
+    let compact_w: f32 = specs
+        .iter()
+        .map(|spec| if spec["id"] == "add" { width_of(spec) } else { 34. })
+        .sum::<f32>()
+        + gaps;
+    let fold_all = fold_secondary && compact_w > room;
+    (fold_secondary, fold_all)
+}
+
 impl TreePane {
     pub fn new(
         id: impl Into<SharedString>,
@@ -352,7 +373,10 @@ impl TreePane {
             }));
         }
         let header_view = Slot::new(
-            |pane, _, cx| pane.header_buttons(cx).unwrap_or_else(|| div().into_any_element()),
+            |pane, window, cx| {
+                pane.header_buttons(window, cx)
+                    .unwrap_or_else(|| div().into_any_element())
+            },
             cx,
         );
         let mut pane = Self {
@@ -616,8 +640,8 @@ impl TreePane {
     }
 
     /// The buttons the model marks `"header": true`, in a row for the page's header (none unless the options
-    /// hand them over).
-    fn header_buttons(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// hand them over). Secondary buttons fold to icons with tooltips on narrow windows so the title stays whole.
+    fn header_buttons(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.options.in_header {
             return None;
         }
@@ -631,28 +655,28 @@ impl TreePane {
         if specs.is_empty() {
             return None;
         }
+        let title = self.model["title"].as_str().unwrap_or_default();
+        let (fold_secondary, fold_all) = header_fold(title, &specs, f32::from(window.viewport_size().width));
         let mut row = div().flex().items_center().gap(px(SPACE_SM)).flex_shrink_0();
         for spec in specs {
             let label = spec["label"].as_str().unwrap_or_default().to_owned();
             let id = spec["id"].as_str().unwrap_or_default().to_owned();
-            row = row.child(
-                Button::new(SharedString::from(format!("{}-header-{id}", self.id)))
-                    .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .flex_shrink_0()
-                    .icon(Icon::empty().path(format!("icons/{}.svg", spec["icon"].as_str().unwrap_or("circle"))))
-                    .label(label.clone())
-                    .accessibility_label(match self.model["title"].as_str() {
-                        Some(title) if !title.is_empty() => format!("{title}: {label}"),
-                        _ => label.clone(),
-                    })
-                    .tooltip(spec["tooltip"].as_str().map_or(label, str::to_owned))
-                    .disabled(self.options.idle || !enabled(&spec, None))
-                    .on_click(cx.listener(move |pane, _, _, cx| {
-                        let node = pane.selected.clone();
-                        pane.press(spec.clone(), node, cx)
-                    })),
-            );
+            let words = !fold_all && (!fold_secondary || id == "add");
+            let tip = spec["tooltip"].as_str().map(str::to_owned);
+            let a11y = match self.model["title"].as_str() {
+                Some(title) if !title.is_empty() => format!("{title}: {label}"),
+                _ => label.clone(),
+            };
+            let button = Button::new(SharedString::from(format!("{}-header-{id}", self.id)))
+                .small()
+                .h(px(CONTROL_HEIGHT))
+                .icon(Icon::empty().path(format!("icons/{}.svg", spec["icon"].as_str().unwrap_or("circle"))))
+                .disabled(self.options.idle || !enabled(&spec, None))
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    let node = pane.selected.clone();
+                    pane.press(spec.clone(), node, cx)
+                }));
+            row = row.child(super::page::foldable(button, label, tip, words).accessibility_label(a11y));
         }
         Some(row.into_any_element())
     }
@@ -1230,6 +1254,19 @@ pub(crate) mod tests {
             key_spec("f2", &with_rename, &node("action")).map(|spec| spec["id"].clone()),
             Some(json!("rename"))
         );
+    }
+
+    #[test]
+    fn header_buttons_fold_secondary_actions_before_squeezing_the_title() {
+        let specs = vec![
+            json!({"id": "add", "label": "Add"}),
+            json!({"id": "import", "label": "Import"}),
+            json!({"id": "templates", "label": "Templates"}),
+            json!({"id": "templates_hide", "label": "Hide template actions"}),
+        ];
+        assert_eq!(super::header_fold("Actions", &specs, 1280.), (false, false));
+        assert_eq!(super::header_fold("Actions", &specs, 620.), (true, false));
+        assert_eq!(super::header_fold("Actions", &specs, 320.), (true, true));
     }
 
     #[cfg(feature = "test-support")]

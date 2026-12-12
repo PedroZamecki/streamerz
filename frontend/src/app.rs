@@ -1286,7 +1286,7 @@ impl Render for Frontend {
                     .w_full()
                     .when(
                         search.is_some() && content_width < crate::controls::tabs::inline_width(&tabs) + 208.,
-                        |row| row.flex_col(),
+                        |row| row.flex_col().items_start(),
                     )
                     .child(bar)
                     .when_some(search, |row, input| {

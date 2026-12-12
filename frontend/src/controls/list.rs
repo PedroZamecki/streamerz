@@ -566,9 +566,10 @@ impl List {
     }
     fn top_in_header(&self, cx: &App) -> bool {
         !self.header_add()
-            && self.search.is_none()
-            && self.model["filter"]["options"].as_array().is_none_or(Vec::is_empty)
-            && self.show.is_none()
+            && (self.model["headerTop"] == true
+                || (self.search.is_none()
+                    && self.model["filter"]["options"].as_array().is_none_or(Vec::is_empty)
+                    && self.show.is_none()))
             && !self.empty_state(cx)
             && !self.top_actions().is_empty()
     }
@@ -585,7 +586,7 @@ impl List {
         self.actions_view.clone()
     }
     /// The tabs this list shows above its search, if any (tests).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub fn shown_tabs(&self) -> Option<&Value> {
         self.show.as_ref()
     }
@@ -1496,7 +1497,11 @@ impl Render for List {
         let reserved = self.show.as_ref().map_or(0., |tabs| {
             let room = self.available_width(window, cx);
             let wanted = super::tabs::inline_width(tabs) + SPACE_SM;
-            let buttons = if truly_empty { 0 } else { self.top_actions().len() };
+            let buttons = if truly_empty || self.hosts_actions(cx) {
+                0
+            } else {
+                self.top_actions().len()
+            };
             let others =
                 if self.search.is_some() { 180. } else { 0. } + (buttons + options.len()) as f32 * (34. + SPACE_SM);
             if wanted + others <= room {
@@ -2344,7 +2349,10 @@ impl Render for List {
                 .gap(px(SPACE_SM))
                 .w_full()
                 .min_h(px(CONTROL_HEIGHT));
-            if let Some(tabs) = self.show.clone() {
+            if let Some(mut tabs) = self.show.clone() {
+                if tabs["label"].as_str().unwrap_or_default().is_empty() {
+                    tabs["availableWidth"] = json!(self.available_width(window, cx));
+                }
                 let owner = cx.entity().downgrade();
                 let tab_bar = super::tabs::bar(&tabs, window, cx, move |id, _, cx| {
                     let _ = owner.update(cx, |_, cx| cx.emit(ViewChange::Tab(id)));
@@ -2489,6 +2497,7 @@ impl Render for List {
                 .position(|row| !self.selected_id.is_empty() && row["id"] == self.selected_id)
         });
         let detail_side = self.model["detailSide"] == true;
+        let detail_card_mode = detail_side || self.model["detailBelow"] == true;
         if truly_empty {
             let actions = Action::base_actions(&self.model);
             let mut choices = div().flex().flex_wrap().items_center().gap(px(SPACE_SM));
@@ -2602,7 +2611,7 @@ impl Render for List {
                         .border_color(cx.theme().input)
                         .rounded(px(6.)),
                 );
-            if detail_side {
+            if detail_card_mode {
                 let (foreground, danger, input, table_bg, border, muted_foreground) = {
                     let theme = cx.theme();
                     (
@@ -2617,6 +2626,7 @@ impl Render for List {
                 let row = selected.and_then(|row| self.model["rows"].get(row));
                 let mut detail_card = div()
                     .id("detail")
+                    .test_support()
                     .w_full()
                     .when(side_by_side, |card| card.h_full())
                     .when(!side_by_side, |card| {
@@ -2764,7 +2774,7 @@ impl Render for List {
                 stack.add(details, SPACE_SM);
             }
         }
-        if self.model["detail"].is_string() && !detail_side {
+        if self.model["detail"].is_string() && !detail_card_mode {
             let row = selected.and_then(|row| self.model["rows"].get(row));
             let (text, ok) = match row {
                 Some(row) => (row["detail"].as_str().unwrap_or_default(), row["detailOk"] != false),
@@ -3569,6 +3579,30 @@ mod tests {
                     (fit(cx) - 700.).abs() <= 1.,
                     "the same width given again changes nothing"
                 );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn detail_below_and_header_top_keep_the_table_full_width(cx: &mut TestAppContext) {
+            let (window, _host, list) = open_list(900., Some(900.), cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                let mut model = commands_model();
+                model["detailBelow"] = json!(true);
+                model["headerTop"] = json!(true);
+                model["detail"] = json!("Pick a template.");
+                model["actions"] = json!([
+                    {"id": "create", "label": "Create template", "icon": "plus", "top": true, "needsRow": false}
+                ]);
+                list.update(cx, |list, cx| {
+                    list.set_page("Templates".into(), true, true);
+                    list.update_model(model, window, cx);
+                });
+                assert!(list.read(cx).hosts_actions(cx));
+                window.render_frame(cx);
+                let span = header_span(window);
+                assert!((span - 900.).abs() <= 2., "table stays full width ({span}), not 260");
+                assert!(window.try_find("detail").is_some(), "rich detail card renders below");
             })
             .unwrap();
         }

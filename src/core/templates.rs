@@ -233,7 +233,8 @@ fn installed_table(engine: &Rc<Engine>) -> Value {
     model["switchToggle"] = true.into();
     model["search"] = true.into();
     model["searchHint"] = tr("templates.search").into();
-    model["detailSide"] = true.into();
+    model["detailBelow"] = true.into();
+    model["headerTop"] = true.into();
     model["detail"] = tr("templates.pick").into();
     model["what"] = tr("templates.template").into();
     model
@@ -372,7 +373,8 @@ fn library_table(engine: &Rc<Engine>, view: &Value) -> Value {
     );
     model["search"] = true.into();
     model["searchHint"] = tr("templates.search").into();
-    model["detailSide"] = true.into();
+    model["detailBelow"] = true.into();
+    model["headerTop"] = true.into();
     model["detail"] = tr("templates.pick").into();
     model["filter"] = json!({"options": groups::CATEGORIES.iter().map(|category| json!({
         "id": category, "label": tr(category_key(category)), "icon": category_icon(category),
@@ -422,7 +424,7 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Result<Value, String> {
         _ if library_next => LIBRARY,
         _ => INSTALLED,
     };
-    let tabs = json!({"label": tr("templates.show"), "selected": selected,
+    let tabs = json!({"label": "", "selected": selected,
         "options": kinds.iter().map(|(id, label)| json!({"id": id, "label": tr(label)})).collect::<Vec<_>>()});
     let mut model = if selected == LIBRARY {
         library_table(engine, &view[LIBRARY])

@@ -700,9 +700,12 @@ impl Sections {
         }
         let has_actions = !buttons.is_empty() || switch["control"]["type"] == "switch";
         // Only a block with a heading line can take its buttons onto it: one without (a step's footer)
-        // keeps them below.
+        // keeps them below. Icon-only actions (such as a platform's Settings gear) stay inline when narrow.
         let headed = section["title"].is_string() || state.is_object();
-        let inline = connection && headed && self.fit >= 752.;
+        let only_icons = switch["control"]["type"] != "switch"
+            && !buttons.is_empty()
+            && buttons.iter().all(|b| b["icon_only"] == true);
+        let inline = connection && headed && (self.fit >= 752. || only_icons);
         let mut footer = Some(actions);
         if inline && has_actions {
             // A step's heading and lines keep their buttons at the right edge, lined up with each other.
