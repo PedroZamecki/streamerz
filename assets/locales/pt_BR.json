@@ -3461,6 +3461,8 @@
   "integrations.connecting": "Conectando",
   "integrations.auth.forget_confirm": "Esquecer as credenciais salvas de {service}?",
   "integrations.auth.hosted_missing": "O login pelo Streamerz está indisponível para {service}. Escolha seu aplicativo ou um token nas configurações.",
+  "integrations.auth.hosted_pending": "O app do Streamerz para o {service} ainda não está disponível: o {service} ainda está analisando. Entre com seu próprio app ou um token nas Configurações.",
+  "integrations.auth.hosted_offline": "Não foi possível falar com o Streamerz para verificar a entrada no {service}. Verifique sua conexão ou use seu próprio app ou um token nas Configurações.",
   "integrations.auth.need_app": "Informe o ID e o segredo do cliente do seu aplicativo de {service}.",
   "integrations.auth.need_token": "Informe seu token de {service}.",
   "integrations.auth.no_sign_in": "Escolha um método de login primeiro.",

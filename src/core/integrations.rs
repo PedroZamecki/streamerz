@@ -331,6 +331,9 @@ fn alerts_card(engine: &Rc<Engine>, provider: Provider) -> Value {
                 // Without the Streamerz sign-in in this build, the card says only why (not both).
                 c["detail"] = match &missing {
                     Some(why) => why.clone(),
+                    None if method == AuthMethod::Hosted && crate::donations::auth::hosted_pending(provider) => {
+                        crate::donations::auth::hosted_pending_text(provider)
+                    }
                     None if method == AuthMethod::Hosted => tr("integrations.auth.hosted_hint").to_owned(),
                     None => summary,
                 }

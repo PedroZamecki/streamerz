@@ -3461,6 +3461,8 @@
   "integrations.connecting": "Connecting",
   "integrations.auth.forget_confirm": "Forget saved credentials for {service}?",
   "integrations.auth.hosted_missing": "Sign-in via Streamerz is unavailable for {service}. Choose your own app or a token in Settings.",
+  "integrations.auth.hosted_pending": "The Streamerz app for {service} isn't available yet: {service} is still reviewing it. Sign in with your own app or a token in Settings.",
+  "integrations.auth.hosted_offline": "Can't reach Streamerz to check the {service} sign-in. Check your connection, or use your own app or a token in Settings.",
   "integrations.auth.need_app": "Enter the client ID and secret for your {service} app.",
   "integrations.auth.need_token": "Enter your {service} token.",
   "integrations.auth.no_sign_in": "Choose a sign-in method first.",
