@@ -10,6 +10,15 @@ pub fn dispatch(message: &serde_json::Value, handle: AnyWindowHandle, view: &Ent
     let id = message["commandId"].clone();
     let view = view.clone();
     let failed_id = id.clone();
+    // A picture of the window is drawn without OBS's still behind the overlay preview: what OBS
+    // shows (a camera, a desktop) never ends up in a file an assistant reads.
+    let shot = command.split_whitespace().next() == Some("shot");
+    let hide = move |on: bool| {
+        if shot {
+            crate::controls::overlay::WINDOW_SHOT.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    hide(true);
     if let Err(error) = handle.update(cx, move |_, window, _| {
         window.refresh();
         // Let the normal platform loop draw and present. Calling draw here would consume the dirty
@@ -17,10 +26,15 @@ pub fn dispatch(message: &serde_json::Value, handle: AnyWindowHandle, view: &Ent
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |window, cx| {
                 let result = run(&command, &view, window, cx);
+                hide(false);
+                if shot {
+                    window.refresh();
+                }
                 crate::send(json!({"request": "FrontendDevResult", "commandId": id, "result": result}));
             })
         });
     }) {
+        hide(false);
         crate::send(json!({"request": "FrontendDevResult", "commandId": failed_id, "result": error.to_string()}));
     }
 }

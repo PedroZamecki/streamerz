@@ -181,7 +181,8 @@ are the real pages, in place, and `test` sends them rounds of made-up data befor
 is only `approximated` (enabled filters, blend modes).
 
 Neither tool asks OBS for a picture: no `GetSourceScreenshot` or `SaveSourceScreenshot` is sent, and
-tests prove it against a fake OBS. The dev `obs_request` refuses both. The wire requests are `StreamerzObsLayout`
+tests prove it against a fake OBS. The dev `obs_request` refuses both, and the dev `ui shot` draws the
+overlay editor's preview without OBS's still of the scene. The wire requests are `StreamerzObsLayout`
 and `StreamerzObsStage`, with the same fields; they work outside dev mode.
 
 ## OBS stream outputs

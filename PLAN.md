@@ -81,7 +81,7 @@ Everything below runs only while a tool is called and reuses the Chromium `overl
 - [x] `obs_layout`: canvas, scenes, items, positions, groups and filters, every source sorted by kind;
   unknown kinds count as private, capture and camera settings are never read, other browser sources keep
   only their host.
-- [ ] `obs_stage_shot`: the scene drawn from that layout alone, with a camera silhouette and test patterns
+- [x] `obs_stage_shot`: the scene drawn from that layout alone, with a camera silhouette and test patterns
   for game, screen and window captures, and the real Streamerz overlays in place. Tests prove no
   screenshot request reaches OBS; the dev `obs_request` and `ui shot` paths can't leak one either.
 - [ ] Animation: timed scenarios stored in the overlay and `overlay_frames` (one contact sheet of frames at
