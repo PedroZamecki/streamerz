@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Content {
+    Report(Report),
     Input {
         title: String,
         prompt: String,
@@ -44,6 +45,16 @@ pub enum Content {
         meta: Vec<NoticeMeta>,
     },
 }
+/// A grouped review. With no main action it is a read-only result.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Report {
+    pub title: String,
+    pub text: String,
+    pub groups: Vec<Value>,
+    pub yes: String,
+    pub blocked: bool,
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 pub struct NoticeMeta {
     pub key: String,
@@ -111,6 +122,8 @@ impl Broker {
             .ok_or("prompt is no longer waiting")?;
         let (prompt, reply) = &self.entries[index];
         match &prompt.content {
+            Content::Report(report)
+                if report.yes.is_empty() || value == false || (!report.blocked && value == true) => {}
             Content::Input { .. } if value.is_null() || value.is_string() => {}
             Content::Confirm { .. } if value.is_boolean() => {}
             Content::Wait { .. } => {}
@@ -142,6 +155,19 @@ impl Broker {
     }
 }
 static BROKER: Mutex<Broker> = Mutex::new(Broker { entries: Vec::new() });
+
+pub fn report(report: Report) -> oneshot::Receiver<bool> {
+    let (sender, receiver) = oneshot::channel();
+    if let Ok(mut broker) = BROKER.lock() {
+        if report.yes.is_empty() {
+            broker.notice(Content::Report(report));
+        } else {
+            broker.insert(Content::Report(report), Reply::Confirm(sender));
+        }
+    }
+    crate::host::prompts_changed();
+    receiver
+}
 
 pub fn input(title: String, prompt: String, text: String) -> oneshot::Receiver<Option<String>> {
     let (sender, receiver) = oneshot::channel();
@@ -272,6 +298,26 @@ pub fn answer(id: u64, value: Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn blocked_reports_can_only_be_cancelled() {
+        let mut broker = Broker::default();
+        let (sender, mut result) = oneshot::channel();
+        broker.insert(
+            Content::Report(Report {
+                title: "Preview".into(),
+                text: String::new(),
+                groups: vec![],
+                yes: "Restore".into(),
+                blocked: true,
+            }),
+            Reply::Confirm(sender),
+        );
+        let id = broker.list()[0].id;
+        assert!(broker.answer(id, true.into()).is_err());
+        broker.answer(id, false.into()).unwrap();
+        assert!(!result.try_recv().unwrap());
+    }
+
     #[test]
     fn reads_keep_prompts_until_a_valid_single_answer_and_prune_cancelled_callers() {
         let mut broker = Broker::default();

@@ -3,6 +3,7 @@
 //! The work runs on a blocking task only while asked; nothing here waits or polls otherwise.
 
 use super::pages::{button, confirm, danger, table};
+use super::prompts::{report, Report};
 use super::view::column;
 use crate::agents::Places;
 use crate::engine::Engine;
@@ -98,7 +99,7 @@ async fn plan(id: String) -> Result<(store::Manifest, restore::Plan), String> {
     .map_err(|e| e.to_string())?
 }
 
-/// The preview as text for the confirm dialog.
+/// The plain text summary for MCP.
 pub fn preview_text(plan: &restore::Plan) -> String {
     let mut out = Vec::new();
     for c in &plan.collections {
@@ -203,7 +204,7 @@ pub fn page_table() -> Value {
         ],
         rows,
         vec![
-            top(button("obs.backup", "obs_setup.back_up", "archive", false), false),
+            top(button("obs.backup", "obs_setup.back_up", "archive", false), true),
             top(button("obs.check", "obs_setup.check", "file-check", false), false),
             button("obs.restore", "obs_setup.restore", "history", true),
             {
@@ -221,6 +222,9 @@ pub fn page_table() -> Value {
             )),
         ],
     );
+    model["icon"] = "archive".into();
+    model["columns"][2]["priority"] = 0.into();
+    model["columns"][3]["priority"] = 6.into();
     model["showTitle"] = true.into();
     model["guide"] = tr("obs_setup.guide").into();
     model["guideBelow"] = true.into();
@@ -228,49 +232,230 @@ pub fn page_table() -> Value {
     model
 }
 
-/// The inventory as a notice: what was found, what is missing.
-fn check_text(inv: &inventory::Inventory) -> String {
-    let Some(install) = &inv.install else {
-        return tr("obs_setup.no_obs").into();
+fn group(groups: &mut Vec<Value>, title: &'static str, rows: Vec<Value>) {
+    if !rows.is_empty() {
+        groups.push(json!({"title":tr(title),"rows":rows}));
+    }
+}
+
+fn installation(kind: &str, version: Option<&str>) -> String {
+    let kind = match kind {
+        "native" => tr("obs_setup.native"),
+        "portable" => tr("obs_setup.portable"),
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "flatpak" => "Flatpak",
+        "snap" => "Snap",
+        other => other,
     };
+    format!(
+        "OBS Studio {} ({kind})",
+        version.unwrap_or(tr("backups.version_unknown"))
+    )
+}
+
+fn plugin_row(p: &inventory::PluginNeed, health: &str) -> Value {
+    json!({"health":health, "label":p.plugin.as_deref().filter(|name| !name.is_empty()).unwrap_or(&p.id), "detail":p.sources.join(", ")})
+}
+
+fn check_report(inv: &inventory::Inventory, families: Option<&[String]>, has_manager: bool) -> Report {
+    let mut report = Report {
+        title: tr("obs_setup.check").into(),
+        text: tr("obs_setup.no_obs").into(),
+        groups: vec![],
+        yes: String::new(),
+        blocked: false,
+    };
+    let Some(install) = &inv.install else { return report };
     let files: usize = inv.collections.iter().map(|c| c.files.len()).sum();
-    let mut out = vec![trf(
+    report.text = trf(
         "obs_setup.found",
         &[
-            ("kind", &install.kind),
-            ("version", inv.version.as_deref().unwrap_or("?")),
+            ("obs", &installation(&install.kind, inv.version.as_deref())),
             ("collections", &inv.collections.len().to_string()),
             ("profiles", &inv.profiles.len().to_string()),
             ("files", &files.to_string()),
             ("secrets", &inv.secrets.len().to_string()),
         ],
-    )];
+    );
+    let groups = &mut report.groups;
+    let mut missing = vec![];
+    let mut fonts = std::collections::BTreeSet::new();
+    let mut collections = vec![];
     for c in &inv.collections {
+        let before = missing.len();
         for f in c.files.iter().filter(|f| !f.exists) {
-            out.push(format!(
-                "- {}",
-                trf(
-                    "obs_setup.missing_file",
-                    &[
-                        ("collection", &c.name),
-                        ("source", &f.source),
-                        ("path", &f.path.display().to_string())
-                    ]
-                )
-            ));
+            missing.push(json!({"health":"attention","label":format!("{} / {}",c.name,f.source),"detail":f.path}));
+        }
+        if let Some(families) = families {
+            fonts.extend(c.fonts.iter().filter(|f| !families.contains(&f.face.to_lowercase())));
+        }
+        let detail = if missing.len() > before {
+            tr("obs_setup.missing_files")
+        } else if inv.current.collection == c.name {
+            tr("obs_setup.current")
+        } else {
+            ""
+        };
+        collections
+            .push(json!({"label":c.name,"health":if missing.len()>before {"attention"} else {"up"},"detail":detail}));
+    }
+    group(groups, "obs_setup.collections", collections);
+    let profiles = inv
+        .profiles
+        .iter()
+        .map(|p| {
+            let detail = if inv.current.profile == p.name {
+                tr("obs_setup.current")
+            } else {
+                ""
+            };
+            json!({"label":p.name,"icon":"user","detail":detail})
+        })
+        .collect();
+    group(groups, "obs_setup.profiles", profiles);
+    group(groups, "obs_setup.missing_files", missing);
+    let mut plugins = vec![];
+    let mut absent = vec![];
+    for p in &inv.plugins {
+        if p.plugin.is_some() {
+            plugins.push(plugin_row(p, "up"));
+        } else if has_manager {
+            absent.push(plugin_row(p, "attention"));
+        } else {
+            plugins.push(plugin_row(p, "unset"));
         }
     }
-    for p in &inv.plugins {
-        let name = p.plugin.clone().unwrap_or_else(|| p.id.clone());
-        out.push(format!(
-            "- {}",
-            trf(
-                "obs_setup.plugin_used",
-                &[("name", &name), ("sources", &p.sources.join(", "))]
-            )
-        ));
+    group(groups, "obs_setup.missing_plugins", absent);
+    group(
+        groups,
+        "obs_setup.missing_fonts",
+        fonts.into_iter().map(font_row).collect(),
+    );
+    group(groups, "obs_setup.plugins", plugins);
+    report
+}
+
+fn font_row(f: &inventory::Font) -> Value {
+    json!({"health":"attention","label":f.face,"detail":f.style})
+}
+
+fn change(name: &str, to: &str, status: &str) -> Value {
+    match status {
+        "same" => json!({"label":name,"health":"up","detail":tr("obs_setup.same")}),
+        "renamed" => json!({"label":name,"icon":"copy","detail":trf("obs_setup.as",&[("name",to)])}),
+        _ => json!({"label":name,"icon":"plus","detail":tr("obs_setup.new")}),
     }
-    out.join("\n\n")
+}
+
+fn after_steps(done: bool) -> Value {
+    let rows = ["obs_setup.camera", "obs_setup.keys"].map(|key| {
+        if done {
+            json!({"label":tr(key),"checked":false})
+        } else {
+            json!({"label":tr(key),"health":"unset"})
+        }
+    });
+    json!({"title":tr("obs_setup.after"),"rows":rows})
+}
+
+fn preview(plan: &restore::Plan, origin: &str, running: bool) -> Report {
+    let mut groups = vec![];
+    let writes = !plan.nothing_for_obs();
+    let blocked = writes && running;
+    let mut summary = vec![];
+    if writes {
+        summary.push(if blocked {
+            json!({"health":"attention","label":tr("obs_setup.close_obs_first")})
+        } else {
+            json!({"health":"up","label":tr("obs_setup.closed")})
+        });
+    }
+    if let Some((then, now)) = &plan.older_obs {
+        summary.push(json!({"health":"attention","label":trf("obs_setup.older_obs",&[("then",then),("now",now)])}));
+    }
+    let files = trf(
+        "obs_setup.write",
+        &[
+            ("count", &plan.writes.len().to_string()),
+            ("size", &super::pages::size(plan.bytes())),
+        ],
+    );
+    let same = trf("obs_setup.unchanged", &[("count", &plan.same.to_string())]);
+    summary.push(json!({"icon":"file","label":files,"detail":same}));
+    group(&mut groups, "obs_setup.before", summary);
+    group(
+        &mut groups,
+        "obs_setup.collections",
+        plan.collections
+            .iter()
+            .map(|c| change(&c.name, &c.to, c.status))
+            .collect(),
+    );
+    group(
+        &mut groups,
+        "obs_setup.profiles",
+        plan.profiles.iter().map(|p| change(&p.name, &p.to, p.status)).collect(),
+    );
+    group(
+        &mut groups,
+        "obs_setup.copies",
+        plan.moved
+            .iter()
+            .map(|m| {
+                let name = m.was.rsplit('/').next().unwrap_or(&m.was);
+                json!({"icon":"copy","label":name,"detail":m.to})
+            })
+            .collect(),
+    );
+    group(
+        &mut groups,
+        "obs_setup.kept_settings",
+        plan.kept
+            .iter()
+            .map(|path| json!({"icon":"lock","label":path}))
+            .collect(),
+    );
+    group(
+        &mut groups,
+        "obs_setup.missing_plugins",
+        plan.plugins_missing
+            .iter()
+            .map(|p| plugin_row(p, "attention"))
+            .collect(),
+    );
+    group(
+        &mut groups,
+        "obs_setup.missing_fonts",
+        plan.fonts_missing.iter().map(font_row).collect(),
+    );
+    let mut text = trf(
+        "obs_setup.origin",
+        &[("when", &crate::fmt::shown_when(plan.made)), ("obs", origin)],
+    );
+    text.push(' ');
+    text.push_str(if writes {
+        tr("obs_setup.restore_ask")
+    } else {
+        tr("obs_setup.nothing")
+    });
+    let yes = if writes {
+        groups.push(after_steps(false));
+        tr("obs_setup.restore")
+    } else if !plan.streamerz.is_empty() {
+        text.push(' ');
+        text.push_str(tr("obs_setup.streamerz_ask"));
+        tr("obs_setup.settings_only")
+    } else {
+        ""
+    };
+    Report {
+        title: tr("obs_setup.preview").into(),
+        text,
+        groups,
+        yes: yes.into(),
+        blocked,
+    }
 }
 
 /// Runs one of the page's OBS setup buttons.
@@ -334,10 +519,25 @@ async fn backup_flow(engine: &Rc<Engine>) -> Result<(), String> {
 }
 
 async fn check_flow() -> Result<(), String> {
-    let inv = tokio::task::spawn_blocking(|| here().1)
-        .await
-        .map_err(|e| e.to_string())?;
-    super::prompts::markdown_notice(tr("obs_setup.check").into(), Vec::new(), check_text(&inv));
+    let result = tokio::task::spawn_blocking(|| {
+        let inv = here().1;
+        // Inventory already matched each kind to the plugin manager's modules.
+        let has_manager = !inv.plugins.is_empty()
+            && inv
+                .install
+                .as_ref()
+                .is_some_and(|i| i.root.join("plugin_manager/modules.json").is_file());
+        let families = inv
+            .collections
+            .iter()
+            .any(|c| !c.fonts.is_empty())
+            .then(inventory::installed_families)
+            .flatten();
+        check_report(&inv, families.as_deref(), has_manager)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    drop(report(result));
     Ok(())
 }
 
@@ -347,18 +547,23 @@ async fn ask(text: String, yes: &'static str) -> bool {
     answer.await.unwrap_or(false)
 }
 
+/// Only while a prompt needs OBS to close. The last check before applying covers a restart.
+async fn until_closed(engine: &Engine) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if !obs_running(engine) {
+            return;
+        }
+    }
+}
+
 /// Waits for OBS to close, with a prompt the user can cancel. False when cancelled.
 async fn wait_for_obs(engine: &Rc<Engine>) -> bool {
     if !obs_running(engine) {
         return true;
     }
     let engine = engine.clone();
-    // Only while this prompt is open: one look a second at the process list.
-    let watch = tokio::task::spawn_local(async move {
-        while obs_running(&engine) {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    });
+    let watch = tokio::task::spawn_local(async move { until_closed(&engine).await });
     super::prompts::wait(
         tr("obs_setup.title").into(),
         tr("obs_setup.close_obs").into(),
@@ -369,23 +574,22 @@ async fn wait_for_obs(engine: &Rc<Engine>) -> bool {
 
 async fn restore_flow(engine: &Rc<Engine>, id: String) -> Result<(), String> {
     let (m, plan) = plan(id).await?;
-    let mut text = format!("{}\n\n{}", tr("obs_setup.restore_ask"), preview_text(&plan));
-    if plan.nothing_for_obs() {
-        text = format!("{}\n\n{}", tr("obs_setup.nothing"), preview_text(&plan));
-    }
-    let with_streamerz = if plan.nothing_for_obs() {
-        !plan.streamerz.is_empty()
-            && ask(
-                format!("{text}\n\n{}", tr("obs_setup.streamerz_ask")),
-                "obs_setup.restore",
-            )
-            .await
-    } else {
-        if !ask(text, "obs_setup.restore").await {
-            return Ok(());
+    let origin = m
+        .obs
+        .as_ref()
+        .map(|obs| installation(&obs.install.kind, obs.version.as_deref()))
+        .unwrap_or_else(|| tr("obs_setup.obs").into());
+    if !plan.nothing_for_obs() && obs_running(engine) {
+        tokio::select! {
+            _ = report(preview(&plan, &origin, true)) => return Ok(()),
+            _ = until_closed(engine) => {}
         }
-        !plan.streamerz.is_empty() && ask(tr("obs_setup.streamerz_ask").into(), "obs_setup.restore_settings").await
-    };
+    }
+    if !report(preview(&plan, &origin, false)).await.unwrap_or(false) {
+        return Ok(());
+    }
+    let with_streamerz = !plan.streamerz.is_empty()
+        && (plan.nothing_for_obs() || ask(tr("obs_setup.streamerz_ask").into(), "obs_setup.restore_settings").await);
     if !plan.nothing_for_obs() {
         if !wait_for_obs(engine).await {
             return Ok(());
@@ -399,12 +603,25 @@ async fn restore_flow(engine: &Rc<Engine>, id: String) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|error| trf("backups.restore_failed", &[("error", &error)]))?;
-        crate::say(trf(
+        let summary = trf(
             "obs_setup.restored",
-            &[("name", &m.id), ("count", &written.to_string())],
-        ));
-        if !with_streamerz && ask(tr("obs_setup.start_ask").into(), "obs_setup.start").await {
-            start_obs(engine, &m)?;
+            &[
+                ("name", &crate::fmt::shown_when(m.made)),
+                ("count", &written.to_string()),
+            ],
+        );
+        crate::say(summary.clone());
+        if !with_streamerz {
+            if ask(tr("obs_setup.start_ask").into(), "obs_setup.start").await {
+                start_obs(engine, &m)?;
+            }
+            drop(report(Report {
+                title: tr("obs_setup.title").into(),
+                text: summary,
+                groups: vec![after_steps(true)],
+                yes: String::new(),
+                blocked: false,
+            }));
         }
     }
     if with_streamerz {
@@ -543,6 +760,8 @@ mod tests {
     fn the_page_table_has_the_setup_buttons_and_a_menu_for_each() {
         let model = page_table();
         assert_eq!(model["kind"], "obs_setup");
+        assert_eq!(model["columns"][2]["priority"], 0);
+        assert_eq!(model["actions"][0]["primary"], true);
         let ids: Vec<&str> = model["actions"]
             .as_array()
             .unwrap()
@@ -558,6 +777,88 @@ mod tests {
         ] {
             assert!(ids.contains(&id), "{ids:?}");
         }
+    }
+
+    #[test]
+    fn reports_show_changes_and_only_offer_actions_that_apply() {
+        let mut plan = restore::Plan::default();
+        assert!(preview(&plan, "OBS", true).yes.is_empty());
+        plan.streamerz.push("streamerz.json".into());
+        let settings = preview(&plan, "OBS", true);
+        assert!(!settings.blocked);
+        assert_eq!(settings.yes, tr("obs_setup.settings_only"));
+        assert_eq!(change("Chat", "Chat", "same")["health"], "up");
+        assert_eq!(change("Chat", "Chat", "new")["icon"], "plus");
+        assert!(change("Chat", "Chat (restored)", "renamed")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Chat (restored)"));
+        assert_eq!(after_steps(true)["rows"][0]["checked"], false);
+    }
+
+    #[test]
+    fn restore_requires_obs_to_close_only_when_writing_obs_files() {
+        let dir = crate::obs_setup::tests::scratch("preview");
+        let places = inventory::tests::fake_obs(&dir);
+        let inv = inventory::read(&places);
+        let tokens = Tokens::here(&places, &inv.install.as_ref().unwrap().root);
+        let root = dir.join("store");
+        let m = store::make(
+            &root,
+            &inv,
+            &tokens,
+            store::StreamerzPart::default(),
+            store::Kind::Manual,
+            "",
+            1_765_620_000,
+        )
+        .unwrap();
+        std::fs::remove_file(places.home.join("Pictures/frame.png")).unwrap();
+        let plan = restore::plan(&root, &m, &inventory::read(&places), &tokens, None).unwrap();
+        let blocked = preview(&plan, "OBS Studio 33", true);
+        assert!(blocked.blocked);
+        assert!(blocked.text.contains("OBS Studio 33"));
+        assert!(blocked.text.contains(&crate::fmt::shown_when(m.made)));
+        let ready = preview(&plan, "OBS Studio 33", false);
+        assert!(!ready.blocked);
+        assert_eq!(ready.groups[0]["rows"][0]["health"], "up");
+        assert_eq!(ready.yes, tr("obs_setup.restore"));
+        assert!(!places.home.join("Pictures/frame.png").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn check_separates_missing_dependencies_from_unverified_ones() {
+        let mut inv = inventory::Inventory::default();
+        assert_eq!(check_report(&inv, None, false).text, tr("obs_setup.no_obs"));
+        inv.install = Some(crate::obs_setup::Install {
+            kind: "native".into(),
+            root: Default::default(),
+            exe: None,
+        });
+        inv.plugins.push(inventory::PluginNeed {
+            id: "filter".into(),
+            ..Default::default()
+        });
+        inv.collections.push(inventory::Collection {
+            name: "Chat".into(),
+            files: vec![inventory::FileRef {
+                source: "Intro".into(),
+                ..Default::default()
+            }],
+            fonts: vec![inventory::Font {
+                face: "Absent".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let found = check_report(&inv, None, false);
+        assert_eq!(found.groups[0]["rows"][0]["health"], "attention");
+        assert_eq!(found.groups[1]["rows"][0]["label"], "Chat / Intro");
+        assert_eq!(found.groups[2]["rows"][0]["health"], "unset");
+        let checked = check_report(&inv, Some(&[]), true);
+        assert_eq!(checked.groups[2]["rows"][0]["health"], "attention");
+        assert_eq!(checked.groups[3]["rows"][0]["label"], "Absent");
     }
 
     #[test]

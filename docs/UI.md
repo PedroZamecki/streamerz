@@ -14,7 +14,7 @@ family and Lucide.
 | Editable entity lists, singleton settings, selection, filtering and actions | `controls/list.rs` |
 | Virtualized tables, cell rendering and matching context menus | `controls/rows.rs` |
 | Schema forms and masked secrets | `controls/form.rs` |
-| Input, confirmation and choice prompts | `controls/prompt.rs` |
+| Input, confirmation, choice and report prompts | `controls/prompt.rs` |
 | Validation messages | `controls/notice.rs` |
 | Connection and file health | `controls/health.rs` |
 | Zinc colors, the desktop's look (accent, palette, contrast) and component tokens | `theme.rs` |
@@ -324,6 +324,10 @@ Use `dialog::shell`, `dialog::body`, `dialog::footer` and the form helpers in `c
 Group fields by task, label them clearly and put common fields before advanced options. Use placeholders as
 examples or hints, not as the only label. Keep the user's entries when validation fails and explain what
 needs to be fixed. Cancel or closing a dialog must leave the original values unchanged.
+
+For a check or a preview, use a report prompt. Start with a short summary, then group the results by
+task. Each row has a Health state or a Lucide icon, a label and optional detail. Use checkboxes for steps
+only the user can verify. Explain any blocked action in the report and keep it disabled in the footer.
 
 For a form with many optional fields, use tabs to separate the main task, rules and replies. Keep the
 buttons visible and let each tab scroll when needed. When a value accepts expressions, offer common
