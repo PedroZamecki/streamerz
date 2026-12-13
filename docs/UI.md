@@ -414,10 +414,11 @@ Accounts in its empty state. When chat history is off, disable sending controls 
 The Polls page shows what runs (a poll, a prediction) with what can be done to it, and a status line
 saying which accounts are ready; New poll and New prediction open their forms in dialogs. It keeps
 locked predictions available for resolution and distinguishes an unknown result from confirmed success
-or failure. The Stream page shows a card per platform that is set up (a `"card": true` section, below), its
-state in a word ("Ready", "Read only", "Offline") with the full reason on hover and in the card, the title
-large, the category and tags as chips, then its buttons. A platform that isn't connected shows only why and
-an Accounts button. Edit stream and Run ad at the top act on every platform, picked with logo check boxes
+or failure. Stream names live platforms and shows their cards first. Use a shared empty block before setup.
+Group disconnected platforms under one Accounts action and keep Open YouTube Studio available.
+Cards show the platform, Health state, title, category and tags, details, then wrapping actions aligned
+at the bottom. Explain unavailable actions once in the card and on hover. A known live state stays visible
+even for read-only accounts. Offer Edit stream and Run ad at the top when available, with targets picked with logo check boxes
 that grey out with the reason on hover; a card's Edit opens a form with only the fields that platform takes.
 An empty field keeps what is there. A chat view with no chat set up (Side by side too) shows the same note.
 Both empty Chat layouts offer Accounts and, in the automation workspace, Quick Configure.

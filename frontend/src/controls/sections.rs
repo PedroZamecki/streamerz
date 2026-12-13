@@ -717,7 +717,15 @@ impl Sections {
                 });
             header = header.child(actions)
         }
-        if headed {
+        let empty = section["kind"] == "empty";
+        if empty {
+            body = super::notice::empty(
+                section["icon"].as_str().unwrap_or("list"),
+                section["title"].as_str().unwrap_or_default(),
+                section["about"].as_str().unwrap_or_default(),
+                cx,
+            );
+        } else if headed {
             body = body.child(header)
         }
         let identity = &section["identity"];
@@ -746,6 +754,9 @@ impl Sections {
             body = body.child(person);
         }
         for key in ["about", "detail", "note"] {
+            if empty && key == "about" {
+                continue;
+            }
             if let Some(text) = section[key].as_str().filter(|t| !t.is_empty()) {
                 body = body.child(quiet_lines(
                     text,
@@ -790,7 +801,7 @@ impl Sections {
                         .child(actions),
                 )
             } else {
-                body = body.child(actions)
+                body = body.child(actions.when(empty, |line| line.justify_center()))
             }
         }
         // A line under a heading (a step's services) sits in from it, under the heading's text.
@@ -800,7 +811,11 @@ impl Sections {
         } else {
             body.id(SharedString::from(format!("block-{id}")))
         };
-        let mut items = buttons.to_vec();
+        self.section_menu(frame, id, section, cx)
+    }
+
+    fn section_menu(&self, frame: Stateful<Div>, id: &str, section: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let mut items = section["buttons"].as_array().cloned().unwrap_or_default();
         items.extend(section["menu"].as_array().into_iter().flatten().cloned());
         if items.is_empty() {
             return frame.test_support().into_any_element();
@@ -1047,7 +1062,8 @@ impl Sections {
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
-            .h(px(LINE_SECTION_TITLE))
+            .min_h(px(LINE_SECTION_TITLE))
+            .flex_wrap()
             .when_some(section["brand"].as_str(), |header, brand| {
                 header.child(super::body::brand_logo(
                     SharedString::from(format!("card-brand-{index}")),
@@ -1085,13 +1101,15 @@ impl Sections {
                     }),
             );
         }
-        let mut body = div().flex().flex_col().gap(px(SPACE_SM)).flex_1();
+        let mut body = div().flex().flex_col().gap(px(SPACE_SM)).flex_grow(1.);
         if let Some(headline) = section["headline"].as_str() {
             let muted = section["headlineMuted"] == true;
             body = body.child(
                 div()
                     .text_size(px(FONT_SECTION_TITLE))
                     .line_height(px(LINE_SECTION_TITLE))
+                    .id(("card-headline", index))
+                    .tooltip(super::tip::tip(headline.to_owned(), true))
                     .line_clamp(2)
                     .text_color(if muted {
                         crate::theme::quiet(cx)
@@ -1186,7 +1204,7 @@ impl Sections {
                         cx.listener(move |sections, _, window, cx| sections.press(spec.clone(), window, cx)),
                     ));
         }
-        card_frame(
+        let frame = card_frame(
             index,
             div()
                 .flex()
@@ -1197,8 +1215,8 @@ impl Sections {
                 .child(body)
                 .child(footer),
             cx,
-        )
-        .into_any_element()
+        );
+        self.section_menu(frame, &format!("card-{index}"), section, cx)
     }
 }
 
@@ -1328,10 +1346,11 @@ impl Render for Sections {
             let columns = if std::mem::take(wide) { wide_columns } else { columns };
             let mut grid = div().flex().flex_col().gap(px(SPACE_MD)).w_full();
             let mut drained: Vec<AnyElement> = std::mem::take(cards);
+            let columns = columns.min(drained.len());
             while !drained.is_empty() {
                 let rest = drained.split_off(drained.len().min(columns));
                 let row_cards = std::mem::replace(&mut drained, rest);
-                // A row short of cards keeps their width: empty places beside them.
+                // A single card can use the full row. Keep columns aligned in larger grids.
                 let short = columns - row_cards.len();
                 let row = div()
                     .flex()

@@ -11,7 +11,8 @@
 //! | TikTok | yes (browser extension; off air, set when the next live starts) | no | no | no | |
 //!
 //! Twitch and Kick let only the channel owner change these: a moderator sees them, can't change them.
-//! The page lists every platform that is set up, with whether it's live (since when, how many watch),
+//! The page names live platforms first and groups disconnected accounts below the cards. Cards show
+//! whether a channel is live (since when, how many watch),
 //! what it says now and why it can't be changed when it can't. Ads, markers, clips and snoozes need a
 //! live and are off without one. Off air a card shows the last live's title (or YouTube's next one),
 //! read with no login, and what was set here for the next live. Like the Polls page, what the platforms said last lives here and a
@@ -578,15 +579,12 @@ fn access(e: &Engine) -> Access {
 
 /// The page's status line: what is going on, what the last change did, or nothing.
 fn status_line(seen: &Seen) -> (&'static str, String) {
-    let access = &seen.access;
     if seen.busy {
         ("busy", tr("stream.working").into())
     } else if seen.received == 0 {
         ("busy", tr("stream.checking").into())
     } else if !seen.note.is_empty() {
         (if seen.trouble { "down" } else { "up" }, seen.note.clone())
-    } else if !access.shown.iter().any(|shown| *shown) {
-        ("off", tr("stream.accounts_needed").into())
     } else {
         // Each card says its own state: nothing to add.
         ("", String::new())
@@ -2148,9 +2146,7 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
     } else {
         String::new()
     };
-    let (health, short, tip) = if !ready {
-        ("off", tr(access.state[i]), access.why[i].clone())
-    } else if !info.error.is_empty() {
+    let (health, short, tip) = if !info.error.is_empty() {
         ("down", tr("stream.state_read_failed"), info.error.clone())
     } else if info.live == Some(true) && i == TIKTOK && info.paused {
         (
@@ -2168,6 +2164,8 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
             tr("stream.state_testing"),
             tr("stream.state_testing_tip").to_string(),
         )
+    } else if !ready {
+        ("off", tr(access.state[i]), access.why[i].clone())
     } else if info.live == Some(false) {
         (
             "standby",
@@ -2180,19 +2178,6 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
     let mut card = json!({"card": true, "brand": slug, "title": name,
         "state": {"health": health, "text": short, "tip": tip}});
     let key = |what: &str| format!("{slug}.{what}");
-    // Not connected or not logged in: nothing to show but why, and the way to Accounts.
-    if matches!(
-        access.state[i],
-        "stream.state_disconnected" | "stream.state_login" | "stream.state_setup"
-    ) {
-        card["lines"] = json!([{"icon": "info", "text": access.why[i], "muted": true}]);
-        let mut list = vec![accounts_button(&key("accounts"))];
-        if i == YOUTUBE {
-            list.push(button(&key("studio"), tr("btn.youtube_studio"), "external-link"));
-        }
-        card["buttons"] = list.into();
-        return card;
-    }
     let mut lines = Vec::new();
     if !info.error.is_empty() {
         lines.push(json!({"icon": "circle-alert", "text": trf("stream.read_failed", &[("error", &info.error)]), "muted": true}));
@@ -2200,9 +2185,6 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
         let (headline, muted) = match () {
             _ if !info.title.is_empty() => (info.title.as_str(), info.last_live),
             _ if i == TIKTOK && info.live == Some(true) => (tr("stream.tiktok_title_unknown"), true),
-            _ if i == TIKTOK => (tr("stream.not_live"), true),
-            // Kick and YouTube say a title only for a live (or a broadcast to come).
-            _ if info.live == Some(false) && i != TWITCH => (tr("stream.not_live"), true),
             _ => (tr("stream.no_title"), true),
         };
         card["headline"] = headline.into();
@@ -2275,13 +2257,17 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
     if let Some((icon, text)) = details_line(info, i) {
         lines.push(json!({"icon": icon, "text": text, "muted": true}));
     }
-    if ADS[i] && ready && !info.ads.is_empty() {
+    let offline_tools = ADS[i] && ready && info.live == Some(false);
+    if ADS[i]
+        && ready
+        && !info.ads.is_empty()
+        && !(offline_tools && (info.ads == tr("stream.ads_live_only") || info.ads == tr("stream.ads_youtube_offline")))
+    {
         lines.push(json!({"icon": "megaphone", "text": info.ads, "muted": info.live != Some(true)}));
     }
     if !ready {
         lines.push(json!({"icon": "info", "text": access.why[i], "muted": true}));
     }
-    card["lines"] = lines.into();
     let mut list = vec![form_button(
         &key("edit"),
         &format!("stream_info.{slug}"),
@@ -2342,6 +2328,7 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
                         if !busy.is_empty() {
                             busy
                         } else if info.stream_inputs.is_empty() {
+                            lines.push(json!({"icon":"info", "text":tr("stream.youtube_no_keys"), "muted":true}));
                             tr("stream.youtube_no_keys")
                         } else {
                             ""
@@ -2361,46 +2348,57 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
         }
         list.push(button(&key("studio"), tr("btn.youtube_studio"), "external-link"));
     }
-    if i == KICK && info.ads_login {
+    // Keep the reason visible once, even when several buttons share it.
+    if offline_tools {
+        let reason = if i == TWITCH {
+            tr("stream.twitch_live_tools")
+        } else {
+            tr("stream.ads_live_only")
+        };
+        lines.push(json!({"icon":"info", "text":reason, "muted":true}));
+    } else if ready && info.ads_unavailable && info.ads.is_empty() && ADS[i] {
+        lines.push(json!({"icon":"info", "text":tr("stream.ads_unavailable"), "muted":true}));
+    }
+    card["lines"] = lines.into();
+    if (i == KICK && info.ads_login)
+        || access.state[i] == "stream.state_login"
+        || (i == TIKTOK && matches!(access.state[i], "stream.state_offline" | "stream.state_setup"))
+    {
         list.push(accounts_button(&key("accounts")));
     }
     card["buttons"] = list.into();
     card
 }
 
+fn disconnected(seen: &Seen, i: usize) -> bool {
+    seen.access.state[i] == "stream.state_disconnected"
+}
+
 fn overview(seen: &Seen) -> Option<String> {
-    let mut live = 0u64;
-    let mut offline = 0;
-    let mut unknown = 0;
+    let mut live = Vec::new();
+    let mut offline = Vec::new();
     let mut viewers = Some(0u64);
-    for i in (0..4).filter(|i| seen.access.shown[*i]) {
+    for (i, &(_, name)) in PLATFORMS.iter().enumerate() {
+        if !seen.access.shown[i] || disconnected(seen, i) || !seen.info[i].error.is_empty() {
+            continue;
+        }
         let info = &seen.info[i];
-        match info.live.filter(|_| info.error.is_empty()) {
+        match info.live {
             Some(true) => {
-                live += 1;
+                live.push(name);
                 viewers = viewers
                     .zip(seen.viewers[i].or(info.viewers))
                     .map(|(sum, count)| sum.saturating_add(count));
             }
-            Some(false) => offline += 1,
-            None => {
-                unknown += 1;
-                viewers = None;
-            }
+            Some(false) => offline.push(name),
+            None => {}
         }
     }
-    if live + offline + unknown == 0 {
-        return None;
+    if live.is_empty() {
+        return (!offline.is_empty()).then(|| trf("stream.offline_on", &[("platforms", &offline.join(", "))]));
     }
-    let mut text = trf(
-        "stream.overview",
-        &[
-            ("live", &live.to_string()),
-            ("offline", &offline.to_string()),
-            ("unknown", &unknown.to_string()),
-        ],
-    );
-    if let Some(count) = viewers.filter(|_| live > 0) {
+    let mut text = trf("stream.overview", &[("platforms", &live.join(", "))]);
+    if let Some(count) = viewers {
         text.push(' ');
         text.push_str(&trf("stream.total_viewers", &[("count", &count.to_string())]));
     }
@@ -2586,40 +2584,71 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
 
 fn model(seen: &Seen) -> Vec<Value> {
     let (health, text) = status_line(seen);
-    let mut top = vec![
-        form_button(
-            "edit",
-            "stream_info",
-            tr("btn.edit_stream"),
-            "pencil",
-            &none_why(seen, TITLE, false),
-        ),
-        form_button(
-            "run_ad",
-            "stream_ad",
-            tr("btn.run_ad"),
-            "megaphone",
-            &none_why_ads(seen),
-        ),
-        companion_button(),
-        button("refresh", tr("btn.refresh"), "refresh-cw"),
-    ];
-    if !seen.access.shown.iter().any(|shown| *shown) {
-        top = vec![accounts_button("accounts"), companion_button()];
+    let configured = seen.access.shown.iter().any(|shown| *shown);
+    let mut rows = Vec::new();
+    let mut sections = Vec::new();
+    if configured {
+        let mut top = vec![
+            form_button(
+                "edit",
+                "stream_info",
+                tr("btn.edit_stream"),
+                "pencil",
+                &none_why(seen, TITLE, false),
+            ),
+            form_button(
+                "run_ad",
+                "stream_ad",
+                tr("btn.run_ad"),
+                "megaphone",
+                &none_why_ads(seen),
+            ),
+            companion_button(),
+            button("refresh", tr("btn.refresh"), "refresh-cw"),
+        ];
+        top.retain(|b| b["enabled"] != false);
+        for b in &mut top {
+            b["keepLabel"] = true.into();
+        }
+        rows.push(json!({"about": overview(seen).unwrap_or_default(), "control": buttons(top)}));
+    } else {
+        let mut accounts = accounts_button("accounts");
+        accounts["primary"] = true.into();
+        accounts["keepLabel"] = true.into();
+        let mut companion = companion_button();
+        companion["keepLabel"] = true.into();
+        sections.push(json!({"kind":"empty", "id":"stream-setup", "icon":"radio",
+            "title":tr("stream.hint"), "about":tr("stream.accounts_needed"), "buttons":[accounts, companion]}));
     }
-    // The introduction beside the buttons for every platform; under them, what is going on, if anything.
-    let mut rows = vec![json!({"about": tr("stream.hint"), "control": buttons(top)})];
     if !text.is_empty() {
         rows.push(json!({"status": state(health, &text)}));
-    }
-    if let Some(text) = overview(seen) {
-        rows.push(json!({"status": state("", &text)}));
     }
     if let Some((obs_health, obs_text)) = obs_summary(seen) {
         rows.push(json!({"status": state(obs_health, &obs_text)}));
     }
-    let mut sections = vec![json!({"title": "", "icon": "", "rows": rows})];
-    sections.extend((0..4).filter(|i| seen.access.shown[*i]).map(|i| platform_card(seen, i)));
+    if !rows.is_empty() {
+        sections.push(json!({"title": "", "icon": "", "rows": rows}));
+    }
+    let shown = |i: &usize| seen.access.shown[*i];
+    let mut cards: Vec<_> = (0..4).filter(shown).filter(|i| !disconnected(seen, *i)).collect();
+    cards.sort_by_key(|&i| seen.info[i].live != Some(true));
+    sections.extend(cards.into_iter().map(|i| platform_card(seen, i)));
+    let missing: Vec<_> = (0..4)
+        .filter(shown)
+        .filter(|i| disconnected(seen, *i))
+        .map(|i| PLATFORMS[i].1)
+        .collect();
+    if !missing.is_empty() {
+        let mut actions = vec![accounts_button("accounts")];
+        if seen.access.shown[YOUTUBE] && disconnected(seen, YOUTUBE) {
+            actions.push(button("youtube.studio", tr("btn.youtube_studio"), "external-link"));
+        }
+        for b in &mut actions {
+            b["keepLabel"] = true.into();
+        }
+        sections.push(json!({"kind":"connection", "id":"disconnected", "icon":"unplug",
+            "title":tr("stream.state_disconnected"), "about":missing.join(", "), "buttons":actions}));
+    }
     if let Some(obs_section) = obs_outputs_section(seen) {
         sections.push(obs_section);
     }
@@ -4014,7 +4043,7 @@ mod tests {
     }
 
     #[test]
-    fn every_platform_set_up_is_a_card_with_what_it_shows_and_why_it_cant_change() {
+    fn cards_show_metadata_and_access_while_disconnected_accounts_share_setup() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut seen = ready([false, true, false, false]);
         seen.access.shown = [true, true, true, true];
@@ -4035,8 +4064,8 @@ mod tests {
             ..Info::default()
         };
         let sections = model(&seen);
-        let cards: Vec<&str> = sections[1..].iter().map(|s| s["brand"].as_str().unwrap()).collect();
-        assert_eq!(cards, ["twitch", "kick", "youtube", "tiktok"]);
+        let cards: Vec<&str> = sections[1..].iter().filter_map(|s| s["brand"].as_str()).collect();
+        assert_eq!(cards, ["twitch", "kick", "tiktok"]);
         // A moderator sees the owner's stream: the title first, the category and tags as chips, and why
         // it can't be changed, in a word and in full.
         let twitch = card(&sections, "twitch");
@@ -4065,20 +4094,16 @@ mod tests {
         assert_eq!(kick["lines"][0]["text"], trf("stream.ads_left", &[("count", "2")]));
         assert_eq!(find_button(&sections, "kick.edit")["form"], "stream_info.kick");
         assert!(find_button(&sections, "kick.edit")["enabled"].is_null());
-        // Not connected: only why, and the way to Accounts.
-        let youtube = card(&sections, "youtube");
-        assert!(youtube["headline"].is_null());
-        assert_eq!(youtube["lines"][0]["text"], "connect it");
-        assert_eq!(youtube["buttons"].as_array().unwrap().len(), 2);
-        assert_eq!(youtube["buttons"][0]["go"], "Accounts");
-        assert_eq!(youtube["buttons"][1]["id"], "youtube.studio");
-        // TikTok offline: its card says so, and that it isn't live (not that the title is unknown).
+        let missing = sections.last().unwrap();
+        assert_eq!(missing["about"], "YouTube");
+        assert_eq!(missing["buttons"][0]["go"], "Accounts");
+        assert_eq!(missing["buttons"][1]["id"], "youtube.studio");
         let tiktok = card(&sections, "tiktok");
         assert_eq!(tiktok["state"]["text"], tr("stream.state_offline"));
-        assert_eq!(tiktok["headline"], tr("stream.not_live"));
+        assert_eq!(tiktok["headline"], tr("stream.no_title"));
         // The top: the buttons for every platform and the combined overview.
-        assert_eq!(sections[0]["rows"].as_array().unwrap().len(), 2);
-        assert_eq!(sections[0]["rows"][1]["status"]["text"], overview(&seen).unwrap());
+        assert_eq!(sections[0]["rows"].as_array().unwrap().len(), 1);
+        assert!(overview(&seen).is_none());
         assert!(find_button(&sections, "edit")["enabled"].is_null());
         // Nothing set up: no card, and the way to Accounts.
         let none = model(&Seen {
@@ -4086,7 +4111,7 @@ mod tests {
             ..Seen::default()
         });
         assert_eq!(none.len(), 1);
-        assert_eq!(none[0]["rows"][1]["status"]["text"], tr("stream.accounts_needed"));
+        assert_eq!(none[0]["about"], tr("stream.accounts_needed"));
         assert_eq!(find_button(&none, "accounts")["go"], "Accounts");
         // Busy: nothing starts.
         let mut busy = seen.clone();
@@ -4094,6 +4119,42 @@ mod tests {
         let busy = model(&busy);
         assert_eq!(find_button(&busy, "kick.edit")["enabled"], false);
         assert_eq!(busy[0]["rows"][1]["status"]["health"], "busy");
+    }
+
+    #[test]
+    fn disconnected_accounts_share_one_route_and_never_count_as_live() {
+        let mut seen = ready([false; 4]);
+        seen.access.state = ["stream.state_disconnected"; 4];
+        seen.info[TWITCH].live = Some(true);
+        let page = model(&seen);
+        assert!(overview(&seen).is_none());
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[1]["about"], "Twitch, Kick, YouTube, TikTok");
+        assert_eq!(page[1]["buttons"].as_array().unwrap().len(), 2);
+        assert_eq!(page[1]["buttons"][0]["go"], "Accounts");
+        assert_eq!(page[1]["buttons"][1]["id"], "youtube.studio");
+        let actions = page[0]["rows"][0]["control"]["buttons"].as_array().unwrap();
+        assert!(actions.iter().all(|b| b["enabled"] != false));
+        assert!(actions.iter().all(|b| b["keepLabel"] == true));
+    }
+
+    #[test]
+    fn a_live_read_only_channel_leads_and_offline_controls_explain_their_limits() {
+        let mut seen = ready([true, false, false, false]);
+        seen.access.shown = [true, true, false, false];
+        seen.info[TWITCH].live = Some(false);
+        seen.info[TWITCH].ads = tr("stream.ads_live_only").into();
+        seen.info[KICK].live = Some(true);
+        let page = model(&seen);
+        assert_eq!(page[2]["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(page[1]["brand"], "kick");
+        assert_eq!(page[1]["state"]["text"], tr("stream.state_live"));
+        assert_eq!(page[1]["lines"][1]["text"], seen.access.why[KICK]);
+        assert_eq!(page[2]["lines"][0]["text"], tr("stream.twitch_live_tools"));
+        assert_eq!(
+            page[0]["rows"][0]["about"],
+            trf("stream.overview", &[("platforms", "Kick")])
+        );
     }
 
     #[test]
@@ -4328,17 +4389,14 @@ mod tests {
             let view = json!({"request": "StreamerzCoreView", "domain": "stream"});
             let first = crate::servers::answer(&engine, &view, true).unwrap();
             assert_eq!(
-                first["sections"][0]["rows"][1]["status"]["health"], "busy",
+                first["sections"][1]["rows"][0]["status"]["health"], "busy",
                 "still checking"
             );
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
             let second = crate::servers::answer(&engine, &view, true).unwrap();
-            assert_eq!(
-                second["sections"][0]["rows"][1]["status"]["text"],
-                tr("stream.accounts_needed")
-            );
+            assert_eq!(second["sections"][0]["about"], tr("stream.accounts_needed"));
             let act = |action: &str| {
                 let request = json!({"request": "StreamerzCoreAction", "domain": "stream", "action": action});
                 crate::servers::answer(&engine, &request, true).unwrap()
@@ -4539,7 +4597,6 @@ mod tests {
             "twitch.clip",
             "kick.ad",
             "youtube.ad",
-            "run_ad",
         ] {
             let button = find_button(&page, id);
             assert_eq!(button["enabled"], false, "{id}");
@@ -4586,6 +4643,7 @@ mod tests {
         now.info[YOUTUBE].viewers = Some(20);
         now.viewers[TWITCH] = Some(15);
         let text = overview(&now).unwrap();
+        assert!(text.contains("Twitch, YouTube"));
         assert!(text.contains(&trf("stream.total_viewers", &[("count", "35")])));
         now.info[YOUTUBE].viewers = None;
         assert!(!overview(&now).unwrap().contains("35"));
@@ -4613,7 +4671,7 @@ mod tests {
             now.info[TIKTOK] = info;
             assert_eq!(
                 overview(&now).unwrap(),
-                trf("stream.overview", &[("live", "0"), ("offline", "4"), ("unknown", "0")])
+                trf("stream.offline_on", &[("platforms", "Twitch, Kick, YouTube, TikTok")])
             );
         });
     }
@@ -5229,7 +5287,6 @@ mod tests {
             "twitch.clip",
             "kick.ad",
             "youtube.ad",
-            "run_ad",
         ] {
             let btn = find_button(&page, id);
             assert_eq!(btn["enabled"], false, "{id} disabled before initial read");
@@ -5289,7 +5346,11 @@ mod tests {
         assert_eq!(find_button(&page, "twitch.ad")["enabled"], false);
         assert_eq!(find_button(&page, "twitch.snooze")["enabled"], false);
         assert_eq!(find_button(&page, "kick.ad")["enabled"], false);
-        assert_eq!(find_button(&page, "run_ad")["enabled"], false);
+        assert!(!page[0]["rows"][0]["control"]["buttons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["id"] == "run_ad"));
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             assert_eq!(
