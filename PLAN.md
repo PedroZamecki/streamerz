@@ -7,6 +7,8 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
 
 ### Fixes from 1.14.0
 
+- [ ] Kick follows: use signed individual `channel.followed` events for the watched broadcaster. The hosted relay and the local app route require live verification and deployment before this is complete.
+
 - [x] Streamerz account resumes at start: a saved sign-in is unlocked without a keyring prompt and
   refreshed once, like Twitch. "Resume sign-in" only shows when the keyring is locked or the API is down.
 - [x] Sign-in pages: the browser tab after every login (Streamerz account, Twitch, Kick, YouTube,

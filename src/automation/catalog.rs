@@ -402,6 +402,9 @@ fn twitch_category(rest: &str) -> &'static str {
 
 /// Helpful description of what a trigger does and when it fires.
 pub fn trigger_description(code: u32, _raw_name: &str, title: &str, category: &str) -> String {
+    if code == crate::kick::T_KICK_FOLLOW {
+        return crate::i18n::tr("automation.kick_follow_description").into();
+    }
     if let Some(text) = crate::docs::summary("trigger", code) {
         return text.into();
     }
@@ -482,7 +485,6 @@ not one you made). clipUrl holds the clip's address."
         30001..=30004 => format!("Fires on VoiceMod voice changer event: {title}."),
         33001..=33012 => format!("Fires on Meld Studio streaming and broadcast event: {title}."),
         35010 => "Fires on every chat message in the Kick chat.".into(),
-        35011 => "Fires when someone follows the channel on Kick.".into(),
         35014 => "Fires when someone subscribes on Kick.".into(),
         35026 => "Fires when an ad break starts on Kick.".into(),
         35027 => "Fires when an ad break ends on Kick.".into(),

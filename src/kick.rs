@@ -5,6 +5,8 @@
 //! - Official Kick API v1 with OAuth (client ID + secret) for sending chat, moderation, and channel updates.
 //! - Triggers (35001..=35025) and sub-actions (35001..=35043, 35101..=35113).
 
+pub(crate) mod follows;
+
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
@@ -121,6 +123,8 @@ pub struct KickConfig {
     pub chatroom_id: Option<u64>,
     /// Not connected at start (it is by default, once there is a channel).
     pub manual_connect: bool,
+    /// Use Kick's signed channel.followed deliveries for this connection.
+    pub follow_webhook: bool,
     pub client_id: String,
     pub client_secret: String,
     pub broadcaster: Option<KickAccount>,
@@ -771,7 +775,8 @@ fn monitor_pusher(
         tokio::select! {
             biased;
             () = logout => disconnect_pusher(&engine, &connected),
-            () = reader => {}
+            () = reader => {},
+            () = follows::watch_channel(&engine) => {}
         }
     }
 }
@@ -1966,17 +1971,7 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 ..Default::default()
             });
         }
-        "FollowersUpdated" => {
-            // Also sent on unfollows and with no name for some; only named follows fire.
-            let name = data["username"].as_str().unwrap_or("");
-            if name.is_empty() || data["followed"] == false {
-                return;
-            }
-            let id = data.get("user_id").or_else(|| data.get("id"));
-            kick_user(&mut args, &json!({"username": name, "id": id}));
-            args.insert("followersCount".into(), data["followersCount"].clone());
-            kick(engine, T_KICK_FOLLOW, "KickFollow", "Follow", &args);
-        }
+        "FollowersUpdated" => follows::pusher(engine, channel, data),
         "StreamerIsLive" | "LivestreamStarted" | "StreamOnline" => {
             let l = &data["livestream"];
             let started = l["created_at"].as_str().map_or_else(now, String::from);
@@ -2977,7 +2972,7 @@ mod tests {
         };
         config.actions = serde_json::from_value(json!({"actions": [
             on("authed", T_KICK_AUTHENTICATED), on("up", T_KICK_CONNECTED), on("down", T_KICK_DISCONNECTED),
-            on("pin", T_KICK_MESSAGE_PINNED)]}))
+            on("pin", T_KICK_MESSAGE_PINNED), on("follow", T_KICK_FOLLOW)]}))
         .unwrap();
 
         let (tx, _rx) = watch::channel(config);
@@ -3008,7 +3003,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut ran: Vec<String> = engine.history().iter().map(|r| r.name.clone()).collect();
         ran.sort();
-        assert_eq!(ran, ["authed", "down", "pin", "up"]);
+        assert_eq!(ran, ["authed", "down", "follow", "pin", "up"]);
+        let history = engine.history();
+        let follow = history.iter().find(|r| r.name == "follow").unwrap();
+        assert_eq!(follow.args["user"], "Follower1");
+        assert_eq!(follow.args["userId"], 55);
     }
 
     /// A socket that goes quiet (no close, no pong) is dropped and opened again: chat didn't just stop.

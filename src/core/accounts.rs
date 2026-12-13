@@ -1821,6 +1821,7 @@ const TIKTOK_ADVANCED: &[F] = &[
 const KICK_ADVANCED: &[F] = &[
     ("clientId", "accounts.field.client_id", Text),
     ("clientSecret", "accounts.field.client_secret", Secret),
+    ("followWebhook", "accounts.field.kick_follow_webhook", Bool),
 ];
 
 fn advanced_platform(kind: &str) -> Option<P> {
@@ -1852,6 +1853,7 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
         P::Kick => {
             item["clientId"] = config.kick.client_id.clone().into();
             item["clientSecret"] = config.kick.client_secret.clone().into();
+            item["followWebhook"] = config.kick.follow_webhook.into();
         }
         P::TikTok => {
             item["sendGap"] = (config.tiktok.send_gap().as_millis() as u64).into();
@@ -1918,6 +1920,9 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
         P::Kick => {
             config.kick.client_id = text("clientId");
             config.kick.client_secret = text("clientSecret");
+            if let Some(enabled) = on("followWebhook") {
+                config.kick.follow_webhook = enabled;
+            }
         }
         P::YouTube => {
             config.youtube.video_id = crate::youtube::clean_youtube_video(&text("videoId"));
@@ -3342,6 +3347,11 @@ mod tests {
             );
             assert_eq!(saved["status"], "ok");
             assert_eq!(engine.config().kick.client_id, "abc");
+            let saved = ask(
+                json!({"request":"StreamerzEditEntity","kind":"account_kick","changes":[{"field":2,"value":true}]}),
+            );
+            assert_eq!(saved["status"], "ok");
+            assert!(engine.config().kick.follow_webhook);
             let set =
                 ask(json!({"request":"StreamerzCoreSetting","domain":"accounts","key":"kick.autostart","value":false}));
             assert_eq!(set["status"], "ok");

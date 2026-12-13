@@ -296,6 +296,7 @@ pub struct Engine {
     twitch: RefCell<Option<crate::twitch::TwitchHandle>>,
     obs: RefCell<Option<Rc<dyn crate::ports::ObsPort>>>,
     kick: RefCell<Option<crate::kick::KickHandle>>,
+    pub(crate) kick_webhook: crate::kick::follows::Webhook,
     youtube: RefCell<Option<crate::youtube::YouTubeHandle>>,
     tiktok: RefCell<Option<crate::tiktok::TikTokHandle>>,
     /// The Streamerz for TikTok extension, when connected (sending through the browser).
@@ -754,6 +755,7 @@ impl Engine {
             twitch: RefCell::default(),
             obs: RefCell::default(),
             kick: RefCell::default(),
+            kick_webhook: Default::default(),
             youtube: RefCell::default(),
             tiktok: RefCell::default(),
             tiktok_bridge: Default::default(),

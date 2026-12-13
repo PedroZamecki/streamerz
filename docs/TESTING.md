@@ -1042,3 +1042,23 @@ was lower (6.5 against 7.5 MB).
 This pass did not exercise hosted storage, the signed-in desktop dialogs against production, real
 payments, Windows runtime, cross-distribution recovery, release packaging, signing, store publishing,
 GitHub workflows or the version's idle memory and CPU measurements.
+
+
+## Kick individual follows (2026-12-13)
+
+The local web integration uses real Supabase sessions and the Worker runtime, with Kick simulated. It checks 16 individual signed events, duplicate suppression, an invalid signature and reconnect replay. Kick production delivery, hosted deployment and the signed-in desktop journey remain to be verified. Public Pusher observation on YoDa and other live channels showed follower totals rising while no follow messages arrived.
+
+On December 13, 2026, an isolated dev build on DISPLAY=:99 watched xQc with one
+enabled Kick Follow action and no steps. From 21:42:45 to 22:13:45 UTC, all 32
+one-minute samples showed a connection and zero History entries. Followers went
+from 1,983,709 to 1,984,200 (+491 net). A separate public socket from 21:41:57
+to 22:12:57 UTC received 5,356 chat messages, one subscription and no follows.
+An injected follow in a separate control instance produced one History entry.
+
+The hosted route was tested locally with simulated Kick signatures. Set
+`STREAMERZ_KICK_TEST` to the absolute Rust test binary reported by `cargo test kick::`
+and run `npm run test:integration` in streamerz-web. All 16 named test followers
+reached the desktop History through the local Worker and authenticated WebSocket.
+The Kick suite passed 32 tests with that integration test skipped by default.
+Formatting, Clippy with warnings denied, locale validation and wide and narrow
+Kick settings screenshots passed. No production webhook was available for this run.

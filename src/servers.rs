@@ -3038,6 +3038,10 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
         }
         Err(error) => return Err(error),
     };
+    if method == "POST" && path == "/kick/follows" {
+        let status = e.kick_webhook.receive(e, &headers, &body).await;
+        return http_json_response(&mut tcp, status, None, None, None).await;
+    }
     if method == "POST" && path == "/sounds/board/play" {
         let (status, answer) = crate::core::sounds::board_press(e, &body);
         return http_json_response(&mut tcp, status, Some(answer), cors_origin, None).await;

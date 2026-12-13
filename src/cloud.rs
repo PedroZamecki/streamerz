@@ -137,6 +137,7 @@ pub struct Status {
 #[derive(Default)]
 pub struct Cloud {
     pub operation: Mutex<()>,
+    pub(crate) session_changed: tokio::sync::Notify,
     session: RefCell<Option<Session>>,
     status: RefCell<Status>,
     pending_backup: RefCell<Option<(String, String)>>,
@@ -255,6 +256,16 @@ async fn send<T: DeserializeOwned>(method: &str, path: &str, token: Option<&str>
 }
 
 impl Cloud {
+    #[cfg(test)]
+    pub(crate) fn local_test_session(&self, port: u16, access: String) {
+        TEST_SETUP_ORIGIN.set(format!("http://127.0.0.1:{port}")).unwrap();
+        *self.session.borrow_mut() = Some(Session {
+            access,
+            refresh: String::new(),
+            expires: Instant::now() + Duration::from_secs(180),
+        });
+    }
+
     pub fn status(&self) -> std::cell::Ref<'_, Status> {
         self.status.borrow()
     }
@@ -332,11 +343,15 @@ impl Cloud {
             return Err(Error::Protocol);
         }
         let refresh = issued.refresh_token.clone();
+        let signed_in = self.has_session();
         *self.session.borrow_mut() = Some(Session {
             access: issued.access_token,
             refresh: issued.refresh_token,
             expires: Instant::now() + Duration::from_secs(issued.expires_in),
         });
+        if !signed_in {
+            self.session_changed.notify_waiters();
+        }
         let saved = tokio::task::spawn_blocking(move || {
             let path = saved_path().ok_or(Error::Store)?;
             crate::secrets::save_cloud(&path, refresh.as_bytes()).map_err(|_| Error::Store)
@@ -366,7 +381,7 @@ impl Cloud {
         Ok(())
     }
 
-    async fn access_with(&self, interactive: bool) -> Result<String> {
+    pub(crate) async fn access_with(&self, interactive: bool) -> Result<String> {
         if let Some(token) = self
             .session
             .borrow()
@@ -461,6 +476,7 @@ impl Cloud {
 
     fn forget(&self) -> Result<()> {
         *self.session.borrow_mut() = None;
+        self.session_changed.notify_waiters();
         *self.status.borrow_mut() = Status::default();
         *self.pending_backup.borrow_mut() = None;
         forget_saved()
