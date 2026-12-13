@@ -1018,7 +1018,18 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             let a = req.get("action").cloned().unwrap_or_default();
             let args = req.get("args").and_then(Value::as_object).cloned().unwrap_or_default();
             let what = a.get("name").or(a.get("id")).and_then(Value::as_str).unwrap_or("");
+            // An assistant (MCP marks its requests) never runs an action that takes a picture of OBS.
+            let assistant = req.get("assistant").and_then(Value::as_bool) == Some(true);
             match find_action(e, &a) {
+                Some(action)
+                    if assistant
+                        && crate::core::obs_layout::action_shows_a_picture(&e.config().actions.actions, &action) =>
+                {
+                    error(
+                        &id,
+                        "this action takes a picture of what OBS shows, which is never given to an assistant",
+                    )
+                }
                 Some(action) => match e.queue(&action, args) {
                     Some(args) => ok(&id, json!({"args": args})),
                     None => error(&id, &format!("The action '{what}' is disabled")),

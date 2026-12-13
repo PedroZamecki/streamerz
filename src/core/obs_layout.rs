@@ -41,6 +41,45 @@ pub fn shows_a_picture(code: u64, item: &serde_json::Map<String, Value>) -> bool
                 .any(|v| v.as_u64().is_some_and(|c| SCREENSHOTS.contains(&c))))
 }
 
+/// Whether running action `id` for an assistant could give it a picture of what OBS or Meld Studio
+/// shows: any of its steps (nested ones included) or of the actions it runs takes a screenshot.
+pub fn action_shows_a_picture(actions: &[crate::model::Action], id: &str) -> bool {
+    fn step(obj: &Map<String, Value>, next: &mut Vec<String>) -> bool {
+        if let Some(code) = obj.get("type").and_then(Value::as_u64) {
+            if shows_a_picture(code, obj) {
+                return true;
+            }
+            if code == 4 {
+                if let Some(id) = obj.get("actionId").and_then(Value::as_str) {
+                    next.push(id.to_owned());
+                }
+            }
+        }
+        obj.values().any(|value| inner(value, next))
+    }
+    fn inner(value: &Value, next: &mut Vec<String>) -> bool {
+        match value {
+            Value::Object(obj) => step(obj, next),
+            Value::Array(items) => items.iter().any(|item| inner(item, next)),
+            _ => false,
+        }
+    }
+    let mut next = vec![id.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = next.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(action) = actions.iter().find(|a| a.id == id) else {
+            continue;
+        };
+        if action.sub_actions.iter().any(|obj| step(obj, &mut next)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// A source kind without its version (`text_gdiplus_v3` is `text_gdiplus`).
 fn unversioned(kind: &str) -> &str {
     match kind.rsplit_once("_v") {
@@ -727,6 +766,34 @@ pub async fn stage_shot(engine: &Rc<crate::engine::Engine>, req: &Value) -> Resu
 mod tests {
     use super::*;
     use crate::ports::fakes::FakeObs;
+
+    #[test]
+    fn an_assistant_cannot_run_an_action_that_takes_a_screenshot() {
+        let action = |id: &str, steps: Value| crate::model::Action {
+            id: id.into(),
+            sub_actions: serde_json::from_value(steps).unwrap(),
+            ..Default::default()
+        };
+        let all = vec![
+            action("plain", json!([{"type": 1002, "value": 10}])),
+            action("shot", json!([{"type": 48, "sourceName": "Cam"}])),
+            action("calls", json!([{"type": 4, "actionId": "shot"}])),
+            action(
+                "nested",
+                json!([{"type": 120, "subActions": [{"type": 46, "requestType": "GetSourceScreenshot"}]}]),
+            ),
+            action(
+                "loop",
+                json!([{"type": 4, "actionId": "loop"}, {"type": 4, "actionId": "plain"}]),
+            ),
+        ];
+        assert!(!action_shows_a_picture(&all, "plain"));
+        assert!(action_shows_a_picture(&all, "shot"));
+        assert!(action_shows_a_picture(&all, "calls"));
+        assert!(action_shows_a_picture(&all, "nested"));
+        assert!(!action_shows_a_picture(&all, "loop"), "a loop ends");
+        assert!(!action_shows_a_picture(&all, "missing"));
+    }
 
     #[test]
     fn an_assistant_cannot_run_a_screenshot_sub_action() {

@@ -455,7 +455,7 @@ impl Client {
             }
             "list_actions" => self.ask(json!({"request": "GetActions"})).await,
             "run_action" => {
-                self.ask(json!({"request": "DoAction", "action": {"id": s("action"), "name": s("action")}, "args": a["args"]}))
+                self.ask(json!({"request": "DoAction", "action": {"id": s("action"), "name": s("action")}, "args": a["args"], "assistant": true}))
                     .await
             }
             "list_triggers" => {
@@ -789,7 +789,14 @@ impl Client {
                 .await
             }
             "ui" => self.ask(json!({"request": "StreamerzUi", "do": s("do")})).await,
-            "request" => self.ask(a["json"].clone()).await,
+            "request" => {
+                // Raw requests are an assistant's too: the same pictures stay refused.
+                let mut json = a["json"].clone();
+                if json["request"] == "DoAction" {
+                    json["assistant"] = true.into();
+                }
+                self.ask(json).await
+            }
             _ => Err(crate::error::StreamerzError::not_found(format!("no tool {name}"))),
         }
     }
