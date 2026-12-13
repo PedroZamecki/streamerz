@@ -7,7 +7,8 @@ use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    input::{Input, InputState},
+    input::{Input, InputContentType, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenuItem},
     ActiveTheme, Disableable, Sizable, WindowExt,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -111,12 +112,27 @@ impl Prompt {
     pub fn new(model: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let needs_input = !matches!(
             model["kind"].as_str(),
-            Some("report" | "wait" | "notice" | "confirm" | "choice")
+            Some("selection" | "report" | "wait" | "notice" | "confirm" | "choice")
         );
         let input = needs_input.then(|| {
-            cx.new(|cx| {
-                InputState::new(window, cx).default_value(model["text"].as_str().unwrap_or_default().to_owned())
-            })
+            let secret = model["kind"] == "secret";
+            let input = cx.new(|cx| {
+                let state = InputState::new(window, cx);
+                if secret {
+                    state.masked(true)
+                } else {
+                    state.default_value(model["text"].as_str().unwrap_or_default().to_owned())
+                }
+            });
+            if secret {
+                cx.subscribe(&input, |prompt, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) && prompt.error.take().is_some() {
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
+            input
         });
         Self {
             autofocus: input.is_some(),
@@ -144,7 +160,10 @@ impl Prompt {
     /// button does, and either way the dialog stays until the core takes the answer.
     pub fn open(prompt: &Entity<Self>, title: String, window: &mut Window, cx: &mut App) {
         let model = &prompt.read(cx).model;
-        let width = if model["kind"] == "report" || model["kind"] == "notice" && model["markdown"] == true {
+        let width = if model["kind"] == "selection"
+            || model["kind"] == "report"
+            || model["kind"] == "notice" && model["markdown"] == true
+        {
             620.
         } else {
             448.
@@ -174,6 +193,24 @@ impl Prompt {
     fn accept(&mut self, cx: &mut Context<Self>) {
         let value = match self.model["kind"].as_str() {
             Some("wait") => return,
+            Some("selection") if self.model["checklist"] == true => {
+                let ids: Vec<_> = self.checked().map(|row| row["id"].clone()).collect();
+                if ids.is_empty() {
+                    return;
+                }
+                Value::Array(ids)
+            }
+            Some("selection") => Value::Bool(true),
+            Some("secret") => {
+                let Some(input) = &self.input else { return };
+                let value = input.read(cx).value();
+                if value.trim().is_empty() {
+                    self.error = Some(crate::error::StreamerzError::validation(tr("dialogs.required")));
+                    cx.notify();
+                    return;
+                }
+                json!({"ticket":self.model["ticket"],"text":value.to_string()})
+            }
             Some("report") if self.model["blocked"] == true => return,
             Some("report") => json!(self.model["yes"] != ""),
             // A confirm with no yes is only acknowledged, by its one button.
@@ -220,6 +257,8 @@ impl Render for Prompt {
         }
         if self.model["kind"] == "report" {
             body = body.child(self.report(cx));
+        } else if self.model["kind"] == "selection" {
+            body = body.child(self.selection(cx));
         } else if confirm || waiting || notice {
             let text = self.model["text"].as_str().unwrap_or_default().to_owned();
             if notice && self.model["markdown"] == true {
@@ -302,11 +341,15 @@ impl Render for Prompt {
             }
         } else if let Some(input) = &self.input {
             let label = self.model["prompt"].as_str().unwrap_or_default().to_owned();
-            body = body.child(label.clone()).child(
+            // Leave room for the focus outline inside the scrolling body.
+            body = body.p(px(SPACE_XS)).child(label.clone()).child(
                 Input::new(input)
                     .small()
                     .min_h(px(CONTROL_HEIGHT))
                     .aria_label(label)
+                    .when(self.model["kind"] == "secret", |input| {
+                        input.content_type(InputContentType::Password)
+                    })
                     .disabled(self.pending),
             );
         }
@@ -322,6 +365,90 @@ impl Render for Prompt {
 }
 
 impl Prompt {
+    fn checked(&self) -> impl Iterator<Item = &Value> {
+        self.model["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["checked"] == true && row["disabled"] != true)
+    }
+
+    fn selection(&self, cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap(px(SPACE_SM)).w_full().min_w_0();
+        if let Some(text) = self.model["text"].as_str().filter(|s| !s.is_empty()) {
+            body = body.child(super::notice::info(text, cx));
+        }
+        for (i, row) in self.model["rows"].as_array().into_iter().flatten().enumerate() {
+            let label = row["label"].as_str().unwrap_or_default().to_owned();
+            let detail = row["detail"].as_str().unwrap_or_default();
+            let line = div()
+                .flex()
+                .items_center()
+                .min_h(px(CONTROL_HEIGHT))
+                .gap(px(SPACE_SM))
+                .flex_shrink_0();
+            if let Some(checked) = row["checked"].as_bool() {
+                body = body.child(
+                    line.justify_between()
+                        .child(
+                            Checkbox::new(("prompt-check", i))
+                                .small()
+                                .label(label)
+                                .checked(checked)
+                                .disabled(self.pending || row["disabled"] == true)
+                                .on_click(cx.listener(move |prompt, checked: &bool, _, cx| {
+                                    prompt.model["rows"][i]["checked"] = (*checked).into();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_color(crate::theme::quiet(cx)).child(detail.to_owned())),
+                );
+                continue;
+            }
+            let specs = row["buttons"].as_array().cloned().unwrap_or_default();
+            let owner = cx.entity().downgrade();
+            let mut line = line.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(label)
+                    .child(super::notice::note(detail, cx)),
+            );
+            for (j, spec) in specs.iter().enumerate() {
+                let id = spec["id"].clone();
+                let name = spec["label"].as_str().unwrap_or_default().to_owned();
+                let button = Button::new(SharedString::from(format!("prompt-row-{i}-{j}")))
+                    .h(px(CONTROL_HEIGHT))
+                    .accessibility_label(name.clone())
+                    .tooltip(name)
+                    .disabled(self.pending)
+                    .on_click(cx.listener(move |prompt, _, _, cx| prompt.answer(id.clone(), cx)));
+                line = line.child(super::body::with_body(button, spec["icon"].as_str(), None, cx));
+            }
+            body = body.child(
+                line.id(("prompt-row", i))
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(row["label"].as_str().unwrap_or_default().to_owned())
+                    .context_menu(move |mut menu, _, _| {
+                        for spec in &specs {
+                            let (id, owner) = (spec["id"].clone(), owner.clone());
+                            let icon = spec["icon"].as_str().unwrap_or_default();
+                            menu = menu.item(
+                                PopupMenuItem::new(spec["label"].as_str().unwrap_or_default().to_owned())
+                                    .icon(gpui_kit::component::Icon::empty().path(format!("icons/{icon}.svg")))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner.update(cx, |prompt, cx| prompt.answer(id.clone(), cx));
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
+        }
+        body
+    }
+
     /// Read-only groups of results, with optional steps the user can mark off.
     fn report(&self, cx: &mut Context<Self>) -> Div {
         use crate::theme::*;
@@ -414,7 +541,7 @@ impl Prompt {
         };
         let yes = if report && notice {
             tr("dialogs.close")
-        } else if confirm || report {
+        } else if confirm || report || self.model["kind"] == "selection" {
             self.model["yes"].as_str().unwrap_or_default()
         } else {
             tr("dialogs.ok")
@@ -434,7 +561,12 @@ impl Prompt {
                 .h(px(CONTROL_HEIGHT))
                 .primary()
                 .label(yes.to_owned())
-                .disabled(self.pending || self.model["blocked"] == true || choice && self.selected.is_none());
+                .disabled(
+                    self.pending
+                        || self.model["blocked"] == true
+                        || choice && self.selected.is_none()
+                        || self.model["checklist"] == true && self.checked().next().is_none(),
+                );
             footer_button(button, cx, |prompt: &mut Self, _, cx| prompt.accept(cx))
         });
         let right = div().flex().gap(px(SPACE_SM)).children(cancel).children(answer);
@@ -686,6 +818,48 @@ mod tests {
         assert!(!answered(&prompt, window, cx));
         press("enter", window, cx);
         assert!(answered(&prompt, window, cx), "Enter answers");
+    }
+
+    #[gpui_kit::test]
+    fn selection_needs_an_enabled_check_and_keeps_disabled_items_out(cx: &mut TestAppContext) {
+        let (window, prompt) = open_in_dialog(
+            json!({"id":1,"kind":"selection","checklist":true,"yes":"Save",
+            "rows":[{"id":"a","label":"A","checked":false},{"id":"b","label":"B","checked":false,"disabled":true}]}),
+            cx,
+        );
+        press("enter", window, cx);
+        assert!(!answered(&prompt, window, cx));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click(("prompt-check", 1usize), cx);
+            assert_eq!(prompt.read(cx).checked().count(), 0);
+            window.click(("prompt-check", 0usize), cx);
+        })
+        .unwrap();
+        settle(window, cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(prompt.read(cx).checked().count(), 1);
+            window.within("dialog").click("answer-prompt", cx);
+        })
+        .unwrap();
+        assert!(answered(&prompt, window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn blank_secret_keeps_the_dialog_open(cx: &mut TestAppContext) {
+        let (window, prompt) = open_in_dialog(json!({"id":2,"kind":"secret","ticket":42,"prompt":"Passphrase"}), cx);
+        press("enter", window, cx);
+        assert!(!answered(&prompt, window, cx));
+        cx.update_window(window.into(), |_, _, cx| assert!(prompt.read(cx).error.is_some()))
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.input("sample", cx);
+        })
+        .unwrap();
+        settle(window, cx);
+        cx.update_window(window.into(), |_, _, cx| assert!(prompt.read(cx).error.is_none()))
+            .unwrap();
+        press("escape", window, cx);
+        assert!(answered(&prompt, window, cx));
     }
 
     #[gpui_kit::test]

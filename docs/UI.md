@@ -329,6 +329,12 @@ For a check or a preview, use a report prompt. Start with a short summary, then 
 task. Each row has a Health state or a Lucide icon, a label and optional detail. Use checkboxes for steps
 only the user can verify. Explain any blocked action in the report and keep it disabled in the footer.
 
+For a selection prompt, show each item with its detail and keep the main action in the footer.
+A checklist requires at least one enabled item. Explain unavailable items above the list. For online
+backups, show plan usage and retention, with Download and Delete on each copy and in its context menu.
+Confirm deletion with the date and size of the copy. A secret prompt starts empty, stays masked and
+accepts its value only through the private renderer ticket. Public prompt reads omit the ticket and value.
+
 For a form with many optional fields, use tabs to separate the main task, rules and replies. Keep the
 buttons visible and let each tab scroll when needed. When a value accepts expressions, offer common
 values in an editable choice so selecting a value is easy and expressions remain available. Preserve an

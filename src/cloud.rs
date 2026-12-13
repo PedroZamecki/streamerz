@@ -17,7 +17,14 @@ const API: &str = "/api/v1/desktop";
 const SNAPSHOT_LIMIT: usize = 100_000;
 const PACK_LIMIT: usize = 4 << 20;
 
+#[cfg(test)]
+static TEST_SETUP_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 pub fn origin() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(url) = TEST_SETUP_ORIGIN.get() {
+        return Some(url);
+    }
     let origin = if crate::brand::IS_DEV {
         option_env!("STREAMERZ_CLOUD_ORIGIN")
             .filter(|origin| !origin.is_empty())
@@ -419,6 +426,31 @@ impl Cloud {
             let _ = self.forget();
         }
         result
+    }
+
+    pub async fn setup(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        self.authenticated(method, &format!("/setup/{path}"), body).await
+    }
+
+    pub async fn setup_part(&self, hash: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>> {
+        let access = self.access().await?;
+        let url = format!("{}{API}/setup/parts/{hash}", origin().ok_or(Error::Protocol)?);
+        let headers = [
+            ("Authorization".into(), format!("Bearer {access}")),
+            ("Content-Type".into(), "application/octet-stream".into()),
+        ];
+        let response = crate::http::request_once(
+            if bytes.is_some() { "PUT" } else { "GET" },
+            &url,
+            &headers,
+            bytes.unwrap_or_default(),
+        )
+        .await
+        .map_err(|_| Error::Network)?;
+        if !(200..300).contains(&response.status) {
+            return Err(Error::Api(response.status, String::new()));
+        }
+        Ok(response.body)
     }
 
     pub async fn account(&self) -> Result<()> {
@@ -1051,5 +1083,93 @@ mod tests {
         let (key, mut delivery) = signed_pack(false);
         delivery.archive.push('x');
         assert!(verified_pack(PACK_ID, &key, delivery, "v1.11.0").is_err());
+    }
+    // The web integration runner passes a short-lived local desktop session on stdin.
+    #[tokio::test]
+    #[ignore = "run through streamerz-web's Supabase integration suite"]
+    async fn setup_through_local_worker() {
+        use crate::obs_setup::{inventory, online, restore, store, tests, Tokens};
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        let (port, token) = input.trim().split_once(' ').unwrap();
+        let port = port.parse::<u16>().unwrap();
+        TEST_SETUP_ORIGIN.set(format!("http://127.0.0.1:{port}")).unwrap();
+        let session = || {
+            let cloud = Cloud::default();
+            *cloud.session.borrow_mut() = Some(Session {
+                access: token.to_string(),
+                refresh: String::new(),
+                expires: Instant::now() + Duration::from_secs(180),
+            });
+            cloud
+        };
+        let source = tests::scratch("upload");
+        let target = tests::scratch("download");
+        let source_root = source.join("store");
+        let target_root = target.join("store");
+        let places = inventory::tests::fake_obs(&source);
+        let inv = inventory::read(&places);
+        let tokens = Tokens::here(&places, &inv.install.as_ref().unwrap().root);
+        let part = store::StreamerzPart {
+            kinds: vec!["scenes".into(), "profiles".into(), "media".into()],
+            ..Default::default()
+        };
+        let m = store::make(
+            &source_root,
+            &inv,
+            &tokens,
+            part,
+            store::Kind::Manual,
+            "private name",
+            1765620000,
+        )
+        .unwrap();
+        let first = session();
+        online::available().await.unwrap();
+        let quota = first.setup("GET", "quota", &Value::Null).await.unwrap();
+        let salt = quota["salt"].as_str().unwrap();
+        let phrase = "temporary setup round trip";
+        let key = online::Key::derive(salt, phrase);
+        for round in 0..2 {
+            let stats = online::upload(&first, &key, &source_root, m.clone(), &quota)
+                .await
+                .unwrap();
+            assert_eq!(stats["sentParts"] == 0, round == 1);
+        }
+        let second = session();
+        let copies = online::list(&second).await.unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0]["label"], "");
+        let id = copies[0]["id"].as_str().unwrap();
+        let wrong = online::Key::derive(salt, "wrong");
+        assert!(online::download(&second, &wrong, &target_root, id).await.is_err());
+        assert!(store::list(&target_root).is_empty());
+        let recovered = online::Key::derive(salt, phrase);
+        let copy = online::download(&second, &recovered, &target_root, id).await.unwrap();
+        assert_eq!(copy.files, m.files);
+        assert_eq!(copy.label, "private name");
+        let secrets = store::secrets(&target_root, &copy).unwrap();
+        assert_eq!(secrets, store::secrets(&source_root, &m).unwrap());
+        let dest = tests::places(&target);
+        let obs = dest.config.join("obs-studio");
+        let plan = restore::plan(
+            &target_root,
+            &copy,
+            &inventory::read(&dest),
+            &Tokens::here(&dest, &obs),
+            None,
+        )
+        .unwrap();
+        restore::apply(&target_root, &copy, &plan, &secrets).unwrap();
+        assert!(obs.join("basic/scenes/Main.json").is_file());
+        assert_eq!(
+            std::fs::read(dest.home.join("Videos/stinger.webm")).unwrap(),
+            vec![7; 300_000]
+        );
+        for item in copies {
+            online::item(&second, item["id"].as_str().unwrap(), true).await.unwrap();
+        }
+        std::fs::remove_dir_all(source).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
     }
 }

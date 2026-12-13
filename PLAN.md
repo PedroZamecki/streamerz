@@ -64,18 +64,21 @@ OBS's own export carries no media and resets devices. Media doesn't compress and
   flagged for the user; `global.ini [Locations]` never copied blindly.
 - [ ] Secrets (stream keys, OBS's platform tokens, the websocket password) in a separate part: machine
   protected locally, left out of exports unless the user sets a password (then sealed with `ring`).
-- [ ] Choose what goes in a backup, locally and online: OBS scene collections, OBS profiles, the media
-  the scenes use, Streamerz settings, actions and commands, Community data, overlays and sounds.
+- [x] Choose what goes in a backup, locally and online. The chooser shows estimated sizes for OBS
+  scene collections, OBS profiles, scene media, Streamerz settings, actions and commands, Community
+  data, overlays and sounds. Restoring a selection leaves other Streamerz categories alone.
+  MCP `setup_backup` accepts `kinds` and adds `sizes`, `online_list`, `upload`, `download` and
+  `online_delete`. Unlock online backups in the app only.
 - [ ] Optional: a snapshot when OBS disconnects.
-- [ ] Online setup backups (owner decision, 2026-12-13): free accounts get the smallest tier (5 MB,
-  one snapshot, no media: settings, actions and OBS text only); paid plans are US$0.50 a month for 100 MB
-  (5 snapshots) and US$1 a month for 300 MB (10 snapshots). Paid plans wait for the checkout (streamerz-web
-  Stage 5): until then a plan is granted by hand. Card fees make a US$0.50 monthly charge mostly fees: proposed
-  to the owner to bill by the year (US$6 and US$12) or as prepaid credit, still to decide.
-- [ ] End-to-end encrypted: a backup passphrase (asked once, its key kept protected on each computer)
-  derives the key with PBKDF2; each part is sealed with AES-256-GCM and its nonce derived from the
-  content, so unchanged parts are found again and never uploaded twice. The server sees only sizes and
-  hashes of sealed parts, never names, paths or media.
+- [x] Online setup backups are off by default. Upload keeps a local copy. Download verifies the files
+  and saves a local copy for preview before restore. Free accounts get 5 MB and one snapshot without
+  scene media or sounds. US$0.50 a month gives 100 MB and five snapshots. US$1 a month gives 300 MB
+  and ten snapshots. Grant plans by hand until checkout is available in streamerz-web.
+- [x] Encrypt the manifest and file parts on the desktop. PBKDF2-HMAC-SHA256 derives a key from
+  the passphrase and account salt. Each computer protects its saved key. AES-256-GCM seals parts of
+  up to 8 MiB with a nonce derived from the content using HMAC. The desktop skips parts the account
+  already has. The server sees categories, dates, sizes and sealed hashes. Names, paths, labels and
+  file contents stay encrypted.
 
 #### Online setup backup contract (v1, both repositories)
 

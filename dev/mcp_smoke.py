@@ -342,6 +342,13 @@ def check_obs_setup(call, scratch):
     inventory = call('obs_inventory')
     assert inventory['found'] and inventory['collections'][0]['name'] == 'Smoke', inventory
     assert inventory['missingFiles'][0]['path'] == '/nonexistent/smoke.mp4', inventory
+    sizes = call('setup_backup', op='sizes')['bytes']
+    assert sizes['scenes'] and sizes['media'] and sizes['actions'], sizes
+    only = call('setup_backup', op='make', kinds=['actions'])['made']
+    assert only['kinds'] == ['actions'] and not only['collections'] and not only['profiles'], only
+    assert not call('setup_backup', op='plan', backup=only['id'])['plan']['writes']
+    call('setup_backup', op='delete', backup=only['id'])
+    call('setup_backup', op='make', kinds=[], expected_error='kinds must contain at least 1')
     made = call('setup_backup', op='make', label='smoke')['made']
     assert made['collections'] == ['Smoke'] and made['profiles'] == ['Smoke'], made
     assert made['id'] in [b['id'] for b in call('setup_backup', op='list')['backups']]

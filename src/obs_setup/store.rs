@@ -104,6 +104,9 @@ pub struct Manifest {
     pub id: String,
     pub made: i64,
     pub kind: Kind,
+    /// Empty on older full backups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<String>,
     #[serde(default)]
     pub label: String,
     pub streamerz: String,
@@ -139,6 +142,8 @@ pub struct SecretValue {
 /// Streamerz's own files as the running app has them, secrets taken out (they are in `secrets`).
 #[derive(Clone, Debug, Default)]
 pub struct StreamerzPart {
+    pub kinds: Vec<String>,
+    pub assets: Vec<PathBuf>,
     pub files: Vec<(PathBuf, Vec<u8>)>,
     pub secrets: Vec<SecretValue>,
 }
@@ -204,7 +209,7 @@ fn compressed(path: &Path) -> bool {
     )
 }
 
-fn object_path(root: &Path, hash: &str, deflated: bool) -> PathBuf {
+pub(super) fn object_path(root: &Path, hash: &str, deflated: bool) -> PathBuf {
     let dir = root.join("objects").join(&hash[..2.min(hash.len())]);
     dir.join(if deflated { format!("{hash}.z") } else { hash.to_owned() })
 }
@@ -358,8 +363,16 @@ fn write_object(
 /// Copies an object's content into `out`, checking it is what was stored.
 pub fn copy_object(root: &Path, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
     let object = object_path(root, &entry.hash, entry.deflated);
+    copy_file(&object, entry, out)
+}
+
+pub(super) fn verify_file(object: &Path, entry: &Entry) -> Result<(), String> {
+    copy_file(object, entry, &mut std::io::sink())
+}
+
+fn copy_file(object: &Path, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("{}: {e}", object.display());
-    let file = std::fs::File::open(&object).map_err(fail)?;
+    let file = std::fs::File::open(object).map_err(fail)?;
     let mut read: Box<dyn Read> = if entry.deflated {
         Box::new(flate2::read::DeflateDecoder::new(std::io::BufReader::new(file)))
     } else {
@@ -564,10 +577,15 @@ pub fn make(
         files: Vec::new(),
         secrets: Vec::new(),
     };
+    let selected = |name: &str| streamerz.kinds.is_empty() || streamerz.kinds.iter().any(|k| k == name);
     let mut collections = Vec::new();
     let fonts_dir = tokens.resolve("{FONTS}").unwrap_or_default();
     for c in &inv.collections {
-        g.file(&c.file, "obs.collection", None)?;
+        if selected("scenes") {
+            g.file(&c.file, "obs.collection", None)?;
+        } else if !selected("media") {
+            continue;
+        }
         let mut refs = Vec::new();
         for f in &c.files {
             let file = tokens.tokenize(&super::slashed(&f.path));
@@ -576,7 +594,7 @@ pub fn make(
                 file: file.clone(),
                 url: f.url,
             });
-            if !f.exists {
+            if !selected("media") || !f.exists {
                 continue;
             }
             // A local page brings its own folder (its pictures, scripts and styles sit beside it).
@@ -602,13 +620,16 @@ pub fn make(
                 }
             }
         }
-        for font in &c.fonts {
+        for font in c.fonts.iter().filter(|_| selected("media")) {
             if let Some(file) = inventory::user_font_file(font, &fonts_dir) {
                 let token = g.file(&file, "font", None)?;
                 if let Some(e) = g.files.iter_mut().find(|e| e.path == token) {
                     e.face = Some(font.face.clone());
                 }
             }
+        }
+        if !selected("scenes") {
+            continue;
         }
         collections.push(CollectionPart {
             name: c.name.clone(),
@@ -625,7 +646,7 @@ pub fn make(
         });
     }
     let mut profiles = Vec::new();
-    for p in &inv.profiles {
+    for p in inv.profiles.iter().filter(|_| selected("profiles")) {
         for f in &p.files {
             g.settings(f, "obs.profile")?;
         }
@@ -634,8 +655,11 @@ pub fn make(
             dir: tokens.tokenize(&super::slashed(&p.dir)),
         });
     }
-    for f in &inv.plugin_files {
+    for f in inv.plugin_files.iter().filter(|_| selected("profiles")) {
         g.settings(f, "obs.config")?;
+    }
+    for path in &streamerz.assets {
+        g.file(path, "asset", None)?;
     }
     for (path, bytes) in &streamerz.files {
         let (hash, size, deflated) = g.store.put_bytes(bytes, true)?;
@@ -649,6 +673,9 @@ pub fn make(
             face: None,
         });
     }
+    if g.files.is_empty() {
+        return Err(crate::i18n::tr("obs_setup.empty").to_owned());
+    }
     g.secrets.extend(streamerz.secrets);
     let id = free_id(root, made);
     let manifest = Manifest {
@@ -657,6 +684,7 @@ pub fn make(
         id: id.clone(),
         made,
         kind,
+        kinds: streamerz.kinds,
         label: label.into(),
         streamerz: crate::brand::VERSION.into(),
         os: std::env::consts::OS.into(),
@@ -688,6 +716,17 @@ pub fn make(
     let kept = referenced(root);
     g.store.save_index(&|h| kept.contains(h))?;
     Ok(manifest)
+}
+
+/// Publish the downloaded manifest last. A partial transfer never appears in the list.
+pub(super) fn publish(root: &Path, mut m: Manifest, secrets: &[SecretValue]) -> Result<Manifest, String> {
+    m.id = free_id(root, m.made);
+    if !secrets.is_empty() {
+        let bytes = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
+        crate::secrets::save_protected(&secrets_path(root, &m.id), &bytes)?;
+    }
+    gzip_json(&manifest_path(root, &m.id), &m)?;
+    Ok(m)
 }
 
 fn manifest_path(root: &Path, id: &str) -> PathBuf {
@@ -791,7 +830,7 @@ pub fn delete(root: &Path, id: &str) -> Result<(), String> {
 /// A snapshot for MCP and the page: no paths of secrets' values, only counts and names.
 pub fn summary(m: &Manifest) -> serde_json::Value {
     serde_json::json!({
-        "id": m.id, "made": m.made, "kind": m.kind, "label": m.label, "streamerz": m.streamerz,
+        "id": m.id, "made": m.made, "kind": m.kind, "kinds": m.kinds, "label": m.label, "streamerz": m.streamerz,
         "obs": m.obs.as_ref().map(|o| serde_json::json!({"install": o.install.kind, "version": o.version})),
         "collections": m.collections.iter().map(|c| &c.name).collect::<Vec<_>>(),
         "profiles": m.profiles.iter().map(|p| &p.name).collect::<Vec<_>>(),
@@ -811,6 +850,8 @@ mod tests {
         let inv = inventory::read(&p);
         let tokens = Tokens::here(&p, &inv.install.as_ref().unwrap().root);
         let streamerz = StreamerzPart {
+            kinds: vec![],
+            assets: vec![],
             files: vec![(
                 d.join("streamerz-config/streamerz.json"),
                 br#"{"locale":"en"}"#.to_vec(),

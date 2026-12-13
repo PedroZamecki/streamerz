@@ -270,7 +270,7 @@ async fn choose_pack(engine: &Rc<Engine>) -> Result<(), String> {
     Ok(())
 }
 
-async fn login(engine: &Engine) -> Result<(), cloud::Error> {
+pub(super) async fn login(engine: &Engine) -> Result<(), cloud::Error> {
     if engine.cloud.has_session() || engine.cloud.has_saved() {
         return engine.cloud.account().await;
     }

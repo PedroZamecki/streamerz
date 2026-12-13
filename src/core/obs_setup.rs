@@ -2,30 +2,41 @@
 //! reaches too: back up OBS with Streamerz's settings, check the setup, restore with a preview first.
 //! The work runs on a blocking task only while asked; nothing here waits or polls otherwise.
 
+#[path = "obs_selection.rs"]
+mod selection;
+#[path = "obs_setup_ui.rs"]
+mod ui;
+
 use super::pages::{button, confirm, danger, table};
 use super::prompts::{report, Report};
 use super::view::column;
 use crate::agents::Places;
 use crate::engine::Engine;
 use crate::i18n::{tr, trf};
-use crate::obs_setup::{inventory, restore, store, Tokens};
+use crate::obs_setup::{inventory, online, restore, store, Tokens};
 use serde_json::{json, Value};
 use std::rc::Rc;
 
 /// Streamerz's settings as the running app holds them, their secrets kept apart (the file's own secrets
 /// are sealed for this computer, so they are taken from memory).
-fn streamerz_part(engine: &Rc<Engine>) -> Result<store::StreamerzPart, String> {
+fn streamerz_part(engine: &Rc<Engine>, kinds: Vec<String>) -> Result<store::StreamerzPart, String> {
     crate::backup::flush_current(engine)
         .map_err(|error| trf("backups.save_failed", &[("error", &error.to_string())]))?;
     let cfg = crate::config_path();
-    let mut settings = serde_json::to_value(&*engine.config()).map_err(|e| e.to_string())?;
+    let (mut settings, assets) = selection::config(&engine.config(), &kinds)?;
     let found = crate::secrets::split(&mut settings);
-    let mut files = vec![(
-        cfg.clone(),
-        serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?,
-    )];
-    if let Ok(community) = std::fs::read(cfg.with_file_name("community.json")) {
-        files.push((cfg.with_file_name("community.json"), community));
+    let mut files = Vec::new();
+    if settings.as_object().is_some_and(|obj| !obj.is_empty()) {
+        files.push((
+            cfg.clone(),
+            serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?,
+        ));
+    }
+    if kinds.iter().any(|k| k == "community") {
+        let file = cfg.with_file_name("community.json");
+        if file.exists() {
+            files.push((file.clone(), std::fs::read(file).map_err(|e| e.to_string())?));
+        }
     }
     let secrets = found
         .into_iter()
@@ -37,7 +48,12 @@ fn streamerz_part(engine: &Rc<Engine>) -> Result<store::StreamerzPart, String> {
             })
         })
         .collect();
-    Ok(store::StreamerzPart { files, secrets })
+    Ok(store::StreamerzPart {
+        kinds,
+        files,
+        secrets,
+        assets,
+    })
 }
 
 /// This computer's OBS setup and places.
@@ -50,11 +66,22 @@ fn here() -> (Places, inventory::Inventory, Tokens) {
 }
 
 /// Makes a snapshot off the core's thread.
-async fn make(engine: &Rc<Engine>, kind: store::Kind, label: String) -> Result<store::Manifest, String> {
-    let part = streamerz_part(engine)?;
+async fn make(engine: &Rc<Engine>, kinds: Vec<String>, label: String) -> Result<store::Manifest, String> {
+    selection::validate(&kinds, true)?;
+    let part = streamerz_part(engine, kinds)?;
     tokio::task::spawn_blocking(move || {
-        let (_, inv, tokens) = here();
-        if inv.install.is_none() {
+        let obs = part
+            .kinds
+            .iter()
+            .any(|k| matches!(k.as_str(), "scenes" | "profiles" | "media"));
+        let (_, inv, tokens) = if obs {
+            here()
+        } else {
+            let places = Places::here();
+            let tokens = Tokens::here(&places, std::path::Path::new(""));
+            (places, inventory::Inventory::default(), tokens)
+        };
+        if obs && inv.install.is_none() {
             return Err(tr("obs_setup.no_obs").to_owned());
         }
         store::make(
@@ -62,7 +89,7 @@ async fn make(engine: &Rc<Engine>, kind: store::Kind, label: String) -> Result<s
             &inv,
             &tokens,
             part,
-            kind,
+            store::Kind::Manual,
             &label,
             crate::fmt::now_secs() as i64,
         )
@@ -173,7 +200,10 @@ pub fn page_table() -> Value {
                 store::Kind::Manual => tr("backups.kind_manual"),
                 store::Kind::Restore => tr("backups.kind_restore"),
             };
-            let names: Vec<&str> = m.collections.iter().map(|c| c.name.as_str()).collect();
+            let mut names: Vec<&str> = m.collections.iter().map(|c| c.name.as_str()).collect();
+            if names.is_empty() {
+                names.extend(m.kinds.iter().map(|k| ui::label(k)));
+            }
             let obs = m
                 .obs
                 .as_ref()
@@ -205,6 +235,7 @@ pub fn page_table() -> Value {
         rows,
         vec![
             top(button("obs.backup", "obs_setup.back_up", "archive", false), true),
+            top(button("obs.online", "obs_setup.online", "cloud", false), false),
             top(button("obs.check", "obs_setup.check", "file-check", false), false),
             button("obs.restore", "obs_setup.restore", "history", true),
             {
@@ -472,11 +503,12 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
             store::delete(&store::root(), id).map_err(|error| trf("backups.delete_failed", &[("error", &error)]))?;
             accepted
         }
-        "obs.backup" | "obs.check" | "obs.restore" => {
+        "obs.backup" | "obs.online" | "obs.check" | "obs.restore" => {
             let (engine, action, id) = (engine.clone(), action.to_owned(), id.to_owned());
             let task = tokio::task::spawn_local(async move {
                 let result = match action.as_str() {
                     "obs.backup" => backup_flow(&engine).await,
+                    "obs.online" => online_flow(&engine).await,
                     "obs.check" => check_flow().await,
                     _ => restore_flow(&engine, id).await,
                 };
@@ -493,9 +525,13 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
 }
 
 async fn backup_flow(engine: &Rc<Engine>) -> Result<(), String> {
+    let sizes = selection::sizes(engine).await?;
+    let Some(kinds) = ui::choose(&sizes, None).await else {
+        return Ok(());
+    };
     let work = {
         let engine = engine.clone();
-        tokio::task::spawn_local(async move { make(&engine, store::Kind::Manual, String::new()).await })
+        tokio::task::spawn_local(async move { make(&engine, kinds, String::new()).await })
     };
     super::prompts::wait(
         tr("obs_setup.title").into(),
@@ -516,6 +552,165 @@ async fn backup_flow(engine: &Rc<Engine>) -> Result<(), String> {
         ),
     );
     Ok(())
+}
+
+async fn online_flow(engine: &Rc<Engine>) -> Result<(), String> {
+    let _operation = engine
+        .cloud
+        .operation
+        .try_lock()
+        .map_err(|_| tr("cloud.busy").to_string())?;
+    if !engine.cloud.has_session() && !engine.cloud.has_saved() {
+        online::available().await?;
+        if !ask(tr("cloud.signed_out").into(), "cloud.sign_in").await {
+            return Ok(());
+        }
+        super::cloud::login(engine).await.map_err(online::message)?;
+        if !engine.cloud.has_session() {
+            return Ok(());
+        }
+    }
+    let quota = engine
+        .cloud
+        .setup("GET", "quota", &Value::Null)
+        .await
+        .map_err(online::message)?;
+    let copies = online::list(&engine.cloud).await?;
+    let Some((op, id)) = ui::browse(&quota, &copies).await else {
+        return Ok(());
+    };
+    if op == "delete" {
+        online::item(&engine.cloud, &id, true).await?;
+        return Ok(());
+    }
+    let kinds = if op == "make" {
+        let sizes = selection::sizes(engine).await?;
+        let Some(kinds) = ui::choose(&sizes, Some(&quota)).await else {
+            return Ok(());
+        };
+        Some(kinds)
+    } else {
+        None
+    };
+    let Some(key) = unlock(&quota, true, copies.is_empty()).await? else {
+        return Ok(());
+    };
+    let result = transfer(engine, &quota, &copies, &id, kinds, key).await?;
+    if !result.is_null() {
+        super::prompts::notice(
+            tr("obs_setup.online").into(),
+            tr(if op == "make" {
+                "obs_setup.uploaded"
+            } else {
+                "obs_setup.downloaded"
+            })
+            .into(),
+        );
+    }
+    Ok(())
+}
+
+async fn unlock(quota: &Value, interactive: bool, first: bool) -> Result<Option<online::Key>, String> {
+    let salt = quota["salt"]
+        .as_str()
+        .filter(|s| crate::cloud::valid_id(s))
+        .ok_or_else(|| tr("obs_setup.unavailable").to_owned())?
+        .to_string();
+    let lookup = salt.clone();
+    if let Some(key) = tokio::task::spawn_blocking(move || online::Key::load(&lookup))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Some(key));
+    }
+    if !interactive {
+        return Err("Unlock Online backups in the Streamerz window first.".into());
+    }
+    let Some(phrase) = ui::unlock().await else {
+        return Ok(None);
+    };
+    if first {
+        let Some(again) = super::prompts::secret(
+            tr("obs_setup.passphrase").into(),
+            tr("obs_setup.confirm_passphrase").into(),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        if again != phrase {
+            return Err(tr("obs_setup.passphrase_mismatch").into());
+        }
+    }
+    if phrase.trim().is_empty() {
+        return Err(tr("obs_setup.invalid_passphrase").into());
+    }
+    tokio::task::spawn_blocking(move || Some(online::Key::derive(&salt, &phrase)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn transfer(
+    engine: &Rc<Engine>,
+    quota: &Value,
+    copies: &[Value],
+    id: &str,
+    kinds: Option<Vec<String>>,
+    key: online::Key,
+) -> Result<Value, String> {
+    let result = if let Some(kinds) = kinds {
+        selection::validate(&kinds, quota["media"] == true)?;
+        // A typo on another computer must never replace the last readable snapshot.
+        if let Some(first) = copies.first() {
+            online::verify(&engine.cloud, &key, first["id"].as_str().unwrap_or_default()).await?;
+        }
+        let m = make(engine, kinds, String::new()).await?;
+        crate::host::changed();
+        online::upload(&engine.cloud, &key, &store::root(), m, quota).await?
+    } else {
+        let snapshot = online::download(&engine.cloud, &key, &store::root(), id).await?;
+        crate::host::changed();
+        json!({"made":store::summary(&snapshot)})
+    };
+    let salt = quota["salt"].as_str().unwrap_or_default().to_string();
+    tokio::task::spawn_blocking(move || key.remember(&salt))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(result)
+}
+
+async fn online_request(engine: &Rc<Engine>, req: &Value, op: &str, id: &str) -> Result<Value, String> {
+    let _operation = engine
+        .cloud
+        .operation
+        .try_lock()
+        .map_err(|_| tr("cloud.busy").to_string())?;
+    if op == "online_delete" {
+        return online::item(&engine.cloud, id, true).await;
+    }
+    let quota = engine
+        .cloud
+        .setup("GET", "quota", &Value::Null)
+        .await
+        .map_err(online::message)?;
+    let copies = online::list(&engine.cloud).await?;
+    if op == "online_list" {
+        return Ok(json!({"quota":quota,"backups":copies}));
+    }
+    let kinds = if op == "upload" {
+        let mut kinds = selection::requested(req, quota["media"] == true)?;
+        if req.get("kinds").is_none() {
+            let available = selection::sizes(engine).await?;
+            kinds.retain(|k| available.iter().any(|(name, _)| name == k));
+        }
+        Some(kinds)
+    } else {
+        None
+    };
+    let key = unlock(&quota, false, false)
+        .await?
+        .ok_or_else(|| tr("obs_setup.invalid_passphrase").to_owned())?;
+    transfer(engine, &quota, &copies, id, kinds, key).await
 }
 
 async fn check_flow() -> Result<(), String> {
@@ -625,13 +820,13 @@ async fn restore_flow(engine: &Rc<Engine>, id: String) -> Result<(), String> {
         }
     }
     if with_streamerz {
-        restore_streamerz(engine, &m).await?;
+        restore_streamerz(engine, &m, &plan).await?;
     }
     Ok(())
 }
 
 /// Puts Streamerz's settings back from the snapshot, then restarts.
-async fn restore_streamerz(engine: &Rc<Engine>, m: &store::Manifest) -> Result<(), String> {
+async fn restore_streamerz(engine: &Rc<Engine>, m: &store::Manifest, plan: &restore::Plan) -> Result<(), String> {
     let m2 = m.clone();
     let files = tokio::task::spawn_blocking(move || {
         let root = store::root();
@@ -648,6 +843,11 @@ async fn restore_streamerz(engine: &Rc<Engine>, m: &store::Manifest) -> Result<(
             }
             // Sealed again for this computer, as a save would.
             let mut v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if !m.kinds.is_empty() {
+                let current = serde_json::to_value(&*engine.config()).map_err(|e| e.to_string())?;
+                selection::remap_sounds(&mut v, m, plan);
+                v = selection::merge(current, v, &m.kinds)?;
+            }
             crate::secrets::seal(&mut v);
             Ok((name, serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?))
         })
@@ -683,13 +883,18 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
     // "id" is the request's own; the snapshot is "backup".
     let id = req["backup"].as_str().unwrap_or_default().to_owned();
     match req["op"].as_str().unwrap_or("list") {
+        op @ ("online_list"|"upload"|"download"|"online_delete")=>online_request(engine,req,op,&id).await,
+        "sizes"=>Ok(json!({"bytes":selection::sizes(engine).await?.into_iter().collect::<std::collections::BTreeMap<_,_>>()})),
         "list" => Ok(
             json!({"backups": store::list(&store::root()).iter().map(store::summary).collect::<Vec<_>>(),
             "folder": store::root()}),
         ),
         "make" => {
             let label = req["label"].as_str().unwrap_or_default().chars().take(80).collect();
-            let m = make(engine, store::Kind::Manual, label).await?;
+            let kinds = if req.get("kinds").is_none() {
+                selection::sizes(engine).await?.into_iter().map(|(k,_)|k.to_owned()).collect()
+            } else {selection::requested(req,true)?};
+            let m = make(engine, kinds, label).await?;
             crate::host::changed();
             Ok(json!({"made": store::summary(&m)}))
         }
@@ -720,7 +925,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             }
             if req["streamerz"] == true {
                 // Restarts Streamerz: this answer is the last one this instance gives.
-                restore_streamerz(engine, &m).await?;
+                restore_streamerz(engine, &m, &plan).await?;
             }
             Ok(
                 json!({"written": written, "plan": plan_json(&plan), "next": "Call setup_backup with op start_obs to start OBS."}),
@@ -747,7 +952,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             Ok(json!({"started": true}))
         }
         other => Err(format!(
-            "op: one of list, make, delete, plan, restore, start_obs (not {other})"
+            "op: one of sizes, list, make, delete, plan, restore, start_obs, online_list, upload, download, online_delete (not {other})"
         )),
     }
 }
@@ -770,6 +975,7 @@ mod tests {
             .collect();
         for id in [
             "obs.backup",
+            "obs.online",
             "obs.check",
             "obs.restore",
             "obs.delete",

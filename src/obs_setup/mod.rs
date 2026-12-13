@@ -6,6 +6,7 @@
 //! restore resolves each one for the computer it runs on and sets the value at its exact place.
 
 pub mod inventory;
+pub mod online;
 pub mod restore;
 pub mod store;
 

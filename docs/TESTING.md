@@ -1011,3 +1011,34 @@ Hidden, isolated settings, nothing connected, second start, three runs each: the
 and 0 ticks. The difference is not Streamerz: the local build links the system's OpenSSL 4 instead of
 the OpenSSL 3 the release build uses (about 56 KiB more heap, plus larger mapped libraries), and its PSS
 was lower (6.5 against 7.5 MB).
+
+## Version 1.15.0 selective setup backups (2026-12-13)
+
+- `env -u WAYLAND_DISPLAY DISPLAY=:99 cargo test --workspace` passed with 1,583 backend
+  and 101 frontend tests. The default suite skipped 15 tests. The web integration suite ran the
+  setup transfer test separately.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
+  `python3 -P dev/locale.py check` passed.
+- `cargo xwin check --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin`
+  passed. This checks compilation only.
+- `cargo build --profile fast --features dev-ui` and
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz`
+  passed for 114 tools. With OBS running, the app refused to restore OBS files.
+- Checked the Backups page and category chooser with `env -u WAYLAND_DISPLAY DISPLAY=:99`
+  and `python3 -P dev/ui-shot.py` at 1320x910 in English and 760x780 in Brazilian Portuguese.
+  Used a test OBS folder and checked all eight categories and their estimated sizes.
+  Unchecked Actions and commands, pressed Enter and confirmed the new backup appeared in the list.
+- In streamerz-web, `npm run check` passed, including 59 PostgreSQL checks, the Worker dry run,
+  local Supabase and Mailpit, and browser tests. A stalled upload that fills the account can be
+  reclaimed on the next quota request after a day, even if there is no snapshot to delete.
+- To exercise both repositories, build the Rust tests with `cargo test --bin Streamerz --no-run`.
+  Set `STREAMERZ_SETUP_TEST` to the absolute path of the test executable Cargo reports. In
+  streamerz-web, with local Supabase running, run `npm run test:integration`. The test passes a
+  disposable desktop session to the Rust client over stdin and uses a local Worker with simulated R2.
+  The first upload sent encrypted parts and the second sent none. A wrong passphrase left no local
+  snapshot. A second folder recovered the test scenes, media and secrets with the right passphrase.
+  Deleting both snapshots returned the account to zero bytes used.
+
+This pass did not exercise hosted storage, the signed-in desktop dialogs against production, real
+payments, Windows runtime, cross-distribution recovery, release packaging, signing, store publishing,
+GitHub workflows or the version's idle memory and CPU measurements.
