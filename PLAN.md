@@ -7,12 +7,12 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
 
 ### Fixes from 1.14.0
 
-- [ ] Streamerz account resumes at start: a saved sign-in is unlocked without a keyring prompt and
+- [x] Streamerz account resumes at start: a saved sign-in is unlocked without a keyring prompt and
   refreshed once, like Twitch. "Resume sign-in" only shows when the keyring is locked or the API is down.
-- [ ] Sign-in pages: the browser tab after every login (Streamerz account, Twitch, Kick, YouTube,
+- [x] Sign-in pages: the browser tab after every login (Streamerz account, Twitch, Kick, YouTube,
   Spotify, Streamlabs, StreamElements, own apps) is one small, self-contained page in the Streamerz look,
   with the result, what to do next and no outside requests. Designed by the design agent.
-- [ ] Streamlabs and StreamElements check the Streamerz API before opening the browser: when the
+- [x] Streamlabs and StreamElements check the Streamerz API before opening the browser: when the
   Streamerz app isn't available yet (waiting for the provider's review, or the helper is off), the card
   says so plainly, points to "your own app" or a token, and never sends the user through a login that
   can only fail. A late refusal names the provider, not Streamerz.
@@ -21,14 +21,14 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
 
 - [ ] One versioned contract: `GET /api/v1/capabilities` (which helpers are on, which features the
   account has, the oldest supported desktop) read once per need, never polled; golden fixtures shared by
-  both repositories' tests.
+  both repositories' tests. The route and the helper check before a sign-in are done.
 - [ ] "Open in Streamerz" from the website (templates, overlays, packs) through the paired device,
   never through a local port the page can reach.
 - [ ] MCP and the core expose every account operation (status, back up, restore, packs).
 
 ### Website redesign (design agent)
 
-- [ ] New look and structure for streamerz.app: home, download, guides, Studio, Marketplace, account,
+- [x] New look and structure for streamerz.app: home, download, guides, Studio, Marketplace, account,
   sign-in result pages, in English and pt-BR, keeping its rules (static first, strict CSP, Lucide).
 - [ ] Present live setup backups and AI overlays once they work.
 
