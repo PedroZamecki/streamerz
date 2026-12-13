@@ -1,5 +1,74 @@
 # Streamerz plan
 
+## Version 1.15.0
+
+Both repositories move together: `release/1.15.0` here, `feat/web-redesign-1.15` in streamerz-web (on top of
+the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay backward compatible.
+
+### Fixes from 1.14.0
+
+- [ ] Streamerz account resumes at start: a saved sign-in is unlocked without a keyring prompt and
+  refreshed once, like Twitch. "Resume sign-in" only shows when the keyring is locked or the API is down.
+- [ ] Sign-in pages: the browser tab after every login (Streamerz account, Twitch, Kick, YouTube,
+  Spotify, Streamlabs, StreamElements, own apps) is one small, self-contained page in the Streamerz look,
+  with the result, what to do next and no outside requests. Designed by the design agent.
+- [ ] Streamlabs and StreamElements check the Streamerz API before opening the browser: when the
+  Streamerz app isn't available yet (waiting for the provider's review, or the helper is off), the card
+  says so plainly, points to "your own app" or a token, and never sends the user through a login that
+  can only fail. A late refusal names the provider, not Streamerz.
+
+### Connectors between Streamerz and streamerz-web
+
+- [ ] One versioned contract: `GET /api/v1/capabilities` (which helpers are on, which features the
+  account has, the oldest supported desktop) read once per need, never polled; golden fixtures shared by
+  both repositories' tests.
+- [ ] "Open in Streamerz" from the website (templates, overlays, packs) through the paired device,
+  never through a local port the page can reach.
+- [ ] MCP and the core expose every account operation (status, back up, restore, packs).
+
+### Website redesign (design agent)
+
+- [ ] New look and structure for streamerz.app: home, download, guides, Studio, Marketplace, account,
+  sign-in result pages, in English and pt-BR, keeping its rules (static first, strict CSP, Lucide).
+- [ ] Present live setup backups and AI overlays once they work.
+
+### Live setup backup
+
+- [ ] Back up the whole live setup in one archive: OBS scene collections, profiles and settings, the
+  files scenes use (images, videos, fonts, LUTs, local browser sources), and Streamerz itself. Compressed
+  when stored, content-addressed so unchanged media is not stored twice.
+- [ ] Restore on another distro, install kind (native, Flatpak, Snap) or OS: paths stored with tokens
+  and rewritten, platform-only sources mapped or flagged, missing plugins listed, stream keys kept out of
+  the cloud. A preview shows what will change before anything is written.
+- [ ] Local folder first; the account stores archives once storage and limits are decided.
+  (Design: research report, to be summarized here.)
+
+### AI overlays
+
+Study (Meld Studio's Spark): one generated HTML/CSS/JS page per overlay, three.js shapes and canvas
+particles, no generated media; its strength is the agent loop (write files, read console, run JS in the
+page, fire simulated events, undo points), and its scene screenshot says nothing about masking the camera.
+Streamerz does the same through MCP with any assistant, offline, and with privacy that tests prove.
+Everything below runs only while a tool is called and reuses the Chromium `overlay_shot` already finds.
+
+- [x] Study Meld Studio's AI overlay creation and list what Streamerz needs.
+- [ ] Pictures come back inline in MCP results, so assistants without file access see them.
+- [ ] `obs_layout`: canvas, scenes, items, positions, groups and filters, every source sorted by kind;
+  unknown kinds count as private, capture and camera settings are never read, other browser sources keep
+  only their host.
+- [ ] `obs_stage_shot`: the scene drawn from that layout alone, with a camera silhouette and test patterns
+  for game, screen and window captures, and the real Streamerz overlays in place. Tests prove no
+  screenshot request reaches OBS; the dev `obs_request` and `ui shot` paths can't leak one either.
+- [ ] Animation: timed scenarios stored in the overlay and `overlay_frames` (one contact sheet of frames at
+  set times with movement numbers), checks for broken text (`[object Object]`), long names (`set:edge`),
+  and the page's CPU, frame rate and memory.
+- [ ] Reproduce a screenshot: `overlay_reference` keeps the image and a plan of elements with a confidence
+  each, `overlay_compare` scores each element, the assistant iterates until the score stops improving.
+- [ ] Assets: pinned local copies of three.js and Lottie, downloaded fonts, frames from the user's video
+  or GIF; undo for an assistant's edits (a small history per overlay).
+
+- [ ] Run the full release checks and measure hidden memory and idle CPU with isolated settings.
+
 ## Version 1.14.0
 
 - [x] Accounts and Integrations redesigned: one page per platform with its state, logins and settings;
