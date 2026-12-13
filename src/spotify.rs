@@ -299,7 +299,8 @@ pub async fn login(client_id: &str) -> Result<Token, String> {
     if id.is_empty() {
         return Err("Set your Spotify client ID first".into());
     }
-    let login = crate::oauth::Login::bind(45564, "/callback").await?;
+    let mut login = crate::oauth::Login::bind(45564, "/callback").await?;
+    login.service = "Spotify";
     let encode = crate::commands::url_encode;
     crate::oauth::open_browser(&format!(
         "https://accounts.spotify.com/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge_method=S256&code_challenge={}&state={}",

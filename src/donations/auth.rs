@@ -337,7 +337,8 @@ pub async fn login(
     if method == AuthMethod::Hosted {
         hosted_ready(provider).await?;
     }
-    let listener = crate::oauth::Login::bind(provider.port(), "/callback").await?;
+    let mut listener = crate::oauth::Login::bind(provider.port(), "/callback").await?;
+    listener.service = provider.name();
     open(&authorize_url(provider, &id, &listener.redirect, &listener.state));
     let redirect = listener.redirect.clone();
     let code = listener.code().await?;

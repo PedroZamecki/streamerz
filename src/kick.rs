@@ -959,7 +959,8 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>, bot: bool) -> Result<KickAc
         None
     };
     let id = app.as_ref().map_or(id, |(app, _)| app.clone());
-    let l = crate::oauth::Login::bind(45563, "/callback").await?;
+    let mut l = crate::oauth::Login::bind(45563, "/callback").await?;
+    l.service = "Kick";
     let e = crate::commands::url_encode;
     // `redirect=127.0.0.1` first: kick.com rewrites the first 127.0.0.1 in the URL to localhost
     // (Kick's documented workaround), which would break the redirect_uri match.

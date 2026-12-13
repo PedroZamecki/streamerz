@@ -1058,7 +1058,8 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>) -> Result<YouTubeAccount, S
     if id.is_empty() {
         return Err("Set your Google OAuth client (Desktop app) first (Accounts > YouTube > Advanced).".into());
     }
-    let l = crate::oauth::Login::bind(0, "/").await?;
+    let mut l = crate::oauth::Login::bind(0, "/").await?;
+    l.service = "YouTube";
     let e = crate::commands::url_encode;
     crate::oauth::open_browser(&format!(
         "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}&access_type=offline&prompt=consent",
