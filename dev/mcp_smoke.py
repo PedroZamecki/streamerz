@@ -316,6 +316,41 @@ def check_template(call, scratch):
     call('manage_action_group', operation='delete', group=group)
 
 
+def check_obs_setup(call, scratch):
+    """A fake OBS in the isolated home: inventory, a snapshot, its restore plan and a restore."""
+    root = scratch / 'obs-studio'
+    pictures = scratch / 'Pictures'
+    pictures.mkdir(exist_ok=True)
+    frame = pictures / 'frame.png'
+    frame.write_bytes(b'\x89PNG smoke')
+    scenes = root / 'basic/scenes'
+    scenes.mkdir(parents=True)
+    (scenes / 'Smoke.json').write_text(json.dumps({'name': 'Smoke', 'version': 2, 'sources': [
+        {'id': 'image_source', 'name': 'Frame', 'settings': {'file': str(frame)}},
+        {'id': 'ffmpeg_source', 'name': 'Gone',
+         'settings': {'is_local_file': True, 'local_file': '/nonexistent/smoke.mp4'}}]}))
+    profile = root / 'basic/profiles/Smoke'
+    profile.mkdir(parents=True)
+    (profile / 'basic.ini').write_text('[General]\nName=Smoke\n')
+    (root / 'global.ini').write_text('[General]\n')
+    inventory = call('obs_inventory')
+    assert inventory['found'] and inventory['collections'][0]['name'] == 'Smoke', inventory
+    assert inventory['missingFiles'][0]['path'] == '/nonexistent/smoke.mp4', inventory
+    made = call('setup_backup', op='make', label='smoke')['made']
+    assert made['collections'] == ['Smoke'] and made['profiles'] == ['Smoke'], made
+    assert made['id'] in [b['id'] for b in call('setup_backup', op='list')['backups']]
+    plan = call('setup_backup', op='plan', backup=made['id'])['plan']
+    assert plan['collections'][0]['status'] == 'same' and plan['writes'] == [], plan
+    frame.unlink()
+    plan = call('setup_backup', op='plan', backup=made['id'])['plan']
+    assert [w['to'] for w in plan['writes']] == [str(frame)], plan
+    # A real OBS running on this computer blocks the restore; that answer is right too.
+    if call('setup_backup', op='restore', backup=made['id'], allowed_error='OBS is running') is not None:
+        assert frame.read_bytes() == b'\x89PNG smoke'
+    call('setup_backup', op='delete', backup=made['id'])
+    call('setup_backup', expected_error='no such setup backup', op='plan', backup=made['id'])
+
+
 def main():
     setup_only = '--setup-only' in sys.argv[1:]
     binary = str(Path(next((a for a in sys.argv[1:] if a != '--setup-only'), 'target/debug/Streamerz')).resolve())
@@ -331,7 +366,7 @@ def main():
         (config_home / 'streamerz/streamerz.json').write_text(json.dumps({
             'start_hidden': False, 'instance_name': instance, 'locale': 'en_US', 'websockets': {'port': port},
         }))
-        env = dict(os.environ, DISPLAY=':99', XDG_CONFIG_HOME=scratch, TMPDIR=scratch,
+        env = dict(os.environ, DISPLAY=':99', XDG_CONFIG_HOME=scratch, TMPDIR=scratch, HOME=scratch,
                    STREAMERZ_DEV='1', STREAMERZ_DEV_PORT=str(port),
                    STREAMERZ_URL=f'ws://127.0.0.1:{port}/')
         if setup_only:
@@ -419,6 +454,7 @@ def main():
             check_overlays(call, config_home, http_port)
             check_audio(call, config_home)
             check_template(call, config_home)
+            check_obs_setup(call, config_home)
             call('manage_action_group', operation='create', group='MCP test')
             action = call('new_action', name='MCP test action', group='MCP test')
             action['id'] = 'mcp-short-id'
