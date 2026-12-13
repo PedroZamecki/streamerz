@@ -2665,6 +2665,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 background: text("background"),
                 path: text("path"),
                 script_lines: overlays::script_lines(),
+                inline: req["inline"] == true,
             };
             drop(config);
             let rounds = req["test"].as_u64().unwrap_or(0).min(20);

@@ -5,6 +5,7 @@ Usage: dev/mcp_smoke.py [target/debug/Streamerz] [--setup-only]
 Use --setup-only to check setup tools without STREAMERZ_DEV.
 Needs the project's hidden display at :99. Uses no credentials or live accounts.
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -230,6 +231,9 @@ def check_overlays(call, scratch, http_port):
         assert png.startswith(b'\x89PNG\r\n\x1a\n') and len(png) == shot['bytes'], shot
         assert (shot['path'], shot['width'], shot['height']) == (str(path), 320, 180), shot
         assert shot['errors'] == [] and any(line['text'] == 'MCP overlay loaded' for line in shot['console']), shot
+        image, = call.images['overlay_shot']
+        assert image['mimeType'] == 'image/png' and base64.b64decode(image['data']) == png, 'inline picture'
+        assert 'inlineImage' not in shot, shot
     assert call('overlay_connect', overlay=new_name, disconnect=True)['connected'] is False
     assert call('overlay_delete', overlay=new_name)['groupKept'] is False
     call('overlay_read', expected_error=f'no overlay named {new_name}', overlay=new_name)
@@ -404,10 +408,13 @@ def main():
                 assert reply['id'] == sequence and 'result' in reply, reply
                 return reply['result']
 
+            images = {}
+
             def call(tool_name, expected_error=False, allowed_error=None, **args):
                 seen.add(tool_name)
                 result = rpc('tools/call', {'name': tool_name, 'arguments': args})
                 text = result['content'][0]['text']
+                images[tool_name] = [block for block in result['content'][1:] if block['type'] == 'image']
                 if result['isError'] and allowed_error is not None and allowed_error in text:
                     print(f'{tool_name}: {text.splitlines()[0]}')
                     return None
@@ -415,6 +422,8 @@ def main():
                 if isinstance(expected_error, str):
                     assert expected_error in text, (tool_name, args, text)
                 return text if result['isError'] else json.loads(text)
+
+            call.images = images
 
             mcp.stdin.write('{broken JSON\n')
             mcp.stdin.flush()
@@ -448,6 +457,10 @@ def main():
             call('ui', do='windows')
             shot = call('ui', do=f'shot {scratch}/window.png')
             assert (config_home / 'window.png').is_file(), shot
+            window_png = (config_home / 'window.png').read_bytes()
+            if len(window_png) <= 2_000_000:
+                image, = images['ui']
+                assert image['mimeType'] == 'image/png' and base64.b64decode(image['data']) == window_png
             active_config, = config_home.glob('streamerz-dev-*/streamerz.json')
             check_setup(rpc, call)
             check_core(call, active_config)

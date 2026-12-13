@@ -27,6 +27,23 @@ pub struct Ask {
     /// How many lines Streamerz's own script adds above the page's first: taken off an error's line,
     /// so it is the line of the file.
     pub script_lines: u64,
+    /// Also give the picture in the answer (`inlineImage`), small enough for an assistant to look at.
+    pub inline: bool,
+}
+
+/// The longest side of a picture given in the answer: a larger page is scaled down to it.
+pub const INLINE_SIDE: u32 = 1280;
+/// The most base64 a picture in the answer may take (about 2 MB of PNG); past it, a JPEG is given.
+pub const INLINE_BASE64: usize = 2_800_000;
+
+/// How much a picture of `width` by `height` is scaled for the answer.
+pub fn inline_scale(width: u32, height: u32) -> f64 {
+    let longest = width.max(height).max(1);
+    if longest <= INLINE_SIDE {
+        1.0
+    } else {
+        f64::from(INLINE_SIDE) / f64::from(longest)
+    }
 }
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -399,11 +416,39 @@ async fn drive(profile: &std::path::Path, ask: &Ask, ready: impl FnOnce()) -> Re
     tokio::fs::write(&path, &png)
         .await
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mut inline = Value::Null;
+    if ask.inline {
+        // The browser scales the picture down itself: no image code in Streamerz.
+        let scale = inline_scale(ask.width, ask.height);
+        let size = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+        let clip = json!({"x": 0, "y": 0, "width": ask.width, "height": ask.height, "scale": scale});
+        let mut data = if scale < 1.0 {
+            call!(page, "Page.captureScreenshot", json!({"format": "png", "clip": clip}))?["data"].clone()
+        } else {
+            shot["data"].clone()
+        };
+        let mut mime = "image/png";
+        let see_through = backdrop(&ask.background)["a"] == 0;
+        if data.as_str().map_or(0, str::len) > INLINE_BASE64 && !see_through {
+            data = call!(
+                page,
+                "Page.captureScreenshot",
+                json!({"format": "jpeg", "quality": 80, "clip": clip})
+            )?["data"]
+                .clone();
+            mime = "image/jpeg";
+        }
+        if data.as_str().is_some_and(|d| !d.is_empty() && d.len() <= INLINE_BASE64) {
+            inline = json!({"data": data, "mimeType": mime, "width": size(ask.width), "height": size(ask.height)});
+        }
+    }
     let _ = call!(none, "Browser.close", json!({}));
-    Ok(
-        json!({"path": path.display().to_string(), "width": ask.width, "height": ask.height, "bytes": png.len(),
-        "console": console, "errors": errors}),
-    )
+    let mut out = json!({"path": path.display().to_string(), "width": ask.width, "height": ask.height, "bytes": png.len(),
+        "console": console, "errors": errors});
+    if !inline.is_null() {
+        out["inlineImage"] = inline;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -494,6 +539,15 @@ mod tests {
             browser.close(Duration::ZERO).await;
             assert!(!profile.exists() && !std::path::Path::new(&format!("/proc/{pid}")).exists());
         });
+    }
+
+    #[test]
+    fn a_large_page_is_scaled_down_for_the_answer() {
+        assert_eq!(inline_scale(1280, 720), 1.0);
+        assert_eq!(inline_scale(320, 180), 1.0);
+        assert_eq!(inline_scale(1920, 1080), 1280.0 / 1920.0);
+        assert_eq!(inline_scale(1080, 1920), 1280.0 / 1920.0);
+        assert_eq!(inline_scale(0, 0), 1.0);
     }
 
     #[test]

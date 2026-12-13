@@ -143,6 +143,15 @@ settings and no account credentials. Live OBS, Spotify and platform success path
 still need a configured service. Run `cargo test mcp::tests` for schema, dispatch
 and protocol regressions.
 
+## Pictures
+
+Tools that make a picture give it in the answer as MCP image content (`type: "image"`, base64), after
+the JSON text, so an assistant that can't open files still sees it. The JSON keeps the full-size file's
+`path`. `overlay_shot` and `obs_stage_shot` scale the picture down in the browser to 1280 pixels on its
+longest side, as a PNG (a JPEG at quality 80 when the PNG would pass about 2 MB and the background is
+not transparent); `inline: false` leaves it out. The dev `ui shot PATH` gives its PNG when the file is
+under 2 MB. Streamerz has no image code of its own for this: the headless browser does the scaling.
+
 ## OBS stream outputs
 
 `obs_outputs({connectionId?})` discovers stream destinations on an already connected OBS instance.

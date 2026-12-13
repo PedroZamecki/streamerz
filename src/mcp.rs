@@ -114,7 +114,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("overlay_delete", "Delete one file of an overlay, or with no file the whole overlay (pages, files, settings). Actions connected to it are never deleted: their group stays in Actions (groupKept).", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}}"#, &["overlay"]),
     ("overlay_test", "Send made-up data to an overlay's open pages only (nothing reaches the chat, the actions or other overlays): by default a chat message, an event, a TikTok gift and a song, the next ones at each round. Or exactly your own: events [[\"Twitch.Follow\", {...}], [\"Chat.Line\", {...}]] and topics {name: value}. Fails when none of its pages is open (open one in OBS or a browser, or use overlay_shot with test).", r#"{"overlay": {"type": "string"}, "rounds": {"type": "integer", "minimum": 1, "maximum": 20}, "events": {"type": "array"}, "topics": {"type": "object"}}"#, &["overlay"]),
     ("overlay_inspect", "What an overlay is doing now: its open pages and the topics and events each listens to, the last messages sent to them, what the pages logged (streamerz.log) and the errors of their scripts with the line, the topics that hold a value and its settings' values. The way to debug a page that shows nothing.", r#"{"overlay": {"type": "string"}}"#, &["overlay"]),
-    ("overlay_shot", "A PNG of an overlay page as a browser draws it, with no window: a Chromium browser on this computer opens the page headless. test sends that many rounds of made-up chat, events, gift and song first; waitMs is how long the page is left to draw (default 1500); background is #rrggbb or transparent (default dark grey). Returns the PNG's path, what the page's console said and its script errors. Needs the HTTP server on.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "waitMs": {"type": "integer"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "background": {"type": "string"}}"#, &["overlay"]),
+    ("overlay_shot", "A PNG of an overlay page as a browser draws it, with no window: a Chromium browser on this computer opens the page headless. test sends that many rounds of made-up chat, events, gift and song first; waitMs is how long the page is left to draw (default 1500); background is #rrggbb or transparent (default dark grey). Returns the PNG's path, what the page's console said and its script errors, and the picture itself as an image (scaled down to 1280 on its longest side; inline false leaves it out). Needs the HTTP server on.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "waitMs": {"type": "integer"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "background": {"type": "string"}, "inline": {"type": "boolean", "description": "Give the picture in the answer too (default true)"}}"#, &["overlay"]),
     ("overlay_add_to_obs", "Add an overlay page to OBS as a browser source of the page's size in the scene on air (a source of that name is pointed at the page again, never doubled). A dock page gives the steps instead, since OBS has no request for docks. Acts on the real OBS.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}}"#, &["overlay"]),
     ("overlay_connect", "Connect an overlay to a group of actions, or disconnect it. Connected, its pages can run the group's actions (permission actions.run) and those actions read its settings as %group.name%. With no group it gets a new empty group of its own name; with one, that group's actions, commands, timers and settings move under the overlay's name. disconnect true takes the group out of Actions (its actions stay, ungrouped) and keeps the overlay.", r#"{"overlay": {"type": "string"}, "group": {"type": "string"}, "disconnect": {"type": "boolean"}}"#, &["overlay"]),
     ("overlay_examples", "The overlays that come with Streamerz (clock, now playing, chat, alerts, TikTok gifts, poll, prize wheel...), each readable as a starting point: slug, name, what it shows and whether it is here. With add, installs or updates that one; then overlay_read gives its files.", r#"{"add": {"type": "string", "description": "The slug of the example to add"}}"#, &[]),
@@ -139,7 +139,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("spotify_playback", "Control playback on Spotify's active device.", r#"{"command": {"type": "string", "enum": ["play", "pause", "next", "previous"]}}"#, &["command"]),
     ("list_plugins", "The WebAssembly plugins in the plugins folder: on or off, and for those on their manifest (sub-actions, triggers, settings). Plugin sub-actions are type 99800 with plugin and name; plugin triggers type 99801 with plugin and event. See PLUGINS.md.", "{}", &[]),
     ("plugin_enable", "Turn a plugin on or off.", r#"{"plugin": {"type": "string", "description": "Its id (the .wasm file's name)"}, "on": {"type": "boolean"}}"#, &["plugin"]),
-    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG, `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `press X Y` and `release X Y` for the left mouse button at the coordinates `find` gives, `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer`, `pictures` (decoded pictures held and their bytes) and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
+    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG (also given in the answer as an image when it is under 2 MB), `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `press X Y` and `release X Y` for the left mouse button at the coordinates `find` gives, `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer`, `pictures` (decoded pictures held and their bytes) and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
     ("docs", "Streamerz's own reference page for a sub-action or trigger: what it does, its fields, the arguments it reads and sets, what login or role it needs, and examples. Read it before using one.", r#"{"kind": {"type": "string", "enum": ["subaction", "trigger"]}, "code": {"type": "integer"}}"#, &["kind", "code"]),
     ("docs_search", "Search the reference (every trigger and sub-action) by words, e.g. \"obs scene\" or \"first words\": Returns kind, code, title and a summary for each match.", r#"{"query": {"type": "string"}, "limit": {"type": "integer", "description": "Default 20", "minimum": 0}}"#, &["query"]),
     ("guide", "Streamerz's guides: with no name, their list (README, CHAT, docs/CHAT, plugins, commands, integrations, reference/README...); with one, its text.", r#"{"name": {"type": "string"}}"#, &[]),
@@ -668,6 +668,9 @@ impl Client {
                 let mut request = a.clone();
                 request["request"] = "StreamerzOverlay".into();
                 request["op"] = name.trim_start_matches("overlay_").into();
+                if name == "overlay_shot" {
+                    request["inline"] = (a["inline"] != false).into();
+                }
                 self.ask(request).await
             }
             "overlay_add_to_obs" => {
@@ -1070,11 +1073,11 @@ async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
             if !args.is_object() {
                 return Some(rpc_error(id, -32602, "arguments must be an object"));
             }
-            let (text, failed) = match c.call(name, args).await {
-                Ok(v) => (serde_json::to_string(&v).unwrap_or_default(), false),
-                Err(e) => (e.format_mcp(), true),
+            let (content, failed) = match c.call(name, args).await {
+                Ok(v) => (content_of(name, args, v), false),
+                Err(e) => (vec![json!({"type": "text", "text": e.format_mcp()})], true),
             };
-            json!({"content": [{"type": "text", "text": text}], "isError": failed})
+            json!({"content": content, "isError": failed})
         }
         other => {
             return Some(json!({"jsonrpc": "2.0", "id": id,
@@ -1082,6 +1085,41 @@ async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
         }
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// A tool's answer as MCP content: its JSON as text, then the picture it made as an image, so an
+/// assistant that can't open files still sees it. A tool gives its picture as `inlineImage`; a window
+/// shot (`ui shot PATH`) is read from its file here.
+fn content_of(name: &str, args: &Value, mut answer: Value) -> Vec<Value> {
+    let mut image = answer.as_object_mut().and_then(|o| o.remove("inlineImage"));
+    if image.is_none() && name == "ui" {
+        image = window_shot(args, &answer);
+    }
+    let mut content = vec![json!({"type": "text", "text": serde_json::to_string(&answer).unwrap_or_default()})];
+    if let Some(image) = image {
+        if let (Some(data), Some(mime)) = (image["data"].as_str(), image["mimeType"].as_str()) {
+            content.push(json!({"type": "image", "data": data, "mimeType": mime}));
+        }
+    }
+    content
+}
+
+/// The most a window shot may weigh to be given in the answer.
+const WINDOW_SHOT_BYTES: u64 = 2_000_000;
+
+/// The PNG a `ui shot PATH` saved, as base64, when it is small enough.
+fn window_shot(args: &Value, answer: &Value) -> Option<Value> {
+    use base64::Engine as _;
+    if args["do"].as_str()?.split_whitespace().next() != Some("shot") {
+        return None;
+    }
+    let path = answer["result"].as_str()?.strip_prefix("saved ")?;
+    if std::fs::metadata(path).ok()?.len() > WINDOW_SHOT_BYTES {
+        return None;
+    }
+    let png = std::fs::read(path).ok()?;
+    png.starts_with(b"\x89PNG\r\n\x1a\n")
+        .then(|| json!({"data": base64::engine::general_purpose::STANDARD.encode(&png), "mimeType": "image/png"}))
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
@@ -1126,6 +1164,48 @@ mod tests {
     fn core_actions_from_mcp_say_so() {
         let req = core_action_request(&json!({"domain": "overlays", "action": "control:addMinute", "itemId": "Clock"}));
         assert_eq!(req["from"], "mcp");
+    }
+
+    #[test]
+    fn pictures_come_back_as_image_content_next_to_their_path() {
+        let shot = json!({"path": "/tmp/a.png", "bytes": 3,
+            "inlineImage": {"data": "AAEC", "mimeType": "image/png", "width": 2, "height": 1}});
+        let content = content_of("overlay_shot", &json!({}), shot);
+        assert_eq!(content.len(), 2);
+        let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text["path"], "/tmp/a.png");
+        assert!(
+            text.get("inlineImage").is_none(),
+            "the base64 is not repeated in the text"
+        );
+        assert_eq!(
+            content[1],
+            json!({"type": "image", "data": "AAEC", "mimeType": "image/png"})
+        );
+        assert_eq!(content_of("status", &json!({}), json!({"ok": true})).len(), 1);
+
+        let dir = std::env::temp_dir().join(format!("streamerz-mcp-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("window.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let saved = json!({"result": format!("saved {}", png.display())});
+        let content = content_of("ui", &json!({"do": format!("shot {}", png.display())}), saved.clone());
+        assert_eq!(content[1]["mimeType"], "image/png");
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(content[1]["data"].as_str().unwrap())
+                .unwrap(),
+            std::fs::read(&png).unwrap()
+        );
+        assert_eq!(content_of("ui", &json!({"do": "tree"}), saved.clone()).len(), 1);
+        std::fs::write(&png, vec![0u8; WINDOW_SHOT_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            content_of("ui", &json!({"do": "shot x"}), saved).len(),
+            1,
+            "too big to give inline"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
