@@ -225,6 +225,10 @@ impl Tokens {
 
     /// Where `tokenized` is on this computer; `None` for a token this computer doesn't have.
     pub fn resolve(&self, tokenized: &str) -> Option<PathBuf> {
+        // A recorded path never climbs out of its folder: a changed or foreign manifest can't name one.
+        if tokenized.split(['/', '\\']).any(|part| part == "..") {
+            return None;
+        }
         let Some(rest) = tokenized.strip_prefix('{') else {
             return Some(PathBuf::from(tokenized));
         };
@@ -413,6 +417,8 @@ pub(crate) mod tests {
         assert_eq!(t.tokenize("/mnt/media/x.png"), "/mnt/media/x.png");
         assert_eq!(t.resolve("{VIDEOS}/clip.mp4").unwrap(), p.home.join("Vídeos/clip.mp4"));
         assert_eq!(t.resolve("{NOPE}/x"), None);
+        assert_eq!(t.resolve("{HOME}/../etc/passwd"), None);
+        assert_eq!(t.resolve("/mnt/media/..\\x"), None);
         let _ = std::fs::remove_dir_all(d);
     }
 
