@@ -1,0 +1,581 @@
+//! The OBS setup part of the Backups page and its WebSocket request (`StreamerzSetupBackup`), which MCP
+//! reaches too: back up OBS with Streamerz's settings, check the setup, restore with a preview first.
+//! The work runs on a blocking task only while asked; nothing here waits or polls otherwise.
+
+use super::pages::{button, confirm, danger, table};
+use super::view::column;
+use crate::agents::Places;
+use crate::engine::Engine;
+use crate::i18n::{tr, trf};
+use crate::obs_setup::{inventory, restore, store, Tokens};
+use serde_json::{json, Value};
+use std::rc::Rc;
+
+/// Streamerz's settings as the running app holds them, their secrets kept apart (the file's own secrets
+/// are sealed for this computer, so they are taken from memory).
+fn streamerz_part(engine: &Rc<Engine>) -> Result<store::StreamerzPart, String> {
+    crate::backup::flush_current(engine)
+        .map_err(|error| trf("backups.save_failed", &[("error", &error.to_string())]))?;
+    let cfg = crate::config_path();
+    let mut settings = serde_json::to_value(&*engine.config()).map_err(|e| e.to_string())?;
+    let found = crate::secrets::split(&mut settings);
+    let mut files = vec![(
+        cfg.clone(),
+        serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?,
+    )];
+    if let Ok(community) = std::fs::read(cfg.with_file_name("community.json")) {
+        files.push((cfg.with_file_name("community.json"), community));
+    }
+    let secrets = found
+        .into_iter()
+        .filter_map(|(at, value)| {
+            Some(store::SecretValue {
+                file: "{STREAMERZ_CONFIG}/streamerz.json".into(),
+                at: format!("/{at}"),
+                value: value.as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    Ok(store::StreamerzPart { files, secrets })
+}
+
+/// This computer's OBS setup and places.
+fn here() -> (Places, inventory::Inventory, Tokens) {
+    let places = Places::here();
+    let inv = inventory::read(&places);
+    let root = inv.install.as_ref().map(|i| i.root.clone()).unwrap_or_default();
+    let tokens = Tokens::here(&places, &root);
+    (places, inv, tokens)
+}
+
+/// Makes a snapshot off the core's thread.
+async fn make(engine: &Rc<Engine>, kind: store::Kind, label: String) -> Result<store::Manifest, String> {
+    let part = streamerz_part(engine)?;
+    tokio::task::spawn_blocking(move || {
+        let (_, inv, tokens) = here();
+        if inv.install.is_none() {
+            return Err(tr("obs_setup.no_obs").to_owned());
+        }
+        store::make(
+            &store::root(),
+            &inv,
+            &tokens,
+            part,
+            kind,
+            &label,
+            crate::fmt::now_secs() as i64,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// OBS runs on this computer (its process), or Streamerz is connected to one.
+pub fn obs_running(engine: &Engine) -> bool {
+    !restore::obs_processes().is_empty() || engine.obs_connected(None)
+}
+
+/// The restore plan for a snapshot, off the core's thread.
+async fn plan(id: String) -> Result<(store::Manifest, restore::Plan), String> {
+    tokio::task::spawn_blocking(move || {
+        let root = store::root();
+        let m = store::get(&root, &id)?;
+        let (_, current, mut tokens) = here();
+        if current.install.is_none() {
+            // No OBS settings here yet: they go where the backup's were.
+            if let Some(obs) = &m.obs {
+                tokens.0.retain(|(n, _)| n != "OBS_CONFIG");
+                tokens
+                    .0
+                    .insert(0, ("OBS_CONFIG".into(), crate::obs_setup::slashed(&obs.install.root)));
+            }
+        }
+        let families = inventory::installed_families();
+        let plan = restore::plan(&root, &m, &current, &tokens, families.as_deref())?;
+        Ok((m, plan))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The preview as text for the confirm dialog.
+pub fn preview_text(plan: &restore::Plan) -> String {
+    let mut out = Vec::new();
+    for c in &plan.collections {
+        out.push(match c.status {
+            "same" => trf("obs_setup.collection_same", &[("name", &c.name)]),
+            "renamed" => trf("obs_setup.collection_renamed", &[("name", &c.name), ("to", &c.to)]),
+            _ => trf("obs_setup.collection_new", &[("name", &c.name)]),
+        });
+    }
+    for p in &plan.profiles {
+        out.push(match p.status {
+            "same" => trf("obs_setup.profile_same", &[("name", &p.name)]),
+            "renamed" => trf("obs_setup.profile_renamed", &[("name", &p.name), ("to", &p.to)]),
+            _ => trf("obs_setup.profile_new", &[("name", &p.name)]),
+        });
+    }
+    out.push(trf(
+        "obs_setup.files",
+        &[
+            ("count", &plan.writes.len().to_string()),
+            ("size", &super::pages::size(plan.bytes())),
+            ("same", &plan.same.to_string()),
+        ],
+    ));
+    if !plan.moved.is_empty() {
+        let folder = plan
+            .moved
+            .first()
+            .and_then(|m| m.to.parent())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        out.push(trf(
+            "obs_setup.moved",
+            &[("count", &plan.moved.len().to_string()), ("folder", &folder)],
+        ));
+    }
+    if !plan.kept.is_empty() {
+        out.push(trf("obs_setup.kept", &[("count", &plan.kept.len().to_string())]));
+    }
+    for p in &plan.plugins_missing {
+        let name = p.plugin.clone().unwrap_or_else(|| p.id.clone());
+        out.push(trf(
+            "obs_setup.plugin_missing",
+            &[("name", &name), ("sources", &p.sources.join(", "))],
+        ));
+    }
+    for f in &plan.fonts_missing {
+        let name = format!("{} {}", f.face, f.style).trim().to_owned();
+        out.push(trf("obs_setup.font_missing", &[("name", &name)]));
+    }
+    if let Some((then, now)) = &plan.older_obs {
+        out.push(trf("obs_setup.older_obs", &[("then", then), ("now", now)]));
+    }
+    out.join("\n")
+}
+
+/// The plan as MCP gives it.
+fn plan_json(plan: &restore::Plan) -> Value {
+    let mut v = serde_json::to_value(plan).unwrap_or_default();
+    v["bytes"] = plan.bytes().into();
+    v["preview"] = preview_text(plan).into();
+    v
+}
+
+/// The OBS setup table on the Backups page.
+pub fn page_table() -> Value {
+    let rows = store::list(&store::root())
+        .iter()
+        .map(|m| {
+            let why = match m.kind {
+                store::Kind::Manual => tr("backups.kind_manual"),
+                store::Kind::Restore => tr("backups.kind_restore"),
+            };
+            let names: Vec<&str> = m.collections.iter().map(|c| c.name.as_str()).collect();
+            let obs = m
+                .obs
+                .as_ref()
+                .and_then(|o| o.version.clone())
+                .unwrap_or_else(|| tr("backups.version_unknown").into());
+            json!({"id": m.id, "name": m.id, "enabled": true, "cells": [
+                crate::fmt::shown_when(m.made), obs, names.join(", "), why,
+                super::pages::size(m.size())]})
+        })
+        .collect();
+    let top = |mut b: Value, primary: bool| {
+        b["top"] = true.into();
+        if primary {
+            b["primary"] = true.into();
+        }
+        b
+    };
+    let mut model = table(
+        "obs_setup",
+        tr("obs_setup.title"),
+        tr("obs_setup.empty"),
+        vec![
+            column("when", "backups.when", 170),
+            column("obs", "obs_setup.obs", 80),
+            column("collections", "obs_setup.collections", 200),
+            column("why", "backups.why", 130),
+            column("size", "backups.size", 90),
+        ],
+        rows,
+        vec![
+            top(button("obs.backup", "obs_setup.back_up", "archive", false), false),
+            top(button("obs.check", "obs_setup.check", "file-check", false), false),
+            button("obs.restore", "obs_setup.restore", "history", true),
+            {
+                let mut b = top(
+                    button("obs.open_folder", "btn.open_folder", "folder-open", false),
+                    false,
+                );
+                b["iconOnly"] = true.into();
+                b
+            },
+            danger(confirm(
+                button("obs.delete", "btn.delete", "trash-2", true),
+                tr("obs_setup.delete_ask").into(),
+                "btn.delete",
+            )),
+        ],
+    );
+    model["showTitle"] = true.into();
+    model["guide"] = tr("obs_setup.guide").into();
+    model["guideBelow"] = true.into();
+    model["strip"] = true.into();
+    model
+}
+
+/// The inventory as a notice: what was found, what is missing.
+fn check_text(inv: &inventory::Inventory) -> String {
+    let Some(install) = &inv.install else {
+        return tr("obs_setup.no_obs").into();
+    };
+    let files: usize = inv.collections.iter().map(|c| c.files.len()).sum();
+    let mut out = vec![trf(
+        "obs_setup.found",
+        &[
+            ("kind", &install.kind),
+            ("version", inv.version.as_deref().unwrap_or("?")),
+            ("collections", &inv.collections.len().to_string()),
+            ("profiles", &inv.profiles.len().to_string()),
+            ("files", &files.to_string()),
+            ("secrets", &inv.secrets.len().to_string()),
+        ],
+    )];
+    for c in &inv.collections {
+        for f in c.files.iter().filter(|f| !f.exists) {
+            out.push(format!(
+                "- {}",
+                trf(
+                    "obs_setup.missing_file",
+                    &[
+                        ("collection", &c.name),
+                        ("source", &f.source),
+                        ("path", &f.path.display().to_string())
+                    ]
+                )
+            ));
+        }
+    }
+    for p in &inv.plugins {
+        let name = p.plugin.clone().unwrap_or_else(|| p.id.clone());
+        out.push(format!(
+            "- {}",
+            trf(
+                "obs_setup.plugin_used",
+                &[("name", &name), ("sources", &p.sources.join(", "))]
+            )
+        ));
+    }
+    out.join("\n\n")
+}
+
+/// Runs one of the page's OBS setup buttons.
+pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
+    let accepted = Ok(json!({"accepted": true}));
+    match action {
+        "obs.open_folder" => {
+            let root = store::root();
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            crate::oauth::open_browser(&root.display().to_string());
+            accepted
+        }
+        "obs.delete" => {
+            store::delete(&store::root(), id).map_err(|error| trf("backups.delete_failed", &[("error", &error)]))?;
+            accepted
+        }
+        "obs.backup" | "obs.check" | "obs.restore" => {
+            let (engine, action, id) = (engine.clone(), action.to_owned(), id.to_owned());
+            let task = tokio::task::spawn_local(async move {
+                let result = match action.as_str() {
+                    "obs.backup" => backup_flow(&engine).await,
+                    "obs.check" => check_flow().await,
+                    _ => restore_flow(&engine, id).await,
+                };
+                if let Err(error) = result {
+                    super::prompts::notice(tr("obs_setup.title").into(), error);
+                }
+                crate::host::changed();
+            });
+            drop(task);
+            accepted
+        }
+        _ => Err(format!("no such action: {action}")),
+    }
+}
+
+async fn backup_flow(engine: &Rc<Engine>) -> Result<(), String> {
+    let work = {
+        let engine = engine.clone();
+        tokio::task::spawn_local(async move { make(&engine, store::Kind::Manual, String::new()).await })
+    };
+    super::prompts::wait(
+        tr("obs_setup.title").into(),
+        tr("obs_setup.backing_up").into(),
+        work.abort_handle(),
+    );
+    let Ok(made) = work.await else { return Ok(()) };
+    let made = made.map_err(|error| trf("backups.create_failed", &[("error", &error)]))?;
+    crate::say(trf("obs_setup.created", &[("name", &made.id)]));
+    super::prompts::notice(
+        tr("obs_setup.title").into(),
+        trf(
+            "obs_setup.created_detail",
+            &[
+                ("files", &made.files.len().to_string()),
+                ("size", &super::pages::size(made.size())),
+            ],
+        ),
+    );
+    Ok(())
+}
+
+async fn check_flow() -> Result<(), String> {
+    let inv = tokio::task::spawn_blocking(|| here().1)
+        .await
+        .map_err(|e| e.to_string())?;
+    super::prompts::markdown_notice(tr("obs_setup.check").into(), Vec::new(), check_text(&inv));
+    Ok(())
+}
+
+async fn ask(text: String, yes: &'static str) -> bool {
+    let answer = super::prompts::confirm(text, tr("cloud.cancel"), tr(yes));
+    crate::host::prompts_changed();
+    answer.await.unwrap_or(false)
+}
+
+/// Waits for OBS to close, with a prompt the user can cancel. False when cancelled.
+async fn wait_for_obs(engine: &Rc<Engine>) -> bool {
+    if !obs_running(engine) {
+        return true;
+    }
+    let engine = engine.clone();
+    // Only while this prompt is open: one look a second at the process list.
+    let watch = tokio::task::spawn_local(async move {
+        while obs_running(&engine) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    super::prompts::wait(
+        tr("obs_setup.title").into(),
+        tr("obs_setup.close_obs").into(),
+        watch.abort_handle(),
+    );
+    watch.await.is_ok()
+}
+
+async fn restore_flow(engine: &Rc<Engine>, id: String) -> Result<(), String> {
+    let (m, plan) = plan(id).await?;
+    let mut text = format!("{}\n\n{}", tr("obs_setup.restore_ask"), preview_text(&plan));
+    if plan.nothing_for_obs() {
+        text = format!("{}\n\n{}", tr("obs_setup.nothing"), preview_text(&plan));
+    }
+    let with_streamerz = if plan.nothing_for_obs() {
+        !plan.streamerz.is_empty()
+            && ask(
+                format!("{text}\n\n{}", tr("obs_setup.streamerz_ask")),
+                "obs_setup.restore",
+            )
+            .await
+    } else {
+        if !ask(text, "obs_setup.restore").await {
+            return Ok(());
+        }
+        !plan.streamerz.is_empty() && ask(tr("obs_setup.streamerz_ask").into(), "obs_setup.restore_settings").await
+    };
+    if !plan.nothing_for_obs() {
+        if !wait_for_obs(engine).await {
+            return Ok(());
+        }
+        let (m2, plan2) = (m.clone(), plan.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            let root = store::root();
+            let secrets = store::secrets(&root, &m2)?;
+            restore::apply(&root, &m2, &plan2, &secrets)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|error| trf("backups.restore_failed", &[("error", &error)]))?;
+        crate::say(trf(
+            "obs_setup.restored",
+            &[("name", &m.id), ("count", &written.to_string())],
+        ));
+        if !with_streamerz && ask(tr("obs_setup.start_ask").into(), "obs_setup.start").await {
+            start_obs(engine, &m)?;
+        }
+    }
+    if with_streamerz {
+        restore_streamerz(engine, &m).await?;
+    }
+    Ok(())
+}
+
+/// Puts Streamerz's settings back from the snapshot, then restarts.
+async fn restore_streamerz(engine: &Rc<Engine>, m: &store::Manifest) -> Result<(), String> {
+    let m2 = m.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let root = store::root();
+        let secrets = store::secrets(&root, &m2)?;
+        restore::streamerz_files(&root, &m2, &secrets)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let files = files
+        .into_iter()
+        .map(|(name, bytes)| {
+            if name != "streamerz.json" {
+                return Ok((name, bytes));
+            }
+            // Sealed again for this computer, as a save would.
+            let mut v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            crate::secrets::seal(&mut v);
+            Ok((name, serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    crate::backup::restore_from(files, engine).map_err(|error| trf("backups.restore_failed", &[("error", &error)]))?;
+    crate::say(trf("backups.restored", &[("name", &m.id)]));
+    crate::update::restart_after_restore()
+}
+
+/// Starts the OBS the snapshot came from (or the one found here).
+fn start_obs(engine: &Rc<Engine>, m: &store::Manifest) -> Result<(), String> {
+    if obs_running(engine) {
+        return Ok(());
+    }
+    let places = Places::here();
+    let install = inventory::read(&places)
+        .install
+        .or_else(|| m.obs.as_ref().map(|o| o.install.clone()))
+        .ok_or_else(|| tr("obs_setup.no_obs").to_owned())?;
+    let cmd = crate::sandbox::on_host(restore::start_command(&install, &places));
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(false)
+        .spawn()
+        .map_err(|e| trf("obs_setup.start_failed", &[("error", &e.to_string())]))?;
+    tokio::task::spawn_local(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
+/// `StreamerzSetupBackup` {op: list | make | delete | plan | restore | start_obs, backup?, label?, streamerz?}.
+pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    // "id" is the request's own; the snapshot is "backup".
+    let id = req["backup"].as_str().unwrap_or_default().to_owned();
+    match req["op"].as_str().unwrap_or("list") {
+        "list" => Ok(
+            json!({"backups": store::list(&store::root()).iter().map(store::summary).collect::<Vec<_>>(),
+            "folder": store::root()}),
+        ),
+        "make" => {
+            let label = req["label"].as_str().unwrap_or_default().chars().take(80).collect();
+            let m = make(engine, store::Kind::Manual, label).await?;
+            crate::host::changed();
+            Ok(json!({"made": store::summary(&m)}))
+        }
+        "delete" => {
+            store::delete(&store::root(), &id)?;
+            crate::host::changed();
+            Ok(json!({"deleted": id}))
+        }
+        "plan" => {
+            let (m, plan) = plan(id).await?;
+            Ok(json!({"backup": store::summary(&m), "plan": plan_json(&plan), "obsRunning": obs_running(engine)}))
+        }
+        "restore" => {
+            let (m, plan) = plan(id).await?;
+            let mut written = 0;
+            if !plan.nothing_for_obs() {
+                if obs_running(engine) {
+                    return Err(tr("obs_setup.close_obs_first").into());
+                }
+                let (m2, plan2) = (m.clone(), plan.clone());
+                written = tokio::task::spawn_blocking(move || {
+                    let root = store::root();
+                    let secrets = store::secrets(&root, &m2)?;
+                    restore::apply(&root, &m2, &plan2, &secrets)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            if req["streamerz"] == true {
+                // Restarts Streamerz: this answer is the last one this instance gives.
+                restore_streamerz(engine, &m).await?;
+            }
+            Ok(
+                json!({"written": written, "plan": plan_json(&plan), "next": "Call setup_backup with op start_obs to start OBS."}),
+            )
+        }
+        "start_obs" => {
+            let m = store::list(&store::root()).into_iter().next();
+            let places = Places::here();
+            let install = inventory::read(&places)
+                .install
+                .or_else(|| m.and_then(|m| m.obs.map(|o| o.install)))
+                .ok_or_else(|| tr("obs_setup.no_obs").to_owned())?;
+            if obs_running(engine) {
+                return Ok(json!({"started": false, "running": true}));
+            }
+            let cmd = crate::sandbox::on_host(restore::start_command(&install, &places));
+            let mut child = tokio::process::Command::from(cmd)
+                .kill_on_drop(false)
+                .spawn()
+                .map_err(|e| trf("obs_setup.start_failed", &[("error", &e.to_string())]))?;
+            tokio::task::spawn_local(async move {
+                let _ = child.wait().await;
+            });
+            Ok(json!({"started": true}))
+        }
+        other => Err(format!(
+            "op: one of list, make, delete, plan, restore, start_obs (not {other})"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_table_has_the_setup_buttons_and_a_menu_for_each() {
+        let model = page_table();
+        assert_eq!(model["kind"], "obs_setup");
+        let ids: Vec<&str> = model["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        for id in [
+            "obs.backup",
+            "obs.check",
+            "obs.restore",
+            "obs.delete",
+            "obs.open_folder",
+        ] {
+            assert!(ids.contains(&id), "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn the_preview_names_what_changes() {
+        let plan = restore::Plan {
+            older_obs: Some(("33.0".into(), "30.2".into())),
+            plugins_missing: vec![inventory::PluginNeed {
+                id: "shader_filter".into(),
+                plugin: Some("Shaderfilter".into()),
+                sources: vec!["Cam".into()],
+            }],
+            ..Default::default()
+        };
+        let text = preview_text(&plan);
+        assert!(
+            text.contains("Shaderfilter") && text.contains("Cam") && text.contains("30.2"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{2014}') && !text.contains('\u{2013}'));
+    }
+}

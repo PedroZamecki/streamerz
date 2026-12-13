@@ -83,7 +83,7 @@ pub fn read_with(engine: &Rc<Engine>, domain: &str, view: &Value) -> Result<Valu
                     actions.push(restore);
                 }
             }
-            vec![model]
+            vec![model, super::obs_setup::page_table()]
         }
         "crashes" => vec![crashes()],
         "plugins" => vec![plugins(engine)],
@@ -1639,6 +1639,9 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
     if domain == "backups" {
         if let Some(action @ ("backup" | "choose_backup")) = action.strip_prefix("cloud.") {
             return super::cloud::act(engine, action);
+        }
+        if action.starts_with("obs.") {
+            return super::obs_setup::act(engine, action, id);
         }
         match action {
             "folder.backup" => return super::cloud::act(engine, "folder_backup"),

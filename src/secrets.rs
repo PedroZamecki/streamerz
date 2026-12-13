@@ -116,7 +116,39 @@ pub fn is_locked() -> bool {
 
 /// Write a separate credential with OS protection and no fallback to a plain settings value.
 pub fn save_cloud(path: &std::path::Path, value: &[u8]) -> Result<(), String> {
-    let protected = protect(value)?;
+    save_protected(path, value)
+}
+
+/// Tests can't reach a keyring: files they protect use a fixed key.
+#[cfg(all(test, not(windows)))]
+const TEST_KEY: [u8; 32] = [42; 32];
+
+fn protect_file(value: &[u8]) -> Result<String, String> {
+    #[cfg(all(test, not(windows)))]
+    return Ok(format!(
+        "keyring:{}",
+        b64().encode(seal_with(&TEST_KEY, &[1; 16], value))
+    ));
+    #[allow(unreachable_code)]
+    protect(value)
+}
+
+fn unprotect_file(blob: &str, interactive: bool) -> Result<Vec<u8>, String> {
+    #[cfg(all(test, not(windows)))]
+    {
+        let _ = interactive;
+        let raw = blob.strip_prefix("keyring:").ok_or("unknown secret format")?;
+        let bytes = b64().decode(raw).map_err(|e| e.to_string())?;
+        return open_with(&TEST_KEY, &bytes).ok_or_else(|| "keyring key mismatch".into());
+    }
+    #[allow(unreachable_code)]
+    unprotect(blob, interactive, 0)
+}
+
+/// Write `value` to `path` protected for this computer and user (DPAPI, or the keyring's key), only
+/// the owner able to read the file.
+pub fn save_protected(path: &std::path::Path, value: &[u8]) -> Result<(), String> {
+    let protected = protect_file(value)?;
     crate::fileio::make_parent(path).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     let permissions = {
@@ -135,7 +167,12 @@ pub fn save_cloud(path: &std::path::Path, value: &[u8]) -> Result<(), String> {
 /// otherwise it only uses a keyring that is already open (the resume at start).
 pub fn load_cloud(path: &std::path::Path, interactive: bool) -> Result<Vec<u8>, String> {
     let protected = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    unprotect(&protected, interactive, 0)
+    unprotect_file(&protected, interactive)
+}
+
+/// What `save_protected` wrote, asking the keyring to unlock when it must.
+pub fn load_protected(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    load_cloud(path, true)
 }
 
 /// Before saving: move the secrets of `v` into its `secrets` value, if they can be protected.

@@ -48,6 +48,7 @@ mod moderator_bridge;
 mod notify;
 mod oauth;
 pub mod obs;
+mod obs_setup;
 mod overlay_preview;
 mod overlay_shot;
 mod overlays;

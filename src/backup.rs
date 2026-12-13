@@ -289,6 +289,49 @@ pub fn restore(b: &Backup, engine: &crate::engine::Engine) -> Result<(), String>
     })
 }
 
+/// Puts Streamerz's own files back from a setup snapshot ((file name, bytes), already checked), with the
+/// same steps as a restore from here: current state flushed, a safety backup, then every file or none.
+/// The caller must restart without saving.
+pub fn restore_from(files: Vec<(String, Vec<u8>)>, engine: &crate::engine::Engine) -> Result<(), String> {
+    let cfg = crate::config_path();
+    restore_loaded(
+        &root(),
+        &files_named(&cfg, files)?,
+        crate::brand::VERSION,
+        now(),
+        || {
+            flush_current(engine)
+                .map_err(|error| crate::i18n::trf("backups.save_failed", &[("error", &error.to_string())]))
+        },
+    )
+}
+
+/// Only the settings file and the Community data, beside `cfg`.
+fn files_named(cfg: &Path, files: Vec<(String, Vec<u8>)>) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let loaded: Vec<(PathBuf, Vec<u8>)> = files
+        .into_iter()
+        .filter(|(name, _)| matches!(name.as_str(), "streamerz.json" | "community.json"))
+        .map(|(name, bytes)| (cfg.with_file_name(name), bytes))
+        .collect();
+    if loaded.is_empty() {
+        return Err("the backup has no Streamerz settings".into());
+    }
+    Ok(loaded)
+}
+
+fn restore_loaded(
+    root: &Path,
+    loaded: &[(PathBuf, Vec<u8>)],
+    version: &str,
+    made: i64,
+    flush: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    flush()?;
+    let targets: Vec<PathBuf> = loaded.iter().map(|(p, _)| p.clone()).collect();
+    make_in_keeping(root, &targets, Kind::Restore, version, "", made, None)?;
+    apply_restored_files(loaded)
+}
+
 fn read_backup_files(from: &Path, to: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut loaded = Vec::new();
     for f in to {
@@ -630,6 +673,29 @@ mod tests {
         assert_eq!(settings.unwrap(), RESTORED_SETTINGS);
         assert_eq!(community.unwrap(), RESTORED_COMMUNITY);
         assert_eq!(before_restore, Some(serde_json::Value::Bool(false)));
+    }
+
+    #[test]
+    fn settings_from_a_setup_snapshot_restore_with_a_safety_backup() {
+        let d = scratch("from-setup");
+        let cfg = d.join("streamerz.json");
+        std::fs::write(&cfg, "{\"v\":1}").unwrap();
+        let root = d.join("backups");
+        let loaded = files_named(
+            &cfg,
+            vec![
+                ("streamerz.json".into(), b"{\"v\":2}".to_vec()),
+                ("../escape.json".into(), b"no".to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        restore_loaded(&root, &loaded, "1.15.0", 50, || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"v\":2}");
+        let safety = list_in(&root);
+        assert_eq!(safety[0].info.kind, Kind::Restore);
+        assert!(files_named(&cfg, vec![("other.json".into(), vec![])]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

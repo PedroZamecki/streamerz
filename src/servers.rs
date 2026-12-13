@@ -2395,6 +2395,10 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             }
             answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
         }
+        "StreamerzSetupBackup" => match crate::core::obs_setup::request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzPreflight" => match crate::core::preflight::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),

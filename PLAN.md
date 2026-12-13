@@ -40,16 +40,20 @@ waits for it to exit, writes atomically, offers to start it and checks the resul
 OBS's own export carries no media and resets devices. Media doesn't compress and xz or zstd -19 cost over
 200 MB of RAM, so text is deflated (already built in) and media stored as is: no new dependency.
 
-- [ ] Inventory (read-only, in Doctor and MCP): which OBS install (native, Flatpak, Snap, portable,
+- [x] Inventory (read-only, in Doctor and MCP): which OBS install (native, Flatpak, Snap, portable,
   Windows), its version, collections, profiles, every file a scene uses (known fields plus any setting
   holding an existing absolute path or `file://` URL, fonts by name, whole folders for local HTML),
   plugins the collections need (`plugin_manager/modules.json`, the OBS log) and the secrets to protect.
-- [ ] Local snapshots: files stored once by SHA-256 with an index that skips unchanged files, every
+- [x] Local snapshots: files stored once by SHA-256 with an index that skips unchanged files, every
   snapshot complete on its own, one buffer of memory; Streamerz's settings and secrets taken from the
-  running app. Same-computer restore with the existing verify, safety copy and rollback steps.
+  running app. Same-computer restore with the existing verify, safety copy and rollback steps. Paths are
+  stored as tokens at their JSON places already (built for the export); secrets are kept apart with the
+  machine protection of `secrets.rs`. On the Backups page and in MCP (`obs_inventory`, `setup_backup`).
 - [ ] Restore preview: what changes per collection and profile, missing plugins (with the Flatpak command
   when there is one) and fonts, sources needing a camera or window picked, stream keys to paste, an OBS
-  older than the backup. A user file with different content is never overwritten (restored files go to
+  older than the backup. Done: collections, profiles, files, user files left alone, missing plugins and
+  fonts, an older OBS, waiting for OBS to close and Start OBS. Left: the Flatpak command, camera and
+  window picks, stream keys to paste (those come with other computers). A user file with different content is never overwritten (restored files go to
   `Documents/Streamerz/OBS/<collection>`, visible so Snap OBS can read it); a collection with the same name
   comes back as "<name> (restored)". Plugin binaries are never copied.
 - [ ] Export as one ZIP (streamed, over 4 GB), paths stored as tokens (`{OBS_CONFIG}`, `{HOME}`,

@@ -464,7 +464,70 @@ pub fn doctor(engine: &Rc<Engine>, scope: &str, selected: &[String]) -> Result<V
         Vec::new()
     };
     let report = crate::core::requirements::report(engine, "", None)?;
-    Ok(checkup(engine, scope, selected, &report, &agents))
+    let mut result = checkup(engine, scope, selected, &report, &agents);
+    // OBS's own files: read only for a full or OBS checkup, never in tests (they'd read this computer's).
+    if matches!(scope, "all" | "obs") && !cfg!(test) {
+        let inv = crate::obs_setup::inventory::read(&Places::here());
+        let mut checks: Vec<Value> = result["checks"].as_array().cloned().unwrap_or_default();
+        checks.extend(obs_setup_checks(&inv));
+        result = finish(checks, scope);
+    }
+    Ok(result)
+}
+
+/// What the OBS setup inventory finds wrong: files the scenes use that are gone, and kinds that need a
+/// plugin OBS's plugin manager doesn't list.
+pub fn obs_setup_checks(inv: &crate::obs_setup::inventory::Inventory) -> Vec<Value> {
+    let mut out = Vec::new();
+    for c in &inv.collections {
+        let missing: Vec<String> = c
+            .files
+            .iter()
+            .filter(|f| !f.exists)
+            .map(|f| format!("{} ({})", f.source, f.path.display()))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        out.push(fixes(
+            about(
+                check(
+                    "obs_files_missing",
+                    "warning",
+                    "obs",
+                    &format!("OBS collection {}", c.name),
+                    &format!("{} file(s) its scenes use are missing", missing.len()),
+                    &missing.join(", "),
+                ),
+                format!("obs_files_missing:{}", c.name),
+                json!({"what": "obs_collection", "name": c.name}),
+            ),
+            json!({"page": "Backups"}),
+            json!({"tool": "obs_inventory"}),
+        ));
+    }
+    let known = inv
+        .install
+        .as_ref()
+        .and_then(|i| crate::obs_setup::inventory::plugin_ids(&i.root));
+    for p in &inv.plugins {
+        if known.as_ref().is_none_or(|ids| ids.contains(&p.id)) {
+            continue;
+        }
+        out.push(about(
+            check(
+                "obs_plugin_missing",
+                "warning",
+                "obs",
+                &p.plugin.clone().unwrap_or_else(|| p.id.clone()),
+                "A plugin the scenes use isn't installed",
+                &format!("{} uses {}", p.sources.join(", "), p.id),
+            ),
+            format!("obs_plugin_missing:{}", p.id),
+            json!({"what": "obs_plugin", "id": p.id}),
+        ));
+    }
+    out
 }
 
 fn checkup(
@@ -973,6 +1036,22 @@ fn make(path: &Path, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_obs_files_and_plugins_are_doctor_warnings() {
+        let dir = tmp("obs-setup");
+        let p = crate::obs_setup::inventory::tests::fake_obs(&dir);
+        let root = p.config.join("obs-studio");
+        // The plugin manager no longer lists the shader plugin.
+        std::fs::write(root.join("plugin_manager/modules.json"), r#"{"modules":[]}"#).unwrap();
+        let inv = crate::obs_setup::inventory::read(&p);
+        let checks = obs_setup_checks(&inv);
+        let codes: Vec<&str> = checks.iter().filter_map(|c| c["code"].as_str()).collect();
+        assert_eq!(codes, vec!["obs_files_missing", "obs_plugin_missing"]);
+        assert!(checks[0]["state"]["tip"].as_str().unwrap().contains("intro.mp4"));
+        assert_eq!(checks[0]["mcpFix"]["tool"], "obs_inventory");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn places(dir: &Path) -> Places {
         Places {
