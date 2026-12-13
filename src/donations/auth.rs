@@ -17,6 +17,9 @@ pub enum Provider {
     StreamElements,
 }
 
+/// The public client ID of the Streamerz Streamlabs app.
+const STREAMLABS_CLIENT_ID: &str = "01a26a7e-40f8-7167-9e35-0de9c6392bc4";
+
 impl Provider {
     pub const ALL: [Provider; 2] = [Provider::Streamlabs, Provider::StreamElements];
 
@@ -63,13 +66,17 @@ impl Provider {
             Provider::StreamElements => "channel:read tips:read activities:read",
         }
     }
-    /// The public client ID of the Streamerz app for this provider, set when the build is made.
+    /// The public client ID of the Streamerz app for this provider (its secret lives only in the
+    /// Streamerz API). A dev build may point at another app through the environment.
     fn public_client_id(self) -> &'static str {
-        match self {
-            Provider::Streamlabs => option_env!("STREAMERZ_STREAMLABS_CLIENT_ID").unwrap_or(""),
-            Provider::StreamElements => option_env!("STREAMERZ_STREAMELEMENTS_CLIENT_ID").unwrap_or(""),
+        let (built_in, dev) = match self {
+            Provider::Streamlabs => (STREAMLABS_CLIENT_ID, option_env!("STREAMERZ_STREAMLABS_CLIENT_ID")),
+            Provider::StreamElements => ("", option_env!("STREAMERZ_STREAMELEMENTS_CLIENT_ID")),
+        };
+        match dev.filter(|id| crate::brand::IS_DEV && !id.trim().is_empty()) {
+            Some(id) => id.trim(),
+            None => built_in,
         }
-        .trim()
     }
     /// The Streamerz app's client ID and the sign-in service's address, when this build has both.
     pub fn hosted(self) -> Option<(&'static str, String)> {
