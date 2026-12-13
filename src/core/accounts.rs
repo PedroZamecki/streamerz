@@ -144,7 +144,7 @@ impl P {
                 .map(|a| {
                     format!(
                         "https://id.twitch.tv/oauth2/revoke?client_id={}&token={}",
-                        crate::twitch::CLIENT_ID,
+                        crate::twitch::client_id(),
                         e(&a.token.access_token)
                     )
                 }),
@@ -418,7 +418,7 @@ async fn avatar(engine: &Rc<Engine>, p: P, bot: bool) -> Option<String> {
             if token.is_empty() {
                 return None;
             }
-            let headers = vec![("Client-Id".into(), crate::twitch::CLIENT_ID.into()), bearer(&token)];
+            let headers = vec![("Client-Id".into(), crate::twitch::client_id()), bearer(&token)];
             get(format!("{}/users?id={id}", crate::twitch::HELIX_URL), headers)
                 .await?
                 .pointer("/data/0/profile_image_url")
@@ -587,7 +587,7 @@ async fn channel_profile(engine: &Rc<Engine>, p: P, channel: &str) -> (Option<St
             };
             if !token.is_empty() {
                 let headers = vec![
-                    ("Client-Id".to_owned(), crate::twitch::CLIENT_ID.to_owned()),
+                    ("Client-Id".to_owned(), crate::twitch::client_id()),
                     ("Authorization".to_owned(), format!("Bearer {token}")),
                 ];
                 let url = format!(
@@ -1804,7 +1804,10 @@ fn tiktok_sending(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
 // Advanced forms
 
 // The labels are locale keys.
-const TWITCH_ADVANCED: &[F] = &[("subCounterRollover", "accounts.field.sub_counter_rollover", Int)];
+const TWITCH_ADVANCED: &[F] = &[
+    ("subCounterRollover", "accounts.field.sub_counter_rollover", Int),
+    ("clientId", "accounts.field.twitch_client_id", Text),
+];
 const YOUTUBE_ADVANCED: &[F] = &[
     ("videoId", "accounts.field.video_id", Text),
     ("clientId", "accounts.field.google_client_id", Text),
@@ -1837,7 +1840,10 @@ pub fn external_fields(kind: &str) -> Option<&'static [F]> {
 fn advanced_item(config: &crate::Config, p: P) -> Value {
     let mut item = json!({"id": ""});
     match p {
-        P::Twitch => item["subCounterRollover"] = config.twitch.sub_counter_rollover.into(),
+        P::Twitch => {
+            item["subCounterRollover"] = config.twitch.sub_counter_rollover.into();
+            item["clientId"] = config.twitch.client_id.clone().into();
+        }
         P::YouTube => {
             item["videoId"] = config.youtube.video_id.clone().into();
             item["clientId"] = config.youtube.client_id.clone().into();
@@ -1860,7 +1866,11 @@ fn hint(p: P) -> String {
     match p {
         P::Kick => trf("accounts.kick.help", &[("url", crate::kick::KICK_REDIRECT)]),
         P::YouTube => tr("accounts.youtube.help").into(),
-        P::Twitch => tr("accounts.twitch.sub_counter_help").into(),
+        P::Twitch => format!(
+            "{}\n\n{}",
+            tr("accounts.twitch.sub_counter_help"),
+            tr("accounts.twitch.app_help")
+        ),
         P::TikTok => format!(
             "{}\n\n{}",
             tr("accounts.tiktok.send_gap_help"),
@@ -1914,7 +1924,16 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             config.youtube.client_id = text("clientId");
             config.youtube.client_secret = text("clientSecret");
         }
-        P::Twitch => config.twitch.sub_counter_rollover = rollover,
+        P::Twitch => {
+            config.twitch.sub_counter_rollover = rollover;
+            let app = text("clientId");
+            if app != config.twitch.client_id.trim() {
+                // A login works only with the app that made it: both accounts log in again.
+                config.twitch.client_id = app;
+                config.twitch.broadcaster = None;
+                config.twitch.bot = None;
+            }
+        }
         P::TikTok => {
             let gap = item.get("sendGap");
             let gap = gap
@@ -2275,7 +2294,7 @@ fn twitch_login(engine: &Rc<Engine>, bot: bool) {
     let engine = engine.clone();
     let task = tokio::task::spawn_local(async move {
         let title = trf("accounts.twitch_device.title", &[("who", who)]);
-        let code = match crate::twitch::device_flow_start(crate::twitch::CLIENT_ID, &scopes).await {
+        let code = match crate::twitch::device_flow_start(&crate::twitch::client_id(), &scopes).await {
             Ok(code) => code,
             Err(error) => {
                 super::prompts::notice(
@@ -2304,10 +2323,10 @@ fn twitch_login(engine: &Rc<Engine>, bot: bool) {
             for _ in 0..(code.expires_in / interval) {
                 ticker.tick().await;
                 if let Some(token) =
-                    crate::twitch::device_flow_poll(crate::twitch::CLIENT_ID, &code.device_code).await?
+                    crate::twitch::device_flow_poll(&crate::twitch::client_id(), &code.device_code).await?
                 {
                     let mut account =
-                        crate::twitch::fetch_user(crate::twitch::CLIENT_ID, &token.access_token, None).await?;
+                        crate::twitch::fetch_user(&crate::twitch::client_id(), &token.access_token, None).await?;
                     let expires_at = crate::fmt::now_secs() + token.expires_in;
                     account.token = crate::twitch::TwitchToken {
                         access_token: token.access_token,
@@ -3333,6 +3352,49 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|c| c["key"].is_string()));
+        });
+    }
+
+    #[test]
+    fn an_own_twitch_app_is_used_everywhere_and_signs_the_old_logins_out() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            let account = crate::twitch::TwitchAccount {
+                user_id: "1".into(),
+                login: "me".into(),
+                ..Default::default()
+            };
+            engine.change(|c| {
+                c.twitch.broadcaster = Some(account.clone());
+                c.twitch.bot = Some(account.clone());
+            });
+            assert_eq!(crate::twitch::client_id(), crate::twitch::CLIENT_ID);
+            let ask = |request: Value| crate::servers::answer(&engine, &request, true).unwrap();
+            let form = ask(json!({"request":"StreamerzEntityForm","kind":"account_twitch"}));
+            let field = form["form"]["fields"]
+                .as_array()
+                .or(form["fields"].as_array())
+                .unwrap()
+                .iter()
+                .position(|f| f["key"] == "clientId")
+                .unwrap();
+            // The rollover alone keeps the logins.
+            let rollover = json!({"request":"StreamerzEditEntity","kind":"account_twitch",
+                "changes":[{"field":0,"value":5}]});
+            assert_eq!(ask(rollover)["status"], "ok");
+            assert!(engine.config().twitch.broadcaster.is_some());
+            let own = json!({"request":"StreamerzEditEntity","kind":"account_twitch",
+                "changes":[{"field":field,"value":" myapp "}]});
+            assert_eq!(ask(own)["status"], "ok");
+            {
+                let c = engine.config();
+                assert_eq!(c.twitch.client_id, "myapp");
+                assert!(c.twitch.broadcaster.is_none() && c.twitch.bot.is_none());
+            }
+            assert_eq!(crate::twitch::client_id(), "myapp");
+            engine.change(|c| c.twitch.client_id.clear());
+            assert_eq!(crate::twitch::client_id(), crate::twitch::CLIENT_ID);
         });
     }
 

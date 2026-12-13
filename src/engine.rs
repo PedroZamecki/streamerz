@@ -722,6 +722,7 @@ impl Engine {
         save: fn(&Config),
         music: &'static dyn crate::ports::MusicPort,
     ) -> Rc<Self> {
+        crate::twitch::use_app(&cfg.borrow());
         if cfg.borrow().rest.contains_key("templateCountdowns") {
             cfg.send_modify(|c| crate::templates::clock::resume_all(c, crate::templates::clock::now_ms()));
         }
@@ -1034,6 +1035,7 @@ impl Engine {
             .listening_to("Settings")
             .then(|| self.cfg.borrow().action_group_variables.clone());
         self.cfg.send_modify(f);
+        crate::twitch::use_app(&self.cfg.borrow());
         if let Some(before) = before {
             let c = self.cfg.borrow();
             for (group, values) in &c.action_group_variables {
