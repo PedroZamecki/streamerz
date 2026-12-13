@@ -151,8 +151,7 @@ the card summary) but never sent in a change. Only changed labels are enabled or
 editor and the combined form offer category and privacy. These changes share one `videos.update` with
 title, description and tags. Current writable snippet and status fields are preserved; read-only fields
 are excluded. Switching to public or unlisted clears a publishing schedule, which is explained on the
-privacy field. An unchanged save still sends no write. The page also summarizes live, not-live and
-unknown platforms, adds viewer counts only when every live platform has one, shows connected OBS stream
+privacy field. An unchanged save still sends no write. The page names live platforms, adds viewer counts only when every live platform has one, shows connected OBS stream
 status, and offers Accounts beside Kick's ads permission notice.
 
 Sources checked for these additions on 2026-11-15:
@@ -166,3 +165,171 @@ Live testing is deferred at the owner's request. The implementation and fixture 
 live acceptance. The owner will fill in the platform checklist in [TESTING.md](TESTING.md) after testing.
 Kick live tags, TikTok's room title/paused/title writes, YouTube's testing/live stream health and
 live-only actions remain unverified against a live broadcast.
+
+## 1.14.0 redesign
+
+Stream names the live platforms first. The cards show title, category, tags and platform details,
+then the actions for that channel. Offline tools explain when they become available. Disconnected
+accounts share one setup section. The combined editor and ad form appear when they have a target.
+
+The following additions are a design for the core and MCP. They are not implemented yet. The examples
+show proposed additions to the `stream` view. The core supplies translated copy, eligibility, targets
+and results. The window renders the same snapshot that MCP reads. Use existing sections, Health, form
+fields, notices and confirmation dialogs. Keep the summary and primary action above the cards. At
+620 px, stack the action below the summary, use one column, wrap buttons and put each result under its
+step. At full width, use two cards per row and put short results beside their steps. Keep long reasons
+visible. Use the shared date helpers for scheduled times.
+
+### Go live everywhere and End everywhere
+
+One primary control opens a review. Show Go live everywhere when all selected destinations are stopped.
+Show End everywhere when any is active, including a still-running encoder. For a partial start, also
+offer Retry failed in the result. If the state is uncertain, offer Review streams and check again
+before choosing a direction. The initial click never starts an encoder or ends a broadcast.
+
+```json
+{
+  "everywhere": {
+    "button": {"id":"everywhere.review","label":"Go live everywhere","icon":"radio","primary":true},
+    "operation":"start","reviewId":"r7","phase":"review",
+    "confirm":{"id":"everywhere.confirm","label":"Start selected streams","enabled":true},
+    "cancel":{"id":"everywhere.cancel","label":"Cancel"},
+    "targets":[
+      {"platform":"youtube","channelId":"ch1","channel":"Studio A","selected":true,"state":"ready",
+       "broadcastId":"video1","title":"Sunday show","privacy":"unlisted",
+       "steps":[
+         {"id":"input","label":"Check the linked stream key","state":"done"},
+         {"id":"encode","label":"Start OBS Main","connectionId":"obs1","outputId":"out1","vertical":false,"state":"ready"},
+         {"id":"video","label":"Wait for YouTube to receive video","state":"pending"},
+         {"id":"publish","label":"Go live on YouTube","state":"pending"}
+       ]},
+      {"platform":"tiktok","channelId":"ch2","channel":"Studio A","selected":false,"state":"blocked",
+       "steps":[{"id":"portrait","label":"Start vertical output","connectionId":"obs1","outputId":"out2",
+                 "vertical":true,"state":"blocked","reason":"This output needs manual control in OBS."}]}
+    ]
+  }
+}
+```
+
+- Discover outputs through `outputs.rs` on already connected OBS instances. Apply preferences, include
+  vertical canvases, and group by destination. Show ignored, unmapped, ambiguous and manual outputs
+  explicitly. Never silently omit a required destination. Block confirmation until each selected target
+  is ready or the user explicitly excludes it. Explain shared outputs and couple their selections.
+- Use `StreamerzCoreAction` in domain `stream` for review, confirm, cancel and retry. Confirm takes
+  `reviewId` and selected target IDs (use platform plus channel ID, not a display name). Recheck
+  connection, output IDs, channel, broadcast, privacy and binding against that snapshot. Require a new
+  review on changes. For example, send
+  `{"request":"StreamerzCoreAction","domain":"stream","action":"everywhere.confirm","reviewId":"r7","selected":[{"platform":"youtube","channelId":"ch1"}]}`.
+  Repeated confirmation returns the same operation. Cancel before confirmation
+  discards the review. Closing progress never implies cancellation.
+- Start each selected inactive output once per connection with `change_required`. Respect its main
+  output ordering. For YouTube, verify the agreed binding before starting OBS. Wait for active ingest,
+  then use the existing guarded transition or observe auto-start. Warn before starting any output
+  that can publish automatically. End review lists affected live titles, shared outputs and auto-stop.
+  Complete the selected YouTube broadcast explicitly when necessary and stop selected outputs, checking
+  auto-stop separately. Skip already satisfied steps. Never stop unrelated outputs on failure.
+- Update the existing view on events and explicit refresh. Acknowledgement alone leaves a step pending.
+  Distinguish encoder activity from confirmed platform state. Bound waits, then show unconfirmed with
+  Check again. Keep successful rows visible after partial failure. Retry only unresolved steps after
+  checking actual state. No background polling or new connection while idle.
+
+```json
+{
+  "everywhere": {
+    "operation":"stop","phase":"partial","reviewId":"r8",
+    "button":{"id":"everywhere.review","label":"End everywhere","icon":"square"},
+    "targets":[{"platform":"youtube","channelId":"ch1","state":"unconfirmed",
+      "steps":[{"id":"encode","state":"done","result":"OBS stopped sending video."},
+               {"id":"finish","state":"unconfirmed","result":"YouTube has not confirmed the end.",
+                "action":{"id":"everywhere.check","label":"Check again"}}]}],
+    "retry":{"id":"everywhere.retry","label":"Retry failed"}
+  }
+}
+```
+
+### YouTube Live setup
+
+Keep one editable Live setup per authorized channel. Offer Use last live to capture the latest
+completed broadcast and its video metadata into a preview. Saving replaces that channel's preset
+only after review. Never overwrite edits on refresh. Without a prior live, offer a blank setup with
+Private selected and require an explicit audience choice. Keep Create broadcast for one-off events.
+
+```json
+{
+  "liveSetup": {
+    "channelId":"ch1","revision":4,"sourceBroadcastId":"previous",
+    "title":"Sunday show","description":"Weekly recap","categoryId":"20","tags":["games"],
+    "privacy":"private","madeForKids":false,"latency":"low","dvr":true,
+    "autoStart":false,"autoStop":true,"thumbnail":{"assetId":"cover1","name":"Cover.png"},
+    "playlistId":"list1","streamId":"input1",
+    "streamOptions":[{"id":"input1","label":"Main encoder"}],
+    "playlistOptions":[{"id":"list1","label":"Weekly shows"}],
+    "studioTasks":{"gameTitle":true,"dualFormat":true,"verticalKey":true},
+    "buttons":[
+      {"id":"setup.capture","label":"Use last live"},
+      {"form":"stream_youtube_setup","id":"setup.edit","label":"Edit live setup"},
+      {"id":"setup.prepare","label":"Prepare next live","primary":true}
+    ]
+  }
+}
+```
+
+Use form fields for all saved values. Resolve reusable inputs by resource ID and show only their
+names. Never send or store raw key values. Ask for a missing thumbnail, playlist, audience or key
+instead of guessing. Validate field combinations and ownership before creation. Display visibility
+and auto-start beside Prepare next live, especially when an encoder is already sending video.
+
+Prepare next live creates one upcoming broadcast, applies video metadata, binds the chosen reusable
+input, uploads the saved thumbnail and adds the video to the chosen playlist. Omit optional steps
+when unset. Reuse the existing creation and binding checks. Persist the new broadcast ID as soon as
+creation succeeds. Resume that draft after failure or restart. For an uncertain creation result,
+reconcile upcoming broadcasts before another insert. Show an existing draft with Open or Resume,
+and require an explicit choice to create another. Preparation never starts OBS or requests a live
+transition. Block preparation if auto-start could immediately publish to an active input.
+
+```json
+{
+  "preparedLive": {
+    "broadcastId":"video1","channelId":"ch1","revision":4,"state":"needsStudio",
+    "title":"Sunday show","privacy":"private","scheduledAt":null,
+    "steps":[{"id":"create","state":"done"},{"id":"metadata","state":"done"},
+             {"id":"bind","state":"done"},{"id":"thumbnail","state":"done"},{"id":"playlist","state":"done"}],
+    "studio":{"title":"Finish in YouTube Studio",
+      "button":{"id":"setup.studio","label":"Open YouTube Studio","icon":"external-link"},
+      "url":"https://studio.youtube.com/video/video1/livestreaming",
+      "tasks":[{"id":"gameTitle","label":"Choose the game title","checked":false},
+               {"id":"dualFormat","label":"Enable dual format","checked":false},
+               {"id":"verticalKey","label":"Choose the vertical stream key","checked":false}]}
+  }
+}
+```
+
+The public API sets the category, but cannot choose the game title, enable dual format or choose its
+vertical key. Remember requested tasks in the preset. Reset their checks for every new broadcast.
+Open Studio on that broadcast. Record manual completion per broadcast with `setup.studio_done` and
+show it as user-confirmed. Keep unfinished tasks in the start review. An OBS vertical output alone
+cannot confirm YouTube dual format. Expose capture, save, prepare, retry and Studio actions through
+the same core forms and actions as the window, scoped by channel, revision and broadcast ID.
+
+### TikTok next live title
+
+Off air, separate the last live's title from the editable Next live title. Read the existing
+`tiktok.nextTitle` and use the existing title form. Require a matching browser account. While live,
+show the current title and its normal Edit action. Distinguish saved, applying, applied and failed.
+Keep the intended title on failure, show the reason and offer Retry. Use the existing extension
+attempts and live-start event. Saving while offline must not open a browser or start a live.
+
+```json
+{
+  "nextLiveTitle": {
+    "label":"Next live title","value":"Friday Q&A","state":"saved",
+    "help":"The browser extension applies this title when your next live starts.",
+    "button":{"id":"tiktok.edit","form":"stream_info.tiktok","label":"Edit","enabled":true},
+    "reason":null,"result":null
+  }
+}
+```
+
+Acceptance fixtures should cover mixed output states, stale reviews, duplicate confirmation, manual
+vertical setup, missing reusable keys, a failed bind resumed without a second insert, changed channels,
+an offline TikTok save and an extension failure. Check each at 620 px and full width in both locales.
