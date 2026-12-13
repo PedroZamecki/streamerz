@@ -3735,51 +3735,46 @@ impl ChatView {
             if empty {
                 // Accounts, and in the automation workspace Quick Configure beside it.
                 let setup = text("quickConfigure");
-                state = state.child(super::notice::info(&text("empty"), cx)).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .justify_center()
-                        .gap(px(SPACE_SM))
-                        .child(
-                            Button::new(SharedString::from(format!("chat-accounts-{pane}")))
-                                .small()
-                                .h(px(CONTROL_HEIGHT))
-                                .icon(Icon::empty().path("icons/user.svg"))
-                                .label(text("accounts"))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Go("Accounts".into())))),
-                        )
-                        .when(!setup.is_empty(), |line| {
-                            line.child(
-                                Button::new(SharedString::from(format!("chat-setup-{pane}")))
+                state = state.child(
+                    super::notice::empty("message-square", &text("empty"), &text("emptyHelp"), cx).child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(SPACE_SM))
+                            .child(
+                                Button::new(SharedString::from(format!("chat-accounts-{pane}")))
                                     .small()
                                     .h(px(CONTROL_HEIGHT))
-                                    .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
-                                    .label(setup)
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Go("Quick Configure".into())))),
+                                    .primary()
+                                    .icon(Icon::empty().path("icons/user.svg"))
+                                    .label(text("accounts"))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Go("Accounts".into())))),
                             )
+                            .when(!setup.is_empty(), |line| {
+                                line.child(
+                                    Button::new(SharedString::from(format!("chat-setup-{pane}")))
+                                        .small()
+                                        .h(px(CONTROL_HEIGHT))
+                                        .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                                        .label(setup)
+                                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Go("Quick Configure".into())))),
+                                )
+                            }),
+                    ),
+                );
+            } else if chat["history"] == false {
+                let about = if chat["canEnableHistory"] == true {
+                    text("historyOffAbout")
+                } else {
+                    text("historyUnavailable")
+                };
+                state = state.child(
+                    super::notice::empty("eye-off", &text("historyOff"), &about, cx)
+                        .when(chat["canEnableHistory"] == true, |block| {
+                            block.child(history_button(&text("enableHistory"), &about))
                         }),
                 );
-            }
-            if chat["history"] == false {
-                state = state.child(super::notice::info(
-                    &if chat["canEnableHistory"] == true {
-                        text("historyOffAbout")
-                    } else {
-                        text("historyUnavailable")
-                    },
-                    cx,
-                ));
-                if chat["canEnableHistory"] == true {
-                    state = state.child(
-                        Button::new(SharedString::from(format!("chat-history-{pane}")))
-                            .small()
-                            .label(text("enableHistory"))
-                            .on_click(|_, _, _| {
-                                send(json!({"request": "StreamerzCoreSetting", "domain": "chat_options", "key": "keep_history", "value": true, "id": "chat:history"}));
-                            }),
-                    );
-                }
             }
             state
                 .when_some(overlay, |el, overlay| el.child(overlay))
@@ -4119,6 +4114,17 @@ impl ChatView {
     }
 }
 
+fn history_button(label: &str, help: &str) -> Button {
+    Button::new("chat-history")
+        .small()
+        .h(px(CONTROL_HEIGHT))
+        .label(label.to_owned())
+        .tooltip(help.to_owned())
+        .on_click(|_, _, _| {
+            send(json!({"request": "StreamerzCoreSetting", "domain": "chat_options", "key": "keep_history", "value": true, "id": "chat:history"}));
+        })
+}
+
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = f32::from(window.viewport_size().width) < 760.;
@@ -4146,7 +4152,7 @@ impl Render for ChatView {
                 div()
                     .when(narrow, |select| select.flex_1())
                     .when(!narrow, |select| select.w(px(136.)))
-                    .child(Select::new(select).small().disabled(present.is_empty())),
+                    .child(Select::new(select).small()),
             );
         }
         if let Some(total) = chat["totalViewers"].as_str() {
@@ -4198,9 +4204,9 @@ impl Render for ChatView {
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
-            .when(narrow, |bar| bar.flex_wrap())
+            .flex_wrap()
             .flex_shrink_0()
-            .child(shows)
+            .when(!present.is_empty(), |bar| bar.child(shows))
             .when(has_quick_actions(&chat["quickActions"]["global"]), |bar| {
                 bar.child(quick_button("chat-quick-actions", chat["quickActions"]["global"].clone(), json!({"scope":"global"})))
             })
@@ -4213,17 +4219,20 @@ impl Render for ChatView {
                         .text_right()
                         .text_color(theme.muted_foreground)
                         .caption()
-                        .child(text("hint")),
+                        .when(chat["connected"] == true, |hint| hint.child(text("hint"))),
                 )
             })
-            .child(
+            .when(chat["connected"] == true, |bar| bar.child(
                 action("message-all", text("messageAll"), "megaphone")
                     .disabled(self.message_platforms().next().is_none())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.reply = None;
                         view.message_all(window, cx);
                     })),
-            )
+            ))
+            .when(history_off && chat["connected"] == false && chat["canEnableHistory"] == true, |bar| {
+                bar.child(history_button(&text("enableHistory"), &text("historyOffAbout")))
+            })
             .child(
                 Button::new("chat-options")
                     .small()
@@ -4270,9 +4279,9 @@ impl Render for ChatView {
                         send(json!({"request": "StreamerzChat", "op": "browser_setup", "shown": !enabled, "id": "chat:browser_setup"}));
                     })
             })
-            .child(action("chat-clear", text("clear"), "eraser").on_click(|_, _, _| {
+            .when(!self.lines.is_empty(), |bar| bar.child(action("chat-clear", text("clear"), "eraser").on_click(|_, _, _| {
                 send(json!({"request": "StreamerzChat", "op": "clear", "id": "chat:clear"}));
-            }));
+            })));
         let mut page = div().size_full().flex().flex_col().gap(px(SPACE_SM)).body().child(bar);
         if let Some(err) = &self.error {
             page = page.child(super::notice::error(err, cx));

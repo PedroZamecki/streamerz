@@ -720,7 +720,7 @@ impl TreePane {
                 .flex()
                 .gap(px(SPACE_SM))
                 .w_full()
-                .when(!fill, |line| line.flex_wrap());
+                .when(!fill, |line| line.flex_wrap().justify_center());
             let compact = fill && compact_of(self.options, row, grid_cols);
             for (at, spec) in chunk.iter().enumerate() {
                 let label = spec["label"].as_str().unwrap_or_default().to_owned();
@@ -1067,17 +1067,11 @@ impl Render for TreePane {
         }
         if empty && self.query(cx).is_empty() {
             let owner = weak.clone();
-            let mut state = div()
-                .id("empty-tree-state")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_MD))
-                .child(super::notice::info(
-                    self.model["empty"].as_str().unwrap_or_default(),
-                    cx,
-                ));
+            let mut state =
+                super::notice::empty("folder-tree", "", self.model["empty"].as_str().unwrap_or_default(), cx)
+                    .id("empty-tree-state")
+                    .flex_1()
+                    .min_h_0();
             if let Some(buttons) = self.buttons(false, cx) {
                 state = state.child(buttons);
             }

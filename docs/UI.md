@@ -231,6 +231,11 @@ build it from the same action list as their buttons. The Menu key and Shift+F10 
 keyboard. Lists and trees show their selection the same way: a soft zinc fill, ringed while the list has
 keyboard focus. Unavailable items use the theme's muted colour (`theme::quiet`), never a hard-coded grey.
 
+Use `notice::empty` for a page with nothing to display. Center its Lucide icon, short title, one line of help
+and wrapping actions together. Omit the title when the page already names the list or tree. Keep filtered
+results and inline notices in place. Empty Chat keeps Options, moderator setup and global quick actions.
+Show the view picker when there are channels, Message all when connected and Clear when there are lines.
+
 A truly empty list or tree shows its explanation beside enabled creation actions, without table headers,
 an empty frame or disabled selection buttons. A filtered-empty list retains its structure and Clear
 search route. Actions hides the inactive editor until an action is selected. New, Templates and Import

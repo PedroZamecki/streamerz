@@ -1771,22 +1771,12 @@ impl Render for List {
             body = body.child(stack.column());
             let rows = self.model["rows"].as_array().cloned().unwrap_or_default();
             if rows.is_empty() {
-                body = body.child(
-                    div()
-                        .h(px(CONTROL_HEIGHT))
-                        .px(px(SPACE_MD))
-                        .rounded(px(6.))
-                        .bg(crate::theme::row_surface(cx))
-                        .border_1()
-                        .border_color(crate::theme::row_border(cx))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_SM))
-                        .text_size(px(FONT_BODY))
-                        .text_color(crate::theme::quiet(cx))
-                        .child(Icon::empty().path("icons/plug.svg").size(px(14.)))
-                        .child(self.model["empty"].as_str().unwrap_or_default().to_owned()),
-                );
+                body = body.child(super::notice::empty(
+                    "plug",
+                    "",
+                    self.model["empty"].as_str().unwrap_or_default(),
+                    cx,
+                ));
                 return body.into_any_element();
             }
             for (index, row) in rows.iter().enumerate() {
@@ -2049,21 +2039,8 @@ impl Render for List {
                 let empty_model = self.model.clone();
                 let empty_owner = cx.entity().downgrade();
                 body = body.child(
-                    div()
+                    super::notice::empty(empty_icon, "", self.model["empty"].as_str().unwrap_or_default(), cx)
                         .id("cards-empty")
-                        .h(px(CONTROL_HEIGHT))
-                        .px(px(SPACE_MD))
-                        .rounded(px(6.))
-                        .bg(crate::theme::row_surface(cx))
-                        .border_1()
-                        .border_color(crate::theme::row_border(cx))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_SM))
-                        .text_size(px(FONT_BODY))
-                        .text_color(crate::theme::quiet(cx))
-                        .child(Icon::empty().path(format!("icons/{empty_icon}.svg")).size(px(14.)))
-                        .child(self.model["empty"].as_str().unwrap_or_default().to_owned())
                         .context_menu(move |menu, _, _| {
                             Action::actions(&empty_model).into_iter().fold(menu, |menu, action| {
                                 let menu_owner = empty_owner.clone();
@@ -2500,7 +2477,12 @@ impl Render for List {
         let detail_card_mode = detail_side || self.model["detailBelow"] == true;
         if truly_empty {
             let actions = Action::base_actions(&self.model);
-            let mut choices = div().flex().flex_wrap().items_center().gap(px(SPACE_SM));
+            let mut choices = div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .items_center()
+                .gap(px(SPACE_SM));
             for action in actions.into_iter().filter(|action| action.enabled(&self.model, None)) {
                 let label = action.label(&self.model);
                 choices = choices.child(
@@ -2518,30 +2500,28 @@ impl Render for List {
             let owner = cx.entity().downgrade();
             let model = self.model.clone();
             stack.add(
-                div()
-                    .id("empty-list")
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_SM))
-                    .child(super::notice::info(
-                        self.model["empty"].as_str().unwrap_or_default(),
-                        cx,
-                    ))
-                    .child(choices)
-                    .context_menu(move |menu, _, _| {
-                        Action::actions(&model).into_iter().fold(menu, |menu, action| {
-                            let owner = owner.clone();
-                            menu.item(
-                                PopupMenuItem::new(action.label(&model))
-                                    .icon(action.icon(&model))
-                                    .disabled(!action.enabled(&model, None))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = owner.update(cx, |list, cx| list.action(action, None, window, cx));
-                                    }),
-                            )
-                        })
-                    }),
+                super::notice::empty(
+                    self.model["icon"].as_str().unwrap_or("list"),
+                    "",
+                    self.model["empty"].as_str().unwrap_or_default(),
+                    cx,
+                )
+                .id("empty-list")
+                .test_support()
+                .child(choices)
+                .context_menu(move |menu, _, _| {
+                    Action::actions(&model).into_iter().fold(menu, |menu, action| {
+                        let owner = owner.clone();
+                        menu.item(
+                            PopupMenuItem::new(action.label(&model))
+                                .icon(action.icon(&model))
+                                .disabled(!action.enabled(&model, None))
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner.update(cx, |list, cx| list.action(action, None, window, cx));
+                                }),
+                        )
+                    })
+                }),
                 SPACE_SM,
             );
         } else if let Some(table) = &self.table {

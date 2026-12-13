@@ -250,6 +250,18 @@ def main():
                             resize(width, height)
                             load_page(page)
                             no_overflow(f"{page}-{width}")
+                            if page == "Chat":
+                                elements = json.loads(ui("bounds "))
+                                labels = {e["label"] for e in elements}
+                                assert strings["chat.message_all_btn"].strip() not in labels
+                                assert strings["chat.show"] not in labels
+                                title, help_text = (strings[key] for key in ("chat.no_connection", "chat.connect_help"))
+                                centers = [e["x"] + e["w"] / 2 for e in elements if e["label"] in (title, help_text)]
+                                assert title in labels and help_text in labels, labels
+                                actions = [e for e in elements if "chat-accounts-" in e.get("path", "") or "chat-setup-" in e.get("path", "")]
+                                assert actions, "Empty chat needs setup actions"
+                                middle = (min(e["x"] for e in actions) + max(e["x"] + e["w"] for e in actions)) / 2
+                                assert all(abs(x - middle) < 3 for x in centers), (centers, middle)
                             if page == "Commands" and args.locale == "en_US":
                                 headers = sorted((e for e in json.loads(ui("bounds ")) if "ColumnHeader" in e["role"]), key=lambda e: e["x"])
                                 assert headers, "Commands table headers missing"

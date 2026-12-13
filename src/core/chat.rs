@@ -1177,7 +1177,7 @@ fn texts() -> Value {
     let mut texts = json!({
         "show": tr("chat.show"), "hint": tr("chat.hint"), "messageAll": tr("chat.message_all_btn").trim(),
         "messageAllTip": tr("chat.message_all_tooltip"), "options": tr("chat.options"), "clear": tr("btn.clear"),
-        "empty": tr("chat.no_connection"), "accounts": tr("nav.page.accounts"),
+        "empty": tr("chat.no_connection"), "emptyHelp": tr("chat.connect_help"), "accounts": tr("nav.page.accounts"),
         "sendPlaceholder": tr("chat.send_placeholder"), "send": tr("chat.send_btn_tooltip"),
         "sendTo": tr("chat.send_to"), "all": tr("chat.view_all"), "side": tr("chat.view_side_by_side"), "viewLabel": tr("chat.view_label"), "viewers": tr("chat.viewers"),
         "unavailable": tr("chat.viewers_unavailable"), "off": tr("chat.sending_disabled"),
