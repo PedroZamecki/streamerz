@@ -64,9 +64,36 @@ OBS's own export carries no media and resets devices. Media doesn't compress and
   flagged for the user; `global.ini [Locations]` never copied blindly.
 - [ ] Secrets (stream keys, OBS's platform tokens, the websocket password) in a separate part: machine
   protected locally, left out of exports unless the user sets a password (then sealed with `ring`).
-- [ ] Optional: a snapshot when OBS disconnects. Later, the account stores setups end-to-end encrypted in
-  object storage (Cloudflare R2, about $5 a month per 1,000 users at 300 MB), uploading only what it lacks.
-  Needs the owner's call on quotas and price.
+- [ ] Choose what goes in a backup, locally and online: OBS scene collections, OBS profiles, the media
+  the scenes use, Streamerz settings, actions and commands, Community data, overlays and sounds.
+- [ ] Optional: a snapshot when OBS disconnects.
+- [ ] Online setup backups (owner decision, 2026-12-13): free accounts get the smallest tier (5 MB,
+  one snapshot, no media: settings, actions and OBS text only); paid plans are US$0.50 a month for 100 MB
+  (5 snapshots) and US$1 a month for 300 MB (10 snapshots). Paid plans wait for the checkout (streamerz-web
+  Stage 5): until then a plan is granted by hand. Card fees make a US$0.50 monthly charge mostly fees: proposed
+  to the owner to bill by the year (US$6 and US$12) or as prepaid credit, still to decide.
+- [ ] End-to-end encrypted: a backup passphrase (asked once, its key kept protected on each computer)
+  derives the key with PBKDF2; each part is sealed with AES-256-GCM and its nonce derived from the
+  content, so unchanged parts are found again and never uploaded twice. The server sees only sizes and
+  hashes of sealed parts, never names, paths or media.
+
+#### Online setup backup contract (v1, both repositories)
+
+Under `/api/v1/desktop/setup/`, with the desktop's access token, behind `SETUP_BACKUP_ENABLED`; sealed
+parts live in the R2 bucket bound as `SETUP_BACKUPS` at `u/<user id>/<hash>`, owned rows in `private`.
+
+- `GET quota`: `{plan, limitBytes, usedBytes, maxSnapshots, media, salt}` (`salt` for the passphrase key,
+  made once per account).
+- `POST parts/check` `{hashes: [...]}` (at most 1,000 SHA-256 hex of sealed parts): `{missing: [...]}`.
+- `PUT parts/<hash>`: the sealed bytes, at most 32 MiB (bigger files go in several parts); the server
+  checks the hash and the quota (413 over it) and stores it once.
+- `GET parts/<hash>`: the sealed bytes, only to their owner.
+- `POST snapshots` `{manifest, parts: [...], label, made, kinds: [...]}` (`manifest` sealed and base64,
+  at most 1 MB; every part already stored): `{id}`; over the snapshot count the oldest goes first.
+- `GET snapshots`: `[{id, label, made, size, kinds}]`; `GET snapshots/<id>`: `{manifest, parts}`;
+  `DELETE snapshots/<id>`: parts no snapshot uses any more are deleted.
+- Errors: `{error}` with `quota_exceeded` (413), `media_not_in_plan` (403), `not_found` (404),
+  `setup_backup_disabled` (404). `GET /api/v1/capabilities` says `setupBackup: true` when it is on.
 
 ### AI overlays
 
