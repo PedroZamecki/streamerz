@@ -1062,3 +1062,18 @@ reached the desktop History through the local Worker and authenticated WebSocket
 The Kick suite passed 32 tests with that integration test skipped by default.
 Formatting, Clippy with warnings denied, locale validation and wide and narrow
 Kick settings screenshots passed. No production webhook was available for this run.
+
+### Follow session renewal
+
+An accelerated local test shortened the relay alarm to two seconds and renewed
+sockets after 3.5 seconds. Before the fix, History recorded 20 of 60 simulated
+follows. After the fix, all 60 matched by message ID, broadcaster ID, follower ID
+and username across three renewals. One extra delivery produced no duplicate.
+A separate burst of 491 simulated follows also matched exactly.
+
+`cargo test kick::` passed 33 tests. The separate Worker test passed with
+`STREAMERZ_KICK_TEST` set as above and `npm run test:integration`. The web
+repository's `npm run check`, `cargo fmt --check` and
+`cargo clippy --all-targets -- -D warnings` passed in their respective projects.
+The staging credentials could list subscriptions on Kick. These checks did
+not establish live follow delivery.

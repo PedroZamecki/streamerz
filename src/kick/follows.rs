@@ -256,6 +256,10 @@ pub(super) async fn watch_channel(engine: &Rc<Engine>) {
                             _ => unreachable!(),
                         };
                         if result.is_ok() {
+                            if matches!(source, Source::Hosted(_)) {
+                                // The relay requested a fresh session. Resume from the last delivery.
+                                continue;
+                            }
                             crate::say("Kick: subscribed to individual follows. Waiting for signed deliveries.".into());
                             break;
                         }
@@ -350,6 +354,10 @@ async fn hosted(engine: &Rc<Engine>, uid: u64, failures: &mut u32) -> Result<(),
     crate::say("Kick: connected to individual follows.".into());
     #[cfg(test)]
     println!("listening for follows");
+    read_hosted(engine, uid, &mut ws).await
+}
+
+async fn read_hosted(engine: &Rc<Engine>, uid: u64, ws: &mut crate::http::Ws) -> Result<(), ()> {
     while let Some(Ok(frame)) = ws.next().await {
         match frame {
             Message::Text(text) if text.len() <= 16384 => {
@@ -360,7 +368,7 @@ async fn hosted(engine: &Rc<Engine>, uid: u64, failures: &mut u32) -> Result<(),
                 }
             }
             Message::Ping(_) => ws.flush().await.map_err(|_| ())?,
-            Message::Close(Some(frame)) if frame.reason == "Renew" => continue,
+            Message::Close(Some(frame)) if frame.reason == "Renew" => return Ok(()),
             Message::Close(_) => break,
             _ => {}
         }
@@ -371,6 +379,38 @@ async fn hosted(engine: &Rc<Engine>, uid: u64, failures: &mut u32) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_returns_before_the_transport_closes() {
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", server.local_addr().unwrap());
+            let relay = async {
+                let (tcp, _) = server.accept().await.unwrap();
+                let mut peer = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                peer.close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "Renew".into(),
+                }))
+                .await
+                .unwrap();
+                std::future::pending::<()>().await;
+            };
+            let desktop = async {
+                let (mut ws, _) = crate::http::ws_connect(url).await.unwrap();
+                assert!(read_hosted(&engine, 42, &mut ws).await.is_ok());
+            };
+            tokio::select! {
+                _ = relay => unreachable!(),
+                _ = desktop => {},
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("stuck waiting for the old socket"),
+            }
+        });
+    }
+
     #[test]
     fn individual_follows_reach_history_once() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
