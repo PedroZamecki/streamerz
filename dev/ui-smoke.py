@@ -107,11 +107,12 @@ def main():
                     while ui("pageready") != "true":
                         if time.monotonic() >= deadline: raise RuntimeError(f"page did not load: {name}")
                         time.sleep(.05)
-                def click(label, occurrence=0, role=None, button=1, count=1, min_height=0):
+                def click(label, occurrence=0, role=None, button=1, count=1, min_height=0, stated=False):
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
                         found = json.loads(ui("bounds " + label))
-                        matches = [entry for entry in found if entry["label"] == label and entry.get("enabled", True) and (role is None or role in entry["role"]) and entry["h"] >= min_height]
+                        # stated: a tab that also says its state ("TikTok, Not set up").
+                        matches = [entry for entry in found if (entry["label"] == label or stated and entry["label"].startswith(label + ", ")) and entry.get("enabled", True) and (role is None or role in entry["role"]) and entry["h"] >= min_height]
                         if len(matches) > occurrence:
                             entry = matches[occurrence]
                             # A form can recenter after a reply or validation message. Use the current
@@ -242,13 +243,25 @@ def main():
                     close = strings["dialogs.close"]
                     return [e for e in json.loads(ui("bounds " + close)) if e["label"] == close and e["w"] > 30]
                 def layout_pass():
-                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "Donations", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
+                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
                             continue
                         for width, height in ((1100, 800), (540, 700)):
                             resize(width, height)
                             load_page(page)
                             no_overflow(f"{page}-{width}")
+                            if page == "Chat":
+                                elements = json.loads(ui("bounds "))
+                                labels = {e["label"] for e in elements}
+                                assert strings["chat.message_all_btn"].strip() not in labels
+                                assert strings["chat.show"] not in labels
+                                title, help_text = (strings[key] for key in ("chat.no_connection", "chat.connect_help"))
+                                centers = [e["x"] + e["w"] / 2 for e in elements if e["label"] in (title, help_text)]
+                                assert title in labels and help_text in labels, labels
+                                actions = [e for e in elements if "chat-accounts-" in e.get("path", "") or "chat-setup-" in e.get("path", "")]
+                                assert actions, "Empty chat needs setup actions"
+                                middle = (min(e["x"] for e in actions) + max(e["x"] + e["w"] for e in actions)) / 2
+                                assert all(abs(x - middle) < 3 for x in centers), (centers, middle)
                             if page == "Commands" and args.locale == "en_US":
                                 headers = sorted((e for e in json.loads(ui("bounds ")) if "ColumnHeader" in e["role"]), key=lambda e: e["x"])
                                 assert headers, "Commands table headers missing"
@@ -405,6 +418,7 @@ def main():
                     # Close (that Close once skipped the dialog's cancel, and the page never opened it again).
                     resize(1100, 1000)
                     load_page("Accounts")
+                    click("TikTok", stated=True)
                     for attempt in range(2):
                         resize(1100 if attempt == 0 else 640, 1000 if attempt == 0 else 900)
                         click(strings["btn.set_up"])
@@ -465,20 +479,20 @@ def main():
                             red, green, blue = captured.convert("RGB").getpixel((width - 3, height // 2))
                             assert (min(red, green, blue) > 200) if args.theme == "light" else (max(red, green, blue) < 80), (args.theme, red, green, blue)
                 # Pages built on the core's table and section models: each loads, draws and keeps its window size.
-                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "Donations", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions"):
+                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                     for width, height in ((1100, 800), (540, 700)):
                         resize(width, height)
                         load_page(page)
                         assert shot(f"{page.lower()}-{width}") == (width, height), page
-                # Donations: three rows each have their own Configure button (they once shared one element id, and only
-                # the last answered); the MCP connection's fields are inline.
+                # Provider settings open independently, including after returning from a dialog.
                 resize(1100, 800)
-                load_page("Donations")
-                edits = [entry for entry in json.loads(ui("bounds Configure")) if entry["label"] == "Configure"]
-                assert len(edits) == 3, edits
-                for _ in range(2):
-                    click("Configure", occurrence=0)
+                load_page("Integrations")
+                click("Donations & alerts")
+                for service in ("Streamlabs", "StreamElements"):
+                    click(service + " settings")
                     click("Cancel")
+                click("Webhooks")
+                click("Copy URL")
                 load_page("MCP")
                 assert any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))), "MCP port field"
                 # Actions: the tree, the open action's editor, the pickers, the forms and the operations are the core's.

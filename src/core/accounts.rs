@@ -144,7 +144,7 @@ impl P {
                 .map(|a| {
                     format!(
                         "https://id.twitch.tv/oauth2/revoke?client_id={}&token={}",
-                        crate::twitch::CLIENT_ID,
+                        crate::twitch::client_id(),
                         e(&a.token.access_token)
                     )
                 }),
@@ -418,7 +418,7 @@ async fn avatar(engine: &Rc<Engine>, p: P, bot: bool) -> Option<String> {
             if token.is_empty() {
                 return None;
             }
-            let headers = vec![("Client-Id".into(), crate::twitch::CLIENT_ID.into()), bearer(&token)];
+            let headers = vec![("Client-Id".into(), crate::twitch::client_id()), bearer(&token)];
             get(format!("{}/users?id={id}", crate::twitch::HELIX_URL), headers)
                 .await?
                 .pointer("/data/0/profile_image_url")
@@ -587,7 +587,7 @@ async fn channel_profile(engine: &Rc<Engine>, p: P, channel: &str) -> (Option<St
             };
             if !token.is_empty() {
                 let headers = vec![
-                    ("Client-Id".to_owned(), crate::twitch::CLIENT_ID.to_owned()),
+                    ("Client-Id".to_owned(), crate::twitch::client_id()),
                     ("Authorization".to_owned(), format!("Bearer {token}")),
                 ];
                 let url = format!(
@@ -977,6 +977,199 @@ fn can_connect(engine: &Rc<Engine>, p: P, config: &crate::Config) -> bool {
         || p.raw_account_name(config, false).is_some()
         || (p == P::YouTube && !config.youtube.video_id.trim().is_empty())
         || (p == P::TikTok && !engine.tiktok_bridge.user().is_empty())
+}
+
+fn lock_banner(reason: &str) -> Value {
+    let detail = if reason.is_empty() {
+        tr("accounts.locked_default").to_owned()
+    } else {
+        trf("accounts.locked_reason", &[("reason", reason)])
+    };
+    json!({"kind":"banner","id":"locked","state":state("locked",tr("accounts.locked_short")),
+        "note":detail,"buttons":[button("unlock",tr("accounts.unlock_logins"),"lock-open")]})
+}
+
+/// Only the selected platform may look up pictures. Tab health comes from live state.
+pub fn read_view(engine: &Rc<Engine>, view: &Value, peek: bool) -> Value {
+    let selected = match view["tab"].as_str() {
+        Some("cloud") => "cloud",
+        tab => tab.and_then(P::from_slug).unwrap_or(P::Twitch).slug(),
+    };
+    let (on, standby, tiktok) = states(engine);
+    let locked = crate::secrets::locked_reason();
+    let config = engine.config();
+    let mut tabs = Vec::with_capacity(5);
+    let mut sections = Vec::new();
+    for (i, p) in ALL.into_iter().enumerate() {
+        let slug = p.slug();
+        let active = on[i] || standby[i];
+        let ready = active || can_connect(engine, p, &config);
+        let status = if on[i] && p == P::TikTok {
+            let (h, t) = tiktok_ways(engine);
+            state(h, &t)
+        } else if on[i] {
+            state("up", tr("conns.connected"))
+        } else if standby[i] {
+            state(
+                "standby",
+                if p == P::TikTok && !tiktok.is_empty() {
+                    &tiktok
+                } else {
+                    tr("accounts.waiting_live")
+                },
+            )
+        } else if let Some(f) = super::status::failure(slug) {
+            state("attention", f["text"].as_str().unwrap_or_default())
+        } else if locked.is_some() && p.raw_account_name(&config, false).is_some() {
+            state("locked", tr("accounts.locked_short"))
+        } else if ready {
+            state("off", tr("conns.off"))
+        } else {
+            state("unset", tr("accounts.not_set_up"))
+        };
+        tabs.push(json!({"id":slug,"brand":slug,"label":p.name(),"state":status}));
+        if slug != selected {
+            continue;
+        }
+        let mut actions = Vec::new();
+        let mut rows = Vec::new();
+        if ready {
+            actions.push(if active {
+                button(&format!("{slug}.disconnect"), tr("btn.disconnect"), "unplug")
+            } else {
+                button(&format!("{slug}.connect"), tr("btn.connect"), "plug")
+            });
+            rows.push(json!({"key":format!("{slug}.autostart"),"label":tr("accounts.autostart"),"tip":tr("accounts.autostart_about"),
+                "control":{"type":"switch","value":p.auto(&config)}}));
+        }
+        let form = format!("account_{slug}");
+        if external_fields(&form).is_some() {
+            actions.push(json!({"id":"settings","form":form,"label":trf("integrations.settings",&[("service",p.name())]),"icon":"settings","icon_only":true}));
+        }
+        sections.push(
+            json!({"kind":"connection","id":format!("{slug}.connection"),"title":p.name(),"brand":slug,
+            "state":status,"rows":rows,"buttons":actions}),
+        );
+        if p != P::TikTok {
+            for bot in [false, true] {
+                let mut card = json!({"kind":"identity","card":true,"id":format!("{slug}.{}",if bot{"bot"}else{"account"}),
+                    "title":tr(if bot{"accounts.bot_title"}else{"accounts.main"})});
+                let mut actions = Vec::new();
+                let prefix = if bot { "bot_" } else { "" };
+                if let Some(name) = p.raw_account_name(&config, bot) {
+                    card["identity"] = json!({"name":name,"icon":"user","picture":picture(engine,p,bot,&name,peek)});
+                    if p == P::Twitch {
+                        let account = if bot {
+                            &config.twitch.bot
+                        } else {
+                            &config.twitch.broadcaster
+                        };
+                        if let Some(a) = account
+                            .as_ref()
+                            .filter(|a| !a.login.is_empty() && !same_account(&name, &a.login))
+                        {
+                            card["identity"]["handle"] = format!("@{}", a.login).into();
+                        }
+                    }
+                    if let Some(note) = p.account_note(&config, bot) {
+                        card["note"] = note.into()
+                    }
+                    if p.expired(&config, bot) {
+                        actions.push(button(
+                            &format!("{slug}.{prefix}login"),
+                            tr("accounts.login_again"),
+                            "log-in",
+                        ));
+                    } else {
+                        if p == P::Twitch && !bot {
+                            if let Some(more) = more_permissions_row(&config) {
+                                card["detail"] = more["value"].clone();
+                                actions.push(button(
+                                    "twitch.more_permissions",
+                                    tr("accounts.grant_extra"),
+                                    "shield-plus",
+                                ));
+                            }
+                        }
+                        let mut logout = button(&format!("{slug}.{prefix}logout"), tr("accounts.log_out"), "log-out");
+                        logout["tooltip"] = trf("accounts.log_out_named", &[("name", &name)]).into();
+                        actions.push(logout);
+                    }
+                } else if bot {
+                    card["about"] = tr(if ready {
+                        "accounts.bot_about"
+                    } else {
+                        "accounts.bot_pending"
+                    })
+                    .into();
+                    if ready {
+                        actions.push(button(&format!("{slug}.bot_login"), tr("accounts.bot_add"), "plus"))
+                    }
+                } else {
+                    card["about"] = tr("accounts.not_logged_in").into();
+                    actions.push(button(&format!("{slug}.login"), tr("btn.login"), "log-in"));
+                }
+                card["buttons"] = actions.into();
+                sections.push(card);
+            }
+        }
+        let browser = p == P::TikTok;
+        let mut room = room_with(engine, slug, peek);
+        let user = engine.tiktok_bridge.user();
+        if browser && room["name"] == "" && !user.is_empty() {
+            room["name"] = user.clone().into()
+        }
+        let known = room["name"].as_str().is_some_and(|s| !s.is_empty());
+        let (role, _) = crate::roles::get(slug);
+        let (code, hint) = if !known {
+            (
+                "unknown",
+                if browser {
+                    "accounts.paste_handle"
+                } else {
+                    "accounts.read_hint"
+                },
+            )
+        } else if if browser {
+            user.is_empty()
+        } else {
+            p.raw_account_name(&config, false).is_none()
+        } {
+            ("read_only", "accounts.read_only")
+        } else if if browser {
+            typed_channel(engine, p, &config).is_empty()
+        } else {
+            p.own(&config)
+        } {
+            ("own", "accounts.channel_placeholder")
+        } else if role.moderates() {
+            ("moderator", "accounts.role_mod")
+        } else if role == crate::roles::Role::Viewer {
+            ("viewer", "accounts.viewer")
+        } else {
+            ("unknown", "accounts.role_unknown")
+        };
+        sections.push(json!({"id":format!("{slug}.channel"),"kind":if browser{"identity"}else{"channel"},"card":browser,
+            "title":tr(if browser{"accounts.channel_read"}else{"accounts.channel"}),"identity":room,"role":code,"about":tr(hint),
+            "buttons":[button(&format!("{slug}.channel"),tr(if known{"accounts.change_channel"}else{"accounts.channel_pick"}),"search")]}));
+        if browser {
+            let (h, t) = sending_state(&config, &engine.tiktok_bridge);
+            sections.push(json!({"id":"tiktok.sending","kind":"identity","card":true,"title":tr("accounts.row_sending"),
+                "identity":{"name":user,"picture":account_picture_with(engine,slug,false,peek)},"state":state(h,&t),
+                "buttons":[{"id":"tiktok.sending","label":tr("btn.set_up"),"icon":"puzzle","dialog":"tiktok_sending"}]}));
+        }
+    }
+    let cloud = super::cloud::workspace(engine, peek, selected == "cloud");
+    tabs.push(json!({"id":"cloud","label":"Streamerz","icon":"user","state":cloud[0]["state"]}));
+    if selected == "cloud" {
+        sections = cloud
+    }
+    let mut model =
+        json!({"domain":"accounts","tabs":{"label":"","selected":selected,"options":tabs},"sections":sections});
+    if let Some(reason) = locked {
+        model["banner"] = lock_banner(&reason)
+    }
+    model
 }
 
 fn accounts(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
@@ -1611,7 +1804,10 @@ fn tiktok_sending(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
 // Advanced forms
 
 // The labels are locale keys.
-const TWITCH_ADVANCED: &[F] = &[("subCounterRollover", "accounts.field.sub_counter_rollover", Int)];
+const TWITCH_ADVANCED: &[F] = &[
+    ("subCounterRollover", "accounts.field.sub_counter_rollover", Int),
+    ("clientId", "accounts.field.twitch_client_id", Text),
+];
 const YOUTUBE_ADVANCED: &[F] = &[
     ("videoId", "accounts.field.video_id", Text),
     ("clientId", "accounts.field.google_client_id", Text),
@@ -1644,7 +1840,10 @@ pub fn external_fields(kind: &str) -> Option<&'static [F]> {
 fn advanced_item(config: &crate::Config, p: P) -> Value {
     let mut item = json!({"id": ""});
     match p {
-        P::Twitch => item["subCounterRollover"] = config.twitch.sub_counter_rollover.into(),
+        P::Twitch => {
+            item["subCounterRollover"] = config.twitch.sub_counter_rollover.into();
+            item["clientId"] = config.twitch.client_id.clone().into();
+        }
         P::YouTube => {
             item["videoId"] = config.youtube.video_id.clone().into();
             item["clientId"] = config.youtube.client_id.clone().into();
@@ -1667,7 +1866,11 @@ fn hint(p: P) -> String {
     match p {
         P::Kick => trf("accounts.kick.help", &[("url", crate::kick::KICK_REDIRECT)]),
         P::YouTube => tr("accounts.youtube.help").into(),
-        P::Twitch => tr("accounts.twitch.sub_counter_help").into(),
+        P::Twitch => format!(
+            "{}\n\n{}",
+            tr("accounts.twitch.sub_counter_help"),
+            tr("accounts.twitch.app_help")
+        ),
         P::TikTok => format!(
             "{}\n\n{}",
             tr("accounts.tiktok.send_gap_help"),
@@ -1721,7 +1924,16 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             config.youtube.client_id = text("clientId");
             config.youtube.client_secret = text("clientSecret");
         }
-        P::Twitch => config.twitch.sub_counter_rollover = rollover,
+        P::Twitch => {
+            config.twitch.sub_counter_rollover = rollover;
+            let app = text("clientId");
+            if app != config.twitch.client_id.trim() {
+                // A login works only with the app that made it: both accounts log in again.
+                config.twitch.client_id = app;
+                config.twitch.broadcaster = None;
+                config.twitch.bot = None;
+            }
+        }
         P::TikTok => {
             let gap = item.get("sendGap");
             let gap = gap
@@ -1847,6 +2059,8 @@ fn retry(engine: &Rc<Engine>, action: &str, key: &str) -> Result<Value, String> 
         super::connections::apply(engine, "obs_connection", id, "connect")?
     } else if let Some(id) = key.strip_prefix("slobs:") {
         super::connections::apply(engine, "slobs_connection", id, "connect")?
+    } else if key == "pear" {
+        crate::pear::connect(engine)?
     } else if matches!(key, "streamelements" | "streamlabs") {
         engine.donations_retry_one(key);
         json!({"accepted": true})
@@ -2080,7 +2294,7 @@ fn twitch_login(engine: &Rc<Engine>, bot: bool) {
     let engine = engine.clone();
     let task = tokio::task::spawn_local(async move {
         let title = trf("accounts.twitch_device.title", &[("who", who)]);
-        let code = match crate::twitch::device_flow_start(crate::twitch::CLIENT_ID, &scopes).await {
+        let code = match crate::twitch::device_flow_start(&crate::twitch::client_id(), &scopes).await {
             Ok(code) => code,
             Err(error) => {
                 super::prompts::notice(
@@ -2109,10 +2323,10 @@ fn twitch_login(engine: &Rc<Engine>, bot: bool) {
             for _ in 0..(code.expires_in / interval) {
                 ticker.tick().await;
                 if let Some(token) =
-                    crate::twitch::device_flow_poll(crate::twitch::CLIENT_ID, &code.device_code).await?
+                    crate::twitch::device_flow_poll(&crate::twitch::client_id(), &code.device_code).await?
                 {
                     let mut account =
-                        crate::twitch::fetch_user(crate::twitch::CLIENT_ID, &token.access_token, None).await?;
+                        crate::twitch::fetch_user(&crate::twitch::client_id(), &token.access_token, None).await?;
                     let expires_at = crate::fmt::now_secs() + token.expires_in;
                     account.token = crate::twitch::TwitchToken {
                         access_token: token.access_token,
@@ -2470,6 +2684,57 @@ mod tests {
 
     fn engine() -> Rc<Engine> {
         crate::engine::tests::engine(json!({"actions": []}))
+    }
+
+    #[test]
+    fn selected_workspaces_and_legacy_accounts_are_available_over_the_same_request() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = engine();
+            let request = |view: Value| {
+                crate::servers::answer(
+                    &e,
+                    &json!({"request":"StreamerzCoreView","domain":"accounts","view":view,"peek":true}),
+                    true,
+                )
+                .unwrap()
+            };
+            let legacy = request(Value::Null);
+            assert!(legacy["tabs"].is_null());
+            assert!(legacy["sections"].as_array().unwrap().len() >= 5);
+            let tabs = ["twitch", "youtube", "kick", "tiktok", "cloud"];
+            for tab in tabs {
+                let model = request(json!({"tab":tab}));
+                assert_eq!(model["tabs"]["selected"], tab);
+                for (i, id) in tabs.iter().enumerate() {
+                    let option = &model["tabs"]["options"][i];
+                    assert_eq!(option["id"], *id);
+                    assert!(option["state"]["health"].is_string());
+                }
+                let parts = &model["sections"];
+                assert_eq!(parts[0]["kind"], "connection");
+                assert_eq!(parts[0]["id"], format!("{tab}.connection"));
+                if tab == "cloud" {
+                    assert_eq!(parts[1]["id"], "cloud.backups");
+                    assert_eq!(parts[2]["id"], "cloud.packs");
+                } else {
+                    for i in 1..=2 {
+                        assert_eq!(parts[i]["kind"], "identity");
+                        assert_eq!(parts[i]["card"], true);
+                    }
+                    if tab == "tiktok" {
+                        assert_eq!(parts[2]["buttons"][0]["dialog"], "tiktok_sending");
+                    } else {
+                        assert_eq!(parts[3]["kind"], "channel");
+                    }
+                }
+            }
+            assert_eq!(request(json!({"tab":"bogus"}))["tabs"]["selected"], "twitch");
+            let banner = lock_banner("locked");
+            assert_eq!(banner["buttons"][0]["id"], "unlock");
+            assert_eq!(banner["state"]["health"], "locked");
+            assert!(banner["note"].as_str().unwrap().contains("locked"));
+        });
     }
 
     fn rows(model: &Value) -> Vec<Value> {
@@ -3091,6 +3356,49 @@ mod tests {
     }
 
     #[test]
+    fn an_own_twitch_app_is_used_everywhere_and_signs_the_old_logins_out() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = engine();
+            let account = crate::twitch::TwitchAccount {
+                user_id: "1".into(),
+                login: "me".into(),
+                ..Default::default()
+            };
+            engine.change(|c| {
+                c.twitch.broadcaster = Some(account.clone());
+                c.twitch.bot = Some(account.clone());
+            });
+            assert_eq!(crate::twitch::client_id(), crate::twitch::CLIENT_ID);
+            let ask = |request: Value| crate::servers::answer(&engine, &request, true).unwrap();
+            let form = ask(json!({"request":"StreamerzEntityForm","kind":"account_twitch"}));
+            let field = form["form"]["fields"]
+                .as_array()
+                .or(form["fields"].as_array())
+                .unwrap()
+                .iter()
+                .position(|f| f["key"] == "clientId")
+                .unwrap();
+            // The rollover alone keeps the logins.
+            let rollover = json!({"request":"StreamerzEditEntity","kind":"account_twitch",
+                "changes":[{"field":0,"value":5}]});
+            assert_eq!(ask(rollover)["status"], "ok");
+            assert!(engine.config().twitch.broadcaster.is_some());
+            let own = json!({"request":"StreamerzEditEntity","kind":"account_twitch",
+                "changes":[{"field":field,"value":" myapp "}]});
+            assert_eq!(ask(own)["status"], "ok");
+            {
+                let c = engine.config();
+                assert_eq!(c.twitch.client_id, "myapp");
+                assert!(c.twitch.broadcaster.is_none() && c.twitch.bot.is_none());
+            }
+            assert_eq!(crate::twitch::client_id(), "myapp");
+            engine.change(|c| c.twitch.client_id.clear());
+            assert_eq!(crate::twitch::client_id(), crate::twitch::CLIENT_ID);
+        });
+    }
+
+    #[test]
     fn a_typed_channel_cannot_change_the_public_profile_lookups() {
         let query: Value = serde_json::from_str(&twitch_public_query("ana")).unwrap();
         assert_eq!(
@@ -3426,6 +3734,7 @@ mod tests {
                     key.contains("cold_lookup") || key.contains("coldlookup")
                 })
             };
+            let _ = read_view(&engine, &json!({"tab":"twitch"}), true);
             let _ = read_with(&engine, "accounts", true).unwrap();
             assert!(!ours(), "peek accounts read must not schedule profile lookups");
             // Without peek the same read does look them up, so the check above can see one.

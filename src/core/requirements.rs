@@ -106,9 +106,9 @@ fn warning(severity: &'static str, service: Service, what: &str, message: String
 fn page_of(service: Service) -> (&'static str, &'static str) {
     match service {
         Service::Obs | Service::Slobs => ("nav.page.stream_apps", "Stream Apps"),
-        Service::Spotify => ("nav.page.integrations", "Integrations"),
+        Service::Spotify | Service::Pear => ("nav.page.integrations", "Integrations"),
         Service::Twitch | Service::Kick | Service::YouTube | Service::TikTok => ("nav.page.accounts", "Accounts"),
-        _ => ("nav.page.donations", "Donations"),
+        _ => ("nav.page.integrations", "Integrations"),
     }
 }
 
@@ -230,6 +230,14 @@ impl Readiness {
             let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
             ready.slobs.push(link(item, engine.slobs_up(id)));
         }
+        ready.others.push((
+            Service::Pear,
+            Simple {
+                set_up: config.pear.set_up(),
+                up: engine.pear.connected(),
+                login: config.pear.approved(),
+            },
+        ));
         let spotify = crate::spotify::state(&config.spotify);
         let spotify_login = spotify.api_ready;
         let spotify_any = spotify.api_ready || spotify.local_monitor;
@@ -247,12 +255,12 @@ impl Readiness {
         for (service, set_up, up) in [
             (
                 Service::StreamElements,
-                token(&donations.streamelements_token),
+                donations.wants(crate::donations::auth::Provider::StreamElements),
                 live.streamelements.get(),
             ),
             (
                 Service::Streamlabs,
-                token(&donations.streamlabs_token),
+                donations.wants(crate::donations::auth::Provider::Streamlabs),
                 live.streamlabs.get(),
             ),
             (

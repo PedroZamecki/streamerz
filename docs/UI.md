@@ -61,8 +61,9 @@ the same page.
 
 Its tabs show rows (a file, a rule, a made-up event) with a picture or an icon, a line of detail and
 their buttons; a row's lesser buttons are their icon only, named on hover (`iconOnly`), and every row has
-a right-click menu with all its buttons. A tab whose changes are settings (Settings, Alerts) keeps them
-as a draft, with Revert and Save at the top; a tab of live controls (Live) sets each at once.
+a right-click menu with all its buttons. Settings and Alerts keep a draft. Show one footer with Edit JSON when available, the unsaved count, Revert and Save. Keep it outside the scrolling fields. Live controls apply at once.
+
+An overlay keeps Test and its destination beside the preview on every tab. Test starts in the editor alone. Explain and confirm live editing before saving a draft and sending later edits and tests to all open pages of the overlay. Keep the destination visible. Place the preview beside the inspector at 960px of content width and above it below that. Start with Transparent and Fit. OBS snapshot is a still taken on request. Refresh snapshot takes another still. Reload reloads the preview page.
 
 ## Page frame, spacing and typography
 
@@ -142,14 +143,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
 | A tooltip on a page's row, line or cell | `tip.rs` (`tip(text, on_page)`, with `on_page` read once per render): hidden when a dialog opened while it waited (a double-click that opens an editor) | `Tooltip::new(..).build` in a closure, which GPUI shows over the dialog |
 
-Cards: a section with `"card": true` draws as a rounded, bordered panel, two to a row when the window is
-wide (one when narrow): its logo and title with a short state at the right (`state`: health, text, and a
-`tip` with the reason), then a `headline` (large, quiet with `headlineMuted`), `chips` (small rounded tags, an
-optional icon) and `lines` (an icon and a quiet sentence), and its `buttons` under a line. A card with
-`rows` instead draws them as an ordinary section inside the frame (Accounts: a platform's state, account,
-channel and bot); those take the page's width, two to a row only on a very wide window. In a dialog,
-cards always take the dialog's width. Use cards for
-things that stand side by side (platforms); keep plain labelled rows for settings.
+A section with `"card": true` uses the shared bordered frame, 16px padding and 12px between cards. Use a logo or Lucide icon, a heading and optional Health with the reason on hover. Summary cards keep their headline, chips, lines and footer buttons. Identity and service cards show a name or purpose, a short detail and their own actions below a divider. At 752px of available content width they use two equal columns. Below that they stack. Keep an odd last card one column wide. Cards of labelled rows use the wider layout. A dialog always has one column. Use plain labelled rows for settings.
 
 Scrolling: the wheel scrolls what is under the pointer when it can scroll (a list, a text view), else the
 page. A list that has nothing to scroll passes the wheel on. A page never has blank room to scroll into.
@@ -237,6 +231,11 @@ build it from the same action list as their buttons. The Menu key and Shift+F10 
 keyboard. Lists and trees show their selection the same way: a soft zinc fill, ringed while the list has
 keyboard focus. Unavailable items use the theme's muted colour (`theme::quiet`), never a hard-coded grey.
 
+Use `notice::empty` for a page with nothing to display. Center its Lucide icon, short title, one line of help
+and wrapping actions together. Omit the title when the page already names the list or tree. Keep filtered
+results and inline notices in place. Empty Chat keeps Options, moderator setup and global quick actions.
+Show the view picker when there are channels, Message all when connected and Clear when there are lines.
+
 A truly empty list or tree shows its explanation beside enabled creation actions, without table headers,
 an empty frame or disabled selection buttons. A filtered-empty list retains its structure and Clear
 search route. Actions hides the inactive editor until an action is selected. New, Templates and Import
@@ -260,6 +259,16 @@ Triggers and sub-actions wear an icon: the logo of their service, else a Lucide 
 An action's row says what starts it and what it runs: its first trigger's logo or icon (a dashed circle when
 nothing starts it), its name, its count of sub-actions in quiet text at the right, and on hover the triggers
 that run it. A switched off action is dimmed with `power-off` at the right, like a trigger.
+
+### Grouped tables
+
+Rows and List share one table for flat and grouped views. A group takes one 28px row with a chevron, icon, bold name, count and available actions. Keep group controls out of item selection. Clicking the band folds it. Every action also appears in its menu. Show a switch for a uniform group and an explicit action for a mixed group. Explain what a bulk change affects.
+
+The Actions tree draws its groups the same way, in the same order: chevron, the group's picture (else a folder), bold name, count, then pills such as Template, and the switch and the menu button at the right; its actions keep their switch at the left, as a table's rows do. A command or timer group named after an action group wears that group's picture and pills.
+
+Hide the repeated Group column while grouped. Put Ungrouped last. Search opens matching groups temporarily and shows the match count. Keep folds and column order by stable ID in the core. Actions uses the same fold preferences in its tree. Overlay packs and action groups keep their own operations.
+
+A leading switch stays at the left under a power icon named Enabled. Drag data headings to reorder columns. Show the insertion point. The header menu also moves columns and resets their order. Keep hidden columns in their saved slots and preserve sorting by key.
 
 ## Trees and pickers
 
@@ -296,6 +305,18 @@ kind: a time takes `h:mm:ss`, an on or off setting asks for yes or no.
 Keep the Actions tree and its trigger/sub-action editor visible together. Below 860px of content
 width, stack the existing panes, with about one third of the height for the action tree. Use compact,
 scrollable trigger rows to keep the sub-action editor usable. Preserve selection and filters on resize.
+
+Templates follows Actions in Automation. Installed and Library use the shared list with segmented tabs,
+header creation actions (`Import`, `Create template`), a full-width table above selected details, and
+the same actions in the menu. Configure edits values. Edit template changes the definition. Show
+requirements with Health and offer a direct setup action. Use a switch for runnable templates and retain
+individual member choices. Keep page-only overlays out of the Actions tree. On narrow windows, Actions
+header secondary buttons fold to icons with tooltips so the page title stays readable.
+
+Show template actions reveals only hidden groups that allow inspection. Count groups. Inspect actions opens
+and focuses one group. Preserve linked overlay indicators. Protected entries expose only allowed controls.
+Uninstall names everything it removes and preserves shared items. Authoring uses Details, Settings, Preview
+and Checks in one dialog. Preview has no side effects. Export uses saved defaults.
 
 ## Forms and dialogs
 
@@ -393,12 +414,14 @@ Accounts in its empty state. When chat history is off, disable sending controls 
 The Polls page shows what runs (a poll, a prediction) with what can be done to it, and a status line
 saying which accounts are ready; New poll and New prediction open their forms in dialogs. It keeps
 locked predictions available for resolution and distinguishes an unknown result from confirmed success
-or failure. The Stream page shows a card per platform that is set up (a `"card": true` section, below), its
-state in a word ("Ready", "Read only", "Offline") with the full reason on hover and in the card, the title
-large, the category and tags as chips, then its buttons. A platform that isn't connected shows only why and
-an Accounts button. Edit stream and Run ad at the top act on every platform, picked with logo check boxes
+or failure. Stream names live platforms and shows their cards first. Use a shared empty block before setup.
+Group disconnected platforms under one Accounts action and keep Open YouTube Studio available.
+Cards show the platform, Health state, title, category and tags, details, then wrapping actions aligned
+at the bottom. Explain unavailable actions once in the card and on hover. A known live state stays visible
+even for read-only accounts. Offer Edit stream and Run ad at the top when available, with targets picked with logo check boxes
 that grey out with the reason on hover; a card's Edit opens a form with only the fields that platform takes.
-An empty field keeps what is there. A chat view with no chat set up (Side by side too) shows the same note and Accounts button.
+An empty field keeps what is there. A chat view with no chat set up (Side by side too) shows the same note.
+Both empty Chat layouts offer Accounts and, in the automation workspace, Quick Configure.
 
 YouTube offers Create broadcast even when there is no upcoming stream. The form sets the title,
 description, visibility, audience, optional local start time and whether to stop when the encoder stops.
@@ -444,9 +467,29 @@ app's settings), it asks first: one button that says what it will do, and a note
 (what it writes, where, what it opens). The steps only the user can take there are shown in order, and
 each is ticked off as it happens. Never change another program's files or settings behind the user's back.
 
+Quick Configure opens on the first interactive launch of a new profile. It stays available in App, Settings and empty
+Chat. Keep Guided setup and Set up with AI visible above the scrolling steps. Expand one task at a time. Let people
+skip steps and return without losing changes. Show what was found separately from what works. Review every external
+change by destination before applying it. Check selected services on demand and on relevant events. Finishing setup
+never requires a connection.
+
+In the model, a step's heading and its lines are `"kind": "connection"` sections: the open step has `about` and its
+lines (`"indent": true`, the buttons of the page that owns them, with their `domain`), and a footer line
+(`"end": true`) with Skip step and Continue; a closed step shows only its state and Review. The page's own
+`buttons` go in its header, the one with `"place": "toolbar"` beside the tabs, and `guide` above the tabs. A button
+with `go` and `"act": true` tells the core, then leaves the page (`go: "back"` returns to the page before).
+
+## Accounts and integrations
+
+Accounts shows Twitch, YouTube, Kick, TikTok and Streamerz in the shared tabs. Keep each name and Health visible. Drop the leading logos together before wrapping tabs. Show one unlock notice above the tabs when saved logins are locked. Keep connection state, Connect or Disconnect, the labelled Autostart switch and Settings together. Put login actions on the identity they affect. Show the watched channel and the user's role together. Reading chat can work while signed out. TikTok pairs Channel to read with Browser account. Streamerz holds sign-in, backups and packs.
+
+Integrations groups Music, Donations & alerts and Webhooks. All shows the groups in that order. Search narrows the current tab and keeps matching cards whole. Each service shows its purpose, current state and next action. Show the chosen sign-in method. Keep local app and token options visible in Settings. Show inbound URLs in Rows with one shared HTTP server state. Copy the complete URL for the chosen service. Ready means the local server is listening. Remote delivery needs a reachable address.
+
+Wrap controls under their subject before clipping text. Keep switch and label together. Use the same buttons for context menus. Reads and filters never start a connection. Check both pages with long translated labels, missing credentials and active connections.
+
 ## Browser accounts
 
-When an integration uses a browser extension as its account, show one Browser account row with the
+When an integration uses a browser extension as its account, show one Browser account block with the
 shared Health state and Set up action. Do not also show independent account or bot logins. Distinguish
 extension unavailable, page loading, login required and account ready. Disable sending while the account
 is unavailable. Setup lists the Chromium and Firefox browsers found (and whether the extension is in them). Set up on a
@@ -483,3 +526,4 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   happened and what to try, never a bare string.
 - Exercise the main task, cancellation and validation by hand. Add a regression test for each bug fixed,
   or a smoke step when a unit test is not suitable. Run `dev/ui-smoke.py` before closing the version.
+- Test a draft sample with a separate open page. Verify the destination, snapshot refresh and page reload independently. Check group search, mixed states, menus, column dragging in both directions and restored layout after reopening in English and Portuguese.

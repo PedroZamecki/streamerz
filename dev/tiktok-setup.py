@@ -246,6 +246,8 @@ def main():
 
         assert ui("page Accounts") == "ok"
         time.sleep(0.3)
+        click_widget(next(w for w in bounds() if w.get("label", "").startswith("TikTok")))
+        time.sleep(0.3)
         # Find TikTok card's "Set up" button
         all_b = bounds()
         tiktok_labels = [w for w in all_b if "TikTok" in w.get("label", "")]

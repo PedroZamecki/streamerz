@@ -23,14 +23,48 @@ const ANSWER: Duration = Duration::from_secs(15);
 struct Session {
     /// The page and its size, so asking again for the same one keeps the browser.
     key: String,
-    /// Clicks, the wheel and keys for the page.
-    input: mpsc::UnboundedSender<Value>,
+    /// The overlay row (`<group>:<file>`) the preview was started for.
+    item: String,
+    /// Clicks, the wheel and keys for the page, a reload and a test.
+    input: mpsc::UnboundedSender<Command>,
     _stop: oneshot::Sender<()>,
+}
+
+/// What the window or the core asks of the running preview.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Command {
+    /// A click, the wheel or a key, as `input_request` reads it.
+    Input(Value),
+    /// Load the page again, skipping the cache.
+    Reload,
+    /// A test (`{events, topics}`) for this preview page alone.
+    Test(Value),
+}
+
+/// The state of the page in the preview browser, for the core's checks and the window's buttons.
+#[derive(Clone, Copy, Default)]
+struct PageState {
+    /// The page's main frame has a script context the test can be handed to.
+    ready: bool,
+    /// A reload was asked and its new page has not been drawn yet.
+    reloading: bool,
 }
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static PAGE: std::cell::Cell<PageState> = const { std::cell::Cell::new(PageState { ready: false, reloading: false }) };
 }
+
+fn set_page(change: impl FnOnce(&mut PageState)) {
+    let mut page = PAGE.get();
+    change(&mut page);
+    PAGE.set(page);
+}
+
+/// The one function the preview runs in the page for a test: it hands the test to the handler the
+/// overlay client sets on a preview page, and says whether there was one. Fixed: nothing typed
+/// anywhere is ever made into code, the test goes in as an argument.
+const TEST_FUNCTION: &str = "function (test) { const handle = window.__streamerzPreviewTest; if (typeof handle !== 'function') return false; handle(test); return true; }";
 
 /// The newest picture: its number, its format (`jpeg` or `png`) and its bytes.
 struct Frame {
@@ -58,18 +92,28 @@ pub struct Ask {
     pub background: String,
 }
 
-/// Shows `ask` in the preview: the browser starts, or keeps going when it already shows the same.
-pub fn start(ask: Ask) {
+/// Shows `ask` in the preview for the overlay row `item`: the browser starts, or keeps going when it
+/// already shows the same.
+#[cfg(test)]
+pub fn start(item: &str, ask: Ask) {
+    start_with(item, ask, false);
+}
+
+/// `start`; `again` starts a new browser even for the page already shown (a reload with no session).
+pub fn start_with(item: &str, ask: Ask, again: bool) {
     let key = format!("{}|{}x{}|{}", ask.url, ask.width, ask.height, ask.background);
-    if SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| s.key == key && !s.input.is_closed())) {
+    if !again && SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| s.key == key && !s.input.is_closed())) {
         return;
     }
+    ERROR.with_borrow_mut(String::clear);
+    PAGE.set(PageState::default());
     let (stop_tx, stop_rx) = oneshot::channel();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     // The one before goes with its Session: its stop sender is dropped, and its task ends.
     SESSION.with_borrow_mut(|s| {
         *s = Some(Session {
             key,
+            item: item.to_owned(),
             input: input_tx,
             _stop: stop_tx,
         })
@@ -89,6 +133,7 @@ pub fn start(ask: Ask) {
 /// stays in memory once the window has left the overlay.
 pub fn stop() {
     SESSION.with_borrow_mut(|s| s.take());
+    PAGE.set(PageState::default());
     if let Ok(mut frame) = FRAME.lock() {
         frame.bytes = Vec::new();
     }
@@ -97,10 +142,11 @@ pub fn stop() {
 }
 
 /// Drops the scene's picture, keeping its number.
-fn forget_scene() {
+pub fn forget_scene() {
     if let Ok(mut scene) = SCENE.lock() {
         scene.1 = String::new();
     }
+    SCENE_ERROR.with_borrow_mut(String::clear);
 }
 
 /// Whether a preview is running.
@@ -108,15 +154,57 @@ pub fn running() -> bool {
     SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| !s.input.is_closed()))
 }
 
+/// The overlay row the running preview shows.
+pub fn item() -> Option<String> {
+    SESSION.with_borrow(|s| s.as_ref().filter(|s| !s.input.is_closed()).map(|s| s.item.clone()))
+}
+
+/// Whether the preview's page can take a test now.
+pub fn ready() -> bool {
+    running() && PAGE.get().ready && !PAGE.get().reloading
+}
+
+fn send(command: Command) -> bool {
+    SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| s.input.send(command).is_ok()))
+}
+
 /// A click, the wheel or a key, at the page's own coordinates: `{"type": "mouse", "event":
 /// "mousePressed", "x", "y", "button"}`, `{"type": "wheel", "x", "y", "deltaY"}`, `{"type": "key",
 /// "event": "keyDown", "key", "text"}`.
 pub fn input(event: Value) {
-    SESSION.with_borrow(|s| {
-        if let Some(s) = s {
-            let _ = s.input.send(event);
-        }
+    send(Command::Input(event));
+}
+
+/// Loads the preview's page again (its draft, zoom and backdrop stay: they live in the core and the
+/// window). False when no preview runs, so the caller starts one. A reload already on its way is
+/// the same reload.
+pub fn reload() -> bool {
+    if !running() {
+        return false;
+    }
+    if PAGE.get().reloading {
+        return true;
+    }
+    set_page(|page| {
+        page.reloading = true;
+        page.ready = false;
     });
+    send(Command::Reload)
+}
+
+/// Hands a test to the preview's page alone: no other page, browser or OBS gets it.
+pub fn test(payload: Value) -> Result<(), String> {
+    if !ready() || !send(Command::Test(payload)) {
+        return Err(crate::i18n::tr("overlays.preview.unavailable").into());
+    }
+    Ok(())
+}
+
+/// Whether a preview runs, for what, and whether a test or a reload can be asked now.
+pub fn status() -> Value {
+    let page = PAGE.get();
+    json!({"running": running(), "item": item().unwrap_or_default(), "ready": ready(), "reloading": page.reloading,
+        "error": ERROR.with_borrow(Clone::clone)})
 }
 
 thread_local! {
@@ -131,6 +219,11 @@ fn set_error(error: String) {
 /// A picture of the OBS scene, drawn behind a see-through page: its number and its data (base64 JPEG).
 static SCENE: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
+thread_local! {
+    /// Why the last still could not be taken (empty once one comes).
+    static SCENE_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
 /// Keeps a picture of the scene (`data:image/jpg;base64,...` as OBS gives it) and tells the window.
 pub fn set_scene(data_uri: &str) {
     let data = data_uri.split_once("base64,").map_or(data_uri, |(_, d)| d);
@@ -138,16 +231,51 @@ pub fn set_scene(data_uri: &str) {
         scene.0 += 1;
         scene.1 = data.to_owned();
     }
+    SCENE_ERROR.with_borrow_mut(String::clear);
+    crate::host::preview();
+}
+
+/// No still this time: the old one goes (it no longer shows the scene) and the window hears why.
+pub fn scene_failed(error: String) {
+    if let Ok(mut scene) = SCENE.lock() {
+        scene.0 += 1;
+        scene.1 = String::new();
+    }
+    SCENE_ERROR.with_borrow_mut(|e| *e = error);
     crate::host::preview();
 }
 
 /// The scene's picture when it is newer than `have`.
 pub fn scene(have: u64) -> Value {
-    match SCENE.lock() {
+    let error = SCENE_ERROR.with_borrow(Clone::clone);
+    let mut out = match SCENE.lock() {
         Ok(scene) if scene.0 > have && !scene.1.is_empty() => json!({"sceneSeq": scene.0, "scene": scene.1}),
         Ok(scene) => json!({"sceneSeq": scene.0}),
         Err(_) => json!({}),
+    };
+    if !error.is_empty() {
+        out["sceneError"] = error.into();
     }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_preview(item: &str) -> mpsc::UnboundedReceiver<Command> {
+    let (stop_tx, _stop_rx) = oneshot::channel();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    SESSION.with_borrow_mut(|s| {
+        *s = Some(Session {
+            key: item.into(),
+            item: item.into(),
+            input: input_tx,
+            _stop: stop_tx,
+        });
+    });
+    set_page(|page| {
+        page.ready = true;
+        page.reloading = false;
+    });
+    input_rx
 }
 
 /// The newest picture when it is newer than `have`, base64 encoded; else just where it is.
@@ -156,12 +284,14 @@ pub fn frame(have: u64) -> Value {
     let Ok(frame) = FRAME.lock() else {
         return json!({"seq": have});
     };
+    let page = PAGE.get();
     if frame.seq <= have || frame.bytes.is_empty() {
-        return json!({"seq": frame.seq, "running": running(), "error": error});
+        return json!({"seq": frame.seq, "running": running(), "error": error, "ready": page.ready, "reloading": page.reloading});
     }
     use base64::Engine as _;
     json!({"seq": frame.seq, "format": frame.format, "width": frame.width, "height": frame.height,
-        "data": base64::engine::general_purpose::STANDARD.encode(&frame.bytes), "running": true, "error": error})
+        "data": base64::engine::general_purpose::STANDARD.encode(&frame.bytes), "running": true, "error": error,
+        "ready": page.ready, "reloading": page.reloading})
 }
 
 fn keep(format: &'static str, data: &str, width: u32, height: u32) {
@@ -177,6 +307,40 @@ fn keep(format: &'static str, data: &str, width: u32, height: u32) {
         frame.height = height;
     }
     crate::host::preview();
+}
+
+/// The DevTools request for a command: the reload, the test in the page's main frame (only once it
+/// has a script context), or an input event.
+fn command_request(command: &Command, context: Option<u64>) -> Option<(&'static str, Value)> {
+    match command {
+        Command::Reload => Some(("Page.reload", json!({"ignoreCache": true}))),
+        Command::Test(payload) => context.map(|context| {
+            (
+                "Runtime.callFunctionOn",
+                json!({"functionDeclaration": TEST_FUNCTION, "executionContextId": context,
+                    "arguments": [{"value": payload}], "returnByValue": true, "awaitPromise": false}),
+            )
+        }),
+        Command::Input(event) => input_request(event),
+    }
+}
+
+/// The main frame's script context as the browser tells it: a new one (`Some(Some(id))`), gone
+/// (`Some(None)`), or a message about something else (`None`).
+fn context_change(message: &Value, frame: &str, current: Option<u64>) -> Option<Option<u64>> {
+    let params = &message["params"];
+    match message["method"].as_str()? {
+        "Runtime.executionContextCreated" => {
+            let context = &params["context"];
+            let aux = &context["auxData"];
+            (aux["isDefault"] == true && aux["frameId"] == frame).then(|| context["id"].as_u64())
+        }
+        "Runtime.executionContextDestroyed" => {
+            (params["executionContextId"].as_u64() == current && current.is_some()).then_some(None)
+        }
+        "Runtime.executionContextsCleared" => Some(None),
+        _ => None,
+    }
 }
 
 /// The DevTools request for one input event, or none when it isn't one.
@@ -206,7 +370,7 @@ fn input_request(event: &Value) -> Option<(&'static str, Value)> {
 async fn run(
     ask: Ask,
     mut stop: oneshot::Receiver<()>,
-    mut input: mpsc::UnboundedReceiver<Value>,
+    mut input: mpsc::UnboundedReceiver<Command>,
 ) -> Result<(), String> {
     // The preview has sound: the page plays it as OBS would.
     let browser = crate::overlay_shot::launch(ask.width, ask.height, false)?;
@@ -215,6 +379,9 @@ async fn run(
         .await
         .map_err(|e| format!("cannot talk to the browser: {e}"))?;
     let mut next = 0u64;
+    let mut frame_id = String::new();
+    let mut context = None;
+    let mut loaded = false;
     // Requests are sent in order and their answers waited for, until the screencast starts. A browser
     // that stops answering is given up (and closed) rather than waited for while the window waits too.
     macro_rules! call {
@@ -236,6 +403,11 @@ async fn run(
                     };
                     let Message::Text(text) = message else { continue };
                     let message: Value = serde_json::from_str(&text).unwrap_or_default();
+                    // Navigation and context notifications can precede a command reply.
+                    if !frame_id.is_empty(){
+                        if let Some(change)=context_change(&message,&frame_id,context){context=change;}
+                        if message["method"]=="Page.loadEventFired"{loaded=true;}
+                    }
                     if message["id"] == next {
                         if let Some(error) = message["error"]["message"].as_str() {
                             break Err(format!("{}: {error}", $method));
@@ -272,6 +444,9 @@ async fn run(
         .to_owned();
     let page = Some(&session);
     call!(page, "Page.enable", json!({}))?;
+    // The page's script contexts, to hand a test to the main frame's (and only to it).
+    call!(page, "Runtime.enable", json!({}))?;
+    frame_id = target["targetId"].as_str().unwrap_or_default().to_owned();
     call!(
         page,
         "Emulation.setDeviceMetricsOverride",
@@ -310,23 +485,89 @@ async fn run(
         }
     }
     let mut last = tokio::time::Instant::now() - FRAME_GAP;
+    // The requests whose answers matter after the start: the reload's and the test's.
+    let (mut reload_id, mut test_id) = (0u64, 0u64);
+    // The reloaded page has loaded: its next picture is the new page.
+    let mut probe_id = 0;
+    let mut probed = None;
     loop {
+        if let Some(id) = context.filter(|_| loaded && probed != context) {
+            next += 1;
+            probe_id = next;
+            probed = context;
+            let request = json!({"id":next,"sessionId":session,"method":"Runtime.callFunctionOn",
+                "params":{"executionContextId":id,"returnByValue":true,"functionDeclaration":"function () { return typeof window.__streamerzPreviewTest === 'function'; }"}});
+            ws.send(Message::text(request.to_string()))
+                .await
+                .map_err(|e| format!("the browser went away: {e}"))?;
+        }
         tokio::select! {
             _ = &mut stop => break,
-            event = input.recv() => {
-                let Some(event) = event else { break };
-                if let Some((method, params)) = input_request(&event) {
-                    next += 1;
-                    let request = json!({"id": next, "method": method, "params": params, "sessionId": session});
-                    ws.send(Message::text(request.to_string())).await.map_err(|e| format!("the browser went away: {e}"))?;
+            command = input.recv() => {
+                let Some(command) = command else { break };
+                let Some((method, params)) = command_request(&command, context) else {
+                    if matches!(command, Command::Test(_)) {
+                        set_error(crate::i18n::tr("overlays.preview.unavailable").into());
+                    }
+                    continue;
+                };
+                next += 1;
+                match command {
+                    Command::Reload => {
+                        reload_id = next;
+                        loaded = false;
+                    }
+                    Command::Test(_) => test_id = next,
+                    Command::Input(_) => {}
                 }
+                let request = json!({"id": next, "method": method, "params": params, "sessionId": session});
+                ws.send(Message::text(request.to_string())).await.map_err(|e| format!("the browser went away: {e}"))?;
             }
             message = ws.next() => {
                 let Some(Ok(message)) = message else { return Err("the browser went away".into()) };
                 let Message::Text(text) = message else { continue };
                 let message: Value = serde_json::from_str(&text).unwrap_or_default();
+                if let Some(change) = context_change(&message, &frame_id, context) {
+                    context = change;
+                    probed=None;
+                    probe_id=0;
+                    set_page(|page| page.ready = false);
+                    crate::host::preview();
+                    continue;
+                }
+                let id = message["id"].as_u64().unwrap_or(0);
+                if id!=0 && id==probe_id{
+                    probe_id=0;
+                    set_page(|page|page.ready=message["result"]["result"]["value"]==true);
+                    crate::host::preview();
+                    continue;
+                }
+                if id != 0 && id == reload_id {
+                    reload_id = 0;
+                    if let Some(error) = message["error"]["message"].as_str() {
+                        set_page(|page| page.reloading = false);
+                        set_error(format!("Page.reload: {error}"));
+                    }
+                    continue;
+                }
+                if id != 0 && id == test_id {
+                    test_id = 0;
+                    if message["result"]["result"]["value"] != true {
+                        set_error(crate::i18n::tr("overlays.preview.unavailable").into());
+                    }
+                    continue;
+                }
+                if message["method"] == "Page.loadEventFired" {
+                    loaded = true;
+                    continue;
+                }
                 if message["method"] != "Page.screencastFrame" {
                     continue;
+                }
+                // The first picture of the reloaded page ends the reload.
+                if loaded && PAGE.get().reloading {
+                    set_page(|page| page.reloading = false);
+                    ERROR.with_borrow_mut(String::clear);
                 }
                 let params = &message["params"];
                 let meta = &params["metadata"];
@@ -376,6 +617,162 @@ mod tests {
         assert!(input_request(&json!({"type": "nothing"})).is_none());
     }
 
+    #[test]
+    fn a_reload_skips_the_cache_and_a_test_goes_only_to_the_main_frames_context() {
+        let (method, params) = command_request(&Command::Reload, None).unwrap();
+        assert_eq!(method, "Page.reload");
+        assert_eq!(params["ignoreCache"], true);
+        let test = Command::Test(json!({"events": [["Chat.Line", {"text": "hi"}]]}));
+        assert!(command_request(&test, None).is_none(), "no context, no test");
+        let (method, params) = command_request(&test, Some(7)).unwrap();
+        assert_eq!(method, "Runtime.callFunctionOn");
+        assert_eq!(params["executionContextId"], 7);
+        assert_eq!(params["functionDeclaration"], TEST_FUNCTION, "always the same function");
+        assert_eq!(
+            params["arguments"][0]["value"]["events"][0][1]["text"], "hi",
+            "the test is an argument"
+        );
+        let click = Command::Input(json!({"type": "mouse", "event": "mousePressed"}));
+        assert_eq!(command_request(&click, None).unwrap().0, "Input.dispatchMouseEvent");
+    }
+
+    #[test]
+    fn the_main_frames_context_is_followed_and_others_are_not() {
+        let created = |id: u64, frame: &str, default: bool| {
+            json!({"method": "Runtime.executionContextCreated",
+                "params": {"context": {"id": id, "auxData": {"isDefault": default, "frameId": frame}}}})
+        };
+        assert_eq!(context_change(&created(3, "main", true), "main", None), Some(Some(3)));
+        assert_eq!(context_change(&created(4, "ad-frame", true), "main", Some(3)), None);
+        assert_eq!(
+            context_change(&created(5, "main", false), "main", Some(3)),
+            None,
+            "an extension's world"
+        );
+        let destroyed =
+            |id: u64| json!({"method": "Runtime.executionContextDestroyed", "params": {"executionContextId": id}});
+        assert_eq!(context_change(&destroyed(9), "main", Some(3)), None);
+        assert_eq!(context_change(&destroyed(3), "main", Some(3)), Some(None));
+        let cleared = json!({"method": "Runtime.executionContextsCleared", "params": {}});
+        assert_eq!(context_change(&cleared, "main", Some(3)), Some(None));
+        assert_eq!(
+            context_change(&json!({"method": "Page.loadEventFired"}), "main", Some(3)),
+            None
+        );
+    }
+
+    #[test]
+    fn with_no_preview_a_test_fails_and_a_reload_asks_for_a_new_start() {
+        stop();
+        assert!(!reload(), "nothing to reload: the core starts a preview instead");
+        assert!(test(json!({"events": []})).is_err(), "no fallback to the open pages");
+        assert_eq!(status()["running"], false);
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        SESSION.with_borrow_mut(|s| {
+            *s = Some(Session {
+                key: "k".into(),
+                item: "Kit:index.html".into(),
+                input: input_tx,
+                _stop: stop_tx,
+            })
+        });
+        assert_eq!(item().as_deref(), Some("Kit:index.html"));
+        assert!(test(json!({})).is_err(), "the page has no script context yet");
+        set_page(|page| page.ready = true);
+        test(json!({"events": []})).unwrap();
+        assert_eq!(input_rx.try_recv().unwrap(), Command::Test(json!({"events": []})));
+        assert!(reload());
+        assert!(reload(), "a second reload while one is on its way");
+        assert_eq!(input_rx.try_recv().unwrap(), Command::Reload);
+        assert!(input_rx.try_recv().is_err(), "the reloads were one");
+        assert!(test(json!({})).is_err(), "no test while the page reloads");
+        stop();
+        assert!(item().is_none());
+    }
+
+    #[test]
+    fn samples_use_the_attached_page_and_snapshot_refresh_never_reloads() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            use crate::core::overlays::{edit_form, preview};
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let made = edit_form(
+                &engine,
+                &json!({"kind":"overlay:new","changes":[{"field":0,"value":"Routing"},{"field":1,"value":false}]}),
+                false,
+            )
+            .unwrap();
+            let item = made["saved"].as_str().unwrap();
+            let (stop_tx, _stop_rx) = oneshot::channel();
+            let (input, mut commands) = mpsc::unbounded_channel();
+            SESSION.with_borrow_mut(|s| {
+                *s = Some(Session {
+                    key: "test".into(),
+                    item: item.into(),
+                    input,
+                    _stop: stop_tx,
+                })
+            });
+            set_page(|page| page.ready = true);
+            let ask = |op: &str| preview(&engine, &json!({"op":op,"itemId":item}));
+            assert_eq!(ask("test").unwrap()["scope"], "preview");
+            let Command::Test(payload) = commands.try_recv().unwrap() else {
+                panic!("expected a preview sample")
+            };
+            let gift = payload["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e[0] == "TikTok.Gift")
+                .unwrap();
+            assert!(gift[1]["giftPictureUrl"].is_string());
+            assert!(gift[1]["repeatCount"].as_u64().unwrap() > 0);
+            let custom = json!({"kind":format!("overlay:test:{item}"),"changes":[]});
+            edit_form(&engine, &custom, true).unwrap();
+            assert!(commands.try_recv().is_err());
+            edit_form(&engine, &custom, false).unwrap();
+            assert!(matches!(commands.try_recv(), Ok(Command::Test(_))));
+            assert!(preview(&engine, &json!({"op":"test","itemId":item,"scope":"openPages"})).is_err());
+            assert!(preview(&engine, &json!({"op":"test","itemId":item,"preset":"unknown"})).is_err());
+            assert!(ask("scene").is_err());
+            let obs = std::rc::Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer("GetCurrentProgramScene", json!({"currentProgramSceneName":"Stage"}));
+            obs.answer("GetSourceScreenshot", json!({"imageData":"data:image/jpg;base64,AAEC"}));
+            engine.set_obs(obs.clone());
+            ask("scene").unwrap();
+            assert_eq!(ask("scene").unwrap()["pending"], true);
+            tokio::task::yield_now().await;
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            assert_eq!(scene(0)["scene"], "AAEC");
+            assert!(commands.try_recv().is_err());
+            ask("reload").unwrap();
+            assert_eq!(commands.try_recv().unwrap(), Command::Reload);
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            assert_eq!(scene(0)["scene"], "AAEC");
+            preview(&engine, &json!({"op":"live","itemId":item,"on":true,"confirmed":true})).unwrap();
+            assert_eq!(ask("status").unwrap()["live"], true);
+            ask("stop").unwrap();
+            assert!(!crate::core::overlays::live_edit_on("Routing"));
+            assert!(scene(0)["scene"].is_null());
+            let _ = crate::groups::set_meta(&mut crate::Config::default(), "Routing", crate::groups::Meta::default());
+        });
+    }
+
+    #[test]
+    fn a_failed_still_drops_the_old_one_and_says_why() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_scene("data:image/jpg;base64,AAEC");
+        scene_failed("OBS is gone".into());
+        let got = scene(0);
+        assert!(got["scene"].is_null());
+        assert_eq!(got["sceneError"], "OBS is gone");
+        set_scene("data:image/jpg;base64,AAED");
+        assert!(scene(0)["sceneError"].is_null());
+        forget_scene();
+    }
+
     /// Needs a Chromium browser: run by hand.
     #[test]
     #[ignore]
@@ -393,12 +790,12 @@ mod tests {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut buffer = [0u8; 2048];
                     let _ = socket.read(&mut buffer).await;
-                    let body = "<h1 style='color:white'>hi</h1><script>setInterval(()=>document.body.append('.'),200)</script>";
+                    let body = "<script>window.__streamerzPreviewTest = t => document.body.append(t.text)</script><h1 style='color:white'>hi</h1><script>setInterval(()=>document.body.append('.'),200)</script>";
                     let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     let _ = socket.write_all(reply.as_bytes()).await;
                 }
             });
-            start(Ask {
+            start("test:index.html", Ask {
                 url: std::env::var("PREVIEW_URL").unwrap_or(format!("http://127.0.0.1:{port}/")),
                 width: 420,
                 height: 160,
@@ -408,11 +805,19 @@ mod tests {
             for _ in 0..100 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 got = frame(0);
-                if got["data"].is_string() {
+                if got["data"].is_string() && ready() {
                     break;
                 }
             }
             let error = ERROR.with_borrow(Clone::clone);
+            assert!(ready(),"the handler must be ready before testing: {error}");
+            test(json!({"text":"preview"})).unwrap();
+            assert!(reload());
+            for _ in 0..100{
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if ready() && frame(got["seq"].as_u64().unwrap())["data"].is_string(){break}
+            }
+            assert!(ready(),"reload must restore the handler");
             stop();
             assert!(got["data"].is_string(), "no picture: {got} {error}");
             assert_eq!(got["width"], 420);
@@ -421,6 +826,7 @@ mod tests {
 
     #[test]
     fn the_scene_picture_comes_once_per_shot_and_goes_with_the_preview() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_scene("data:image/jpg;base64,AAEC");
         let got = scene(0);
         let seq = got["sceneSeq"].as_u64().unwrap();

@@ -33,7 +33,10 @@ pub fn inline_width(tabs: &Value) -> f32 {
 
 /// The "Show:" label and the gap after it.
 fn label_width(tabs: &Value) -> f32 {
-    tabs["label"].as_str().unwrap_or_default().chars().count() as f32 * 7.4 + theme::SPACE_SM
+    tabs["label"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or(0., |s| s.chars().count() as f32 * 7.4 + theme::SPACE_SM)
 }
 
 fn option_width(option: &Value) -> f32 {
@@ -54,9 +57,38 @@ pub fn bar(
     let viewport = f32::from(window.viewport_size().width);
     let label_w = label_width(tabs);
     let room = (viewport - if viewport < 700. { 96. } else { 230. } - label_w).max(150.);
-    let widths: Vec<_> = options.iter().map(option_width).collect();
+    let workspace = label_w == 0. && tabs["availableWidth"].is_number();
+    let room = tabs["availableWidth"]
+        .as_f64()
+        .map_or(room, |width| width as f32 - label_w - 6.);
+    let mut widths: Vec<_> = options
+        .iter()
+        .map(|o| {
+            if !workspace {
+                return option_width(o);
+            }
+            let text = SharedString::from(o["label"].as_str().unwrap_or_default().to_owned());
+            let run = window.text_style().to_run(text.len());
+            let measured = window
+                .text_system()
+                .shape_line(text, px(theme::FONT_CAPTION), &[run], None);
+            f32::from(measured.width).ceil() + 24. + if o["state"].is_object() { 20. } else { 0. }
+        })
+        .collect();
+    let brands = options
+        .iter()
+        .filter(|o| o["brand"].is_string() || o["icon"].is_string())
+        .count();
+    let logos = widths.iter().sum::<f32>() + 20. * brands as f32 <= room;
+    if logos {
+        for (o, width) in options.iter().zip(&mut widths) {
+            if o["brand"].is_string() || o["icon"].is_string() {
+                *width += 20.
+            }
+        }
+    }
     let ranges = wrap_ranges(&widths, room);
-    let control = if ranges.len() <= 1 {
+    let control = if ranges.len() <= 1 && !workspace && brands == 0 {
         let callback = select.clone();
         let kinds = kinds.clone();
         div()
@@ -88,53 +120,99 @@ pub fn bar(
             .gap(px(theme::SPACE_XS))
             // A segmented control's own inner padding: its height is the 28 of a button when on one line.
             .p(px(2.))
-            .w_full()
+            .when(ranges.len() > 1, |tray| tray.w_full())
             .min_w_0()
             .rounded(px(8.))
             .bg(cx.theme().sidebar)
             .border_1()
             .border_color(cx.theme().border);
-        for (index, option) in options.iter().enumerate() {
-            let label = option["label"].as_str().unwrap_or_default().to_owned();
-            let active = index == selected;
-            let callback = select.clone();
-            let kind = kinds.get(index).cloned().unwrap_or_default();
-            tray = tray.child(
-                div()
-                    .id(("page-tab", index))
-                    .test_support()
-                    .role(Role::Tab)
-                    .aria_label(label.clone())
-                    .cursor_pointer()
-                    .h(px(theme::CONTROL_HEIGHT - 6.))
-                    .flex()
-                    .items_center()
-                    .px(px(theme::SPACE_SM))
-                    .rounded(px(6.))
-                    .text_size(px(theme::FONT_CAPTION))
-                    .line_height(px(theme::LINE_CAPTION))
-                    .when(active, |pill| {
-                        pill.bg(cx.theme().background)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::strong(cx))
-                    })
-                    .when(!active, |pill| {
-                        pill.border_1()
-                            .border_color(gpui_kit::transparent_black())
-                            .text_color(theme::quiet(cx))
-                            .hover(|el| el.bg(cx.theme().muted).text_color(cx.theme().foreground))
-                    })
-                    .child(label)
-                    .on_click(move |_, window, cx| {
-                        if !kind.is_empty() {
-                            callback(kind.clone(), window, cx);
-                        }
-                    }),
-            );
+        for range in &ranges {
+            let mut row = div().flex().items_center().gap(px(theme::SPACE_XS));
+            for index in range.clone() {
+                let option = &options[index];
+                let label = option["label"].as_str().unwrap_or_default().to_owned();
+                let active = index == selected;
+                let callback = select.clone();
+                let kind = kinds.get(index).cloned().unwrap_or_default();
+                let state = &option["state"];
+                let tip = state["text"]
+                    .as_str()
+                    .map_or_else(|| label.clone(), |text| format!("{label}, {text}"));
+                let keys = select.clone();
+                let destinations = kinds.clone();
+                row = row.child(
+                    div()
+                        .id(("page-tab", index))
+                        .test_support()
+                        .role(Role::Tab)
+                        .aria_label(tip.clone())
+                        .tooltip(super::tip::tip(tip, true))
+                        .tab_index(0)
+                        .gap(px(theme::SPACE_XS))
+                        .on_key_down(move |event, window, cx| {
+                            let next = match event.keystroke.key.as_str() {
+                                "right" | "down" => (index + 1) % destinations.len(),
+                                "left" | "up" => (index + destinations.len() - 1) % destinations.len(),
+                                "home" => 0,
+                                "end" => destinations.len() - 1,
+                                "enter" | "space" => index,
+                                _ => return,
+                            };
+                            keys(destinations[next].clone(), window, cx);
+                            cx.stop_propagation();
+                        })
+                        .cursor_pointer()
+                        .h(px(theme::CONTROL_HEIGHT - 6.))
+                        .flex()
+                        .items_center()
+                        .px(px(theme::SPACE_SM))
+                        .rounded(px(6.))
+                        .text_size(px(theme::FONT_CAPTION))
+                        .line_height(px(theme::LINE_CAPTION))
+                        .when(active, |pill| {
+                            pill.bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::strong(cx))
+                        })
+                        .when(!active, |pill| {
+                            pill.border_1()
+                                .border_color(gpui_kit::transparent_black())
+                                .text_color(theme::quiet(cx))
+                                .hover(|el| el.bg(cx.theme().muted).text_color(cx.theme().foreground))
+                        })
+                        .when_some(option["brand"].as_str().filter(|_| logos), |pill, brand| {
+                            pill.child(super::body::brand_logo(("tab-brand", index), brand, px(16.), cx))
+                        })
+                        .when_some(option["icon"].as_str().filter(|_| logos), |pill, icon| {
+                            pill.child(
+                                gpui_kit::component::Icon::empty()
+                                    .path(format!("icons/{icon}.svg"))
+                                    .size(px(16.)),
+                            )
+                        })
+                        .child(label)
+                        .when_some(state["health"].as_str(), |pill, health| {
+                            let (icon, color) = super::health::appearance(health, cx);
+                            pill.child(
+                                div().flex().text_color(color).child(
+                                    gpui_kit::component::Icon::empty()
+                                        .path(format!("icons/{icon}.svg"))
+                                        .size(px(16.)),
+                                ),
+                            )
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            if !kind.is_empty() {
+                                callback(kind.clone(), window, cx);
+                            }
+                        }),
+                );
+            }
+            tray = tray.child(row);
         }
-        tray.into_any_element()
+        tray.flex_col().items_start().into_any_element()
     };
     let label = div()
         .flex_shrink_0()
@@ -152,7 +230,7 @@ pub fn bar(
             .gap(px(theme::SPACE_SM))
             .min_w_0()
             .flex_shrink_0()
-            .child(label)
+            .when(label_w > 0., |line| line.child(label))
             .child(control)
     } else {
         div()
@@ -161,7 +239,7 @@ pub fn bar(
             .gap(px(theme::SPACE_XS))
             .min_w_0()
             .w_full()
-            .child(label)
+            .when(label_w > 0., |line| line.child(label))
             .child(control)
     }
 }
@@ -180,6 +258,12 @@ fn wrap_ranges(widths: &[f32], room: f32) -> Vec<std::ops::Range<usize>> {
     }
     if start < widths.len() {
         chunks.push(start..widths.len());
+    }
+    if chunks.len() == 2 && chunks[0].len() > chunks[1].len() + 1 {
+        let mid = widths.len().div_ceil(2);
+        if widths[mid..].iter().sum::<f32>() <= room {
+            return vec![0..mid, mid..widths.len()];
+        }
     }
     chunks
 }

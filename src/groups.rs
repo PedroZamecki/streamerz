@@ -93,8 +93,8 @@ pub enum Kind {
 pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 impl Kind {
-    /// Every kind, in the order the guide lists them (the guide's test goes through them).
-    #[cfg(test)]
+    /// Every kind, in the order the guide lists them (the guide's test goes through them, and the
+    /// template editor takes each by its name).
     pub const ALL: [Kind; 36] = [
         Kind::Text,
         Kind::Lines,
@@ -641,7 +641,7 @@ pub struct Template {
     pub picture: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
-    /// What has to be set up for it to work: twitch, youtube, kick, tiktok, obs, spotify.
+    /// What has to be set up for it to work: twitch, youtube, kick, tiktok, obs, spotify, pear.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
     /// What Test on the Overlays page sends its pages besides the usual made-up chat, events and
@@ -656,6 +656,18 @@ pub struct Template {
     /// longer matches was changed here, and an update keeps it. Never shared in a package.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub installed: std::collections::BTreeMap<String, String>,
+    /// Shown as its settings, with its actions out of the way (they are still there to open).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub hide_actions: bool,
+    /// The creator protects its actions. Only a verified origin can set it (see `validate`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub locked: bool,
+    /// `lucide:<name>`, `brand:<asset id>` or `file:<one of its files>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// Unknown categories are kept as supplied.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
 }
 
 /// A live control of an overlay: `{"name": "show", "label": "Show", "kind": "toggle", "default": true}`.
@@ -791,7 +803,152 @@ pub fn control_values(c: &Config, group: &str) -> Value {
     )
 }
 
-pub const REQUIRES: &[&str] = &["twitch", "youtube", "kick", "tiktok", "obs", "spotify"];
+pub const REQUIRES: &[&str] = &["twitch", "youtube", "kick", "tiktok", "obs", "spotify", "pear"];
+
+/// The categories the Templates page sorts by. Another one is kept as given and shown as Other.
+pub const CATEGORIES: &[&str] = &["chat", "music", "alerts", "overlays", "tools", "other"];
+
+/// A template's category as the Templates page files it: one of [`CATEGORIES`].
+pub fn category_of(meta: &Meta) -> &'static str {
+    let category = meta.template.category.as_str();
+    CATEGORIES.iter().copied().find(|c| *c == category).unwrap_or("other")
+}
+
+/// What is wrong with a template's icon: `lucide:<name>`, `brand:<asset id>` or `file:<a PNG or
+/// JPEG among its files>`. Never an address, a path or SVG text.
+pub fn icon_problem(meta: &Meta) -> Option<String> {
+    let icon = meta.template.icon.as_str();
+    if icon.is_empty() {
+        return None;
+    }
+    let simple = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 48
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let bad = || {
+        Some(format!(
+            "invalid template icon: {icon} (lucide:<name>, brand:<id> or file:<picture>)"
+        ))
+    };
+    match icon.split_once(':') {
+        Some(("lucide" | "brand", name)) if simple(name) => None,
+        Some(("file", name)) => {
+            let lower = name.to_ascii_lowercase();
+            let picture = [".png", ".jpg", ".jpeg"].iter().any(|x| lower.ends_with(x));
+            let Some(file) = meta.files.iter().find(|f| f.name == name) else {
+                return Some(format!("the icon {name} is not one of the files"));
+            };
+            if !valid_file_name(name) || !picture {
+                return bad();
+            }
+            // A file whose contents travel with it must really be a picture.
+            if !file.content.is_empty() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&file.content)
+                    .unwrap_or_default();
+                if crate::group_icons::encode(&bytes).is_err() {
+                    return Some(format!("the icon {name} is not a PNG or JPEG picture"));
+                }
+            }
+            None
+        }
+        _ => bad(),
+    }
+}
+
+/// Whether the creator protects the group's actions: only a pack verified by the Streamerz library
+/// is, whatever its metadata says (`locked` alone grants nothing).
+pub fn is_protected(meta: &Meta) -> bool {
+    crate::package::is_marketplace(meta)
+}
+
+/// Why a change to a group's metadata can't be saved here: only a verified pack can protect its
+/// actions, and a protected template keeps its identity.
+pub fn claim_problem(was: &Meta, new: &Meta) -> Option<String> {
+    if is_protected(was) && (new.template.id != was.template.id || new.template.locked != was.template.locked) {
+        return Some(crate::i18n::tr("templates.locked_identity").into());
+    }
+    let claims = |m: &Meta| m.template.locked || crate::package::is_marketplace(m);
+    if claims(new) && !is_protected(was) {
+        return Some(crate::i18n::tr("templates.lock_claim").into());
+    }
+    None
+}
+
+/// Whether the group an item belongs to protects it (an action, a command or a timer by its group).
+pub fn group_protected(c: &Config, group: &str) -> bool {
+    !group.is_empty() && is_protected(&meta(c, group))
+}
+
+/// What anyone may read of a protected action: that it is there, its name and whether it is on.
+pub fn public_action(a: &crate::model::Action) -> Value {
+    json!({"id": a.id, "name": a.name, "group": a.group, "enabled": a.enabled, "protected": true})
+}
+
+/// [`claim_problem`] for every group an import brings.
+pub fn import_claims(c: &Config, groups: &Obj) -> Result<(), String> {
+    for (group, new) in parse_import_meta(groups)? {
+        if let Some(problem) = claim_problem(&meta(c, &group), &new) {
+            return Err(problem);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the group is an installed template: it says which template it is.
+pub fn is_template(meta: &Meta) -> bool {
+    !meta.template.id.is_empty()
+}
+
+/// Whether the Actions page keeps the group out of the way: its template hides its actions, or its
+/// creator protects them.
+pub fn hides_actions(meta: &Meta) -> bool {
+    is_template(meta) && (meta.template.hide_actions || is_protected(meta))
+}
+
+/// Whether the template of this group is switched off (its own actions, commands and timers wait).
+pub fn template_off(c: &Config, group: &str) -> bool {
+    !c.template_off.is_empty() && c.template_off.contains(group)
+}
+
+/// Switch a template on or off. The members keep their own on and off.
+pub fn set_template_on(c: &mut Config, group: &str, on: bool) -> bool {
+    if on {
+        c.template_off.remove(group)
+    } else {
+        c.template_off.insert(group.to_owned())
+    }
+}
+
+/// Whether a command or timer is held back by its template being off: only the ones it owns (that
+/// name it as their group), never the shared ones it merely lists.
+pub fn member_off(c: &Config, item: &Obj) -> bool {
+    !c.template_off.is_empty()
+        && item
+            .get("group")
+            .and_then(Value::as_str)
+            .is_some_and(|g| c.template_off.contains(g))
+}
+
+/// What a group owns, by id: its actions, and the commands and timers that name it as their group.
+/// Commands and timers it only lists are shared with others and are not its own.
+pub fn owned(c: &Config, group: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let id = |o: &Obj| o.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let mine = |o: &&Obj| o.get("group").and_then(Value::as_str) == Some(group);
+    (
+        c.actions
+            .actions
+            .iter()
+            .filter(|a| a.group == group)
+            .map(|a| a.id.clone())
+            .collect(),
+        c.commands.iter().filter(mine).map(id).collect(),
+        c.timers.iter().filter(mine).map(id).collect(),
+    )
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1012,6 +1169,12 @@ impl Meta {
         }
         if [&t.id, &t.version, &t.author, &t.link].iter().any(|s| s.len() > 300) {
             return Err("a template's id, version, author and link are short texts".into());
+        }
+        if t.category.len() > 40 {
+            return Err("a template's category is a short word".into());
+        }
+        if let Some(problem) = icon_problem(self) {
+            return Err(problem);
         }
         if t.installed.len() > self.files.len()
             || t.installed
@@ -1557,6 +1720,9 @@ pub fn rename(c: &mut Config, old: &str, new: &str) -> bool {
             map.insert(new.into(), v);
         }
     }
+    if c.template_off.remove(old) {
+        c.template_off.insert(new.into());
+    }
     if let Some(pages) = c
         .action_groups
         .get_mut(new)
@@ -1589,6 +1755,7 @@ fn unlist(c: &mut Config, group: &str) {
     }
     c.actions.groups.retain(|g| g.as_str() != Some(group));
     c.action_group_icons.remove(group);
+    c.template_off.remove(group);
 }
 
 /// Delete a group and all that is its own: its actions, commands and timers stay, without a group;
@@ -1802,6 +1969,90 @@ pub fn import_meta(c: &mut Config, groups: &Obj) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn template_icons_categories_and_lock_claims_are_checked() {
+        let with_icon = |icon: &str| {
+            let mut m = Meta::default();
+            m.template.icon = icon.into();
+            m
+        };
+        for good in ["", "lucide:music", "brand:peardesktop", "lucide:volume-2"] {
+            assert!(with_icon(good).validate().is_ok(), "{good}");
+        }
+        for bad in [
+            "https://example.com/a.png",
+            "lucide:<svg>",
+            "brand:../x",
+            "file:../x.png",
+            "music",
+            "svg:<path/>",
+            "file:missing.png",
+        ] {
+            assert!(with_icon(bad).validate().is_err(), "{bad}");
+        }
+        // A file icon is one of the group's pictures, and really a picture.
+        let mut m = with_icon("file:icon.png");
+        m.files.push(File {
+            name: "icon.png".into(),
+            content: base64::engine::general_purpose::STANDARD.encode(b"not a picture"),
+            ..Default::default()
+        });
+        assert!(m.validate().is_err());
+        m.files[0].content = String::new();
+        assert!(m.validate().is_ok(), "a file kept on disk is checked by name");
+        m.template.icon = "file:page.html".into();
+        m.files.push(text_file("page.html", "<p>"));
+        assert!(m.validate().is_err());
+        // Categories: unknown ones are kept and filed as Other.
+        let mut m = Meta::default();
+        m.template.category = "games".into();
+        assert!(m.validate().is_ok());
+        assert_eq!(category_of(&m), "other");
+        m.template.category = "music".into();
+        assert_eq!(category_of(&m), "music");
+        // Only a verified pack protects: locked alone grants nothing, and nobody can claim it.
+        let mut claim = Meta::default();
+        claim.template.locked = true;
+        assert!(!is_protected(&claim));
+        assert!(claim_problem(&Meta::default(), &claim).is_some());
+        let mut market = Meta::default();
+        market.template.id = format!("{}abc", crate::package::MARKETPLACE_ID_PREFIX);
+        assert!(claim_problem(&Meta::default(), &market).is_some());
+        assert!(is_protected(&market));
+        let mut changed = market.clone();
+        changed.template.id = "mine".into();
+        assert!(claim_problem(&market, &changed).is_some(), "a protected identity stays");
+        assert!(claim_problem(&market, &market).is_none());
+        // Hidden actions: a template that says so, or one its creator protects.
+        let mut hidden = Meta::default();
+        hidden.template.hide_actions = true;
+        assert!(!hides_actions(&hidden), "a plain group is never hidden");
+        hidden.template.id = "x".into();
+        assert!(hides_actions(&hidden) && hides_actions(&market));
+        // The fields round-trip under camelCase and stay out when unset.
+        let json = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(json["template"]["hideActions"], true);
+        assert!(json["template"].get("locked").is_none());
+    }
+
+    #[test]
+    fn a_template_switch_follows_its_group_and_never_touches_members() {
+        let mut c = Config::default();
+        create(&mut c, "T");
+        c.commands
+            .push(json!({"id": "own", "group": "T"}).as_object().cloned().unwrap());
+        c.commands
+            .push(json!({"id": "shared", "group": ""}).as_object().cloned().unwrap());
+        set_template_on(&mut c, "T", false);
+        assert!(template_off(&c, "T"));
+        assert!(member_off(&c, &c.commands[0].clone()));
+        assert!(!member_off(&c, &c.commands[1].clone()), "shared items stay available");
+        assert!(rename(&mut c, "T", "U"));
+        assert!(template_off(&c, "U") && !template_off(&c, "T"));
+        ungroup(&mut c, "U");
+        assert!(!template_off(&c, "U"));
+    }
+
     #[test]
     fn a_wrong_value_is_named_in_one_short_line() {
         assert_eq!(shown_value(&json!([1, 2, 3])), "a list of 3");

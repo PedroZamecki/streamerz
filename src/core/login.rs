@@ -5,14 +5,15 @@ use crate::{engine::Engine, i18n::trf};
 use std::{future::Future, rc::Rc};
 
 /// Run `work`; while it runs a prompt says to finish in the browser and cancelling it stops the task
-/// (so its port is free again). `done` runs with the result; a failure becomes a notice.
+/// (so its port is free again). `done` runs with the result; a failure becomes a notice. The handle
+/// stops it from elsewhere too (a card's Cancel).
 pub fn spawn<T: 'static>(
     engine: &Rc<Engine>,
     what: &str,
     who: &str,
     work: impl Future<Output = Result<T, String>> + 'static,
     done: impl FnOnce(&Rc<Engine>, T) + 'static,
-) {
+) -> tokio::task::AbortHandle {
     let (title, text) = (
         trf("accounts.browser_login_title", &[("what", what), ("who", who)]),
         trf("accounts.browser_login_msg", &[("what", what), ("who", who)]),
@@ -36,7 +37,9 @@ pub fn spawn<T: 'static>(
         crate::host::prompts_changed();
         crate::host::changed();
     });
-    super::prompts::wait(title, text, handle.abort_handle());
+    let abort = handle.abort_handle();
+    super::prompts::wait(title, text, abort.clone());
+    abort
 }
 
 #[cfg(test)]

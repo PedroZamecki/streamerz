@@ -23,6 +23,7 @@ pub const NAV: &[Section] = &[
         "nav.section.automation",
         &[
             ("Actions", "nav.page.actions", "zap"),
+            ("Templates", "nav.page.templates", "layout-template"),
             ("Commands", "nav.page.commands", "terminal"),
             ("Timers", "nav.page.timers", "timer"),
             ("Files", "nav.page.files", "file-text"),
@@ -40,7 +41,6 @@ pub const NAV: &[Section] = &[
             ("Servers", "nav.page.servers", "server"),
             ("Stream Apps", "nav.page.stream_apps", "monitor-play"),
             ("Integrations", "nav.page.integrations", "plug"),
-            ("Donations", "nav.page.donations", "heart"),
         ],
     ),
     (
@@ -55,6 +55,7 @@ pub const NAV: &[Section] = &[
         "App",
         "nav.section.app",
         &[
+            ("Quick Configure", "nav.page.quick_configure", "sliders-horizontal"),
             ("Settings", "nav.page.settings", "settings"),
             ("MCP", "nav.page.mcp", "bot"),
             ("Log", "nav.page.log", "scroll-text"),
@@ -94,6 +95,9 @@ pub fn domain(page: &str) -> String {
 
 /// The sidebar page a domain belongs to, if it is one (a dialog's or a popup's domain isn't).
 pub fn page_of(domain: &str) -> Option<&'static str> {
+    if domain == "donations" {
+        return Some("Integrations");
+    }
     NAV.iter()
         .flat_map(|(_, _, pages)| pages.iter())
         .map(|(id, _, _)| *id)
@@ -132,6 +136,10 @@ mod tests {
         assert_eq!(page_of("stream_apps"), Some("Stream Apps"));
         assert_eq!(page_of("user_card"), None);
         assert_eq!(page_of(""), None);
+        assert_eq!(page_of("donations"), Some("Integrations"));
+        assert_eq!(page_of("quick_configure"), Some("Quick Configure"));
+        assert_eq!(NAV[4].2[0].0, "Quick Configure", "first under App");
+        assert!(!pages.contains(&"Donations"));
     }
 
     #[test]
@@ -156,5 +164,6 @@ mod tests {
         assert_eq!(sections, ["Live", "App"]);
         assert!(shows(Workspace::Moderation, "Chat") && !shows(Workspace::Moderation, "Actions"));
         assert!(shows(Workspace::Automation, "Actions"));
+        assert!(!shows(Workspace::Moderation, "Quick Configure"));
     }
 }

@@ -488,7 +488,8 @@ impl Frontend {
             "appearance": crate::host::appearance(&engine.config()),
             // The window reads the texts from the same program file: only the language goes.
             "locale": crate::i18n::active(),
-            "window": &engine.config().window,
+            "window": super::setup::first_window(&engine.config()),
+            "setupCompleted": engine.config().setup_completed,
             "logDir": crate::crash::folder(),
             "version": crate::brand::VERSION,
             "debugLog": crate::debug_log(),
@@ -574,7 +575,7 @@ impl Frontend {
         drop(self.input);
         let result = finish_session(&mut self.child, pid, &mut self.output, result, &mut crash_info).await;
         // The overlay preview is drawn only by the window: it goes with it.
-        crate::overlay_preview::stop();
+        super::overlays::stop_preview();
         let (success, stopped, summary) = result?;
         if stopped && crash_info.is_none() {
             crate::say(format!("The window was closed from outside Streamerz ({summary})"));

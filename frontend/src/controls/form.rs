@@ -777,6 +777,12 @@ impl Form {
 
     /// Whether a field is drawn: not hidden by the core, and the field it depends on (`showIf`) has
     /// the value that calls for it.
+    fn choice_text(&self, key: &str, values: &str, cx: &App) -> Option<&str> {
+        let by = &self.model[key];
+        let selected = self.value(by["field"].as_u64()? as usize, cx)?;
+        by[values][selected.as_u64()? as usize].as_str()
+    }
+
     fn shown(&self, index: usize, cx: &App) -> bool {
         let field = &self.model["fields"][index];
         if field["hidden"] == true {
@@ -821,6 +827,9 @@ impl Form {
     fn press(&mut self, index: usize, press: &Value, cx: &mut Context<Self>) {
         if self.pending {
             return;
+        }
+        if let Some(text) = press["copy"].as_str() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         }
         let mut request = press["request"].clone();
         if press["withValue"] == true {
@@ -1044,6 +1053,10 @@ impl Render for Form {
             .when(self.json_editor.is_some(), |body| body.flex_1());
         let note_width = (f32::from(window.viewport_size().width).min(560.) - 80.).max(100.);
         let mut wanted = 0.;
+        if let Some(hint) = self.choice_text("hintBy", "texts", cx) {
+            body = body.child(super::notice::info(hint, cx));
+            wanted += wrapped(hint, LINE_CAPTION, note_width) + SPACE_SM;
+        }
         if let Some(hint) = self.model["hint"].as_str().filter(|hint| !hint.is_empty()) {
             body = body.child(
                 div()
@@ -1972,7 +1985,8 @@ impl Form {
                 if self.json_editor.is_some() {
                     Some(tr("btn.save"))
                 } else {
-                    self.model["okLabel"].as_str()
+                    self.choice_text("okLabelBy", "labels", cx)
+                        .or_else(|| self.model["okLabel"].as_str())
                 }
                 .map_or_else(|| tr("dialogs.ok").to_owned(), str::to_owned),
             )

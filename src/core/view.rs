@@ -60,6 +60,7 @@ pub fn supports(domain: &str) -> bool {
         "commands" | "timers" | "files" | "stream_apps" | "servers" | "log"
     ) || super::accounts::supports(domain)
         || super::actions::supports(domain)
+        || super::templates::supports(domain)
         || super::chat::supports(domain)
         || super::pages::supports(domain)
         || super::overlays::supports(domain)
@@ -69,6 +70,7 @@ pub fn supports(domain: &str) -> bool {
         || super::sections::supports(domain)
         || super::rewards::supports(domain)
         || super::sounds::supports(domain)
+        || super::setup::supports(domain)
 }
 
 /// The crash report's trail: the page the frontend opened last, noted when it changes. Whether the
@@ -151,6 +153,9 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     if domain == "chat" {
         return super::chat::read(engine, request);
     }
+    if super::setup::supports(domain) {
+        return Ok(super::setup::read(engine, &request["view"]));
+    }
     // An overlay's own page: opened from the Overlays list, or asked by its group (`overlay:<group>`).
     let opened = request["view"]["overlay"].as_str().filter(|id| !id.is_empty());
     if let (super::overlays::DOMAIN, Some(id)) = (domain, opened) {
@@ -168,6 +173,9 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     }
     if super::actions::supports(domain) {
         return super::actions::read(engine, request);
+    }
+    if super::templates::supports(domain) {
+        return super::templates::read(engine, &request["view"]);
     }
     if domain == "group_members" {
         return super::pages::group_members(engine, request["itemId"].as_str().unwrap_or_default());
@@ -188,9 +196,20 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
             super::moderation::read(engine)
         };
     }
+    if domain == "accounts" && request["view"]["tab"].is_string() {
+        // One platform's workspace under the five tabs; without a tab, the page reads as it used to.
+        return Ok(super::accounts::read_view(
+            engine,
+            &request["view"],
+            request["peek"] == true,
+        ));
+    }
     if super::accounts::supports(domain) {
         // A peek (an assistant's read) starts no profile lookup and writes no file.
         return super::accounts::read_with(engine, domain, request["peek"] == true);
+    }
+    if domain == "integrations" && super::integrations::wants_view(&request["view"]) {
+        return Ok(super::integrations::read_view(engine, &request["view"]));
     }
     if super::stream::supports(domain) {
         return super::stream::read(engine, request["ahead"] != true);
@@ -199,6 +218,12 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
 }
 
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
+    if super::templates::supports(domain) {
+        return super::templates::read(engine, &Value::Null);
+    }
+    if super::setup::supports(domain) {
+        return Ok(super::setup::read(engine, &Value::Null));
+    }
     if super::moderation::supports(domain) {
         return super::moderation::read(engine);
     }
@@ -300,6 +325,7 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
                 column("lines", "lists.timers.lines", 120),
                 column("counter", "lists.timers.runs", 100),
                 column("actions", "automation.timer_actions", 220),
+                column("group", "lists.timers.group", 120),
             ];
             let rows = config.timers.iter().map(|item| {
                 let random = flag(item, "randomInterval");
@@ -309,7 +335,7 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
                 let linked = crate::core::timers::linked(&config, text(item, "id"));
                 let actions = config.actions.actions.iter().filter(|a| linked.contains(&a.id))
                     .map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-                json!({"id": text(item, "id"), "name": text(item, "name"), "enabled": flag(item, "enabled"), "cells": [flag(item, "enabled"), text(item, "name"), note(if random { "shuffle" } else { "timer" }, every), note(if flag(item, "repeat") { "repeat" } else { "play" }, tr(if flag(item, "repeat") { "lists.timers.repeats" } else { "lists.timers.once" })), note("message-square", if lines > 0 { trf("lists.timers.lines_count", &[("count", &lines.to_string())]) } else { String::new() }), note("hash", trf("lists.timers.ran_count", &[("count", &signed(item, "counter").to_string())])), actions]})
+                json!({"id": text(item, "id"), "name": text(item, "name"), "enabled": flag(item, "enabled"), "cells": [flag(item, "enabled"), text(item, "name"), note(if random { "shuffle" } else { "timer" }, every), note(if flag(item, "repeat") { "repeat" } else { "play" }, tr(if flag(item, "repeat") { "lists.timers.repeats" } else { "lists.timers.once" })), note("message-square", if lines > 0 { trf("lists.timers.lines_count", &[("count", &lines.to_string())]) } else { String::new() }), note("hash", trf("lists.timers.ran_count", &[("count", &signed(item, "counter").to_string())])), actions, note("folder", text(item, "group"))]})
             }).collect::<Vec<_>>();
             ("lists.timers.empty", "lists.timers.what", "", columns, rows)
         }
@@ -493,6 +519,19 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
     if matches!(kind, "command" | "timer") {
         model["addTop"] = true.into();
         model["strip"] = true.into();
+        // Grouped by category: one band a group, its switch for all of them.
+        let (items, what, id) = if kind == "command" {
+            (&config.commands, "commands", "commands.command")
+        } else {
+            (&config.timers, "timers", "timers.timer")
+        };
+        let groups = match model["rows"].as_array_mut() {
+            Some(rows) => super::table::categories(&config, rows, what, items),
+            None => None,
+        };
+        model["columns"][0]["role"] = "switch".into();
+        drop(config);
+        super::table::decorate(engine, &mut model, id, groups);
     }
     if !icon.is_empty() {
         model["icon"] = icon.into();

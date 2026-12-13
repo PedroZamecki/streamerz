@@ -1,15 +1,17 @@
 //! Virtualized rows with shared action definitions for buttons and context menus.
 
 use crate::i18n::tr;
+use crate::i18n::trf;
 use gpui_kit::component::{
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    button::{Button, ButtonVariants},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     switch::Switch,
     table::{Column, ColumnSort, TableDelegate, TableState},
     ActiveTheme, Disableable, Icon, Sizable,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -280,7 +282,89 @@ fn row_menu(model: &Value, handler: &Handler, row: usize, mut menu: PopupMenu) -
 
 /// Called with a column key and whether it should sort descending, when a header asks for it.
 pub type Sorter = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Entry {
+    Group(usize, usize),
+    Item(usize),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct TableActions {
+    pub route: String,
+    pub table: String,
+    pub filtered: bool,
+    pub collapsed: Vec<String>,
+    pub groups: Vec<String>,
+}
+impl TableActions {
+    pub fn send(&self, mut request: Value) {
+        let operation = if request["action"] == "add" { "form" } else { "table" };
+        request["request"] = "StreamerzTable".into();
+        request["tableId"] = self.table.clone().into();
+        request["id"] = format!("{}:{operation}", self.route).into();
+        crate::send(request);
+    }
+    pub fn fold_all(&self, open: bool) {
+        if !self.filtered {
+            self.send(
+                json!({"op":"layout","mode":"grouped","collapsed":if open { &[][..] } else { &self.groups[..] }}),
+            );
+        }
+    }
+    fn fold(&self, id: &str) {
+        if self.filtered {
+            return;
+        }
+        let mut ids = self.collapsed.clone();
+        if let Some(i) = ids.iter().position(|s| s == id) {
+            ids.remove(i);
+        } else {
+            ids.push(id.into());
+        }
+        self.send(json!({"op":"layout","collapsed":ids}));
+    }
+    fn group(&self, id: &str, action: &str) {
+        if !self.filtered || action == "add" {
+            self.send(json!({"op":"group","groupId":id,"action":action}));
+        }
+    }
+    fn menu(&self, group: &Value, mut menu: PopupMenu) -> PopupMenu {
+        let id = group["id"].as_str().unwrap_or_default().to_owned();
+        let closed = self.collapsed.contains(&id);
+        for (key, all) in [
+            (if closed { "lists.expand" } else { "lists.collapse" }, None),
+            ("lists.expand_all", Some(true)),
+            ("lists.collapse_all", Some(false)),
+        ] {
+            let (ops, id) = (self.clone(), id.clone());
+            menu = menu.item(
+                PopupMenuItem::new(tr(key))
+                    .disabled(self.filtered)
+                    .on_click(move |_, _, _| match all {
+                        Some(open) => ops.fold_all(open),
+                        None => ops.fold(&id),
+                    }),
+            );
+        }
+        for button in group["buttons"].as_array().into_iter().flatten() {
+            let (ops, id) = (self.clone(), id.clone());
+            let action = button["id"].as_str().unwrap_or_default().to_owned();
+            menu = menu.item(
+                PopupMenuItem::new(button["label"].as_str().unwrap_or_default().to_owned())
+                    .icon(Icon::empty().path(format!("icons/{}.svg", button["icon"].as_str().unwrap_or("folder"))))
+                    .disabled(button["enabled"] == false || self.filtered && action != "add")
+                    .on_click(move |_, _, _| ops.group(&id, &action)),
+            );
+        }
+        menu
+    }
+}
 pub struct Rows {
+    projection: Option<Vec<Entry>>,
+    pub(super) ops: Rc<TableActions>,
+    order: Vec<usize>,
+    pinned: bool,
+    movable: bool,
     pub model: Value,
     pub action: Handler,
     pub sort: Sorter,
@@ -296,6 +380,11 @@ pub struct Rows {
 impl Rows {
     pub fn new(model: Value, action: Handler, sort: Sorter) -> Self {
         let mut rows = Self {
+            ops: Rc::default(),
+            projection: None,
+            order: Vec::new(),
+            pinned: false,
+            movable: false,
             model,
             action,
             sort,
@@ -309,16 +398,165 @@ impl Rows {
         rows
     }
 
+    pub(super) fn project(&mut self, route: &str, filtered: bool) {
+        let groups = self.model["grouping"]["groups"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let ids = |list: &Value| {
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        self.ops = Rc::new(TableActions {
+            route: route.into(),
+            table: self.model["tableId"].as_str().unwrap_or_default().into(),
+            filtered,
+            collapsed: ids(&self.model["layout"]["collapsed"]),
+            groups: groups
+                .iter()
+                .filter_map(|g| g["id"].as_str())
+                .map(str::to_owned)
+                .collect(),
+        });
+        self.projection = None;
+        if self.model["layout"]["mode"] != "grouped" || groups.is_empty() {
+            return;
+        }
+        let lookup: std::collections::HashMap<_, _> = self
+            .ops
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        if lookup.len() != groups.len() {
+            return;
+        }
+        let mut buckets = vec![Vec::new(); groups.len()];
+        for (i, row) in self.model["rows"].as_array().into_iter().flatten().enumerate() {
+            let Some(&group) = row["groupId"].as_str().and_then(|id| lookup.get(id)) else {
+                return;
+            };
+            buckets[group].push(i);
+        }
+        let mut entries = Vec::new();
+        for (i, items) in buckets.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            entries.push(Entry::Group(i, items.len()));
+            if filtered || !self.ops.collapsed.contains(&self.ops.groups[i]) {
+                entries.extend(items.into_iter().map(Entry::Item));
+            }
+        }
+        self.projection = Some(entries);
+    }
+    fn entry(&self, row: usize) -> Option<Entry> {
+        match &self.projection {
+            Some(entries) => entries.get(row).copied(),
+            None => self.model["rows"].get(row).map(|_| Entry::Item(row)),
+        }
+    }
+    pub fn item(&self, row: usize) -> Option<usize> {
+        match self.entry(row)? {
+            Entry::Item(i) => Some(i),
+            _ => None,
+        }
+    }
+    pub fn position(&self, item: usize) -> Option<usize> {
+        match &self.projection {
+            None => Some(item),
+            Some(entries) => entries.iter().position(|e| *e == Entry::Item(item)),
+        }
+    }
+    pub fn count(&self) -> usize {
+        self.projection
+            .as_ref()
+            .map_or_else(|| self.model["rows"].as_array().map_or(0, Vec::len), Vec::len)
+    }
+    fn suppressed(&self, column: &Value) -> bool {
+        self.projection.is_some() && column["key"] == self.model["grouping"]["column"]
+    }
+    fn moved(&self, from: usize, to: usize) -> Option<Vec<usize>> {
+        if !self.movable || from == to || from.max(to) >= self.visible.len() || self.pinned && from.min(to) == 0 {
+            return None;
+        }
+        let mut visible = self.visible.clone();
+        let source = visible.remove(from);
+        visible.insert(to, source);
+        let mut order = self.order.clone();
+        for (slot, source) in order.iter_mut().filter(|slot| self.visible.contains(slot)).zip(visible) {
+            *slot = source;
+        }
+        Some(order)
+    }
+    fn reorder(&mut self, from: usize, to: usize) {
+        if let Some(order) = self.moved(from, to) {
+            self.order = order;
+            let source = self.visible.remove(from);
+            self.visible.insert(to, source);
+            let width = self.fitted.remove(from);
+            self.fitted.insert(to, width);
+        }
+    }
+    fn keys(&self, order: &[usize]) -> Vec<Value> {
+        order.iter().map(|&i| self.model["columns"][i]["key"].clone()).collect()
+    }
+    pub fn persist_order(&self) {
+        self.ops.send(json!({"op":"layout","order":self.keys(&self.order)}));
+    }
+    fn menu(&self, row: usize, menu: PopupMenu) -> PopupMenu {
+        match self.entry(row) {
+            Some(Entry::Group(i, _)) => self.ops.menu(&self.model["grouping"]["groups"][i], menu),
+            Some(Entry::Item(i)) => row_menu(&self.model, &self.action, i, menu),
+            None => menu,
+        }
+    }
     /// Recompute only when the model or measured width changes, never per visible cell.
     pub fn layout(&mut self) {
         let columns = self.model["columns"].as_array().map_or(&[][..], Vec::as_slice);
         let rows = self.model["rows"].as_array().map_or(&[][..], Vec::as_slice);
+        self.pinned = columns
+            .first()
+            .is_some_and(|c| c["role"] == "switch" || rows.iter().take(64).any(|r| r["cells"][0].is_boolean()));
+        let mut keys = std::collections::HashSet::new();
+        self.movable = self.model["tableId"].is_string()
+            && columns
+                .iter()
+                .all(|c| c["key"].as_str().is_some_and(|k| !k.is_empty() && keys.insert(k)));
+        self.order.clear();
+        if self.pinned {
+            self.order.push(0);
+        }
+        for key in self.model["layout"]["order"].as_array().into_iter().flatten() {
+            if let Some(i) = columns.iter().position(|c| c["key"] == *key) {
+                if !self.order.contains(&i) {
+                    self.order.push(i);
+                }
+            }
+        }
+        for i in 0..columns.len() {
+            if !self.order.contains(&i) {
+                self.order.push(i);
+            }
+        }
         let mut widths = Vec::with_capacity(columns.len());
         let mut naturals = Vec::with_capacity(columns.len());
         let mut mins = Vec::with_capacity(columns.len());
         let mut priorities = Vec::with_capacity(columns.len());
         let mut hidden = Vec::with_capacity(columns.len());
         for (index, column) in columns.iter().enumerate() {
+            if index == 0 && self.pinned {
+                widths.push(52.);
+                naturals.push(52.);
+                mins.push(52.);
+                priorities.push(0);
+                hidden.push(false);
+                continue;
+            }
             let sample = rows.iter().take(64).map(|row| &row["cells"][index]);
             let mut longest = 0;
             let mut logos = 0;
@@ -373,9 +611,10 @@ impl Rows {
             naturals.push(natural);
             mins.push(min);
             priorities.push(priority);
-            hidden.push(column["hidden"] == true);
+            hidden.push(column["hidden"] == true || self.suppressed(column));
         }
-        self.visible = visible_columns(&mins, &priorities, &hidden, self.fit);
+        let shown = visible_columns(&mins, &priorities, &hidden, self.fit);
+        self.visible = self.order.iter().copied().filter(|i| shown.contains(i)).collect();
         self.fitted = self.visible.iter().map(|&index| widths[index]).collect();
         let visible_mins: Vec<_> = self.visible.iter().map(|&index| mins[index]).collect();
         let visible_naturals: Vec<_> = self.visible.iter().map(|&index| naturals[index]).collect();
@@ -421,7 +660,11 @@ impl Rows {
                     .map(|(pos, _)| pos)
                     .collect();
                 if flex.is_empty() {
-                    if let Some(width) = self.fitted.last_mut() {
+                    if let Some(width) = self
+                        .fitted
+                        .last_mut()
+                        .filter(|_| !self.pinned || self.visible.len() > 1)
+                    {
                         *width += spare;
                     }
                 } else {
@@ -441,7 +684,8 @@ impl Rows {
     pub fn hidden_columns(&self) -> impl Iterator<Item = usize> + '_ {
         let columns = self.model["columns"].as_array();
         (0..columns.map_or(0, Vec::len)).filter(move |index| {
-            columns.is_some_and(|cols| cols[*index]["hidden"] != true) && !self.visible.contains(index)
+            columns.is_some_and(|cols| cols[*index]["hidden"] != true && !self.suppressed(&cols[*index]))
+                && !self.visible.contains(index)
         })
     }
 
@@ -449,7 +693,7 @@ impl Rows {
         self.visible.get(index).copied().unwrap_or(index)
     }
     pub fn id(&self, row: usize) -> Option<&str> {
-        self.model["rows"][row]["id"].as_str()
+        self.model["rows"][self.item(row)?]["id"].as_str()
     }
 
     /// Opens the selected row's menu from the keyboard, under that row, with the same items as its
@@ -460,15 +704,9 @@ impl Rows {
         };
         table.update(cx, |table, cx| {
             table.scroll_to_row(row, cx);
-            let Self {
-                model,
-                action,
-                key_menu,
-                key_row,
-                ..
-            } = table.delegate_mut();
-            *key_row = Some(row);
-            key_menu.open(|menu, _, _| row_menu(model, action, row, menu), window, cx);
+            let rows = table.delegate_mut();
+            rows.key_row = Some(row);
+            rows.key_menu.open(|menu, _, _| rows.menu(row, menu), window, cx);
             cx.notify();
         });
         true
@@ -479,7 +717,10 @@ impl TableDelegate for Rows {
         self.visible.len()
     }
     fn rows_count(&self, _: &App) -> usize {
-        self.model["rows"].as_array().map_or(0, Vec::len)
+        self.count()
+    }
+    fn move_column(&mut self, from: usize, to: usize, _: &mut Window, _: &mut Context<TableState<Self>>) {
+        self.reorder(from, to);
     }
     fn column(&self, index: usize, _: &App) -> Column {
         let column = &self.model["columns"][self.source_column(index)];
@@ -493,6 +734,11 @@ impl TableDelegate for Rows {
                 bottom: px(0.),
                 left: px(crate::theme::SPACE_MD),
             });
+        built = if self.pinned && index == 0 {
+            built.fixed_left().movable(false)
+        } else {
+            built.movable(self.movable)
+        };
         // A sortable column shows the model's current sort; the core sorts, so it covers every row.
         if column["sortable"] == true {
             built = if self.model["sort"]["column"] != key {
@@ -528,6 +774,18 @@ impl TableDelegate for Rows {
         };
         let sort = self.sort.clone();
         let click_key = key.clone();
+        let power = self.pinned && index == 0;
+        let label = if power {
+            SharedString::from(tr("lists.columns.enabled"))
+        } else {
+            self.column(index, cx).name.clone()
+        };
+        let ops = self.ops.clone();
+        let moves = [
+            ("lists.columns.left", index.saturating_sub(1)),
+            ("lists.columns.right", index + 1),
+        ]
+        .map(|(key, to)| (key, self.moved(index, to).map(|order| self.keys(&order))));
         div()
             .id(("th", index))
             .size_full()
@@ -535,7 +793,7 @@ impl TableDelegate for Rows {
             .items_center()
             .gap_1()
             .text_size(px(crate::theme::FONT_CAPTION))
-            .font_weight(if sorted { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
+            .font_weight(FontWeight::BOLD)
             .when(sorted, |th| th.text_color(crate::theme::strong(cx)))
             .when(column["sortable"] == true, |th| {
                 th.cursor_pointer()
@@ -544,8 +802,13 @@ impl TableDelegate for Rows {
             // A label longer than its column ends in an ellipsis (it was cut mid-word), whole on hover.
             .min_w_0()
             .overflow_hidden()
-            .tooltip(super::tip::tip(self.column(index, cx).name.clone(), on_page))
-            .child(div().min_w_0().truncate().child(self.column(index, cx).name.clone()))
+            .aria_label(label.clone())
+            .tooltip(super::tip::tip(label.clone(), on_page))
+            .when(power, |th| {
+                th.justify_center()
+                    .child(Icon::empty().path("icons/power.svg").size_4())
+            })
+            .when(!power, |th| th.child(div().min_w_0().truncate().child(label)))
             .when(sorted, |th| {
                 th.child(
                     gpui_kit::component::Icon::empty()
@@ -555,6 +818,24 @@ impl TableDelegate for Rows {
                             "icons/arrow-up.svg"
                         })
                         .size_3(),
+                )
+            })
+            .context_menu(move |mut menu, _, _| {
+                if ops.table.is_empty() {
+                    return menu;
+                }
+                for (key, order) in moves.clone() {
+                    let ops = ops.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr(key))
+                            .disabled(order.is_none())
+                            .on_click(move |_, _, _| ops.send(json!({"op":"layout","order":order}))),
+                    );
+                }
+                let ops = ops.clone();
+                menu.item(
+                    PopupMenuItem::new(tr("lists.columns.reset"))
+                        .on_click(move |_, _, _| ops.send(json!({"op":"resetColumns"}))),
                 )
             })
     }
@@ -580,8 +861,23 @@ impl TableDelegate for Rows {
         let column = self.source_column(column);
         // Every cell is centred in its row.
         let content = (|| -> AnyElement {
+            let Some(row) = self.item(row) else {
+                return div().into_any_element();
+            };
             let record = &self.model["rows"][row];
             let value = &record["cells"][column];
+            if let Some(index) = value["button"].as_u64() {
+                let action = Action::Custom(index as usize);
+                let handler = self.action.clone();
+                return gpui_kit::component::button::Button::new(("cell-action", row))
+                    .small()
+                    .label(action.row_label(&self.model, Some(row)))
+                    .icon(action.row_icon(&self.model, Some(row)))
+                    .tooltip(value["tip"].as_str().unwrap_or_default().to_owned())
+                    .disabled(!action.enabled(&self.model, Some(row)))
+                    .on_click(move |_, window, cx| handler(action, row, window, cx))
+                    .into_any_element();
+            }
             if let Some(checked) = value.as_bool() {
                 let action = self.action.clone();
                 return Switch::new(("row-switch", row))
@@ -653,14 +949,179 @@ impl TableDelegate for Rows {
         div().size_full().flex().items_center().child(content)
     }
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
-        let cell = &self.model["rows"][row]["cells"][self.source_column(column)];
+        let cell = &self.model["rows"][self.item(row)?]["cells"][self.source_column(column)];
         cell.as_str()
             .or_else(|| cell["text"].as_str())
             .map(|text| text.to_owned().into())
     }
-    fn render_tr(&mut self, row: usize, _: &mut Window, _: &mut Context<TableState<Self>>) -> Stateful<Div> {
+    fn render_tr(&mut self, row: usize, window: &mut Window, cx: &mut Context<TableState<Self>>) -> Stateful<Div> {
         let menu = (self.key_row == Some(row)).then(|| self.key_menu.element()).flatten();
-        div().id(("row", row)).children(menu)
+        let base = div().id(("row", row)).relative().children(menu);
+        let Some(Entry::Group(i, matches)) = self.entry(row) else {
+            return base;
+        };
+        let group = &self.model["grouping"]["groups"][i];
+        let ops = self.ops.clone();
+        let id = ops.groups[i].clone();
+        let closed = !ops.filtered && ops.collapsed.contains(&id);
+        let total = group["total"].as_u64().unwrap_or_default();
+        let on = group["on"].as_u64();
+        let name = group["label"].as_str().unwrap_or_default();
+        let count = if ops.filtered {
+            trf(
+                "lists.match_count",
+                &[("matches", &matches.to_string()), ("total", &total.to_string())],
+            )
+        } else if let Some(on) = on {
+            trf(
+                "lists.enabled_count",
+                &[("on", &on.to_string()), ("total", &total.to_string())],
+            )
+        } else {
+            total.to_string()
+        };
+        let state = match on {
+            None => "lists.group_state",
+            Some(0) => "lists.group_state_off",
+            Some(n) if n == total => "lists.group_state_on",
+            _ => "lists.group_state_mixed",
+        };
+        let label = trf(
+            state,
+            &[
+                ("name", name),
+                ("count", &total.to_string()),
+                ("on", &on.unwrap_or_default().to_string()),
+            ],
+        );
+        let mut band = div()
+            .id(("group", row))
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(crate::theme::row_surface(cx))
+            .border_b_1()
+            .border_color(crate::theme::row_border(cx))
+            .child(
+                div()
+                    .id(("fold", row))
+                    .aria_label(label.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(!ops.filtered, |b| {
+                        let (ops, id) = (ops.clone(), id.clone());
+                        b.cursor_pointer().on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            ops.fold(&id)
+                        })
+                    })
+                    .child(
+                        Icon::empty()
+                            .path(if closed {
+                                "icons/chevron-right.svg"
+                            } else {
+                                "icons/chevron-down.svg"
+                            })
+                            .size_3(),
+                    )
+                    // A group's own picture replaces the folder (as in the Actions tree).
+                    .child(match group["image"].as_str() {
+                        Some(file) => img(std::path::PathBuf::from(file))
+                            .size_4()
+                            .rounded_sm()
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element(),
+                        None => Icon::empty()
+                            .path(format!("icons/{}.svg", group["icon"].as_str().unwrap_or("folder")))
+                            .size_4()
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .child(name.to_owned()),
+                    )
+                    .child(super::list::pill(("group-count", row), None, Some(count), cx))
+                    .when_some(group["pill"].as_str(), |b, text| {
+                        b.child(super::list::pill(("group-pill", row), None, Some(text.to_owned()), cx))
+                    })
+                    .when_some(group["badge"]["tip"].as_str(), |b, tip| {
+                        b.child(
+                            super::list::pill(("group-link", row), Some("link"), None, cx)
+                                .tooltip(super::tip::tip(tip.to_owned(), super::tip::on_page(window, cx))),
+                        )
+                    }),
+            );
+        for spec in group["buttons"].as_array().into_iter().flatten() {
+            let action = spec["id"].as_str().unwrap_or_default();
+            let tip = spec["label"].as_str().unwrap_or_default().to_owned();
+            let (ops, id) = (ops.clone(), id.clone());
+            let disabled = spec["enabled"] == false || ops.filtered && action != "add";
+            let action = action.to_owned();
+            if action == "add" {
+                band = band.child(
+                    Button::new(("group-add", row))
+                        .ghost()
+                        .small()
+                        .icon(Icon::empty().path("icons/plus.svg"))
+                        .tooltip(tip.clone())
+                        .accessibility_label(tip)
+                        .disabled(disabled)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            ops.group(&id, "add")
+                        }),
+                );
+            } else if action == if on == Some(total) { "disableAll" } else { "enableAll" } {
+                if on == Some(total) || on == Some(0) {
+                    band = band.child(
+                        Switch::new(("group-switch", row))
+                            .small()
+                            .checked(on == Some(total))
+                            .disabled(disabled)
+                            .when(ops.filtered, |switch| switch.tooltip(tr("lists.group_filtered")))
+                            .accessibility_label(label.clone())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                ops.group(&id, &action)
+                            }),
+                    );
+                } else {
+                    band = band.child(
+                        Button::new(("group-enable", row))
+                            .small()
+                            .label(tip)
+                            .disabled(disabled)
+                            .when(ops.filtered, |button| button.tooltip(tr("lists.group_filtered")))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                ops.group(&id, &action)
+                            }),
+                    );
+                }
+            }
+        }
+        let group = group.clone();
+        base.child(
+            band.child(
+                Button::new(("group-more", row))
+                    .small()
+                    .ghost()
+                    .icon(Icon::empty().path("icons/ellipsis.svg"))
+                    .accessibility_label(tr("lists.groups_menu"))
+                    .dropdown_menu(move |menu, _, _| ops.menu(&group, menu)),
+            ),
+        )
     }
     fn context_menu(
         &mut self,
@@ -669,7 +1130,7 @@ impl TableDelegate for Rows {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        row_menu(&self.model, &self.action, row, menu)
+        self.menu(row, menu)
     }
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let handler = self.action.clone();
@@ -779,6 +1240,40 @@ mod tests {
     use super::{fit_widths, Action};
     use serde_json::json;
 
+    #[test]
+    fn column_moves_keep_hidden_slots_and_pinned_switch() {
+        let mut rows = super::Rows::new(
+            json!({"tableId":"commands.command","columns":[{"key":"enabled","role":"switch"},{"key":"a"},{"key":"b","hidden":true},{"key":"c"},{"key":"d"}],"rows":[{"cells":[true,"a","b","c","d"]}]}),
+            std::rc::Rc::new(|_, _, _, _| {}),
+            std::rc::Rc::new(|_, _, _, _| {}),
+        );
+        rows.reorder(1, 3);
+        assert_eq!(rows.visible, [0, 3, 4, 1]);
+        assert_eq!(rows.order, [0, 3, 2, 4, 1]);
+        assert_eq!(rows.fitted[0], 52.);
+        rows.reorder(0, 3);
+        rows.reorder(2, 0);
+        assert_eq!(rows.order, [0, 3, 2, 4, 1]);
+        rows.reorder(3, 1);
+        assert_eq!(rows.order, [0, 1, 2, 3, 4]);
+    }
+    #[test]
+    fn filtered_groups_temporarily_expand_and_keep_item_identity() {
+        let mut rows = super::Rows::new(
+            json!({"layout":{"mode":"grouped","collapsed":["a"]},"grouping":{"groups":[{"id":"a"},{"id":"b"}]},"rows":[{"id":"b1","groupId":"b"},{"id":"a1","groupId":"a"}]}),
+            std::rc::Rc::new(|_, _, _, _| {}),
+            std::rc::Rc::new(|_, _, _, _| {}),
+        );
+        rows.project("", false);
+        assert_eq!(rows.count(), 3);
+        assert_eq!(rows.id(0), None);
+        assert_eq!(rows.id(2), Some("b1"));
+        rows.project("", true);
+        assert_eq!(rows.id(1), Some("a1"));
+        assert_eq!(rows.position(0), Some(3));
+        rows.project("", false);
+        assert_eq!(rows.position(1), None);
+    }
     fn ids(model: &serde_json::Value) -> Vec<String> {
         Action::actions(model)
             .into_iter()

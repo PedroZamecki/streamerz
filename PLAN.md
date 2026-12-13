@@ -1,5 +1,34 @@
 # Streamerz plan
 
+## Version 1.14.0
+
+- [x] Accounts and Integrations redesigned: one page per platform with its state, logins and settings;
+  donations joined Integrations. Streamlabs and StreamElements sign in through the Streamerz apps (the
+  secret stays in the Streamerz API) or through the user's own app, always configurable locally.
+- [x] The Streamerz Streamlabs app is built in. StreamElements waits for its OAuth app.
+- [x] Twitch can use the user's own Twitch app (Advanced, client ID only); changing it signs both accounts
+  out. Kick's help says its own app is optional (the Streamerz app works without one).
+- [x] Quick Configure: a guided first start and an AI route through the MCP server, with setup overview,
+  doctor and quick tools in MCP.
+- [x] Templates page: library and installed templates with version, icon, settings and hidden actions.
+- [x] Pear Desktop through its API Server plugin: player sub-actions, triggers, a song request template,
+  every step tested against a fake Pear Desktop.
+- [x] Overlay editor shows a static scene with no test button; tables reorder columns; groups are
+  collapsible everywhere and drawn alike in tables and the Actions tree.
+- [x] TikTok chat smileys like [laughcry] show as TikTok's own pictures.
+- [x] Chat and Stream redesign: centered empty states, live channels first, disconnected accounts in one
+  section, and every unavailable action says why.
+- [ ] Go live everywhere / End everywhere and the reusable YouTube Live setup ("Prepare next live"):
+  designed in `docs/STREAM-PAGE.md`, moved to the next version. YouTube's game and vertical live stay a
+  manual step in Studio (no public API; no browser extension for this).
+- [ ] Spotify keeps "your own Spotify app": Spotify's development mode allows 5 users per app and needs
+  the owner's Premium, so a built-in client ID can't serve everyone. A guided setup is next.
+- [ ] Live tests: Pear Desktop (needs Allow in Pear Desktop), Streamlabs sign-in (needs the Streamerz API
+  deployed with the app's secret and the app verified by Streamlabs).
+- [x] Run the full release checks and measure hidden memory and idle CPU with isolated settings: 13.0 MB
+  RSS hidden (v1.13.0: 12.5 MB), 0 CPU ticks in 30 s, with setup done (a new profile opens Quick Configure
+  on each start until it is finished or skipped).
+
 ## Version 1.13.0
 
 - [x] Create or schedule a YouTube broadcast from Stream, link an existing encoder key and explicitly
@@ -1332,6 +1361,10 @@ Message, Timeout, Ban and Unban are Core / Moderation's (99700 to 99706); Remove
 The design, with the costs, codes and open questions, is in [docs/STUDIO_PLAN.md](docs/STUDIO_PLAN.md).
 Nothing loads until it is used: no thread, device, browser or download for someone who never uses it.
 
+- [ ] Check the editor at both widths. Start with Transparent and Fit, keep Test and its destination
+  beside the preview, and confirm live editing. Check OBS snapshot and page reload separately.
+- [ ] Verify group menus, saved folds, column dragging and hidden columns on Commands, Timers,
+  Rewards and Overlays, and saved folds in Actions.
 - [x] 1. The overlay page: the Overlays list opens an overlay's own page (Back to the list), with the
   preview beside the tabs (Settings, Test, Media, Live, Alerts, Code) wide and above them narrow; a core
   view (`overlay:<group>`) for MCP.
@@ -1339,9 +1372,9 @@ Nothing loads until it is used: no thread, device, browser or download for someo
   the preview is on screen, clicks and keys passed on, backgrounds (see-through, dark, light, a picture,
   the OBS scene once), Open preview in browser; closed when hidden. Done: `src/overlay_preview.rs` (the
   browser's first tab, at most 30 pictures a second, each acknowledged; JPEG, PNG when see-through),
-  `StreamerzPreview`, clicks and the wheel, Fit and 100%, see-through, dark, light and Your scene (one
+  `StreamerzPreview`, clicks and the wheel, Fit and 100%, see-through, dark, light and OBS snapshot (one
   OBS picture when asked), closed on Back, another overlay and the window's close. A picture of the
-  user's choice behind it is left out (Your scene covers the need); the preview's sound is untested.
+  user's choice behind it is left out (OBS snapshot covers the need); the preview's sound is untested.
 - [x] 3. Drafts: every settings change goes to preview pages at once (reloading pages that don't use
   `onSettings`), Save sends it to OBS, Revert drops it, leaving asks; Show on OBS while I edit. Done in
   the core: `?preview=1` pages, the `Draft` feed, `streamerz.preview`, the request op `draft` and MCP

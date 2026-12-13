@@ -26,6 +26,7 @@ pub mod globals;
 mod midi_in;
 mod obs_tools;
 pub mod overlays;
+mod pear_songs;
 pub mod plugins;
 mod processes;
 mod rest;
@@ -266,6 +267,8 @@ pub struct Engine {
     prompts_enabled: std::cell::Cell<bool>,
     local_spotify: RefCell<Option<tokio::task::JoinHandle<()>>>,
     music: &'static dyn crate::ports::MusicPort,
+    /// Pear Desktop: its connection and song requests (nothing runs until Connect).
+    pub(crate) pear: crate::pear::Live,
     /// Song requests, and the lock that makes each look at them and change them in one turn.
     songs: RefCell<crate::songrequests::Requests>,
     song_turn: tokio::sync::Mutex<()>,
@@ -553,7 +556,7 @@ pub fn supported(kind: u32) -> bool {
         2 | 4 | 6 | 8 | 9 | 10..=29 | 30..=49 | 50..=52 | 120..=130 | 200..=202 | 204..=208 | 213..=215 | 251..=254 | 321..=329 | 401..=415 | 417 | 500..=513 | 550..=573 | 575..=596
             | 3 | 5 | 1001..=1007 | 1009..=1025 | 1028 | 1030..=1034 | 1038..=1040 | 4001..=4018 | 7001 | 8001 | 8002 | 9001..=9003 | 10001 | 11001 | 11002 | 11004..=11008 | 15001 | 20001..=20003
             | 35001 | 35002 | 35010..=35012 | 35020..=35022 | 35030..=35034
-            | 35040..=35044 | 35050..=35051 | 35101..=35103 | 35105..=35108 | 35113 | 43001..=43003 | 43010..=43012 | 99700..=99706 | 99900..=99904
+            | 35040..=35044 | 35050..=35051 | 35101..=35103 | 35105..=35108 | 35113 | 43001..=43003 | 43010..=43012 | 99700..=99706 | 99900..=99904 | 99910..=99932
             | 99450..=99454 | 99501..=99503 | 99513..=99523 | 99533..=99539 | 99541..=99545 | 99601..=99607 | 99654..=99666 | 99720 | 99721 | 99723 | 99724 | 99726 | 99729..=99734 | 99740..=99743 | 99750..=99769 | 99780..=99790
             | 203 | 209..=212 | 35104 | 35109..=35112 | 520..=531
             | 1000 | 1026 | 1027 | 1035..=1037 | 99800 | 99802 | 99803 | 99880 | 99881 | 99810..=99824 | 99827..=99837 | 99840..=99875
@@ -719,6 +722,7 @@ impl Engine {
         save: fn(&Config),
         music: &'static dyn crate::ports::MusicPort,
     ) -> Rc<Self> {
+        crate::twitch::use_app(&cfg.borrow());
         if cfg.borrow().rest.contains_key("templateCountdowns") {
             cfg.send_modify(|c| crate::templates::clock::resume_all(c, crate::templates::clock::now_ms()));
         }
@@ -728,6 +732,7 @@ impl Engine {
             prompts_enabled: std::cell::Cell::new(true),
             local_spotify: RefCell::new(None),
             music,
+            pear: Default::default(),
             songs: RefCell::default(),
             song_turn: tokio::sync::Mutex::new(()),
             song_watching: std::cell::Cell::new(false),
@@ -843,6 +848,7 @@ impl Engine {
             }
         }
         self.donations_sync();
+        crate::pear::auto_connect(self);
     }
 
     /// Attempt to unlock saved keyring logins and, when unlocked, merge, save and auto-connect.
@@ -1029,6 +1035,7 @@ impl Engine {
             .listening_to("Settings")
             .then(|| self.cfg.borrow().action_group_variables.clone());
         self.cfg.send_modify(f);
+        crate::twitch::use_app(&self.cfg.borrow());
         if let Some(before) = before {
             let c = self.cfg.borrow();
             for (group, values) in &c.action_group_variables {
@@ -1422,7 +1429,7 @@ impl Engine {
             c.actions
                 .actions
                 .iter()
-                .filter(|a| a.enabled)
+                .filter(|a| a.enabled && !crate::groups::template_off(&c, &a.group))
                 .flat_map(|a| {
                     a.triggers
                         .iter()
@@ -1446,11 +1453,16 @@ impl Engine {
 
     /// Whether an enabled action has an enabled trigger of `kind` (what's polled only when used).
     pub fn uses_trigger(&self, kind: u32) -> bool {
-        self.cfg.borrow().actions.actions.iter().filter(|a| a.enabled).any(|a| {
-            a.triggers
-                .iter()
-                .any(|t| t.get("type").and_then(Value::as_u64) == Some(kind as u64) && b(t, "enabled", true))
-        })
+        let c = self.cfg.borrow();
+        c.actions
+            .actions
+            .iter()
+            .filter(|a| a.enabled && !crate::groups::template_off(&c, &a.group))
+            .any(|a| {
+                a.triggers
+                    .iter()
+                    .any(|t| t.get("type").and_then(Value::as_u64) == Some(kind as u64) && b(t, "enabled", true))
+            })
     }
 
     /// Streamerz started (Streamer.bot's Started trigger).
@@ -1489,7 +1501,8 @@ impl Engine {
                 .iter()
                 .find(|a| a.id == action)
                 .or_else(|| c.actions.actions.iter().find(|a| a.name == action))?;
-            if !a.enabled {
+            // A template switched off starts nothing of its own (its actions keep their own switch).
+            if !a.enabled || crate::groups::template_off(&c, &a.group) {
                 return None;
             }
             let q = a
@@ -2145,6 +2158,10 @@ impl Engine {
                 }
                 99834..=99837 => self.song_control(ctx, o, kind).await,
                 99845 => self.spotify_fade(ctx, o).await,
+                // Pear Desktop: song requests, the player, and the request controls.
+                99910 => self.pear_op(ctx, o).await,
+                99911..=99929 => self.pear_player(ctx, o, kind).await,
+                99930..=99932 => self.pear_control(ctx, o, kind),
                 99832 => self.song_clear(ctx),
                 99833 => self.song_list(ctx),
                 99810..=99824 | 99840..=99875 => {

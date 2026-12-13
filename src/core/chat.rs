@@ -1177,7 +1177,7 @@ fn texts() -> Value {
     let mut texts = json!({
         "show": tr("chat.show"), "hint": tr("chat.hint"), "messageAll": tr("chat.message_all_btn").trim(),
         "messageAllTip": tr("chat.message_all_tooltip"), "options": tr("chat.options"), "clear": tr("btn.clear"),
-        "empty": tr("chat.no_connection"), "accounts": tr("nav.page.accounts"),
+        "empty": tr("chat.no_connection"), "emptyHelp": tr("chat.connect_help"), "accounts": tr("nav.page.accounts"),
         "sendPlaceholder": tr("chat.send_placeholder"), "send": tr("chat.send_btn_tooltip"),
         "sendTo": tr("chat.send_to"), "all": tr("chat.view_all"), "side": tr("chat.view_side_by_side"), "viewLabel": tr("chat.view_label"), "viewers": tr("chat.viewers"),
         "unavailable": tr("chat.viewers_unavailable"), "off": tr("chat.sending_disabled"),
@@ -1315,6 +1315,10 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .any(|platform| platform["present"] == true && platform["connected"] == true);
     let history_off = !config.window.chat.save_history || crate::memory_saver();
     let mut texts = texts();
+    // An empty chat offers the setup too, where the window has it.
+    if config.workspace.is_automation() {
+        texts["quickConfigure"] = tr("nav.page.quick_configure").into();
+    }
     // A connected chat with nothing to show isn't missing a login: its lines just aren't kept.
     if connected && history_off {
         texts["empty"] = tr("chat.history_disabled_title").into();

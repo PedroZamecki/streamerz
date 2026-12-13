@@ -6,9 +6,10 @@ use super::page::{foldable, label_width, title_room};
 use crate::i18n::tr;
 use crate::send;
 use crate::theme::{self, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
+use gpui_kit::base::ElementExt;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
-    menu::{ContextMenuExt, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
     switch::Switch,
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -29,7 +30,7 @@ pub enum OverlayEvent {
 }
 
 /// From this width of content on, the preview sits beside the tabs; under it, above them.
-const WIDE: f32 = 1100.;
+const WIDE: f32 = 960.;
 
 pub struct OverlayPage {
     model: Value,
@@ -39,6 +40,7 @@ pub struct OverlayPage {
     form_kind: String,
     /// Each change of the settings form goes to the preview as a draft.
     _form_edits: Option<Subscription>,
+    _other_edits: Option<Subscription>,
     /// The page's width inside the window's frame, as the window gives it: the toolbar folds to fit.
     fit_width: f32,
     /// A form asked by a toolbar button (Add to OBS, Export), shown as a dialog.
@@ -62,6 +64,16 @@ pub struct OverlayPage {
     /// Your scene: a picture of OBS's program scene behind a see-through page.
     scene: Option<Arc<RenderImage>>,
     scene_seq: u64,
+    dim: bool,
+    connection: String,
+    ready: bool,
+    reloading: bool,
+    testing: bool,
+    enable_after_save: bool,
+    description_dirty: bool,
+    settings: Option<Entity<Form>>,
+    draft_pending: usize,
+    draft_invalid: bool,
     /// The whole draft is being saved (Save of the draft bar off the Settings tab): its answer is awaited.
     saving: bool,
     /// Back once the save asked for by Leave, Save has worked; on an error the page stays.
@@ -98,8 +110,6 @@ fn text_of(value: &Value) -> String {
 
 /// The checkerboard's squares, the light ones over the dark stage.
 const CHECKER: f32 = 16.;
-const CHECKER_DARK: u32 = 0x2a2a2e;
-const CHECKER_LIGHT: u32 = 0x3a3a3f;
 
 /// The light squares of a checkerboard over `bounds`, the first one dark, to the very edges (the
 /// stage clips the last row and column).
@@ -193,11 +203,12 @@ impl OverlayPage {
             form: None,
             form_kind: String::new(),
             _form_edits: None,
+            _other_edits: None,
             fit_width: 0.,
             dialog: None,
             focus: cx.focus_handle(),
             preview_key: String::new(),
-            background: BACKGROUNDS[1].0,
+            background: "transparent",
             frame: None,
             frame_size: (0., 0.),
             frame_seq: 0,
@@ -209,6 +220,16 @@ impl OverlayPage {
             preview_scroll: ScrollHandle::new(),
             scene: None,
             scene_seq: 0,
+            dim: false,
+            connection: String::new(),
+            ready: false,
+            reloading: false,
+            testing: false,
+            enable_after_save: false,
+            description_dirty: false,
+            settings: None,
+            draft_pending: 0,
+            draft_invalid: false,
             saving: false,
             leaving: false,
         };
@@ -240,6 +261,10 @@ impl OverlayPage {
             .map_or(&Value::Null, |s| &s["form"]);
         let kind = form["kind"].as_str().unwrap_or_default().to_owned();
         // A form being typed in stays as it is; another tab or overlay brings its own.
+        if model["tab"] == "settings" && self.settings.is_some() {
+            self.form = self.settings.clone();
+            self.form_kind = kind.clone();
+        }
         if kind.is_empty() {
             self.form = None;
             self.form_kind.clear();
@@ -255,12 +280,17 @@ impl OverlayPage {
             let new = cx.new(|cx| Form::new(value, route, window, cx));
             // The settings are drafts as they are changed: the preview shows them before Save.
             let (route, id) = (self.route.clone(), model["id"].clone());
-            self._form_edits = match model["tab"].as_str() {
+            let edits = match model["tab"].as_str() {
                 Some("settings") => {
                     let mut sent = std::collections::BTreeSet::new();
-                    Some(cx.subscribe(&new, move |_, form, _: &super::form::Edited, cx| {
+                    self.settings = Some(new.clone());
+                    Some(cx.subscribe(&new, move |page, form, _: &super::form::Edited, cx| {
                         let form = form.read(cx);
-                        let changes = draft_changes(form.changes(cx), &form.model["fields"], &mut sent);
+                        let edits = form.changes(cx);
+                        page.description_dirty = edits.iter().any(|c| c["field"] == 0);
+                        page.draft_pending += 1;
+                        let changes = draft_changes(edits, &form.model["fields"], &mut sent);
+                        cx.notify();
                         send(
                             json!({"request": "StreamerzPreview", "op": "draft", "itemId": id, "changes": changes,
                         "id": format!("{route}:draft")}),
@@ -291,8 +321,23 @@ impl OverlayPage {
                 }
                 _ => None,
             };
+            if model["tab"] == "settings" {
+                self._form_edits = edits;
+            } else {
+                self._other_edits = edits;
+            }
             self.form = Some(new);
             self.form_kind = kind;
+        }
+        if self.background == "scene"
+            && (model["snapshot"]["available"] == false
+                || !self.connection.is_empty()
+                    && !model["snapshot"]["connections"]
+                        .as_array()
+                        .is_some_and(|connections| connections.iter().any(|c| c["id"] == self.connection)))
+        {
+            self.connection.clear();
+            self.clear_scene(window);
         }
         self.model = model;
         self.start_preview(false);
@@ -312,6 +357,8 @@ impl OverlayPage {
             return;
         }
         self.preview_key = key;
+        self.ready = false;
+        self.reloading = again;
         // Started again (the server was turned on since): the old reason goes until a new one comes.
         self.preview_note = tr("overlays.preview.starting").to_owned();
         let behind = if self.background == "scene" {
@@ -320,7 +367,7 @@ impl OverlayPage {
             self.background
         };
         send(
-            json!({"request": "StreamerzPreview", "op": "start", "itemId": self.id(),
+            json!({"request": "StreamerzPreview", "op": if again{"reload"}else{"start"}, "itemId": self.id(),
             "background": behind, "id": format!("{}:preview", self.route)}),
         );
     }
@@ -340,6 +387,18 @@ impl OverlayPage {
 
     fn take_frame(&mut self, value: &Value, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_pending = false;
+        self.ready = value["ready"] == true;
+        self.reloading = value["reloading"] == true;
+        self.model["snapshot"]["pending"] = value["scenePending"].clone();
+        if let Some(error) = value["sceneError"].as_str().filter(|_| self.background == "scene") {
+            if let Some(old) = self.scene.take() {
+                let _ = window.drop_image(old);
+            }
+            if self.preview_note != error {
+                window.push_notification(error.to_owned(), cx);
+            }
+            self.preview_note = error.to_owned();
+        }
         if let Some(error) = value["error"].as_str().filter(|e| !e.is_empty()) {
             self.preview_note = error.to_owned();
         }
@@ -361,7 +420,7 @@ impl OverlayPage {
             }
             self.frame_seq = value["seq"].as_u64().unwrap_or(self.frame_seq);
         }
-        if let Some(data) = value["scene"].as_str() {
+        if let Some(data) = value["scene"].as_str().filter(|_| self.background == "scene") {
             let image = Image::from_bytes(ImageFormat::Jpeg, base64(data));
             if let Ok(render) = image.to_image_data(cx.svg_renderer()) {
                 if let Some(old) = self.scene.replace(render) {
@@ -427,7 +486,27 @@ impl OverlayPage {
             }
             return false;
         }
+        if operation == "sample" {
+            self.testing = false;
+            cx.notify();
+        }
+        if operation == "draft" {
+            self.draft_pending = self.draft_pending.saturating_sub(1);
+            self.draft_invalid = crate::error::StreamerzError::from_response(&value).is_some();
+            cx.notify();
+        }
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
+            if operation == "scene" {
+                self.model["snapshot"]["pending"] = false.into();
+                cx.notify();
+            }
+            if operation == "preview" {
+                self.reloading = false;
+            }
+            let saving_settings = operation == "save" && self.saving;
+            if operation == "save" {
+                self.enable_after_save = false;
+            }
             // A save that failed: the page stays, with its draft and the error.
             if matches!(operation, "save" | "draft-save") {
                 self.saving = false;
@@ -435,7 +514,7 @@ impl OverlayPage {
                 cx.notify();
             }
             if operation == "draft" {
-                if let Some(form) = &self.form {
+                if let Some(form) = &self.settings {
                     form.update(cx, |form, cx| {
                         form.error = Some(err);
                         cx.notify();
@@ -450,6 +529,7 @@ impl OverlayPage {
                 return false;
             }
             let form = match operation {
+                "save" if saving_settings => self.settings.clone(),
                 "save" | "json" => self.form.clone(),
                 "dialog-save" | "dialog-save:json" => self.dialog.clone(),
                 _ => None,
@@ -469,9 +549,15 @@ impl OverlayPage {
                 self.take_frame(&value, window, cx);
                 false
             }
-            "preview" | "controls" => false,
+            "preview" | "controls" | "sample" | "scene" => false,
             "draft" => {
                 self.model["draft"] = value["draft"].clone();
+                if let Some(form) = &self.settings {
+                    form.update(cx, |form, cx| {
+                        form.error = None;
+                        cx.notify()
+                    });
+                }
                 // A moment typed from now (+15m) shows as the day and time it became.
                 if let (Some(form), Some(shown)) = (&self.form, value["shown"].as_object()) {
                     form.update(cx, |form, cx| {
@@ -486,12 +572,33 @@ impl OverlayPage {
                 false
             }
             "revert" => {
+                self.settings = None;
+                self.description_dirty = false;
+                self.draft_invalid = false;
                 // The form goes back to the saved values.
                 self.form = None;
                 self.form_kind.clear();
                 true
             }
-            "live" => true,
+            "live" => {
+                self.model["live"] = value["live"].clone();
+                cx.notify();
+                true
+            }
+            "save" if self.saving => {
+                self.settings = None;
+                self.description_dirty = false;
+                self.draft_invalid = false;
+                self.saving = false;
+                if self.model["tab"] == "settings" {
+                    self.form = None;
+                    self.form_kind.clear();
+                }
+                if std::mem::take(&mut self.enable_after_save) {
+                    self.live(true);
+                }
+                self.saved(cx)
+            }
             "save" if self.form_kind.starts_with("overlay:test:") => {
                 // Sent: the test form keeps what was typed, for the next one.
                 if let Some(form) = &self.form {
@@ -603,6 +710,10 @@ impl OverlayPage {
     }
 
     fn press(&self, button: &Value, window: &mut Window, cx: &mut App) {
+        if button["id"] == "test" {
+            self.sample("test");
+            return;
+        }
         // A button that asks first (Delete): the question, then the operation.
         if let Some(question) = button["confirm"].as_str() {
             let (question, label) = (
@@ -657,23 +768,81 @@ impl OverlayPage {
         let title = self.model["title"].as_str().unwrap_or_default();
         let words = title_room(title) + wanted <= self.fit_width;
         let mut bar = div().flex().items_center().gap(px(SPACE_SM));
-        for (index, spec) in specs.iter().enumerate() {
+        let overflow: Vec<_> = specs.iter().filter(|b| b["overflow"] == true).cloned().collect();
+        for (index, spec) in specs.iter().enumerate().filter(|(_, b)| b["overflow"] != true) {
             let button = self.icon_button(("overlay-button", index), spec, cx);
             bar = bar.child(foldable(button, label(spec), None, words));
+        }
+        if !overflow.is_empty() {
+            let owner = cx.entity().downgrade();
+            let more = Button::new("overlay-more")
+                .h(px(CONTROL_HEIGHT))
+                .icon(Icon::empty().path("icons/ellipsis.svg"));
+            bar = bar.child(
+                foldable(more, tr("overlays.preview.more").to_owned(), None, words).dropdown_menu(
+                    move |mut menu, _, _| {
+                        for spec in &overflow {
+                            let (owner, spec) = (owner.clone(), spec.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(spec["label"].as_str().unwrap_or_default().to_owned())
+                                    .disabled(spec["enabled"] == false)
+                                    .icon(
+                                        Icon::empty()
+                                            .path(format!("icons/{}.svg", spec["icon"].as_str().unwrap_or("circle"))),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let _ = owner.update(cx, |page, cx| page.press(&spec, window, cx));
+                                    }),
+                            );
+                        }
+                        menu
+                    },
+                ),
+            );
         }
         bar
     }
 
     /// The overlay as OBS shows it, live: what the preview browser draws, scaled to fit (or at its own
     /// size), on what is chosen behind it, with clicks, the wheel and keys passed on to the page.
-    fn preview(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn live(&self, on: bool) {
+        send(
+            json!({"request":"StreamerzPreview","op":"live","on":on,"confirmed":on,"itemId":self.id(),"id":format!("{}:live",self.route)}),
+        );
+    }
+    fn sample(&self, preset: &str) {
+        send(
+            json!({"request":"StreamerzPreview","op":"test","preset":preset,"itemId":self.id(),"scope":if self.model["live"]==true{"openPages"}else{"preview"},"id":format!("{}:sample",self.route)}),
+        );
+    }
+    fn clear_scene(&mut self, window: &mut Window) {
+        if let Some(old) = self.scene.take() {
+            let _ = window.drop_image(old);
+        }
+        send(
+            json!({"request":"StreamerzPreview","op":"forget_scene","itemId":self.id(),"id":format!("{}:scene",self.route)}),
+        );
+        self.model["snapshot"]["pending"] = false.into();
+    }
+    fn snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.model["snapshot"]["pending"] == true {
+            return;
+        }
+        self.model["snapshot"]["pending"] = true.into();
+        send(
+            json!({"request":"StreamerzPreview","op":"scene","connection":self.connection,"width":self.model["width"],"itemId":self.id(),"id":format!("{}:scene",self.route)}),
+        );
+        cx.notify();
+    }
+    fn preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let bounds = self.preview_bounds.clone();
         let checker = self.background == "transparent" || (self.background == "scene" && self.scene.is_none());
-        let back = match self.background {
-            "#f4f4f5" => gpui_kit::rgb(0xf4f4f5).into(),
-            "transparent" => gpui_kit::rgb(CHECKER_DARK).into(),
-            _ => cx.theme().table,
-        };
+        let back = cx.theme().table;
+        let (dark, light) = theme::preview_checker(cx);
+        let page = (
+            self.model["width"].as_f64().unwrap_or(1920.) as f32,
+            self.model["height"].as_f64().unwrap_or(1080.) as f32,
+        );
         let mut stage = div()
             .id("overlay-preview-stage")
             .relative()
@@ -689,16 +858,16 @@ impl OverlayPage {
                     .absolute()
                     .size_full(),
             );
+        // All layers share one page rectangle, including when panning at native size.
+        let mut layers = div().relative().overflow_hidden();
         if checker {
-            // Squares behind a see-through page, as an editor shows transparency: painted, not laid
-            // out, since the page is drawn again for every frame of the preview.
-            stage = stage.child(
+            layers = layers.child(
                 canvas(
                     |_, _, _| {},
-                    |bounds, _, window, _| {
-                        window.paint_quad(fill(bounds, gpui_kit::rgb(CHECKER_DARK)));
+                    move |bounds, _, window, _| {
+                        window.paint_quad(fill(bounds, dark));
                         for square in light_squares(bounds, CHECKER) {
-                            window.paint_quad(fill(square, gpui_kit::rgb(CHECKER_LIGHT)));
+                            window.paint_quad(fill(square, light));
                         }
                     },
                 )
@@ -707,34 +876,24 @@ impl OverlayPage {
             );
         }
         if let (Some(scene), "scene") = (&self.scene, self.background) {
-            stage = stage.child(
+            layers = layers.child(
                 img(ImageSource::Render(scene.clone()))
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             );
+            if self.dim {
+                layers = layers.child(div().absolute().size_full().bg(cx.theme().background.opacity(0.5)));
+            }
         }
-        stage = match &self.frame {
-            Some(frame) if self.actual_size => stage.child(
-                div()
-                    .id("overlay-preview-scroll")
-                    .track_scroll(&self.preview_scroll)
-                    .absolute()
-                    .size_full()
-                    .overflow_scroll()
-                    .child(
-                        img(ImageSource::Render(frame.clone()))
-                            .w(px(self.frame_size.0))
-                            .h(px(self.frame_size.1)),
-                    ),
-            ),
-            Some(frame) => stage.child(
+        layers = match &self.frame {
+            Some(frame) => layers.child(
                 img(ImageSource::Render(frame.clone()))
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             ),
-            None => stage.child(
+            None => layers.child(
                 div()
                     .absolute()
                     .size_full()
@@ -744,6 +903,36 @@ impl OverlayPage {
                     .p(px(SPACE_MD))
                     .child(super::page::guide(&self.preview_note, cx)),
             ),
+        };
+        stage = if self.actual_size {
+            stage.child(
+                div()
+                    .id("overlay-preview-scroll")
+                    .track_scroll(&self.preview_scroll)
+                    .absolute()
+                    .size_full()
+                    .overflow_scroll()
+                    .child(layers.flex_shrink_0().w(px(page.0)).h(px(page.1))),
+            )
+        } else {
+            let measured = self.preview_bounds.get().size;
+            let scale = (f32::from(measured.width) / page.0.max(1.)).min(f32::from(measured.height) / page.1.max(1.));
+            let owner = cx.entity().downgrade();
+            stage
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_prepaint(move |bounds, window, cx| {
+                    if (f32::from(bounds.size.width - measured.width)).abs() > 3.
+                        || (f32::from(bounds.size.height - measured.height)).abs() > 3.
+                    {
+                        let owner = owner.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = owner.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                })
+                .child(layers.w(px(page.0 * scale)).h(px(page.1 * scale)))
         };
         let stage = stage
             .on_mouse_down(
@@ -775,54 +964,241 @@ impl OverlayPage {
                     Some(event.position),
                 );
             }));
-        let mut tools = div().flex().flex_wrap().items_center().gap(px(SPACE_XS));
-        for (index, (color, label)) in BACKGROUNDS.iter().enumerate() {
-            let color: &'static str = color;
-            tools = tools.child(
-                Button::new(("preview-background", index))
-                    .small()
-                    .when(self.background != color, |b| b.ghost())
-                    .label(tr(label))
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.background = color;
-                        page.start_preview(false);
-                        // Your scene: one picture, taken now.
-                        if color == "scene" {
-                            send(
-                                json!({"request": "StreamerzPreview", "op": "scene", "width": page.model["width"],
-                                "id": format!("{}:preview", page.route)}),
-                            );
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        tools = tools
+        let quick = &self.model["quickTest"];
+        let choices = quick["choices"].as_array().cloned().unwrap_or_default();
+        let disabled = !self.ready || self.reloading || self.testing || self.draft_pending > 0 || self.draft_invalid;
+        let owner = cx.entity().downgrade();
+        let live = self.model["live"] == true;
+        let scope = if live {
+            "overlays.preview.all"
+        } else {
+            "overlays.preview.only"
+        };
+        let tip = if live {
+            "overlays.preview.all_tip"
+        } else {
+            "overlays.preview.only_tip"
+        };
+        let test = div()
+            .flex()
+            .items_center()
+            .gap_1()
             .child(
-                Button::new("preview-fit")
+                Button::new("preview-test")
+                    .primary()
                     .small()
-                    .ghost()
-                    .label(if self.actual_size {
-                        tr("overlays.preview.fit")
+                    .h(px(CONTROL_HEIGHT))
+                    .icon(Icon::empty().path("icons/play.svg"))
+                    .label(tr("overlays.test.short"))
+                    .disabled(disabled)
+                    .tooltip(if disabled {
+                        tr("overlays.preview.unavailable")
                     } else {
-                        tr("overlays.preview.actual")
+                        tr(tip)
                     })
                     .on_click(cx.listener(|page, _, _, cx| {
-                        page.actual_size = !page.actual_size;
+                        page.testing = true;
+                        page.sample("test");
                         cx.notify();
                     })),
+            )
+            .child(
+                Button::new("preview-presets")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .icon(Icon::empty().path("icons/chevron-down.svg"))
+                    .disabled(disabled || choices.is_empty())
+                    .accessibility_label(tr("overlays.preview.presets"))
+                    .tooltip(tr("overlays.preview.presets"))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for choice in &choices {
+                            let owner = owner.clone();
+                            let preset = choice["id"].as_str().unwrap_or_default().to_owned();
+                            menu = menu.item(
+                                PopupMenuItem::new(choice["label"].as_str().unwrap_or_default().to_owned()).on_click(
+                                    move |_, _, cx| {
+                                        let _ = owner.update(cx, |page, cx| {
+                                            page.testing = true;
+                                            page.sample(&preset);
+                                            cx.notify();
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(
+                div()
+                    .id("preview-scope")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(theme::quiet(cx))
+                    .when(live, |b| b.child(Icon::empty().path("icons/radio.svg").size_3()))
+                    .child(tr(scope))
+                    .tooltip(super::tip::tip(tr(tip), super::tip::on_page(window, cx))),
+            );
+        let owner = cx.entity().downgrade();
+        let (background, dim, obs) = (self.background, self.dim, self.model["snapshot"]["available"] == true);
+        let backdrop = BACKGROUNDS
+            .iter()
+            .find(|b| b.0 == background)
+            .map_or("overlays.preview.backdrop", |b| b.1);
+        let room = if self.fit_width >= WIDE {
+            (self.fit_width - SPACE_MD) * 0.6
+        } else {
+            self.fit_width
+        };
+        let connections = self.model["snapshot"]["connections"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let selected = self.connection.clone();
+        let connection_name = connections
+            .iter()
+            .find(|c| c["id"] == selected)
+            .or_else(|| connections.first())
+            .and_then(|c| c["name"].as_str())
+            .unwrap_or_default();
+        let scene_tip = if obs {
+            format!("{} {}", connection_name, tr("overlays.preview.scene_tip"))
+        } else {
+            tr("overlays.preview.no_obs").to_owned()
+        };
+        let menu = Button::new("preview-backdrop")
+            .small()
+            .h(px(CONTROL_HEIGHT))
+            .icon(Icon::empty().path("icons/chevron-down.svg"))
+            .when(room > 510. || background == "scene", |b| b.label(tr(backdrop)))
+            .accessibility_label(tr(backdrop))
+            .tooltip(scene_tip)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (color, label) in BACKGROUNDS {
+                    let owner = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr(label))
+                            .checked(background == color)
+                            .disabled(color == "scene" && !obs)
+                            .on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |page, cx| {
+                                    if page.background == "scene" && color != "scene" {
+                                        page.clear_scene(window);
+                                    }
+                                    page.background = color;
+                                    page.start_preview(false);
+                                    if color == "scene" {
+                                        page.snapshot(cx);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                if background == "scene" && connections.len() > 1 {
+                    for connection in &connections {
+                        let id = connection["id"].as_str().unwrap_or_default().to_owned();
+                        let label = connection["name"].as_str().unwrap_or_default().to_owned();
+                        let owner = owner.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(selected == id).on_click(
+                            move |_, window, cx| {
+                                let _ = owner.update(cx, |page, cx| {
+                                    page.clear_scene(window);
+                                    page.connection = id.clone();
+                                    page.snapshot(cx);
+                                });
+                            },
+                        ));
+                    }
+                }
+                if background == "scene" {
+                    let owner = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("overlays.preview.dim_scene"))
+                            .checked(dim)
+                            .on_click(move |_, _, cx| {
+                                let _ = owner.update(cx, |page, cx| {
+                                    page.dim = !page.dim;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let dims = crate::i18n::trf(
+            "overlays.preview.dimensions",
+            &[
+                ("width", &self.model["width"].to_string()),
+                ("height", &self.model["height"].to_string()),
+            ],
+        );
+        let owner = cx.entity().downgrade();
+        let zoom = super::tabs::bar(
+            &json!({"selected":if self.actual_size{"actual"}else{"fit"},"options":[{"id":"fit","label":tr("overlays.preview.fit")},{"id":"actual","label":tr("overlays.preview.actual")}]}),
+            window,
+            cx,
+            move |id, _, cx| {
+                let _ = owner.update(cx, |page, cx| {
+                    page.actual_size = id == "actual";
+                    cx.notify();
+                });
+            },
+        );
+        let view = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(menu)
+            .when(background == "scene", |b| {
+                b.child(
+                    Button::new("refresh-scene")
+                        .small()
+                        .ghost()
+                        .icon(Icon::empty().path("icons/camera.svg"))
+                        .tooltip(tr("overlays.preview.refresh_scene"))
+                        .accessibility_label(tr("overlays.preview.refresh_scene"))
+                        .disabled(!obs || self.model["snapshot"]["pending"] == true)
+                        .on_click(cx.listener(|page, _, _, cx| page.snapshot(cx))),
+                )
+            })
+            .when(room > 625., |b| {
+                b.child(
+                    div()
+                        .text_size(px(FONT_CAPTION))
+                        .text_color(theme::quiet(cx))
+                        .child(dims.clone()),
+                )
+            })
+            .child(
+                div()
+                    .id("zoom")
+                    .tooltip(super::tip::tip(dims, super::tip::on_page(window, cx)))
+                    .child(zoom),
             )
             .child(
                 Button::new("preview-reload")
                     .small()
                     .ghost()
-                    .icon(Icon::empty().path("icons/refresh-cw.svg").size(px(12.)))
+                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
                     .tooltip(tr("overlays.preview.reload"))
+                    .accessibility_label(tr("overlays.preview.reload"))
+                    .disabled(self.reloading)
                     .on_click(cx.listener(|page, _, _, cx| {
                         page.start_preview(true);
                         cx.notify();
                     })),
             );
+        let tools = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .child(test)
+            .child(view);
         div()
             .id("overlay-preview")
             .size_full()
@@ -839,7 +1215,7 @@ impl OverlayPage {
             return super::page::guide(section["form"]["empty"].as_str().unwrap_or_default(), cx).into_any_element();
         }
         // The live controls are set as they change: no Save.
-        if form.read(cx).model["live"] == true {
+        if form.read(cx).model["live"] == true || self.model["tab"] == "settings" {
             return div().child(form.clone()).into_any_element();
         }
         let pending = form.read(cx).pending;
@@ -1031,14 +1407,19 @@ impl OverlayPage {
 
 impl OverlayPage {
     fn draft(&self) -> u64 {
-        self.model["draft"].as_u64().unwrap_or(0)
+        self.model["draft"].as_u64().unwrap_or(0) + u64::from(self.description_dirty)
     }
 
     /// Save everything pending, from any tab. On Settings its form is saved (it brings in the files
     /// typed in it) and the core saves the rest of the draft with it; elsewhere the draft is saved.
     fn save_all(&mut self, cx: &mut Context<Self>) {
-        if self.form_kind.starts_with("overlay:settings:") {
-            if let Some(form) = &self.form {
+        if let Some(form) = self.settings.as_ref().or_else(|| {
+            self.form
+                .as_ref()
+                .filter(|_| self.form_kind.starts_with("overlay:settings:"))
+        }) {
+            if !self.saving {
+                self.saving = true;
                 form.update(cx, |form, cx| form.submit(false, cx));
                 return;
             }
@@ -1115,68 +1496,76 @@ impl OverlayPage {
         });
     }
 
-    /// While there is a draft: how many changes, Revert and Save; and Show on OBS while I edit.
+    fn scope_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        Switch::new("overlay-live-edit")
+            .checked(self.model["live"] == true)
+            .label(tr("overlays.draft.live"))
+            .disabled(self.saving || self.draft_invalid || self.draft_pending > 0)
+            .on_click(cx.listener(|page, on: &bool, window, cx| {
+                if !on {
+                    page.live(false);
+                    return;
+                }
+                let owner = cx.entity().downgrade();
+                super::dialog::confirm(
+                    window,
+                    cx,
+                    tr("overlays.draft.live").into(),
+                    tr("overlays.preview.live_confirm").into(),
+                    false,
+                    move |_, cx| {
+                        let _ = owner.update(cx, |page, cx| {
+                            if page.description_dirty {
+                                page.enable_after_save = true;
+                                page.save_all(cx);
+                            } else {
+                                page.live(true);
+                            }
+                        });
+                    },
+                );
+            }))
+    }
     fn draft_bar(&self, cx: &mut Context<Self>) -> Div {
         let draft = self.draft();
-        let live = self.model["live"] == true;
-        let id = self.model["id"].clone();
-        let route = self.route.clone();
-        let mut bar = div().flex().flex_wrap().items_center().gap(px(SPACE_SM)).child(
-            Switch::new("overlay-live-edit")
-                .checked(live)
-                .label(tr("overlays.draft.live"))
-                .on_click({
-                    let (id, route) = (id.clone(), route.clone());
-                    move |checked: &bool, _, _| {
-                        send(
-                            json!({"request": "StreamerzPreview", "op": "live", "itemId": id, "on": checked,
-                            "id": format!("{route}:live")}),
-                        );
-                    }
-                }),
-        );
-        if draft > 0 && !live {
-            let owner = cx.entity().downgrade();
-            let saving = self.saving || self.form.as_ref().is_some_and(|f| f.read(cx).pending);
-            bar = bar
-                .child(
-                    div()
-                        .text_size(px(FONT_CAPTION))
-                        .text_color(theme::quiet(cx))
-                        .child(crate::i18n::trf(
-                            "overlays.draft.count",
-                            &[("count", &draft.to_string())],
-                        )),
-                )
-                .child(
-                    Button::new("overlay-revert")
+        let busy = self.saving || self.settings.as_ref().is_some_and(|f| f.read(cx).pending);
+        let mut bar = div().flex().items_center().flex_wrap().gap(px(SPACE_SM));
+        if self.model["tab"] == "settings" {
+            if let Some(form) = self.form.clone().filter(|f| f.read(cx).model["json"] != false) {
+                bar = bar.child(
+                    Button::new("overlay-form-json")
+                        .small()
                         .h(px(CONTROL_HEIGHT))
-                        .icon(Icon::empty().path("icons/rotate-ccw.svg").size(px(13.)))
-                        .label(tr("overlays.draft.revert"))
-                        .on_click(move |_, _, _| {
-                            send(json!({"request": "StreamerzPreview", "op": "revert", "itemId": id,
-                                "id": format!("{route}:revert")}));
-                        }),
-                )
-                .child(
-                    Button::new("overlay-save")
-                        .h(px(CONTROL_HEIGHT))
-                        .primary()
-                        .label(tr("btn.save"))
-                        .disabled(saving)
-                        .on_click(move |_, _, cx| {
-                            let _ = owner.update(cx, |page, cx| page.save_all(cx));
-                        }),
+                        .ghost()
+                        .icon(Icon::empty().path("icons/braces.svg"))
+                        .label(tr("btn.edit_json"))
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| form.update(cx, |form, cx| form.submit(true, cx))),
                 );
+            }
         }
-        bar
+        bar = bar.child(div().flex_1());
+        if draft > 0 {
+            bar=bar.child(div().text_size(px(FONT_CAPTION)).text_color(theme::quiet(cx)).child(crate::i18n::trf("overlays.draft.count",&[("count",&draft.to_string())])))
+                .child(Button::new("overlay-revert").small().h(px(CONTROL_HEIGHT)).disabled(busy).label(tr("overlays.draft.revert")).on_click(cx.listener(|page,_,_,_|{
+                    send(json!({"request":"StreamerzPreview","op":"revert","itemId":page.id(),"id":format!("{}:revert",page.route)}));
+                })));
+        }
+        bar.child(
+            Button::new("overlay-save")
+                .small()
+                .h(px(CONTROL_HEIGHT))
+                .primary()
+                .label(tr("btn.save"))
+                .disabled(busy || draft == 0 || self.draft_invalid || self.draft_pending > 0)
+                .on_click(cx.listener(|page, _, _, cx| page.save_all(cx))),
+        )
     }
 }
 
 impl Render for OverlayPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = f32::from(window.viewport_size().width);
-        let wide = viewport - theme::SIDEBAR_WIDTH - 2. * theme::PAGE_PAD_X >= WIDE;
+        let wide = self.fit_width >= WIDE;
         let title = self.model["title"].as_str().unwrap_or_default().to_owned();
         let subtitle = self.model["subtitle"].as_str().unwrap_or_default().to_owned();
         let back = Button::new("overlay-back")
@@ -1203,16 +1592,27 @@ impl Render for OverlayPage {
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .child(self.draft_bar(cx))
             .child(tabs)
-            .child(panel);
+            .child(self.scope_switch(cx))
+            .child(panel)
+            .when(
+                self.draft() > 0 || matches!(self.model["tab"].as_str(), Some("settings" | "alerts")),
+                |col| col.child(self.draft_bar(cx)),
+            );
         let content = if wide {
             div()
                 .flex()
                 .gap(px(SPACE_MD))
                 .flex_1()
                 .min_h_0()
-                .child(div().w(relative(0.6)).flex_shrink_0().child(self.preview(cx)))
+                .child(
+                    div()
+                        .w(px(
+                            ((self.fit_width - SPACE_MD) * 0.6).min(self.fit_width - SPACE_MD - 384.)
+                        ))
+                        .flex_shrink_0()
+                        .child(self.preview(window, cx)),
+                )
                 .child(tabs_column)
         } else {
             div()
@@ -1221,7 +1621,13 @@ impl Render for OverlayPage {
                 .gap(px(SPACE_MD))
                 .flex_1()
                 .min_h_0()
-                .child(div().h(relative(0.4)).flex_shrink_0().child(self.preview(cx)))
+                .child(
+                    div()
+                        .h(relative(0.4))
+                        .min_h(px(160.))
+                        .flex_shrink_0()
+                        .child(self.preview(window, cx)),
+                )
                 .child(tabs_column)
         };
         div()

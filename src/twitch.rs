@@ -26,6 +26,28 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// Public Client ID from the registered Twitch Developer application.
 pub const CLIENT_ID: &str = "u1ojrkynb7b8fwcvs8ve3l3c2o838l";
+
+/// The user's own Twitch app (Advanced), empty for the Streamerz one: logins and every call use it.
+static OWN_APP: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// The Twitch app logins and calls go through: the user's own when set, else the Streamerz one.
+pub fn client_id() -> String {
+    let own = OWN_APP.read().unwrap_or_else(|e| e.into_inner());
+    if own.is_empty() {
+        CLIENT_ID.to_owned()
+    } else {
+        own.clone()
+    }
+}
+
+/// Follows `c`'s choice of app (on start and after every change).
+pub fn use_app(c: &Config) {
+    let wanted = c.twitch.client_id.trim();
+    let mut own = OWN_APP.write().unwrap_or_else(|e| e.into_inner());
+    if own.as_str() != wanted {
+        *own = wanted.to_owned();
+    }
+}
 pub const DEFAULT_EVENTSUB_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 pub const HELIX_URL: &str = "https://api.twitch.tv/helix";
 pub const OAUTH_DEVICE_URL: &str = "https://id.twitch.tv/oauth2/device";
@@ -319,6 +341,10 @@ pub struct TwitchConfig {
     /// The broadcaster's login also asks for the permissions a few tools need (blocked terms, AutoMod
     /// level, chat colour, blocking, the schedule), once the user chose to give them.
     pub more_permissions: bool,
+    /// The user's own Twitch app (a public client with the device flow); empty: the Streamerz app.
+    /// Logins belong to the app that made them, so changing it signs both accounts out.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
     /// The latest subscriber Streamerz saw (a Sub, Resub or Gift Sub): Twitch has no call for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_subscriber: Option<Value>,
@@ -901,7 +927,7 @@ pub async fn renew_logins(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>)
 /// Refresh broadcaster and/or bot tokens when about to expire (or unconditionally if `force`).
 async fn refresh_accounts(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, force: bool) {
     refresh_with(engine, cfg, force, &[false, true], |rt| async move {
-        refresh_token(CLIENT_ID, &rt).await
+        refresh_token(&client_id(), &rt).await
     })
     .await;
 }
@@ -909,7 +935,7 @@ async fn refresh_accounts(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>,
 /// Renew one account's token now (Twitch refused it): the bot's (`bot`) or the broadcaster's.
 async fn refresh_one(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, bot: bool) {
     refresh_with(engine, cfg, true, &[bot], |rt| async move {
-        refresh_token(CLIENT_ID, &rt).await
+        refresh_token(&client_id(), &rt).await
     })
     .await;
 }
@@ -1182,7 +1208,7 @@ impl Runner {
         let (token, broadcaster_id, sender_id) = self.pick_account(use_bot, fallback)?;
         let url = format!("{HELIX_URL}/chat/messages");
         let headers = vec![
-            ("Client-Id".into(), CLIENT_ID.into()),
+            ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
             ("Content-Type".into(), "application/json".into()),
         ];
@@ -1215,7 +1241,7 @@ impl Runner {
         };
         let url = format!("{HELIX_URL}/chat/announcements?broadcaster_id={broadcaster_id}&moderator_id={sender_id}");
         let headers = vec![
-            ("Client-Id".into(), CLIENT_ID.into()),
+            ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
             ("Content-Type".into(), "application/json".into()),
         ];
@@ -1240,7 +1266,7 @@ impl Runner {
         // Resolve target user (and their picture, for the raid triggers)
         let url = format!("{HELIX_URL}/users?login={}", commands::url_encode(target_login));
         let headers = vec![
-            ("Client-Id".into(), CLIENT_ID.into()),
+            ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
         ];
         let r = crate::http::request("GET", &url, &headers, b"").await?;
@@ -1293,7 +1319,7 @@ impl Runner {
 
         let url = format!("{HELIX_URL}/raids?broadcaster_id={from_id}");
         let headers = vec![
-            ("Client-Id".into(), CLIENT_ID.into()),
+            ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
         ];
         let res = crate::http::request("DELETE", &url, &headers, b"").await?;
@@ -1323,7 +1349,7 @@ impl Runner {
         let broadcaster = self.cfg.borrow().twitch.broadcaster.clone();
         let broadcaster = broadcaster.as_ref().ok_or("No broadcaster account")?;
         let token = &broadcaster.token.access_token;
-        match fetch_user(CLIENT_ID, token, Some(login)).await {
+        match fetch_user(&client_id(), token, Some(login)).await {
             Ok(u) => Ok(u.user_id),
             Err(e) => {
                 if login.chars().all(|c| c.is_ascii_digit()) {
@@ -1370,7 +1396,7 @@ impl Runner {
             format!("{HELIX_URL}/{path}?{}", qs.join("&"))
         };
         let mut headers = vec![
-            ("Client-Id".into(), CLIENT_ID.into()),
+            ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
         ];
         let bytes = if let Some(b) = body {
@@ -1457,7 +1483,7 @@ async fn channel_view(cfg: &Arc<watch::Sender<Config>>, me: TwitchAccount) -> Re
     if !other {
         return Ok(me);
     }
-    let found = fetch_user(CLIENT_ID, &me.token.access_token, Some(&login))
+    let found = fetch_user(&client_id(), &me.token.access_token, Some(&login))
         .await
         .map_err(|e| format!("no channel @{login} ({e})"))?;
     if found.user_id != known {
@@ -2132,7 +2158,7 @@ async fn channel_role(token: &str, bid: &str, me: &str, login: &str) -> crate::r
         Role::Broadcaster
     } else {
         let headers = vec![
-            ("Client-Id".into(), CLIENT_ID.into()),
+            ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
         ];
         // Twitch's own list of the channel's moderators, asked for us: a yes or no from Twitch.
@@ -2453,7 +2479,7 @@ async fn create_sub(
 ) -> Sub {
     let url = SUBS_URL.with_borrow(Clone::clone);
     let headers = vec![
-        ("Client-Id".into(), CLIENT_ID.into()),
+        ("Client-Id".into(), client_id()),
         ("Authorization".into(), format!("Bearer {token}")),
         ("Content-Type".into(), "application/json".into()),
     ];

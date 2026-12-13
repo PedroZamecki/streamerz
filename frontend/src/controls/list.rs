@@ -19,7 +19,7 @@ use gpui_kit::base::ElementExt;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     switch::Switch,
     table::{DataTable, TableEvent, TableState},
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -240,7 +240,11 @@ impl List {
                         list.selected_id = table.read(cx).delegate().id(*row).unwrap_or_default().to_owned();
                         cx.notify();
                     }
+                    TableEvent::MoveColumn(_, _) => table.read(cx).delegate().persist_order(),
                     TableEvent::DoubleClickedRow(row) => {
+                        let Some(item) = table.read(cx).delegate().item(*row) else {
+                            return;
+                        };
                         // A model can name the action a double click runs (the person's card); else edit.
                         let open = list.model["open"].as_str().and_then(|id| {
                             list.model["actions"]
@@ -248,7 +252,7 @@ impl List {
                                 .iter()
                                 .position(|action| action["id"] == id)
                         });
-                        list.action(open.map_or(Action::Edit, Action::Custom), Some(*row), window, cx)
+                        list.action(open.map_or(Action::Edit, Action::Custom), Some(item), window, cx)
                     }
                     _ => {}
                 }),
@@ -562,9 +566,10 @@ impl List {
     }
     fn top_in_header(&self, cx: &App) -> bool {
         !self.header_add()
-            && self.search.is_none()
-            && self.model["filter"]["options"].as_array().is_none_or(Vec::is_empty)
-            && self.show.is_none()
+            && (self.model["headerTop"] == true
+                || (self.search.is_none()
+                    && self.model["filter"]["options"].as_array().is_none_or(Vec::is_empty)
+                    && self.show.is_none()))
             && !self.empty_state(cx)
             && !self.top_actions().is_empty()
     }
@@ -581,7 +586,7 @@ impl List {
         self.actions_view.clone()
     }
     /// The tabs this list shows above its search, if any (tests).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub fn shown_tabs(&self) -> Option<&Value> {
         self.show.as_ref()
     }
@@ -654,8 +659,22 @@ impl List {
             .unwrap_or_default();
         let mut model = self.model.clone();
         if !query.is_empty() {
+            let matched: std::collections::HashSet<_> = self.model["grouping"]["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| {
+                    g["label"]
+                        .as_str()
+                        .is_some_and(|label| label.to_lowercase().contains(&query))
+                })
+                .filter_map(|g| g["id"].as_str())
+                .collect();
             if let Some(rows) = model["rows"].as_array_mut() {
                 rows.retain(|row| {
+                    if row["groupId"].as_str().is_some_and(|id| matched.contains(id)) {
+                        return true;
+                    }
                     row["cells"].as_array().into_iter().flatten().any(|cell| {
                         cell.as_str()
                             .or_else(|| cell["text"].as_str())
@@ -691,6 +710,11 @@ impl List {
         if let Some(table) = &self.table {
             table.update(cx, |table, cx| {
                 table.delegate_mut().model = model;
+                table.delegate_mut().project(&self.route, !query.is_empty());
+                selection = selection.and_then(|i| table.delegate().position(i));
+                if selection.is_none() {
+                    self.selected_id.clear();
+                }
                 table.delegate_mut().layout();
                 table.refresh(cx);
                 cx.notify();
@@ -880,6 +904,14 @@ impl List {
                 form.update(cx, |form, cx| form.press_reply(index, &value, window, cx));
             }
             return false;
+        }
+        if operation == "table" {
+            self.error = crate::error::StreamerzError::from_response(&value);
+            if value["layout"].is_object() {
+                self.model["layout"] = value["layout"].clone();
+            }
+            self.refresh(cx);
+            return self.error.is_none() && !value["layout"].is_object();
         }
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
             if matches!(operation, "save" | "json") {
@@ -1074,6 +1106,10 @@ impl List {
             "act" => {
                 if value["values"].is_object() {
                     show_values(&value["values"], window, cx);
+                }
+                // An operation that leads to another page (Inspect actions, Set up).
+                if let Some(page) = value["navigate"].as_str() {
+                    cx.emit(super::sections::Navigate(page.to_owned()));
                 }
                 if let Some(text) = value["copy"].as_str() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
@@ -1461,7 +1497,11 @@ impl Render for List {
         let reserved = self.show.as_ref().map_or(0., |tabs| {
             let room = self.available_width(window, cx);
             let wanted = super::tabs::inline_width(tabs) + SPACE_SM;
-            let buttons = if truly_empty { 0 } else { self.top_actions().len() };
+            let buttons = if truly_empty || self.hosts_actions(cx) {
+                0
+            } else {
+                self.top_actions().len()
+            };
             let others =
                 if self.search.is_some() { 180. } else { 0. } + (buttons + options.len()) as f32 * (34. + SPACE_SM);
             if wanted + others <= room {
@@ -1731,22 +1771,12 @@ impl Render for List {
             body = body.child(stack.column());
             let rows = self.model["rows"].as_array().cloned().unwrap_or_default();
             if rows.is_empty() {
-                body = body.child(
-                    div()
-                        .h(px(CONTROL_HEIGHT))
-                        .px(px(SPACE_MD))
-                        .rounded(px(6.))
-                        .bg(crate::theme::row_surface(cx))
-                        .border_1()
-                        .border_color(crate::theme::row_border(cx))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_SM))
-                        .text_size(px(FONT_BODY))
-                        .text_color(crate::theme::quiet(cx))
-                        .child(Icon::empty().path("icons/plug.svg").size(px(14.)))
-                        .child(self.model["empty"].as_str().unwrap_or_default().to_owned()),
-                );
+                body = body.child(super::notice::empty(
+                    "plug",
+                    "",
+                    self.model["empty"].as_str().unwrap_or_default(),
+                    cx,
+                ));
                 return body.into_any_element();
             }
             for (index, row) in rows.iter().enumerate() {
@@ -2009,21 +2039,8 @@ impl Render for List {
                 let empty_model = self.model.clone();
                 let empty_owner = cx.entity().downgrade();
                 body = body.child(
-                    div()
+                    super::notice::empty(empty_icon, "", self.model["empty"].as_str().unwrap_or_default(), cx)
                         .id("cards-empty")
-                        .h(px(CONTROL_HEIGHT))
-                        .px(px(SPACE_MD))
-                        .rounded(px(6.))
-                        .bg(crate::theme::row_surface(cx))
-                        .border_1()
-                        .border_color(crate::theme::row_border(cx))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_SM))
-                        .text_size(px(FONT_BODY))
-                        .text_color(crate::theme::quiet(cx))
-                        .child(Icon::empty().path(format!("icons/{empty_icon}.svg")).size(px(14.)))
-                        .child(self.model["empty"].as_str().unwrap_or_default().to_owned())
                         .context_menu(move |menu, _, _| {
                             Action::actions(&empty_model).into_iter().fold(menu, |menu, action| {
                                 let menu_owner = empty_owner.clone();
@@ -2297,14 +2314,22 @@ impl Render for List {
             }
             return body.into_any_element();
         }
-        if self.search.is_some() || !options.is_empty() || self.show.is_some() || !top.is_empty() {
+        let groups = self
+            .table
+            .as_ref()
+            .map(|t| t.read(cx).delegate().ops.clone())
+            .filter(|ops| !ops.groups.is_empty());
+        if groups.is_some() || self.search.is_some() || !options.is_empty() || self.show.is_some() || !top.is_empty() {
             let mut line = div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_SM))
                 .w_full()
                 .min_h(px(CONTROL_HEIGHT));
-            if let Some(tabs) = self.show.clone() {
+            if let Some(mut tabs) = self.show.clone() {
+                if tabs["label"].as_str().unwrap_or_default().is_empty() {
+                    tabs["availableWidth"] = json!(self.available_width(window, cx));
+                }
                 let owner = cx.entity().downgrade();
                 let tab_bar = super::tabs::bar(&tabs, window, cx, move |id, _, cx| {
                     let _ = owner.update(cx, |_, cx| cx.emit(ViewChange::Tab(id)));
@@ -2333,6 +2358,54 @@ impl Render for List {
                             ),
                     ),
                 );
+            }
+            if let Some(ops) = groups {
+                let grouped = self.model["layout"]["mode"] == "grouped";
+                let actions = ops.clone();
+                line = line.child(
+                    Button::new("groups")
+                        .small()
+                        .h(px(CONTROL_HEIGHT))
+                        .label(tr("lists.groups_menu"))
+                        .icon(Icon::empty().path("icons/chevron-down.svg"))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (key, mode) in [("lists.grouped", "grouped"), ("lists.flat", "flat")] {
+                                let ops = actions.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr(key))
+                                        .checked(grouped == (mode == "grouped"))
+                                        .on_click(move |_, _, _| ops.send(json!({"op":"layout","mode":mode}))),
+                                );
+                            }
+                            for (key, open) in [("lists.expand_all", true), ("lists.collapse_all", false)] {
+                                let ops = actions.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr(key))
+                                        .disabled(ops.filtered)
+                                        .on_click(move |_, _, _| ops.fold_all(open)),
+                                );
+                            }
+                            menu
+                        }),
+                );
+                if grouped && self.available_width(window, cx) > 760. + top.len() as f32 * 80. {
+                    for (key, icon, open) in [
+                        ("lists.expand_all", "chevrons-up-down", true),
+                        ("lists.collapse_all", "chevrons-down-up", false),
+                    ] {
+                        let ops = ops.clone();
+                        line = line.child(
+                            Button::new(key)
+                                .small()
+                                .h(px(CONTROL_HEIGHT))
+                                .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                                .tooltip(tr(key))
+                                .accessibility_label(tr(key))
+                                .disabled(ops.filtered)
+                                .on_click(move |_, _, _| ops.fold_all(open)),
+                        );
+                    }
+                }
             }
             // Filter chips beside Search: brand logos (platforms) or icon+label toggles (catalog filters).
             let toggles = self.model["filter"]["mode"] == "toggles";
@@ -2401,9 +2474,15 @@ impl Render for List {
                 .position(|row| !self.selected_id.is_empty() && row["id"] == self.selected_id)
         });
         let detail_side = self.model["detailSide"] == true;
+        let detail_card_mode = detail_side || self.model["detailBelow"] == true;
         if truly_empty {
             let actions = Action::base_actions(&self.model);
-            let mut choices = div().flex().flex_wrap().items_center().gap(px(SPACE_SM));
+            let mut choices = div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .items_center()
+                .gap(px(SPACE_SM));
             for action in actions.into_iter().filter(|action| action.enabled(&self.model, None)) {
                 let label = action.label(&self.model);
                 choices = choices.child(
@@ -2421,36 +2500,34 @@ impl Render for List {
             let owner = cx.entity().downgrade();
             let model = self.model.clone();
             stack.add(
-                div()
-                    .id("empty-list")
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_SM))
-                    .child(super::notice::info(
-                        self.model["empty"].as_str().unwrap_or_default(),
-                        cx,
-                    ))
-                    .child(choices)
-                    .context_menu(move |menu, _, _| {
-                        Action::actions(&model).into_iter().fold(menu, |menu, action| {
-                            let owner = owner.clone();
-                            menu.item(
-                                PopupMenuItem::new(action.label(&model))
-                                    .icon(action.icon(&model))
-                                    .disabled(!action.enabled(&model, None))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = owner.update(cx, |list, cx| list.action(action, None, window, cx));
-                                    }),
-                            )
-                        })
-                    }),
+                super::notice::empty(
+                    self.model["icon"].as_str().unwrap_or("list"),
+                    "",
+                    self.model["empty"].as_str().unwrap_or_default(),
+                    cx,
+                )
+                .id("empty-list")
+                .test_support()
+                .child(choices)
+                .context_menu(move |menu, _, _| {
+                    Action::actions(&model).into_iter().fold(menu, |menu, action| {
+                        let owner = owner.clone();
+                        menu.item(
+                            PopupMenuItem::new(action.label(&model))
+                                .icon(action.icon(&model))
+                                .disabled(!action.enabled(&model, None))
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner.update(cx, |list, cx| list.action(action, None, window, cx));
+                                }),
+                        )
+                    })
+                }),
                 SPACE_SM,
             );
         } else if let Some(table) = &self.table {
             // A table sized to its rows (a few at least, `tableRows` at most) when it shares the page
             // with other sections or with a detail; the only one on its page takes what is left.
-            let shown = table.read(cx).delegate().model["rows"].as_array().map_or(0, Vec::len);
+            let shown = table.read(cx).delegate().count();
             let side_by_side = detail_beside(detail_side, self.list_width(window));
             let size_to_rows = hugs || self.model["tableRows"].is_u64();
             let most = self.model["tableRows"]
@@ -2514,7 +2591,7 @@ impl Render for List {
                         .border_color(cx.theme().input)
                         .rounded(px(6.)),
                 );
-            if detail_side {
+            if detail_card_mode {
                 let (foreground, danger, input, table_bg, border, muted_foreground) = {
                     let theme = cx.theme();
                     (
@@ -2529,6 +2606,7 @@ impl Render for List {
                 let row = selected.and_then(|row| self.model["rows"].get(row));
                 let mut detail_card = div()
                     .id("detail")
+                    .test_support()
                     .w_full()
                     .when(side_by_side, |card| card.h_full())
                     .when(!side_by_side, |card| {
@@ -2676,7 +2754,7 @@ impl Render for List {
                 stack.add(details, SPACE_SM);
             }
         }
-        if self.model["detail"].is_string() && !detail_side {
+        if self.model["detail"].is_string() && !detail_card_mode {
             let row = selected.and_then(|row| self.model["rows"].get(row));
             let (text, ok) = match row {
                 Some(row) => (row["detail"].as_str().unwrap_or_default(), row["detailOk"] != false),
@@ -3481,6 +3559,30 @@ mod tests {
                     (fit(cx) - 700.).abs() <= 1.,
                     "the same width given again changes nothing"
                 );
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn detail_below_and_header_top_keep_the_table_full_width(cx: &mut TestAppContext) {
+            let (window, _host, list) = open_list(900., Some(900.), cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                let mut model = commands_model();
+                model["detailBelow"] = json!(true);
+                model["headerTop"] = json!(true);
+                model["detail"] = json!("Pick a template.");
+                model["actions"] = json!([
+                    {"id": "create", "label": "Create template", "icon": "plus", "top": true, "needsRow": false}
+                ]);
+                list.update(cx, |list, cx| {
+                    list.set_page("Templates".into(), true, true);
+                    list.update_model(model, window, cx);
+                });
+                assert!(list.read(cx).hosts_actions(cx));
+                window.render_frame(cx);
+                let span = header_span(window);
+                assert!((span - 900.).abs() <= 2., "table stays full width ({span}), not 260");
+                assert!(window.try_find("detail").is_some(), "rich detail card renders below");
             })
             .unwrap();
         }

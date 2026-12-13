@@ -88,6 +88,9 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// The file holding `url`, if it is on disk; the download starts when it is not. `None` until it lands
 /// (the core then tells the frontend with the images topic).
 pub fn lookup(url: &str) -> Option<PathBuf> {
+    if url.starts_with("/overlays/") && !crate::memory_saver() {
+        return bundled(url);
+    }
     if url.is_empty() || !url.starts_with("http") || crate::memory_saver() {
         return None;
     }
@@ -111,6 +114,19 @@ pub fn lookup(url: &str) -> Option<PathBuf> {
         fetch(url.to_owned(), stem);
     }
     None
+}
+
+/// A picture the program has (a TikTok smiley), put in the folder once so a frontend draws it as a file.
+fn bundled(url: &str) -> Option<PathBuf> {
+    if let Some(path) = lookup_on_disk(url) {
+        return Some(path);
+    }
+    let bytes = crate::overlays::bundled_picture(url)?;
+    let path = dir().join(format!("{}.{}", stem(url), sniff(&bytes)?));
+    std::fs::create_dir_all(dir()).ok()?;
+    std::fs::write(&path, &bytes).ok()?;
+    KNOWN.with_borrow_mut(|known| known.insert(url.to_owned(), path.clone()));
+    Some(path)
 }
 
 /// The file holding `url`, if it is on disk already.

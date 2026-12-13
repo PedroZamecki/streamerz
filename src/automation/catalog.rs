@@ -236,7 +236,9 @@ pub fn trigger_categorize(name: &str) -> String {
         "Inputs & MIDI/Hotkeys & Mouse".into()
     }
     // Integrations
-    else if let Some(rest) = name.strip_prefix("Spotify") {
+    else if name.starts_with("Pear") {
+        "Integrations/Pear Desktop".into()
+    } else if let Some(rest) = name.strip_prefix("Spotify") {
         if rest.contains("Connected")
             || rest.contains("Disconnected")
             || rest.contains("Error")
@@ -572,6 +574,9 @@ pub fn sub_action_description(code: u32, name: &str, category: &str) -> String {
 
 pub(crate) fn trigger_item_title(code: u32, raw_name: &str) -> String {
     match code {
+        99940..=99955 => crate::i18n::lookup(&format!("pear.type.{code}"))
+            .unwrap_or(raw_name)
+            .into(),
         99804 => crate::i18n::tr("spotify.trigger_connected").to_string(),
         99805 => crate::i18n::tr("spotify.trigger_disconnected").to_string(),
         99806 => crate::i18n::tr("spotify.trigger_error").to_string(),
@@ -610,7 +615,10 @@ pub fn trigger_pick_items() -> Vec<PickItem> {
         .collect()
 }
 
-pub(crate) fn spotify_player_title(code: u32) -> Option<&'static str> {
+pub(crate) fn player_title(code: u32) -> Option<&'static str> {
+    if (99910..=99932).contains(&code) {
+        return crate::i18n::lookup(&format!("pear.type.{code}"));
+    }
     Some(match code {
         99810 => crate::i18n::tr("spotify.player_current"),
         99811 => crate::i18n::tr("spotify.player_devices"),
@@ -699,7 +707,7 @@ pub fn sub_action_pick_items() -> Vec<PickItem> {
             };
             PickItem {
                 id: code as usize,
-                title: if let Some(title) = spotify_player_title(code) {
+                title: if let Some(title) = player_title(code) {
                     title.to_string()
                 } else if code == 99802 {
                     crate::i18n::tr("spotify.action_name").to_string()

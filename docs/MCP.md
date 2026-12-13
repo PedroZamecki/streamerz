@@ -10,6 +10,18 @@ Call `guide` without a name to list the user guides and reference index. `CHAT`
 opens the quick guide, and `docs/CHAT` opens the detailed guide. Use
 `reference/README` for the reference index.
 
+## Quick setup and high-level tools
+
+Start with `setup_overview` to see accounts, OBS Studio, music, donations and
+overlay readiness in one read-only call, and run `doctor` after changes to
+verify everything is healthy. For common automations, prefer the high-level
+helpers over hand-building raw action JSON: `create_chat_command`,
+`create_simple_automation`, `patch_entity` and `configure_obs_quickstart`. The
+MCP server also advertises starter prompts (`prompts/list`) and read-only
+guide/status resources (`resources/list`), and Quick Configure -> Set up with AI
+can optionally install the bundled Streamerz setup skill for supported
+assistants.
+
 ## Build and test an action
 
 1. Call `list_templates` first. A template may already cover the task.

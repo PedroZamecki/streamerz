@@ -448,6 +448,15 @@ pub fn sidebar_border(cx: &App) -> gpui_kit::Hsla {
     hsla(tones(cx).sidebar_border)
 }
 
+/// Two quiet shades of the current palette behind transparent preview pixels.
+pub fn preview_checker(cx: &App) -> (Hsla, Hsla) {
+    let tones = tones(cx);
+    (
+        hsla(mix(tones.background, tones.foreground, 0.08)),
+        hsla(mix(tones.background, tones.foreground, 0.16)),
+    )
+}
+
 /// Surface fill for standalone list/setting/connection rows.
 pub fn row_surface(cx: &App) -> gpui_kit::Hsla {
     hsla(tones(cx).row)

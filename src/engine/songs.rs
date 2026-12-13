@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 const WATCH_MAX: Duration = Duration::from_secs(10);
 
 /// 0 everyone, 1 subscribers, 2 VIPs, 3 moderators, 4 the broadcaster.
-fn level(args: &Obj) -> u8 {
+pub(super) fn level(args: &Obj) -> u8 {
     let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
     if flag("isBroadcaster") || args.get("role").and_then(Value::as_u64) == Some(4) {
         4
@@ -31,7 +31,7 @@ fn level(args: &Obj) -> u8 {
 }
 
 /// The level a setting asks for, and how to name who it lets in. "nobody" asks for more than anyone has.
-fn required(who: &str) -> (u8, &'static str) {
+pub(super) fn required(who: &str) -> (u8, &'static str) {
     match who.trim().to_ascii_lowercase().as_str() {
         "subscribers" => (1, "subscribers"),
         "vips" => (2, "VIPs"),
@@ -43,23 +43,23 @@ fn required(who: &str) -> (u8, &'static str) {
 }
 
 /// A list typed in a setting: separated by commas, semicolons or lines.
-fn list(text: &str) -> Vec<String> {
+pub(super) fn list(text: &str) -> Vec<String> {
     text.split([',', ';', '\n'])
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .collect()
 }
 
-fn tracks_text(tracks: impl Iterator<Item = (usize, String)>) -> String {
+pub(super) fn tracks_text(tracks: impl Iterator<Item = (usize, String)>) -> String {
     tracks.map(|(i, t)| format!("#{i} {t}")).collect::<Vec<_>>().join(" | ")
 }
 
 /// "3m 20s".
-fn minutes_seconds(ms: u64) -> String {
+pub(super) fn minutes_seconds(ms: u64) -> String {
     format!("{}m {}s", ms / 60_000, ms / 1_000 % 60)
 }
 
-type Done = Result<(), Rejection>;
+pub(super) type Done = Result<(), Rejection>;
 
 /// The song request settings Change a Rule can set, in its list's order.
 pub const SONG_RULES: [&str; 12] = [
@@ -79,7 +79,7 @@ pub const SONG_RULES: [&str; 12] = [
 
 impl Engine {
     /// A number in a field (or `%group.name%`): 0 when it is empty or not a number.
-    fn song_limit(&self, ctx: &Ctx, o: &Obj, key: &str) -> u64 {
+    pub(super) fn song_limit(&self, ctx: &Ctx, o: &Obj, key: &str) -> u64 {
         let text = match o.get(key) {
             Some(Value::String(t)) => self.expand(ctx, t),
             Some(v) => v.to_string(),
@@ -92,7 +92,7 @@ impl Engine {
             .map_or(0, |n| n as u64)
     }
 
-    fn song_flag(&self, ctx: &Ctx, o: &Obj, key: &str, default: bool) -> bool {
+    pub(super) fn song_flag(&self, ctx: &Ctx, o: &Obj, key: &str, default: bool) -> bool {
         let text = match o.get(key) {
             Some(Value::String(t)) => self.expand(ctx, t),
             Some(Value::Bool(v)) => return *v,
@@ -105,7 +105,7 @@ impl Engine {
         }
     }
 
-    fn song_text(&self, ctx: &Ctx, o: &Obj, key: &str) -> String {
+    pub(super) fn song_text(&self, ctx: &Ctx, o: &Obj, key: &str) -> String {
         self.expand(ctx, s(o, key))
     }
 
@@ -209,6 +209,12 @@ impl Engine {
     /// Sets one of the song request settings, typed as text; what it holds now.
     fn song_setting(self: &Rc<Self>, ctx: &Ctx, name: &str, text: &str) -> Result<Value, String> {
         let group = self.song_group(ctx)?;
+        self.group_setting(&group, name, text)
+    }
+
+    /// Sets one setting of a song request group, typed as text; what it holds now.
+    pub(super) fn group_setting(self: &Rc<Self>, group: &str, name: &str, text: &str) -> Result<Value, String> {
+        let group = group.to_string();
         let def = crate::groups::meta(&self.config(), &group)
             .variables
             .into_iter()
@@ -950,20 +956,21 @@ impl Engine {
     /// Upcoming requests, without the song playing now or a request taken back. No cached copy.
     pub fn song_queue_value(&self) -> Value {
         let playing = self.song_playing.borrow();
-        Value::Array(
-            self.songs
-                .borrow()
-                .pending()
-                .filter(|r| !r.skip && playing.as_deref() != Some(r.track.uri.as_str()))
-                .map(|r| {
-                    serde_json::json!({"user": r.user, "title": r.track.name,
+        let mut all: Vec<Value> = self
+            .songs
+            .borrow()
+            .pending()
+            .filter(|r| !r.skip && playing.as_deref() != Some(r.track.uri.as_str()))
+            .map(|r| {
+                serde_json::json!({"user": r.user, "title": r.track.name,
                 "artist": r.track.artist(), "uri": r.track.uri})
-                })
-                .collect(),
-        )
+            })
+            .collect();
+        all.extend(self.pear_queue_values());
+        Value::Array(all)
     }
 
-    fn song_queue_changed(&self) {
+    pub(crate) fn song_queue_changed(&self) {
         self.emit("Overlay", "songrequests.queue", || self.song_queue_value());
     }
 
@@ -1005,7 +1012,7 @@ impl Engine {
 
 /// Where a track is in the player's queue (1 is next), and how long until it plays. When Spotify does not
 /// show it yet, it is last of the requests known.
-fn place(player: &Player, t: &Track, requests: usize) -> (usize, u64) {
+pub(super) fn place(player: &Player, t: &Track, requests: usize) -> (usize, u64) {
     let shown = player.queue.iter().position(|q| q.uri == t.uri);
     let index = shown.unwrap_or(requests.saturating_sub(1).min(player.queue.len()));
     let left = player

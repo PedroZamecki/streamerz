@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise every advertised MCP tool over stdio against an isolated dev app.
 
-Usage: dev/mcp_smoke.py [target/debug/Streamerz]
+Usage: dev/mcp_smoke.py [target/debug/Streamerz] [--setup-only]
+Use --setup-only to check setup tools without STREAMERZ_DEV.
 Needs the project's hidden display at :99. Uses no credentials or live accounts.
 """
 import json
@@ -15,6 +16,46 @@ import sys
 import tempfile
 import time
 import wave
+
+
+def check_setup(rpc, call):
+    prompts = rpc('prompts/list')['prompts']
+    assert {p['name'] for p in prompts} == {
+        'setup-streamerz', 'create-command', 'create-automation', 'create-overlay', 'diagnose-setup'}
+    for prompt in prompts:
+        args = {arg['name']: 'smoke fixture' for arg in prompt['arguments']}
+        message, = rpc('prompts/get', {'name': prompt['name'], 'arguments': args})['messages']
+        assert message['role'] == 'user' and 'smoke fixture' in message['content']['text'], message
+    resources = rpc('resources/list')['resources']
+    assert {r['uri'] for r in resources} == {
+        'streamerz://' + name for name in ['overview', 'doctor', 'cheatsheet', 'templates']}
+    for resource in resources:
+        content, = rpc('resources/read', {'uri': resource['uri']})['contents']
+        assert content['uri'] == resource['uri'] and content['mimeType'] == resource['mimeType']
+        if content['mimeType'] == 'application/json':
+            assert json.loads(content['text'])
+        else:
+            assert 'setup_overview' in content['text']
+
+    overview = call('setup_overview')
+    assert overview['counts']['actions'] == 0 and 'obs' in overview['detected'], overview
+    report = call('doctor', scope='obs', selected=['obs'])
+    assert report['scope'] == 'obs' and report['checks'], report
+    command = call('create_chat_command', name='Greeting', aliases=['!hello'], reply='Hi')
+    updated = call('patch_entity', what='command', id=command['id'], patch={'response': 'Hello'})
+    assert updated['id'] == command['id'] and updated['item']['response'] == 'Hello', updated
+    assert updated['item']['command'] == '!hello', updated
+    action = call('create_simple_automation', name='Greet', trigger={'command': '!hello'},
+                  steps=[{'say': 'Hi %user%'}])
+    assert action['saved'] and action['dryRun']['passed'], action
+    saved = call('get', what='action', id=action['actionId'])['item']
+    assert saved['triggers'][0]['commandId'] == command['id'], saved
+    call('delete', what='action', id=action['actionId'])
+    call('delete', what='command', id=command['id'])
+    obs = call('configure_obs_quickstart', name='Offline', connect=False, password='smoke-fixture')
+    assert obs['connection'] == 'saved' and 'smoke-fixture' not in json.dumps(obs)
+    assert call('get', what='obs_connection', id=obs['id'])['item']['autoConnect'] is False
+    call('delete', what='obs_connection', id=obs['id'])
 
 
 def check_core(call, active_config):
@@ -82,6 +123,17 @@ def check_core(call, active_config):
     assert any(isinstance(action, dict) and action['id'] == 'resume_all' and action['enabled']
                for action in queue_table['actions']), queue_table
     assert call('core_action', domain='queues', action='resume_all')['accepted'] is True
+
+    setup = call('core_view', domain='quick_configure', view={'tab': 'guided', 'step': 'check'})
+    assert setup['domain'] == 'quick_configure' and setup['step'] == 'check', setup
+    assert [step['id'] for step in setup['steps']] == ['channels', 'obs', 'extras', 'check'], setup
+    assert call('core_view', domain='quick_configure', view={'tab': 'ai'})['tab'] == 'ai'
+
+    layout = call('table_action', tableId='commands.command', op='layout', mode='flat')
+    assert layout['layout']['mode'] == 'flat', layout
+    assert call('table_action', tableId='commands.command', op='layout', mode='grouped')['layout']['mode'] == 'grouped'
+    reset = call('table_action', tableId='commands.command', op='resetColumns')
+    assert reset['accepted'] is True and reset['layout']['order'][1] == 'name', reset
 
     for keep_history in [False, True]:
         setting = call('core_setting', domain='chat_options', key='keep_history', value=keep_history)
@@ -167,6 +219,8 @@ def check_overlays(call, scratch, http_port):
     call('overlay_read', expected_error=f'no overlay named {overlay}', overlay=overlay)
     assert call('overlay_read', overlay=new_name, file=file)['text'] == html
     call('overlay_test', expected_error='Open this overlay first', overlay=new_name)
+    preview = call('overlay_preview', op='status')
+    assert preview['running'] is False, preview
 
     path = scratch / 'overlay.png'
     shot = call('overlay_shot', allowed_error='This needs Chrome, Chromium, Brave or Edge',
@@ -255,13 +309,16 @@ def check_template(call, scratch):
     copied = call('template_import', path=str(path), keepBoth=True)
     assert copied['group'] == group + ' 2' and copied['unsupported'] == [], copied
     assert call('template_inspect', path=str(path))['template']['installed']['group'] == group
+    copied_action = next(item for item in call('get', what='action')['items'] if item.get('group') == copied['group'])
+    call('delete', what='action', id=copied_action['id'])
     call('manage_action_group', operation='delete', group=copied['group'])
     call('delete', what='action', id=restored['id'])
     call('manage_action_group', operation='delete', group=group)
 
 
 def main():
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/Streamerz').resolve())
+    setup_only = '--setup-only' in sys.argv[1:]
+    binary = str(Path(next((a for a in sys.argv[1:] if a != '--setup-only'), 'target/debug/Streamerz')).resolve())
     with tempfile.TemporaryDirectory(prefix='streamerz-mcp-') as scratch:
         config_home = Path(scratch)
         (config_home / 'streamerz').mkdir()
@@ -277,6 +334,8 @@ def main():
         env = dict(os.environ, DISPLAY=':99', XDG_CONFIG_HOME=scratch, TMPDIR=scratch,
                    STREAMERZ_DEV='1', STREAMERZ_DEV_PORT=str(port),
                    STREAMERZ_URL=f'ws://127.0.0.1:{port}/')
+        if setup_only:
+            env.pop('STREAMERZ_DEV', None)
         env.pop('WAYLAND_DISPLAY', None)
         env.pop('STREAMERZ_CONFIG', None)
         app = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -326,13 +385,19 @@ def main():
             mcp.stdin.flush()
             assert select.select([mcp.stdout], [], [], 5)[0], 'missing parse error'
             assert json.loads(mcp.stdout.readline())['error']['code'] == -32700
-            rpc('initialize', {'protocolVersion': '2025-06-18'})
+            init = rpc('initialize', {'protocolVersion': '2025-06-18'})
+            assert {'tools', 'prompts', 'resources'} <= init['capabilities'].keys()
             rpc('ping')
             names = {tool['name'] for tool in rpc('tools/list')['tools']}
+            if setup_only:
+                check_setup(rpc, call)
+                assert seen <= names
+                print('Passed: setup tools, prompts and resources without STREAMERZ_DEV')
+                return
             status = call('status')
             assert status['info']['name'] == instance, status
             for name in ['log', 'connectors', 'list_actions', 'list_action_groups', 'list_plugins',
-                         'agents', 'list_templates', 'song_request_template', 'overlays',
+                         'agents', 'list_templates', 'pear_status', 'pear_song_request_template', 'song_request_template', 'overlays',
                          'list_triggers', 'list_subactions', 'chat_out']:
                 call(name)
             call('guide', name='MCP')
@@ -349,6 +414,7 @@ def main():
             shot = call('ui', do=f'shot {scratch}/window.png')
             assert (config_home / 'window.png').is_file(), shot
             active_config, = config_home.glob('streamerz-dev-*/streamerz.json')
+            check_setup(rpc, call)
             check_core(call, active_config)
             check_overlays(call, config_home, http_port)
             check_audio(call, config_home)
@@ -396,6 +462,7 @@ def main():
             # Exercise integration failures without starting connections or changing the browser.
             for name, args in [
                 ('obs_request', {'requestType': 'GetSceneList'}),
+                ('pear_player', {'op': 'get_queue'}), ('pear_connection', {'op': 'cancel'}),
                 ('spotify_find', {'query': 'test'}),
                 ('spotify_player', {}), ('spotify_queue', {'query': 'test'}),
                 ('spotify_playback', {'command': 'pause'}),

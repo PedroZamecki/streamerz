@@ -226,6 +226,12 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
     table["titleless"] = true.into();
     table["strip"] = true.into();
     table["domain"] = "rewards".into();
+    let groups = match table["rows"].as_array_mut() {
+        Some(rows) => super::table::reward_groups(rows, book),
+        None => None,
+    };
+    drop(config);
+    super::table::decorate(engine, &mut table, "rewards.reward", groups);
     Ok(json!({"domain": "rewards", "tables": [table]}))
 }
 

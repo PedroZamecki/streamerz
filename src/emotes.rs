@@ -633,7 +633,7 @@ async fn fetch_twitch_cheermotes(
         return (HashMap::new(), HashMap::new(), true);
     };
     let headers = vec![
-        ("Client-Id".to_string(), crate::twitch::CLIENT_ID.to_string()),
+        ("Client-Id".to_string(), crate::twitch::client_id()),
         ("Authorization".to_string(), format!("Bearer {token}")),
     ];
     let mut url = format!("{}/bits/cheermotes", crate::twitch::HELIX_URL);
@@ -1559,7 +1559,7 @@ async fn fetch_twitch_account_emotes(
         };
     };
     let headers = vec![
-        ("Client-Id".to_string(), crate::twitch::CLIENT_ID.to_string()),
+        ("Client-Id".to_string(), crate::twitch::client_id()),
         ("Authorization".to_string(), format!("Bearer {token}")),
     ];
 

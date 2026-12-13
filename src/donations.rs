@@ -17,6 +17,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
+pub mod auth;
+
 // 1. Ko-fi Triggers (7001..=7005)
 pub const T_KOFI_DONATION: u32 = 7001;
 pub const T_KOFI_SUBSCRIPTION: u32 = 7002;
@@ -104,6 +106,140 @@ pub struct DonationsConfig {
     pub patreon_webhook_secret: String,
     pub donordrive_participant_id: String,
     pub donordrive_instance: String,
+    /// Streamlabs sign-in (OAuth2) and whether it connects; the socket token above is the legacy way.
+    #[serde(skip_serializing_if = "DonationOAuth::is_empty")]
+    pub streamlabs: DonationOAuth,
+    /// StreamElements sign-in (OAuth2); the JWT token above is the legacy way.
+    #[serde(skip_serializing_if = "DonationOAuth::is_empty")]
+    pub streamelements: DonationOAuth,
+}
+
+/// How Streamerz signs in to Streamlabs or StreamElements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// The provider's public Streamerz app: the Streamerz sign-in service adds the app secret.
+    #[default]
+    Hosted,
+    /// The user's own app, talking to the provider directly.
+    LocalApp,
+    /// A token pasted from the provider's dashboard.
+    Token,
+}
+
+impl AuthMethod {
+    pub const ALL: [AuthMethod; 3] = [AuthMethod::Hosted, AuthMethod::LocalApp, AuthMethod::Token];
+    pub fn id(self) -> &'static str {
+        match self {
+            AuthMethod::Hosted => "hosted",
+            AuthMethod::LocalApp => "local_app",
+            AuthMethod::Token => "token",
+        }
+    }
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+}
+
+/// One provider's sign-in: the chosen method, the user's own app and the account it signed in as.
+/// `enabled` is apart from the credentials: Disconnect keeps them and stays off until Connect.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DonationOAuth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<AuthMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<DonationAccount>,
+}
+
+impl DonationOAuth {
+    pub fn is_empty(&self) -> bool {
+        *self == DonationOAuth::default()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DonationAccount {
+    pub id: String,
+    pub name: String,
+    pub token: DonationToken,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DonationToken {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: u64,
+    /// Issued to the public Streamerz app: refreshed through the Streamerz sign-in service. Tokens from
+    /// the user's own app refresh directly with the provider.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+}
+
+impl DonationsConfig {
+    pub fn oauth(&self, provider: auth::Provider) -> &DonationOAuth {
+        match provider {
+            auth::Provider::Streamlabs => &self.streamlabs,
+            auth::Provider::StreamElements => &self.streamelements,
+        }
+    }
+    pub fn oauth_mut(&mut self, provider: auth::Provider) -> &mut DonationOAuth {
+        match provider {
+            auth::Provider::Streamlabs => &mut self.streamlabs,
+            auth::Provider::StreamElements => &mut self.streamelements,
+        }
+    }
+    /// The legacy token pasted for `provider` (Streamlabs' socket token, StreamElements' JWT).
+    pub fn legacy_token(&self, provider: auth::Provider) -> &str {
+        match provider {
+            auth::Provider::Streamlabs => self.streamlabs_token.trim(),
+            auth::Provider::StreamElements => self.streamelements_token.trim(),
+        }
+    }
+    pub fn legacy_token_mut(&mut self, provider: auth::Provider) -> &mut String {
+        match provider {
+            auth::Provider::Streamlabs => &mut self.streamlabs_token,
+            auth::Provider::StreamElements => &mut self.streamelements_token,
+        }
+    }
+    /// The saved method; one never chosen is Legacy token while only a token is saved, else Via Streamerz.
+    pub fn method(&self, provider: auth::Provider) -> AuthMethod {
+        let oauth = self.oauth(provider);
+        oauth
+            .method
+            .unwrap_or(if oauth.account.is_none() && !self.legacy_token(provider).is_empty() {
+                AuthMethod::Token
+            } else {
+                AuthMethod::Hosted
+            })
+    }
+    /// Whether the saved method has what it needs to connect (a token, or a signed-in account).
+    pub fn has_credentials(&self, provider: auth::Provider) -> bool {
+        match self.method(provider) {
+            AuthMethod::Token => !self.legacy_token(provider).is_empty(),
+            AuthMethod::Hosted | AuthMethod::LocalApp => self
+                .oauth(provider)
+                .account
+                .as_ref()
+                .is_some_and(|a| !a.token.access_token.is_empty() || !a.token.refresh_token.is_empty()),
+        }
+    }
+    /// Turned on (the default) rather than disconnected by hand.
+    pub fn enabled(&self, provider: auth::Provider) -> bool {
+        self.oauth(provider).enabled.unwrap_or(true)
+    }
+    /// Whether `provider` should be connected now: credentials for its method, and not disconnected.
+    pub fn wants(&self, provider: auth::Provider) -> bool {
+        self.enabled(provider) && self.has_credentials(provider)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -743,7 +879,7 @@ fn authentic(
         "kofi" | "ko-fi" => {
             let want = cfg.kofi_token.trim();
             if want.is_empty() {
-                crate::warn("Ko-fi: webhook taken without a check: set its verification token in Donations".into());
+                crate::warn("Ko-fi: webhook taken without a check: set its verification token in Integrations".into());
                 return Ok(());
             }
             if data["verification_token"].as_str().map(str::trim) == Some(want) {
@@ -755,7 +891,7 @@ fn authentic(
         "patreon" => {
             let secret = cfg.patreon_webhook_secret.trim();
             if secret.is_empty() {
-                crate::warn("Patreon: webhook taken without a check: set its secret in Donations".into());
+                crate::warn("Patreon: webhook taken without a check: set its secret in Integrations".into());
                 return Ok(());
             }
             let want = crate::fmt::hex(&hmac_md5(secret.as_bytes(), body));
@@ -974,7 +1110,8 @@ pub fn handle_webhook(engine: &Rc<Engine>, platform: &str, body: &[u8], signatur
 
 const SE_URL: &str = "wss://realtime.streamelements.com/socket.io/?EIO=3&transport=websocket";
 
-/// The running connections: each only while its token (or participant) is set.
+/// The running connections: each only while it is set up and not disconnected. `se_token` and
+/// `sl_token` hold the key of what runs (its token, or its signed-in account).
 #[derive(Default)]
 pub struct Live {
     se_token: Option<String>,
@@ -985,6 +1122,17 @@ pub struct Live {
     dd_task: Option<crate::emote_events::Abort>,
     pub streamelements: Rc<Cell<bool>>,
     pub streamlabs: Rc<Cell<bool>>,
+}
+
+impl Live {
+    /// Whether a connection task runs for `provider` (connected or retrying).
+    #[cfg(test)]
+    pub(crate) fn running(&self, provider: auth::Provider) -> bool {
+        match provider {
+            auth::Provider::Streamlabs => self.sl_task.is_some(),
+            auth::Provider::StreamElements => self.se_task.is_some(),
+        }
+    }
 }
 
 /// Bounded FIFO set of seen event IDs so reconnects never replay duplicate events or leak memory.
@@ -1143,8 +1291,20 @@ async fn socket_io(
     }
 }
 
+/// Where a socket.io service's connection comes from: a fixed address (a legacy token), or a signed-in
+/// account whose tokens are renewed and asked again before each attempt.
+pub(crate) enum Source {
+    Fixed {
+        url: String,
+        secret: Option<String>,
+        hello: Option<String>,
+    },
+    OAuth(auth::Provider),
+}
+
 /// Keep reconnecting a socket.io service, a minute apart; the Connected and Disconnected triggers
 /// follow the connection. A refused token stops retrying until the token changes or Retry is pressed.
+#[cfg(test)]
 async fn keep(
     e: Rc<Engine>,
     who: &'static str,
@@ -1154,13 +1314,44 @@ async fn keep(
     up: Rc<Cell<bool>>,
     handle: fn(&Rc<Engine>, &str, &Value),
 ) {
+    keep_source(e, who, Source::Fixed { url, secret, hello }, up, handle).await
+}
+
+/// The same for any source. A signed-in account that is refused renews its sign-in once and tries
+/// again at once; refused again, it stops until the user signs in again or presses Retry.
+async fn keep_source(
+    e: Rc<Engine>,
+    who: &'static str,
+    source: Source,
+    up: Rc<Cell<bool>>,
+    handle: fn(&Rc<Engine>, &str, &Value),
+) {
     let status_key = if who == "Streamlabs" {
         "streamlabs"
     } else {
         "streamelements"
     };
     let mut seen = SeenIds::new(512);
+    let (mut force, mut renewed) = (false, false);
     loop {
+        let (url, hello, secret) = match &source {
+            Source::Fixed { url, secret, hello } => (url.clone(), hello.clone(), secret.clone()),
+            Source::OAuth(provider) => match auth::prepare(&e, *provider, std::mem::take(&mut force)).await {
+                Ok(ready) => (ready.url, ready.hello, ready.secret),
+                Err(auth::Fail::Retry(why)) => {
+                    crate::warn(format!("{why}; trying again in a minute"));
+                    crate::core::status::record_failure(status_key, crate::core::status::Failure::Connect);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
+                Err(auth::Fail::Stop(why)) => {
+                    crate::warn(why);
+                    crate::core::status::record_failure(status_key, crate::core::status::Failure::Handshake);
+                    crate::host::changed();
+                    return;
+                }
+            },
+        };
         let end = socket_io(&url, hello.clone(), |name, d| {
             match (who, name) {
                 // Streamlabs checks the token before it lets the socket connect; StreamElements after.
@@ -1173,7 +1364,7 @@ async fn keep(
                     handle(&e, "authenticated", &Value::Null);
                 }
                 ("StreamElements", "unauthorized") => {
-                    return Some(SocketEnd::Refused("the JWT token was refused".into()));
+                    return Some(SocketEnd::Refused("the sign-in was refused".into()));
                 }
                 ("StreamElements", "event") => {
                     let id = d["_id"]
@@ -1230,6 +1421,22 @@ async fn keep(
         })
         .await;
         let was_up = up.replace(false);
+        if was_up {
+            renewed = false;
+        }
+        // A signed-in account refused: renew its sign-in once before giving up.
+        if let (SocketEnd::Refused(why), Source::OAuth(_), false) = (&end, &source, renewed) {
+            renewed = true;
+            force = true;
+            crate::warn(format!(
+                "{who}: {}; renewing the sign-in",
+                redact_secrets(why, secret.as_deref())
+            ));
+            if was_up {
+                handle(&e, "disconnected", &Value::Null);
+            }
+            continue;
+        }
         let (failure, why, stop) = match end {
             SocketEnd::Connect(why) => (crate::core::status::Failure::Connect, why, false),
             SocketEnd::Refused(why) => (crate::core::status::Failure::Handshake, why, true),
@@ -1370,65 +1577,77 @@ async fn donordrive(e: Rc<Engine>, base: String, id: String) {
     }
 }
 
-impl Engine {
-    /// Start, restart or stop one donation provider (StreamElements, Streamlabs, or DonorDrive).
-    fn sync_streamelements(self: &Rc<Self>, live: &mut Live, token: &str, force: bool) -> bool {
-        let se = token.trim();
-        if !force && live.se_token.as_deref() == Some(se) {
-            return false;
-        }
-        live.se_task = None;
-        crate::core::status::clear_failure("streamelements");
-        let changed = live.streamelements.replace(false);
-        if changed {
-            handle_streamelements(self, "disconnected", &Value::Null);
-        }
-        if !se.is_empty() {
-            let hello = json!(["authenticate", {"method": "jwt", "token": se}]);
-            let (up, url) = (live.streamelements.clone(), SE_URL.to_string());
-            let hello = Some(format!("42{hello}"));
-            live.se_task = Some(crate::emote_events::Abort(tokio::task::spawn_local(keep(
-                self.clone(),
-                "StreamElements",
-                url,
-                Some(se.to_string()),
-                hello,
-                up,
-                handle_streamelements,
-            ))));
-        }
-        live.se_token = Some(se.to_owned());
-        changed
+/// What a provider's connection should be now: its key (a change restarts it) and source, or None.
+fn plan(cfg: &DonationsConfig, provider: auth::Provider) -> Option<(String, Source)> {
+    if !cfg.wants(provider) {
+        return None;
     }
+    match cfg.method(provider) {
+        AuthMethod::Token => {
+            let token = cfg.legacy_token(provider).to_owned();
+            let (url, hello) = match provider {
+                auth::Provider::StreamElements => (SE_URL.to_owned(), Some(auth::se_hello("jwt", &token))),
+                auth::Provider::Streamlabs => (auth::streamlabs_socket_url(&token), None),
+            };
+            Some((
+                format!("token:{token}"),
+                Source::Fixed {
+                    url,
+                    secret: Some(token),
+                    hello,
+                },
+            ))
+        }
+        method => {
+            let oauth = cfg.oauth(provider);
+            let id = oauth.account.as_ref().map_or("", |a| a.id.as_str());
+            // Renewed tokens are saved by the connection itself: they don't restart it.
+            Some((
+                format!("oauth:{}:{id}:{}", method.id(), oauth.client_id.trim()),
+                Source::OAuth(provider),
+            ))
+        }
+    }
+}
 
-    fn sync_streamlabs(self: &Rc<Self>, live: &mut Live, token: &str, force: bool) -> bool {
-        let sl = token.trim();
-        if !force && live.sl_token.as_deref() == Some(sl) {
+impl Engine {
+    /// Start, restart or stop Streamlabs or StreamElements to match the settings.
+    fn sync_provider(
+        self: &Rc<Self>,
+        live: &mut Live,
+        cfg: &DonationsConfig,
+        provider: auth::Provider,
+        force: bool,
+    ) -> bool {
+        let plan = plan(cfg, provider);
+        let key = plan.as_ref().map(|(key, _)| key.clone()).unwrap_or_default();
+        let (saved, task, flag) = match provider {
+            auth::Provider::StreamElements => (&mut live.se_token, &mut live.se_task, live.streamelements.clone()),
+            auth::Provider::Streamlabs => (&mut live.sl_token, &mut live.sl_task, live.streamlabs.clone()),
+        };
+        if !force && saved.as_deref() == Some(key.as_str()) {
             return false;
         }
-        live.sl_task = None;
-        crate::core::status::clear_failure("streamlabs");
-        let changed = live.streamlabs.replace(false);
+        *task = None;
+        crate::core::status::clear_failure(provider.slug());
+        let changed = flag.replace(false);
+        let handle: fn(&Rc<Engine>, &str, &Value) = match provider {
+            auth::Provider::StreamElements => handle_streamelements,
+            auth::Provider::Streamlabs => handle_streamlabs,
+        };
         if changed {
-            handle_streamlabs(self, "disconnected", &Value::Null);
+            handle(self, "disconnected", &Value::Null);
         }
-        if !sl.is_empty() {
-            let url = format!(
-                "wss://sockets.streamlabs.com/socket.io/?token={}&EIO=3&transport=websocket",
-                crate::commands::url_encode(sl)
-            );
-            let up = live.streamlabs.clone();
-            live.sl_task = Some(crate::emote_events::Abort(tokio::task::spawn_local(keep(
+        if let Some((_, source)) = plan {
+            *task = Some(crate::emote_events::Abort(tokio::task::spawn_local(keep_source(
                 self.clone(),
-                "Streamlabs",
-                url,
-                Some(sl.to_string()),
-                None,
-                up,
-                handle_streamlabs,
+                provider.name(),
+                source,
+                flag,
+                handle,
             ))));
         }
-        live.sl_token = Some(sl.to_owned());
+        *saved = Some(key);
         changed
     }
 
@@ -1458,8 +1677,8 @@ impl Engine {
         let cfg = self.config().donations.clone();
         let mut live = self.donations.borrow_mut();
         let changed = match provider {
-            "streamelements" => self.sync_streamelements(&mut live, &cfg.streamelements_token, true),
-            "streamlabs" => self.sync_streamlabs(&mut live, &cfg.streamlabs_token, true),
+            "streamelements" => self.sync_provider(&mut live, &cfg, auth::Provider::StreamElements, true),
+            "streamlabs" => self.sync_provider(&mut live, &cfg, auth::Provider::Streamlabs, true),
             "donordrive" => {
                 self.sync_donordrive(
                     &mut live,
@@ -1481,8 +1700,8 @@ impl Engine {
     pub fn donations_retry(self: &Rc<Self>) {
         let cfg = self.config().donations.clone();
         let mut live = self.donations.borrow_mut();
-        let changed = self.sync_streamelements(&mut live, &cfg.streamelements_token, true)
-            | self.sync_streamlabs(&mut live, &cfg.streamlabs_token, true);
+        let changed = self.sync_provider(&mut live, &cfg, auth::Provider::StreamElements, true)
+            | self.sync_provider(&mut live, &cfg, auth::Provider::Streamlabs, true);
         self.sync_donordrive(
             &mut live,
             &cfg.donordrive_instance,
@@ -1499,8 +1718,8 @@ impl Engine {
     pub fn donations_sync(self: &Rc<Self>) {
         let cfg = self.config().donations.clone();
         let mut live = self.donations.borrow_mut();
-        let changed = self.sync_streamelements(&mut live, &cfg.streamelements_token, false)
-            | self.sync_streamlabs(&mut live, &cfg.streamlabs_token, false);
+        let changed = self.sync_provider(&mut live, &cfg, auth::Provider::StreamElements, false)
+            | self.sync_provider(&mut live, &cfg, auth::Provider::Streamlabs, false);
         self.sync_donordrive(
             &mut live,
             &cfg.donordrive_instance,

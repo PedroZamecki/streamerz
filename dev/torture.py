@@ -799,7 +799,7 @@ def main():
         if not HIDDEN:
             page_names = ["Chat", "Stream", "Accounts", "Community", "Moderation", "Polls", "Rewards", "Actions",
                           "Commands", "Timers", "Files", "Overlays", "Sounds", "Queues", "Groups", "Plugins",
-                          "Servers", "Stream Apps", "Integrations", "Donations", "Globals", "History", "Settings",
+                          "Servers", "Stream Apps", "Integrations", "Globals", "History", "Settings",
                           "MCP", "Log"]
         name = "torture reply"
     else:

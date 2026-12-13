@@ -14,6 +14,28 @@ const ID: &str = "streamerz.song-requests";
 const VERSION: &str = "2.1.0";
 const ITEM_KEY: &str = "streamerzSongRequestOperation";
 
+/// What tells one song request template from another: its group, id and version, the sub-action that
+/// takes the requests and the variable with its reply. The install and update below serve them all.
+pub(crate) struct Spec {
+    pub group: &'static str,
+    pub id: &'static str,
+    pub version: &'static str,
+    pub sub: u64,
+    /// `%spotifyReply%`: the replies say it.
+    pub reply: &'static str,
+    /// Installs from before template ids (Spotify only) are recognized by their settings.
+    pub legacy: bool,
+}
+
+pub(crate) const SPEC: Spec = Spec {
+    group: GROUP,
+    id: ID,
+    version: VERSION,
+    sub: 99802,
+    reply: "%spotifyReply%",
+    legacy: true,
+};
+
 const ADDED_REPLY_V1: &str = "%spotifyArtist% - %spotifyTitle% requested by @%user% has been added to the queue (#%spotifyPosition%, plays in %spotifyTimeToPlay%).";
 
 fn text(name: &str, label: &str, default: &str, description: &str) -> Def {
@@ -27,7 +49,7 @@ fn text(name: &str, label: &str, default: &str, description: &str) -> Def {
     }
 }
 
-fn choice(name: &str, label: &str, options: &[&str], default: &str, description: &str) -> Def {
+pub(super) fn choice(name: &str, label: &str, options: &[&str], default: &str, description: &str) -> Def {
     Def {
         name: name.into(),
         label: label.into(),
@@ -87,7 +109,7 @@ const REPLIES: &[(&str, &str, &str)] = &[
     ("msgClosed", "Reply: requests closed", "@%user% song requests are closed right now."),
 ];
 
-fn meta() -> Meta {
+pub(super) fn meta() -> Meta {
     let said = "Can use %user%, %spotifyTitle%, %spotifyArtist%, %spotifyPosition%, %spotifyTimeToPlay%, %spotifyList%, %spotifyRequestedBy%, %spotifyVotes%, %spotifyVolume% and %spotifyError%.";
     let mut variables = vec![
         number(
@@ -215,6 +237,9 @@ fn meta() -> Meta {
             version: VERSION.into(),
             author: "Streamerz".into(),
             requires: vec!["spotify".into()],
+            hide_actions: true,
+            icon: "brand:spotify".into(),
+            category: "music".into(),
             ..Default::default()
         },
         ..Default::default()
@@ -231,14 +256,14 @@ fn on_platform(platform: &str, inner: Vec<Obj>) -> Obj {
 }
 
 /// The reply on the platform the command came from, unless there is nothing to say.
-fn replies() -> Vec<Obj> {
+fn replies(reply: &str) -> Vec<Obj> {
     ["twitch", "youtube", "kick", "tiktok"]
         .iter()
         .map(|p| {
             let said = with(
                 new_sub(120),
-                json!({"input": "%spotifyReply%", "operation": 8, "value": "",
-                    "subActions": [with(new_sub(99901), json!({"subActions": [say(p, "%spotifyReply%")]})), new_sub(99902)]}),
+                json!({"input": reply, "operation": 8, "value": "",
+                    "subActions": [with(new_sub(99901), json!({"subActions": [say(p, reply)]})), new_sub(99902)]}),
             );
             on_platform(p, vec![said])
         })
@@ -246,6 +271,10 @@ fn replies() -> Vec<Obj> {
 }
 
 pub fn made() -> Made {
+    build(&SPEC, meta(), include_bytes!("../../assets/icons/spotify.png"))
+}
+
+pub(super) fn build(spec: &Spec, meta: Meta, icon: &[u8]) -> Made {
     let mut made = Made::default();
     // The replies to what goes wrong are the same for every command.
     let mut common = json!({"blockedUsers": "%group.blockedUsers%"});
@@ -272,7 +301,7 @@ pub fn made() -> Made {
             common[*name] = format!("%group.{name}%").into();
         }
     }
-    let request = json!({
+    let mut request = json!({
         "operation": "request", "query": "%rawInput%", "who": "%group.who%", "open": "%group.open%",
         "maxPerUser": "%group.maxPerUser%", "maxPerSubscriber": "%group.maxPerSubscriber%",
         "unlimitedWho": "%group.unlimitedWho%", "maxLengthMs": "%group.maxLength%",
@@ -280,6 +309,9 @@ pub fn made() -> Made {
         "blockedArtists": "%group.blockedArtists%", "blockedSongs": "%group.blockedSongs%",
         "reply": "%group.msgAdded%",
     });
+    if meta.variables.iter().any(|d| d.name == "insert") {
+        request["insert"] = "%group.insert%".into();
+    }
     let control = |op: &str, reply: &str| json!({"operation": op, "who": "%group.controlWho%", "reply": format!("%group.{reply}%")});
     // (name, aliases, cooldown in seconds, what the sub-action is told)
     let all: [(&str, &str, u64, Value); 13] = [
@@ -348,33 +380,40 @@ pub fn made() -> Made {
                 f.entry(k.clone()).or_insert(v.clone());
             }
         }
-        let mut c = command(&format!("Song requests: {what}"), alias, "", cooldown);
-        c.commands[0].insert("group".into(), GROUP.into());
+        let name = format!("{}: {what}", spec.group);
+        let mut c = command(&name, alias, "", cooldown);
+        c.commands[0].insert("group".into(), spec.group.into());
         let id = c.commands[0]["id"].as_str().unwrap_or_default().to_string();
-        let mut subs = vec![with(new_sub(99802), fields)];
-        subs.extend(replies());
-        let mut a = action(&format!("Song requests: {what}"), &[], subs);
-        a.group = GROUP.into();
+        let mut subs = vec![with(new_sub(spec.sub), fields)];
+        subs.extend(replies(spec.reply));
+        let mut a = action(&name, &[], subs);
+        a.group = spec.group.into();
         a.rest.insert(ITEM_KEY.into(), a.sub_actions[0]["operation"].clone());
         a.triggers = vec![with(new_trigger(401), json!({"commandId": id}))];
         made.actions.push(a);
         made.commands.extend(c.commands);
     }
-    made.groups.push((GROUP.into(), meta()));
-    made.icons
-        .push((GROUP.into(), include_bytes!("../../assets/icons/spotify.png").to_vec()));
+    made.groups.push((spec.group.into(), meta));
+    made.icons.push((spec.group.into(), icon.to_vec()));
     made
 }
 
 /// Finds versioned installs even after a rename, then recognizes the shipped version without an ID.
+#[cfg(test)]
 pub(crate) fn installed(c: &crate::Config) -> Option<(String, String)> {
+    installed_of(c, &SPEC)
+}
+
+/// [`installed`] for any song request template.
+pub(crate) fn installed_of(c: &crate::Config, spec: &Spec) -> Option<(String, String)> {
     let mut legacy = None;
     for group in crate::groups::all(c) {
         let old = crate::groups::meta(c, &group);
-        if old.template.id == ID {
+        if old.template.id == spec.id {
             return Some((group, old.template.version));
         }
-        if old.template.id.is_empty()
+        if spec.legacy
+            && old.template.id.is_empty()
             && old.variables.iter().any(|d| d.name == "msgAdded")
             && old.variables.iter().any(|d| d.name == "blockedArtists")
             && c.actions.actions.iter().any(|a| {
@@ -397,8 +436,9 @@ pub(crate) fn install(c: &mut crate::Config, made: Made) -> Result<String, Strin
 }
 
 /// What [`install`] would do here, changing nothing. Err: it would not run, and why.
+#[cfg(test)]
 pub(crate) fn preview(c: &crate::Config, options: Options) -> Result<Plan, String> {
-    decide(c, &made(), options).map(|d| d.plan)
+    decide(c, &made(), options, &SPEC).map(|d| d.plan)
 }
 
 /// What becomes of one of the template's actions here.
@@ -414,8 +454,8 @@ enum Fate {
 }
 
 /// What installing `made` here will do, and to which actions.
-struct Decision {
-    plan: Plan,
+pub(crate) struct Decision {
+    pub(crate) plan: Plan,
     /// The group and version here, unless it is new.
     installed: Option<(String, String)>,
     /// For each of the template's actions: the one here, and what becomes of it.
@@ -424,16 +464,16 @@ struct Decision {
     copies: Vec<String>,
 }
 
-fn decide(c: &crate::Config, made: &Made, options: Options) -> Result<Decision, String> {
-    let Some((group, version)) = installed(c) else {
-        if crate::groups::exists(c, GROUP) {
+pub(crate) fn decide(c: &crate::Config, made: &Made, options: Options, spec: &Spec) -> Result<Decision, String> {
+    let Some((group, version)) = installed_of(c, spec) else {
+        if crate::groups::exists(c, spec.group) {
             return Err(crate::i18n::tr("automation.recipe_song_group_exists").into());
         }
         return Ok(Decision {
             plan: Plan {
                 state: "new".into(),
-                group: GROUP.into(),
-                version: VERSION.into(),
+                group: spec.group.into(),
+                version: spec.version.into(),
                 added: made.actions.iter().map(|a| a.name.clone()).collect(),
                 ..Plan::default()
             },
@@ -442,12 +482,12 @@ fn decide(c: &crate::Config, made: &Made, options: Options) -> Result<Decision, 
             copies: Vec::new(),
         });
     };
-    let step = crate::package::classify(&version, VERSION);
+    let step = crate::package::classify(&version, spec.version);
     let mut plan = Plan {
         state: step.name().into(),
         group: group.clone(),
         have: version.clone(),
-        version: VERSION.into(),
+        version: spec.version.into(),
         ..Plan::default()
     };
     if step == Step::Same && !options.replace_changed && !options.activate_new {
@@ -461,7 +501,7 @@ fn decide(c: &crate::Config, made: &Made, options: Options) -> Result<Decision, 
     if step == Step::Downgrade && !options.allow_downgrade {
         return Err(crate::i18n::trf(
             "templates.plan.newer_here",
-            &[("group", &group), ("have", &version), ("version", VERSION)],
+            &[("group", &group), ("have", &version), ("version", spec.version)],
         ));
     }
 
@@ -483,7 +523,7 @@ fn decide(c: &crate::Config, made: &Made, options: Options) -> Result<Decision, 
                             && old
                                 .sub_actions
                                 .first()
-                                .is_some_and(|sub| sub["type"] == 99802 && sub["operation"] == *key)
+                                .is_some_and(|sub| sub["type"] == spec.sub && sub["operation"] == *key)
                             && old.triggers.iter().any(|trigger| trigger["type"] == 401)))
             })
             .collect();
@@ -533,23 +573,34 @@ fn decide(c: &crate::Config, made: &Made, options: Options) -> Result<Decision, 
 /// settings where something was (translated replies, extra sub-actions, aliases, who can use it and
 /// whether it is on stay). The same version changes nothing unless an override was requested.
 /// A newer version here is left alone unless `allow_downgrade`. Gives the first action and the plan.
-pub(crate) fn install_with(c: &mut crate::Config, mut made: Made, options: Options) -> Result<(String, Plan), String> {
+#[cfg(test)]
+pub(crate) fn install_with(c: &mut crate::Config, made: Made, options: Options) -> Result<(String, Plan), String> {
+    install_with_of(c, made, options, &SPEC)
+}
+
+/// [`install_with`] for any song request template.
+pub(crate) fn install_with_of(
+    c: &mut crate::Config,
+    mut made: Made,
+    options: Options,
+    spec: &Spec,
+) -> Result<(String, Plan), String> {
     let Decision {
         plan,
         installed: here,
         matches,
         copies,
-    } = decide(c, &made, options)?;
+    } = decide(c, &made, options, spec)?;
     let Some((group, version)) = here else {
         let first = made.actions.first().map(|a| a.id.clone()).unwrap_or_default();
         made.add_to(c)?;
-        for a in c.actions.actions.iter_mut().filter(|a| a.group == GROUP) {
+        for a in c.actions.actions.iter_mut().filter(|a| a.group == spec.group) {
             let origin = crate::package::action_fingerprint(a);
             a.rest.insert(ORIGIN.into(), origin.into());
         }
         return Ok((first, plan));
     };
-    let step = crate::package::classify(&version, VERSION);
+    let step = crate::package::classify(&version, spec.version);
     if matches.is_empty() {
         let first = c
             .actions
@@ -583,7 +634,8 @@ pub(crate) fn install_with(c: &mut crate::Config, mut made: Made, options: Optio
             }
         }
         // These are the existing file descriptors, which avoid touching any overlay files on disk.
-        let use_new_default = version == "1.0.0"
+        let use_new_default = spec.legacy
+            && version == "1.0.0"
             && c.action_group_variables
                 .get(&group)
                 .is_some_and(|values| values["msgAdded"] == ADDED_REPLY_V1);
@@ -611,7 +663,7 @@ pub(crate) fn install_with(c: &mut crate::Config, mut made: Made, options: Optio
                         let origin = crate::package::action_fingerprint(existing);
                         existing.rest.insert(ORIGIN.into(), origin.into());
                     }
-                    Fate::Merge => merge_steps(&mut existing.sub_actions, &action.sub_actions),
+                    Fate::Merge => merge_steps(&mut existing.sub_actions, &action.sub_actions, spec),
                     Fate::Keep | Fate::Add => {}
                 }
                 if first.is_empty() {
@@ -663,11 +715,11 @@ fn generated(value: &Value) -> bool {
 /// Bring changed steps up to date without losing what was changed: the song request step gets the
 /// fields it lacks and the new settings in place of the old ones, a field typed in stays, and the
 /// replies are added when none of the steps says `%spotifyReply%`. Nothing is removed or reordered.
-fn merge_steps(old: &mut Vec<crate::model::Obj>, new: &[crate::model::Obj]) {
+fn merge_steps(old: &mut Vec<crate::model::Obj>, new: &[crate::model::Obj], spec: &Spec) {
     let Some(want) = new.first() else { return };
     if let Some(item) = old
         .iter_mut()
-        .find(|s| s["type"] == 99802 && s.get("operation") == want.get("operation"))
+        .find(|s| s["type"] == spec.sub && s.get("operation") == want.get("operation"))
     {
         for (key, value) in want {
             if ["id", "parentId", "index"].contains(&key.as_str()) {
@@ -686,9 +738,7 @@ fn merge_steps(old: &mut Vec<crate::model::Obj>, new: &[crate::model::Obj]) {
     }
     let mut replies = false;
     crate::edit::walk(old, &mut |o| {
-        replies |= o
-            .values()
-            .any(|v| v.as_str().is_some_and(|s| s.contains("%spotifyReply%")));
+        replies |= o.values().any(|v| v.as_str().is_some_and(|s| s.contains(spec.reply)));
     });
     // The replies, or those of a platform the template answers on since (TikTok, in 2.1.0). Replies
     // made here another way are left as they are.

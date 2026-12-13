@@ -50,7 +50,7 @@ pub fn names(c: &Config) -> Names {
 
 /// The title of a sub-action type.
 pub fn sub_title(k: u64) -> String {
-    if let Some(title) = picker::spotify_player_title(k as u32) {
+    if let Some(title) = picker::player_title(k as u32) {
         return title.to_string();
     }
     match k {
@@ -352,7 +352,7 @@ pub fn sub_icon(code: u32) -> &'static str {
         return "puzzle";
     };
     let (_, name, category, _) = SUB_ACTION_INFO[i];
-    let title = picker::spotify_player_title(code).unwrap_or(name);
+    let title = picker::player_title(code).unwrap_or(name);
     let category = if category.is_empty() { "Core/General" } else { category };
     let top = category.rsplit('/').next().unwrap_or(category).trim();
     super::pick_icons::item(title, super::pick_icons::group(top))

@@ -17,6 +17,7 @@ pub enum Service {
     Obs,
     Slobs,
     Spotify,
+    Pear,
     StreamElements,
     Streamlabs,
     Kofi,
@@ -35,6 +36,7 @@ impl Service {
             Self::Obs => "obs",
             Self::Slobs => "slobs",
             Self::Spotify => "spotify",
+            Self::Pear => "pear",
             Self::StreamElements => "streamelements",
             Self::Streamlabs => "streamlabs",
             Self::Kofi => "kofi",
@@ -53,6 +55,7 @@ impl Service {
             Self::Obs => "OBS Studio",
             Self::Slobs => "Streamlabs Desktop",
             Self::Spotify => "Spotify",
+            Self::Pear => "Pear Desktop",
             Self::StreamElements => "StreamElements",
             Self::Streamlabs => "Streamlabs",
             Self::Kofi => "Ko-fi",
@@ -232,6 +235,8 @@ pub fn sub_action(code: u32) -> Vec<Need> {
     match top {
         "OBS Studio" => vec![Need::Service(Service::Obs, Level::Connected)],
         "Streamlabs Desktop" => vec![Need::Service(Service::Slobs, Level::Connected)],
+        _ if (99930..=99932).contains(&code) => vec![],
+        _ if category.starts_with("Integrations/Pear Desktop") => vec![Need::Service(Service::Pear, Level::Connected)],
         _ if category.starts_with("Integrations/Spotify") => vec![Need::Service(Service::Spotify, Level::Login)],
         _ => Vec::new(),
     }
@@ -296,6 +301,9 @@ pub fn trigger(code: u32) -> Vec<Need> {
     }
     if raw.starts_with("DonorDrive") {
         return vec![Need::Service(Service::DonorDrive, Level::Configured)];
+    }
+    if raw.starts_with("Pear") {
+        return at(Service::Pear);
     }
     if raw.starts_with("Spotify") {
         return at(Service::Spotify);
@@ -467,11 +475,16 @@ mod tests {
                 continue;
             }
             let top = category.split('/').next().unwrap_or_default();
-            let local = category.ends_with("/User Groups") || category == "Twitch/Sub Counter" || code == 550;
+            // The Pear Desktop requests' switches change the template's group, not Pear Desktop.
+            let local = category.ends_with("/User Groups")
+                || category == "Twitch/Sub Counter"
+                || code == 550
+                || (99930..=99932).contains(&code);
             let wanted = matches!(
                 top,
                 "Twitch" | "Kick" | "YouTube" | "TikTok" | "OBS Studio" | "Streamlabs Desktop"
-            ) || category.starts_with("Integrations/Spotify");
+            ) || category.starts_with("Integrations/Spotify")
+                || category.starts_with("Integrations/Pear Desktop");
             assert_eq!(!sub_action(code).is_empty(), wanted && !local, "{code} {category}");
         }
     }

@@ -4,6 +4,7 @@
 
 mod automation;
 pub mod clock;
+pub mod pear_songs;
 pub mod songs;
 pub mod speech;
 
@@ -65,8 +66,16 @@ pub struct Template {
 }
 
 impl Template {
+    pub(crate) fn song_spec(&self) -> Option<&'static songs::Spec> {
+        match self.name {
+            pear_songs::NAME => Some(&pear_songs::SPEC),
+            "Song requests (Spotify)" => Some(&songs::SPEC),
+            _ => None,
+        }
+    }
     pub fn title(&self) -> &'static str {
         let key = match self.name {
+            pear_songs::NAME => "automation.recipe_pear",
             "Song requests (Spotify)" => "automation.recipe_songs",
             "Read chat aloud" => "automation.recipe_tts",
             "Welcome first chatters" => "automation.recipe_welcome",
@@ -220,6 +229,11 @@ pub const TEMPLATES: &[Template] = &[
         name: "Song requests (Spotify)",
         about: "automation.recipe_songs_about",
         make: songs::made,
+    },
+    Template {
+        name: pear_songs::NAME,
+        about: "automation.recipe_pear_about",
+        make: pear_songs::made,
     },
     Template {
         name: "Read chat aloud",

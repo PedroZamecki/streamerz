@@ -1,4 +1,5 @@
-//! Pages made of sections of labelled rows: Settings, Notifications and Donations.
+//! Pages made of sections of labelled rows: Settings, Notifications, Integrations and the legacy
+//! Donations domain.
 //!
 //! A row has a label and an explanation, then optionally a status line and one control: a switch, a
 //! choice (stored as its index), text, or buttons. Frontends draw them; `set` and `act` change things,
@@ -173,8 +174,20 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
         button("open_github", tr("btn.open_github"), "external-link"),
     );
     about["logo"] = true.into();
+    let mut first = vec![about, updates];
+    // Quick Configure, found by searching Settings too.
+    if config.workspace.is_automation() {
+        let mut open = button("quick_configure", tr("setup.open"), "sliders-horizontal");
+        open["buttons"][0]["go"] = super::setup::PAGE.into();
+        first.push(row(
+            "quick_configure",
+            tr("nav.page.quick_configure"),
+            tr("setup.settings_about"),
+            open,
+        ));
+    }
     let mut blocks = vec![
-        section(tr("settings.about"), "info", vec![about, updates]),
+        section(tr("settings.about"), "info", first),
         section(
             tr("settings.appearance"),
             "sun",
@@ -400,7 +413,50 @@ fn integrations(engine: &Rc<Engine>) -> Vec<Value> {
     vec![
         section("", "", vec![json!({"about": tr("accounts.integrations.intro")})]),
         block,
+        pear_card(engine),
     ]
+}
+
+fn pear_card(engine: &Rc<Engine>) -> Value {
+    use crate::pear::State;
+    let (health, text, action, label, icon) = match engine.pear.state() {
+        State::Off => ("off", tr("conns.off"), "pear.connect", tr("btn.connect"), "plug"),
+        State::Connected => (
+            "up",
+            tr("conns.connected"),
+            "pear.disconnect",
+            tr("btn.disconnect"),
+            "unplug",
+        ),
+        State::Waiting => ("standby", tr("pear.waiting"), "pear.cancel", tr("dialogs.cancel"), "x"),
+        State::Connecting | State::Reconnecting => (
+            "standby",
+            tr("pear.connecting"),
+            "pear.disconnect",
+            tr("btn.disconnect"),
+            "unplug",
+        ),
+        State::Attention(_) => ("down", tr("pear.failed"), "pear.connect", tr("btn.connect"), "plug"),
+    };
+    let about = match engine.pear.state() {
+        State::Attention(p) => tr(p.key()),
+        _ => tr("pear.about"),
+    };
+    let mut block = section(
+        "Pear Desktop",
+        "",
+        vec![
+            json!({"status":{"health":health,"text":text},"control":{"type":"buttons","buttons":[
+                {"id":action,"label":label,"icon":icon,"keepLabel":true},
+                {"id":"pear.configure","label":tr("btn.configure"),"icon":"sliders-horizontal","form":"integration_pear","iconOnly":true}
+            ]}}),
+            json!({"about":about}),
+        ],
+    );
+    block["brand"] = "peardesktop".into();
+    block["inline"] = true.into();
+    block["card"] = true.into();
+    block
 }
 
 fn spotify(engine: &Rc<Engine>) -> Vec<Value> {
@@ -548,6 +604,9 @@ pub fn mcp_connection(config: &crate::Config, about: &str) -> Value {
 
 /// Change one setting by its row key. Choices arrive as their index.
 pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Result<Value, String> {
+    if super::setup::supports(domain) {
+        return super::setup::set(key, value);
+    }
     if domain == "settings" {
         if let Some(key) = key.strip_prefix("notification.") {
             return set(engine, "notifications", key, value);
@@ -724,6 +783,12 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
     let accepted = Ok(json!({"accepted": true}));
     match (domain, action) {
         ("obs_companion", _) => super::preflight::act(engine, action),
+        ("integrations", "pear.connect") | ("integrations", "pear.retry") => crate::pear::connect(engine),
+        ("integrations", "pear.cancel") => crate::pear::cancel(engine),
+        ("integrations", "pear.disconnect") => crate::pear::disconnect(engine),
+        ("integrations", _) => super::integrations::act(engine, action),
+        // The old Donations page's buttons, for callers that still use its domain.
+        ("donations", _) => super::integrations::act(engine, action),
         ("spotify", "open_dashboard") => {
             crate::oauth::open_browser("https://developer.spotify.com/dashboard");
             accepted

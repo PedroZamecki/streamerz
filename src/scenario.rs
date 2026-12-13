@@ -700,7 +700,8 @@ mod tests {
     }
 
     /// The ratchet: every trigger and every sub-action the engine runs is in a scenario, or excluded
-    /// with a reason (`tests/scenarios/excluded.json`), or still on its `todo` list. Sub-actions the
+    /// with a reason (`tests/scenarios/excluded.json`; a sub-action only with the unit test that runs
+    /// it), or still on its `todo` list. Sub-actions the
     /// engine doesn't run are tested by `unsupported_sub_actions_are_skipped`. A code covered by a
     /// scenario must leave `todo`.
     #[test]
@@ -713,22 +714,32 @@ mod tests {
             sub.extend(b);
         }
         let ex: Value = serde_json::from_str(&std::fs::read_to_string(root.join("excluded.json")).unwrap()).unwrap();
-        let excluded: std::collections::BTreeSet<u64> = ex["triggers"]
+        let listed = |key: &str| -> std::collections::BTreeSet<u64> {
+            ex[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|e| {
+                    assert!(e["why"].as_str().is_some_and(|w| !w.is_empty()), "no reason: {e}");
+                    // A unit test named for it must be there: `module::tests::name`.
+                    if let Some(t) = e["test"].as_str() {
+                        let (path, name) = t.rsplit_once("::tests::").expect("module::tests::name");
+                        let file = root.join("../src").join(path.replace("::", "/") + ".rs");
+                        let code = std::fs::read_to_string(&file).unwrap_or_else(|_| panic!("no {}", file.display()));
+                        assert!(code.contains(&format!("fn {name}()")), "no test {t}");
+                    }
+                    codes_in(e["codes"].as_str().unwrap())
+                })
+                .collect()
+        };
+        let excluded = listed("triggers");
+        // A sub-action can only be listed with the unit test that runs it.
+        let covered = listed("subActions");
+        assert!(ex["subActions"]
             .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|e| {
-                assert!(e["why"].as_str().is_some_and(|w| !w.is_empty()), "no reason: {e}");
-                // A unit test named for it must be there: `module::tests::name`.
-                if let Some(t) = e["test"].as_str() {
-                    let (path, name) = t.rsplit_once("::tests::").expect("module::tests::name");
-                    let file = root.join("../src").join(path.replace("::", "/") + ".rs");
-                    let code = std::fs::read_to_string(&file).unwrap_or_else(|_| panic!("no {}", file.display()));
-                    assert!(code.contains(&format!("fn {name}()")), "no test {t}");
-                }
-                codes_in(e["codes"].as_str().unwrap())
-            })
-            .collect();
+            .into_iter()
+            .flatten()
+            .all(|e| e["test"].is_string()));
         let mut bad = Vec::new();
         for (kind, table, used, todo, skip) in [
             (
@@ -743,7 +754,7 @@ mod tests {
                 crate::types::SUB_ACTIONS,
                 &sub,
                 codes_in(ex["todo"]["subActions"].as_str().unwrap_or("")),
-                &std::collections::BTreeSet::new(),
+                &covered,
             ),
         ] {
             for (code, name) in table {

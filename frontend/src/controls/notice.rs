@@ -13,6 +13,48 @@ fn icon_slot() -> Div {
         .flex_shrink_0()
 }
 
+/// A page with nothing to display yet. Keep its explanation and actions on one axis.
+pub fn empty(icon: &str, title: &str, help: &str, cx: &App) -> Div {
+    use crate::theme::*;
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .text_center()
+        .gap(px(SPACE_SM))
+        .py(px(SPACE_MD))
+        .text_color(quiet(cx))
+        .text_size(px(FONT_BODY))
+        .line_height(px(LINE_BODY))
+        .child(Icon::empty().path(format!("icons/{icon}.svg")).size(px(24.)))
+        .when(!title.is_empty(), |block| {
+            block.child(
+                div()
+                    .id("empty-title")
+                    .test_support()
+                    .aria_label(title.to_owned())
+                    .text_size(px(FONT_SECTION_TITLE))
+                    .line_height(px(LINE_SECTION_TITLE))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(strong(cx))
+                    .child(title.to_owned()),
+            )
+        })
+        .when(!help.is_empty(), |block| {
+            block.child(
+                div()
+                    .id("empty-help")
+                    .test_support()
+                    .aria_label(help.to_owned())
+                    .max_w_full()
+                    .child(help.to_owned()),
+            )
+        })
+}
+
 /// A caption under a heading or a button row (a hint, a scope warning): 12/16, quiet.
 pub fn note(text: &str, cx: &App) -> Div {
     div()

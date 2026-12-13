@@ -68,6 +68,15 @@ fn meta() -> Meta {
                 "One a line: bots",
             ),
         ],
+        template: crate::groups::Template {
+            id: "streamerz.read-chat-aloud".into(),
+            version: "1.0.0".into(),
+            author: "Streamerz".into(),
+            hide_actions: true,
+            icon: "lucide:volume-2".into(),
+            category: "chat".into(),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

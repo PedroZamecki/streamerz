@@ -66,7 +66,7 @@ pub(crate) fn normalize(kind: &str, item: &Obj) -> Normalized {
     }
 }
 
-fn state_json(engine: &Rc<Engine>, kind: &str, item: &Obj) -> Value {
+pub(crate) fn state_json(engine: &Rc<Engine>, kind: &str, item: &Obj) -> Value {
     let obs = kind == "obs_connection";
     let info = normalize(kind, item);
     let connected = if obs {

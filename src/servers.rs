@@ -699,6 +699,24 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(message) => error(&id, &message),
             }
         }
+        "StreamerzEntityForm" if crate::core::templates::handles(get("kind")) => {
+            match crate::core::templates::form_for(e, req) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzEditEntity" | "StreamerzEntityDraft" if crate::core::templates::handles(get("kind")) => {
+            match crate::core::templates::edit_form(e, req, get("request") == "StreamerzEntityDraft") {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzToggleEntity" if get("kind") == "template_installed" => {
+            match crate::core::templates::set_enabled(e, get("itemId"), None) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzEntityForm" if crate::core::actions::handles(get("kind")) => {
             match crate::core::actions::form_for(e, req) {
                 Ok(value) => ok(&id, value),
@@ -792,6 +810,26 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             }
         }
         "StreamerzCoreStatus" => ok(&id, crate::core::status::summary(e)),
+        "StreamerzSetupOverview" | "StreamerzDoctor" => match crate::core::doctor::request(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzCreateCommand" => match crate::core::quick::create_command(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzCreateAutomation" => match crate::core::quick::automation(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzPatchEntity" => match patch_entity(e, req, private_pipe) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzObsQuickstart" => match obs_quickstart(e, req, private_pipe) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzAutomationWarnings" => {
             let kind = crate::automation::requirements::Kind::parse(get("kind"));
             // A code that isn't a type's (negative, or past 32 bits) is refused, never cut to another type's.
@@ -890,10 +928,14 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             ok(&id, json!({"saved": true}))
         }
         "StreamerzCoreAction" => {
-            let result = if crate::core::sections::supports(get("domain")) {
+            let result = if crate::core::setup::supports(get("domain")) {
+                crate::core::setup::act(e, get("action"), get("itemId"), &req["value"])
+            } else if crate::core::sections::supports(get("domain")) {
                 crate::core::sections::act(e, get("domain"), get("action"))
             } else if crate::core::actions::supports(get("domain")) {
                 crate::core::actions::act(e, req)
+            } else if crate::core::templates::supports(get("domain")) {
+                crate::core::templates::act(e, req)
             } else if crate::core::overlays::supports(get("domain")) && crate::core::overlays::is_press(get("action")) {
                 crate::core::overlays::press(e, req)
             } else if crate::core::overlays::supports(get("domain")) {
@@ -923,6 +965,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Err(message) => error(&id, &message),
         },
         "StreamerzPreview" => match crate::core::overlays::preview(e, req) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzTable" => match crate::core::table::request(e, req) {
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
         },
@@ -1200,6 +1246,9 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 .collect();
             let meta = &req["meta"];
             let get_meta = |k| meta.get(k).and_then(Value::as_str).unwrap_or("");
+            if let Some(problem) = crate::edit::export_problem(&e.config(), &ids, &[]) {
+                return Some(error(&id, &problem));
+            }
             let export = crate::edit::export(
                 &e.config(),
                 &ids,
@@ -1226,6 +1275,11 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                             programs.join("\n")
                         ),
                     )
+                } else if let Some(Err(problem)) = x["streamerz"]["groups"]
+                    .as_object()
+                    .map(|groups| crate::groups::import_claims(&e.config(), groups))
+                {
+                    error(&id, &problem)
                 } else {
                     let mut result = Ok(Vec::new());
                     e.change(|c| result = crate::edit::import(c, x));
@@ -1609,17 +1663,35 @@ fn group_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             let c = e.config();
             let (commands, timers) = groups::members(&c, group);
             // The files' contents (base64) only when asked for: they can be large.
+            let protected = groups::is_protected(&groups::meta(&c, group));
+            if protected && req["files"].as_bool() == Some(true) {
+                return Err(crate::i18n::tr("templates.locked_read").into());
+            }
             let meta = if req["files"].as_bool() == Some(true) {
                 groups::meta_with_files(&c, group)
             } else {
                 groups::meta(&c, group)
             };
+            if protected {
+                // Its settings and what it says about itself; never what its actions are made of.
+                return Ok(
+                    json!({"meta": {"description": meta.description, "variables": meta.variables,
+                    "template": meta.template}, "protected": true}),
+                );
+            }
             Ok(json!({"meta": meta, "commands": commands, "timers": timers}))
         }
         "StreamerzSetGroupMeta" => {
             known(e)?;
             let meta: groups::Meta =
                 serde_json::from_value(req["meta"].clone()).map_err(|err| format!("invalid meta: {err}"))?;
+            let was = groups::meta(&e.config(), group);
+            if let Some(problem) = groups::claim_problem(&was, &meta) {
+                return Err(problem);
+            }
+            if groups::is_protected(&was) {
+                return Err(crate::i18n::tr("templates.locked_edit").into());
+            }
             let mut result = Ok(());
             e.change(|c| {
                 let ids = |list: &[crate::model::Obj]| -> Vec<String> {
@@ -1645,6 +1717,9 @@ fn group_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         }
         "StreamerzGroupExport" => {
             known(e)?;
+            if let Some(problem) = crate::edit::export_problem(&e.config(), &[], &[group.to_owned()]) {
+                return Err(problem);
+            }
             let m = &req["meta"];
             let get = |k| m.get(k).and_then(Value::as_str).unwrap_or("");
             let export = crate::edit::export_group(
@@ -1723,7 +1798,13 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
                 .actions
                 .actions
                 .iter()
-                .filter_map(|a| serde_json::to_value(a).ok())
+                .filter_map(|a| {
+                    if crate::groups::group_protected(c, &a.group) {
+                        Some(crate::groups::public_action(a))
+                    } else {
+                        serde_json::to_value(a).ok()
+                    }
+                })
                 .collect(),
             "command" => c.commands.iter().cloned().map(Value::Object).collect(),
             "timer" => c.timers.iter().cloned().map(Value::Object).collect(),
@@ -1765,6 +1846,17 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
             };
             if what == "timer" {
                 return crate::core::timers::save(e, item);
+            }
+            if what == "action" {
+                let c = e.config();
+                let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                let group = item.get("group").and_then(Value::as_str).unwrap_or_default();
+                let was = c.actions.actions.iter().find(|a| !id.is_empty() && a.id == id);
+                if crate::groups::group_protected(&c, group)
+                    || was.is_some_and(|a| crate::groups::group_protected(&c, &a.group))
+                {
+                    return Err(crate::i18n::tr("templates.locked_edit").into());
+                }
             }
             if item.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
                 item.insert("id".into(), crate::engine::uuid().into());
@@ -1818,6 +1910,16 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
             if want_id.is_empty() {
                 return Err("id: the one to delete".into());
             }
+            if what == "action" {
+                let c = e.config();
+                if c.actions
+                    .actions
+                    .iter()
+                    .any(|a| a.id == want_id && crate::groups::group_protected(&c, &a.group))
+                {
+                    return Err(crate::i18n::tr("templates.locked_edit").into());
+                }
+            }
             let mut gone = false;
             e.change(|c| {
                 let (before, after) = if what == "action" {
@@ -1862,6 +1964,74 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
             }
         }
     }
+}
+
+/// StreamerzPatchEntity {what, itemId, patch}: merges the named fields into the item and saves it as
+/// StreamerzSave does, then says what the checkup finds about it.
+fn patch_entity(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
+    let get = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
+    let (kind, item) = crate::core::quick::patched(&e.config(), get("what"), get("itemId"), &req["patch"])?;
+    let saved = authoring_for(
+        e,
+        &json!({"request": "StreamerzSave", "what": kind, "item": item}),
+        private_pipe,
+    )?;
+    let id = saved["saved"].as_str().unwrap_or(get("itemId")).to_owned();
+    let warnings: Vec<Value> =
+        {
+            let config = e.config();
+            let overlays = crate::core::doctor::overlay_groups(&config);
+            crate::core::doctor::structure(&config, &overlays)
+            .into_iter()
+            .filter(|check| {
+                check["target"]["id"] == id.as_str()
+                    || check["target"]["ids"].as_array().is_some_and(|ids| ids.iter().any(|i| i == id.as_str()))
+            })
+            .map(|check| json!({"code": check["code"], "text": check["state"]["text"], "tip": check["state"]["tip"]}))
+            .collect()
+        };
+    let mut shown = authoring_for(
+        e,
+        &json!({"request": "StreamerzGet", "what": kind, "itemId": id}),
+        false,
+    )?;
+    let item = shown["item"].take();
+    Ok(
+        json!({"what": get("what"), "itemId": id, "changed": req["patch"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>()),
+        "item": item, "warnings": warnings}),
+    )
+}
+
+/// StreamerzObsQuickstart {name?, host?, port?, password?, connect?}: adds or updates the OBS connection,
+/// filling in what OBS's own settings say, and connects it unless told not to.
+pub(crate) fn obs_quickstart(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
+    let local = crate::core::doctor::obs_local(&crate::agents::Places::here());
+    let (item, password) = crate::core::quick::obs_item(&e.config(), req, &local)?;
+    let saved = authoring_for(
+        e,
+        &json!({"request": "StreamerzSave", "what": "obs_connection", "item": item}),
+        private_pipe,
+    )?;
+    let id = saved["saved"].as_str().unwrap_or_default().to_owned();
+    let connect = req["connect"].as_bool().unwrap_or(true);
+    let connection = if connect {
+        crate::core::connections::apply(e, "obs_connection", &id, "connect")?;
+        "connecting"
+    } else {
+        "saved"
+    };
+    let config = e.config();
+    let item = config
+        .obs
+        .connections
+        .iter()
+        .find(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()));
+    let field = |k: &str| item.and_then(|i| i.get(k)).cloned().unwrap_or_default();
+    Ok(
+        json!({"itemId": id, "name": field("name"), "host": field("host"), "port": field("port"),
+        "password": password, "connection": connection, "obs": local.json(),
+        "nextSteps": crate::core::quick::obs_next_steps(&local, password)}),
+    )
 }
 
 async fn websocket(e: Rc<Engine>, s: WsSettings) {
@@ -1924,6 +2094,7 @@ pub(crate) fn connectors(e: &Rc<Engine>) -> Value {
         .collect();
     json!({
         "obs": {"started": e.obs().is_some(), "connections": obs},
+        "pear": {"enabled":c.pear.enabled,"connected":e.pear.connected(),"approved":c.pear.approved()},
         "spotify": {
             "enabled": spotify.enabled, "signedIn": spotify.signed_in, "apiReady": spotify.api_ready,
             "expired": spotify.expired, "localMonitor": spotify.local_monitor,
@@ -2038,6 +2209,60 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
     Ok(json!({"responseData": response}))
 }
 
+pub(crate) async fn pear_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    use crate::pear;
+    let op = req["op"].as_str().unwrap_or_default();
+    match op {
+        "status" => Ok(pear::status(e)),
+        "connect" => pear::connect(e),
+        "cancel" => pear::cancel(e),
+        "disconnect" => pear::disconnect(e),
+        "player" => {
+            let client = pear::client(e)?;
+            let result: Result<Value, pear::Error> = async {
+                Ok(json!({"song":client.song().await?, "queue":client.queue().await?,
+                    "next":client.next_song().await?, "shuffle":client.shuffle_state().await?,
+                    "repeat":client.repeat_mode().await?, "requests":e.pear_requests()}))
+            }
+            .await;
+            result.map_err(|err| pear::failed(e, err))
+        }
+        _ => {
+            let code = match op {
+                "play" => 99911,
+                "pause" => 99912,
+                "toggle" => 99913,
+                "next" => 99914,
+                "previous" => 99915,
+                "seek" => 99916,
+                "volume" => 99917,
+                "change_volume" => 99918,
+                "mute" => 99919,
+                "add_to_queue" => 99920,
+                "remove_from_queue" => 99921,
+                "clear_queue" => 99922,
+                "song" => 99923,
+                "get_queue" => 99924,
+                "search" => 99925,
+                "like" => 99926,
+                "dislike" => 99927,
+                "shuffle" => 99928,
+                "repeat" => 99929,
+                _ => return Err("Unknown Pear Desktop operation".into()),
+            };
+            let mut fields = crate::model::Obj::new();
+            fields.insert("value".into(), req["value"].as_str().unwrap_or_default().into());
+            fields.insert("extra".into(), req["insert"].as_str().unwrap_or_default().into());
+            let args = e.execute_one(code, fields).await.0;
+            if args["pearOk"] == "true" {
+                Ok(Value::Object(args))
+            } else {
+                Err(crate::vars::text(&args["pearError"]))
+            }
+        }
+    }
+}
+
 pub(crate) async fn spotify_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let music = e.music();
     match req["request"].as_str().unwrap_or("") {
@@ -2115,6 +2340,10 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             Ok(()) => ok(&id, crate::tiktok_bridge::status(e)),
             Err(err) => error(&id, &err),
         },
+        "StreamerzPear" => match pear_request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzSpotifyLocal"
         | "StreamerzSpotifyCurrent"
         | "StreamerzSpotifyQueue"
@@ -2158,6 +2387,14 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        "StreamerzDoctor"
+            if matches!(req["scope"].as_str(), None | Some("" | "all" | "obs")) && e.obs_connected(None) =>
+        {
+            if let Err(message) = crate::core::preflight::check(e, &Value::Null).await {
+                return error(&id, &message);
+            }
+            answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
+        }
         "StreamerzPreflight" => match crate::core::preflight::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),

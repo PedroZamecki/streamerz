@@ -141,6 +141,17 @@ pub async fn request_once(
         .map_err(|_| format!("{}: timed out", site(url)))?
 }
 
+/// [`request_once`] with its own time limit: `None` when it ran out (the caller says what that means).
+pub async fn request_within(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    limit: std::time::Duration,
+) -> Option<Result<Response, String>> {
+    tokio::time::timeout(limit, once(method, url, headers, body)).await.ok()
+}
+
 /// Where a redirect points, if `status` is one: its Location, against `url` when it is relative.
 fn redirect(url: &str, status: u16, headers: &[(String, String)]) -> Result<Option<String>, String> {
     let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location"));

@@ -2,7 +2,7 @@
 use crate::{
     automation::schema::{F, W::*},
     engine::Engine,
-    i18n::tr,
+    i18n::{tr, trf},
     Config,
 };
 use serde_json::{json, Value};
@@ -24,8 +24,34 @@ pub const HTTP: &[F] = &[
     ("port", "Port", Int),
 ];
 pub const UDP: &[F] = &[("autoStart", "On", Bool), ("port", "Port", Int)];
-pub const STREAMELEMENTS: &[F] = &[("streamelementsToken", "JWT token", Secret)];
-pub const STREAMLABS: &[F] = &[("streamlabsToken", "Socket API token", Secret)];
+const METHODS: &[&str] = &[
+    "integrations.auth.hosted",
+    "integrations.auth.local_app",
+    "integrations.auth.token",
+];
+/// The sign-in method first, then each method's own fields (shown only for it).
+pub const STREAMELEMENTS: &[F] = &[
+    ("method", "integrations.auth.method", Pick(METHODS)),
+    ("redirect", "integrations.auth.redirect", Text),
+    ("clientId", "integrations.auth.client_id", Text),
+    ("clientSecret", "integrations.auth.client_secret", Secret),
+    ("streamelementsToken", "integrations.auth.jwt", Secret),
+];
+pub const STREAMLABS: &[F] = &[
+    ("method", "integrations.auth.method", Pick(METHODS)),
+    ("redirect", "integrations.auth.redirect", Text),
+    ("clientId", "integrations.auth.client_id", Text),
+    ("clientSecret", "integrations.auth.client_secret", Secret),
+    ("streamlabsToken", "integrations.auth.socket", Secret),
+];
+pub const KOFI: &[F] = &[
+    ("verificationToken", "integrations.kofi.token", Secret),
+    ("url", "integrations.http.url", Text),
+];
+pub const PATREON: &[F] = &[
+    ("webhookSecret", "integrations.patreon.secret", Secret),
+    ("url", "integrations.http.url", Text),
+];
 pub const DONORDRIVE: &[F] = &[
     ("donordriveInstance", "Site", Text),
     (
@@ -44,6 +70,7 @@ pub fn shared_secret_keys(kind: &str) -> &'static [&'static str] {
             "streamelementsToken",
             "streamlabsToken",
             "patreonWebhookSecret",
+            "clientSecret",
         ],
         _ => &[],
     }
@@ -51,10 +78,18 @@ pub fn shared_secret_keys(kind: &str) -> &'static [&'static str] {
 pub const KINDS: &[&str] = &["server_websocket", "server_http", "server_udp", "server_stream_deck"];
 pub fn fields(kind: &str) -> Option<&'static [F]> {
     match kind {
+        "integration_pear" => Some(&[
+            ("host", "pear.host", Text),
+            ("port", "field.port", Int),
+            ("https", "pear.https", Bool),
+            ("autoConnect", "pear.auto", Bool),
+        ]),
         "mcp_connection" => Some(crate::core::pages::MCP_FIELDS),
         "donations_streamelements" => Some(STREAMELEMENTS),
         "donations_streamlabs" => Some(STREAMLABS),
         "donations_donordrive" => Some(DONORDRIVE),
+        "donations_kofi" => Some(KOFI),
+        "donations_patreon" => Some(PATREON),
         "server_websocket" => Some(WEBSOCKET),
         "server_http" | "server_stream_deck" => Some(HTTP),
         "server_udp" => Some(UDP),
@@ -67,40 +102,217 @@ pub fn title(kind: &str) -> &'static str {
         "server_http" => "lists.servers.http_server",
         "server_udp" => "lists.servers.udp_server",
         "server_stream_deck" => "lists.servers.stream_deck_server",
+        "integration_pear" => return "Pear Desktop",
         "mcp_connection" => "agents.cfg.title",
         "donations_streamelements" => return "StreamElements",
         "donations_streamlabs" => return "Streamlabs",
         "donations_donordrive" => return "DonorDrive",
+        "donations_kofi" => return "Ko-fi",
+        "donations_patreon" => return "Patreon",
         _ => "forms.empty",
     })
 }
 pub fn read(config: &Config, kind: &str) -> Option<Value> {
     let value = match kind {
+        "integration_pear" => {
+            return Some(
+                json!({"host":config.pear.host,"port":config.pear.port,"https":config.pear.https,"autoConnect":config.pear.auto_connect}),
+            )
+        }
         "server_websocket" => serde_json::to_value(&config.websockets),
         "server_http" => serde_json::to_value(&config.http),
         "server_udp" => serde_json::to_value(&config.udp),
         "server_stream_deck" => serde_json::to_value(&config.stream_deck),
         "mcp_connection" => serde_json::to_value(&config.websockets),
+        "donations_kofi" => Ok(json!({"verificationToken": config.donations.kofi_token,
+            "url": super::integrations::inbound_url(config, "kofi")})),
+        "donations_patreon" => Ok(json!({"webhookSecret": config.donations.patreon_webhook_secret,
+            "url": super::integrations::inbound_url(config, "patreon")})),
         "donations_streamelements" | "donations_streamlabs" | "donations_donordrive" => {
-            serde_json::to_value(&config.donations)
+            // The flat settings as they always were; a provider's form adds its own sign-in fields.
+            serde_json::to_value(&config.donations).map(|mut value| {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("streamlabs");
+                    object.remove("streamelements");
+                    if let Some(provider) = provider_of(kind) {
+                        let oauth = config.donations.oauth(provider);
+                        object.insert("method".into(), config.donations.method(provider).index().into());
+                        object.insert("redirect".into(), provider.redirect().into());
+                        object.insert("clientId".into(), oauth.client_id.clone().into());
+                        object.insert("clientSecret".into(), oauth.client_secret.clone().into());
+                    }
+                }
+                value
+            })
         }
         _ => return None,
     };
     value.ok()
+}
+
+fn provider_of(kind: &str) -> Option<crate::donations::auth::Provider> {
+    crate::donations::auth::Provider::from_slug(kind.strip_prefix("donations_")?)
+}
+
+/// The donation forms' look: the method as a group of choices, each method's fields only under it,
+/// and the main button saying what it will do.
+pub fn decorate(kind: &str, mut form: Value) -> Value {
+    form["json"] = false.into();
+    match kind {
+        "donations_kofi" | "donations_patreon" => {
+            let service = title(kind);
+            form["title"] = trf("integrations.settings", &[("service", service)]).into();
+            form["fields"][1]["disabled"] = true.into();
+            form["hint"] = tr(if kind == "donations_kofi" {
+                "integrations.kofi.hint"
+            } else {
+                "integrations.patreon.hint"
+            })
+            .into();
+            form["okLabel"] = tr("btn.save").into();
+        }
+        _ => {
+            let Some(provider) = provider_of(kind) else {
+                return form;
+            };
+            let name = provider.name();
+            form["title"] = trf("integrations.settings", &[("service", name)]).into();
+            form["hint"] = tr("integrations.auth.local_hint").into();
+            form["fields"][0]["radio"] = true.into();
+            form["fields"][1]["disabled"] = true.into();
+            for index in 1..=3 {
+                form["fields"][index]["showIf"] = json!({"field": 0, "equals": 1});
+            }
+            form["fields"][4]["showIf"] = json!({"field": 0, "equals": 2});
+            let token_hint = if provider == crate::donations::auth::Provider::Streamlabs {
+                "integrations.auth.socket_hint"
+            } else {
+                "integrations.auth.jwt_hint"
+            };
+            let mut hosted = format!(
+                "{}\n{}",
+                tr("integrations.auth.callback"),
+                tr("integrations.auth.browser")
+            );
+            if provider.hosted().is_none() {
+                hosted = crate::donations::auth::hosted_missing(provider);
+            }
+            form["hintBy"] = json!({"field": 0, "texts": [hosted, tr("integrations.auth.direct"), tr(token_hint)]});
+            form["okLabelBy"] = json!({"field": 0, "labels": [
+                trf("integrations.auth.sign_in", &[("service", name)]),
+                tr("integrations.auth.save_login"),
+                tr("integrations.auth.save_connect")]});
+            let redirect = provider.redirect();
+            if let Some(fields) = form["fields"].as_array_mut() {
+                fields.push(json!({"key": "copyRedirect", "label": tr("integrations.auth.copy"),
+                    "buttonLabel": tr("integrations.auth.copy"), "widget": {"kind": "button", "icon": "copy"},
+                    "showIf": {"field": 0, "equals": 1},
+                    "press": {"copy": redirect, "request": {"request": "StreamerzCoreAction", "domain": "integrations",
+                        "action": format!("{}.copy_redirect", provider.slug()), "id": "copy-redirect"}}}));
+            }
+        }
+    }
+    form
+}
+
+/// Save a donation form: only what it holds changes (never the sign-ins it doesn't show), and a
+/// blank secret keeps the saved one. A sign-in method other than the working one is tried first and
+/// only kept once the browser sign-in succeeds.
+fn save_donations(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -> Result<Value, String> {
+    use crate::donations::AuthMethod;
+    let text = |key: &str| item.get(key).and_then(Value::as_str).map(|v| v.trim().to_owned());
+    let mut donations = engine.config().donations.clone();
+    let secret = |key: &str| text(key).filter(|s| !s.is_empty() && s != crate::automation::edits::SECRET_MASK);
+    match kind {
+        "donations_kofi" => {
+            if let Some(token) = text("verificationToken") {
+                donations.kofi_token = token
+            }
+        }
+        "donations_patreon" => {
+            if let Some(secret) = text("webhookSecret") {
+                donations.patreon_webhook_secret = secret
+            }
+        }
+        "donations_donordrive" => {
+            if let Some(site) = text("donordriveInstance") {
+                donations.donordrive_instance = site;
+            }
+            if let Some(id) = text("donordriveParticipantId") {
+                donations.donordrive_participant_id = id;
+            }
+        }
+        _ => {}
+    }
+    if let Some(provider) = provider_of(kind) {
+        let key = format!("{}Token", provider.slug());
+        let token = secret(&key).or_else(|| secret("token"));
+        let method = match item.get("method") {
+            Some(Value::String(id)) => AuthMethod::ALL.into_iter().find(|m| m.id() == id),
+            Some(value) => value
+                .as_u64()
+                .and_then(|index| AuthMethod::ALL.get(index as usize).copied()),
+            None => None,
+        };
+        match method {
+            Some(AuthMethod::Token) => {
+                if let Some(token) = token {
+                    *donations.legacy_token_mut(provider) = token;
+                }
+                if super::integrations::pending(provider) {
+                    return Err(tr("integrations.auth.wait").into());
+                }
+                if donations.legacy_token(provider).is_empty() {
+                    return Err(trf("integrations.auth.need_token", &[("service", provider.name())]));
+                }
+                let oauth = donations.oauth_mut(provider);
+                oauth.method = Some(AuthMethod::Token);
+                oauth.enabled = Some(true);
+            }
+            Some(method) => {
+                let mut draft = donations.oauth(provider).clone();
+                if method == AuthMethod::LocalApp {
+                    if let Some(id) = text("clientId") {
+                        draft.client_id = id;
+                    }
+                    if let Some(secret) = secret("clientSecret") {
+                        draft.client_secret = secret;
+                    }
+                }
+                super::integrations::sign_in_with(engine, provider, method, draft)?;
+                return Ok(json!({"saved":kind,"pending":true}));
+            }
+            None if item.contains_key("method") => return Err(tr("integrations.auth.no_sign_in").into()),
+            None => {
+                if let Some(token) = token {
+                    *donations.legacy_token_mut(provider) = token;
+                }
+            }
+        }
+    }
+    engine.change(|config| config.donations = donations);
+    engine.donations_sync();
+    Ok(json!({"saved": kind}))
 }
 pub fn save(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -> Result<Value, String> {
     if kind == "mcp_connection" {
         return super::pages::save_mcp_connection(engine, item);
     }
     if kind.starts_with("donations_") {
-        let donations = serde_json::from_value(Value::Object(item)).map_err(|error| format!("{error}"))?;
-        engine.change(|config| config.donations = donations);
-        engine.donations_sync();
-        return Ok(json!({"saved": kind}));
+        return save_donations(engine, kind, item);
     }
     let port = item.get("port").and_then(Value::as_u64).unwrap_or(0);
     if !(1..=65535).contains(&port) {
         return Err(tr("lists.servers.port_range_warning").into());
+    }
+    if kind == "integration_pear" {
+        return crate::pear::save_settings(
+            engine,
+            item.get("host").and_then(Value::as_str).unwrap_or_default(),
+            port,
+            item.get("https").and_then(Value::as_bool).unwrap_or_default(),
+            item.get("autoConnect").and_then(Value::as_bool).unwrap_or_default(),
+        );
     }
     // Decode before publishing the config, so an invalid draft never notifies or restarts a server.
     let value = Value::Object(item);

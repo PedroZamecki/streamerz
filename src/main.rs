@@ -52,6 +52,7 @@ mod overlay_preview;
 mod overlay_shot;
 mod overlays;
 mod package;
+mod pear;
 mod platform_args;
 pub mod ports;
 pub mod remote;
@@ -201,6 +202,9 @@ pub struct Config {
     /// The language of the app (a code from `i18n`); empty follows the system's.
     locale: String,
     start_hidden: bool,
+    /// Quick Configure was finished or skipped. A new profile starts without it; a profile saved
+    /// before it existed reads as done, so an upgrade never opens the setup by itself.
+    pub(crate) setup_completed: bool,
     /// Aggressive background mode, applied on restart. Existing Community files stay untouched.
     memory_saver: bool,
     /// Dialogs, menus and floating panels move as they come and go (Settings, Appearance).
@@ -222,6 +226,10 @@ pub struct Config {
     action_group_icons: model::Obj,
     /// What each action group declares besides its values: settings, files, commands and timers.
     action_groups: model::Obj,
+    /// Installed templates switched off (by group): their own actions, commands and timers stay as
+    /// they were set, but nothing of theirs starts until the template is switched on again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    template_off: std::collections::BTreeSet<String>,
     /// The Output settings of the Sounds page: the default and monitor devices, the master volume.
     #[serde(default)]
     sounds: sound::Settings,
@@ -296,6 +304,9 @@ pub struct Config {
     /// Spotify is opt-in and makes requests only when used.
     #[serde(default)]
     pub spotify: spotify::SpotifyConfig,
+    /// Pear Desktop is opt-in: nothing connects until the streamer presses Connect.
+    #[serde(default)]
+    pub pear: pear::PearConfig,
     /// TikTok configuration.
     #[serde(default)]
     pub tiktok: tiktok::TikTokConfig,
@@ -337,6 +348,7 @@ impl Default for Config {
             theme: Some(host::Theme::System),
             locale: String::new(),
             start_hidden: true,
+            setup_completed: false,
             memory_saver: false,
             animations: true,
             software_render: false,
@@ -347,6 +359,7 @@ impl Default for Config {
             globals: Map::new(),
             action_group_variables: Map::new(),
             action_group_icons: Map::new(),
+            template_off: Default::default(),
             action_groups: Map::new(),
             sounds: sound::Settings::default(),
             voices: voice::Settings::default(),
@@ -380,6 +393,7 @@ impl Default for Config {
             moderation_rules: Default::default(),
             workspace: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
+            pear: pear::PearConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
             donations: donations::DonationsConfig::default(),
             builtins: false,
@@ -441,6 +455,36 @@ pub struct WindowState {
     /// How many chat lines are kept, for how long, and how they come and go.
     #[serde(skip_serializing_if = "ChatLimits::is_default")]
     pub chat: ChatLimits,
+    /// How each table is laid out, by its core table id (`commands.command`): grouped or flat, the
+    /// folded groups and the column order. Only what differs from the defaults is kept.
+    #[serde(
+        default,
+        rename = "tableLayouts",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub table_layouts: std::collections::BTreeMap<String, TableLayout>,
+}
+
+/// A table's layout as the user left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TableLayout {
+    /// `grouped` or `flat`, when the user picked one; else the table's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The folded groups, by their stable ids.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collapsed: Vec<String>,
+    /// Every column key in the order the user put them (empty: the table's own order).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
+impl TableLayout {
+    /// Nothing differs from the table's defaults.
+    pub fn is_default(&self) -> bool {
+        self.mode.is_none() && self.collapsed.is_empty() && self.order.is_empty()
+    }
 }
 
 /// An emote (or emoji) the user sent on a platform, and how many times.
@@ -479,6 +523,7 @@ impl Default for WindowState {
             emote_use: Vec::new(),
             nav_collapsed: false,
             chat: ChatLimits::default(),
+            table_layouts: Default::default(),
         }
     }
 }
@@ -1139,6 +1184,7 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     let read = |p: &Path| -> Result<Config, ReadConfigError> {
         let text = std::fs::read_to_string(p).map_err(ReadConfigError::Io)?;
         let mut value = serde_json::from_str::<serde_json::Value>(&text).map_err(ReadConfigError::Parse)?;
+        mark_setup_done(&mut value);
         secrets::open(&mut value);
         serde_json::from_value::<Config>(value).map_err(ReadConfigError::Parse)
     };
@@ -1161,7 +1207,12 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
             }
             Err(_) => {
                 warn("using the defaults".into());
-                (Config::default(), Some(report(false)))
+                // A profile was there: its owner isn't new, so Quick Configure doesn't open by itself.
+                let defaults = Config {
+                    setup_completed: true,
+                    ..Config::default()
+                };
+                (defaults, Some(report(false)))
             }
         }
     };
@@ -1182,6 +1233,13 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     }
     let _ = save_to(path, &c);
     (c, None)
+}
+
+/// A profile saved before Quick Configure existed was set up already: it reads as done.
+fn mark_setup_done(value: &mut serde_json::Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.entry("setup_completed").or_insert(true.into());
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1923,6 +1981,37 @@ mod tests {
         std::fs::write(&path, "{broken").unwrap();
         assert!(!load_from(&path).dark);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        crate::error::clear_all_active_for_test();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_profile_starts_setup_and_an_upgraded_one_reads_as_done() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::error::clear_all_active_for_test();
+        let (dir, path) = damaged_dir("setup-completed");
+        // No file: a new profile, saved with the setup still to do.
+        assert!(!load_from(&path).setup_completed);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["setup_completed"], false);
+        assert!(
+            !load_from(&path).setup_completed,
+            "a new profile stays unfinished until setup ends"
+        );
+        // A profile from before Quick Configure: done, and saved so.
+        std::fs::write(&path, r#"{"dark":false}"#).unwrap();
+        assert!(load_from(&path).setup_completed);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"setup_completed\": true"));
+        // A finished one stays finished.
+        std::fs::write(&path, r#"{"setup_completed":true}"#).unwrap();
+        assert!(load_from(&path).setup_completed);
+        // A damaged profile with no backup is recovered as an existing user's: never ambushed.
+        std::fs::write(&path, "{broken").unwrap();
+        let _ = std::fs::remove_file(with(&path, ".bak"));
+        let (config, report) = load_from_with_report(&path);
+        assert!(report.is_some() && config.setup_completed);
         crate::error::clear_all_active_for_test();
         std::fs::remove_dir_all(&dir).unwrap();
     }

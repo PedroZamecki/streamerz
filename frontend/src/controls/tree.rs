@@ -7,10 +7,10 @@ use crate::theme::{
     CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, LINE_BODY, LINE_CAPTION, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
 };
 use gpui_kit::component::{
-    button::Button,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     list::ListItem,
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     switch::Switch,
     tree::{tree, TreeItem, TreeState},
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -147,8 +147,11 @@ struct RowVisual {
     toggle: Option<(bool, SharedString, SharedString)>,
     logo: Option<SharedString>,
     icon_file: Option<Arc<Path>>,
+    count: Option<String>,
     note_text: Option<SharedString>,
     note_icon: SharedString,
+    /// A word in a pill after the label (a template's group).
+    pill: Option<SharedString>,
     warn: bool,
     off: bool,
 }
@@ -169,8 +172,10 @@ impl RowVisual {
                 toggle: None,
                 logo: None,
                 icon_file: None,
+                count: None,
                 note_text: None,
                 note_icon: icon_path(None),
+                pill: None,
                 warn: false,
                 off: false,
             };
@@ -192,8 +197,15 @@ impl RowVisual {
             }),
             logo: text(&value["logo"]),
             icon_file: value["iconFile"].as_str().map(|file| Arc::from(Path::new(file))),
+            count: value["count"]["total"].as_u64().map(|total| {
+                crate::i18n::trf(
+                    "lists.enabled_count",
+                    &[("on", &value["count"]["on"].to_string()), ("total", &total.to_string())],
+                )
+            }),
             note_text: text(&value["note"]["text"]),
             note_icon: icon_path(value["note"]["icon"].as_str()),
+            pill: text(&value["pill"]),
             warn: value["warn"] == true,
             off: (value["kind"] == "trigger" && muted) || value["off"] == true,
         }
@@ -287,6 +299,27 @@ fn key_spec(key: &str, buttons: &[Value], node: &Node) -> Option<Value> {
         .cloned()
 }
 
+/// Whether header buttons fit beside `title`, need secondary buttons folded to icons, or fold all buttons.
+fn header_fold(title: &str, specs: &[Value], viewport: f32) -> (bool, bool) {
+    let sidebar = if crate::app::sidebar_small(viewport) {
+        crate::theme::SIDEBAR_FOLDED_WIDTH
+    } else {
+        crate::theme::SIDEBAR_WIDTH
+    };
+    let room = (viewport - sidebar - 2. * crate::theme::PAGE_PAD_X - super::page::title_room(title) - SPACE_SM).max(0.);
+    let width_of = |spec: &Value| super::page::label_width(spec["label"].as_str().unwrap_or_default());
+    let gaps = SPACE_SM * specs.len().saturating_sub(1) as f32;
+    let full_w: f32 = specs.iter().map(width_of).sum::<f32>() + gaps;
+    let fold_secondary = full_w > room;
+    let compact_w: f32 = specs
+        .iter()
+        .map(|spec| if spec["id"] == "add" { width_of(spec) } else { 34. })
+        .sum::<f32>()
+        + gaps;
+    let fold_all = fold_secondary && compact_w > room;
+    (fold_secondary, fold_all)
+}
+
 impl TreePane {
     pub fn new(
         id: impl Into<SharedString>,
@@ -326,8 +359,9 @@ impl TreePane {
             if open == !pane.options.closed {
                 pane.toggled.remove(&id);
             } else {
-                pane.toggled.insert(id);
+                pane.toggled.insert(id.clone());
             }
+            pane.persist_folds(Some((&id, open)));
         }));
         if let Some(search) = &search {
             subscriptions.push(cx.subscribe(search, |pane, search, event, cx| {
@@ -339,7 +373,10 @@ impl TreePane {
             }));
         }
         let header_view = Slot::new(
-            |pane, _, cx| pane.header_buttons(cx).unwrap_or_else(|| div().into_any_element()),
+            |pane, window, cx| {
+                pane.header_buttons(window, cx)
+                    .unwrap_or_else(|| div().into_any_element())
+            },
             cx,
         );
         let mut pane = Self {
@@ -357,6 +394,7 @@ impl TreePane {
             id: id.into(),
             _subscriptions: subscriptions,
         };
+        pane.load_folds();
         pane.visuals = Self::visuals(&pane.model);
         pane.rebuild(cx);
         pane
@@ -390,6 +428,48 @@ impl TreePane {
             self.rebuild(cx);
         }
     }
+    fn load_folds(&mut self) {
+        if self.model["tableId"] != "actions.tree" {
+            return;
+        }
+        let closed = &self.model["layout"]["collapsed"];
+        self.toggled = self.model["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|node| node["kind"] == "group")
+            .filter(|node| closed.as_array().is_some_and(|ids| ids.contains(&node["id"])) != self.options.closed)
+            .filter_map(|node| node["id"].as_str().map(str::to_owned))
+            .collect();
+    }
+    fn persist_folds(&mut self, change: Option<(&str, bool)>) {
+        if self.model["tableId"] != "actions.tree" {
+            return;
+        }
+        let mut ids = Vec::new();
+        for node in self.model["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|n| n["kind"] == "group")
+        {
+            let Some(id) = node["id"].as_str() else { continue };
+            let closed = match change {
+                Some((changed, open)) if id == changed => !open,
+                Some(_) => self.model["layout"]["collapsed"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&node["id"])),
+                None => self.toggled.contains(id) != self.options.closed,
+            };
+            if closed {
+                ids.push(id.to_owned());
+            }
+        }
+        self.model["layout"]["collapsed"] = serde_json::json!(ids);
+        crate::send(
+            serde_json::json!({"request":"StreamerzTable","tableId":"actions.tree","op":"layout","collapsed":ids,"id":"actions-folds"}),
+        );
+    }
     /// Open (or close) every folder.
     pub fn open_all(&mut self, open: bool, cx: &mut Context<Self>) {
         fn folders(nodes: &Value, out: &mut HashSet<String>) {
@@ -402,15 +482,23 @@ impl TreePane {
                 }
             }
         }
+        if self.model["tableId"] == "actions.tree" && !self.query(cx).is_empty() {
+            return;
+        }
         self.toggled.clear();
         // Folders start closed in a picker: opening all turns every one away from that.
         if open == self.options.closed {
             folders(&self.model["nodes"], &mut self.toggled);
         }
+        self.persist_folds(None);
         self.rebuild(cx);
     }
     pub fn set_model(&mut self, model: Value, cx: &mut Context<Self>) {
+        let changed = self.model["layout"] != model["layout"];
         self.model = model;
+        if changed {
+            self.load_folds();
+        }
         self.visuals = Self::visuals(&self.model);
         self.rebuild(cx);
     }
@@ -543,14 +631,17 @@ impl TreePane {
     }
 
     pub fn press(&mut self, spec: Value, node: Option<Node>, cx: &mut Context<Self>) {
+        if matches!(spec["id"].as_str(), Some("group_enable_all" | "group_disable_all")) && !self.query(cx).is_empty() {
+            return;
+        }
         if !self.options.idle && enabled(&spec, node.as_ref()) {
             cx.emit(PaneEvent::Press { spec, node });
         }
     }
 
     /// The buttons the model marks `"header": true`, in a row for the page's header (none unless the options
-    /// hand them over).
-    fn header_buttons(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// hand them over). Secondary buttons fold to icons with tooltips on narrow windows so the title stays whole.
+    fn header_buttons(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.options.in_header {
             return None;
         }
@@ -564,28 +655,28 @@ impl TreePane {
         if specs.is_empty() {
             return None;
         }
+        let title = self.model["title"].as_str().unwrap_or_default();
+        let (fold_secondary, fold_all) = header_fold(title, &specs, f32::from(window.viewport_size().width));
         let mut row = div().flex().items_center().gap(px(SPACE_SM)).flex_shrink_0();
         for spec in specs {
             let label = spec["label"].as_str().unwrap_or_default().to_owned();
             let id = spec["id"].as_str().unwrap_or_default().to_owned();
-            row = row.child(
-                Button::new(SharedString::from(format!("{}-header-{id}", self.id)))
-                    .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .flex_shrink_0()
-                    .icon(Icon::empty().path(format!("icons/{}.svg", spec["icon"].as_str().unwrap_or("circle"))))
-                    .label(label.clone())
-                    .accessibility_label(match self.model["title"].as_str() {
-                        Some(title) if !title.is_empty() => format!("{title}: {label}"),
-                        _ => label.clone(),
-                    })
-                    .tooltip(spec["tooltip"].as_str().map_or(label, str::to_owned))
-                    .disabled(self.options.idle || !enabled(&spec, None))
-                    .on_click(cx.listener(move |pane, _, _, cx| {
-                        let node = pane.selected.clone();
-                        pane.press(spec.clone(), node, cx)
-                    })),
-            );
+            let words = !fold_all && (!fold_secondary || id == "add");
+            let tip = spec["tooltip"].as_str().map(str::to_owned);
+            let a11y = match self.model["title"].as_str() {
+                Some(title) if !title.is_empty() => format!("{title}: {label}"),
+                _ => label.clone(),
+            };
+            let button = Button::new(SharedString::from(format!("{}-header-{id}", self.id)))
+                .small()
+                .h(px(CONTROL_HEIGHT))
+                .icon(Icon::empty().path(format!("icons/{}.svg", spec["icon"].as_str().unwrap_or("circle"))))
+                .disabled(self.options.idle || !enabled(&spec, None))
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    let node = pane.selected.clone();
+                    pane.press(spec.clone(), node, cx)
+                }));
+            row = row.child(super::page::foldable(button, label, tip, words).accessibility_label(a11y));
         }
         Some(row.into_any_element())
     }
@@ -602,7 +693,13 @@ impl TreePane {
             .filter(|spec| !(self.options.in_header && spec["header"] == true))
             .filter(|spec| !empty || enabled(spec, None))
             .filter(|spec| spec["hidden"] != true || enabled(spec, self.selected.as_ref()))
-            .filter(|spec| !empty || matches!(spec["id"].as_str(), Some("add" | "templates" | "import")))
+            .filter(|spec| {
+                !empty
+                    || matches!(
+                        spec["id"].as_str(),
+                        Some("add" | "templates" | "import" | "templates_show" | "templates_back")
+                    )
+            })
             .cloned()
             .collect();
         if specs.is_empty() {
@@ -623,7 +720,7 @@ impl TreePane {
                 .flex()
                 .gap(px(SPACE_SM))
                 .w_full()
-                .when(!fill, |line| line.flex_wrap());
+                .when(!fill, |line| line.flex_wrap().justify_center());
             let compact = fill && compact_of(self.options, row, grid_cols);
             for (at, spec) in chunk.iter().enumerate() {
                 let label = spec["label"].as_str().unwrap_or_default().to_owned();
@@ -692,16 +789,48 @@ impl Render for TreePane {
                 } else {
                     cx.theme().foreground
                 };
-                let mut label = div().flex_1().min_w_0().truncate().child(item.label.to_string());
+                let folder = entry.is_folder();
+                let band = folder && visuals.get(&item.id).is_some_and(|v| v.count.is_some());
+                let mut label = div()
+                    .when(!band, |label| label.flex_1())
+                    .min_w_0()
+                    .truncate()
+                    .child(item.label.to_string());
                 if visual.italic {
                     label = label.italic();
                 }
                 if visual.bold {
                     label = label.font_weight(FontWeight::BOLD);
                 }
-                let folder = entry.is_folder();
                 let weak = weak.clone();
                 let toggle_owner = weak.clone();
+                let switch = visual.toggle.clone().map(|(checked, toggle_label, action)| {
+                    let weak = toggle_owner.clone();
+                    let node_id = item.id.clone();
+                    Switch::new(SharedString::from(format!("{id}-toggle-{ix}")))
+                        .small()
+                        .checked(checked)
+                        .accessibility_label(toggle_label)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = weak.update(cx, |pane, cx| {
+                                let spec = pane.model["buttons"]
+                                    .as_array()
+                                    .and_then(|buttons| buttons.iter().find(|spec| spec["id"] == action.as_ref()))
+                                    .cloned();
+                                let node = find(&pane.model["nodes"], &node_id).map(node_of);
+                                if let Some(spec) = spec {
+                                    pane.press(spec, node, cx);
+                                }
+                            });
+                        })
+                });
+                // A group of items wears the grouped tables' band: chevron, icon, name, count and pills,
+                // then its switch and its menu at the right (docs/UI.md, Grouped tables).
+                let band = folder && visual.count.is_some();
+                let (lead, trail) = if band { (None, switch) } else { (switch, None) };
+                let menu_owner = weak.clone();
+                let menu_id = item.id.to_string();
                 let tip = visual.tip.clone().or_else(|| {
                     let s = item.label.to_string();
                     (!s.is_empty()).then(|| SharedString::from(s))
@@ -731,31 +860,7 @@ impl Render for TreePane {
                             .line_height(px(LINE_BODY))
                             .pl(px(entry.depth() as f32 * SPACE_LG))
                             .text_color(color)
-                            .when_some(visual.toggle.clone(), |line, (checked, toggle_label, action)| {
-                                let weak = toggle_owner.clone();
-                                let node_id = item.id.clone();
-                                line.child(
-                                    Switch::new(SharedString::from(format!("{id}-toggle-{ix}")))
-                                        .small()
-                                        .checked(checked)
-                                        .accessibility_label(toggle_label)
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = weak.update(cx, |pane, cx| {
-                                                let spec = pane.model["buttons"]
-                                                    .as_array()
-                                                    .and_then(|buttons| {
-                                                        buttons.iter().find(|spec| spec["id"] == action.as_ref())
-                                                    })
-                                                    .cloned();
-                                                let node = find(&pane.model["nodes"], &node_id).map(node_of);
-                                                if let Some(spec) = spec {
-                                                    pane.press(spec, node, cx);
-                                                }
-                                            });
-                                        }),
-                                )
-                            })
+                            .children(lead)
                             .child(
                                 div()
                                     .w(px(SPACE_LG))
@@ -793,6 +898,14 @@ impl Render for TreePane {
                                 None => Icon::empty().path(visual.icon.clone()).small().into_any_element(),
                             })
                             .child(label)
+                            .when_some(visual.count.clone(), |row, count| {
+                                row.child(super::list::pill(("action-count", ix), None, Some(count), cx))
+                            })
+                            // A template's group says so (Show template actions).
+                            .when_some(visual.pill.clone(), |row, text| {
+                                row.child(super::list::pill(("row-pill", ix), None, Some(text.to_string()), cx))
+                            })
+                            .when(band, |row| row.child(div().flex_1()))
                             // A quiet count at the right (an action's sub-actions).
                             .when_some(visual.note_text.clone(), |row, text| {
                                 row.child(
@@ -820,6 +933,20 @@ impl Render for TreePane {
                             .when(visual.off, |row| {
                                 row.pr(px(SPACE_LG))
                                     .child(Icon::empty().path("icons/power-off.svg").small())
+                            })
+                            .children(trail)
+                            .when(band, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!("{id}-more-{ix}")))
+                                        .small()
+                                        .ghost()
+                                        .icon(Icon::empty().path("icons/ellipsis.svg"))
+                                        .accessibility_label(tr("lists.groups_menu"))
+                                        .dropdown_menu(move |menu, _, cx| match menu_owner.upgrade() {
+                                            Some(pane) => row_menu(pane.read(cx), &menu_owner, &menu_id, menu),
+                                            None => menu,
+                                        }),
+                                )
                             }),
                     )
             }
@@ -940,17 +1067,11 @@ impl Render for TreePane {
         }
         if empty && self.query(cx).is_empty() {
             let owner = weak.clone();
-            let mut state = div()
-                .id("empty-tree-state")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_MD))
-                .child(super::notice::info(
-                    self.model["empty"].as_str().unwrap_or_default(),
-                    cx,
-                ));
+            let mut state =
+                super::notice::empty("folder-tree", "", self.model["empty"].as_str().unwrap_or_default(), cx)
+                    .id("empty-tree-state")
+                    .flex_1()
+                    .min_h_0();
             if let Some(buttons) = self.buttons(false, cx) {
                 state = state.child(buttons);
             }
@@ -1127,6 +1248,19 @@ pub(crate) mod tests {
             key_spec("f2", &with_rename, &node("action")).map(|spec| spec["id"].clone()),
             Some(json!("rename"))
         );
+    }
+
+    #[test]
+    fn header_buttons_fold_secondary_actions_before_squeezing_the_title() {
+        let specs = vec![
+            json!({"id": "add", "label": "Add"}),
+            json!({"id": "import", "label": "Import"}),
+            json!({"id": "templates", "label": "Templates"}),
+            json!({"id": "templates_hide", "label": "Hide template actions"}),
+        ];
+        assert_eq!(super::header_fold("Actions", &specs, 1280.), (false, false));
+        assert_eq!(super::header_fold("Actions", &specs, 620.), (true, false));
+        assert_eq!(super::header_fold("Actions", &specs, 320.), (true, true));
     }
 
     #[cfg(feature = "test-support")]
