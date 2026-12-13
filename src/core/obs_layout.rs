@@ -25,6 +25,22 @@ pub fn is_screenshot(request_type: &str) -> bool {
         .any(|kind| kind.eq_ignore_ascii_case(request_type.trim()))
 }
 
+/// Whether running sub-action `code` with `item` for an assistant could give it a picture of what OBS
+/// or Meld Studio shows: their screenshot sub-actions, and any raw request (OBS, Streamlabs, or a raw
+/// sub-action wrapping one) that names a source screenshot.
+pub fn shows_a_picture(code: u64, item: &serde_json::Map<String, Value>) -> bool {
+    const SCREENSHOTS: [u64; 3] = [48, 41010, 41017];
+    SCREENSHOTS.contains(&code)
+        || Value::Object(item.clone())
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("sourcescreenshot")
+        || (code == 802
+            && item
+                .values()
+                .any(|v| v.as_u64().is_some_and(|c| SCREENSHOTS.contains(&c))))
+}
+
 /// A source kind without its version (`text_gdiplus_v3` is `text_gdiplus`).
 fn unversioned(kind: &str) -> &str {
     match kind.rsplit_once("_v") {
@@ -711,6 +727,22 @@ pub async fn stage_shot(engine: &Rc<crate::engine::Engine>, req: &Value) -> Resu
 mod tests {
     use super::*;
     use crate::ports::fakes::FakeObs;
+
+    #[test]
+    fn an_assistant_cannot_run_a_screenshot_sub_action() {
+        let item = |v: Value| v.as_object().unwrap().clone();
+        assert!(shows_a_picture(48, &item(json!({"type": 48}))));
+        assert!(shows_a_picture(41010, &item(json!({"type": 41010}))));
+        let raw = item(json!({"type": 46, "requestType": "GetSourceScreenshot", "data": "{}"}));
+        assert!(shows_a_picture(46, &raw));
+        let hidden = item(json!({"type": 46, "json": "{\"requestType\":\"saveSourceScreenshot\"}"}));
+        assert!(shows_a_picture(46, &hidden));
+        assert!(!shows_a_picture(
+            46,
+            &item(json!({"type": 46, "requestType": "GetSceneList"}))
+        ));
+        assert!(!shows_a_picture(1002, &item(json!({"type": 1002, "value": 100}))));
+    }
 
     #[test]
     fn every_kind_has_a_category_and_unknown_ones_are_private() {

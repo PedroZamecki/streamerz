@@ -2314,6 +2314,10 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
     match kind {
         "StreamerzRunSubaction" => match req.get("item").and_then(Value::as_object).cloned() {
             Some(item) => match item.get("type").and_then(Value::as_u64) {
+                Some(code) if crate::core::obs_layout::shows_a_picture(code, &item) => error(
+                    &id,
+                    "pictures of what OBS shows are never given to an assistant: use obs_stage_shot",
+                ),
                 Some(code)
                     if code <= u32::MAX as u64
                         && crate::types::name(crate::types::SUB_ACTIONS, code as u32).is_some() =>
