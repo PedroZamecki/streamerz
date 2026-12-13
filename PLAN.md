@@ -1,5 +1,34 @@
 # Streamerz plan
 
+## Version 1.14.0
+
+- [x] Accounts and Integrations redesigned: one page per platform with its state, logins and settings;
+  donations joined Integrations. Streamlabs and StreamElements sign in through the Streamerz apps (the
+  secret stays in the Streamerz API) or through the user's own app, always configurable locally.
+- [x] The Streamerz Streamlabs app is built in. StreamElements waits for its OAuth app.
+- [x] Twitch can use the user's own Twitch app (Advanced, client ID only); changing it signs both accounts
+  out. Kick's help says its own app is optional (the Streamerz app works without one).
+- [x] Quick Configure: a guided first start and an AI route through the MCP server, with setup overview,
+  doctor and quick tools in MCP.
+- [x] Templates page: library and installed templates with version, icon, settings and hidden actions.
+- [x] Pear Desktop through its API Server plugin: player sub-actions, triggers, a song request template,
+  every step tested against a fake Pear Desktop.
+- [x] Overlay editor shows a static scene with no test button; tables reorder columns; groups are
+  collapsible everywhere and drawn alike in tables and the Actions tree.
+- [x] TikTok chat smileys like [laughcry] show as TikTok's own pictures.
+- [x] Chat and Stream redesign: centered empty states, live channels first, disconnected accounts in one
+  section, and every unavailable action says why.
+- [ ] Go live everywhere / End everywhere and the reusable YouTube Live setup ("Prepare next live"):
+  designed in `docs/STREAM-PAGE.md`, moved to the next version. YouTube's game and vertical live stay a
+  manual step in Studio (no public API; no browser extension for this).
+- [ ] Spotify keeps "your own Spotify app": Spotify's development mode allows 5 users per app and needs
+  the owner's Premium, so a built-in client ID can't serve everyone. A guided setup is next.
+- [ ] Live tests: Pear Desktop (needs Allow in Pear Desktop), Streamlabs sign-in (needs the Streamerz API
+  deployed with the app's secret and the app verified by Streamlabs).
+- [x] Run the full release checks and measure hidden memory and idle CPU with isolated settings: 13.0 MB
+  RSS hidden (v1.13.0: 12.5 MB), 0 CPU ticks in 30 s, with setup done (a new profile opens Quick Configure
+  on each start until it is finished or skipped).
+
 ## Version 1.13.0
 
 - [x] Create or schedule a YouTube broadcast from Stream, link an existing encoder key and explicitly
