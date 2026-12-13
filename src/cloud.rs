@@ -344,6 +344,22 @@ impl Cloud {
     }
 
     async fn access(&self) -> Result<String> {
+        self.access_with(true).await
+    }
+
+    /// At start: a saved sign-in is unlocked without a keyring prompt and refreshed once, like the
+    /// platform logins. Locked keyring or offline, it stays saved and "Resume sign-in" retries.
+    pub async fn resume(&self) -> Result<()> {
+        let access = self.access_with(false).await?;
+        let result = send("GET", "/account", Some(&access), &Value::Null).await;
+        if matches!(result, Err(Error::Api(401, _))) {
+            let _ = self.forget();
+        }
+        self.status.borrow_mut().account = Some(result?);
+        Ok(())
+    }
+
+    async fn access_with(&self, interactive: bool) -> Result<String> {
         if let Some(token) = self
             .session
             .borrow()
@@ -361,7 +377,7 @@ impl Cloud {
                     .filter(|path| path.is_file())
                     .ok_or(Error::Api(401, String::new()))?;
                 tokio::task::spawn_blocking(move || {
-                    let bytes = crate::secrets::load_cloud(&path).map_err(|_| Error::Store)?;
+                    let bytes = crate::secrets::load_cloud(&path, interactive).map_err(|_| Error::Store)?;
                     let refresh = String::from_utf8(bytes).map_err(|_| Error::Store)?;
                     token_value(&refresh).then_some(refresh).ok_or(Error::Store)
                 })
@@ -875,6 +891,23 @@ mod tests {
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     const PACK_ID: &str = "2d834083-5e6d-4ead-b11e-005216a47a47";
+
+    #[test]
+    fn a_saved_sign_in_that_cannot_be_unlocked_at_start_stays_saved_for_resume() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cloud = Cloud::default();
+        let path = saved_path().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(rt.block_on(cloud.resume()), Err(Error::Api(401, _))));
+        crate::fileio::make_parent(&path).unwrap();
+        std::fs::write(&path, "keyring:not-a-sealed-token").unwrap();
+        assert!(matches!(rt.block_on(cloud.resume()), Err(Error::Store)));
+        assert!(cloud.has_saved() && cloud.status().account.is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn folder_backups_round_trip_and_refuse_changes_and_strangers() {

@@ -131,10 +131,11 @@ pub fn save_cloud(path: &std::path::Path, value: &[u8]) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Unlock the cloud credential only after an explicit request.
-pub fn load_cloud(path: &std::path::Path) -> Result<Vec<u8>, String> {
+/// Unlock the cloud credential; `interactive` may ask the keyring to unlock (an explicit request),
+/// otherwise it only uses a keyring that is already open (the resume at start).
+pub fn load_cloud(path: &std::path::Path, interactive: bool) -> Result<Vec<u8>, String> {
     let protected = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    unprotect(&protected, true, 0)
+    unprotect(&protected, interactive, 0)
 }
 
 /// Before saving: move the secrets of `v` into its `secrets` value, if they can be protected.
