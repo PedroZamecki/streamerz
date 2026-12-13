@@ -34,14 +34,35 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
 
 ### Live setup backup
 
-- [ ] Back up the whole live setup in one archive: OBS scene collections, profiles and settings, the
-  files scenes use (images, videos, fonts, LUTs, local browser sources), and Streamerz itself. Compressed
-  when stored, content-addressed so unchanged media is not stored twice.
-- [ ] Restore on another distro, install kind (native, Flatpak, Snap) or OS: paths stored with tokens
-  and rewritten, platform-only sources mapped or flagged, missing plugins listed, stream keys kept out of
-  the cloud. A preview shows what will change before anything is written.
-- [ ] Local folder first; the account stores archives once storage and limits are decided.
-  (Design: research report, to be summarized here.)
+Study: OBS reads its collection list only at start and rewrites its files on every switch and on exit,
+and obs-websocket can't import a collection or quit OBS, so a restore writes with OBS closed (Streamerz
+waits for it to exit, writes atomically, offers to start it and checks the result over the websocket).
+OBS's own export carries no media and resets devices. Media doesn't compress and xz or zstd -19 cost over
+200 MB of RAM, so text is deflated (already built in) and media stored as is: no new dependency.
+
+- [ ] Inventory (read-only, in Doctor and MCP): which OBS install (native, Flatpak, Snap, portable,
+  Windows), its version, collections, profiles, every file a scene uses (known fields plus any setting
+  holding an existing absolute path or `file://` URL, fonts by name, whole folders for local HTML),
+  plugins the collections need (`plugin_manager/modules.json`, the OBS log) and the secrets to protect.
+- [ ] Local snapshots: files stored once by SHA-256 with an index that skips unchanged files, every
+  snapshot complete on its own, one buffer of memory; Streamerz's settings and secrets taken from the
+  running app. Same-computer restore with the existing verify, safety copy and rollback steps.
+- [ ] Restore preview: what changes per collection and profile, missing plugins (with the Flatpak command
+  when there is one) and fonts, sources needing a camera or window picked, stream keys to paste, an OBS
+  older than the backup. A user file with different content is never overwritten (restored files go to
+  `Documents/Streamerz/OBS/<collection>`, visible so Snap OBS can read it); a collection with the same name
+  comes back as "<name> (restored)". Plugin binaries are never copied.
+- [ ] Export as one ZIP (streamed, over 4 GB), paths stored as tokens (`{OBS_CONFIG}`, `{HOME}`,
+  `{VIDEOS}`, `{COLLECTION_ASSETS}`) at recorded places, so restore sets values instead of replacing text.
+  Collections inside use `./files/...`, so OBS alone can import them after unzipping.
+- [ ] Other Linux installs, then Windows and Linux both ways: platform-only sources (PipeWire, xcomposite,
+  v4l2 against window, game and dshow capture, Pulse against WASAPI) mapped to the equivalent kind or
+  flagged for the user; `global.ini [Locations]` never copied blindly.
+- [ ] Secrets (stream keys, OBS's platform tokens, the websocket password) in a separate part: machine
+  protected locally, left out of exports unless the user sets a password (then sealed with `ring`).
+- [ ] Optional: a snapshot when OBS disconnects. Later, the account stores setups end-to-end encrypted in
+  object storage (Cloudflare R2, about $5 a month per 1,000 users at 300 MB), uploading only what it lacks.
+  Needs the owner's call on quotas and price.
 
 ### AI overlays
 
