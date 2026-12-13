@@ -1077,3 +1077,25 @@ repository's `npm run check`, `cargo fmt --check` and
 `cargo clippy --all-targets -- -D warnings` passed in their respective projects.
 The staging credentials could list subscriptions on Kick. These checks did
 not establish live follow delivery.
+
+### Live Kick webhook (2026-12-13)
+
+The existing Kick app used a temporary HTTPS callback. An unpromoted Cloudflare
+version handled the app credentials and subscription requests. Kick's signed
+deliveries went through a local Worker and Durable Object, a local Supabase
+session and the Rust desktop listener with a single Follow action. No chat
+messages or follows were sent. This exercised staging, not the deployed website.
+
+From 22:59:48 to 23:30:48 UTC, xQc stayed live across 32 samples. The public
+total rose from 1,984,806 to 1,985,231 (+425 net). All 492 distinct signed
+events received during the 31 minutes matched exactly one action in History
+by message ID, broadcaster ID, follower ID and username. There were no extra
+runs. The desktop renewed at 23:14:49 and 23:29:52 UTC. One more event matched
+during shutdown, giving 493 of 493 through cleanup.
+
+The temporary tunnel logged one idle connection failure at 23:09:21 UTC.
+Two requests succeeded in that second. The failed request had no observable
+message ID, so retry and upstream completeness remain unverified. Public net
+growth cannot measure individual delivery. A second run on YoDa was stopped
+when the tunnel went offline and has no result. Kick listed zero subscriptions
+before and after testing. The production Cloudflare deployment stayed unchanged.
