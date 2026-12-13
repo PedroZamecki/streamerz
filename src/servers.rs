@@ -2196,6 +2196,11 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
         .as_str()
         .filter(|k| !k.is_empty())
         .ok_or("requestType is required")?;
+    if crate::core::obs_layout::is_screenshot(kind) {
+        return Err(format!(
+            "{kind} is refused: a picture from OBS can hold a camera, a desktop or a private window. Use obs_stage_shot for a picture of the scene made from its layout."
+        ));
+    }
     if e.obs().is_none() && e.config().obs.connections.is_empty() {
         return Err("No OBS connection is set up".into());
     }
@@ -2396,6 +2401,14 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
         }
         "StreamerzSetupBackup" => match crate::core::obs_setup::request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzObsLayout" => match crate::core::obs_layout::request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzObsStage" => match crate::core::obs_layout::stage_shot(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },

@@ -71,6 +71,8 @@ def check_core(call, active_config):
     assert any(issue['code'] == 'obs_not_configured' and 'Stream Apps' in issue['message']
                for issue in preflight['issues']), preflight
     call('obs_outputs', expected_error='OBS is not connected')
+    call('obs_layout', expected_error='OBS is not connected')
+    call('obs_stage_shot', expected_error='OBS is not connected', pattern='dark', outline=True)
     call('obs_outputs_control', expected_error='OBS is not connected', op='stop', outputs=['mcp-missing'])
 
     schema = call('describe_entity', kind=kind)

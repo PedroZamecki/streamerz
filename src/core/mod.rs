@@ -21,6 +21,7 @@ pub mod moderation_settings;
 pub mod moderation_suspicious;
 pub mod moderation_tiktok;
 pub mod navigation;
+pub mod obs_layout;
 pub mod obs_setup;
 pub mod outputs;
 pub mod overlay_alerts;

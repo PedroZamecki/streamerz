@@ -104,7 +104,9 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("setup_backup", "Back up and restore the OBS setup with Streamerz's own settings, on this computer. op list: the snapshots (id, when, OBS version, collections, profiles, files, size, which secrets are kept). op make (label optional): a snapshot of every collection, profile, OBS and plugin setting, every file the scenes use and Streamerz's settings; each file is stored once, secrets are protected for this computer. op delete backup (the snapshot's id from list). op plan backup: the restore preview (collections and profiles new, same or renamed to \"<name> (restored)\", files to write, user files left alone with the restored copy in Documents/Streamerz/OBS/<collection>, settings kept because they differ, missing plugins and fonts, an older OBS) and whether OBS is running. op restore backup: writes the plan (fails while OBS runs: ask the user to close it first); streamerz true also puts Streamerz's settings back and restarts it (a safety backup is made first). Ask the user before restore. op start_obs: starts OBS.", r#"{"op":{"type":"string","enum":["list","make","delete","plan","restore","start_obs"]},"backup":{"type":"string"},"label":{"type":"string"},"streamerz":{"type":"boolean"}}"#, &["op"]),
     ("obs_preflight", "Run OBS pre-flight readiness checks across all discovered streaming outputs (main stream, Aitum Multistream/Vertical/Stream Suite, Multi-RTMP), set an output's platform override, or generate/save the OBS companion Python script.", r#"{"op":{"type":"string","enum":["check","set_output","companion_script"]},"outputId":{"type":"string"},"platform":{"type":"string","enum":["auto","twitch","kick","youtube","tiktok","ignore"]},"notify":{"type":"boolean"},"save":{"type":"boolean"},"path":{"type":"string","description":"Destination when saving the companion script"},"mainService":{"type":"string"},"mainServer":{"type":"string"}}"#, &[]),
     ("platform_api", "A raw platform API call through Streamerz's own login: Twitch Helix (path like channels, query values may use {broadcaster_id}), Kick's official API (path under /public/v1) or the YouTube Data API (path under /youtube/v3). Shows what a platform really answers, to check a page or a sub-action against it. Writes act on the real channel. Needs STREAMERZ_DEV=1.", r#"{"platform": {"type": "string", "enum": ["twitch", "kick", "youtube"]}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "PUT", "DELETE"], "description": "Default GET"}, "path": {"type": "string"}, "query": {"type": "object", "description": "Query values as strings"}, "body": {"type": "object"}}"#, &["platform", "path"]),
-    ("obs_request", "A raw obs-websocket request through the OBS port, e.g. GetSceneList. Acts on the real OBS. Needs STREAMERZ_DEV=1.", r#"{"requestType": {"type": "string"}, "requestData": {"type": "object"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &["requestType"]),
+    ("obs_layout", "What a scene in the connected OBS looks like, read without any picture: canvas and output size, fps, scene names, program and preview scene, and every item of the scene (default: the program scene) bottom first, with its place (frame, corners after rotation, content box), size, rotation, crop, bounds, visibility, lock, blend mode and filters (name, kind, on). Each source has a category: camera, game, screen, window, media, image, text, browser, overlay (a Streamerz overlay, named), color, scene, group, audio or other; private ones (camera, captures, media, image, other and any unknown kind) are never read further. Other sites' browser sources show only their host. Groups and scenes in scenes list their items. filters false skips the filters.", r#"{"scene": {"type": "string"}, "filters": {"type": "boolean"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &[]),
+    ("obs_stage_shot", "A picture of a scene in the connected OBS drawn from obs_layout alone, at the canvas size, in the headless Chromium overlay_shot uses: no picture is ever asked of OBS. Cameras are a grey card with a silhouette, game, screen and window captures (and unknown kinds) a labelled test pattern (pattern busy, dark or bright), media and images a hatched box, other sites' browser sources a box with their host, colour sources their colour, and Streamerz overlays the real pages in place. outline draws every item's box and name; test sends that many rounds of made-up data to the overlays first; waitMs (default 2000) lets them draw. Returns the PNG's path, the picture itself as an image (scaled down to 1280 on its longest side; inline false leaves it out), what the page said, the overlays drawn and what is only approximated (filters, blend modes).", r#"{"scene": {"type": "string"}, "pattern": {"type": "string", "enum": ["busy", "dark", "bright"]}, "outline": {"type": "boolean"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "waitMs": {"type": "integer"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "inline": {"type": "boolean", "description": "Give the picture in the answer too (default true)"}, "connectionId": {"type": "string"}}"#, &[]),
+    ("obs_request", "A raw obs-websocket request through the OBS port, e.g. GetSceneList. Acts on the real OBS. Pictures of what OBS shows (GetSourceScreenshot, SaveSourceScreenshot) are refused: use obs_stage_shot. Needs STREAMERZ_DEV=1.", r#"{"requestType": {"type": "string"}, "requestData": {"type": "object"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &["requestType"]),
     ("spotify_current", "Read the current Spotify track, or null when unavailable. API playback needs Spotify enabled and signed in.", r#"{}"#, &[]),
     ("spotify_local", "Read Spotify's local Windows media session without an API login. Local information cannot control the Spotify API queue.", r#"{}"#, &[]),
     ("overlays", "Every overlay (web pages Streamerz serves for an OBS browser source or dock): its pages with their URLs and sizes, files, permissions, how many of its pages are open now, and whether a group of actions is connected to it (connected, holds). Also the topics that have a value. An overlay needs no group of actions; one is connected when its pages run actions or its actions read its settings. Read guide overlays for the page API (window.streamerz).", "{}", &[]),
@@ -290,9 +292,15 @@ fn answer_within(req: &Value) -> Duration {
         ("StreamerzVoice", "sample") => 60,
         // The browser gets 40 s plus the page's wait (at most 60 s).
         ("StreamerzOverlay", "shot") => 45 + req["waitMs"].as_u64().unwrap_or(1500).min(60_000).div_ceil(1000),
+        // The layout first (a request per item), then the browser as for an overlay's picture.
+        ("StreamerzObsStage", _) => 75 + req["waitMs"].as_u64().unwrap_or(2000).min(60_000).div_ceil(1000),
         ("StreamerzOutputs" | "StreamerzTikTokBridge" | "StreamerzTikTokGifts", _) => 50,
         (
-            "StreamerzTemplateInspect" | "StreamerzTemplateImport" | "StreamerzRunSubaction" | "StreamerzObsRequest",
+            "StreamerzTemplateInspect"
+            | "StreamerzTemplateImport"
+            | "StreamerzRunSubaction"
+            | "StreamerzObsRequest"
+            | "StreamerzObsLayout",
             _,
         ) => 35,
         ("StreamerzSearchChannels", _) => 60,
@@ -644,6 +652,17 @@ impl Client {
                 self.ask(req).await
             }
             "platform_api" => self.ask(json!({"request": "StreamerzPlatformApi", "platform": s("platform"), "method": a.get("method").and_then(Value::as_str).unwrap_or("GET"), "path": s("path"), "query": a["query"], "body": a["body"]})).await,
+            "obs_layout" => {
+                let mut request = a.clone();
+                request["request"] = "StreamerzObsLayout".into();
+                self.ask(request).await
+            }
+            "obs_stage_shot" => {
+                let mut request = a.clone();
+                request["request"] = "StreamerzObsStage".into();
+                request["inline"] = (a["inline"] != false).into();
+                self.ask(request).await
+            }
             "obs_request" => self.ask(json!({"request": "StreamerzObsRequest", "requestType": s("requestType"), "requestData": a["requestData"], "connectionId": s("connectionId")})).await,
             "spotify_current" => self.ask(json!({"request": "StreamerzSpotifyCurrent"})).await,
             "spotify_local" => self.ask(json!({"request": "StreamerzSpotifyLocal"})).await,
@@ -1910,6 +1929,8 @@ mod tests {
             (json!({"request": "StreamerzTemplateImport"}), 30),
             (json!({"request": "StreamerzRunSubaction"}), 30),
             (json!({"request": "StreamerzObsRequest"}), 30),
+            (json!({"request": "StreamerzObsLayout"}), 30),
+            (json!({"request": "StreamerzObsStage", "waitMs": 2000}), 75),
         ] {
             assert!(within(request.clone()) > longest, "{request}");
         }

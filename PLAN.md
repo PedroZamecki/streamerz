@@ -78,7 +78,7 @@ Everything below runs only while a tool is called and reuses the Chromium `overl
 
 - [x] Study Meld Studio's AI overlay creation and list what Streamerz needs.
 - [x] Pictures come back inline in MCP results, so assistants without file access see them.
-- [ ] `obs_layout`: canvas, scenes, items, positions, groups and filters, every source sorted by kind;
+- [x] `obs_layout`: canvas, scenes, items, positions, groups and filters, every source sorted by kind;
   unknown kinds count as private, capture and camera settings are never read, other browser sources keep
   only their host.
 - [ ] `obs_stage_shot`: the scene drawn from that layout alone, with a camera silhouette and test patterns
