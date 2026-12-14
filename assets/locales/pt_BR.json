@@ -1619,6 +1619,7 @@
   "chat.twitch_too_long": "As mensagens da Twitch podem ter até 500 caracteres. Encurte sua mensagem.",
   "chat.reply_left_log": "A mensagem respondida não está mais no histórico do chat, então sua mensagem foi enviada como mensagem normal.",
   "chat.reply_deleted": "A mensagem respondida foi apagada, então sua mensagem foi enviada como mensagem normal.",
+  "forms.color.preview": "Prévia {color}, clique para usar",
   "forms.font.system": "Fonte do sistema",
   "forms.empty": "Nada para configurar.",
   "forms.invalid_field": "Este campo não está disponível.",

@@ -2,7 +2,10 @@
 use super::gallery::Gallery;
 use super::slot::Slot;
 use crate::theme::{CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, LINE_BODY, LINE_CAPTION, SPACE_MD, SPACE_SM, SPACE_XS};
-use crate::{i18n::tr, send};
+use crate::{
+    i18n::{tr, trf},
+    send,
+};
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
@@ -54,6 +57,77 @@ impl SelectItem for ChoiceItem {
     }
 }
 
+/// A font in the font list, its name drawn in the font itself so it can be told apart at a glance.
+#[derive(Clone, Debug, PartialEq)]
+struct FontItem {
+    name: String,
+    /// False for the system's line and a name that is not installed: those stay in the window's font.
+    own: bool,
+}
+
+impl FontItem {
+    fn label(&self) -> AnyElement {
+        let label = div().child(self.name.clone());
+        if self.own {
+            label
+                .font_family(SharedString::from(self.name.clone()))
+                .into_any_element()
+        } else {
+            label.into_any_element()
+        }
+    }
+}
+
+/// The font list: the system's first, then the installed fonts by name, and where the chosen one is.
+fn font_items(mut names: Vec<String>, chosen: &str, system: &str) -> (Vec<FontItem>, usize) {
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    // A dot at the start marks a font the system keeps for itself.
+    names.retain(|name| !name.starts_with('.'));
+    // One typed by hand before (in the JSON) that is not installed stays in the list,
+    // in the window's font since it can't be drawn in its own.
+    let missing = !chosen.is_empty() && !names.iter().any(|name| name == chosen);
+    if missing {
+        names.insert(0, chosen.to_owned());
+    }
+    let at = names.iter().position(|name| name == chosen).map_or(0, |at| at + 1);
+    let mut items: Vec<FontItem> = names
+        .into_iter()
+        .map(|name| FontItem {
+            own: !(missing && name == chosen),
+            name,
+        })
+        .collect();
+    items.insert(
+        0,
+        FontItem {
+            name: system.to_owned(),
+            own: false,
+        },
+    );
+    (items, at)
+}
+
+impl SelectItem for FontItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.name.clone().into()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(self.label())
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.label()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.name
+    }
+}
+
 enum Field {
     Text(Entity<InputState>),
     Multi(Entity<TextareaState>),
@@ -81,7 +155,7 @@ enum Field {
     Slider(Entity<SliderState>),
     /// A font of this computer, found by typing: the list starts with the system's (an empty name).
     Font {
-        select: Entity<SelectState<SearchableVec<String>>>,
+        select: Entity<SelectState<SearchableVec<FontItem>>>,
         /// What the first line of the list says (the system's font): it stands for no name.
         system: String,
     },
@@ -402,26 +476,21 @@ impl Form {
                     },
                     "button" => Field::Button(field["press"].clone()),
                     "font" => {
-                        let mut names = cx.text_system().all_font_names();
-                        names.sort_by_key(|name| name.to_lowercase());
-                        names.dedup();
-                        // A dot at the start marks a font the system keeps for itself.
-                        names.retain(|name| !name.starts_with('.'));
-                        let chosen = value.as_str().unwrap_or_default();
-                        // One typed by hand before (in the JSON) that is not installed stays in the list.
-                        if !chosen.is_empty() && !names.iter().any(|name| name == chosen) {
-                            names.insert(0, chosen.to_owned());
-                        }
                         let system = tr("forms.font.system").to_owned();
-                        let at = names.iter().position(|name| name == chosen).map_or(0, |at| at + 1);
-                        names.insert(0, system.clone());
+                        let (items, at) = font_items(
+                            cx.text_system().all_font_names(),
+                            value.as_str().unwrap_or_default(),
+                            &system,
+                        );
                         // A list that narrows as its name is typed: there are hundreds of fonts.
                         let select = cx.new(|cx| {
-                            SelectState::new(SearchableVec::new(names), Some(IndexPath::new(at)), window, cx)
+                            SelectState::new(SearchableVec::new(items), Some(IndexPath::new(at)), window, cx)
                                 .searchable(true)
                         });
                         subscriptions.push(
-                            cx.subscribe(&select, |_, _, _: &SelectEvent<SearchableVec<String>>, cx| cx.notify()),
+                            cx.subscribe(&select, |_, _, _: &SelectEvent<SearchableVec<FontItem>>, cx| {
+                                cx.notify()
+                            }),
                         );
                         Field::Font { select, system }
                     }
@@ -435,6 +504,14 @@ impl Form {
                             }
                         });
                         subscriptions.push(cx.subscribe(&state, |_, _, _: &ColorPickerEvent, cx| cx.notify()));
+                        // Hovering a swatch only previews it: closed without a click, the saved colour is back.
+                        subscriptions.push(cx.observe_in(&state, window, |_, state, window, cx| {
+                            let picker = state.read(cx);
+                            if !picker.is_open() && picker.preview() != picker.value() {
+                                state.update(cx, |state, cx| state.clear_preview(window, cx));
+                            }
+                            cx.notify();
+                        }));
                         Field::Color(state)
                     }
                     "slider" => {
@@ -654,7 +731,7 @@ impl Form {
                     }
                 }
                 Field::Font { select, .. } => subscriptions.push(
-                    cx.subscribe(select, |_, _, _: &SelectEvent<SearchableVec<String>>, cx| {
+                    cx.subscribe(select, |_, _, _: &SelectEvent<SearchableVec<FontItem>>, cx| {
                         cx.emit(Edited)
                     }),
                 ),
@@ -1691,7 +1768,11 @@ impl Form {
                 CONTROL_HEIGHT,
             ),
             Field::Color(state) => {
-                let shown = state.read(cx).value().map(hex).unwrap_or_default();
+                let picker = state.read(cx);
+                let saved = picker.value();
+                // A swatch under the pointer, not picked yet: shown beside the saved one, marked as a preview.
+                let preview = picker.preview().filter(|p| picker.is_open() && Some(*p) != saved);
+                let shown = saved.map(hex).unwrap_or_default();
                 (
                     div()
                         .flex()
@@ -1699,6 +1780,24 @@ impl Form {
                         .gap_2()
                         .child(ColorPicker::new(state).small())
                         .child(div().text_color(crate::theme::quiet(cx)).child(shown))
+                        .when_some(preview, |row, preview| {
+                            row.child(
+                                div()
+                                    .size_4()
+                                    .flex_shrink_0()
+                                    .rounded(cx.theme().radius)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(preview),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(crate::theme::quiet(cx))
+                                    .child(trf("forms.color.preview", &[("color", &hex(preview))])),
+                            )
+                        })
                         .into_any_element(),
                     CONTROL_HEIGHT,
                 )
@@ -2038,7 +2137,22 @@ fn boxed(field: impl IntoElement, height: f32, cx: &App) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{color_of, hex, parse_decimal, sanitize_slider, sub_route, tidy, values_equal, wrapped};
+    use super::{
+        color_of, font_items, hex, parse_decimal, sanitize_slider, sub_route, tidy, values_equal, wrapped, FontItem,
+    };
+
+    #[test]
+    fn each_font_is_listed_in_its_own_face() {
+        let names = vec!["Zeta".to_owned(), ".Hidden".into(), "alpha".into(), "Zeta".into()];
+        let font = |name: &str, own| FontItem { name: name.into(), own };
+        let (items, at) = font_items(names.clone(), "Zeta", "System");
+        assert_eq!(items, [font("System", false), font("alpha", true), font("Zeta", true)]);
+        assert_eq!(at, 2);
+        // One saved but not installed stays, drawn in the window's font.
+        let (items, at) = font_items(names, "Gone Sans", "System");
+        assert_eq!(items[..2], [font("System", false), font("Gone Sans", false)]);
+        assert_eq!(at, 1);
+    }
     use gpui_kit::component::slider::SliderState;
     use serde_json::json;
 
@@ -2583,6 +2697,66 @@ mod tests {
                 assert_eq!(scene_val, Some(1));
             })
             .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn hovering_a_colour_previews_it_and_only_a_click_picks_it(cx: &mut TestAppContext) {
+            let model = json!({"title": "Colour form",
+                "fields": [{"key": "tint", "label": "Tint", "value": "#ff0000", "widget": {"kind": "color"}}]});
+            let (window, form) = open_form(model, cx);
+            let edits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counted = edits.clone();
+            let _watch = cx.update(|cx| {
+                cx.subscribe(&form, move |_, _: &super::super::Edited, _| {
+                    counted.set(counted.get() + 1)
+                })
+            });
+            let state = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let Field::Color(state) = &form.read(cx).fields[0] else {
+                        unreachable!()
+                    };
+                    let state = state.clone();
+                    state.update(cx, |picker, cx| picker.set_open(true, cx));
+                    window.render_frame(cx);
+                    // What the palette does while the pointer is over a swatch.
+                    state.update(cx, |picker, cx| {
+                        picker.preview_color(super::super::color_of("#0000ff").unwrap(), window, cx)
+                    });
+                    state
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    form.read(cx).value(0, cx),
+                    Some(json!("#ff0000")),
+                    "a hover saves nothing"
+                );
+                assert!(state.read(cx).is_open(), "still open");
+                assert_eq!(
+                    state.read(cx).preview().map(super::super::hex).as_deref(),
+                    Some("#0000ff")
+                );
+                // Closed without a click: the preview is dropped.
+                state.update(cx, |picker, cx| picker.set_open(false, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(state.read(cx).preview(), state.read(cx).value());
+                // A click picks it.
+                state.update(cx, |picker, cx| {
+                    picker.select_color(super::super::color_of("#00ff00").unwrap(), window, cx)
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| assert_eq!(form.read(cx).value(0, cx), Some(json!("#00ff00"))));
+            assert_eq!(edits.get(), 1, "only the click is an edit");
         }
 
         #[gpui_kit::test]

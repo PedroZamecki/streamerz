@@ -349,11 +349,12 @@ the shared select. Put the platform logo to the left of the name in both the sel
 
 A value is set with the control made for it, never typed in a code: a colour is picked (the field's widget
 `color`: a swatch that opens a palette and sliders for hue, saturation, lightness and opacity, with the
-`#rrggbb` beside it), a number with two ends is dragged (`slider`, with `min`, `max` and `step`, its value
+`#rrggbb` beside it; a swatch under the pointer is only a preview, shown beside the saved colour, and
+only a click picks it, so closing the palette keeps the saved one), a number with two ends is dragged (`slider`, with `min`, `max` and `step`, its value
 beside it). A long form is split by headings: a field's `section` draws a quiet heading with a rule above
 it, for the fields from there on. What a field is for (`tip`) shows when the pointer rests on its label.
 A font is picked from the ones installed (`font`: a list that narrows as its name is typed, starting with
-the system's). A field that only matters with another one's value is shown only then (`showIf`: the other
+the system's, each name drawn in its own font, the chosen one too). A field that only matters with another one's value is shown only then (`showIf`: the other
 field's place and the value that calls for it), so a form shows what applies and nothing else.
 A few on or off choices about one thing are a line of check boxes (`checks`, each with its logo: the
 platforms), and their value is the list of the ticked ones. A file is picked from a list of the ones
