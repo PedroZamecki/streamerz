@@ -2942,6 +2942,25 @@ pub(crate) fn handle_notification(
                     ..Default::default()
                 },
             );
+            let emotes: Vec<_> = event
+                .pointer("/message/fragments")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|f| f["type"] == "emote")
+                .filter_map(|f| {
+                    Some((
+                        f["text"].as_str()?.to_string(),
+                        format!(
+                            "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/2.0",
+                            f.pointer("/emote/id")?.as_str()?
+                        ),
+                    ))
+                })
+                .collect();
+            if !emotes.is_empty() {
+                args.insert("chatEmotes".into(), json!(emotes));
+            }
             args.insert("systemMessage".into(), sys_msg.into());
             let anonymous = event["chatter_is_anonymous"].as_bool().unwrap_or(false);
             args.insert("anonymous".into(), anonymous.into());
