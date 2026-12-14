@@ -1123,3 +1123,44 @@ For a live check, use an enabled Kick Follow action without outgoing steps.
 Compare History with Kick's activity feed by user ID and time. Check a second
 account, a quick re-follow and a Streamlabs widget test separately. A test
 action can run real sub-actions, so inspect `isTest` before acting on it.
+
+## Version 1.15.0 release checks (2026-12-14)
+
+Tested in an isolated checkout to keep unrelated Twitch and chat log edits out of the release.
+
+- `cargo test --bin Streamerz kick_` passed 47 tests. A viewer sent `!commands`
+  to the real command engine with 100 additional commands. Its simulated Kick connection
+  received three messages, each at most 500 characters. Joining them reproduced the
+  full list in order. Tests also covered Unicode, reply IDs and a rejected second part.
+  The original HTTP 400 was not reproduced in live chat.
+- `cargo test --bin Streamerz` passed 1,606 tests with 16 ignored.
+- `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` passed.
+- `cargo build --release --locked` in `voice` passed.
+- In Streamerz Web, `npm run test:integration` passed with `STREAMERZ_KICK_TEST`
+  and `STREAMERZ_SETUP_TEST` set to the Rust test binary. The local Worker and
+  Supabase exercised signed test follows and setup backups. Production advertises
+  both hosted features as disabled. Local backups remain available.
+- `python3 -P dev/check.py --windows` passed on the final code, including 1,606 core,
+  197 frontend and 5 voice tests, locale checks, extension and overlay tests, secret
+  scans, actionlint, extension packaging and the Windows MSVC cross-check.
+  `cargo audit` reported 13 allowed warnings.
+- `cargo build --profile fast --features dev-ui --locked` passed.
+  On Xvfb display 99 with WAYLAND_DISPLAY unset, `python3 -P dev/ui-smoke.py`
+  passed in English and with `--locale pt_BR`. Checked the Backups page at both
+  widths. `python3 -P dev/mcp_smoke.py target/fast/Streamerz` passed all 115 tools.
+- Ran the release steps separately with `STREAMERZ_VERSION=1.15.0 cargo build --release --locked`.
+  `target/release/Streamerz --scenario tests/scenarios` passed all 192 scenarios.
+  `sh dev/appimage.sh v1.15.0`, copying the AppImage and zsync file into dist,
+  `dev/packages.sh v1.15.0` and `bash dev/check-packages.sh` passed. Checked the
+  standalone binary, AppImage, Debian, RPM, Arch and Flatpak repository. The package
+  inspectors ran in a network-disabled Ubuntu 24.04 container with a temporary RPM database.
+
+On Linux with the window hidden, a read-only Twitch channel and an isolated OBS
+instance connected, sampled RSS every ten seconds for one minute after 24 seconds
+of warmup. The published 1.14.0 used 12,904 to 12,944 KiB. The 1.15.0 build used
+15,836 to 16,128 KiB with packaging finished. Both measured 0.00% idle CPU.
+A separate 1.15.0 run overlapping packaging reached 26,248 KiB at 0.00% CPU.
+Excluded a development-mode run that did not establish the two connections.
+
+Native Windows execution, signing, extension store checks, GitHub artifact reuse,
+publication and signed repository updates were not tested locally.

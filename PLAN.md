@@ -7,6 +7,9 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
 
 ### Fixes from 1.14.0
 
+- [x] Split long Kick command responses at word boundaries. Send the parts in order,
+  link only the first part to a parent message and stop if Kick rejects a part.
+
 - [ ] Kick follows: use signed individual `channel.followed` events for the watched broadcaster. The hosted relay and the local app route require live verification and deployment before this is complete.
 
 - [x] Streamerz account resumes at start: a saved sign-in is unlocked without a keyring prompt and
@@ -104,7 +107,8 @@ OBS's own export carries no media and resets devices. Media doesn't compress and
   MCP `setup_backup` accepts `kinds` and adds `sizes`, `online_list`, `upload`, `download` and
   `online_delete`. Unlock online backups in the app only.
 - [ ] Optional: a snapshot when OBS disconnects.
-- [x] Online setup backups are off by default. Upload keeps a local copy. Download verifies the files
+- [x] Version 1.15.0 ships with local setup backups only. The website has no R2 binding.
+  Online setup backups are off by default. Upload keeps a local copy. Download verifies the files
   and saves a local copy for preview before restore. Free accounts get 5 MB and one snapshot without
   scene media or sounds. US$0.50 a month gives 100 MB and five snapshots. US$1 a month gives 300 MB
   and ten snapshots. Grant plans by hand until checkout is available in streamerz-web.
