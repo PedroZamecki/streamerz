@@ -127,6 +127,9 @@ pub struct KickConfig {
     /// Where individual follows come from (Kick's Advanced).
     #[serde(skip_serializing_if = "follows::FollowSource::is_auto")]
     pub follows: follows::FollowSource,
+    /// Used when `follows` misses a follow: what it delivers waits a few seconds for the main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows_fallback: Option<follows::FollowSource>,
     /// The switch `follows` replaced: on, it meant the relay (or the user's own app). Kept until a
     /// choice is made, then dropped.
     #[serde(rename = "followWebhook", skip_serializing_if = "std::ops::Not::not")]
@@ -148,6 +151,15 @@ impl KickConfig {
             follows::FollowSource::Auto if self.legacy_follow_webhook => follows::FollowSource::Relay,
             chosen => chosen,
         }
+    }
+
+    /// The fallback for follows, when it is a source other than the main one (none for Automatic,
+    /// which has its own order, and for Off).
+    pub fn follow_fallback(&self) -> Option<follows::FollowSource> {
+        use follows::FollowSource::{Auto, Off};
+        let main = self.follow_source();
+        self.follows_fallback
+            .filter(|f| !matches!(main, Auto | Off) && !matches!(f, Auto | Off) && *f != main)
     }
 
     fn refresh_target(&mut self, bot: bool, login: &KickAccount, credentials: (&str, &str)) -> Option<&mut KickToken> {

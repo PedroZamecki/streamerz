@@ -4,6 +4,9 @@
 //! user's own app posting to the local HTTP server), Streamlabs or StreamElements (when the Kick
 //! channel is linked there), automatic or off.
 //!
+//! A fallback source (or, in Automatic, every source after the first that is up) is held for
+//! `FALLBACK_WAIT`: when the main source delivers the same follower meanwhile, only that runs.
+//!
 //! Every follow gets an event key, `kick-follow-<channel id>-<follower id>-<unix time>`: the same
 //! follower seen again by another source within two minutes is that event, logged and given its key,
 //! and doesn't run the actions twice.
@@ -73,6 +76,33 @@ impl FollowSource {
         Self::ALL.into_iter().find(|s| s.id() == id)
     }
 
+    /// The fallback form's options: none, then each source.
+    pub const FALLBACKS: [Option<Self>; 5] = [
+        None,
+        Some(Self::Session),
+        Some(Self::Relay),
+        Some(Self::Streamlabs),
+        Some(Self::StreamElements),
+    ];
+    pub const FALLBACK_LABELS: &'static [&'static str] = &[
+        "accounts.kick_follows.no_fallback",
+        "accounts.kick_follows.session",
+        "accounts.kick_follows.relay",
+        "accounts.kick_follows.streamlabs",
+        "accounts.kick_follows.streamelements",
+    ];
+
+    /// How its follows are delivered.
+    fn feed(self) -> Option<Feed> {
+        Some(match self {
+            Self::Session => Feed::Session,
+            Self::Relay => Feed::Signed,
+            Self::Streamlabs => Feed::Streamlabs,
+            Self::StreamElements => Feed::StreamElements,
+            Self::Auto | Self::Off => return None,
+        })
+    }
+
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
     }
@@ -86,13 +116,56 @@ pub(crate) enum Way {
     Relay,
 }
 
-pub(crate) fn way(choice: FollowSource, relay: bool, session: bool) -> Way {
+/// The kick.com login or the relay that listens, from the choice, its fallback and what is available.
+/// The other one may run beside it (`secondary_session`).
+pub(crate) fn way(choice: FollowSource, fallback: Option<FollowSource>, relay: bool, session: bool) -> Way {
+    use FollowSource::*;
     match choice {
-        FollowSource::Auto if relay => Way::Relay,
-        FollowSource::Auto if session => Way::Session,
-        FollowSource::Auto | FollowSource::Off | FollowSource::Streamlabs | FollowSource::StreamElements => Way::None,
-        FollowSource::Session => Way::Session,
-        FollowSource::Relay => Way::Relay,
+        Auto if relay => Way::Relay,
+        Auto if session => Way::Session,
+        Auto | Off => Way::None,
+        // The session runs beside the relay.
+        Session if fallback == Some(Relay) && relay => Way::Relay,
+        Session => Way::Session,
+        Relay => Way::Relay,
+        Streamlabs | StreamElements => match fallback {
+            Some(Session) => Way::Session,
+            Some(Relay) => Way::Relay,
+            _ => Way::None,
+        },
+    }
+}
+
+/// How long a follow from a fallback waits for the main source.
+#[cfg(not(test))]
+const FALLBACK_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const FALLBACK_WAIT: Duration = Duration::from_millis(300);
+
+/// The sources whose follows count, most trusted first: a follow from one waits for those before it
+/// that are up. Automatic: the relay, the kick.com login, Streamlabs, StreamElements.
+fn order(k: &KickConfig) -> Vec<Feed> {
+    match k.follow_source() {
+        FollowSource::Auto => vec![Feed::Signed, Feed::Session, Feed::Streamlabs, Feed::StreamElements],
+        FollowSource::Off => Vec::new(),
+        main => main
+            .feed()
+            .into_iter()
+            .chain(k.follow_fallback().and_then(FollowSource::feed))
+            .collect(),
+    }
+}
+
+/// Whether a source is connected now, so a follow it would deliver is worth waiting for.
+fn feed_up(engine: &Engine, feed: Feed) -> bool {
+    match feed {
+        Feed::Signed => {
+            matches!(source(engine), Source::Hosted(_) | Source::Local(..))
+                && engine.kick_follows.phase.get() == Phase::Up
+        }
+        Feed::Session => engine.kick_follows.session_phase.get() == Phase::Up,
+        Feed::Streamlabs => alerts_ready(engine, FollowSource::Streamlabs),
+        Feed::StreamElements => alerts_ready(engine, FollowSource::StreamElements),
     }
 }
 
@@ -118,7 +191,7 @@ pub(super) fn pusher(engine: &Rc<Engine>, channel: &str, data: &Value) {
     kick(engine, T_KICK_FOLLOW, "KickFollow", "Follow", &args);
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Follow {
     pub(super) id: String,
     pub(super) time: String,
@@ -143,7 +216,7 @@ pub(crate) enum Phase {
     NotYours,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Feed {
     Signed,
     Session,
@@ -175,6 +248,9 @@ struct Delivery {
     test: bool,
     /// The sources that saw it, as bits of `Feed`; 0 on a delivery paired with an earlier one.
     sources: u8,
+    /// A fallback's follow waiting for the main source: run when `FALLBACK_WAIT` ends unless the
+    /// main source delivered it meanwhile.
+    held: Option<(Follow, Feed)>,
 }
 
 #[derive(Default)]
@@ -197,6 +273,30 @@ fn set_phase(engine: &Engine, phase: Phase) {
     if engine.kick_follows.phase.replace(phase) != phase {
         crate::host::changed();
     }
+}
+
+/// Runs Kick Follow for a follow, with its event key.
+fn run(engine: &Rc<Engine>, item: Follow, feed: Feed, test: bool, key: &str) {
+    let channel = engine.config().kick.channel.clone();
+    let mut args = Obj::new();
+    crate::platform_args::broadcaster(
+        &mut args,
+        "broadcastUsername",
+        item.broadcaster.into(),
+        channel.to_lowercase(),
+        Some(&channel),
+    );
+    kick_user(
+        &mut args,
+        &json!({"id":item.user_id,"username":item.username,"slug":item.slug}),
+    );
+    args.insert("isTest".into(), test.into());
+    args.insert("followSource".into(), feed.id().into());
+    args.insert("eventKey".into(), key.into());
+    args.insert("messageId".into(), item.id.into());
+    args.insert("eventTimestamp".into(), item.time.into());
+    args.insert("followersCount".into(), item.followers);
+    kick(engine, T_KICK_FOLLOW, "KickFollow", "Follow", &args);
 }
 
 impl Follows {
@@ -233,7 +333,7 @@ impl Follows {
     }
 
     pub(super) fn ingest(&self, engine: &Rc<Engine>, item: Follow, feed: Feed, test: bool) -> bool {
-        let channel = {
+        let order = {
             let cfg = engine.config();
             let k = &cfg.kick;
             if k.channel_user_id != Some(item.broadcaster)
@@ -245,8 +345,11 @@ impl Follows {
             {
                 return false;
             }
-            k.channel.clone()
+            order(k)
         };
+        let rank = order.iter().position(|f| *f == feed).unwrap_or(order.len());
+        // A source before this one is up: its copy of the follow is the one to run.
+        let wait = !test && order[..rank].iter().any(|f| feed_up(engine, *f));
         let mut recent = self.recent.borrow_mut();
         if let Some(r) = recent
             .iter()
@@ -265,6 +368,7 @@ impl Follows {
         // so a new follow with a different id on the same feed still counts.
         let time = crate::fmt::parse_iso(&item.time).unwrap_or_else(|| crate::fmt::now_secs() as i64);
         let bit = 1 << feed as u8;
+        let mut run_now = None;
         let paired = if test {
             None
         } else {
@@ -281,6 +385,19 @@ impl Follows {
                 })
                 .map(|r| {
                     r.sources |= bit;
+                    // A fallback's copy waits: this one, from a source before it, takes its place.
+                    let before = r
+                        .held
+                        .as_ref()
+                        .is_some_and(|(_, held)| rank < order.iter().position(|f| f == held).unwrap_or(order.len()));
+                    if before {
+                        if wait {
+                            r.held = Some((item.clone(), feed));
+                        } else {
+                            r.held = None;
+                            run_now = Some(r.key.clone());
+                        }
+                    }
                     r.key.clone()
                 })
         };
@@ -291,6 +408,7 @@ impl Follows {
         if recent.len() >= 5000 {
             recent.pop_front();
         }
+        let held = (paired.is_none() && wait).then(|| (item.clone(), feed));
         recent.push_back(Delivery {
             broadcaster: item.broadcaster,
             user: item.user_id,
@@ -301,8 +419,19 @@ impl Follows {
             key: key.clone(),
             test,
             sources: if paired.is_some() { 0 } else { bit },
+            held,
         });
         drop(recent);
+        if run_now.is_some() {
+            crate::say(format!(
+                "Kick follow: {} came from {} ({}) before the fallback's wait ended, event {key}",
+                item.username,
+                feed.id(),
+                item.id
+            ));
+            run(engine, item, feed, test, &key);
+            return true;
+        }
         if paired.is_some() {
             crate::say(format!(
                 "Kick follow: {} also came from {} ({}), the same event {key}, not run again",
@@ -312,6 +441,35 @@ impl Follows {
             ));
             return true;
         }
+        if wait {
+            crate::say(format!(
+                "Kick follow: {} ({}) from the fallback {} ({}), event {key}, waiting for the main source",
+                item.username,
+                item.user_id,
+                feed.id(),
+                item.id
+            ));
+            let engine = engine.clone();
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(FALLBACK_WAIT).await;
+                let held = engine
+                    .kick_follows
+                    .recent
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|r| r.key == key && r.held.is_some())
+                    .and_then(|r| r.held.take());
+                if let Some((item, feed)) = held {
+                    crate::say(format!(
+                        "Kick follow: the main source didn't deliver {}, so {} runs it, event {key}",
+                        item.username,
+                        feed.id()
+                    ));
+                    run(&engine, item, feed, false, &key);
+                }
+            });
+            return true;
+        }
         crate::say(format!(
             "Kick follow: {} ({}) from {} ({}), event {key}",
             item.username,
@@ -319,25 +477,7 @@ impl Follows {
             feed.id(),
             item.id
         ));
-        let mut args = Obj::new();
-        crate::platform_args::broadcaster(
-            &mut args,
-            "broadcastUsername",
-            item.broadcaster.into(),
-            channel.to_lowercase(),
-            Some(&channel),
-        );
-        kick_user(
-            &mut args,
-            &json!({"id":item.user_id,"username":item.username,"slug":item.slug}),
-        );
-        args.insert("isTest".into(), test.into());
-        args.insert("followSource".into(), feed.id().into());
-        args.insert("eventKey".into(), (*key).into());
-        args.insert("messageId".into(), item.id.into());
-        args.insert("eventTimestamp".into(), item.time.into());
-        args.insert("followersCount".into(), item.followers);
-        kick(engine, T_KICK_FOLLOW, "KickFollow", "Follow", &args);
+        run(engine, item, feed, test, &key);
         true
     }
 
@@ -523,7 +663,7 @@ fn source(engine: &Engine) -> Source {
     let uid = k.channel_user_id.filter(|id| *id > 0);
     let relay =
         engine.cloud.has_feature(RELAY_FEATURE) && k.broadcaster.as_ref().is_some_and(|b| Some(b.user_id) == uid);
-    match way(choice, relay, signed_in) {
+    match way(choice, k.follow_fallback(), relay, signed_in) {
         Way::None if ended => Source::Idle(idle::SESSION_ENDED),
         Way::None => Source::Idle(idle::NOTHING),
         Way::Session if !signed_in => Source::Idle(if ended {
@@ -563,11 +703,11 @@ fn alerts_channel(engine: &Engine, service: FollowSource) -> Option<u64> {
     let k = &cfg.kick;
     let uid = k.channel_user_id.filter(|id| *id > 0)?;
     let choice = k.follow_source();
-    if !(choice == FollowSource::Auto || choice == service)
+    let chosen = choice == service || k.follow_fallback() == Some(service);
+    if !(chosen || choice == FollowSource::Auto)
         || k.channel.is_empty()
-        || k.broadcaster
-            .as_ref()
-            .map_or(choice == FollowSource::Auto, |b| b.user_id != uid)
+        // In Automatic, only for the Kick login's own channel.
+        || k.broadcaster.as_ref().map_or(!chosen, |b| b.user_id != uid)
     {
         return None;
     }
@@ -793,6 +933,18 @@ pub(crate) fn request(engine: &Rc<Engine>, op: &str, source: &str) -> Result<Val
             });
             crate::host::changed();
         }
+        "set_fallback" => {
+            let chosen = match source {
+                "" | "none" => None,
+                id => Some(
+                    FollowSource::from_id(id)
+                        .filter(|f| f.feed().is_some())
+                        .ok_or_else(|| format!("unknown fallback {id:?}"))?,
+                ),
+            };
+            engine.change(|c| c.kick.follows_fallback = chosen);
+            crate::host::changed();
+        }
         "sign_in" => super::session::start_sign_in(engine),
         "sign_out" => super::session::sign_out(engine),
         other => return Err(format!("unknown op {other}")),
@@ -801,6 +953,7 @@ pub(crate) fn request(engine: &Rc<Engine>, op: &str, source: &str) -> Result<Val
     let cfg = engine.config();
     Ok(json!({
         "source": cfg.kick.follow_source().id(),
+        "fallback": cfg.kick.follow_fallback().map(FollowSource::id),
         "active": way,
         "health": health,
         "state": crate::i18n::tr(text),
@@ -818,10 +971,9 @@ pub(crate) fn request(engine: &Rc<Engine>, op: &str, source: &str) -> Result<Val
 fn secondary_session(engine: &Engine, primary: &Source) -> Option<Source> {
     let cfg = engine.config();
     let k = &cfg.kick;
-    if !matches!(primary, Source::Hosted(_) | Source::Local(..))
-        || k.follow_source() != FollowSource::Auto
-        || k.session_token.is_empty()
-    {
+    let wanted = matches!(k.follow_source(), FollowSource::Auto | FollowSource::Session)
+        || k.follow_fallback() == Some(FollowSource::Session);
+    if !matches!(primary, Source::Hosted(_) | Source::Local(..)) || !wanted || k.session_token.is_empty() {
         return None;
     }
     Some(Source::Session {
@@ -1152,12 +1304,19 @@ pub(crate) mod tests {
     #[test]
     fn the_choice_picks_the_way() {
         use FollowSource::*;
-        assert_eq!(way(Auto, true, true), Way::Relay);
-        assert_eq!(way(Auto, false, true), Way::Session);
-        assert_eq!(way(Auto, false, false), Way::None);
-        assert_eq!(way(Session, true, false), Way::Session);
-        assert_eq!(way(Relay, false, true), Way::Relay);
-        assert_eq!(way(Off, true, true), Way::None);
+        assert_eq!(way(Auto, None, true, true), Way::Relay);
+        assert_eq!(way(Auto, None, false, true), Way::Session);
+        assert_eq!(way(Auto, None, false, false), Way::None);
+        assert_eq!(way(Session, None, true, false), Way::Session);
+        assert_eq!(way(Relay, None, false, true), Way::Relay);
+        assert_eq!(way(Off, None, true, true), Way::None);
+        // A fallback of the kick.com login or the relay listens behind Streamlabs or StreamElements.
+        assert_eq!(way(Streamlabs, Some(Session), false, true), Way::Session);
+        assert_eq!(way(StreamElements, Some(Relay), true, false), Way::Relay);
+        assert_eq!(way(Streamlabs, Some(StreamElements), true, true), Way::None);
+        // The relay as the login's fallback: the relay listens and the login runs beside it.
+        assert_eq!(way(Session, Some(Relay), true, true), Way::Relay);
+        assert_eq!(way(Session, Some(Relay), false, true), Way::Session);
         for (i, s) in FollowSource::ALL.into_iter().enumerate() {
             assert_eq!(s.index(), i);
             assert_eq!(FollowSource::from_id(s.id()), Some(s));
@@ -1431,6 +1590,78 @@ pub(crate) mod tests {
 
     /// StreamElements' Kick follows run Kick Follow; the same follower from Streamlabs right after is
     /// that event (one run, one key, both sources listed), and a test follow is its own.
+    #[test]
+    fn a_fallback_runs_only_what_the_main_source_missed() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = follow_engine();
+            engine.change(|c| {
+                c.kick.follows = FollowSource::Streamlabs;
+                c.kick.follows_fallback = Some(FollowSource::StreamElements);
+            });
+            engine.kick_start().set_connected(true);
+            engine.donations.borrow().streamlabs.set(true);
+            engine.donations.borrow().streamelements.set(true);
+            assert_eq!(order(&engine.config().kick), [Feed::Streamlabs, Feed::StreamElements]);
+            assert_eq!(request(&engine, "status", "").unwrap()["fallback"], "streamelements");
+            let se = |user: &str, id: &str| {
+                json!({"_id": id, "type": "follower", "provider": "kick",
+                    "createdAt": crate::engine::globals::iso_now(),
+                    "data": {"username": user, "displayName": user, "providerId": &user[3..]}})
+            };
+            let sl = |user: &str, id: &str| {
+                json!({"type":"follow","for":"kick_account","event_id":id,
+                    "message":[{"name":user,"id":&user[3..]}]})
+            };
+            // The fallback first, then the main source: only the main one runs.
+            streamelements(&engine, &se("fan701", "se-1"), false);
+            crate::engine::tests::settle().await;
+            assert!(engine.history().is_empty(), "the fallback waits for the main source");
+            streamlabs(&engine, &sl("fan701", "sl-1"));
+            // The main source first, then the fallback: the fallback adds nothing.
+            streamlabs(&engine, &sl("fan702", "sl-2"));
+            streamelements(&engine, &se("fan702", "se-2"), false);
+            // Only the fallback: it runs once its wait ends.
+            streamelements(&engine, &se("fan703", "se-3"), false);
+            crate::engine::tests::settle().await;
+            assert_eq!(engine.history().len(), 2);
+            tokio::time::sleep(FALLBACK_WAIT + Duration::from_millis(100)).await;
+            crate::engine::tests::settle().await;
+            let history = engine.history();
+            let runs: Vec<(String, String)> = history
+                .iter()
+                .map(|h| {
+                    (
+                        h.args["userId"].to_string(),
+                        h.args["followSource"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            assert_eq!(runs.len(), 3, "{runs:?}");
+            for (user, source) in [("701", "streamlabs"), ("702", "streamlabs"), ("703", "streamelements")] {
+                assert!(
+                    runs.contains(&(user.into(), source.into())),
+                    "{user} {source}: {runs:?}"
+                );
+            }
+            // Every source of a follow shares its key.
+            let recent = engine.kick_follows.recent_json(10);
+            let fan701 = recent.iter().find(|r| r["userId"] == 701).unwrap();
+            assert_eq!(fan701["sources"].as_array().unwrap().len(), 2);
+            let ran = history.iter().find(|h| h.args["userId"] == 701).unwrap();
+            assert_eq!(ran.args["eventKey"], fan701["eventKey"]);
+            drop(history);
+            // A fallback can't be the main source, Automatic or Off.
+            assert!(request(&engine, "set_fallback", "auto").is_err());
+            request(&engine, "set_fallback", "streamlabs").unwrap();
+            assert_eq!(engine.config().kick.follow_fallback(), None);
+            assert_eq!(
+                request(&engine, "set_fallback", "none").unwrap()["fallback"],
+                Value::Null
+            );
+        });
+    }
+
     #[test]
     fn streamelements_and_streamlabs_share_one_event_key() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

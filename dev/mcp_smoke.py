@@ -525,6 +525,10 @@ def main():
             assert call('kick_follows', op='set', source='streamlabs')['source'] == 'streamlabs'
             assert call('kick_follows', op='set', source='off')['source'] == 'off'
             assert call('kick_follows', op='set', source=was)['source'] == was
+            fallback = follows.get('fallback') or 'none'
+            got = call('kick_follows', op='set_fallback', source='streamelements')
+            assert got['fallback'] in ('streamelements', None), got
+            assert call('kick_follows', op='set_fallback', source=fallback)['source'] == was
             # Exercise integration failures without starting connections or changing the browser.
             for name, args in [
                 ('obs_request', {'requestType': 'GetSceneList'}),

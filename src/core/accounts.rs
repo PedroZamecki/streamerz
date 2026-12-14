@@ -1829,6 +1829,11 @@ const KICK_ADVANCED: &[F] = &[
         "accounts.field.kick_follows",
         Pick(crate::kick::follows::FollowSource::LABELS),
     ),
+    (
+        "followsFallback",
+        "accounts.field.kick_follows_fallback",
+        Pick(crate::kick::follows::FollowSource::FALLBACK_LABELS),
+    ),
 ];
 
 fn advanced_platform(kind: &str) -> Option<P> {
@@ -1861,6 +1866,11 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
             item["clientId"] = config.kick.client_id.clone().into();
             item["clientSecret"] = config.kick.client_secret.clone().into();
             item["follows"] = config.kick.follow_source().index().into();
+            item["followsFallback"] = crate::kick::follows::FollowSource::FALLBACKS
+                .iter()
+                .position(|f| *f == config.kick.follows_fallback)
+                .unwrap_or(0)
+                .into();
         }
         P::TikTok => {
             item["sendGap"] = (config.tiktok.send_gap().as_millis() as u64).into();
@@ -1954,6 +1964,13 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             {
                 config.kick.follows = *source;
                 config.kick.legacy_follow_webhook = false;
+            }
+            if let Some(fallback) = item
+                .get("followsFallback")
+                .and_then(Value::as_u64)
+                .and_then(|i| crate::kick::follows::FollowSource::FALLBACKS.get(i as usize))
+            {
+                config.kick.follows_fallback = *fallback;
             }
         }
         P::YouTube => {
@@ -2097,7 +2114,13 @@ fn kick_follows_card(engine: &Rc<Engine>, config: &crate::Config) -> Value {
     );
     json!({"kind":"identity","card":true,"id":"kick.follows","title":tr("accounts.kick_follows.title"),
         "state":state(health, tr(text)),
-        "about":trf("accounts.kick_follows.chosen", &[("source", tr(FollowSource::LABELS[choice.index()]))]),
+        "about":match config.kick.follow_fallback() {
+            Some(fallback) => trf("accounts.kick_follows.chosen_fallback", &[
+                ("source", tr(FollowSource::LABELS[choice.index()])),
+                ("fallback", tr(FollowSource::LABELS[fallback.index()])),
+            ]),
+            None => trf("accounts.kick_follows.chosen", &[("source", tr(FollowSource::LABELS[choice.index()]))]),
+        },
         "buttons":actions})
 }
 
@@ -3414,7 +3437,7 @@ mod tests {
             let form = ask(json!({"request":"StreamerzEntityForm","kind":"account_kick"}));
             assert_eq!(form["status"], "ok");
             assert_eq!(
-                form["fields"][3]["press"]["request"],
+                form["fields"][4]["press"]["request"],
                 json!({"request":"StreamerzKickFollows","op":"sign_in"})
             );
             let saved = ask(
@@ -3610,6 +3633,7 @@ mod tests {
                         "subCounterRollover" => json!(12),
                         "videoId" => json!("abcdefghijk"),
                         "follows" => json!(2),
+                        "followsFallback" => json!(3),
                         other => json!(format!("{other}-value")),
                     };
                 }
