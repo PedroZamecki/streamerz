@@ -328,22 +328,55 @@ impl KickHandle {
     }
 
     pub async fn send_message(&self, text: &str, use_bot: bool, fallback: bool) -> Result<(), String> {
-        ask(&self.tx, REPLY_ERRORS, |resp| KickCmd::SendMessage {
-            text: text.to_string(),
-            use_bot,
-            fallback,
-            resp,
-        })
-        .await
+        self.send_chat_parts(text, None, use_bot, fallback).await
     }
 
     pub async fn reply_message(&self, text: &str, reply_id: &str, use_bot: bool, fallback: bool) -> Result<(), String> {
-        ask(&self.tx, REPLY_ERRORS, |resp| KickCmd::ReplyToMessage {
-            text: text.to_string(),
-            reply_id: reply_id.to_string(),
-            use_bot,
-            fallback,
-            resp,
+        self.send_chat_parts(text, Some(reply_id), use_bot, fallback).await
+    }
+
+    async fn send_chat_parts(
+        &self,
+        text: &str,
+        mut parent: Option<&str>,
+        use_bot: bool,
+        fallback: bool,
+    ) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Err("Kick: the message is empty".into());
+        }
+        // Kick and Twitch both accept 500 characters. At most four UTF-8 bytes per
+        // scalar also keeps each part below Kick's separate 2,048-byte limit.
+        if text.len() <= crate::twitch::MAX_CHAT_CHARS {
+            return self.send_chat_part(text.to_owned(), parent, use_bot, fallback).await;
+        }
+        for part in crate::twitch::split_chat_message(text) {
+            self.send_chat_part(part, parent.take(), use_bot, fallback).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_chat_part(
+        &self,
+        text: String,
+        parent: Option<&str>,
+        use_bot: bool,
+        fallback: bool,
+    ) -> Result<(), String> {
+        ask(&self.tx, REPLY_ERRORS, |resp| match parent {
+            Some(id) => KickCmd::ReplyToMessage {
+                text,
+                reply_id: id.to_owned(),
+                use_bot,
+                fallback,
+                resp,
+            },
+            None => KickCmd::SendMessage {
+                text,
+                use_bot,
+                fallback,
+                resp,
+            },
         })
         .await
     }
@@ -3451,6 +3484,56 @@ mod tests {
             l.badges[3],
             ("kick:custom".into(), "https://files.kick.com/seasonal.webp".into())
         );
+    }
+
+    #[tokio::test]
+    async fn kick_long_command_lists_are_sent_in_order_and_stop_on_failure() {
+        let (kick, mut rx) = KickHandle::detached();
+        let list = (0..150).map(|i| format!("!ação{i}")).collect::<Vec<_>>().join(", ");
+        let receive = async {
+            let mut parts = Vec::new();
+            loop {
+                let KickCmd::SendMessage {
+                    text,
+                    use_bot,
+                    fallback,
+                    resp,
+                } = rx.recv().await.unwrap()
+                else {
+                    panic!("expected a chat message")
+                };
+                assert!(use_bot && fallback && text.len() <= 2048 && text.chars().count() <= 500);
+                parts.push(text);
+                resp.send(Ok(())).unwrap();
+                if parts.join(" ").len() >= list.len() {
+                    break;
+                }
+            }
+            assert!(parts.len() > 1);
+            assert_eq!(parts.join(" "), list);
+        };
+        let (sent, ()) = tokio::join!(kick.send_message(&list, true, true), receive);
+        sent.unwrap();
+        let long = "😀".repeat(1100);
+        let receive = async {
+            let KickCmd::ReplyToMessage {
+                reply_id, text, resp, ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("expected reply")
+            };
+            assert_eq!(reply_id, "parent");
+            assert_eq!(text.len(), 2000);
+            resp.send(Ok(())).unwrap();
+            let KickCmd::SendMessage { resp, .. } = rx.recv().await.unwrap() else {
+                panic!("only the first part replies")
+            };
+            resp.send(Err("refused".into())).unwrap();
+        };
+        let (sent, ()) = tokio::join!(kick.reply_message(&long, "parent", false, false), receive);
+        assert_eq!(sent.unwrap_err(), "refused");
+        assert!(kick.send_message("  ", false, false).await.is_err());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
