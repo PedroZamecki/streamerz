@@ -1,9 +1,12 @@
 """Check release package verification with offline stand-ins for package managers."""
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
+from unittest.mock import patch
 
 DEV = Path(__file__).resolve().parent
 
@@ -38,6 +41,22 @@ class CheckPackages(unittest.TestCase):
                      STREAMERZ_BIN=str(self.program), TOOLS=str(self.tools)),
             capture_output=True, text=True,
         )
+
+    def test_local_release_stages_both_appimage_files(self):
+        for ext in ("AppImage", "AppImage.zsync"):
+            (self.root / f"Streamerz-linux-x86_64.{ext}").write_bytes(b"new package")
+        main = runpy.run_path(str(DEV / "check.py"))["main"]
+        run = subprocess.run
+
+        def local(cmd, **kwargs):
+            if cmd[0] in ("cp", "mkdir"):
+                return run(cmd, cwd=self.root)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(sys, "argv", ["check.py", "--release"]), patch.object(subprocess, "run", local), patch("builtins.print"):
+            self.assertFalse(main())
+        for ext in ("AppImage", "AppImage.zsync"):
+            self.assertEqual((self.dist / f"Streamerz-linux-x86_64.{ext}").read_bytes(), b"new package")
 
     def test_complete_packages_pass(self):
         result = self.run_script("check-packages.sh")
