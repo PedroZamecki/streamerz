@@ -1484,16 +1484,8 @@ impl Engine {
             // Remove Channel Tag
             99607 => {
                 let tag = text("tag").trim().to_string();
-                let got = kick.api("GET", "/channels", None).await?;
-                let tags: Vec<Value> = got["data"][0]["custom_tags"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|t| !t.as_str().is_some_and(|t| t.eq_ignore_ascii_case(&tag)))
-                    .cloned()
-                    .collect();
-                kick.api("PATCH", "/channels", Some(json!({"custom_tags": tags})))
-                    .await?;
+                let uid = self.cfg.borrow().kick.broadcaster.as_ref().map_or(0, |b| b.user_id);
+                kick.change_tag(uid, &tag, false).await?;
             }
             _ => self.unsupported(kind),
         }

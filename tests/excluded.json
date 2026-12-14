@@ -1,6 +1,7 @@
 {
   "about": "How every trigger is accounted for. A trigger is tested by a scenario in tests/scenarios, or listed here: with `test`, the unit test that covers it (it must exist); else `why` no scenario can fire it (out of scope, not wired, not implemented). A sub-action is listed under subActions only with the unit test that runs it. Sub-actions the engine doesn't run need no entry: one test checks they're all skipped. todo: what is still to test (connections and polling, see docs/TESTING.md); it only shrinks.",
   "triggers": [
+    {"codes": "35026-35027", "why": "Kick does not send ad break start or end events. Streamerz only supports checking ad status."},
     {"codes": "1, 123, 143, 168, 170, 172, 705, 707, 801, 802, 806, 9001-9007, 17001", "why": "Streamer.bot 1.0.7 drops these triggers when it loads an action (checked with dev/sb-oracle.py): no Streamer.bot action can use them. Raw Action/Sub-Action/Completed are WebSocket events only"},
     {"codes": "5001", "why": "Pulsoid is not in scope (PLAN.md)"},
     {"codes": "6001-6004", "why": "HypeRate is not in scope (PLAN.md)"},
@@ -32,7 +33,7 @@
     {"codes": "99910-99932", "test": "pear::mock::tests::every_step_reaches_pear_desktop_and_every_trigger_fires", "why": "Pear Desktop needs its API Server: every step runs against a fake one (HTTP and WebSocket)"}
   ],
   "todo": {
-    "triggers": "124, 158, 160, 164, 173-175, 178-186, 4002, 4012, 4017-4020, 4023-4026, 11002-11004, 22001-22002, 35009, 35021-35023, 35026-35027, 41008-41009, 41011-41013, 99805, 99807-99809, 99825-99826, 99840",
-    "subActions": "35032-35034, 35050-35051, 43010-43012"
+    "triggers": "124, 158, 160, 164, 173-175, 178-186, 4002, 4012, 4017-4020, 4023-4026, 11002-11004, 22001-22002, 35009, 35021-35023, 41008-41009, 41011-41013, 99805, 99807-99809, 99825-99826, 99840",
+    "subActions": "43010-43012"
   }
 }

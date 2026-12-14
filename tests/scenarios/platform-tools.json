@@ -896,21 +896,15 @@
           "data": [
             {
               "title": "Kick live",
+              "tags": [
+                "a",
+                "B"
+              ],
               "viewer_count": 4,
               "started_at": "2026-11-15T00:00:00Z",
               "category": {
                 "name": "Chess"
               }
-            }
-          ]
-        },
-        "GET /channels": {
-          "data": [
-            {
-              "custom_tags": [
-                "a",
-                "B"
-              ]
             }
           ]
         }
@@ -953,6 +947,27 @@
           {
             "type": 99607,
             "tag": "b"
+          },
+          {
+            "type": 35032,
+            "tags": [
+              "Chess",
+              "Puzzle"
+            ]
+          },
+          {
+            "type": 35033,
+            "tag": "Chess"
+          },
+          {
+            "type": 35034
+          },
+          {
+            "type": 35050,
+            "duration": 30
+          },
+          {
+            "type": 35051
           }
         ]
       }
@@ -1019,12 +1034,53 @@
         },
         {
           "platform": "kick",
+          "call": "GET /users/livestreams?user_id=77"
+        },
+        {
+          "platform": "kick",
           "call": "PATCH /channels",
           "body": {
             "custom_tags": [
               "a"
             ]
           }
+        },
+        {
+          "platform": "kick",
+          "call": "tags",
+          "tags": [
+            "Chess",
+            "Puzzle"
+          ]
+        },
+        {
+          "platform": "kick",
+          "call": "GET /users/livestreams?user_id=77"
+        },
+        {
+          "platform": "kick",
+          "call": "PATCH /channels",
+          "body": {
+            "custom_tags": [
+              "a",
+              "B",
+              "Chess"
+            ]
+          }
+        },
+        {
+          "platform": "kick",
+          "call": "tags",
+          "tags": []
+        },
+        {
+          "platform": "kick",
+          "call": "adBreak",
+          "duration": 30
+        },
+        {
+          "platform": "kick",
+          "call": "adStatus"
         }
       ],
       "log": [
@@ -1042,7 +1098,13 @@
             "streamTitle": "Kick live",
             "viewerCount": 4,
             "streamCategory": "Chess",
-            "streamPlatform": "kick"
+            "streamPlatform": "kick",
+            "tagSuccess": true,
+            "tagsSuccess": true,
+            "commercialSuccess": true,
+            "adDuration": 30,
+            "adStatusSuccess": true,
+            "remainingAdBreaks": 5
           }
         }
       ]
