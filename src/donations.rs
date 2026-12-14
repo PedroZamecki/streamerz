@@ -1372,7 +1372,11 @@ async fn keep_source(
                         .or_else(|| d["data"]["_id"].as_str())
                         .unwrap_or("");
                     if seen.check_new(id) {
-                        handle(&e, d["type"].as_str().unwrap_or(""), &d["data"]);
+                        if d["type"] == "follower" {
+                            crate::kick::follows::streamelements(&e, d, false);
+                        } else {
+                            handle(&e, d["type"].as_str().unwrap_or(""), &d["data"]);
+                        }
                     }
                 }
                 // The dashboard's Emulate buttons.
@@ -1383,6 +1387,10 @@ async fn keep_source(
                     match d["listener"].as_str() {
                         Some("tip-latest") => handle(&e, "tip", &data),
                         Some("merch-latest") => handle(&e, "merch", &data),
+                        Some("follower-latest") => {
+                            let follow = json!({"type": "follower", "data": {"displayName": ev["name"]}});
+                            crate::kick::follows::streamelements(&e, &follow, true);
+                        }
                         _ => {}
                     }
                 }

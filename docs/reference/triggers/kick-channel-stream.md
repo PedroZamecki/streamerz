@@ -79,18 +79,23 @@ None.
 - `userId`: the follower's Kick user id.
 - `userType`: `kick`.
 - `followersCount`: the channel's follower count if supplied.
-- `followSource`: the source (streamlabs, session or webhook).
-- `isTest`: true for a Streamlabs widget test.
-- `messageId`: the delivery identifier.
-- `eventTimestamp`: the event time, or receipt time when Streamlabs omits it.
+- `followSource`: the source that delivered it first (streamlabs, streamelements, session or webhook).
+- `eventKey`: the follow's key, `kick-follow-<channel id>-<follower id>-<unix time>`
+  (`kick-follow-test-...` for a test). Every source that sees the same follow gets this key.
+- `isTest`: true for a Streamlabs or StreamElements test follow.
+- `messageId`: that source's own id for the delivery.
+- `eventTimestamp`: the event time, or receipt time when the source omits it.
 - `broadcastUser`, `broadcastUsername`, `broadcastUserId`: the broadcaster.
 
 ### When
 
-A total alone cannot trigger this action. Automatic pairs events from different sources for
-the same follower within two minutes. Link the same Kick channel in Streamlabs. A quick
-re-follow can be missing there. Streamlabs widget tests also run the action, so check
-`isTest` before sending a message or awarding points.
+A total alone cannot trigger this action. Automatic uses every source that is set up and pairs
+deliveries from different sources for the same follower within two minutes: they are one event,
+with one `eventKey`, and the action runs once. The log says which source delivered it and which
+deliveries were the same event; MCP's `kick_follows` lists the recent ones with their keys and
+sources. Link the same Kick channel in Streamlabs or StreamElements. Both skip someone who
+follows again. Their test follows also run the action, so check `isTest` before sending a
+message or awarding points.
 
 ## Stream Online
 

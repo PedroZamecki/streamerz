@@ -1,7 +1,12 @@
 //! Individual follows only. A public total can't identify a follower or distinguish
 //! simultaneous follows and unfollows. Kick's Advanced picks where they come from: the kick.com
 //! website session (unofficial, `session.rs`), the Streamerz relay of Kick's signed webhooks (or the
-//! user's own app posting to the local HTTP server), Streamlabs, automatic or off.
+//! user's own app posting to the local HTTP server), Streamlabs or StreamElements (when the Kick
+//! channel is linked there), automatic or off.
+//!
+//! Every follow gets an event key, `kick-follow-<channel id>-<follower id>-<unix time>`: the same
+//! follower seen again by another source within two minutes is that event, logged and given its key,
+//! and doesn't run the actions twice.
 use super::*;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use std::{
@@ -25,17 +30,27 @@ pub enum FollowSource {
     Session,
     Relay,
     Streamlabs,
+    #[serde(rename = "streamelements")]
+    StreamElements,
     Off,
 }
 
 impl FollowSource {
-    pub const ALL: [Self; 5] = [Self::Auto, Self::Session, Self::Relay, Self::Streamlabs, Self::Off];
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Session,
+        Self::Relay,
+        Self::Streamlabs,
+        Self::StreamElements,
+        Self::Off,
+    ];
     /// The form's options, in the order of `ALL` (locale keys).
     pub const LABELS: &'static [&'static str] = &[
         "accounts.kick_follows.auto",
         "accounts.kick_follows.session",
         "accounts.kick_follows.relay",
         "accounts.kick_follows.streamlabs",
+        "accounts.kick_follows.streamelements",
         "accounts.kick_follows.off",
     ];
 
@@ -49,6 +64,7 @@ impl FollowSource {
             Self::Session => "session",
             Self::Relay => "relay",
             Self::Streamlabs => "streamlabs",
+            Self::StreamElements => "streamelements",
             Self::Off => "off",
         }
     }
@@ -74,7 +90,7 @@ pub(crate) fn way(choice: FollowSource, relay: bool, session: bool) -> Way {
     match choice {
         FollowSource::Auto if relay => Way::Relay,
         FollowSource::Auto if session => Way::Session,
-        FollowSource::Auto | FollowSource::Off | FollowSource::Streamlabs => Way::None,
+        FollowSource::Auto | FollowSource::Off | FollowSource::Streamlabs | FollowSource::StreamElements => Way::None,
         FollowSource::Session => Way::Session,
         FollowSource::Relay => Way::Relay,
     }
@@ -83,7 +99,8 @@ pub(crate) fn way(choice: FollowSource, relay: bool, session: bool) -> Way {
 pub(super) fn pusher(engine: &Rc<Engine>, channel: &str, data: &Value) {
     if engine.config().kick.follow_source() != FollowSource::Auto
         || source(engine).active()
-        || streamlabs_ready(engine)
+        || alerts_ready(engine, FollowSource::Streamlabs)
+        || alerts_ready(engine, FollowSource::StreamElements)
         || data
             .get("followed")
             .is_some_and(|v| v != true && v != 1 && v != "true" && v != "1")
@@ -131,15 +148,32 @@ pub(super) enum Feed {
     Signed,
     Session,
     Streamlabs,
-    Test,
+    StreamElements,
+}
+
+impl Feed {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Signed => "webhook",
+            Self::Session => "session",
+            Self::Streamlabs => "streamlabs",
+            Self::StreamElements => "streamelements",
+        }
+    }
 }
 
 struct Delivery {
     broadcaster: u64,
     user: u64,
+    username: String,
     time: i64,
     feed: Feed,
     id: String,
+    /// The event it is, shared by every source that saw it.
+    key: Rc<str>,
+    /// A widget's test follow: never paired with a real one.
+    test: bool,
+    /// The sources that saw it, as bits of `Feed`; 0 on a delivery paired with an earlier one.
     sources: u8,
 }
 
@@ -168,10 +202,37 @@ fn set_phase(engine: &Engine, phase: Phase) {
 impl Follows {
     /// Runs Kick Follow once per delivery id. False when it isn't for the channel watched.
     pub(super) fn deliver(&self, engine: &Rc<Engine>, item: Follow) -> bool {
-        self.ingest(engine, item, Feed::Signed)
+        self.ingest(engine, item, Feed::Signed, false)
     }
 
-    pub(super) fn ingest(&self, engine: &Rc<Engine>, item: Follow, feed: Feed) -> bool {
+    /// The follows seen lately, newest first, for MCP and the log: each one's event key, who, when
+    /// and every source that delivered it.
+    pub(crate) fn recent_json(&self, limit: usize) -> Vec<Value> {
+        let recent = self.recent.borrow();
+        let mut out: Vec<Value> = Vec::new();
+        for d in recent.iter().rev() {
+            if let Some(seen) = out.iter_mut().find(|v| v["eventKey"] == *d.key) {
+                if let Some(list) = seen["sources"].as_array_mut() {
+                    list.insert(0, json!({"source": d.feed.id(), "deliveryId": d.id}));
+                }
+                continue;
+            }
+            if out.len() == limit {
+                continue;
+            }
+            out.push(json!({
+                "eventKey": &*d.key,
+                "userId": d.user,
+                "user": d.username,
+                "time": crate::fmt::iso_utc(d.time),
+                "isTest": d.test,
+                "sources": [{"source": d.feed.id(), "deliveryId": d.id}],
+            }));
+        }
+        out
+    }
+
+    pub(super) fn ingest(&self, engine: &Rc<Engine>, item: Follow, feed: Feed, test: bool) -> bool {
         let channel = {
             let cfg = engine.config();
             let k = &cfg.kick;
@@ -187,47 +248,77 @@ impl Follows {
             k.channel.clone()
         };
         let mut recent = self.recent.borrow_mut();
-        if recent
+        if let Some(r) = recent
             .iter()
-            .any(|r| r.broadcaster == item.broadcaster && r.feed == feed && r.id == item.id)
+            .find(|r| r.broadcaster == item.broadcaster && r.feed == feed && r.test == test && r.id == item.id)
         {
+            crate::debug(format!(
+                "Kick follow: {} again from {} ({}), already {}",
+                item.username,
+                feed.id(),
+                item.id,
+                r.key
+            ));
             return true;
         }
         // Providers use unrelated event ids. Pair each occurrence at most once per provider,
         // so a new follow with a different id on the same feed still counts.
         let time = crate::fmt::parse_iso(&item.time).unwrap_or_else(|| crate::fmt::now_secs() as i64);
         let bit = 1 << feed as u8;
-        let paired = feed != Feed::Test
-            && recent
+        let paired = if test {
+            None
+        } else {
+            recent
                 .iter_mut()
                 .rev()
                 .find(|r| {
                     r.broadcaster == item.broadcaster
                         && r.user == item.user_id
-                        && r.feed != Feed::Test
+                        && !r.test
                         && r.sources != 0
                         && r.sources & bit == 0
                         && r.time.abs_diff(time) <= 120
                 })
-                .is_some_and(|r| {
+                .map(|r| {
                     r.sources |= bit;
-                    true
-                });
+                    r.key.clone()
+                })
+        };
+        let key: Rc<str> = paired.clone().unwrap_or_else(|| {
+            let kind = if test { "kick-follow-test" } else { "kick-follow" };
+            format!("{kind}-{}-{}-{time}", item.broadcaster, item.user_id).into()
+        });
         if recent.len() >= 5000 {
             recent.pop_front();
         }
         recent.push_back(Delivery {
             broadcaster: item.broadcaster,
             user: item.user_id,
+            username: item.username.clone(),
             time,
             feed,
             id: item.id.clone(),
-            sources: if paired { 0 } else { bit },
+            key: key.clone(),
+            test,
+            sources: if paired.is_some() { 0 } else { bit },
         });
         drop(recent);
-        if paired {
+        if paired.is_some() {
+            crate::say(format!(
+                "Kick follow: {} also came from {} ({}), the same event {key}, not run again",
+                item.username,
+                feed.id(),
+                item.id
+            ));
             return true;
         }
+        crate::say(format!(
+            "Kick follow: {} ({}) from {} ({}), event {key}",
+            item.username,
+            item.user_id,
+            feed.id(),
+            item.id
+        ));
         let mut args = Obj::new();
         crate::platform_args::broadcaster(
             &mut args,
@@ -240,16 +331,9 @@ impl Follows {
             &mut args,
             &json!({"id":item.user_id,"username":item.username,"slug":item.slug}),
         );
-        args.insert("isTest".into(), (feed == Feed::Test).into());
-        args.insert(
-            "followSource".into(),
-            match feed {
-                Feed::Signed => "webhook",
-                Feed::Session => "session",
-                Feed::Streamlabs | Feed::Test => "streamlabs",
-            }
-            .into(),
-        );
+        args.insert("isTest".into(), test.into());
+        args.insert("followSource".into(), feed.id().into());
+        args.insert("eventKey".into(), (*key).into());
         args.insert("messageId".into(), item.id.into());
         args.insert("eventTimestamp".into(), item.time.into());
         args.insert("followersCount".into(), item.followers);
@@ -473,13 +557,13 @@ fn source(engine: &Engine) -> Source {
     }
 }
 
-// Streamlabs identifies the follower, but does not identify the merged broadcaster.
-fn streamlabs_channel(engine: &Engine) -> Option<u64> {
+// Streamlabs and StreamElements identify the follower, but not the Kick channel linked there.
+fn alerts_channel(engine: &Engine, service: FollowSource) -> Option<u64> {
     let cfg = engine.config();
     let k = &cfg.kick;
     let uid = k.channel_user_id.filter(|id| *id > 0)?;
     let choice = k.follow_source();
-    if !matches!(choice, FollowSource::Auto | FollowSource::Streamlabs)
+    if !(choice == FollowSource::Auto || choice == service)
         || k.channel.is_empty()
         || k.broadcaster
             .as_ref()
@@ -490,8 +574,14 @@ fn streamlabs_channel(engine: &Engine) -> Option<u64> {
     Some(uid)
 }
 
-fn streamlabs_ready(engine: &Engine) -> bool {
-    engine.kick_connected() && streamlabs_channel(engine).is_some() && engine.donations.borrow().streamlabs.get()
+/// Streamlabs or StreamElements is connected and its follows are taken for the watched channel.
+fn alerts_ready(engine: &Engine, service: FollowSource) -> bool {
+    let up = match service {
+        FollowSource::Streamlabs => engine.donations.borrow().streamlabs.get(),
+        FollowSource::StreamElements => engine.donations.borrow().streamelements.get(),
+        _ => false,
+    };
+    up && engine.kick_connected() && alerts_channel(engine, service).is_some()
 }
 
 /// Only the authenticated Streamlabs Socket API enters here. Never accept follows over a donation URL.
@@ -504,7 +594,7 @@ pub(crate) fn streamlabs(engine: &Rc<Engine>, event: &Value) {
     {
         return;
     }
-    let Some(broadcaster) = streamlabs_channel(engine) else {
+    let Some(broadcaster) = alerts_channel(engine, FollowSource::Streamlabs) else {
         return;
     };
     for (index, m) in event["message"].as_array().into_iter().flatten().enumerate() {
@@ -542,9 +632,65 @@ pub(crate) fn streamlabs(engine: &Rc<Engine>, event: &Value) {
                 slug: None,
                 followers: Value::Null,
             },
-            if test { Feed::Test } else { Feed::Streamlabs },
+            Feed::Streamlabs,
+            test,
         );
     }
+}
+
+/// A StreamElements activity: a `follower` from its `kick` provider, with the follower's Kick id as
+/// `providerId`. `test` for the dashboard's Emulate button. Only the authenticated socket enters here.
+pub(crate) fn streamelements(engine: &Rc<Engine>, activity: &Value, test: bool) {
+    if activity["type"] == "follower" && !test && activity["provider"] != "kick" {
+        crate::debug(format!(
+            "StreamElements: a follower from {}, not Kick",
+            activity["provider"].as_str().unwrap_or("an unknown platform")
+        ));
+    }
+    if activity["type"] != "follower"
+        || (!test && activity["provider"] != "kick")
+        || !engine.kick_connected()
+        || !engine.uses_trigger(T_KICK_FOLLOW)
+    {
+        return;
+    }
+    let Some(broadcaster) = alerts_channel(engine, FollowSource::StreamElements) else {
+        return;
+    };
+    let d = &activity["data"];
+    let user_id = d["providerId"]
+        .as_u64()
+        .or_else(|| d["providerId"].as_str()?.parse().ok())
+        .or_else(|| test.then_some(0));
+    let name = [&d["displayName"], &d["username"], &d["name"]]
+        .into_iter()
+        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 100));
+    let (Some(user_id), Some(name)) = (user_id, name) else {
+        return;
+    };
+    // A test has no Kick id: a stand-in, so it reaches the action like Streamlabs' test.
+    let user_id = if user_id == 0 { 1 } else { user_id };
+    let at = activity["createdAt"].as_str().and_then(crate::fmt::parse_iso);
+    let id = [&activity["_id"], &activity["activityId"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+        .unwrap_or_else(crate::engine::uuid);
+    engine.kick_follows.ingest(
+        engine,
+        Follow {
+            id,
+            time: at
+                .map(crate::fmt::iso_utc)
+                .unwrap_or_else(crate::engine::globals::iso_now),
+            broadcaster,
+            user_id,
+            username: name.into(),
+            slug: d["username"].as_str().map(str::to_lowercase),
+            followers: Value::Null,
+        },
+        Feed::StreamElements,
+        test,
+    );
 }
 
 /// The Follows state for the Kick page and MCP: the way that runs ("session", "relay", "own" or
@@ -555,20 +701,36 @@ pub(crate) fn status(engine: &Engine) -> (&'static str, &'static str, &'static s
     }
     let current = source(engine);
     let choice = engine.config().kick.follow_source();
-    if engine.uses_trigger(T_KICK_FOLLOW)
-        && (choice == FollowSource::Streamlabs
-            || (choice == FollowSource::Auto && !current.active() && streamlabs_ready(engine)))
-    {
+    for (service, way, up, missing) in [
+        (
+            FollowSource::Streamlabs,
+            "streamlabs",
+            "accounts.kick_follows.state_sl_up",
+            "accounts.kick_follows.state_sl_missing",
+        ),
+        (
+            FollowSource::StreamElements,
+            "streamelements",
+            "accounts.kick_follows.state_se_up",
+            "accounts.kick_follows.state_se_missing",
+        ),
+    ] {
+        if !engine.uses_trigger(T_KICK_FOLLOW)
+            || !(choice == service
+                || (choice == FollowSource::Auto && !current.active() && alerts_ready(engine, service)))
+        {
+            continue;
+        }
         if !engine.kick_connected() {
-            return ("streamlabs", "off", "accounts.kick_follows.state_waiting_kick");
+            return (way, "off", "accounts.kick_follows.state_waiting_kick");
         }
-        if streamlabs_channel(engine).is_none() {
-            return ("streamlabs", "attention", idle::KICK_LOGIN);
+        if alerts_channel(engine, service).is_none() {
+            return (way, "attention", idle::KICK_LOGIN);
         }
-        return if streamlabs_ready(engine) {
-            ("streamlabs", "up", "accounts.kick_follows.state_sl_up")
+        return if alerts_ready(engine, service) {
+            (way, "up", up)
         } else {
-            ("streamlabs", "unset", "accounts.kick_follows.state_sl_missing")
+            (way, "unset", missing)
         };
     }
     let way = match &current {
@@ -597,8 +759,11 @@ pub(crate) fn status(engine: &Engine) -> (&'static str, &'static str, &'static s
         if session_phase == Phase::Up && secondary_session(engine, &current).is_some() {
             return ("session", "up", "accounts.kick_follows.state_session_up");
         }
-        if streamlabs_ready(engine) {
+        if alerts_ready(engine, FollowSource::Streamlabs) {
             return ("streamlabs", "up", "accounts.kick_follows.state_sl_up");
+        }
+        if alerts_ready(engine, FollowSource::StreamElements) {
+            return ("streamelements", "up", "accounts.kick_follows.state_se_up");
         }
     }
     let (health, key) = match phase {
@@ -644,7 +809,9 @@ pub(crate) fn request(engine: &Rc<Engine>, op: &str, source: &str) -> Result<Val
         "signingIn": engine.kick_follows.signing_in.get(),
         "relayAvailable": engine.cloud.has_feature(RELAY_FEATURE),
         "kickConnected": engine.kick_connected(),
-        "streamlabsReady":streamlabs_ready(engine),
+        "streamlabsReady": alerts_ready(engine, FollowSource::Streamlabs),
+        "streamelementsReady": alerts_ready(engine, FollowSource::StreamElements),
+        "recent": engine.kick_follows.recent_json(20),
     }))
 }
 
@@ -1228,7 +1395,8 @@ pub(crate) mod tests {
             assert!(engine.kick_follows.ingest(
                 &engine,
                 serde_json::from_value(follow.clone()).unwrap(),
-                Feed::Session
+                Feed::Session,
+                false
             ));
             crate::engine::tests::settle().await;
             assert_eq!(engine.history().len(), 2);
@@ -1258,6 +1426,75 @@ pub(crate) mod tests {
                 .for_code(crate::automation::requirements::Kind::Trigger, T_KICK_FOLLOW, "")
                 .iter()
                 .any(|w| w.code == "kick_follow_source"));
+        });
+    }
+
+    /// StreamElements' Kick follows run Kick Follow; the same follower from Streamlabs right after is
+    /// that event (one run, one key, both sources listed), and a test follow is its own.
+    #[test]
+    fn streamelements_and_streamlabs_share_one_event_key() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = follow_engine();
+            engine.change(|c| {
+                c.kick.broadcaster = Some(KickAccount {
+                    user_id: 42,
+                    ..Default::default()
+                })
+            });
+            engine.kick_start().set_connected(true);
+            let activity = |provider: &str, id: &str| {
+                json!({"_id": id, "type": "follower", "provider": provider,
+                    "createdAt": crate::engine::globals::iso_now(),
+                    "data": {"username": "fan601", "displayName": "Fan601", "providerId": "601"}})
+            };
+            streamelements(&engine, &activity("twitch", "tw-1"), false);
+            streamelements(&engine, &activity("kick", "se-1"), false);
+            streamelements(&engine, &activity("kick", "se-1"), false);
+            streamlabs(
+                &engine,
+                &json!({"type":"follow","for":"kick_account","event_id":"sl-1",
+                    "message":[{"name":"Fan601","id":"601"}]}),
+            );
+            streamelements(
+                &engine,
+                &json!({"type": "follower", "data": {"displayName": "Tester"}}),
+                true,
+            );
+            crate::engine::tests::settle().await;
+            let history = engine.history();
+            assert_eq!(
+                history.len(),
+                2,
+                "{:?}",
+                history.iter().map(|h| &h.args).collect::<Vec<_>>()
+            );
+            let real = history.iter().find(|h| h.args["isTest"] == false).unwrap();
+            assert_eq!(real.args["followSource"], "streamelements");
+            assert_eq!(real.args["userId"], 601);
+            let key = real.args["eventKey"].as_str().unwrap().to_owned();
+            assert!(key.starts_with("kick-follow-42-601-"), "{key}");
+            let test = history.iter().find(|h| h.args["isTest"] == true).unwrap();
+            assert!(test.args["eventKey"]
+                .as_str()
+                .unwrap()
+                .starts_with("kick-follow-test-42-"));
+            let recent = engine.kick_follows.recent_json(10);
+            let seen = recent.iter().find(|r| r["eventKey"] == key.as_str()).unwrap();
+            let sources: Vec<&str> = seen["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["source"].as_str().unwrap())
+                .collect();
+            assert_eq!(sources, ["streamelements", "streamlabs"]);
+            assert_eq!(
+                request(&engine, "status", "").unwrap()["recent"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
         });
     }
 

@@ -518,7 +518,9 @@ def main():
             assert preview['matches'] is True and preview['runsActions'] is False
             call('tiktok_bridge', action='status')
             follows = call('kick_follows')
-            assert follows['source'] in ('auto', 'session', 'relay', 'streamlabs', 'off'), follows
+            assert follows['source'] in ('auto', 'session', 'relay', 'streamlabs', 'streamelements', 'off'), follows
+            assert isinstance(follows['recent'], list), follows
+            assert call('kick_follows', op='set', source='streamelements')['source'] == 'streamelements'
             was = follows['source']
             assert call('kick_follows', op='set', source='streamlabs')['source'] == 'streamlabs'
             assert call('kick_follows', op='set', source='off')['source'] == 'off'

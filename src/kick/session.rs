@@ -216,7 +216,7 @@ async fn listen(
                     if let Some(follow) = follower(uid, channel, data) {
                         engine
                             .kick_follows
-                            .ingest(engine, follow, super::follows::Feed::Session);
+                            .ingest(engine, follow, super::follows::Feed::Session, false);
                     }
                 }
             }

@@ -286,7 +286,10 @@ impl Readiness {
             let (_, health, key) = crate::kick::follows::status(engine);
             let disabled = key == "accounts.kick_follows.state_off";
             if disabled || matches!(health, "unset" | "attention") {
-                let fix = if key == "accounts.kick_follows.state_sl_missing" {
+                let fix = if matches!(
+                    key,
+                    "accounts.kick_follows.state_sl_missing" | "accounts.kick_follows.state_se_missing"
+                ) {
                     page_fix("nav.page.integrations", "Integrations")
                 } else {
                     page_fix("nav.page.accounts", "Accounts")
