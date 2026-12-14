@@ -223,12 +223,12 @@ pub fn sub_action(code: u32) -> Vec<Need> {
     if let Some(service) = platform_service(top) {
         // Groups of users and the sub counter are kept here, not asked of the platform.
         let local = category.ends_with("/User Groups") || category == "Twitch/Sub Counter" || code == 550;
-        if local {
+        if local || matches!(code, 35109 | 35110) {
             return Vec::new();
         }
         // The poll on the live is read from the chat, which needs no login; so are TikTok's top
         // gifters, its live's facts and the viewers seen in its chat.
-        if matches!(code, 99665 | 43002 | 43003 | 99453 | 99454) {
+        if matches!(code, 35012 | 99665 | 43002 | 43003 | 99453 | 99454) {
             return vec![Need::Service(service, Level::Connected)];
         }
         // Chatting and moderating need an account, not the channel's own.
@@ -291,6 +291,9 @@ pub fn trigger(code: u32) -> Vec<Need> {
         return needs;
     }
     if raw.starts_with("Kick") {
+        if code == 35001 {
+            return vec![Need::Service(Service::Kick, Level::Account)];
+        }
         return at(Service::Kick);
     }
     if raw.starts_with("YouTube") || raw.starts_with("Youtube") {
@@ -508,7 +511,7 @@ mod tests {
             // The Pear Desktop requests' switches change the template's group, not Pear Desktop.
             let local = category.ends_with("/User Groups")
                 || category == "Twitch/Sub Counter"
-                || code == 550
+                || matches!(code, 550 | 35109 | 35110)
                 || (99930..=99932).contains(&code);
             let wanted = matches!(
                 top,

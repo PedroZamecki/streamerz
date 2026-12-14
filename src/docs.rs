@@ -134,7 +134,12 @@ pub fn help(kind: &str, code: u32) -> Option<HelpDoc> {
     while lines.peek().is_some_and(|line| line.trim().is_empty()) {
         lines.next();
     }
-    let body = lines.collect::<Vec<_>>().join("\n");
+    let mut body = lines.collect::<Vec<_>>().join("\n");
+    if let Some(limit) =
+        crate::automation::requirements::Kind::parse(kind).and_then(|item| crate::automation::limits::note(item, code))
+    {
+        body.insert_str(0, &format!("{limit}\n\n"));
+    }
     Some(HelpDoc {
         title: entry.title,
         meta,
@@ -204,7 +209,7 @@ pub fn available(kind: &str, code: u32) -> bool {
         | 801..=802 | 806 | 4013 | 4021..=4022 | 4031 | 5001 | 6001..=6004 | 9001..=9007
         | 17001 | 17004 | 19001..=19011 | 20001..=20009 | 21001..=21020 | 21301..=21302
         | 21341..=21342 | 21351..=21390 | 21401..=21426 | 21501..=21502 | 23001..=23002
-        | 27001..=27012 | 30001..=30004 | 33001..=33012)
+        | 27001..=27012 | 30001..=30004 | 33001..=33012 | 35026..=35027)
 }
 
 /// The public guides and the reference index, by name.

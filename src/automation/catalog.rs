@@ -402,6 +402,20 @@ fn twitch_category(rest: &str) -> &'static str {
 
 /// Helpful description of what a trigger does and when it fires.
 pub fn trigger_description(code: u32, _raw_name: &str, title: &str, category: &str) -> String {
+    let mut text = trigger_summary(code, _raw_name, title, category);
+    if let Some(limit) = super::limits::note(super::requirements::Kind::Trigger, code) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(limit);
+    }
+    text
+}
+
+fn trigger_summary(code: u32, _raw_name: &str, title: &str, category: &str) -> String {
+    if matches!(code, 35026 | 35027) {
+        return String::new();
+    }
     if code == crate::kick::T_KICK_FOLLOW {
         return crate::i18n::tr("automation.kick_follow_description").into();
     }
@@ -486,8 +500,6 @@ not one you made). clipUrl holds the clip's address."
         33001..=33012 => format!("Fires on Meld Studio streaming and broadcast event: {title}."),
         35010 => "Fires on every chat message in the Kick chat.".into(),
         35014 => "Fires when someone subscribes on Kick.".into(),
-        35026 => "Fires when an ad break starts on Kick.".into(),
-        35027 => "Fires when an ad break ends on Kick.".into(),
         4003 => "Fires on every message in the YouTube live chat.".into(),
         4006 => "Fires when a Super Chat comes in on YouTube.".into(),
         4007 => "Fires when a Super Sticker comes in on YouTube.".into(),
@@ -524,6 +536,17 @@ not one you made). clipUrl holds the clip's address."
 
 /// Description of what a sub-action does.
 pub fn sub_action_description(code: u32, name: &str, category: &str) -> String {
+    let mut text = sub_action_summary(code, name, category);
+    if let Some(limit) = super::limits::note(super::requirements::Kind::SubAction, code) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(limit);
+    }
+    text
+}
+
+fn sub_action_summary(code: u32, name: &str, category: &str) -> String {
     if let Some(text) = crate::docs::summary("subaction", code) {
         return text.into();
     }
@@ -790,9 +813,11 @@ mod tests {
         assert_eq!(trigger_categorize("TikTokRoomPin"), "TikTok/Chat");
 
         let desc35026 = trigger_description(35026, "KickAdBreakBegin", "Ad Break Begin", "Kick/Channel & Stream");
-        assert!(desc35026.contains("ad break starts"));
+        assert_eq!(desc35026, crate::i18n::tr("limits.ads"));
+        assert!(!crate::docs::available("trigger", 35026));
         let desc35027 = trigger_description(35027, "KickAdBreakEnd", "Ad Break End", "Kick/Channel & Stream");
-        assert!(desc35027.contains("ad break ends"));
+        assert_eq!(desc35027, crate::i18n::tr("limits.ads"));
+        assert!(!crate::docs::available("trigger", 35027));
         let desc41013 = trigger_description(41013, "TikTokRoomPin", "Room Pin", "TikTok/Chat");
         assert!(desc41013.contains("pinned or unpinned"));
 

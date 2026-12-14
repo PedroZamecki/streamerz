@@ -70,6 +70,7 @@ pub struct Readiness {
     twitch_type: Option<String>,
     /// Granted Twitch broadcaster scopes when a usable login is saved (`None` if no valid login).
     twitch_scopes: Option<Vec<String>>,
+    kick_follow: Option<Warning>,
     obs: Vec<Link>,
     slobs: Vec<Link>,
     others: Vec<(Service, Simple)>,
@@ -280,6 +281,23 @@ impl Readiness {
             ),
         ] {
             ready.others.push((service, Simple { set_up, up, login: up }));
+        }
+        if engine.kick_connected() && engine.uses_trigger(crate::kick::T_KICK_FOLLOW) {
+            let (_, health, key) = crate::kick::follows::status(engine);
+            let disabled = key == "accounts.kick_follows.state_off";
+            if disabled || matches!(health, "unset" | "attention") {
+                let fix = if key == "accounts.kick_follows.state_sl_missing" {
+                    page_fix("nav.page.integrations", "Integrations")
+                } else {
+                    page_fix("nav.page.accounts", "Accounts")
+                };
+                let text = if disabled {
+                    "accounts.kick_follows.disabled"
+                } else {
+                    key
+                };
+                ready.kick_follow = Some(warning("blocker", Service::Kick, "follow_source", tr(text).into(), fix));
+            }
         }
         ready
     }
@@ -500,6 +518,18 @@ impl Readiness {
     /// it names, if any).
     pub fn for_code(&self, kind: Kind, code: u32, connection: &str) -> Vec<Warning> {
         let mut out: Vec<Warning> = Vec::new();
+        if kind == Kind::Trigger && matches!(code, 35026 | 35027) {
+            return vec![warning(
+                "blocker",
+                Service::Kick,
+                "ad_events",
+                tr("limits.ads").into(),
+                page_fix("nav.page.actions", "Actions"),
+            )];
+        }
+        if kind == Kind::Trigger && code == crate::kick::T_KICK_FOLLOW {
+            out.extend(self.kick_follow.clone());
+        }
         for need in rules::of(kind, code) {
             if let Some(found) = self.check(&need, kind == Kind::Trigger, connection) {
                 if !out.iter().any(|seen| seen.code == found.code) {
