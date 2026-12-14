@@ -19,6 +19,28 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
   says so plainly, points to "your own app" or a token, and never sends the user through a login that
   can only fail. A late refusal names the provider, not Streamerz.
 
+### Kick follows, one by one (owner decision, 2026-12-13: both ways, chosen in Kick's Advanced)
+
+Kick's public chat feed carries no follows (31 minutes on xQc: +491 followers, 0 events). Checked on
+2026-12-13: Kick's own activity feed gets each follow as `FollowerAdded` (follower id, slug, name) on
+`private-channel_<channel id>` of `wss://realtime.us-east-1.platform.kick.com/connection/websocket`
+(Centrifugo). Its channel token comes from `POST web.kick.com/api/v1/realtime/auth/channel` only with the
+kick.com website session (`session_token` as `Bearer`); the official OAuth token, cookies alone or no login
+get an empty token. Kick's documented route is the signed `channel.followed` webhook, which needs a public
+address: Streamer.bot does it through its own website.
+
+- [ ] kick.com session (local, free, nothing on our servers): the user signs in to kick.com once in a
+  browser window Streamerz opens with its own profile, Streamerz keeps the session sealed, opens the
+  realtime connection and the private channel, renews both tokens before they expire (connection 2,700 s,
+  channel 3,600 s), and runs Kick Follow per `FollowerAdded`, without repeats. When Kick stops giving a
+  channel token the card says the kick.com session ended. Undocumented: Kick can change it without warning.
+- [ ] Streamerz relay (official webhooks, on the owner's Cloudflare): only for accounts the owner turns on
+  by hand (later the paid plans from US$0.50); only for the channel of the Kick login on that desktop; the
+  desktop checks Kick's own signature, so the relay can't invent or change a follow; missed follows kept for
+  24 hours.
+- [ ] Kick's Advanced chooses: automatic (relay when the account has it, else the kick.com session), one of
+  the two, or off. Live test of each against a real follow before ticking.
+
 ### Connectors between Streamerz and streamerz-web
 
 - [ ] One versioned contract: `GET /api/v1/capabilities` (which helpers are on, which features the
