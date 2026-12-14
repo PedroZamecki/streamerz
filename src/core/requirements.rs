@@ -420,7 +420,12 @@ impl Readiness {
         if self.check_platform(Service::Twitch, Level::Login).is_some() {
             return None;
         }
-        if self.twitch_type.as_deref() != Some("") {
+        let refused = match self.twitch_type.as_deref() {
+            Some("") => true,
+            Some("affiliate") => feature.partner_only(),
+            _ => false,
+        };
+        if !refused {
             return None;
         }
         let what = match feature {
@@ -430,12 +435,19 @@ impl Readiness {
             Feature::Bits => tr("requirements.what.bits"),
             Feature::Predictions => tr("requirements.what.predictions"),
             Feature::Charity => tr("requirements.what.charity"),
+            Feature::Polls => tr("requirements.what.polls"),
+            Feature::StreamDelay => tr("requirements.what.stream_delay"),
+        };
+        let message = if feature.partner_only() {
+            "requirements.twitch_partner"
+        } else {
+            "requirements.twitch_plan"
         };
         Some(Warning {
             severity: "blocker",
             code: format!("twitch_plan_{}", feature.id()),
             service: "twitch",
-            message: trf("requirements.twitch_plan", &[("what", what)]),
+            message: trf(message, &[("what", what)]),
             fix: PreflightFix::default(),
         })
     }
@@ -820,6 +832,22 @@ mod tests {
         assert_eq!(
             codes(&ready.for_code(Kind::SubAction, 200, "")),
             ["twitch_plan_rewards"]
+        );
+    }
+
+    #[test]
+    fn a_stream_delay_needs_a_partner_and_polls_an_affiliate() {
+        let affiliate = ready(working(), Some("affiliate"));
+        let found = affiliate.for_code(Kind::SubAction, 99521, "");
+        assert_eq!(codes(&found), ["twitch_plan_stream_delay"]);
+        assert!(found[0].message.contains("only a Partner"));
+        assert!(affiliate.for_code(Kind::SubAction, 561, "").is_empty());
+        assert!(ready(working(), Some("partner"))
+            .for_code(Kind::SubAction, 99521, "")
+            .is_empty());
+        assert_eq!(
+            codes(&ready(working(), Some("")).for_code(Kind::SubAction, 561, "")),
+            ["twitch_plan_polls"]
         );
     }
 
