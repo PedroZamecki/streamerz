@@ -62,7 +62,7 @@ impl Provider {
     }
     pub fn scopes(self) -> &'static str {
         match self {
-            Provider::Streamlabs => "socket.token donations.read",
+            Provider::Streamlabs => "socket.token",
             Provider::StreamElements => "channel:read tips:read activities:read",
         }
     }
@@ -576,7 +576,7 @@ mod tests {
         assert!(url.contains("state=st"));
         let url = authorize_url(Provider::Streamlabs, "id", "http://127.0.0.1:45565/callback", "st");
         assert!(url.starts_with("https://streamlabs.com/api/v2.0/authorize?"));
-        assert!(url.contains("scope=socket.token%20donations.read"), "{url}");
+        assert!(url.contains("scope=socket.token&"), "{url}");
     }
 
     #[test]

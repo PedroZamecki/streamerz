@@ -1179,3 +1179,26 @@ separators for known media references. The original two failing tests are unchan
 - Repeated the versioned Linux build, scenario and packaging commands above.
   All 192 scenarios passed and the package contents passed validation.
   Native Windows execution and signing remain CI-only checks.
+
+### Stream titles and alert connections (2026-12-14)
+
+- Two public TikTok room lookups returned three U+FFFD characters in the source title.
+  Tested the display suggestion with matching, conflicting and stale titles. Editing
+  still uses the platform value. A mock socket that kept sending traffic without
+  authenticating timed out. A second socket recovered from a disconnect automatically.
+- `cargo test --bin Streamerz` and `python3 -P dev/check.py --windows` passed
+  (1,610 core tests, 16 ignored, 197 frontend tests and 5 voice tests).
+  `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` passed.
+- `cargo build --profile fast --features dev-ui --locked` and `python3 -P dev/ui-shot.py`
+  on display 99 covered the Stream and Integrations pages at 620 and 1280 pixels.
+  Checked both local token dialogs and the private app callback. The English smoke
+  needed its old Settings selectors updated for Set up. The rerun of
+  `python3 -P dev/ui-smoke.py` and the `--locale pt_BR` run passed.
+  `python3 -P dev/mcp_smoke.py target/fast/Streamerz` passed all 115 tools.
+- Repeated the versioned Linux build and packaging commands above. All 192 scenarios
+  and package checks passed. The same 60-second hidden test with Twitch and OBS
+  connected measured 16,020 to 16,248 KiB RSS and 0.00% idle CPU.
+- Streamerz Web passed `node --test tests/oauth-helpers.test.mjs` (18 tests).
+  Local code exchange and refresh used a simulated upstream. No live OAuth grant
+  was tested. Both public helpers remain disabled. Native Windows execution,
+  artifact reuse, signing and store publication require the release workflows.

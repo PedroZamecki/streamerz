@@ -7,6 +7,13 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
 
 ### Fixes from 1.14.0
 
+- [x] On the Stream page, show useful actions on read-only cards and collapse title line breaks.
+  When TikTok loses trailing characters, suggest emoji only if two other matching titles agree.
+  Label the suggestion and keep it out of saved titles and edits.
+- [x] Start alert setup with local tokens, limit sign-in time and retry dropped sockets automatically.
+  Keep hosted Streamlabs off during review and StreamElements off pending registration.
+
+
 - [x] Split long Kick command responses at word boundaries. Send the parts in order,
   link only the first part to a parent message and stop if Kick rejects a part.
 

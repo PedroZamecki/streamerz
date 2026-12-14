@@ -273,7 +273,7 @@ fn alerts_card(engine: &Rc<Engine>, provider: Provider) -> Value {
     let config = engine.config();
     let donations = &config.donations;
     let (name, slug) = (provider.name(), provider.slug());
-    let method = donations.method(provider);
+    let method = donations.setup_method(provider);
     let mut c = card(slug, "donations", name, (slug, ""), tr("integrations.alerts.about"));
     c["aliases"] = json!(["tips", "alerts", "donations"]);
     let settings = settings_button(&format!("donations_{slug}"), name);
@@ -313,37 +313,24 @@ fn alerts_card(engine: &Rc<Engine>, provider: Provider) -> Value {
     }
     if !credentials {
         c["state"] = state("off", tr("conns.off"));
-        match method {
-            AuthMethod::Token => {
-                c["detail"] = tr("integrations.auth.token").into();
-                let mut set_up = primary(button("configure", tr("btn.set_up"), "sliders-horizontal"));
-                set_up["form"] = format!("donations_{slug}").into();
-                c["buttons"] = json!([set_up]);
+        if method == AuthMethod::Token {
+            c["detail"] = if provider == Provider::Streamlabs {
+                tr("integrations.auth.socket")
+            } else {
+                tr("integrations.auth.jwt")
             }
-            _ => {
-                let mut sign_in = primary(button(&format!("{slug}.sign_in"), &sign_in_label, "log-in"));
-                let missing = match method {
-                    AuthMethod::Hosted if provider.hosted().is_none() => {
-                        Some(crate::donations::auth::hosted_missing(provider))
-                    }
-                    _ => None,
-                };
-                // Without the Streamerz sign-in in this build, the card says only why (not both).
-                c["detail"] = match &missing {
-                    Some(why) => why.clone(),
-                    None if method == AuthMethod::Hosted && crate::donations::auth::hosted_pending(provider) => {
-                        crate::donations::auth::hosted_pending_text(provider)
-                    }
-                    None if method == AuthMethod::Hosted => tr("integrations.auth.hosted_hint").to_owned(),
-                    None => summary,
-                }
-                .into();
-                if let Some(why) = missing {
-                    sign_in["enabled"] = false.into();
-                    sign_in["tooltip"] = why.into();
-                }
-                c["buttons"] = json!([sign_in, settings]);
-            }
+            .into();
+            let mut button = primary(button("configure", tr("btn.set_up"), "sliders-horizontal"));
+            button["form"] = format!("donations_{slug}").into();
+            c["buttons"] = json!([button]);
+        } else {
+            c["detail"] = if method == AuthMethod::Hosted {
+                tr("integrations.auth.hosted_hint").into()
+            } else {
+                summary.into()
+            };
+            let sign_in = primary(button(&format!("{slug}.sign_in"), &sign_in_label, "log-in"));
+            c["buttons"] = json!([sign_in, settings]);
         }
         return c;
     }
@@ -779,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn a_build_without_the_streamerz_sign_in_says_only_why() {
+    fn a_build_without_hosted_sign_in_opens_local_setup() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             let e = crate::engine::tests::engine(json!({"actions":[]}));
@@ -788,10 +775,10 @@ mod tests {
                     continue; // a build made with the client IDs
                 }
                 let card = alerts_card(&e, provider);
-                let why = crate::donations::auth::hosted_missing(provider);
-                assert_eq!(card["detail"], why.as_str());
+                assert_eq!(card["detail"], tr("integrations.auth.jwt"));
                 assert!(card["note"].is_null(), "{card}");
-                assert_eq!(card["buttons"][0]["enabled"], false);
+                assert_eq!(card["buttons"][0]["form"], format!("donations_{}", provider.slug()));
+                assert_ne!(card["buttons"][0]["enabled"], false);
             }
         });
     }
@@ -998,8 +985,12 @@ mod tests {
                     .unwrap()
             };
             let fresh = find(&engine, "streamlabs");
-            assert_eq!(fresh["buttons"][0]["id"], "streamlabs.sign_in");
-            assert_eq!(fresh["buttons"][1]["form"], "donations_streamlabs");
+            assert_eq!(fresh["buttons"][0]["form"], "donations_streamlabs");
+            assert_eq!(
+                engine.config().donations.setup_method(Provider::Streamlabs),
+                AuthMethod::Token
+            );
+            assert!(!engine.config().donations.wants(Provider::Streamlabs));
             // A legacy token selects the Legacy token method and connects with it.
             engine.change(|c| c.donations.streamelements_token = "legacy-jwt".into());
             assert_eq!(

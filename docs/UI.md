@@ -426,6 +426,10 @@ saying which accounts are ready; New poll and New prediction open their forms in
 locked predictions available for resolution and distinguishes an unknown result from confirmed success
 or failure. Stream names live platforms and shows their cards first. Use a shared empty block before setup.
 Group disconnected platforms under one Accounts action and keep Open YouTube Studio available.
+Read-only stream cards show Accounts and any usable external actions, including YouTube Studio.
+Omit controls reserved for the owner. Keep the explanation even when the card shows Live.
+Show stream titles as one paragraph. Label any suggested emoji from matching titles. The original
+title stays unchanged in forms and requests.
 Cards show the platform, Health state, title, category and tags, details, then wrapping actions aligned
 at the bottom. Explain unavailable actions once in the card and on hover. A known live state stays visible
 even for read-only accounts. Offer Edit stream and Run ad at the top when available, with targets picked with logo check boxes
@@ -493,7 +497,7 @@ with `go` and `"act": true` tells the core, then leaves the page (`go: "back"` r
 
 Accounts shows Twitch, YouTube, Kick, TikTok and Streamerz in the shared tabs. Keep each name and Health visible. Drop the leading logos together before wrapping tabs. Show one unlock notice above the tabs when saved logins are locked. Keep connection state, Connect or Disconnect, the labelled Autostart switch and Settings together. Put login actions on the identity they affect. Show the watched channel and the user's role together. Reading chat can work while signed out. TikTok pairs Channel to read with Browser account. Streamerz holds sign-in, backups and packs.
 
-Integrations groups Music, Donations & alerts and Webhooks. All shows the groups in that order. Search narrows the current tab and keeps matching cards whole. Each service shows its purpose, current state and next action. Show the chosen sign-in method. Keep local app and token options visible in Settings. Show inbound URLs in Rows with one shared HTTP server state. Copy the complete URL for the chosen service. Ready means the local server is listening. Remote delivery needs a reachable address.
+Integrations groups Music, Donations & alerts and Webhooks. All shows the groups in that order. Search narrows the current tab and keeps matching cards whole. Each service shows its purpose, current state and next action. Show the chosen sign-in method. Open first-time Streamlabs and StreamElements setup on the local token option while public sign-in is unavailable. Keep local app and token options visible in Settings. Show inbound URLs in Rows with one shared HTTP server state. Copy the complete URL for the chosen service. Ready means the local server is listening. Remote delivery needs a reachable address.
 
 Wrap controls under their subject before clipping text. Keep switch and label together. Use the same buttons for context menus. Reads and filters never start a connection. Check both pages with long translated labels, missing credentials and active connections.
 

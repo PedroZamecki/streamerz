@@ -522,8 +522,13 @@ def main():
                 load_page("Integrations")
                 click("Donations & alerts")
                 for service in ("Streamlabs", "StreamElements"):
-                    click(service + " settings")
+                    type_value("Search integrations", service)
+                    click("Set up")
+                    shot(service.lower() + "-setup")
+                    click("Save and connect")
+                    # Empty tokens are rejected without closing the form or opening a browser.
                     click("Cancel")
+                type_value("Search integrations", "")
                 click("Webhooks")
                 click("Copy URL")
                 load_page("MCP")
