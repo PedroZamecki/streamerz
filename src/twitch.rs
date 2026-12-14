@@ -70,7 +70,8 @@ pub fn split_chat_message(text: &str) -> Vec<String> {
     split_chat_message_at(text, MAX_CHAT_CHARS)
 }
 
-fn split_chat_message_at(text: &str, max_chars: usize) -> Vec<String> {
+/// The same, at another platform's limit (YouTube takes 200).
+pub(crate) fn split_chat_message_at(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 || text.chars().count() <= max_chars {
         return vec![text.to_owned()];
     }

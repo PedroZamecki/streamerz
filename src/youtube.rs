@@ -502,20 +502,28 @@ impl ConnectionCommand for YouTubeCmd {
 
 const REPLY_ERRORS: ReplyErrors = ReplyErrors::new("YouTube runner is down");
 
+/// The longest chat message YouTube takes, in characters.
+pub const MAX_CHAT_CHARS: usize = 200;
+
 impl YouTubeHandle {
     pub fn is_standby(&self) -> bool {
         self.state.standby.load(Ordering::Relaxed) && !self.is_connected()
     }
 
+    /// YouTube refuses a chat message longer than `MAX_CHAT_CHARS`: a longer one goes in parts, split
+    /// between words, in order, stopping at the first that fails.
     pub async fn send_message(&self, broadcast: &str, text: &str, use_bot: bool, fallback: bool) -> Result<(), String> {
-        ask(&self.tx, REPLY_ERRORS, |resp| YouTubeCmd::SendMessage {
-            broadcast: broadcast.to_string(),
-            text: text.to_string(),
-            use_bot,
-            fallback,
-            resp,
-        })
-        .await
+        for part in crate::twitch::split_chat_message_at(text, MAX_CHAT_CHARS) {
+            ask(&self.tx, REPLY_ERRORS, |resp| YouTubeCmd::SendMessage {
+                broadcast: broadcast.to_string(),
+                text: part,
+                use_bot,
+                fallback,
+                resp,
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn set_title(&self, broadcast: &str, title: &str) -> Result<(), String> {
@@ -1232,6 +1240,14 @@ impl YouTubeRunner {
         let body = serde_json::to_vec(&payload).unwrap_or_default();
         let resp = call(&token, "POST", path, Some(&body)).await?;
         if (200..300).contains(&resp.status) {
+            if has_link(text) {
+                let account = {
+                    let c = self.cfg.borrow();
+                    let bot = c.youtube.bot.clone().filter(|_| use_bot);
+                    bot.or_else(|| c.youtube.broadcaster.clone())
+                };
+                check_link_sent(&self.engine, account);
+            }
             // Read the chat again soon, so the message shows up where it was sent from.
             let engine = self.engine.clone();
             tokio::task::spawn_local(async move {
@@ -2749,6 +2765,78 @@ fn yt_pin(banner: &Value) -> Option<crate::engine::chatlog::Pin> {
     })
 }
 
+thread_local! {
+    /// Our own accounts as their messages came back from the chat: whether YouTube showed them as the
+    /// owner or a moderator. YouTube blocks links from anyone else, unseen even by moderators.
+    static SENDERS: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    /// The accounts already warned about, once each per run.
+    static LINK_WARNED: std::cell::RefCell<HashSet<String>> = Default::default();
+}
+
+fn seen_sender(channel_id: &str, may_link: bool) {
+    SENDERS.with_borrow_mut(|all| {
+        if let Some(known) = all.get_mut(channel_id) {
+            *known = may_link;
+        } else if all.len() < 8 {
+            all.insert(channel_id.to_owned(), may_link);
+        }
+    });
+}
+
+/// Whether YouTube would take part of a message as a link (it blocks those from anyone but the owner,
+/// moderators and approved users).
+fn has_link(text: &str) -> bool {
+    const TLDS: [&str; 12] = [
+        ".com", ".br", ".tv", ".gg", ".net", ".org", ".io", ".me", ".ly", ".link", ".app", ".co",
+    ];
+    text.split_whitespace().any(|word| {
+        let w = word.to_ascii_lowercase();
+        let w = w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/');
+        w.starts_with("http://")
+            || w.starts_with("https://")
+            || w.starts_with("www.")
+            || TLDS.iter().any(|tld| {
+                w.find(tld)
+                    .is_some_and(|at| at > 0 && w[at + tld.len()..].chars().next().is_none_or(|c| c == '/' || c == '.'))
+            })
+    })
+}
+
+/// A link was sent from `account`: when its messages don't come back as the owner's or a
+/// moderator's, YouTube hid it from everyone, so the person is told how to let it through.
+fn check_link_sent(engine: &Rc<Engine>, account: Option<YouTubeAccount>) {
+    let Some(account) = account else {
+        return;
+    };
+    if LINK_WARNED.with_borrow(|w| w.contains(&account.channel_id)) {
+        return;
+    }
+    let engine = engine.clone();
+    tokio::task::spawn_local(async move {
+        // The message, when YouTube shows it, comes back with the next chat reads.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        if !engine.youtube_connected() {
+            return;
+        }
+        if SENDERS.with_borrow(|all| all.get(&account.channel_id).copied()) == Some(true) {
+            return;
+        }
+        if !LINK_WARNED.with_borrow_mut(|w| w.insert(account.channel_id.clone())) {
+            return;
+        }
+        let name = if account.name.is_empty() {
+            &account.handle
+        } else {
+            &account.name
+        };
+        crate::warn(format!(
+            "YouTube: a message with a link from {name} didn't show up in the chat. YouTube blocks links \
+             from accounts that aren't the owner or a moderator, and nobody sees them, moderators \
+             included. Make {name} a moderator of the channel (or an approved user) in YouTube Studio."
+        ));
+    });
+}
+
 pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
     for act in actions {
         if let Some(b) = act.pointer("/addBannerToLiveChatCommand/bannerRenderer/liveChatBannerRenderer") {
@@ -2772,6 +2860,9 @@ pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
                 engine.moderator_bridge.forget_youtube(id, true);
             }
             let (mut args, owner, moderator, member) = yt_base(engine, msg);
+            if let Some(author) = msg["authorExternalChannelId"].as_str() {
+                seen_sender(author, owner || moderator);
+            }
             let (text, emotes) = runs_text(msg.pointer("/message/runs"));
             crate::commands::input_args(&text, &text, &mut args);
             args.insert("message".into(), text.clone().into());
@@ -3245,6 +3336,79 @@ fn live_chat_ban_payload(live_chat_id: &str, user_id: &str, duration: Option<u64
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn links_youtube_blocks_are_recognised() {
+        for text in [
+            "Você pode nos ajudar por aqui: https://www.streamar.com.br/nanalive",
+            "veja www.exemplo.net",
+            "streamar.com.br/nanalive",
+            "manda no pix@exemplo.com.",
+            "twitch.tv/umanana!",
+        ] {
+            assert!(has_link(text), "{text}");
+        }
+        for text in [
+            "!commands",
+            "Comandos: !pix, !sr, !song",
+            "boa noite... tudo bem?",
+            "v1.15.0 saiu",
+            ".com",
+        ] {
+            assert!(!has_link(text), "{text}");
+        }
+        seen_sender("UCbot", false);
+        assert_eq!(SENDERS.with_borrow(|all| all.get("UCbot").copied()), Some(false));
+        seen_sender("UCbot", true);
+        assert_eq!(SENDERS.with_borrow(|all| all.get("UCbot").copied()), Some(true));
+    }
+
+    #[tokio::test]
+    async fn long_messages_go_in_parts_of_200_in_order_and_stop_on_failure() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<YouTubeCmd>();
+        let yt = YouTubeHandle::new(tx, YouTubeConnection::default());
+        // A Pix reply: a key and a thank-you longer than YouTube takes.
+        let pix = format!(
+            "Apoie a live pelo Pix! Chave: chave-pix-exemplo@exemplo.com{}",
+            " obrigado".repeat(30)
+        );
+        let receive = async {
+            let mut parts = Vec::new();
+            while parts.join(" ").len() < pix.len() {
+                let Some(YouTubeCmd::SendMessage { text, resp, .. }) = rx.recv().await else {
+                    panic!("expected a chat message")
+                };
+                assert!(text.chars().count() <= MAX_CHAT_CHARS, "{text}");
+                parts.push(text);
+                resp.send(Ok(())).unwrap();
+            }
+            assert!(parts.len() > 1);
+            assert_eq!(parts.join(" "), pix);
+            assert!(parts[0].contains("chave-pix-exemplo@exemplo.com"), "a word stays whole");
+        };
+        let (sent, ()) = tokio::join!(yt.send_message("", &pix, true, false), receive);
+        sent.unwrap();
+        // A short one is sent as it is; a part YouTube refuses stops the rest.
+        let receive = async {
+            let Some(YouTubeCmd::SendMessage { text, resp, .. }) = rx.recv().await else {
+                panic!()
+            };
+            assert_eq!(text, "oi");
+            resp.send(Ok(())).unwrap();
+        };
+        let (short, ()) = tokio::join!(yt.send_message("", "oi", false, false), receive);
+        short.unwrap();
+        let long = "palavra ".repeat(60);
+        let receive = async {
+            let Some(YouTubeCmd::SendMessage { resp, .. }) = rx.recv().await else {
+                panic!()
+            };
+            resp.send(Err("refused".into())).unwrap();
+        };
+        let (failed, ()) = tokio::join!(yt.send_message("", &long, false, false), receive);
+        assert_eq!(failed.unwrap_err(), "refused");
+        assert!(rx.try_recv().is_err(), "nothing after the refused part");
+    }
+
     #[test]
     fn a_live_to_come_wins_over_the_last_one_that_ran() {
         use super::*;
