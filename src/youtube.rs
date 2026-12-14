@@ -3207,6 +3207,9 @@ fn ban_id(body: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "YouTube accepted the ban but did not return its ID".to_string())
 }
 
+/// The longest timeout YouTube takes, in seconds: anything longer is cut to it rather than refused.
+pub const MAX_TIMEOUT: u64 = 86_400;
+
 fn live_chat_ban_payload(live_chat_id: &str, user_id: &str, duration: Option<u64>) -> Value {
     let mut snippet = json!({
         "liveChatId": live_chat_id,
@@ -3214,7 +3217,7 @@ fn live_chat_ban_payload(live_chat_id: &str, user_id: &str, duration: Option<u64
         "bannedUserDetails": { "channelId": user_id }
     });
     if let Some(duration) = duration {
-        snippet["banDurationSeconds"] = duration.into();
+        snippet["banDurationSeconds"] = duration.min(MAX_TIMEOUT).into();
     }
     json!({ "snippet": snippet })
 }
@@ -3771,6 +3774,11 @@ mod tests {
                 "snippet": { "liveChatId": "chat", "type": "temporary", "banDurationSeconds": 300,
                     "bannedUserDetails": { "channelId": "user" } }
             })
+        );
+        // A week becomes YouTube's longest timeout, a day, instead of an error from YouTube.
+        assert_eq!(
+            live_chat_ban_payload("chat", "user", Some(604_800))["snippet"]["banDurationSeconds"],
+            86_400
         );
     }
 

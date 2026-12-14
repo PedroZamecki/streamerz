@@ -90,7 +90,7 @@ const LOG: usize = 200;
 /// Platform limits for a timeout, in seconds.
 const TWITCH_MOST: u64 = 1_209_600;
 const KICK_MOST: u64 = 604_800;
-const YOUTUBE_MOST: u64 = 86_400;
+const YOUTUBE_MOST: u64 = crate::youtube::MAX_TIMEOUT;
 
 #[derive(Default)]
 struct State {
