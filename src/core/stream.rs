@@ -1480,6 +1480,7 @@ async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::o
         let conn_id = id.as_deref().unwrap_or("default");
         if let Ok(mut inv) = crate::core::outputs::discover(obs.as_ref(), conn_id).await {
             crate::core::outputs::apply_prefs(&mut inv, &prefs);
+            crate::core::outputs::seen_outputs(e, conn_id, &inv);
             inventories.push((name.clone(), inv));
         }
         if let Ok(status) = obs.send_request(id.as_deref(), "GetStreamStatus", json!({})).await {

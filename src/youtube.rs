@@ -2026,6 +2026,8 @@ pub async fn read_chat_with_standby(
     let mut hint = (None, None);
     let mut last_channel = String::new();
     let mut recent = RecentChatActions::default();
+    // The OBS stream to YouTube already warned about, so it's said once.
+    let mut warned_for: Option<Instant> = None;
 
     loop {
         let (video_cfg, channel, label) = {
@@ -2059,7 +2061,13 @@ pub async fn read_chat_with_standby(
                 Ok(id)
             } else {
                 if !run_once && web == YOUTUBE_WEB && own_oauth_channel(&cfg.borrow().youtube, &channel) {
-                    if last_oauth_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+                    // While OBS streams to YouTube the broadcast is due: ask a little more often (1 unit).
+                    let every = if crate::core::outputs::streaming_to("youtube").is_some() {
+                        60
+                    } else {
+                        300
+                    };
+                    if last_oauth_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(every)) {
                         last_oauth_check = Some(Instant::now());
                         hint = oauth_broadcast_hint(engine, cfg, &api).await.unwrap_or_default();
                     }
@@ -2108,8 +2116,19 @@ pub async fn read_chat_with_standby(
                 }
                 let now_unix = crate::fmt::now_secs() as i64;
                 let near_sched = hint.1.is_some_and(|ts| ts.abs_diff(now_unix) <= 900);
+                let obs = crate::core::outputs::streaming_to("youtube");
+                if let Some(since) = obs {
+                    crate::tiktok::warn_obs_waiting(&mut warned_for, since, || {
+                        format!(
+                            "YouTube: OBS has been streaming to YouTube for 3 minutes, but {label} has no live \
+                             yet. If the broadcast doesn't start by itself, start it in YouTube Studio. Still checking."
+                        )
+                    });
+                }
                 let wait = if engine.stream_warming_up() {
                     Duration::from_secs(5)
+                } else if let Some(since) = obs {
+                    Duration::from_secs(crate::tiktok::obs_retry(since))
                 } else if near_sched {
                     Duration::from_secs(15)
                 } else {
@@ -2139,6 +2158,8 @@ pub async fn read_chat_with_standby(
 
             let wait = if engine.stream_warming_up() {
                 Duration::from_secs(5)
+            } else if let Some(since) = crate::core::outputs::streaming_to("youtube") {
+                Duration::from_secs(crate::tiktok::obs_retry(since))
             } else {
                 Duration::from_secs(60)
             };

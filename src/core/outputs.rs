@@ -49,6 +49,83 @@ pub(crate) fn observe(connection: &str, event: &str, data: &Value) {
     }
 }
 
+thread_local! {
+    /// The platforms each OBS connection streams to now, and since when: read on OBS's own stream
+    /// events and when it connects, never on a timer.
+    static STREAMING: RefCell<HashMap<String, Vec<(String, std::time::Instant)>>> = RefCell::default();
+}
+
+/// Since when OBS has been streaming to this platform (the earliest connection that does), if it is.
+pub fn streaming_to(platform: &str) -> Option<std::time::Instant> {
+    STREAMING.with_borrow(|all| {
+        all.values()
+            .flatten()
+            .filter(|(p, _)| p == platform)
+            .map(|(_, since)| *since)
+            .min()
+    })
+}
+
+/// Sets what a connection streams to from its outputs: a platform still streamed keeps its start.
+/// True when one began just now.
+fn set_streaming(connection: &str, inventory: &Inventory, now: std::time::Instant) -> bool {
+    let mut live: Vec<String> = inventory
+        .outputs
+        .iter()
+        .filter(|o| o.active == Some(true))
+        .filter_map(|o| o.platform.clone())
+        .collect();
+    live.sort();
+    live.dedup();
+    STREAMING.with_borrow_mut(|all| {
+        let old = all.remove(connection).unwrap_or_default();
+        let mut began = false;
+        let next: Vec<(String, std::time::Instant)> = live
+            .into_iter()
+            .map(|p| match old.iter().find(|(o, _)| *o == p) {
+                Some((_, since)) => (p, *since),
+                None => {
+                    began = true;
+                    (p, now)
+                }
+            })
+            .collect();
+        if !next.is_empty() {
+            all.insert(connection.into(), next);
+        }
+        began
+    })
+}
+
+/// A connection that closed streams nothing as far as we can tell.
+pub(crate) fn forget_streaming(connection: &str) {
+    STREAMING.with_borrow_mut(|all| {
+        all.remove(connection);
+    });
+}
+
+/// Reads again what a connection streams to (after OBS said a stream started or stopped, or it
+/// connected), and wakes the TikTok and YouTube monitors when a platform began.
+pub(crate) async fn refresh_streaming(engine: Rc<Engine>, connection: String) {
+    let Some(obs) = engine.obs() else {
+        return;
+    };
+    match discover(obs.as_ref(), &connection).await {
+        Ok(mut inventory) => {
+            apply_prefs(&mut inventory, &engine.config().obs_output_prefs);
+            seen_outputs(&engine, &connection, &inventory);
+        }
+        Err(_) => forget_streaming(&connection),
+    }
+}
+
+/// Outputs read for any reason (the Stream page too) also say what is streamed.
+pub(crate) fn seen_outputs(engine: &Engine, connection: &str, inventory: &Inventory) {
+    if set_streaming(connection, inventory, std::time::Instant::now()) {
+        engine.live_wake.notify_waiters();
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -612,6 +689,58 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn what_obs_streams_to_keeps_its_start_and_ends_with_the_stream() {
+        let conn = "streaming-test";
+        let inv = |outs: &[(&str, Option<bool>)]| Inventory {
+            connection_id: conn.into(),
+            outputs: outs
+                .iter()
+                .map(|(name, active)| Output {
+                    active: *active,
+                    ..output(conn, "obs", name, name)
+                })
+                .collect(),
+            canvases: Vec::new(),
+            capabilities: Vec::new(),
+        };
+        let t0 = std::time::Instant::now();
+        // A stopped or unknown output streams nothing; one with no platform is left out.
+        assert!(!set_streaming(
+            conn,
+            &inv(&[("TikTok", Some(false)), ("YouTube", None)]),
+            t0
+        ));
+        assert_eq!(streaming_to("tiktok"), None);
+        assert!(set_streaming(
+            conn,
+            &inv(&[("TikTok", Some(true)), ("Main stream", Some(true))]),
+            t0
+        ));
+        assert_eq!(streaming_to("tiktok"), Some(t0));
+        assert_eq!(streaming_to("youtube"), None);
+        // Read again later: TikTok keeps its start, YouTube begins now.
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(set_streaming(
+            conn,
+            &inv(&[("TikTok", Some(true)), ("YouTube", Some(true))]),
+            t1
+        ));
+        assert_eq!(streaming_to("tiktok"), Some(t0));
+        assert_eq!(streaming_to("youtube"), Some(t1));
+        assert!(!set_streaming(
+            conn,
+            &inv(&[("TikTok", Some(true)), ("YouTube", Some(true))]),
+            t1
+        ));
+        // Stopped, or OBS gone: nothing.
+        set_streaming(conn, &inv(&[("TikTok", Some(false))]), t1);
+        assert_eq!(streaming_to("tiktok"), None);
+        set_streaming(conn, &inv(&[("YouTube", Some(true))]), t1);
+        forget_streaming(conn);
+        assert_eq!(streaming_to("youtube"), None);
+    }
 
     #[derive(Default)]
     struct Obs {

@@ -377,6 +377,8 @@ impl Runner {
             let mut said = String::new();
             let mut standby_logged = false;
             let mut consecutive_errors: u32 = 0;
+            // The OBS stream to TikTok already warned about, so it's said once.
+            let mut warned_for: Option<std::time::Instant> = None;
             loop {
                 let (channel, known_account) = {
                     let c = cfg.borrow();
@@ -409,13 +411,24 @@ impl Runner {
                             standby_logged = true;
                             said.clear();
                         }
-                        let label = if never_live {
+                        let obs = crate::core::outputs::streaming_to("tiktok");
+                        let label = if obs.is_some() {
+                            format!("OBS is streaming to TikTok, waiting for @{channel} to go live")
+                        } else if never_live {
                             format!("@{channel} isn't live yet")
                         } else {
                             format!("@{channel} isn't live, waiting")
                         };
                         shared.set(TikTokStatus::Standby(label));
-                        if engine.stream_warming_up() {
+                        if let Some(since) = obs {
+                            warn_obs_waiting(&mut warned_for, since, || {
+                                format!(
+                                    "TikTok: OBS has been streaming to TikTok for 3 minutes, but @{channel} isn't live \
+                                     there yet. Check the stream key and the account in Accounts. Still checking."
+                                )
+                            });
+                            obs_retry(since)
+                        } else if engine.stream_warming_up() {
                             10
                         } else if never_live {
                             120
@@ -453,7 +466,11 @@ impl Runner {
                             *room = None;
                         }
                         consecutive_errors = consecutive_errors.saturating_add(1);
-                        let wait = reconnect_wait(base_wait, consecutive_errors);
+                        let mut wait = reconnect_wait(base_wait, consecutive_errors);
+                        // OBS sends to TikTok: keep trying often until the chat connects.
+                        if let Some(since) = crate::core::outputs::streaming_to("tiktok") {
+                            wait = wait.min(obs_retry(since));
+                        }
                         if e != said {
                             crate::warn(format!("TikTok (@{channel}): {e}"));
                             said.clone_from(&e);
@@ -474,6 +491,31 @@ impl Runner {
                 }
             }
         }));
+    }
+}
+
+/// How long OBS may stream to a platform before its live not showing up is worth a warning.
+pub(crate) const OBS_LIVE_WARN: Duration = Duration::from_secs(180);
+
+/// Seconds between checks while OBS streams to the platform and its live isn't found yet: often
+/// at first, a little less once it has been a while.
+pub(crate) fn obs_retry(since: std::time::Instant) -> u64 {
+    if since.elapsed() < OBS_LIVE_WARN {
+        10
+    } else {
+        20
+    }
+}
+
+/// Warns once per OBS stream that the live still isn't there after `OBS_LIVE_WARN`.
+pub(crate) fn warn_obs_waiting(
+    warned_for: &mut Option<std::time::Instant>,
+    since: std::time::Instant,
+    message: impl FnOnce() -> String,
+) {
+    if since.elapsed() >= OBS_LIVE_WARN && *warned_for != Some(since) {
+        *warned_for = Some(since);
+        crate::warn(message());
     }
 }
 
@@ -1501,6 +1543,34 @@ fn presentation_event(engine: &Rc<Engine>, channel: &str, event: &str, d: &Value
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_obs_sends_is_checked_often_and_warned_about_once() {
+        let now = std::time::Instant::now();
+        assert_eq!(obs_retry(now), 10);
+        let long = now - OBS_LIVE_WARN - Duration::from_secs(1);
+        assert_eq!(obs_retry(long), 20);
+        let mut warned = None;
+        let mut said = 0;
+        warn_obs_waiting(&mut warned, now, || {
+            said += 1;
+            String::new()
+        });
+        assert_eq!(said, 0, "not before three minutes");
+        for _ in 0..3 {
+            warn_obs_waiting(&mut warned, long, || {
+                said += 1;
+                String::new()
+            });
+        }
+        assert_eq!(said, 1, "once per stream");
+        let next = long - Duration::from_secs(1);
+        warn_obs_waiting(&mut warned, next, || {
+            said += 1;
+            String::new()
+        });
+        assert_eq!(said, 2, "again for a new stream");
+    }
 
     #[test]
     fn disconnect_interrupts_a_slow_catalog_read_and_refresh_clicks_are_coalesced() {
