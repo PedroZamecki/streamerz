@@ -1484,16 +1484,8 @@ impl Engine {
             // Remove Channel Tag
             99607 => {
                 let tag = text("tag").trim().to_string();
-                let got = kick.api("GET", "/channels", None).await?;
-                let tags: Vec<Value> = got["data"][0]["custom_tags"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|t| !t.as_str().is_some_and(|t| t.eq_ignore_ascii_case(&tag)))
-                    .cloned()
-                    .collect();
-                kick.api("PATCH", "/channels", Some(json!({"custom_tags": tags})))
-                    .await?;
+                let uid = self.cfg.borrow().kick.broadcaster.as_ref().map_or(0, |b| b.user_id);
+                kick.change_tag(uid, &tag, false).await?;
             }
             _ => self.unsupported(kind),
         }
@@ -1780,14 +1772,11 @@ impl Engine {
                 576
             }
             (99723, "tiktok") => {
-                set("msgId", field("messageId"));
+                set("commentId", field("messageId"));
                 43011
             }
             (99724, "twitch") => 578,
-            (99724, "tiktok") => {
-                set("msgId", Value::String("%msgId%".into()));
-                43012
-            }
+            (99724, "tiktok") => 43012,
             (99726, "twitch" | "kick") => {
                 set("userLogin", field("userLogin"));
                 if platform == "twitch" {
@@ -2267,6 +2256,51 @@ mod tests {
             assert!(!args.contains_key("twitchIsLive"), "{args:?}");
             assert!(!args.contains_key("twitchViewerCount"), "{args:?}");
             assert_eq!(args["isLive"], false);
+        });
+    }
+
+    /// Every Platform turns its fields into the platform's own sub-action: each key it sets is one that
+    /// sub-action reads (Pin Message on TikTok once sent `msgId` to a step that reads `commentId`).
+    #[test]
+    fn every_platform_sets_only_fields_the_platform_step_reads() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        super::super::tests::run(async {
+            let engine = super::super::tests::engine(json!({"actions": []}));
+            let ctx = Ctx {
+                args: obj(json!({"user": "ana"})),
+                group: String::new(),
+            };
+            let o = obj(
+                json!({"text": "hi", "messageId": "m1", "duration": 30, "userLogin": "ana",
+                "title": "t", "category": "c", "useBot": false, "fallback": true}),
+            );
+            // Keys shared by the platforms' chat steps that the type table doesn't list.
+            let shared = ["type", "enabled", "useBot", "fallback", "source"];
+            let mut checked = 0;
+            for kind in 99720..99740 {
+                for platform in ["twitch", "kick", "youtube", "tiktok"] {
+                    let Some(sub) = engine.platform_sub(&ctx, &o, kind, platform) else {
+                        continue;
+                    };
+                    let code = sub["type"].as_u64().unwrap() as u32;
+                    let Some(&(_, _, _, fields)) = crate::types::SUB_ACTION_INFO.iter().find(|i| i.0 == code) else {
+                        continue;
+                    };
+                    if fields.is_empty() {
+                        continue;
+                    }
+                    for key in sub.keys().filter(|k| !shared.contains(&k.as_str())) {
+                        assert!(
+                            fields.contains(&key.as_str()),
+                            "{kind} on {platform}: {code} doesn't read {key}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked > 5, "{checked}");
+            let pin = engine.platform_sub(&ctx, &o, 99723, "tiktok").unwrap();
+            assert_eq!(pin["commentId"], "m1");
         });
     }
 

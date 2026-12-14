@@ -4622,22 +4622,8 @@ impl Engine {
                 ctx.args.insert("tagSuccess".into(), false.into());
                 let tag = self.expand(ctx, s(o, "tag"));
                 let kick = self.kick_start();
-                let r: Result<(), String> = async {
-                    let cur = kick.api("GET", "/channels", None).await?;
-                    let mut tags: Vec<String> = cur
-                        .pointer("/data/0/custom_tags")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|t| t.as_str().map(String::from))
-                        .filter(|t| !t.eq_ignore_ascii_case(&tag))
-                        .collect();
-                    if !tag.is_empty() {
-                        tags.push(tag);
-                    }
-                    kick.set_channel_tags(tags).await
-                }
-                .await;
+                let uid = self.cfg.borrow().kick.broadcaster.as_ref().map_or(0, |b| b.user_id);
+                let r = kick.change_tag(uid, &tag, true).await;
                 match r {
                     Ok(()) => drop(ctx.args.insert("tagSuccess".into(), true.into())),
                     Err(e) => crate::error(format!("Kick: {e}")),
@@ -4747,6 +4733,7 @@ impl Engine {
                 match kick.start_ad_break(len).await {
                     Ok(val) => {
                         ctx.args.insert("commercialSuccess".into(), true.into());
+                        ctx.args.insert("adDuration".into(), len.clamp(7, 90).into());
                         if let Some(d) = val.get("data") {
                             if let Some(id) = d["id"].as_str() {
                                 ctx.args.insert("adBreakId".into(), id.into());
@@ -6242,6 +6229,27 @@ mod tests {
                 "Sub-action {code} must be marked supported"
             );
         }
+    }
+
+    /// A platform sub-action the editor offers reaches its code: none is skipped as unsupported (Kick's
+    /// tag and ad steps once were, though `supported` listed them).
+    #[test]
+    fn every_offered_platform_sub_action_runs() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        super::tests::run(async {
+            let engine = super::tests::engine(json!({"actions": []}));
+            for &(code, name) in crate::types::SUB_ACTIONS {
+                let platform = (35000..36000).contains(&code) || (43000..44000).contains(&code);
+                if !platform || !crate::engine::supported(code) {
+                    continue;
+                }
+                let run = engine.execute_one(u64::from(code), Obj::new());
+                let (_, outcome) = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+                    .await
+                    .unwrap_or_else(|_| panic!("{code} {name} hung"));
+                assert_eq!(outcome.skipped, 0, "{code} {name} was skipped as unsupported");
+            }
+        });
     }
 
     #[test]

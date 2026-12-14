@@ -183,6 +183,47 @@ pub struct Login {
     pub verifier: String,
     pub challenge: String,
     pub state: String,
+    /// Who the browser tab says the sign-in was with ("Twitch"); Streamerz when unset.
+    pub service: &'static str,
+}
+
+/// One page result: its kind (`ok`, `error`, `warning`), title, line and optional reason.
+struct Shown(&'static str, String, &'static str, String);
+
+/// The browser tab's page after a sign-in: the result in the Streamerz look, self-contained (served
+/// offline from this socket, no outside request). Every value is escaped and filled in one pass, so
+/// a value can't fill another placeholder.
+fn result_page(shown: &Shown) -> String {
+    let Shown(kind, title, message, detail) = shown;
+    let lang = crate::i18n::active().replace('_', "-");
+    let template = include_str!("../assets/signin.html");
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let Some(end) = rest[start..].find("}}") else { break };
+        out.push_str(&rest[..start]);
+        let value: &str = match &rest[start + 2..start + end] {
+            "lang" => &lang,
+            "kind" => kind,
+            "title" => title,
+            "message" => message,
+            "detail" => detail,
+            _ => "",
+        };
+        for c in value.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                c => out.push(c),
+            }
+        }
+        rest = &rest[start + end + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Login {
@@ -198,6 +239,7 @@ impl Login {
             verifier,
             challenge,
             state: random(),
+            service: "Streamerz",
         })
     }
 
@@ -242,12 +284,30 @@ impl Login {
                 let target = head.split_whitespace().nth(1).unwrap_or("");
                 let q = query(target);
                 let get = |k: &str| q.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-                let (status, page, out) = if checked && !valid_callback(&head, authority, path, &q, &self.state) {
-                    ("400 Bad Request", "This request did not match the sign-in.", None)
+                let service = self.service;
+                let failed = |detail: String| {
+                    Shown(
+                        "error",
+                        crate::i18n::trf("signin.failed_title", &[("service", service)]),
+                        crate::i18n::tr("signin.failed_message"),
+                        detail,
+                    )
+                };
+                let mismatch = || {
+                    Shown(
+                        "warning",
+                        crate::i18n::tr("signin.mismatch_title").into(),
+                        crate::i18n::tr("signin.mismatch_message"),
+                        String::new(),
+                    )
+                };
+                let (status, shown, out) = if checked && !valid_callback(&head, authority, path, &q, &self.state) {
+                    ("400 Bad Request", Some(mismatch()), None)
                 } else if let Some(e) = get("error") {
+                    let reason: String = e.chars().filter(|c| !c.is_control()).take(80).collect();
                     (
                         "200 OK",
-                        "Login failed, you can close this tab.",
+                        Some(failed(crate::i18n::trf("signin.refused", &[("error", &reason)]))),
                         Some(Err(if checked {
                             "access_denied".into()
                         } else {
@@ -256,27 +316,26 @@ impl Login {
                     )
                 } else if let Some(code) = get("code") {
                     if get("state").as_deref() == Some(self.state.as_str()) {
-                        (
-                            "200 OK",
-                            if checked {
-                                "You can return to Streamerz."
-                            } else {
-                                "Logged in to Streamerz, you can close this tab."
-                            },
-                            Some(Ok(code)),
-                        )
+                        let ok = Shown(
+                            "ok",
+                            crate::i18n::trf("signin.ok_title", &[("service", service)]),
+                            crate::i18n::tr("signin.ok_message"),
+                            String::new(),
+                        );
+                        ("200 OK", Some(ok), Some(Ok(code)))
                     } else {
-                        (
-                            "200 OK",
-                            "Login failed (state), you can close this tab.",
-                            Some(Err("state mismatch".into())),
-                        )
+                        ("200 OK", Some(mismatch()), Some(Err("state mismatch".into())))
                     }
                 } else {
-                    ("200 OK", "", None)
+                    ("200 OK", None, None)
+                };
+                // Other requests (the favicon, a preconnect) get an empty reply.
+                let (kind, page) = match &shown {
+                    Some(shown) => ("text/html", result_page(shown)),
+                    None => ("text/plain", String::new()),
                 };
                 let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                     page.len()
                 );
                 let _ = s.write_all(reply.as_bytes()).await;
@@ -479,6 +538,22 @@ mod tests {
     }
 
     #[test]
+    fn the_result_page_escapes_every_value_once() {
+        let shown = Shown("error", "<b>{{kind}}</b>".into(), "line", "a \"quote\" & 'tick'".into());
+        let page = result_page(&shown);
+        assert!(
+            page.contains("&lt;b&gt;{{kind}}&lt;/b&gt;"),
+            "a value is never filled again"
+        );
+        assert!(page.contains("a &quot;quote&quot; &amp; &#39;tick&#39;"));
+        assert!(page.contains(r#"class="error""#) && !page.contains("<b>"));
+        assert!(
+            !page.contains("src=\"http") && !page.contains("href=\"http"),
+            "no outside request"
+        );
+    }
+
+    #[test]
     fn loopback_catches_the_code() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -505,7 +580,12 @@ mod tests {
             };
             assert!(get("/favicon.ico".into()).await.starts_with("HTTP/1.1 200"));
             let page = get(format!("/cb?code=abc&state={}", url_encode(&state))).await;
-            assert!(page.ends_with("you can close this tab."));
+            assert!(page.contains("Content-Type: text/html"), "{page}");
+            assert!(
+                page.contains("Signed in to Streamerz") && page.contains(r#"<body class="ok""#),
+                "{page}"
+            );
+            assert!(!page.contains("{{"), "every placeholder is filled");
             assert_eq!(wait.await.unwrap().unwrap(), "abc");
         });
     }
@@ -552,7 +632,8 @@ mod tests {
                     .unwrap();
                 let mut page = String::new();
                 s.read_to_string(&mut page).await.unwrap();
-                assert!(page.contains("Login failed"), "{page}");
+                assert!(page.contains("didn") || page.contains("match"), "{page}");
+                assert!(!page.contains("<body class=\"ok\""), "{page}");
                 assert_eq!(wait.await.unwrap().unwrap_err(), want);
             }
         });

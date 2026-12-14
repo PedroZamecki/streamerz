@@ -48,6 +48,7 @@ mod moderator_bridge;
 mod notify;
 mod oauth;
 pub mod obs;
+mod obs_setup;
 mod overlay_preview;
 mod overlay_shot;
 mod overlays;
@@ -1740,6 +1741,7 @@ fn main() {
             if !brand::IS_DEV {
                 e.plugins_start();
                 e.auto_connect();
+                core::cloud::resume_at_start(&e);
             }
             // A login that needs redoing is asked about now, not when something first uses it.
             core::accounts::check_logins(&e, !brand::IS_DEV);

@@ -83,7 +83,7 @@ pub fn read_with(engine: &Rc<Engine>, domain: &str, view: &Value) -> Result<Valu
                     actions.push(restore);
                 }
             }
-            vec![model]
+            vec![model, super::obs_setup::page_table()]
         }
         "crashes" => vec![crashes()],
         "plugins" => vec![plugins(engine)],
@@ -405,19 +405,27 @@ fn history(engine: &Rc<Engine>) -> Value {
 
 // Backups and crashes
 
+fn development_build(version: &str) -> bool {
+    let revision = version.strip_suffix("-dirty").unwrap_or(version);
+    matches!(revision, "dev" | "unknown") || revision.len() == 12 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn backup_reason(backup: &crate::backup::Backup) -> String {
     match backup.info.kind {
+        crate::backup::Kind::Update if development_build(&backup.info.to) => tr("backups.before_dev").into(),
         crate::backup::Kind::Update => trf("backups.kind_update", &[("version", &backup.info.to)]),
         crate::backup::Kind::Manual => tr("backups.kind_manual").into(),
         crate::backup::Kind::Restore => tr("backups.kind_restore").into(),
     }
 }
 
+// Online plan limits and the backup chooser both use decimal MB.
 pub(crate) fn size(bytes: u64) -> String {
     match bytes {
-        b if b < 1024 => format!("{b} B"),
-        b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.0),
-        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        b if b < 1_000 => format!("{b} B"),
+        b if b < 1_000_000 => format!("{:.0} KB", b as f64 / 1_000.0),
+        b if b.is_multiple_of(1_000_000) => format!("{} MB", b / 1_000_000),
+        b => format!("{:.1} MB", b as f64 / 1_000_000.0),
     }
 }
 
@@ -425,9 +433,14 @@ fn backups() -> Value {
     let rows = crate::backup::list()
         .iter()
         .map(|backup| {
+            let version = match backup.info.version.as_str() {
+                "" => tr("backups.version_unknown"),
+                v if development_build(v) => tr("backups.dev"),
+                v => v,
+            };
             json!({"id": backup.name(), "name": backup.name(), "enabled": true, "cells": [
                 crate::fmt::shown_when(backup.info.made),
-                if backup.info.version.is_empty() { tr("backups.version_unknown").to_owned() } else { backup.info.version.clone() },
+                version,
                 backup_reason(backup), size(backup.size)]})
         })
         .collect::<Vec<_>>();
@@ -437,7 +450,7 @@ fn backups() -> Value {
         tr("backups.empty"),
         vec![
             column("when", "backups.when", 170),
-            column("version", "backups.version", 90),
+            column("version", "backups.version", 135),
             column("why", "backups.why", 340),
             column("size", "backups.size", 90),
         ],
@@ -1640,6 +1653,9 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
         if let Some(action @ ("backup" | "choose_backup")) = action.strip_prefix("cloud.") {
             return super::cloud::act(engine, action);
         }
+        if action.starts_with("obs.") {
+            return super::obs_setup::act(engine, action, id);
+        }
         match action {
             "folder.backup" => return super::cloud::act(engine, "folder_backup"),
             "folder.restore" => return super::cloud::act(engine, "folder_restore"),
@@ -1847,6 +1863,15 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_development_revision_is_not_shown_as_a_release() {
+        for version in ["dev", "012345abcdef", "012345abcdef-dirty"] {
+            assert!(development_build(version));
+        }
+        assert!(!development_build("1.2.3"));
+        assert!(!development_build(""));
+    }
 
     #[test]
     fn community_dates_sort_by_instant_across_offsets() {

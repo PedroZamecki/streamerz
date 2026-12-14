@@ -64,9 +64,9 @@ About a minute after Kick connects, then every 5 minutes while the stream is liv
 - Code: 35011
 - Type: KickFollow
 - Category: Kick/Channel & Stream
-- Needs: a Kick channel and Kick connected
+- Needs: Kick connected and a follow source in Accounts > Kick
 
-Fires when someone follows the channel on Kick.
+Fires when a source identifies a Kick follower.
 
 ### Fields
 
@@ -78,12 +78,30 @@ None.
 - `userName`: the follower's Kick slug, or the name in lowercase.
 - `userId`: the follower's Kick user id.
 - `userType`: `kick`.
-- `followersCount`: the channel's follower count.
+- `followersCount`: the channel's follower count if supplied.
+- `followSource`: the source whose delivery ran the action (streamlabs, streamelements, session or webhook).
+- `eventKey`: the follow's key, `kick-follow-<broadcaster user id>-<follower user id>-<unix time>`
+  (`kick-follow-test-...` for a test). Every source that sees the same follow gets this key.
+- `isTest`: true for a Streamlabs or StreamElements test follow.
+- `messageId`: that source's own id for the delivery.
+- `eventTimestamp`: the event time, or receipt time when the source omits it.
 - `broadcastUser`, `broadcastUsername`, `broadcastUserId`: the broadcaster.
 
 ### When
 
-When Kick reports a new follow with a name. Unfollows do not fire it.
+A total alone cannot trigger this action. Automatic uses every source that is set up and pairs
+deliveries from different sources for the same follower within two minutes: they are one event,
+with one `eventKey`, and the action runs once. The log says which source delivered it and which
+deliveries were the same event; MCP's `kick_follows` lists the recent ones with their keys and
+sources.
+
+Pick a fallback beside the main source to have a second one listen too. A follow from the
+fallback waits 10 seconds: when the main source delivers the same follower meanwhile, the
+main one runs it and the fallback's copy is dropped; otherwise the fallback runs it. Either way
+it runs once, with one `eventKey`. Automatic does the same in a fixed order: the relay, the
+kick.com login, Streamlabs, then StreamElements, counting only the ones connected. Link the same Kick channel in Streamlabs or StreamElements. Both skip someone who
+follows again. Their test follows also run the action, so check `isTest` before sending a
+message or awarding points.
 
 ## Stream Online
 
@@ -280,9 +298,9 @@ When Kick reports a Kicks gift.
 - Code: 35026
 - Type: KickAdBreakBegin
 - Category: Kick/Channel & Stream
-- Needs: a Kick channel and Kick connected
+- Needs: unavailable
 
-Fires when an ad break starts on the Kick channel.
+Kept for imported actions. Streamerz does not receive this Kick event.
 
 ### Fields
 
@@ -295,7 +313,7 @@ None.
 
 ### When
 
-When Kick reports an ad break has started.
+This trigger cannot fire. Use Get Ad Status to check the current state.
 
 ## Ad Break End
 
@@ -303,9 +321,9 @@ When Kick reports an ad break has started.
 - Code: 35027
 - Type: KickAdBreakEnd
 - Category: Kick/Channel & Stream
-- Needs: a Kick channel and Kick connected
+- Needs: unavailable
 
-Fires when an ad break ends on the Kick channel.
+Kept for imported actions. Streamerz does not receive this Kick event.
 
 ### Fields
 
@@ -317,4 +335,4 @@ None.
 
 ### When
 
-When Kick reports an ad break has completed.
+This trigger cannot fire. Use Get Ad Status to check the current state.

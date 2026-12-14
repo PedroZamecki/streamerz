@@ -5,6 +5,7 @@ Usage: dev/mcp_smoke.py [target/debug/Streamerz] [--setup-only]
 Use --setup-only to check setup tools without STREAMERZ_DEV.
 Needs the project's hidden display at :99. Uses no credentials or live accounts.
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -70,6 +71,8 @@ def check_core(call, active_config):
     assert any(issue['code'] == 'obs_not_configured' and 'Stream Apps' in issue['message']
                for issue in preflight['issues']), preflight
     call('obs_outputs', expected_error='OBS is not connected')
+    call('obs_layout', expected_error='OBS is not connected')
+    call('obs_stage_shot', expected_error='OBS is not connected', pattern='dark', outline=True)
     call('obs_outputs_control', expected_error='OBS is not connected', op='stop', outputs=['mcp-missing'])
 
     schema = call('describe_entity', kind=kind)
@@ -230,6 +233,9 @@ def check_overlays(call, scratch, http_port):
         assert png.startswith(b'\x89PNG\r\n\x1a\n') and len(png) == shot['bytes'], shot
         assert (shot['path'], shot['width'], shot['height']) == (str(path), 320, 180), shot
         assert shot['errors'] == [] and any(line['text'] == 'MCP overlay loaded' for line in shot['console']), shot
+        image, = call.images['overlay_shot']
+        assert image['mimeType'] == 'image/png' and base64.b64decode(image['data']) == png, 'inline picture'
+        assert 'inlineImage' not in shot, shot
     assert call('overlay_connect', overlay=new_name, disconnect=True)['connected'] is False
     assert call('overlay_delete', overlay=new_name)['groupKept'] is False
     call('overlay_read', expected_error=f'no overlay named {new_name}', overlay=new_name)
@@ -316,6 +322,48 @@ def check_template(call, scratch):
     call('manage_action_group', operation='delete', group=group)
 
 
+def check_obs_setup(call, scratch):
+    """A fake OBS in the isolated home: inventory, a snapshot, its restore plan and a restore."""
+    root = scratch / 'obs-studio'
+    pictures = scratch / 'Pictures'
+    pictures.mkdir(exist_ok=True)
+    frame = pictures / 'frame.png'
+    frame.write_bytes(b'\x89PNG smoke')
+    scenes = root / 'basic/scenes'
+    scenes.mkdir(parents=True)
+    (scenes / 'Smoke.json').write_text(json.dumps({'name': 'Smoke', 'version': 2, 'sources': [
+        {'id': 'image_source', 'name': 'Frame', 'settings': {'file': str(frame)}},
+        {'id': 'ffmpeg_source', 'name': 'Gone',
+         'settings': {'is_local_file': True, 'local_file': '/nonexistent/smoke.mp4'}}]}))
+    profile = root / 'basic/profiles/Smoke'
+    profile.mkdir(parents=True)
+    (profile / 'basic.ini').write_text('[General]\nName=Smoke\n')
+    (root / 'global.ini').write_text('[General]\n')
+    inventory = call('obs_inventory')
+    assert inventory['found'] and inventory['collections'][0]['name'] == 'Smoke', inventory
+    assert inventory['missingFiles'][0]['path'] == '/nonexistent/smoke.mp4', inventory
+    sizes = call('setup_backup', op='sizes')['bytes']
+    assert sizes['scenes'] and sizes['media'] and sizes['actions'], sizes
+    only = call('setup_backup', op='make', kinds=['actions'])['made']
+    assert only['kinds'] == ['actions'] and not only['collections'] and not only['profiles'], only
+    assert not call('setup_backup', op='plan', backup=only['id'])['plan']['writes']
+    call('setup_backup', op='delete', backup=only['id'])
+    call('setup_backup', op='make', kinds=[], expected_error='kinds must contain at least 1')
+    made = call('setup_backup', op='make', label='smoke')['made']
+    assert made['collections'] == ['Smoke'] and made['profiles'] == ['Smoke'], made
+    assert made['id'] in [b['id'] for b in call('setup_backup', op='list')['backups']]
+    plan = call('setup_backup', op='plan', backup=made['id'])['plan']
+    assert plan['collections'][0]['status'] == 'same' and plan['writes'] == [], plan
+    frame.unlink()
+    plan = call('setup_backup', op='plan', backup=made['id'])['plan']
+    assert [w['to'] for w in plan['writes']] == [str(frame)], plan
+    # A real OBS running on this computer blocks the restore; that answer is right too.
+    if call('setup_backup', op='restore', backup=made['id'], allowed_error='OBS is running') is not None:
+        assert frame.read_bytes() == b'\x89PNG smoke'
+    call('setup_backup', op='delete', backup=made['id'])
+    call('setup_backup', expected_error='no such setup backup', op='plan', backup=made['id'])
+
+
 def main():
     setup_only = '--setup-only' in sys.argv[1:]
     binary = str(Path(next((a for a in sys.argv[1:] if a != '--setup-only'), 'target/debug/Streamerz')).resolve())
@@ -331,7 +379,7 @@ def main():
         (config_home / 'streamerz/streamerz.json').write_text(json.dumps({
             'start_hidden': False, 'instance_name': instance, 'locale': 'en_US', 'websockets': {'port': port},
         }))
-        env = dict(os.environ, DISPLAY=':99', XDG_CONFIG_HOME=scratch, TMPDIR=scratch,
+        env = dict(os.environ, DISPLAY=':99', XDG_CONFIG_HOME=scratch, TMPDIR=scratch, HOME=scratch,
                    STREAMERZ_DEV='1', STREAMERZ_DEV_PORT=str(port),
                    STREAMERZ_URL=f'ws://127.0.0.1:{port}/')
         if setup_only:
@@ -369,10 +417,13 @@ def main():
                 assert reply['id'] == sequence and 'result' in reply, reply
                 return reply['result']
 
+            images = {}
+
             def call(tool_name, expected_error=False, allowed_error=None, **args):
                 seen.add(tool_name)
                 result = rpc('tools/call', {'name': tool_name, 'arguments': args})
                 text = result['content'][0]['text']
+                images[tool_name] = [block for block in result['content'][1:] if block['type'] == 'image']
                 if result['isError'] and allowed_error is not None and allowed_error in text:
                     print(f'{tool_name}: {text.splitlines()[0]}')
                     return None
@@ -380,6 +431,8 @@ def main():
                 if isinstance(expected_error, str):
                     assert expected_error in text, (tool_name, args, text)
                 return text if result['isError'] else json.loads(text)
+
+            call.images = images
 
             mcp.stdin.write('{broken JSON\n')
             mcp.stdin.flush()
@@ -413,12 +466,17 @@ def main():
             call('ui', do='windows')
             shot = call('ui', do=f'shot {scratch}/window.png')
             assert (config_home / 'window.png').is_file(), shot
+            window_png = (config_home / 'window.png').read_bytes()
+            if len(window_png) <= 2_000_000:
+                image, = images['ui']
+                assert image['mimeType'] == 'image/png' and base64.b64decode(image['data']) == window_png
             active_config, = config_home.glob('streamerz-dev-*/streamerz.json')
             check_setup(rpc, call)
             check_core(call, active_config)
             check_overlays(call, config_home, http_port)
             check_audio(call, config_home)
             check_template(call, config_home)
+            check_obs_setup(call, config_home)
             call('manage_action_group', operation='create', group='MCP test')
             action = call('new_action', name='MCP test action', group='MCP test')
             action['id'] = 'mcp-short-id'
@@ -459,6 +517,18 @@ def main():
                                  'giftType': 1, 'repeatEnd': True})
             assert preview['matches'] is True and preview['runsActions'] is False
             call('tiktok_bridge', action='status')
+            follows = call('kick_follows')
+            assert follows['source'] in ('auto', 'session', 'relay', 'streamlabs', 'streamelements', 'off'), follows
+            assert isinstance(follows['recent'], list), follows
+            assert call('kick_follows', op='set', source='streamelements')['source'] == 'streamelements'
+            was = follows['source']
+            assert call('kick_follows', op='set', source='streamlabs')['source'] == 'streamlabs'
+            assert call('kick_follows', op='set', source='off')['source'] == 'off'
+            assert call('kick_follows', op='set', source=was)['source'] == was
+            fallback = follows.get('fallback') or 'none'
+            got = call('kick_follows', op='set_fallback', source='streamelements')
+            assert got['fallback'] in ('streamelements', None), got
+            assert call('kick_follows', op='set_fallback', source=fallback)['source'] == was
             # Exercise integration failures without starting connections or changing the browser.
             for name, args in [
                 ('obs_request', {'requestType': 'GetSceneList'}),

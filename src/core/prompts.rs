@@ -10,6 +10,14 @@ use tokio::sync::oneshot;
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Content {
+    Report(Report),
+    Selection(Selection),
+    Secret {
+        title: String,
+        prompt: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ticket: Option<u64>,
+    },
     Input {
         title: String,
         prompt: String,
@@ -44,6 +52,50 @@ pub enum Content {
         meta: Vec<NoticeMeta>,
     },
 }
+/// A checklist or a list with row actions. The footer submits checked IDs or the main action.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Selection {
+    pub title: String,
+    pub text: String,
+    pub rows: Vec<Value>,
+    pub yes: String,
+    pub checklist: bool,
+}
+impl Selection {
+    fn accepts(&self, value: &Value) -> bool {
+        if self.checklist {
+            return value.as_array().is_some_and(|ids| {
+                !ids.is_empty()
+                    && ids.len() <= self.rows.len()
+                    && ids.iter().enumerate().all(|(i, id)| {
+                        id.is_string()
+                            && !ids[..i].contains(id)
+                            && self.rows.iter().any(|row| row["id"] == *id && row["disabled"] != true)
+                    })
+            });
+        }
+        value == true
+            || value.is_string()
+                && self.rows.iter().any(|row| {
+                    row["buttons"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|button| button["id"] == *value)
+                })
+    }
+}
+
+/// A grouped review. With no main action it is a read-only result.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Report {
+    pub title: String,
+    pub text: String,
+    pub groups: Vec<Value>,
+    pub yes: String,
+    pub blocked: bool,
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 pub struct NoticeMeta {
     pub key: String,
@@ -61,6 +113,7 @@ pub struct Prompt {
     pub content: Content,
 }
 enum Reply {
+    Selection(oneshot::Sender<Value>),
     Text(oneshot::Sender<Option<String>>),
     Confirm(oneshot::Sender<bool>),
     Abort(tokio::task::AbortHandle),
@@ -70,6 +123,7 @@ enum Reply {
 impl Reply {
     fn closed(&self) -> bool {
         match self {
+            Self::Selection(sender) => sender.is_closed(),
             Self::Text(sender) => sender.is_closed(),
             Self::Confirm(sender) => sender.is_closed(),
             Self::Abort(handle) => handle.is_finished(),
@@ -111,6 +165,13 @@ impl Broker {
             .ok_or("prompt is no longer waiting")?;
         let (prompt, reply) = &self.entries[index];
         match &prompt.content {
+            Content::Secret {
+                ticket: Some(ticket), ..
+            } if value.is_null()
+                || (value["ticket"] == *ticket && value["text"].as_str().is_some_and(|s| !s.trim().is_empty())) => {}
+            Content::Selection(model) if value.is_null() || model.accepts(&value) => {}
+            Content::Report(report)
+                if report.yes.is_empty() || value == false || (!report.blocked && value == true) => {}
             Content::Input { .. } if value.is_null() || value.is_string() => {}
             Content::Confirm { .. } if value.is_boolean() => {}
             Content::Wait { .. } => {}
@@ -129,8 +190,12 @@ impl Broker {
         }
         let (_, reply) = self.entries.remove(index);
         match reply {
+            Reply::Selection(sender) => {
+                let _ = sender.send(value);
+            }
             Reply::Text(sender) => {
-                let _ = sender.send(value.as_str().map(str::to_owned));
+                let text = value.as_str().or_else(|| value["text"].as_str());
+                let _ = sender.send(text.map(str::to_owned));
             }
             Reply::Confirm(sender) => {
                 let _ = sender.send(value.as_bool().unwrap_or(false));
@@ -142,6 +207,45 @@ impl Broker {
     }
 }
 static BROKER: Mutex<Broker> = Mutex::new(Broker { entries: Vec::new() });
+
+pub async fn selection(model: Selection) -> Value {
+    let (sender, receiver) = oneshot::channel();
+    if let Ok(mut broker) = BROKER.lock() {
+        broker.insert(Content::Selection(model), Reply::Selection(sender));
+    }
+    crate::host::prompts_changed();
+    receiver.await.unwrap_or_default()
+}
+
+/// Only the renderer gets the ticket. The answer never becomes part of the prompt.
+pub async fn secret(title: String, prompt: String) -> Option<String> {
+    let (sender, receiver) = oneshot::channel();
+    if let Ok(mut broker) = BROKER.lock() {
+        broker.insert(
+            Content::Secret {
+                title,
+                prompt,
+                ticket: Some(crate::math::secure_u64()),
+            },
+            Reply::Text(sender),
+        );
+    }
+    crate::host::prompts_changed();
+    receiver.await.ok().flatten()
+}
+
+pub fn report(report: Report) -> oneshot::Receiver<bool> {
+    let (sender, receiver) = oneshot::channel();
+    if let Ok(mut broker) = BROKER.lock() {
+        if report.yes.is_empty() {
+            broker.notice(Content::Report(report));
+        } else {
+            broker.insert(Content::Report(report), Reply::Confirm(sender));
+        }
+    }
+    crate::host::prompts_changed();
+    receiver
+}
 
 pub fn input(title: String, prompt: String, text: String) -> oneshot::Receiver<Option<String>> {
     let (sender, receiver) = oneshot::channel();
@@ -249,6 +353,9 @@ pub fn list() -> Vec<Prompt> {
 pub fn public_list() -> Vec<Prompt> {
     let mut prompts = list();
     for prompt in &mut prompts {
+        if let Content::Secret { ticket, .. } = &mut prompt.content {
+            *ticket = None;
+        }
         if let Content::Wait { text, link, copy, .. } = &mut prompt.content {
             if copy.take().is_some() {
                 *text =
@@ -272,6 +379,78 @@ pub fn answer(id: u64, value: Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn selections_reject_disabled_unknown_duplicate_and_empty_answers() {
+        let mut model = Selection {
+            title: String::new(),
+            text: String::new(),
+            yes: String::new(),
+            checklist: true,
+            rows: vec![json!({"id":"scenes"}), json!({"id":"media","disabled":true})],
+        };
+        assert!(model.accepts(&json!(["scenes"])));
+        for value in [
+            json!(true),
+            json!([]),
+            json!(["scenes", "scenes"]),
+            json!(["media"]),
+            json!(["unknown"]),
+        ] {
+            assert!(!model.accepts(&value));
+        }
+        model.checklist = false;
+        model.rows = vec![json!({"buttons":[{"id":"download:one"}]})];
+        assert!(model.accepts(&json!(true)));
+        assert!(model.accepts(&json!("download:one")));
+        assert!(!model.accepts(&json!("download:two")));
+    }
+
+    #[test]
+    fn a_secret_only_accepts_the_renderers_ticket_and_never_prefills_the_answer() {
+        let mut broker = Broker::default();
+        let (sender, mut receiver) = oneshot::channel();
+        broker.insert(
+            Content::Secret {
+                title: "Backup".into(),
+                prompt: "Unlock".into(),
+                ticket: Some(42),
+            },
+            Reply::Text(sender),
+        );
+        let id = broker.list()[0].id;
+        for value in [
+            json!("sample"),
+            json!({"ticket":41,"text":"sample"}),
+            json!({"ticket":42,"text":" "}),
+        ] {
+            assert!(broker.answer(id, value).is_err());
+            assert!(!serde_json::to_string(&broker.list()).unwrap().contains("sample"));
+        }
+        broker.answer(id, json!({"ticket":42,"text":" sample "})).unwrap();
+        assert_eq!(receiver.try_recv().unwrap().as_deref(), Some(" sample "));
+        assert!(broker.list().is_empty());
+    }
+
+    #[test]
+    fn blocked_reports_can_only_be_cancelled() {
+        let mut broker = Broker::default();
+        let (sender, mut result) = oneshot::channel();
+        broker.insert(
+            Content::Report(Report {
+                title: "Preview".into(),
+                text: String::new(),
+                groups: vec![],
+                yes: "Restore".into(),
+                blocked: true,
+            }),
+            Reply::Confirm(sender),
+        );
+        let id = broker.list()[0].id;
+        assert!(broker.answer(id, true.into()).is_err());
+        broker.answer(id, false.into()).unwrap();
+        assert!(!result.try_recv().unwrap());
+    }
+
     #[test]
     fn reads_keep_prompts_until_a_valid_single_answer_and_prune_cancelled_callers() {
         let mut broker = Broker::default();

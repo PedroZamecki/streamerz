@@ -133,7 +133,8 @@ returns `isError: true` with a reason. A failed scenario returns `passed: false`
 and its failures. Tool arguments are checked before requests reach the app.
 Most requests allow 10 seconds for a reply. Channel search allows 60 seconds.
 OBS outputs, TikTok login and gift refresh allow 50 seconds. Template import or
-inspection, sub-actions and OBS requests allow 35 seconds. After a timeout, a
+inspection, sub-actions, OBS requests and `obs_layout` allow 35 seconds; `obs_stage_shot` allows 75
+seconds plus its wait. After a timeout, a
 dropped connection or an authentication challenge, the next call reconnects.
 A timed-out mutation may have completed. Read its state before retrying it.
 
@@ -142,6 +143,47 @@ tool through stdio on a separate dev instance at `DISPLAY=:99`. It uses scratch
 settings and no account credentials. Live OBS, Spotify and platform success paths
 still need a configured service. Run `cargo test mcp::tests` for schema, dispatch
 and protocol regressions.
+
+## Pictures
+
+Tools that make a picture give it in the answer as MCP image content (`type: "image"`, base64), after
+the JSON text, so an assistant that can't open files still sees it. The JSON keeps the full-size file's
+`path`. `overlay_shot` and `obs_stage_shot` scale the picture down in the browser to 1280 pixels on its
+longest side, as a PNG (a JPEG at quality 80 when the PNG would pass about 2 MB and the background is
+not transparent); `inline: false` leaves it out. The dev `ui shot PATH` gives its PNG when the file is
+under 2 MB. Streamerz has no image code of its own for this: the headless browser does the scaling.
+
+## OBS layout and stage pictures
+
+`obs_layout({scene?, filters?, connectionId?})` reads a scene of the connected OBS (default: the
+program scene) without any picture: the canvas and output size, fps, the scene names, program and
+preview scene, and every item bottom first. An item has its `id`, `name`, OBS `kind`, `category`,
+`private`, `visible`, `locked`, `blend`, the native `sourceWidth` and `sourceHeight`, the transform as
+OBS gives it, and what Streamerz works out from it: `frame` (the box before rotation, its turning point,
+rotation and flips), `corners` after rotation, `content` (where the cropped source sits inside bounds)
+and `crop`. Filters come as `{name, kind, enabled}` (`filters: false` skips them). Groups and scenes
+inside the scene list their own `items` (four levels at most, a scene inside itself once).
+
+Categories: `camera`, `game`, `screen`, `window`, `media`, `image`, `text`, `browser`, `overlay` (a
+Streamerz overlay page, with its `overlay` name and file), `color`, `scene`, `group`, `audio` and
+`other`. A kind Streamerz doesn't know is `other` and private. Only browser and colour sources have their
+settings read: a capture's, camera's, media's or image's settings (window titles, device names, file
+paths) never are, and another site's browser source keeps only its `host`.
+
+`obs_stage_shot({scene?, pattern?, outline?, test?, waitMs?, path?, inline?, connectionId?})` draws the
+scene from that layout alone at the canvas size, in the same headless browser `overlay_shot` uses, and
+gives a PNG. Cameras are a grey card with a head-and-shoulders silhouette; game, screen and window
+captures and unknown kinds a labelled test pattern (`pattern`: `busy` colour bars over a checker, `dark`
+or `bright` for the worst case behind light or dark text); media and images a hatched box; other sites'
+browser sources a box with their host; colour sources their colour; text a light bar. Streamerz overlays
+are the real pages, in place, and `test` sends them rounds of made-up data before the picture.
+`outline: true` draws every item's box and name on top. The answer lists the overlays drawn and what
+is only `approximated` (enabled filters, blend modes).
+
+Neither tool asks OBS for a picture: no `GetSourceScreenshot` or `SaveSourceScreenshot` is sent, and
+tests prove it against a fake OBS. The dev `obs_request` refuses both, and the dev `ui shot` draws the
+overlay editor's preview without OBS's still of the scene. The wire requests are `StreamerzObsLayout`
+and `StreamerzObsStage`, with the same fields; they work outside dev mode.
 
 ## OBS stream outputs
 

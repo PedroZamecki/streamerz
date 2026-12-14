@@ -136,7 +136,7 @@ pub fn read(config: &Config, kind: &str) -> Option<Value> {
                     object.remove("streamelements");
                     if let Some(provider) = provider_of(kind) {
                         let oauth = config.donations.oauth(provider);
-                        object.insert("method".into(), config.donations.method(provider).index().into());
+                        object.insert("method".into(), config.donations.setup_method(provider).index().into());
                         object.insert("redirect".into(), provider.redirect().into());
                         object.insert("clientId".into(), oauth.client_id.clone().into());
                         object.insert("clientSecret".into(), oauth.client_secret.clone().into());
@@ -196,6 +196,8 @@ pub fn decorate(kind: &str, mut form: Value) -> Value {
             );
             if provider.hosted().is_none() {
                 hosted = crate::donations::auth::hosted_missing(provider);
+            } else if crate::donations::auth::hosted_pending(provider) {
+                hosted = crate::donations::auth::hosted_pending_text(provider);
             }
             form["hintBy"] = json!({"field": 0, "texts": [hosted, tr("integrations.auth.direct"), tr(token_hint)]});
             form["okLabelBy"] = json!({"field": 0, "labels": [

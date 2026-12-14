@@ -70,7 +70,8 @@ pub fn split_chat_message(text: &str) -> Vec<String> {
     split_chat_message_at(text, MAX_CHAT_CHARS)
 }
 
-fn split_chat_message_at(text: &str, max_chars: usize) -> Vec<String> {
+/// The same, at another platform's limit (YouTube takes 200).
+pub(crate) fn split_chat_message_at(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 || text.chars().count() <= max_chars {
         return vec![text.to_owned()];
     }
@@ -2941,6 +2942,25 @@ pub(crate) fn handle_notification(
                     ..Default::default()
                 },
             );
+            let emotes: Vec<_> = event
+                .pointer("/message/fragments")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|f| f["type"] == "emote")
+                .filter_map(|f| {
+                    Some((
+                        f["text"].as_str()?.to_string(),
+                        format!(
+                            "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/2.0",
+                            f.pointer("/emote/id")?.as_str()?
+                        ),
+                    ))
+                })
+                .collect();
+            if !emotes.is_empty() {
+                args.insert("chatEmotes".into(), json!(emotes));
+            }
             args.insert("systemMessage".into(), sys_msg.into());
             let anonymous = event["chatter_is_anonymous"].as_bool().unwrap_or(false);
             args.insert("anonymous".into(), anonymous.into());

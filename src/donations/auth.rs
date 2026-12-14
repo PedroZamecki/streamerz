@@ -62,7 +62,7 @@ impl Provider {
     }
     pub fn scopes(self) -> &'static str {
         match self {
-            Provider::Streamlabs => "socket.token donations.read",
+            Provider::Streamlabs => "socket.token",
             Provider::StreamElements => "channel:read tips:read activities:read",
         }
     }
@@ -149,6 +149,62 @@ pub fn client_id(provider: Provider, method: AuthMethod, oauth: &DonationOAuth) 
 
 pub fn hosted_missing(provider: Provider) -> String {
     crate::i18n::trf("integrations.auth.hosted_missing", &[("service", provider.name())])
+}
+
+/// Providers whose Streamerz app the Streamerz API said isn't available, at the last check this run
+/// (one bit each). Read by the cards; a new sign-in checks again.
+static NOT_READY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn ready_bit(provider: Provider) -> u8 {
+    match provider {
+        Provider::Streamlabs => 1,
+        Provider::StreamElements => 2,
+    }
+}
+
+fn remember_ready(provider: Provider, ready: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ready {
+        NOT_READY.fetch_and(!ready_bit(provider), Relaxed);
+    } else {
+        NOT_READY.fetch_or(ready_bit(provider), Relaxed);
+    }
+}
+
+/// Whether the last check found the Streamerz app for `provider` unavailable.
+pub fn hosted_pending(provider: Provider) -> bool {
+    NOT_READY.load(std::sync::atomic::Ordering::Relaxed) & ready_bit(provider) != 0
+}
+
+pub fn hosted_pending_text(provider: Provider) -> String {
+    crate::i18n::trf("integrations.auth.hosted_pending", &[("service", provider.name())])
+}
+
+/// Whether a `/api/v1/capabilities` reply says the helper for `provider` can sign in now. An older
+/// API without the route (404) has no helper either.
+fn capabilities_allow(provider: Provider, status: u16, body: &[u8]) -> bool {
+    (200..300).contains(&status)
+        && serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v["helpers"][provider.slug()].as_bool())
+            == Some(true)
+}
+
+/// Before the browser opens: ask the Streamerz API once whether its app for `provider` can sign in,
+/// so a login that can only fail (the provider still reviewing the app) is never started.
+pub async fn hosted_ready(provider: Provider) -> Result<(), String> {
+    let origin = crate::cloud::origin().ok_or_else(|| hosted_missing(provider))?;
+    let headers = [("Accept".to_string(), "application/json".to_string())];
+    let reply = crate::http::request("GET", &format!("{origin}/api/v1/capabilities"), &headers, b"")
+        .await
+        .map_err(|_| crate::i18n::trf("integrations.auth.hosted_offline", &[("service", provider.name())]))?;
+    let ready = capabilities_allow(provider, reply.status, &reply.body);
+    remember_ready(provider, ready);
+    if ready {
+        Ok(())
+    } else {
+        Err(hosted_pending_text(provider))
+    }
 }
 
 /// Exchanging the browser's code for tokens. The user's own app never reaches the Streamerz service,
@@ -278,12 +334,23 @@ pub async fn login(
     open: impl FnOnce(&str),
 ) -> Result<DonationAccount, String> {
     let id = client_id(provider, method, oauth)?;
-    let listener = crate::oauth::Login::bind(provider.port(), "/callback").await?;
+    if method == AuthMethod::Hosted {
+        hosted_ready(provider).await?;
+    }
+    let mut listener = crate::oauth::Login::bind(provider.port(), "/callback").await?;
+    listener.service = provider.name();
     open(&authorize_url(provider, &id, &listener.redirect, &listener.state));
     let redirect = listener.redirect.clone();
     let code = listener.code().await?;
     let request = exchange_request(provider, method, oauth, &code, &redirect)?;
-    let token = send(request).await.map_err(|error| token_error(provider, &error))?;
+    let token = send(request).await.map_err(|error| {
+        // The helper was turned off between the check and the exchange.
+        if method == AuthMethod::Hosted && error.starts_with("token request failed (HTTP 404)") {
+            remember_ready(provider, false);
+            return hosted_pending_text(provider);
+        }
+        token_error(provider, &error)
+    })?;
     let (id, name) = identity(provider, &token.access).await;
     Ok(DonationAccount {
         id,
@@ -464,6 +531,24 @@ async fn socket_token(access: &str) -> Result<String, Fail> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_streamerz_app_still_in_review_stops_before_the_browser() {
+        let on = br#"{"version":1,"helpers":{"streamlabs":true,"streamelements":false}}"#;
+        assert!(capabilities_allow(Provider::Streamlabs, 200, on));
+        assert!(!capabilities_allow(Provider::StreamElements, 200, on));
+        assert!(!capabilities_allow(
+            Provider::Streamlabs,
+            404,
+            br#"{"error":"not_found"}"#
+        ));
+        assert!(!capabilities_allow(Provider::Streamlabs, 200, b"<html>"));
+        remember_ready(Provider::StreamElements, false);
+        assert!(hosted_pending(Provider::StreamElements) && !hosted_pending(Provider::Streamlabs));
+        remember_ready(Provider::StreamElements, true);
+        assert!(!hosted_pending(Provider::StreamElements));
+        assert!(hosted_pending_text(Provider::Streamlabs).contains("Streamlabs"));
+    }
+
     fn app() -> DonationOAuth {
         DonationOAuth {
             client_id: "my-id".into(),
@@ -491,7 +576,7 @@ mod tests {
         assert!(url.contains("state=st"));
         let url = authorize_url(Provider::Streamlabs, "id", "http://127.0.0.1:45565/callback", "st");
         assert!(url.starts_with("https://streamlabs.com/api/v2.0/authorize?"));
-        assert!(url.contains("scope=socket.token%20donations.read"), "{url}");
+        assert!(url.contains("scope=socket.token&"), "{url}");
     }
 
     #[test]

@@ -221,6 +221,20 @@ impl DonationsConfig {
                 AuthMethod::Hosted
             })
     }
+    /// Open first-time setup on the local option while public sign-in is unavailable.
+    /// This is a form default only. Never switch a saved account or start a connection.
+    pub fn setup_method(&self, provider: auth::Provider) -> AuthMethod {
+        let method = self.method(provider);
+        if method == AuthMethod::Hosted
+            && self.oauth(provider).account.is_none()
+            && (self.oauth(provider).method.is_none() || provider.hosted().is_none() || auth::hosted_pending(provider))
+        {
+            AuthMethod::Token
+        } else {
+            method
+        }
+    }
+
     /// Whether the saved method has what it needs to connect (a token, or a signed-in account).
     pub fn has_credentials(&self, provider: auth::Provider) -> bool {
         match self.method(provider) {
@@ -1219,6 +1233,7 @@ enum SocketEnd {
 async fn socket_io(
     url: &str,
     hello: Option<String>,
+    handshake_timeout: Duration,
     mut on: impl FnMut(&str, &Value) -> Option<SocketEnd>,
 ) -> SocketEnd {
     let mut ws = match tokio::time::timeout(Duration::from_secs(15), crate::http::ws_connect(url)).await {
@@ -1231,8 +1246,15 @@ async fn socket_io(
     ping.reset();
     let mut ping_timeout = Duration::from_secs(60);
     let mut last_rx = Instant::now();
+    // A socket can keep answering pings without ever finishing authentication.
+    let deadline = tokio::time::Instant::now() + handshake_timeout;
+    let mut authenticated = false;
+    let mut joined = false;
     loop {
         let m = tokio::select! {
+            _ = tokio::time::sleep_until(deadline), if !authenticated => {
+                return SocketEnd::Connect("sign-in timed out".into());
+            }
             _ = ping.tick() => {
                 if last_rx.elapsed() > ping_timeout {
                     return SocketEnd::Closed("ping timeout".into());
@@ -1266,7 +1288,9 @@ async fn socket_io(
             let every = Duration::from_millis(v["pingInterval"].as_u64().unwrap_or(25000).max(1000));
             ping_timeout = Duration::from_millis(v["pingTimeout"].as_u64().unwrap_or(60000).max(5000)) + every;
             ping = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        } else if t.as_str() == "40" {
+        } else if !joined && (t.as_str() == "40" || t.starts_with("40{")) {
+            joined = true;
+            authenticated = hello.is_none();
             if let Some(h) = &hello {
                 if ws.send(Message::Text(h.clone().into())).await.is_err() {
                     return SocketEnd::Closed("connection lost".into());
@@ -1282,7 +1306,13 @@ async fn socket_io(
             ));
         } else if let Some(ev) = t.strip_prefix("42") {
             let v: Value = serde_json::from_str(ev).unwrap_or_default();
-            if let Some(end) = on(v[0].as_str().unwrap_or(""), &v[1]) {
+            let event = v[0].as_str().unwrap_or("");
+            if event == "authenticated" && hello.is_some() && joined && !authenticated {
+                authenticated = true;
+            } else if event == "authenticated" || (!authenticated && event != "unauthorized") {
+                continue;
+            }
+            if let Some(end) = on(event, &v[1]) {
                 return end;
             }
         } else if t.as_str() == "41" || t.as_str() == "1" {
@@ -1302,7 +1332,7 @@ pub(crate) enum Source {
     OAuth(auth::Provider),
 }
 
-/// Keep reconnecting a socket.io service, a minute apart; the Connected and Disconnected triggers
+/// Reconnect with bounded backoff after temporary failures; the Connected and Disconnected triggers
 /// follow the connection. A refused token stops retrying until the token changes or Retry is pressed.
 #[cfg(test)]
 async fn keep(
@@ -1333,15 +1363,20 @@ async fn keep_source(
     };
     let mut seen = SeenIds::new(512);
     let (mut force, mut renewed) = (false, false);
+    let mut retries = 0;
     loop {
         let (url, hello, secret) = match &source {
             Source::Fixed { url, secret, hello } => (url.clone(), hello.clone(), secret.clone()),
-            Source::OAuth(provider) => match auth::prepare(&e, *provider, std::mem::take(&mut force)).await {
-                Ok(ready) => (ready.url, ready.hello, ready.secret),
+            Source::OAuth(provider) => match auth::prepare(&e, *provider, force).await {
+                Ok(ready) => {
+                    force = false;
+                    (ready.url, ready.hello, ready.secret)
+                }
                 Err(auth::Fail::Retry(why)) => {
-                    crate::warn(format!("{why}; trying again in a minute"));
+                    let delay = crate::http::reconnect_delay(&mut retries, 60);
+                    crate::warn(format!("{why}. Retrying in {} seconds", delay.as_secs()));
                     crate::core::status::record_failure(status_key, crate::core::status::Failure::Connect);
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 Err(auth::Fail::Stop(why)) => {
@@ -1352,7 +1387,7 @@ async fn keep_source(
                 }
             },
         };
-        let end = socket_io(&url, hello.clone(), |name, d| {
+        let end = socket_io(&url, hello, Duration::from_secs(15), |name, d| {
             match (who, name) {
                 // Streamlabs checks the token before it lets the socket connect; StreamElements after.
                 ("Streamlabs", "connect") | ("StreamElements", "authenticated") => {
@@ -1372,7 +1407,11 @@ async fn keep_source(
                         .or_else(|| d["data"]["_id"].as_str())
                         .unwrap_or("");
                     if seen.check_new(id) {
-                        handle(&e, d["type"].as_str().unwrap_or(""), &d["data"]);
+                        if d["type"] == "follower" {
+                            crate::kick::follows::streamelements(&e, d, false);
+                        } else {
+                            handle(&e, d["type"].as_str().unwrap_or(""), &d["data"]);
+                        }
                     }
                 }
                 // The dashboard's Emulate buttons.
@@ -1383,12 +1422,18 @@ async fn keep_source(
                     match d["listener"].as_str() {
                         Some("tip-latest") => handle(&e, "tip", &data),
                         Some("merch-latest") => handle(&e, "merch", &data),
+                        Some("follower-latest") => {
+                            let follow = json!({"type": "follower", "data": {"displayName": ev["name"]}});
+                            crate::kick::follows::streamelements(&e, &follow, true);
+                        }
                         _ => {}
                     }
                 }
                 ("Streamlabs", "event") => {
                     let kind = d["type"].as_str().unwrap_or("");
-                    if matches!(kind, "donation" | "merch" | "streamlabscharitydonation") {
+                    if kind == "follow" {
+                        crate::kick::follows::streamlabs(&e, d);
+                    } else if matches!(kind, "donation" | "merch" | "streamlabscharitydonation") {
                         let outer_id = d["event_id"].as_str().unwrap_or("");
                         for (idx, m) in d["message"].as_array().into_iter().flatten().enumerate() {
                             let is_test = m["isTest"].as_bool().unwrap_or(false);
@@ -1422,6 +1467,7 @@ async fn keep_source(
         .await;
         let was_up = up.replace(false);
         if was_up {
+            retries = 0;
             renewed = false;
         }
         // A signed-in account refused: renew its sign-in once before giving up.
@@ -1443,19 +1489,17 @@ async fn keep_source(
             SocketEnd::Closed(why) => (crate::core::status::Failure::Closed, why, false),
         };
         let safe_why = redact_secrets(&why, secret.as_deref());
-        if stop {
-            crate::warn(format!("{who}: {safe_why}"));
-        } else {
-            crate::warn(format!("{who}: {safe_why}; trying again in a minute"));
-        }
         crate::core::status::record_failure(status_key, failure);
         if was_up {
             handle(&e, "disconnected", &Value::Null);
         }
         if stop {
+            crate::warn(format!("{who}: {safe_why}"));
             return;
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        let delay = crate::http::reconnect_delay(&mut retries, 60);
+        crate::warn(format!("{who}: {safe_why}. Retrying in {} seconds", delay.as_secs()));
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -1980,6 +2024,102 @@ mod tests {
             while ws.next().await.is_some() {}
         });
         (url, rx)
+    }
+
+    #[tokio::test]
+    async fn missing_authentication_times_out_even_with_socket_traffic() {
+        let (url, hello) = fake_socket_io(true, vec!["3".into(), r#"42["event",{}]"#.into()]).await;
+        let end = socket_io(&url, Some("hello".into()), Duration::from_millis(300), |name, _| {
+            assert_eq!(name, "connect");
+            None
+        })
+        .await;
+        assert!(matches!(end, SocketEnd::Connect(reason) if reason == "sign-in timed out"));
+        assert_eq!(hello.await.unwrap(), "hello");
+    }
+
+    #[test]
+    fn a_dropped_socket_rejoins_without_a_manual_retry() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({}));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let up = Rc::new(Cell::new(false));
+            let server = async {
+                let (first, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(first).await.unwrap();
+                socket.send(Message::Text("40".into())).await.unwrap();
+                socket.close(None).await.unwrap();
+                let (second, _) = listener.accept().await.unwrap();
+                assert!(!up.get());
+                let mut socket = tokio_tungstenite::accept_async(second).await.unwrap();
+                socket.send(Message::Text(r#"40{"sid":"new"}"#.into())).await.unwrap();
+                while !up.get() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(crate::core::status::failure("streamlabs").is_none());
+            };
+            tokio::select! {
+                _ = keep(engine, "Streamlabs", url, None, None, up.clone(), |_,_,_| {}) => panic!("stopped retrying"),
+                result = tokio::time::timeout(Duration::from_secs(10), server) => result.unwrap(),
+            }
+        });
+    }
+
+    #[test]
+    fn streamlabs_socket_routes_only_identified_kick_follows() {
+        use crate::engine::tests::{action, engine, run};
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let mut a = action("follow", "Follow", json!([]));
+            a["triggers"] = json!([{"type":crate::kick::T_KICK_FOLLOW}]);
+            let e = engine(json!({"actions":[a]}));
+            e.change(|c| {
+                c.kick.channel = "channel".into();
+                c.kick.channel_user_id = Some(42);
+                c.kick.follows = crate::kick::follows::FollowSource::Streamlabs;
+            });
+            e.kick_start().set_connected(true);
+            let packet = |platform: &str, id: &str| {
+                format!(
+                    "42{}",
+                    json!(["event",{
+                        "type":"follow","for":platform,"event_id":id,"message":[{"id":"101","name":"Fan"}]
+                    }])
+                )
+            };
+            let (url, _) = fake_socket_io(
+                false,
+                vec![
+                    packet("twitch_account", "other"),
+                    packet("kick_account", "one"),
+                    packet("kick_account", "one"),
+                ],
+            )
+            .await;
+            let _socket = crate::emote_events::Abort(tokio::task::spawn_local(keep(
+                e.clone(),
+                "Streamlabs",
+                url,
+                None,
+                None,
+                Rc::new(Cell::new(false)),
+                handle_streamlabs,
+            )));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while e.history().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            crate::engine::tests::settle().await;
+            let history = e.history();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].args["userId"], 101);
+            assert_eq!(history[0].args["messageId"], "one:0");
+        });
     }
 
     #[test]

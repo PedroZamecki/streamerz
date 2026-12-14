@@ -14,7 +14,7 @@ family and Lucide.
 | Editable entity lists, singleton settings, selection, filtering and actions | `controls/list.rs` |
 | Virtualized tables, cell rendering and matching context menus | `controls/rows.rs` |
 | Schema forms and masked secrets | `controls/form.rs` |
-| Input, confirmation and choice prompts | `controls/prompt.rs` |
+| Input, confirmation, choice and report prompts | `controls/prompt.rs` |
 | Validation messages | `controls/notice.rs` |
 | Connection and file health | `controls/health.rs` |
 | Zinc colors, the desktop's look (accent, palette, contrast) and component tokens | `theme.rs` |
@@ -325,6 +325,16 @@ Group fields by task, label them clearly and put common fields before advanced o
 examples or hints, not as the only label. Keep the user's entries when validation fails and explain what
 needs to be fixed. Cancel or closing a dialog must leave the original values unchanged.
 
+For a check or a preview, use a report prompt. Start with a short summary, then group the results by
+task. Each row has a Health state or a Lucide icon, a label and optional detail. Use checkboxes for steps
+only the user can verify. Explain any blocked action in the report and keep it disabled in the footer.
+
+For a selection prompt, show each item with its detail and keep the main action in the footer.
+A checklist requires at least one enabled item. Explain unavailable items above the list. For online
+backups, show plan usage and retention, with Download and Delete on each copy and in its context menu.
+Confirm deletion with the date and size of the copy. A secret prompt starts empty, stays masked and
+accepts its value only through the private renderer ticket. Public prompt reads omit the ticket and value.
+
 For a form with many optional fields, use tabs to separate the main task, rules and replies. Keep the
 buttons visible and let each tab scroll when needed. When a value accepts expressions, offer common
 values in an editable choice so selecting a value is easy and expressions remain available. Preserve an
@@ -339,11 +349,12 @@ the shared select. Put the platform logo to the left of the name in both the sel
 
 A value is set with the control made for it, never typed in a code: a colour is picked (the field's widget
 `color`: a swatch that opens a palette and sliders for hue, saturation, lightness and opacity, with the
-`#rrggbb` beside it), a number with two ends is dragged (`slider`, with `min`, `max` and `step`, its value
+`#rrggbb` beside it; a swatch under the pointer is only a preview, shown beside the saved colour, and
+only a click picks it, so closing the palette keeps the saved one), a number with two ends is dragged (`slider`, with `min`, `max` and `step`, its value
 beside it). A long form is split by headings: a field's `section` draws a quiet heading with a rule above
 it, for the fields from there on. What a field is for (`tip`) shows when the pointer rests on its label.
 A font is picked from the ones installed (`font`: a list that narrows as its name is typed, starting with
-the system's). A field that only matters with another one's value is shown only then (`showIf`: the other
+the system's, each name drawn in its own font, the chosen one too). A field that only matters with another one's value is shown only then (`showIf`: the other
 field's place and the value that calls for it), so a form shows what applies and nothing else.
 A few on or off choices about one thing are a line of check boxes (`checks`, each with its logo: the
 platforms), and their value is the list of the ticked ones. A file is picked from a list of the ones
@@ -416,6 +427,10 @@ saying which accounts are ready; New poll and New prediction open their forms in
 locked predictions available for resolution and distinguishes an unknown result from confirmed success
 or failure. Stream names live platforms and shows their cards first. Use a shared empty block before setup.
 Group disconnected platforms under one Accounts action and keep Open YouTube Studio available.
+Read-only stream cards show Accounts and any usable external actions, including YouTube Studio.
+Omit controls reserved for the owner. Keep the explanation even when the card shows Live.
+Show stream titles as one paragraph. Label any suggested emoji from matching titles. The original
+title stays unchanged in forms and requests.
 Cards show the platform, Health state, title, category and tags, details, then wrapping actions aligned
 at the bottom. Explain unavailable actions once in the card and on hover. A known live state stays visible
 even for read-only accounts. Offer Edit stream and Run ad at the top when available, with targets picked with logo check boxes
@@ -483,7 +498,7 @@ with `go` and `"act": true` tells the core, then leaves the page (`go: "back"` r
 
 Accounts shows Twitch, YouTube, Kick, TikTok and Streamerz in the shared tabs. Keep each name and Health visible. Drop the leading logos together before wrapping tabs. Show one unlock notice above the tabs when saved logins are locked. Keep connection state, Connect or Disconnect, the labelled Autostart switch and Settings together. Put login actions on the identity they affect. Show the watched channel and the user's role together. Reading chat can work while signed out. TikTok pairs Channel to read with Browser account. Streamerz holds sign-in, backups and packs.
 
-Integrations groups Music, Donations & alerts and Webhooks. All shows the groups in that order. Search narrows the current tab and keeps matching cards whole. Each service shows its purpose, current state and next action. Show the chosen sign-in method. Keep local app and token options visible in Settings. Show inbound URLs in Rows with one shared HTTP server state. Copy the complete URL for the chosen service. Ready means the local server is listening. Remote delivery needs a reachable address.
+Integrations groups Music, Donations & alerts and Webhooks. All shows the groups in that order. Search narrows the current tab and keeps matching cards whole. Each service shows its purpose, current state and next action. Show the chosen sign-in method. Open first-time Streamlabs and StreamElements setup on the local token option while public sign-in is unavailable. Keep local app and token options visible in Settings. Show inbound URLs in Rows with one shared HTTP server state. Copy the complete URL for the chosen service. Ready means the local server is listening. Remote delivery needs a reachable address.
 
 Wrap controls under their subject before clipping text. Keep switch and label together. Use the same buttons for context menus. Reads and filters never start a connection. Check both pages with long translated labels, missing credentials and active connections.
 

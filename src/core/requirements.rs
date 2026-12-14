@@ -70,6 +70,7 @@ pub struct Readiness {
     twitch_type: Option<String>,
     /// Granted Twitch broadcaster scopes when a usable login is saved (`None` if no valid login).
     twitch_scopes: Option<Vec<String>>,
+    kick_follow: Option<Warning>,
     obs: Vec<Link>,
     slobs: Vec<Link>,
     others: Vec<(Service, Simple)>,
@@ -281,6 +282,26 @@ impl Readiness {
         ] {
             ready.others.push((service, Simple { set_up, up, login: up }));
         }
+        if engine.kick_connected() && engine.uses_trigger(crate::kick::T_KICK_FOLLOW) {
+            let (_, health, key) = crate::kick::follows::status(engine);
+            let disabled = key == "accounts.kick_follows.state_off";
+            if disabled || matches!(health, "unset" | "attention") {
+                let fix = if matches!(
+                    key,
+                    "accounts.kick_follows.state_sl_missing" | "accounts.kick_follows.state_se_missing"
+                ) {
+                    page_fix("nav.page.integrations", "Integrations")
+                } else {
+                    page_fix("nav.page.accounts", "Accounts")
+                };
+                let text = if disabled {
+                    "accounts.kick_follows.disabled"
+                } else {
+                    key
+                };
+                ready.kick_follow = Some(warning("blocker", Service::Kick, "follow_source", tr(text).into(), fix));
+            }
+        }
         ready
     }
 
@@ -420,7 +441,12 @@ impl Readiness {
         if self.check_platform(Service::Twitch, Level::Login).is_some() {
             return None;
         }
-        if self.twitch_type.as_deref() != Some("") {
+        let refused = match self.twitch_type.as_deref() {
+            Some("") => true,
+            Some("affiliate") => feature.partner_only(),
+            _ => false,
+        };
+        if !refused {
             return None;
         }
         let what = match feature {
@@ -430,12 +456,19 @@ impl Readiness {
             Feature::Bits => tr("requirements.what.bits"),
             Feature::Predictions => tr("requirements.what.predictions"),
             Feature::Charity => tr("requirements.what.charity"),
+            Feature::Polls => tr("requirements.what.polls"),
+            Feature::StreamDelay => tr("requirements.what.stream_delay"),
+        };
+        let message = if feature.partner_only() {
+            "requirements.twitch_partner"
+        } else {
+            "requirements.twitch_plan"
         };
         Some(Warning {
             severity: "blocker",
             code: format!("twitch_plan_{}", feature.id()),
             service: "twitch",
-            message: trf("requirements.twitch_plan", &[("what", what)]),
+            message: trf(message, &[("what", what)]),
             fix: PreflightFix::default(),
         })
     }
@@ -488,6 +521,18 @@ impl Readiness {
     /// it names, if any).
     pub fn for_code(&self, kind: Kind, code: u32, connection: &str) -> Vec<Warning> {
         let mut out: Vec<Warning> = Vec::new();
+        if kind == Kind::Trigger && matches!(code, 35026 | 35027) {
+            return vec![warning(
+                "blocker",
+                Service::Kick,
+                "ad_events",
+                tr("limits.ads").into(),
+                page_fix("nav.page.actions", "Actions"),
+            )];
+        }
+        if kind == Kind::Trigger && code == crate::kick::T_KICK_FOLLOW {
+            out.extend(self.kick_follow.clone());
+        }
         for need in rules::of(kind, code) {
             if let Some(found) = self.check(&need, kind == Kind::Trigger, connection) {
                 if !out.iter().any(|seen| seen.code == found.code) {
@@ -820,6 +865,22 @@ mod tests {
         assert_eq!(
             codes(&ready.for_code(Kind::SubAction, 200, "")),
             ["twitch_plan_rewards"]
+        );
+    }
+
+    #[test]
+    fn a_stream_delay_needs_a_partner_and_polls_an_affiliate() {
+        let affiliate = ready(working(), Some("affiliate"));
+        let found = affiliate.for_code(Kind::SubAction, 99521, "");
+        assert_eq!(codes(&found), ["twitch_plan_stream_delay"]);
+        assert!(found[0].message.contains("only a Partner"));
+        assert!(affiliate.for_code(Kind::SubAction, 561, "").is_empty());
+        assert!(ready(working(), Some("partner"))
+            .for_code(Kind::SubAction, 99521, "")
+            .is_empty());
+        assert_eq!(
+            codes(&ready(working(), Some("")).for_code(Kind::SubAction, 561, "")),
+            ["twitch_plan_polls"]
         );
     }
 

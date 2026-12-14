@@ -100,9 +100,13 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("connectors", "Each connector behind a port (OBS connections and whether they are connected, Spotify enabled and signed in), without secrets.", "{}", &[]),
     ("obs_outputs", "Discover stream outputs on connected OBS: main stream, Aitum Stream Suite, Multistream, Vertical and Multi-RTMP websocket fork. Returns opaque IDs, known state, platform hints and API limitations. Does not connect OBS or read plugin files. Omit connectionId only with exactly one connected OBS.", r#"{"connectionId":{"type":"string"}}"#, &[]),
     ("obs_outputs_control", "Start or stop selected stream output IDs returned by obs_outputs, on the same connection. Returns each result separately. requested means queued, not live: call obs_outputs to inspect actual state. Never starts unselected main output. Main-stream shared encoders must be live before dependent outputs start.", r#"{"connectionId":{"type":"string"},"op":{"type":"string","enum":["start","stop"]},"outputs":{"type":"array","items":{"type":"string"},"minItems":1}}"#, &["op", "outputs"]),
+    ("obs_inventory", "Read-only, works without Streamerz running: what this computer's OBS Studio setup is made of. Which install (native, flatpak, snap, portable, windows, macos) and version, the current collection and profile, every scene collection with each file its sources, filters and transitions use (label, JSON pointer, path, whether it exists, size; local pages and slide show folders included), fonts by name, kinds that need a plugin (with the plugin's name from OBS's plugin manager), the modules the newest OBS log loaded, profiles, and where secrets are (stream keys, OBS's platform logins, the WebSocket password) without their values. missingFiles lists what OBS would ask for.", "{}", &[]),
+    ("setup_backup", "Back up and restore OBS and Streamerz. sizes estimates bytes per category. list shows local copies. make creates a local backup of the selected kinds (default all). plan previews a local backup. restore needs OBS closed for OBS files, streamerz true also restores selected Streamerz data and restarts. start_obs launches OBS. delete removes a local copy. online_list gives quota and online copies. upload makes a local copy and uploads encrypted parts (default all eligible kinds). download saves an online copy locally for preview. online_delete removes an online copy. Use backup for an id. Ask before uploading, deleting or restoring. Unlock in the Streamerz window only, never ask for a passphrase here.", r#"{"op":{"type":"string","enum":["sizes","list","make","delete","plan","restore","start_obs","online_list","upload","download","online_delete"]},"kinds":{"type":"array","items":{"type":"string","enum":["scenes","profiles","media","settings","actions","community","overlays","sounds"]},"minItems":1,"uniqueItems":true},"backup":{"type":"string"},"label":{"type":"string"},"streamerz":{"type":"boolean"}}"#, &["op"]),
     ("obs_preflight", "Run OBS pre-flight readiness checks across all discovered streaming outputs (main stream, Aitum Multistream/Vertical/Stream Suite, Multi-RTMP), set an output's platform override, or generate/save the OBS companion Python script.", r#"{"op":{"type":"string","enum":["check","set_output","companion_script"]},"outputId":{"type":"string"},"platform":{"type":"string","enum":["auto","twitch","kick","youtube","tiktok","ignore"]},"notify":{"type":"boolean"},"save":{"type":"boolean"},"path":{"type":"string","description":"Destination when saving the companion script"},"mainService":{"type":"string"},"mainServer":{"type":"string"}}"#, &[]),
     ("platform_api", "A raw platform API call through Streamerz's own login: Twitch Helix (path like channels, query values may use {broadcaster_id}), Kick's official API (path under /public/v1) or the YouTube Data API (path under /youtube/v3). Shows what a platform really answers, to check a page or a sub-action against it. Writes act on the real channel. Needs STREAMERZ_DEV=1.", r#"{"platform": {"type": "string", "enum": ["twitch", "kick", "youtube"]}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "PUT", "DELETE"], "description": "Default GET"}, "path": {"type": "string"}, "query": {"type": "object", "description": "Query values as strings"}, "body": {"type": "object"}}"#, &["platform", "path"]),
-    ("obs_request", "A raw obs-websocket request through the OBS port, e.g. GetSceneList. Acts on the real OBS. Needs STREAMERZ_DEV=1.", r#"{"requestType": {"type": "string"}, "requestData": {"type": "object"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &["requestType"]),
+    ("obs_layout", "What a scene in the connected OBS looks like, read without any picture: canvas and output size, fps, scene names, program and preview scene, and every item of the scene (default: the program scene) bottom first, with its place (frame, corners after rotation, content box), size, rotation, crop, bounds, visibility, lock, blend mode and filters (name, kind, on). Each source has a category: camera, game, screen, window, media, image, text, browser, overlay (a Streamerz overlay, named), color, scene, group, audio or other; private ones (camera, captures, media, image, other and any unknown kind) are never read further. Other sites' browser sources show only their host. Groups and scenes in scenes list their items. filters false skips the filters.", r#"{"scene": {"type": "string"}, "filters": {"type": "boolean"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &[]),
+    ("obs_stage_shot", "A picture of a scene in the connected OBS drawn from obs_layout alone, at the canvas size, in the headless Chromium overlay_shot uses: no picture is ever asked of OBS. Cameras are a grey card with a silhouette, game, screen and window captures (and unknown kinds) a labelled test pattern (pattern busy, dark or bright), media and images a hatched box, other sites' browser sources a box with their host, colour sources their colour, and Streamerz overlays the real pages in place. outline draws every item's box and name; test sends that many rounds of made-up data to the overlays first; waitMs (default 2000) lets them draw. Returns the PNG's path, the picture itself as an image (scaled down to 1280 on its longest side; inline false leaves it out), what the page said, the overlays drawn and what is only approximated (filters, blend modes).", r#"{"scene": {"type": "string"}, "pattern": {"type": "string", "enum": ["busy", "dark", "bright"]}, "outline": {"type": "boolean"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "waitMs": {"type": "integer"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "inline": {"type": "boolean", "description": "Give the picture in the answer too (default true)"}, "connectionId": {"type": "string"}}"#, &[]),
+    ("obs_request", "A raw obs-websocket request through the OBS port, e.g. GetSceneList. Acts on the real OBS. Pictures of what OBS shows (GetSourceScreenshot, SaveSourceScreenshot) are refused: use obs_stage_shot. Needs STREAMERZ_DEV=1.", r#"{"requestType": {"type": "string"}, "requestData": {"type": "object"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &["requestType"]),
     ("spotify_current", "Read the current Spotify track, or null when unavailable. API playback needs Spotify enabled and signed in.", r#"{}"#, &[]),
     ("spotify_local", "Read Spotify's local Windows media session without an API login. Local information cannot control the Spotify API queue.", r#"{}"#, &[]),
     ("overlays", "Every overlay (web pages Streamerz serves for an OBS browser source or dock): its pages with their URLs and sizes, files, permissions, how many of its pages are open now, and whether a group of actions is connected to it (connected, holds). Also the topics that have a value. An overlay needs no group of actions; one is connected when its pages run actions or its actions read its settings. Read guide overlays for the page API (window.streamerz).", "{}", &[]),
@@ -112,7 +116,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("overlay_delete", "Delete one file of an overlay, or with no file the whole overlay (pages, files, settings). Actions connected to it are never deleted: their group stays in Actions (groupKept).", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}}"#, &["overlay"]),
     ("overlay_test", "Send made-up data to an overlay's open pages only (nothing reaches the chat, the actions or other overlays): by default a chat message, an event, a TikTok gift and a song, the next ones at each round. Or exactly your own: events [[\"Twitch.Follow\", {...}], [\"Chat.Line\", {...}]] and topics {name: value}. Fails when none of its pages is open (open one in OBS or a browser, or use overlay_shot with test).", r#"{"overlay": {"type": "string"}, "rounds": {"type": "integer", "minimum": 1, "maximum": 20}, "events": {"type": "array"}, "topics": {"type": "object"}}"#, &["overlay"]),
     ("overlay_inspect", "What an overlay is doing now: its open pages and the topics and events each listens to, the last messages sent to them, what the pages logged (streamerz.log) and the errors of their scripts with the line, the topics that hold a value and its settings' values. The way to debug a page that shows nothing.", r#"{"overlay": {"type": "string"}}"#, &["overlay"]),
-    ("overlay_shot", "A PNG of an overlay page as a browser draws it, with no window: a Chromium browser on this computer opens the page headless. test sends that many rounds of made-up chat, events, gift and song first; waitMs is how long the page is left to draw (default 1500); background is #rrggbb or transparent (default dark grey). Returns the PNG's path, what the page's console said and its script errors. Needs the HTTP server on.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "waitMs": {"type": "integer"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "background": {"type": "string"}}"#, &["overlay"]),
+    ("overlay_shot", "A PNG of an overlay page as a browser draws it, with no window: a Chromium browser on this computer opens the page headless. test sends that many rounds of made-up chat, events, gift and song first; waitMs is how long the page is left to draw (default 1500); background is #rrggbb or transparent (default dark grey). Returns the PNG's path, what the page's console said and its script errors, and the picture itself as an image (scaled down to 1280 on its longest side; inline false leaves it out). Needs the HTTP server on.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "waitMs": {"type": "integer"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "background": {"type": "string"}, "inline": {"type": "boolean", "description": "Give the picture in the answer too (default true)"}}"#, &["overlay"]),
     ("overlay_add_to_obs", "Add an overlay page to OBS as a browser source of the page's size in the scene on air (a source of that name is pointed at the page again, never doubled). A dock page gives the steps instead, since OBS has no request for docks. Acts on the real OBS.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}}"#, &["overlay"]),
     ("overlay_connect", "Connect an overlay to a group of actions, or disconnect it. Connected, its pages can run the group's actions (permission actions.run) and those actions read its settings as %group.name%. With no group it gets a new empty group of its own name; with one, that group's actions, commands, timers and settings move under the overlay's name. disconnect true takes the group out of Actions (its actions stay, ungrouped) and keeps the overlay.", r#"{"overlay": {"type": "string"}, "group": {"type": "string"}, "disconnect": {"type": "boolean"}}"#, &["overlay"]),
     ("overlay_examples", "The overlays that come with Streamerz (clock, now playing, chat, alerts, TikTok gifts, poll, prize wheel...), each readable as a starting point: slug, name, what it shows and whether it is here. With add, installs or updates that one; then overlay_read gives its files.", r#"{"add": {"type": "string", "description": "The slug of the example to add"}}"#, &[]),
@@ -122,6 +126,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("overlay_draft", "The overlay editor's unsaved settings (a draft): only pages opened as a preview (their address with ?preview=1, given back as preview) show them, OBS keeps the saved ones. action get reads the draft and the settings a preview shows; set changes some (values: {name: value}, each checked against its setting); save keeps them and sends them to every page; revert drops the draft, or one setting of it.", r#"{"overlay": {"type": "string"}, "action": {"type": "string", "enum": ["get", "set", "save", "revert"]}, "values": {"type": "object"}, "setting": {"type": "string"}}"#, &["overlay"]),
     ("overlay_publish", "Set an overlay topic: the pages listening show it at once. The value is any JSON. The Overlay sub-action (type 99880, fields topic and value) does the same from an action.", r#"{"topic": {"type": "string"}, "value": {}}"#, &["topic"]),
     ("tiktok_bridge", "Sending to TikTok LIVE chat through the user's browser (the Streamerz for TikTok extension): status (installation evidence per browser/profile, socket connection, pairing refusal, TikTok login, versions and protocol compatibility, and under feeds the ways a live is being read: native, extension, browser; never returns the pairing token), install (sets it up and writes the extension), retry (reloads identity and signing state through the connected extension), login (asks the paired browser to log in to TikTok) or remove. Messages then go out with the chat tools and the TikTok Send Message sub-action (43001).", r#"{"action": {"type": "string", "enum": ["status", "install", "retry", "login", "remove"]}}"#, &[]),
+    ("kick_follows", "Where Kick's individual follows (the Kick Follow trigger) come from. op status (default) gives the choice (auto, session, relay, streamlabs, streamelements, off), its fallback (null or a source; it listens too, and its follows wait 10 seconds for the main source and run only when the main one missed them), the way that runs now (session, relay, streamlabs, streamelements, own app or none), its health and state text, whether the kick.com session is signed in or ended, whether the Streamerz account has the relay, and recent: the last 20 follows, each with its eventKey (kick-follow-<broadcaster user id>-<follower user id>-<unix time>; every source that saw that follow shares it and the action ran once), user, userId, time, isTest and sources (each source with its own deliveryId). op set with source changes the choice; op set_fallback with source (session, relay, streamlabs, streamelements or none) changes the fallback. op sign_in opens a browser window for the user to sign in to kick.com (unofficial session; the user signs in, never you), sign_out forgets that session. Nothing opens unless an action uses Kick Follow and Kick is connected.", r#"{"op": {"type": "string", "enum": ["status", "set", "set_fallback", "sign_in", "sign_out"]}, "source": {"type": "string", "enum": ["auto", "session", "relay", "streamlabs", "streamelements", "off", "none"]}}"#, &[]),
     ("sounds", "The sounds Streamerz plays itself (Play Sound and the rest of Core > Sounds): with no op, what plays now (name, file, device, positionMs, durationMs, volume 0-100, paused), the outputs and the master volume. op pause, resume or volume (0-100, over fadeMs) acts on the sounds of name, every sound when name is empty; master sets the volume of every sound; info reads a file's durationMs, rate and channels without playing it. Plays on this computer's real speakers.", r#"{"op": {"type": "string", "enum": ["list", "pause", "resume", "volume", "master", "info"]}, "name": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}, "fadeMs": {"type": "integer", "minimum": 0}, "file": {"type": "string"}}"#, &[]),
     ("sound_play", "Play a sound file (MP3, WAV, OGG, M4A, FLAC) through Streamerz on this computer's real speakers, as Play Sound does but firing no trigger. name lets sound_stop and sounds act on it; device is an output's name (empty: the default); volume 0-100. Several play at once. Returns its soundId and durationMs.", r#"{"file": {"type": "string", "description": "Its path; a relative one is beside streamerz.json"}, "name": {"type": "string"}, "device": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}}"#, &["file"]),
     ("speak", "Speak text aloud with installed system, neural (Piper, Kokoro) or custom (mix, recording, effect) voices, in turn with other speeches on that output: op speak (text, and optionally voice, speed and pitch around 1, volume 0 to 100, device, or overlay to have that overlay's open pages play it), stop (what is said now), clear (what waits), pause (paused true or false), enable (enabled), state, or voices (the installed ones and the default). Speak (sub-action 99320) does it from an action.", r#"{"op": {"type": "string", "enum": ["speak", "stop", "clear", "pause", "enable", "state", "voices"]}, "text": {"type": "string"}, "voice": {"type": "string"}, "speed": {"type": "number"}, "pitch": {"type": "number"}, "volume": {"type": "number"}, "device": {"type": "string"}, "overlay": {"type": "string"}, "paused": {"type": "boolean"}, "enabled": {"type": "boolean"}}"#, &["op"]),
@@ -137,7 +142,7 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("spotify_playback", "Control playback on Spotify's active device.", r#"{"command": {"type": "string", "enum": ["play", "pause", "next", "previous"]}}"#, &["command"]),
     ("list_plugins", "The WebAssembly plugins in the plugins folder: on or off, and for those on their manifest (sub-actions, triggers, settings). Plugin sub-actions are type 99800 with plugin and name; plugin triggers type 99801 with plugin and event. See PLUGINS.md.", "{}", &[]),
     ("plugin_enable", "Turn a plugin on or off.", r#"{"plugin": {"type": "string", "description": "Its id (the .wasm file's name)"}, "on": {"type": "boolean"}}"#, &["plugin"]),
-    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG, `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `press X Y` and `release X Y` for the left mouse button at the coordinates `find` gives, `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer`, `pictures` (decoded pictures held and their bytes) and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
+    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG (also given in the answer as an image when it is under 2 MB; OBS's own picture behind the overlay editor's preview is never in it), `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `press X Y` and `release X Y` for the left mouse button at the coordinates `find` gives, `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer`, `pictures` (decoded pictures held and their bytes) and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
     ("docs", "Streamerz's own reference page for a sub-action or trigger: what it does, its fields, the arguments it reads and sets, what login or role it needs, and examples. Read it before using one.", r#"{"kind": {"type": "string", "enum": ["subaction", "trigger"]}, "code": {"type": "integer"}}"#, &["kind", "code"]),
     ("docs_search", "Search the reference (every trigger and sub-action) by words, e.g. \"obs scene\" or \"first words\": Returns kind, code, title and a summary for each match.", r#"{"query": {"type": "string"}, "limit": {"type": "integer", "description": "Default 20", "minimum": 0}}"#, &["query"]),
     ("guide", "Streamerz's guides: with no name, their list (README, CHAT, docs/CHAT, plugins, commands, integrations, reference/README...); with one, its text.", r#"{"name": {"type": "string"}}"#, &[]),
@@ -288,9 +293,15 @@ fn answer_within(req: &Value) -> Duration {
         ("StreamerzVoice", "sample") => 60,
         // The browser gets 40 s plus the page's wait (at most 60 s).
         ("StreamerzOverlay", "shot") => 45 + req["waitMs"].as_u64().unwrap_or(1500).min(60_000).div_ceil(1000),
+        // The layout first (a request per item), then the browser as for an overlay's picture.
+        ("StreamerzObsStage", _) => 75 + req["waitMs"].as_u64().unwrap_or(2000).min(60_000).div_ceil(1000),
         ("StreamerzOutputs" | "StreamerzTikTokBridge" | "StreamerzTikTokGifts", _) => 50,
         (
-            "StreamerzTemplateInspect" | "StreamerzTemplateImport" | "StreamerzRunSubaction" | "StreamerzObsRequest",
+            "StreamerzTemplateInspect"
+            | "StreamerzTemplateImport"
+            | "StreamerzRunSubaction"
+            | "StreamerzObsRequest"
+            | "StreamerzObsLayout",
             _,
         ) => 35,
         ("StreamerzSearchChannels", _) => 60,
@@ -445,7 +456,7 @@ impl Client {
             }
             "list_actions" => self.ask(json!({"request": "GetActions"})).await,
             "run_action" => {
-                self.ask(json!({"request": "DoAction", "action": {"id": s("action"), "name": s("action")}, "args": a["args"]}))
+                self.ask(json!({"request": "DoAction", "action": {"id": s("action"), "name": s("action")}, "args": a["args"], "assistant": true}))
                     .await
             }
             "list_triggers" => {
@@ -625,6 +636,14 @@ impl Client {
             }
             "connectors" => self.ask(json!({"request": "StreamerzConnectors"})).await,
             "obs_outputs" | "obs_outputs_control" => self.ask(json!({"request": "StreamerzOutputs", "op": if name == "obs_outputs" { "list".to_string() } else { s("op") }, "outputs": a["outputs"], "connectionId": s("connectionId")})).await,
+            "obs_inventory" => Ok(crate::obs_setup::inventory::report(&crate::obs_setup::inventory::read(
+                &crate::agents::Places::here(),
+            ))),
+            "setup_backup" => {
+                let mut req = a.clone();
+                req["request"] = "StreamerzSetupBackup".into();
+                self.ask(req).await
+            }
             "obs_preflight" => {
                 let mut req = a.clone();
                 req["request"] = "StreamerzPreflight".into();
@@ -634,6 +653,17 @@ impl Client {
                 self.ask(req).await
             }
             "platform_api" => self.ask(json!({"request": "StreamerzPlatformApi", "platform": s("platform"), "method": a.get("method").and_then(Value::as_str).unwrap_or("GET"), "path": s("path"), "query": a["query"], "body": a["body"]})).await,
+            "obs_layout" => {
+                let mut request = a.clone();
+                request["request"] = "StreamerzObsLayout".into();
+                self.ask(request).await
+            }
+            "obs_stage_shot" => {
+                let mut request = a.clone();
+                request["request"] = "StreamerzObsStage".into();
+                request["inline"] = (a["inline"] != false).into();
+                self.ask(request).await
+            }
             "obs_request" => self.ask(json!({"request": "StreamerzObsRequest", "requestType": s("requestType"), "requestData": a["requestData"], "connectionId": s("connectionId")})).await,
             "spotify_current" => self.ask(json!({"request": "StreamerzSpotifyCurrent"})).await,
             "spotify_local" => self.ask(json!({"request": "StreamerzSpotifyLocal"})).await,
@@ -658,6 +688,9 @@ impl Client {
                 let mut request = a.clone();
                 request["request"] = "StreamerzOverlay".into();
                 request["op"] = name.trim_start_matches("overlay_").into();
+                if name == "overlay_shot" {
+                    request["inline"] = (a["inline"] != false).into();
+                }
                 self.ask(request).await
             }
             "overlay_add_to_obs" => {
@@ -735,6 +768,7 @@ impl Client {
             }
             "countdown" => self.ask(json!({"request": "StreamerzCountdown", "clockId": s("clockId")})).await,
             "tiktok_bridge" => self.ask(json!({"request": "StreamerzTikTokBridge", "action": s("action")})).await,
+            "kick_follows" => self.ask(json!({"request": "StreamerzKickFollows", "op": s("op"), "source": s("source")})).await,
             "group_meta" => self.ask(json!({"request": "StreamerzGroupMeta", "group": s("group"), "files": a["files"]})).await,
             "set_group_meta" => self.ask(json!({"request": "StreamerzSetGroupMeta", "group": s("group"), "meta": a["meta"]})).await,
             "template_check" => self.ask(json!({"request": "StreamerzTemplateCheck", "group": s("group")})).await,
@@ -757,7 +791,14 @@ impl Client {
                 .await
             }
             "ui" => self.ask(json!({"request": "StreamerzUi", "do": s("do")})).await,
-            "request" => self.ask(a["json"].clone()).await,
+            "request" => {
+                // Raw requests are an assistant's too: the same pictures stay refused.
+                let mut json = a["json"].clone();
+                if json["request"] == "DoAction" {
+                    json["assistant"] = true.into();
+                }
+                self.ask(json).await
+            }
             _ => Err(crate::error::StreamerzError::not_found(format!("no tool {name}"))),
         }
     }
@@ -1060,11 +1101,11 @@ async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
             if !args.is_object() {
                 return Some(rpc_error(id, -32602, "arguments must be an object"));
             }
-            let (text, failed) = match c.call(name, args).await {
-                Ok(v) => (serde_json::to_string(&v).unwrap_or_default(), false),
-                Err(e) => (e.format_mcp(), true),
+            let (content, failed) = match c.call(name, args).await {
+                Ok(v) => (content_of(name, args, v), false),
+                Err(e) => (vec![json!({"type": "text", "text": e.format_mcp()})], true),
             };
-            json!({"content": [{"type": "text", "text": text}], "isError": failed})
+            json!({"content": content, "isError": failed})
         }
         other => {
             return Some(json!({"jsonrpc": "2.0", "id": id,
@@ -1072,6 +1113,41 @@ async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
         }
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// A tool's answer as MCP content: its JSON as text, then the picture it made as an image, so an
+/// assistant that can't open files still sees it. A tool gives its picture as `inlineImage`; a window
+/// shot (`ui shot PATH`) is read from its file here.
+fn content_of(name: &str, args: &Value, mut answer: Value) -> Vec<Value> {
+    let mut image = answer.as_object_mut().and_then(|o| o.remove("inlineImage"));
+    if image.is_none() && name == "ui" {
+        image = window_shot(args, &answer);
+    }
+    let mut content = vec![json!({"type": "text", "text": serde_json::to_string(&answer).unwrap_or_default()})];
+    if let Some(image) = image {
+        if let (Some(data), Some(mime)) = (image["data"].as_str(), image["mimeType"].as_str()) {
+            content.push(json!({"type": "image", "data": data, "mimeType": mime}));
+        }
+    }
+    content
+}
+
+/// The most a window shot may weigh to be given in the answer.
+const WINDOW_SHOT_BYTES: u64 = 2_000_000;
+
+/// The PNG a `ui shot PATH` saved, as base64, when it is small enough.
+fn window_shot(args: &Value, answer: &Value) -> Option<Value> {
+    use base64::Engine as _;
+    if args["do"].as_str()?.split_whitespace().next() != Some("shot") {
+        return None;
+    }
+    let path = answer["result"].as_str()?.strip_prefix("saved ")?;
+    if std::fs::metadata(path).ok()?.len() > WINDOW_SHOT_BYTES {
+        return None;
+    }
+    let png = std::fs::read(path).ok()?;
+    png.starts_with(b"\x89PNG\r\n\x1a\n")
+        .then(|| json!({"data": base64::engine::general_purpose::STANDARD.encode(&png), "mimeType": "image/png"}))
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
@@ -1116,6 +1192,48 @@ mod tests {
     fn core_actions_from_mcp_say_so() {
         let req = core_action_request(&json!({"domain": "overlays", "action": "control:addMinute", "itemId": "Clock"}));
         assert_eq!(req["from"], "mcp");
+    }
+
+    #[test]
+    fn pictures_come_back_as_image_content_next_to_their_path() {
+        let shot = json!({"path": "/tmp/a.png", "bytes": 3,
+            "inlineImage": {"data": "AAEC", "mimeType": "image/png", "width": 2, "height": 1}});
+        let content = content_of("overlay_shot", &json!({}), shot);
+        assert_eq!(content.len(), 2);
+        let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text["path"], "/tmp/a.png");
+        assert!(
+            text.get("inlineImage").is_none(),
+            "the base64 is not repeated in the text"
+        );
+        assert_eq!(
+            content[1],
+            json!({"type": "image", "data": "AAEC", "mimeType": "image/png"})
+        );
+        assert_eq!(content_of("status", &json!({}), json!({"ok": true})).len(), 1);
+
+        let dir = std::env::temp_dir().join(format!("streamerz-mcp-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("window.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let saved = json!({"result": format!("saved {}", png.display())});
+        let content = content_of("ui", &json!({"do": format!("shot {}", png.display())}), saved.clone());
+        assert_eq!(content[1]["mimeType"], "image/png");
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(content[1]["data"].as_str().unwrap())
+                .unwrap(),
+            std::fs::read(&png).unwrap()
+        );
+        assert_eq!(content_of("ui", &json!({"do": "tree"}), saved.clone()).len(), 1);
+        std::fs::write(&png, vec![0u8; WINDOW_SHOT_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            content_of("ui", &json!({"do": "shot x"}), saved).len(),
+            1,
+            "too big to give inline"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1820,6 +1938,8 @@ mod tests {
             (json!({"request": "StreamerzTemplateImport"}), 30),
             (json!({"request": "StreamerzRunSubaction"}), 30),
             (json!({"request": "StreamerzObsRequest"}), 30),
+            (json!({"request": "StreamerzObsLayout"}), 30),
+            (json!({"request": "StreamerzObsStage", "waitMs": 2000}), 75),
         ] {
             assert!(within(request.clone()) > longest, "{request}");
         }

@@ -374,7 +374,10 @@ An assistant builds, tries and shares an overlay with no window at all:
    a group of actions. Its answer has the pages' addresses and `checks`, what to fix before sharing.
 3. `overlay_shot` opens a page in a browser of this computer with no window, sends it `test` rounds of
    made-up data, and gives a PNG with what its console said and its script's errors (with the line of
-   the file). `overlay_test` sends made-up data (or exactly the events and topics given) to the pages
+   the file); the picture also comes back in the answer as an image. `obs_stage_shot` draws the OBS
+   scene the overlay will sit in, from its layout alone (a silhouette for the camera, test patterns
+   for captures, the real overlays in place), and `obs_layout` gives the same scene as numbers.
+   `overlay_test` sends made-up data (or exactly the events and topics given) to the pages
    already open; `overlay_inspect` says what the open pages listen to, got and logged.
    `overlay_draft` changes settings without saving them: only pages opened as a preview (`?preview=1`)
    show the draft, until it is saved (every page, OBS too) or reverted.

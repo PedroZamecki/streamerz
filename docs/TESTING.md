@@ -1011,3 +1011,194 @@ Hidden, isolated settings, nothing connected, second start, three runs each: the
 and 0 ticks. The difference is not Streamerz: the local build links the system's OpenSSL 4 instead of
 the OpenSSL 3 the release build uses (about 56 KiB more heap, plus larger mapped libraries), and its PSS
 was lower (6.5 against 7.5 MB).
+
+## Version 1.15.0 selective setup backups (2026-12-13)
+
+- `env -u WAYLAND_DISPLAY DISPLAY=:99 cargo test --workspace` passed with 1,583 backend
+  and 101 frontend tests. The default suite skipped 15 tests. The web integration suite ran the
+  setup transfer test separately.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
+  `python3 -P dev/locale.py check` passed.
+- `cargo xwin check --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin`
+  passed. This checks compilation only.
+- `cargo build --profile fast --features dev-ui` and
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz`
+  passed for 114 tools. With OBS running, the app refused to restore OBS files.
+- Checked the Backups page and category chooser with `env -u WAYLAND_DISPLAY DISPLAY=:99`
+  and `python3 -P dev/ui-shot.py` at 1320x910 in English and 760x780 in Brazilian Portuguese.
+  Used a test OBS folder and checked all eight categories and their estimated sizes.
+  Unchecked Actions and commands, pressed Enter and confirmed the new backup appeared in the list.
+- In streamerz-web, `npm run check` passed, including 59 PostgreSQL checks, the Worker dry run,
+  local Supabase and Mailpit, and browser tests. A stalled upload that fills the account can be
+  reclaimed on the next quota request after a day, even if there is no snapshot to delete.
+- To exercise both repositories, build the Rust tests with `cargo test --bin Streamerz --no-run`.
+  Set `STREAMERZ_SETUP_TEST` to the absolute path of the test executable Cargo reports. In
+  streamerz-web, with local Supabase running, run `npm run test:integration`. The test passes a
+  disposable desktop session to the Rust client over stdin and uses a local Worker with simulated R2.
+  The first upload sent encrypted parts and the second sent none. A wrong passphrase left no local
+  snapshot. A second folder recovered the test scenes, media and secrets with the right passphrase.
+  Deleting both snapshots returned the account to zero bytes used.
+
+This pass did not exercise hosted storage, the signed-in desktop dialogs against production, real
+payments, Windows runtime, cross-distribution recovery, release packaging, signing, store publishing,
+GitHub workflows or the version's idle memory and CPU measurements.
+
+
+## Kick individual follows (2026-12-13)
+
+The local web integration uses real Supabase sessions and the Worker runtime, with Kick simulated. It checks 16 individual signed events, duplicate suppression, an invalid signature and reconnect replay. Kick production delivery, hosted deployment and the signed-in desktop journey remain to be verified. Public Pusher observation on YoDa and other live channels showed follower totals rising while no follow messages arrived.
+
+On December 13, 2026, an isolated dev build on DISPLAY=:99 watched xQc with one
+enabled Kick Follow action and no steps. From 21:42:45 to 22:13:45 UTC, all 32
+one-minute samples showed a connection and zero History entries. Followers went
+from 1,983,709 to 1,984,200 (+491 net). A separate public socket from 21:41:57
+to 22:12:57 UTC received 5,356 chat messages, one subscription and no follows.
+An injected follow in a separate control instance produced one History entry.
+
+The hosted route was tested locally with simulated Kick signatures. Set
+`STREAMERZ_KICK_TEST` to the absolute Rust test binary reported by `cargo test kick::`
+and run `npm run test:integration` in streamerz-web. All 16 named test followers
+reached the desktop History through the local Worker and authenticated WebSocket.
+The Kick suite passed 32 tests with that integration test skipped by default.
+Formatting, Clippy with warnings denied, locale validation and wide and narrow
+Kick settings screenshots passed. No production webhook was available for this run.
+
+### Follow session renewal
+
+An accelerated local test shortened the relay alarm to two seconds and renewed
+sockets after 3.5 seconds. Before the fix, History recorded 20 of 60 simulated
+follows. After the fix, all 60 matched by message ID, broadcaster ID, follower ID
+and username across three renewals. One extra delivery produced no duplicate.
+A separate burst of 491 simulated follows also matched exactly.
+
+`cargo test kick::` passed 33 tests. The separate Worker test passed with
+`STREAMERZ_KICK_TEST` set as above and `npm run test:integration`. The web
+repository's `npm run check`, `cargo fmt --check` and
+`cargo clippy --all-targets -- -D warnings` passed in their respective projects.
+The staging credentials could list subscriptions on Kick. These checks did
+not establish live follow delivery.
+
+### Live Kick webhook (2026-12-13)
+
+The existing Kick app used a temporary HTTPS callback. An unpromoted Cloudflare
+version handled the app credentials and subscription requests. Kick's signed
+deliveries went through a local Worker and Durable Object, a local Supabase
+session and the Rust desktop listener with a single Follow action. No chat
+messages or follows were sent. This exercised staging, not the deployed website.
+
+From 22:59:48 to 23:30:48 UTC, xQc stayed live across 32 samples. The public
+total rose from 1,984,806 to 1,985,231 (+425 net). All 492 distinct signed
+events received during the 31 minutes matched exactly one action in History
+by message ID, broadcaster ID, follower ID and username. There were no extra
+runs. The desktop renewed at 23:14:49 and 23:29:52 UTC. One more event matched
+during shutdown, giving 493 of 493 through cleanup.
+
+The temporary tunnel logged one idle connection failure at 23:09:21 UTC.
+Two requests succeeded in that second. The failed request had no observable
+message ID, so retry and upstream completeness remain unverified. Public net
+growth cannot measure individual delivery. A second run on YoDa was stopped
+when the tunnel went offline and has no result. Kick listed zero subscriptions
+before and after testing. The production Cloudflare deployment stayed unchanged.
+
+
+### Streamlabs and Kick sources (2026-12-14 UTC)
+
+The Streamlabs socket for a linked Kick account received two first follows about
+1.3 seconds after each appeared in Kick's history. Both included the follower's
+Kick user ID and name. One person unfollowed and followed again about 20 seconds
+later. That re-follow appeared in Kick's history and was absent from Streamlabs.
+The widget test was marked `isTest`. This sampled the live provider before the
+desktop changes. It cannot establish a delivery rate for the integrated build.
+
+Automatic combines eligible feeds. Streamlabs supplies no broadcaster ID, so
+the Kick account merged in Streamlabs must be the same channel. A saved Kick
+login for a different channel prevents delivery. Without a Kick login, only
+explicit Streamlabs accepts those messages. The status confirms the socket
+connection. It cannot verify the merge. Different feeds are paired once per
+follower and broadcaster within 120 seconds, up to 5,000 recent deliveries.
+Distinct IDs from the same feed still count. Two separate follows seen only by
+different providers in that window can look like a duplicate.
+
+For a live check, use an enabled Kick Follow action without outgoing steps.
+Compare History with Kick's activity feed by user ID and time. Check a second
+account, a quick re-follow and a Streamlabs widget test separately. A test
+action can run real sub-actions, so inspect `isTest` before acting on it.
+
+## Version 1.15.0 release checks (2026-12-14)
+
+Tested in an isolated checkout to keep unrelated Twitch and chat log edits out of the release.
+
+- `cargo test --bin Streamerz kick_` passed 47 tests. A viewer sent `!commands`
+  to the real command engine with 100 additional commands. Its simulated Kick connection
+  received three messages, each at most 500 characters. Joining them reproduced the
+  full list in order. Tests also covered Unicode, reply IDs and a rejected second part.
+  The original HTTP 400 was not reproduced in live chat.
+- `cargo test --bin Streamerz` passed 1,606 tests with 16 ignored.
+- `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` passed.
+- `cargo build --release --locked` in `voice` passed.
+- In Streamerz Web, `npm run test:integration` passed with `STREAMERZ_KICK_TEST`
+  and `STREAMERZ_SETUP_TEST` set to the Rust test binary. The local Worker and
+  Supabase exercised signed test follows and setup backups. Production advertises
+  both hosted features as disabled. Local backups remain available.
+- `python3 -P dev/check.py --windows` passed on the final code, including 1,606 core,
+  197 frontend and 5 voice tests, locale checks, extension and overlay tests, secret
+  scans, actionlint, extension packaging and the Windows MSVC cross-check.
+  `cargo audit` reported 13 allowed warnings.
+- `cargo build --profile fast --features dev-ui --locked` passed.
+  On Xvfb display 99 with WAYLAND_DISPLAY unset, `python3 -P dev/ui-smoke.py`
+  passed in English and with `--locale pt_BR`. Checked the Backups page at both
+  widths. `python3 -P dev/mcp_smoke.py target/fast/Streamerz` passed all 115 tools.
+- Ran the release steps separately with `STREAMERZ_VERSION=1.15.0 cargo build --release --locked`.
+  `target/release/Streamerz --scenario tests/scenarios` passed all 192 scenarios.
+  `sh dev/appimage.sh v1.15.0`, copying the AppImage and zsync file into dist,
+  `dev/packages.sh v1.15.0` and `bash dev/check-packages.sh` passed. Checked the
+  standalone binary, AppImage, Debian, RPM, Arch and Flatpak repository. The package
+  inspectors ran in a network-disabled Ubuntu 24.04 container with a temporary RPM database.
+
+On Linux with the window hidden, a read-only Twitch channel and an isolated OBS
+instance connected, sampled RSS every ten seconds for one minute after 24 seconds
+of warmup. The published 1.14.0 used 12,904 to 12,944 KiB. The 1.15.0 build used
+15,836 to 16,128 KiB with packaging finished. Both measured 0.00% idle CPU.
+A separate 1.15.0 run overlapping packaging reached 26,248 KiB at 0.00% CPU.
+Excluded a development-mode run that did not establish the two connections.
+
+Native Windows execution, signing, extension store checks, GitHub artifact reuse,
+publication and signed repository updates were not tested locally.
+
+### Windows restore follow-up (2026-12-14)
+
+Windows CI on aaf48721 proposed a second scene collection for an unchanged setup.
+The restore preview now compares Windows drive and network paths with consistent
+separators for known media references. The original two failing tests are unchanged.
+
+- `cargo test --bin Streamerz obs_setup::restore` passed all six tests on Linux,
+  including mixed separators, a network share, a Unix path and a file URL.
+- `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and
+  `python3 -P dev/check.py --windows` passed. The run included 1,607 core tests
+  (16 ignored), 197 frontend tests, five voice tests and Windows type-checking.
+- Repeated the versioned Linux build, scenario and packaging commands above.
+  All 192 scenarios passed and the package contents passed validation.
+  Native Windows execution and signing remain CI-only checks.
+
+### Stream titles and alert connections (2026-12-14)
+
+- Two public TikTok room lookups returned three U+FFFD characters in the source title.
+  Tested the display suggestion with matching, conflicting and stale titles. Editing
+  still uses the platform value. A mock socket that kept sending traffic without
+  authenticating timed out. A second socket recovered from a disconnect automatically.
+- `cargo test --bin Streamerz` and `python3 -P dev/check.py --windows` passed
+  (1,610 core tests, 16 ignored, 197 frontend tests and 5 voice tests).
+  `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` passed.
+- `cargo build --profile fast --features dev-ui --locked` and `python3 -P dev/ui-shot.py`
+  on display 99 covered the Stream and Integrations pages at 620 and 1280 pixels.
+  Checked both local token dialogs and the private app callback. The English smoke
+  needed its old Settings selectors updated for Set up. The rerun of
+  `python3 -P dev/ui-smoke.py` and the `--locale pt_BR` run passed.
+  `python3 -P dev/mcp_smoke.py target/fast/Streamerz` passed all 115 tools.
+- Repeated the versioned Linux build and packaging commands above. All 192 scenarios
+  and package checks passed. The same 60-second hidden test with Twitch and OBS
+  connected measured 16,020 to 16,248 KiB RSS and 0.00% idle CPU.
+- Streamerz Web passed `node --test tests/oauth-helpers.test.mjs` (18 tests).
+  Local code exchange and refresh used a simulated upstream. No live OAuth grant
+  was tested. Both public helpers remain disabled. Native Windows execution,
+  artifact reuse, signing and store publication require the release workflows.

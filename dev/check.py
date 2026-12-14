@@ -47,6 +47,8 @@ def main():
             ["cargo", "build", "--release", "--locked"],
             ["target/release/Streamerz", "--scenario", "tests/scenarios"],
             ["sh", "dev/appimage.sh", "dev"],
+            ["mkdir", "-p", "dist"],
+            ["cp", "Streamerz-linux-x86_64.AppImage", "Streamerz-linux-x86_64.AppImage.zsync", "dist/"],
             ["dev/packages.sh", "dev"],
             ["bash", "dev/check-packages.sh"],
         ]

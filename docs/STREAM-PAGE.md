@@ -106,6 +106,13 @@ extra connections or background timers) and woken by `StreamStateChanged` / `Dis
 shows standby, streaming, dropped frames, congestion warnings, reconnecting, or stopped while a platform
 is live.
 
+When OBS starts or stops a stream, connects, or a multistream output starts or stops, Streamerz reads
+which platforms its outputs send to (the same detection as the Stream page). While OBS streams to
+TikTok or YouTube and that platform's live isn't found yet, its chat is checked every 10 s (every
+20 s after 3 minutes) until it connects, instead of the usual 90 s (TikTok) or 30 s (YouTube). YouTube
+also asks its API for your broadcast every minute instead of every 5. The checks write nothing to the
+log; after 3 minutes one warning says the live still isn't there, once per stream.
+
 ## What changed in 1.9.0
 
 - Each card says Live (since when, how many watch: the chat's count, else the platform's), Testing

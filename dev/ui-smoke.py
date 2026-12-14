@@ -313,6 +313,39 @@ def main():
                                 time.sleep(.15)
                             if args.layout_only or args.locale != "en_US" or page == "Accounts":
                                 assert shot(f"{page.lower().replace(' ', '_')}-{width}") == (width, height)
+                            if page == "Actions" and args.layout_only:
+                                if width == 1100:
+                                    added = ws.ask({"request": "StreamerzEditEntity", "kind": "act:action_add", "changes": [{"field": 0, "value": "Kick smoke"}], "id": "kick-add"})
+                                    assert added["status"] == "ok", added
+                                    action = added["saved"]
+                                # The dev form command uses the shared form on a sections page.
+                                load_page("Accounts")
+                                for form, code, key in (("trigger_add", "35011", "limits.follow"), ("sub_add", "35033", "limits.tag")):
+                                    model = ws.ask({"request": "StreamerzEntityForm", "kind": "act:" + form, "actionId": action, "code": code, "id": "kick-form"})
+                                    assert strings[key] in model["notes"], model
+                                    assert ui("form " + model["kind"]) == "ok"
+                                    deadline = time.monotonic() + 10
+                                    while not any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))):
+                                        if time.monotonic() >= deadline:
+                                            raise RuntimeError("Kick form did not open")
+                                        time.sleep(.05)
+                                    no_overflow(f"kick-{code}-{width}")
+                                    shot(f"kick-{code}-{width}")
+                                    click(strings["dialogs.cancel"])
+                            if page == "Accounts":
+                                click("Kick", stated=True)
+                                time.sleep(.3)
+                                no_overflow(f"kick-{width}")
+                                shot(f"kick-{width}")
+                                assert ui("form account_kick") == "ok"
+                                deadline = time.monotonic() + 10
+                                while not any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))):
+                                    if time.monotonic() >= deadline:
+                                        raise RuntimeError("Kick Advanced did not open")
+                                    time.sleep(.05)
+                                no_overflow(f"kick-advanced-{width}")
+                                shot(f"kick-advanced-{width}")
+                                click(strings["dialogs.cancel"])
                             if page == "Commands" and args.locale == "en_US" and width == 540:
                                 resize(1100, 800)
                                 headers = sorted((e for e in json.loads(ui("bounds ")) if "ColumnHeader" in e["role"]), key=lambda e: e["x"])
@@ -489,8 +522,13 @@ def main():
                 load_page("Integrations")
                 click("Donations & alerts")
                 for service in ("Streamlabs", "StreamElements"):
-                    click(service + " settings")
+                    type_value("Search integrations", service)
+                    click("Set up")
+                    shot(service.lower() + "-setup")
+                    click("Save and connect")
+                    # Empty tokens are rejected without closing the form or opening a browser.
                     click("Cancel")
+                type_value("Search integrations", "")
                 click("Webhooks")
                 click("Copy URL")
                 load_page("MCP")

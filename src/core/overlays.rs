@@ -1319,7 +1319,7 @@ fn told_obs(what: &str, name: &str) {
 }
 
 /// Sends `rounds` of made-up events to an overlay's open pages (Test); what each round was.
-fn send_samples(engine: &Rc<Engine>, group: &str, rounds: u64) -> Vec<Value> {
+pub(crate) fn send_samples(engine: &Rc<Engine>, group: &str, rounds: u64) -> Vec<Value> {
     (0..rounds)
         .map(|_| {
             let made = sample(engine, group);
@@ -2665,6 +2665,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 background: text("background"),
                 path: text("path"),
                 script_lines: overlays::script_lines(),
+                inline: req["inline"] == true,
             };
             drop(config);
             let rounds = req["test"].as_u64().unwrap_or(0).min(20);

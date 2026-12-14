@@ -2925,7 +2925,11 @@ pub fn event_line(kind: u32, a: &Obj) -> Option<Line> {
     let get = |k: &str| a.get(k).map(crate::vars::text).unwrap_or_default();
     let says = crate::vars::simple(crate::i18n::tr(ev.says), a, &Obj::new());
     let said = ev.with.map(get).unwrap_or_default();
-    let (text, emotes) = normalize_line_emotes(ev.platform, said, &[]);
+    let raw_emotes: Vec<(String, String)> = a
+        .get("chatEmotes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let (text, emotes) = normalize_line_emotes(ev.platform, said, &raw_emotes);
     let user = support
         .as_ref()
         .into_iter()

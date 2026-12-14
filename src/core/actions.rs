@@ -1305,6 +1305,7 @@ fn unready(config: &crate::Config, code: u32) -> Option<String> {
         .map_or("", |i| crate::types::SUB_ACTION_INFO[i].2);
     let (platform, logged_in) = match category.split('/').next().unwrap_or_default() {
         "Twitch" => ("Twitch", config.twitch.broadcaster.is_some()),
+        "Kick" if matches!(code,35012 | 35020..=35022 | 35109..=35110) => return None,
         "Kick" => ("Kick", config.kick.broadcaster.is_some()),
         "YouTube" => ("YouTube", config.youtube.broadcaster.is_some()),
         _ => return None,
@@ -1428,6 +1429,10 @@ fn automation_form(
     // What the trigger gives the action, or the sub-action adds, so one with no settings still says
     // something useful.
     let kind = edit::kind(&item) as u32;
+    let item_kind = if trigger { Kind::Trigger } else { Kind::SubAction };
+    if let Some(limit) = crate::automation::limits::note(item_kind, kind) {
+        notes.push(limit.to_owned());
+    }
     if let Some(values) = if trigger {
         trigger_values(kind)
     } else {

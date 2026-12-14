@@ -1018,7 +1018,18 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             let a = req.get("action").cloned().unwrap_or_default();
             let args = req.get("args").and_then(Value::as_object).cloned().unwrap_or_default();
             let what = a.get("name").or(a.get("id")).and_then(Value::as_str).unwrap_or("");
+            // An assistant (MCP marks its requests) never runs an action that takes a picture of OBS.
+            let assistant = req.get("assistant").and_then(Value::as_bool) == Some(true);
             match find_action(e, &a) {
+                Some(action)
+                    if assistant
+                        && crate::core::obs_layout::action_shows_a_picture(&e.config().actions.actions, &action) =>
+                {
+                    error(
+                        &id,
+                        "this action takes a picture of what OBS shows, which is never given to an assistant",
+                    )
+                }
                 Some(action) => match e.queue(&action, args) {
                     Some(args) => ok(&id, json!({"args": args})),
                     None => error(&id, &format!("The action '{what}' is disabled")),
@@ -1342,6 +1353,11 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(msg) => error(&id, &msg),
             }
         }
+        // Where Kick's individual follows come from: see, set, sign in to kick.com or out.
+        "StreamerzKickFollows" => match crate::kick::follows::request(e, get("op"), get("source")) {
+            Ok(answer) => ok(&id, answer),
+            Err(msg) => error(&id, &msg),
+        },
         "StreamerzTikTokGifts" => ok(&id, crate::tiktok::gifts::status()),
         "StreamerzActionHistory" => ok(
             &id,
@@ -2196,6 +2212,11 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
         .as_str()
         .filter(|k| !k.is_empty())
         .ok_or("requestType is required")?;
+    if crate::core::obs_layout::is_screenshot(kind) {
+        return Err(format!(
+            "{kind} is refused: a picture from OBS can hold a camera, a desktop or a private window. Use obs_stage_shot for a picture of the scene made from its layout."
+        ));
+    }
     if e.obs().is_none() && e.config().obs.connections.is_empty() {
         return Err("No OBS connection is set up".into());
     }
@@ -2309,6 +2330,10 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
     match kind {
         "StreamerzRunSubaction" => match req.get("item").and_then(Value::as_object).cloned() {
             Some(item) => match item.get("type").and_then(Value::as_u64) {
+                Some(code) if crate::core::obs_layout::shows_a_picture(code, &item) => error(
+                    &id,
+                    "pictures of what OBS shows are never given to an assistant: use obs_stage_shot",
+                ),
                 Some(code)
                     if code <= u32::MAX as u64
                         && crate::types::name(crate::types::SUB_ACTIONS, code as u32).is_some() =>
@@ -2395,6 +2420,18 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             }
             answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
         }
+        "StreamerzSetupBackup" => match crate::core::obs_setup::request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzObsLayout" => match crate::core::obs_layout::request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
+        "StreamerzObsStage" => match crate::core::obs_layout::stage_shot(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzPreflight" => match crate::core::preflight::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
@@ -3006,6 +3043,10 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
         }
         Err(error) => return Err(error),
     };
+    if method == "POST" && path == "/kick/follows" {
+        let status = e.kick_follows.receive(e, &headers, &body).await;
+        return http_json_response(&mut tcp, status, None, None, None).await;
+    }
     if method == "POST" && path == "/sounds/board/play" {
         let (status, answer) = crate::core::sounds::board_press(e, &body);
         return http_json_response(&mut tcp, status, Some(answer), cors_origin, None).await;

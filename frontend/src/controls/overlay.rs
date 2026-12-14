@@ -111,6 +111,15 @@ fn text_of(value: &Value) -> String {
 /// The checkerboard's squares, the light ones over the dark stage.
 const CHECKER: f32 = 16.;
 
+/// Set while the window takes a picture of itself (the dev `ui shot`): OBS's still of the scene is left
+/// out of the preview, so a picture of the window never holds what OBS shows.
+pub static WINDOW_SHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the preview draws OBS's still behind the page.
+fn shows_scene(background: &str) -> bool {
+    background == "scene" && !WINDOW_SHOT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The light squares of a checkerboard over `bounds`, the first one dark, to the very edges (the
 /// stage clips the last row and column).
 fn light_squares(bounds: Bounds<Pixels>, cell: f32) -> Vec<Bounds<Pixels>> {
@@ -836,7 +845,8 @@ impl OverlayPage {
     }
     fn preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let bounds = self.preview_bounds.clone();
-        let checker = self.background == "transparent" || (self.background == "scene" && self.scene.is_none());
+        let scene = self.scene.as_ref().filter(|_| shows_scene(self.background));
+        let checker = self.background == "transparent" || (self.background == "scene" && scene.is_none());
         let back = cx.theme().table;
         let (dark, light) = theme::preview_checker(cx);
         let page = (
@@ -875,7 +885,7 @@ impl OverlayPage {
                 .size_full(),
             );
         }
-        if let (Some(scene), "scene") = (&self.scene, self.background) {
+        if let Some(scene) = scene {
             layers = layers.child(
                 img(ImageSource::Render(scene.clone()))
                     .absolute()
@@ -1664,9 +1674,21 @@ impl Render for OverlayPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, draft_changes, light_squares, page_point, text_of};
+    use super::{base64, draft_changes, light_squares, page_point, shows_scene, text_of, WINDOW_SHOT};
     use gpui_kit::{point, px, size, Bounds};
     use serde_json::json;
+
+    #[test]
+    fn a_picture_of_the_window_never_holds_obs_s_scene() {
+        use std::sync::atomic::Ordering;
+        assert!(shows_scene("scene"));
+        assert!(!shows_scene("transparent"));
+        WINDOW_SHOT.store(true, Ordering::Relaxed);
+        let during = shows_scene("scene");
+        WINDOW_SHOT.store(false, Ordering::Relaxed);
+        assert!(!during, "the still is left out while the window takes its picture");
+        assert!(shows_scene("scene"));
+    }
 
     #[test]
     fn the_checkerboard_alternates_over_any_width_and_reaches_the_edges() {

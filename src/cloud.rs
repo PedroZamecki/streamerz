@@ -17,7 +17,14 @@ const API: &str = "/api/v1/desktop";
 const SNAPSHOT_LIMIT: usize = 100_000;
 const PACK_LIMIT: usize = 4 << 20;
 
+#[cfg(test)]
+static TEST_SETUP_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 pub fn origin() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(url) = TEST_SETUP_ORIGIN.get() {
+        return Some(url);
+    }
     let origin = if crate::brand::IS_DEV {
         option_env!("STREAMERZ_CLOUD_ORIGIN")
             .filter(|origin| !origin.is_empty())
@@ -99,6 +106,20 @@ struct Session {
 #[derive(Clone, Deserialize)]
 pub struct Account {
     pub display_name: String,
+    /// What the Streamerz team turned on for this account: a list of names (`["kick_follows"]`), or an
+    /// object of switches.
+    #[serde(default)]
+    pub features: Value,
+}
+
+impl Account {
+    pub fn has(&self, feature: &str) -> bool {
+        match &self.features {
+            Value::Array(list) => list.iter().any(|f| f == feature),
+            Value::Object(map) => map.get(feature) == Some(&Value::Bool(true)),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -130,6 +151,7 @@ pub struct Status {
 #[derive(Default)]
 pub struct Cloud {
     pub operation: Mutex<()>,
+    pub(crate) session_changed: tokio::sync::Notify,
     session: RefCell<Option<Session>>,
     status: RefCell<Status>,
     pending_backup: RefCell<Option<(String, String)>>,
@@ -248,8 +270,37 @@ async fn send<T: DeserializeOwned>(method: &str, path: &str, token: Option<&str>
 }
 
 impl Cloud {
+    #[cfg(test)]
+    pub(crate) fn local_test_session(&self, port: u16, access: String) {
+        TEST_SETUP_ORIGIN.set(format!("http://127.0.0.1:{port}")).unwrap();
+        *self.session.borrow_mut() = Some(Session {
+            access,
+            refresh: String::new(),
+            expires: Instant::now() + Duration::from_secs(180),
+        });
+    }
+
+    /// Signed in (offline), with an account that has `features`.
+    #[cfg(test)]
+    pub(crate) fn test_account(&self, features: Value) {
+        *self.session.borrow_mut() = Some(Session {
+            access: "test".into(),
+            refresh: String::new(),
+            expires: Instant::now() + Duration::from_secs(180),
+        });
+        self.status.borrow_mut().account = Some(Account {
+            display_name: "Test".into(),
+            features,
+        });
+    }
+
     pub fn status(&self) -> std::cell::Ref<'_, Status> {
         self.status.borrow()
+    }
+
+    /// Whether the signed-in account has `feature` turned on.
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.has_session() && self.status.borrow().account.as_ref().is_some_and(|a| a.has(feature))
     }
 
     pub fn has_session(&self) -> bool {
@@ -325,11 +376,15 @@ impl Cloud {
             return Err(Error::Protocol);
         }
         let refresh = issued.refresh_token.clone();
+        let signed_in = self.has_session();
         *self.session.borrow_mut() = Some(Session {
             access: issued.access_token,
             refresh: issued.refresh_token,
             expires: Instant::now() + Duration::from_secs(issued.expires_in),
         });
+        if !signed_in {
+            self.session_changed.notify_waiters();
+        }
         let saved = tokio::task::spawn_blocking(move || {
             let path = saved_path().ok_or(Error::Store)?;
             crate::secrets::save_cloud(&path, refresh.as_bytes()).map_err(|_| Error::Store)
@@ -344,6 +399,24 @@ impl Cloud {
     }
 
     async fn access(&self) -> Result<String> {
+        self.access_with(true).await
+    }
+
+    /// At start: a saved sign-in is unlocked without a keyring prompt and refreshed once, like the
+    /// platform logins. Locked keyring or offline, it stays saved and "Resume sign-in" retries.
+    pub async fn resume(&self) -> Result<()> {
+        let access = self.access_with(false).await?;
+        let result = send("GET", "/account", Some(&access), &Value::Null).await;
+        if matches!(result, Err(Error::Api(401, _))) {
+            let _ = self.forget();
+        }
+        self.status.borrow_mut().account = Some(result?);
+        // What the account may use can change what runs (Kick follows through the relay).
+        self.session_changed.notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) async fn access_with(&self, interactive: bool) -> Result<String> {
         if let Some(token) = self
             .session
             .borrow()
@@ -361,7 +434,7 @@ impl Cloud {
                     .filter(|path| path.is_file())
                     .ok_or(Error::Api(401, String::new()))?;
                 tokio::task::spawn_blocking(move || {
-                    let bytes = crate::secrets::load_cloud(&path).map_err(|_| Error::Store)?;
+                    let bytes = crate::secrets::load_cloud(&path, interactive).map_err(|_| Error::Store)?;
                     let refresh = String::from_utf8(bytes).map_err(|_| Error::Store)?;
                     token_value(&refresh).then_some(refresh).ok_or(Error::Store)
                 })
@@ -405,14 +478,41 @@ impl Cloud {
         result
     }
 
+    pub async fn setup(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        self.authenticated(method, &format!("/setup/{path}"), body).await
+    }
+
+    pub async fn setup_part(&self, hash: &str, bytes: Option<&[u8]>) -> Result<Vec<u8>> {
+        let access = self.access().await?;
+        let url = format!("{}{API}/setup/parts/{hash}", origin().ok_or(Error::Protocol)?);
+        let headers = [
+            ("Authorization".into(), format!("Bearer {access}")),
+            ("Content-Type".into(), "application/octet-stream".into()),
+        ];
+        let response = crate::http::request_once(
+            if bytes.is_some() { "PUT" } else { "GET" },
+            &url,
+            &headers,
+            bytes.unwrap_or_default(),
+        )
+        .await
+        .map_err(|_| Error::Network)?;
+        if !(200..300).contains(&response.status) {
+            return Err(Error::Api(response.status, String::new()));
+        }
+        Ok(response.body)
+    }
+
     pub async fn account(&self) -> Result<()> {
         let account = self.authenticated("GET", "/account", &Value::Null).await?;
         self.status.borrow_mut().account = Some(account);
+        self.session_changed.notify_waiters();
         Ok(())
     }
 
     fn forget(&self) -> Result<()> {
         *self.session.borrow_mut() = None;
+        self.session_changed.notify_waiters();
         *self.status.borrow_mut() = Status::default();
         *self.pending_backup.borrow_mut() = None;
         forget_saved()
@@ -877,6 +977,23 @@ mod tests {
     const PACK_ID: &str = "2d834083-5e6d-4ead-b11e-005216a47a47";
 
     #[test]
+    fn a_saved_sign_in_that_cannot_be_unlocked_at_start_stays_saved_for_resume() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cloud = Cloud::default();
+        let path = saved_path().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(rt.block_on(cloud.resume()), Err(Error::Api(401, _))));
+        crate::fileio::make_parent(&path).unwrap();
+        std::fs::write(&path, "keyring:not-a-sealed-token").unwrap();
+        assert!(matches!(rt.block_on(cloud.resume()), Err(Error::Store)));
+        assert!(cloud.has_saved() && cloud.status().account.is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn folder_backups_round_trip_and_refuse_changes_and_strangers() {
         let dir = std::env::temp_dir().join(format!("streamerz-folder-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1018,5 +1135,93 @@ mod tests {
         let (key, mut delivery) = signed_pack(false);
         delivery.archive.push('x');
         assert!(verified_pack(PACK_ID, &key, delivery, "v1.11.0").is_err());
+    }
+    // The web integration runner passes a short-lived local desktop session on stdin.
+    #[tokio::test]
+    #[ignore = "run through streamerz-web's Supabase integration suite"]
+    async fn setup_through_local_worker() {
+        use crate::obs_setup::{inventory, online, restore, store, tests, Tokens};
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        let (port, token) = input.trim().split_once(' ').unwrap();
+        let port = port.parse::<u16>().unwrap();
+        TEST_SETUP_ORIGIN.set(format!("http://127.0.0.1:{port}")).unwrap();
+        let session = || {
+            let cloud = Cloud::default();
+            *cloud.session.borrow_mut() = Some(Session {
+                access: token.to_string(),
+                refresh: String::new(),
+                expires: Instant::now() + Duration::from_secs(180),
+            });
+            cloud
+        };
+        let source = tests::scratch("upload");
+        let target = tests::scratch("download");
+        let source_root = source.join("store");
+        let target_root = target.join("store");
+        let places = inventory::tests::fake_obs(&source);
+        let inv = inventory::read(&places);
+        let tokens = Tokens::here(&places, &inv.install.as_ref().unwrap().root);
+        let part = store::StreamerzPart {
+            kinds: vec!["scenes".into(), "profiles".into(), "media".into()],
+            ..Default::default()
+        };
+        let m = store::make(
+            &source_root,
+            &inv,
+            &tokens,
+            part,
+            store::Kind::Manual,
+            "private name",
+            1765620000,
+        )
+        .unwrap();
+        let first = session();
+        online::available().await.unwrap();
+        let quota = first.setup("GET", "quota", &Value::Null).await.unwrap();
+        let salt = quota["salt"].as_str().unwrap();
+        let phrase = "temporary setup round trip";
+        let key = online::Key::derive(salt, phrase);
+        for round in 0..2 {
+            let stats = online::upload(&first, &key, &source_root, m.clone(), &quota)
+                .await
+                .unwrap();
+            assert_eq!(stats["sentParts"] == 0, round == 1);
+        }
+        let second = session();
+        let copies = online::list(&second).await.unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0]["label"], "");
+        let id = copies[0]["id"].as_str().unwrap();
+        let wrong = online::Key::derive(salt, "wrong");
+        assert!(online::download(&second, &wrong, &target_root, id).await.is_err());
+        assert!(store::list(&target_root).is_empty());
+        let recovered = online::Key::derive(salt, phrase);
+        let copy = online::download(&second, &recovered, &target_root, id).await.unwrap();
+        assert_eq!(copy.files, m.files);
+        assert_eq!(copy.label, "private name");
+        let secrets = store::secrets(&target_root, &copy).unwrap();
+        assert_eq!(secrets, store::secrets(&source_root, &m).unwrap());
+        let dest = tests::places(&target);
+        let obs = dest.config.join("obs-studio");
+        let plan = restore::plan(
+            &target_root,
+            &copy,
+            &inventory::read(&dest),
+            &Tokens::here(&dest, &obs),
+            None,
+        )
+        .unwrap();
+        restore::apply(&target_root, &copy, &plan, &secrets).unwrap();
+        assert!(obs.join("basic/scenes/Main.json").is_file());
+        assert_eq!(
+            std::fs::read(dest.home.join("Videos/stinger.webm")).unwrap(),
+            vec![7; 300_000]
+        );
+        for item in copies {
+            online::item(&second, item["id"].as_str().unwrap(), true).await.unwrap();
+        }
+        std::fs::remove_dir_all(source).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
     }
 }

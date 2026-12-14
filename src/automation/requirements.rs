@@ -104,6 +104,9 @@ pub enum Feature {
     Bits,
     Predictions,
     Charity,
+    Polls,
+    /// Partner only: an Affiliate can't either.
+    StreamDelay,
 }
 
 impl Feature {
@@ -115,7 +118,14 @@ impl Feature {
             Self::Bits => "bits",
             Self::Predictions => "predictions",
             Self::Charity => "charity",
+            Self::Polls => "polls",
+            Self::StreamDelay => "stream_delay",
         }
+    }
+
+    /// Twitch gives it to Partners only, not to Affiliates.
+    pub fn partner_only(self) -> bool {
+        matches!(self, Self::StreamDelay)
     }
 }
 
@@ -164,6 +174,7 @@ fn twitch_trigger_feature(code: u32) -> Option<Feature> {
         112..=115 | 171 | 194 => Feature::Rewards,
         128..=132 => Feature::Predictions,
         139 | 186 => Feature::Ads,
+        125..=127 | 161 | 473 => Feature::Polls,
         141 | 142 | 146 | 147 => Feature::Charity,
         _ => return None,
     })
@@ -177,6 +188,7 @@ fn twitch_category_feature(category: &str) -> Option<Feature> {
         "Twitch/Subscribers" => Feature::Subscriptions,
         "Twitch/Predictions" => Feature::Predictions,
         "Twitch/Charity" => Feature::Charity,
+        "Twitch/Polls" => Feature::Polls,
         _ => return None,
     })
 }
@@ -211,12 +223,12 @@ pub fn sub_action(code: u32) -> Vec<Need> {
     if let Some(service) = platform_service(top) {
         // Groups of users and the sub counter are kept here, not asked of the platform.
         let local = category.ends_with("/User Groups") || category == "Twitch/Sub Counter" || code == 550;
-        if local {
+        if local || matches!(code, 35109 | 35110) {
             return Vec::new();
         }
         // The poll on the live is read from the chat, which needs no login; so are TikTok's top
         // gifters, its live's facts and the viewers seen in its chat.
-        if matches!(code, 99665 | 43002 | 43003 | 99453 | 99454) {
+        if matches!(code, 35012 | 99665 | 43002 | 43003 | 99453 | 99454) {
             return vec![Need::Service(service, Level::Connected)];
         }
         // Chatting and moderating need an account, not the channel's own.
@@ -227,7 +239,13 @@ pub fn sub_action(code: u32) -> Vec<Need> {
             Level::Login
         };
         let mut needs = vec![Need::Service(service, level)];
-        if let Some(feature) = twitch_category_feature(category) {
+        let feature = match code {
+            // The Bits leaderboard and the stream delay sit under Channel.
+            99518 => Some(Feature::Bits),
+            99521 => Some(Feature::StreamDelay),
+            _ => twitch_category_feature(category),
+        };
+        if let Some(feature) = feature {
             needs.push(Need::TwitchPlan(feature));
         }
         return needs;
@@ -273,9 +291,16 @@ pub fn trigger(code: u32) -> Vec<Need> {
         return needs;
     }
     if raw.starts_with("Kick") {
+        if code == 35001 {
+            return vec![Need::Service(Service::Kick, Level::Account)];
+        }
         return at(Service::Kick);
     }
     if raw.starts_with("YouTube") || raw.starts_with("Youtube") {
+        // Statistics and new subscribers are asked of YouTube's API, which needs the login.
+        if matches!(code, 4012 | 4018) {
+            return vec![Need::Service(Service::YouTube, Level::Login)];
+        }
         return at(Service::YouTube);
     }
     if raw.starts_with("TikTok") {
@@ -386,6 +411,9 @@ mod tests {
             (568, Feature::Predictions),
             (25, Feature::Charity),
             (555, Feature::Ads),
+            (561, Feature::Polls),
+            (99518, Feature::Bits),
+            (99521, Feature::StreamDelay),
         ] {
             assert!(
                 sub_action(code).contains(&Need::TwitchPlan(feature)),
@@ -402,6 +430,8 @@ mod tests {
             (128, Feature::Predictions),
             (139, Feature::Ads),
             (141, Feature::Charity),
+            (125, Feature::Polls),
+            (473, Feature::Polls),
         ] {
             assert!(trigger(code).contains(&Need::TwitchPlan(feature)), "trigger {code}");
         }
@@ -420,6 +450,9 @@ mod tests {
         assert_eq!(service(&trigger(101), Service::Twitch), Some(Level::Login));
         assert_eq!(service(&trigger(35010), Service::Kick), Some(Level::Connected));
         assert_eq!(service(&trigger(4003), Service::YouTube), Some(Level::Connected));
+        // Statistics and new subscribers are read through YouTube's API.
+        assert_eq!(service(&trigger(4012), Service::YouTube), Some(Level::Login));
+        assert_eq!(service(&trigger(4018), Service::YouTube), Some(Level::Login));
         assert_eq!(service(&trigger(41001), Service::TikTok), Some(Level::Connected));
     }
 
@@ -478,7 +511,7 @@ mod tests {
             // The Pear Desktop requests' switches change the template's group, not Pear Desktop.
             let local = category.ends_with("/User Groups")
                 || category == "Twitch/Sub Counter"
-                || code == 550
+                || matches!(code, 550 | 35109 | 35110)
                 || (99930..=99932).contains(&code);
             let wanted = matches!(
                 top,

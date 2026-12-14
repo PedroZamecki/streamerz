@@ -1480,6 +1480,7 @@ async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::o
         let conn_id = id.as_deref().unwrap_or("default");
         if let Ok(mut inv) = crate::core::outputs::discover(obs.as_ref(), conn_id).await {
             crate::core::outputs::apply_prefs(&mut inv, &prefs);
+            crate::core::outputs::seen_outputs(e, conn_id, &inv);
             inventories.push((name.clone(), inv));
         }
         if let Ok(status) = obs.send_request(id.as_deref(), "GetStreamStatus", json!({})).await {
@@ -2115,6 +2116,52 @@ fn details_line(info: &Info, i: usize) -> Option<(&'static str, String)> {
     }
 }
 
+/// A TikTok room can already contain replacement characters. Only suggest a missing
+/// emoji suffix when two other cards agree. Never change the source title or an edit.
+fn suggested_title(seen: &Seen) -> Option<String> {
+    let room = &seen.info[TIKTOK];
+    let prefix = room.title.trim_end_matches(char::REPLACEMENT_CHARACTER);
+    let missing = room.title[prefix.len()..].chars().count();
+    let prefix = prefix.trim_end();
+    if room.next
+        || !(1..=12).contains(&missing)
+        || prefix.chars().count() < 12
+        || prefix.contains(char::REPLACEMENT_CHARACTER)
+    {
+        return None;
+    }
+    let mut matches = 0;
+    let mut suggestion = None;
+    for i in [TWITCH, KICK, YOUTUBE] {
+        let other = &seen.info[i];
+        if !seen.access.shown[i] || other.next || other.upcoming || !other.error.is_empty() {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (room.last_at.or(room.since), other.last_at.or(other.since)) {
+            if a.abs_diff(b) > 900 {
+                continue;
+            }
+        }
+        let Some(rest) = other.title.strip_prefix(prefix) else {
+            continue;
+        };
+        let parts = crate::emotes::split(rest.trim_start());
+        let count = parts.iter().take_while(|(_, picture)| picture.is_some()).count();
+        if count == 0 {
+            continue;
+        }
+        let suffix: String = parts[..count].iter().map(|(text, _)| *text).collect();
+        if count != missing || suggestion.as_ref().is_some_and(|previous| previous != &suffix) {
+            return None;
+        }
+        suggestion = Some(suffix);
+        matches += 1;
+    }
+    suggestion
+        .filter(|_| matches >= 2)
+        .map(|suffix| format!("{prefix} {suffix}"))
+}
+
 /// One platform's card: its state in a word (the reason on hover), what it shows now (the title, then
 /// the category and tags as chips, then the live, its ads and what's wrong), and its buttons.
 fn platform_card(seen: &Seen, i: usize) -> Value {
@@ -2187,7 +2234,27 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
             _ if i == TIKTOK && info.live == Some(true) => (tr("stream.tiktok_title_unknown"), true),
             _ => (tr("stream.no_title"), true),
         };
-        card["headline"] = headline.into();
+        let suggestion = (i == TIKTOK).then(|| suggested_title(seen)).flatten();
+        if suggestion.is_some() {
+            lines.push(json!({"icon": "info", "text": tr("stream.emoji_suggested"), "muted": true}));
+        } else if i == TIKTOK && headline.contains(char::REPLACEMENT_CHARACTER) {
+            lines.push(json!({"icon": "info", "text": tr("stream.emoji_missing"), "muted": true}));
+        }
+        let display = suggestion.as_deref().unwrap_or(headline);
+        let cleaned;
+        let display = if i == TIKTOK && display.contains(char::REPLACEMENT_CHARACTER) {
+            cleaned = display.replace(char::REPLACEMENT_CHARACTER, " ");
+            cleaned.as_str()
+        } else {
+            display
+        };
+        card["headline"] = if display.trim().is_empty() {
+            tr("stream.no_title").into()
+        } else if display.contains(['\n', '\r']) || display.contains("  ") {
+            display.split_whitespace().collect::<Vec<_>>().join(" ").into()
+        } else {
+            display.trim().into()
+        };
         card["headlineMuted"] = muted.into();
         let mut chips = Vec::new();
         if !info.category.is_empty() {
@@ -2360,7 +2427,10 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
         lines.push(json!({"icon":"info", "text":tr("stream.ads_unavailable"), "muted":true}));
     }
     card["lines"] = lines.into();
-    if (i == KICK && info.ads_login)
+    if access.state[i] == "stream.state_read_only" {
+        list.retain(|button| button["enabled"] != false);
+        list.push(accounts_button(&key("accounts")));
+    } else if (i == KICK && info.ads_login)
         || access.state[i] == "stream.state_login"
         || (i == TIKTOK && matches!(access.state[i], "stream.state_offline" | "stream.state_setup"))
     {
@@ -4078,12 +4148,8 @@ mod tests {
         assert_eq!(twitch["state"]["text"], tr("stream.state_read_only"));
         assert_eq!(twitch["state"]["tip"], "moderator");
         assert_eq!(twitch["lines"][0]["text"], "moderator");
-        let edit = find_button(&sections, "twitch.edit");
-        assert_eq!(
-            (edit["enabled"].as_bool(), edit["tooltip"].as_str()),
-            (Some(false), Some("moderator"))
-        );
-        assert_eq!(find_button(&sections, "twitch.marker")["enabled"], false);
+        assert_eq!(twitch["buttons"].as_array().unwrap().len(), 1);
+        assert_eq!(twitch["buttons"][0]["go"], "Accounts");
         // Kick can be changed: no title is said as such, its ads too.
         let kick = card(&sections, "kick");
         assert_eq!(kick["state"]["health"], "up");
@@ -4136,6 +4202,28 @@ mod tests {
         let actions = page[0]["rows"][0]["control"]["buttons"].as_array().unwrap();
         assert!(actions.iter().all(|b| b["enabled"] != false));
         assert!(actions.iter().all(|b| b["keepLabel"] == true));
+    }
+
+    #[test]
+    fn damaged_tiktok_titles_need_two_agreeing_emoji_sources_for_display_only() {
+        let mut seen = ready([false; 4]);
+        seen.info[TIKTOK].title = "A long stream title���".into();
+        seen.info[KICK].title = "A long stream title\n👁👅👁".into();
+        assert_eq!(platform_card(&seen, TIKTOK)["headline"], "A long stream title");
+        assert_eq!(platform_card(&seen, KICK)["headline"], "A long stream title 👁👅👁");
+        seen.info[TWITCH].title = "A long stream title👁👅👁 | !commands".into();
+        let card = platform_card(&seen, TIKTOK);
+        assert_eq!(card["headline"], "A long stream title 👁👅👁");
+        assert_eq!(card["lines"][0]["text"], tr("stream.emoji_suggested"));
+        assert_eq!(seen.info[TIKTOK].title, "A long stream title���");
+        seen.info[YOUTUBE].title = "A long stream title 👁👅🔥".into();
+        assert!(suggested_title(&seen).is_none());
+        seen.info[YOUTUBE].title.clear();
+        seen.info[TIKTOK].last_at = Some(1000);
+        seen.info[KICK].last_at = Some(2000);
+        assert!(suggested_title(&seen).is_none());
+        seen.info[TIKTOK].title = "A long stream title 🔥".into();
+        assert_eq!(platform_card(&seen, TIKTOK)["headline"], "A long stream title 🔥");
     }
 
     #[test]

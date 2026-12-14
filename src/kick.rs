@@ -5,6 +5,9 @@
 //! - Official Kick API v1 with OAuth (client ID + secret) for sending chat, moderation, and channel updates.
 //! - Triggers (35001..=35025) and sub-actions (35001..=35043, 35101..=35113).
 
+pub(crate) mod follows;
+pub(crate) mod session;
+
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
@@ -121,6 +124,20 @@ pub struct KickConfig {
     pub chatroom_id: Option<u64>,
     /// Not connected at start (it is by default, once there is a channel).
     pub manual_connect: bool,
+    /// Where individual follows come from (Kick's Advanced).
+    #[serde(skip_serializing_if = "follows::FollowSource::is_auto")]
+    pub follows: follows::FollowSource,
+    /// Used when `follows` misses a follow: what it delivers waits a few seconds for the main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows_fallback: Option<follows::FollowSource>,
+    /// The switch `follows` replaced: on, it meant the relay (or the user's own app). Kept until a
+    /// choice is made, then dropped.
+    #[serde(rename = "followWebhook", skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_follow_webhook: bool,
+    /// The kick.com website's `session_token` (URL-decoded), for the unofficial session source.
+    /// Sealed with the other secrets.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_token: String,
     pub client_id: String,
     pub client_secret: String,
     pub broadcaster: Option<KickAccount>,
@@ -128,6 +145,23 @@ pub struct KickConfig {
 }
 
 impl KickConfig {
+    /// The Follows choice, the old switch read as the relay.
+    pub fn follow_source(&self) -> follows::FollowSource {
+        match self.follows {
+            follows::FollowSource::Auto if self.legacy_follow_webhook => follows::FollowSource::Relay,
+            chosen => chosen,
+        }
+    }
+
+    /// The fallback for follows, when it is a source other than the main one (none for Automatic,
+    /// which has its own order, and for Off).
+    pub fn follow_fallback(&self) -> Option<follows::FollowSource> {
+        use follows::FollowSource::{Auto, Off};
+        let main = self.follow_source();
+        self.follows_fallback
+            .filter(|f| !matches!(main, Auto | Off) && !matches!(f, Auto | Off) && *f != main)
+    }
+
     fn refresh_target(&mut self, bot: bool, login: &KickAccount, credentials: (&str, &str)) -> Option<&mut KickToken> {
         if (self.client_id.as_str(), self.client_secret.as_str()) != credentials {
             return None;
@@ -256,6 +290,36 @@ impl ConnectionCommand for KickCmd {
 
 const REPLY_ERRORS: ReplyErrors = ReplyErrors::new("Kick runner is down");
 
+fn edited_tags(live: &Value, tag: &str, add: bool) -> Result<Option<Vec<String>>, String> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Err("Enter a Kick tag".into());
+    }
+    let mut tags = live
+        .pointer("/data/0/tags")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|s| s.as_str().map(String::from))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or("Kick did not return the live tags. No tags were changed")?;
+    let has = |s: &String| s.eq_ignore_ascii_case(tag);
+    if tags.iter().any(has) == add {
+        return Ok(None);
+    }
+    if add {
+        if tags.len() >= 10 {
+            return Err("Kick allows up to 10 tags".into());
+        }
+        tags.push(tag.into());
+    } else {
+        tags.retain(|s| !has(s));
+    }
+    Ok(Some(tags))
+}
+
 impl KickHandle {
     /// A test's handle that dropped its connection (Disconnect keeps the handle).
     #[cfg(test)]
@@ -264,22 +328,55 @@ impl KickHandle {
     }
 
     pub async fn send_message(&self, text: &str, use_bot: bool, fallback: bool) -> Result<(), String> {
-        ask(&self.tx, REPLY_ERRORS, |resp| KickCmd::SendMessage {
-            text: text.to_string(),
-            use_bot,
-            fallback,
-            resp,
-        })
-        .await
+        self.send_chat_parts(text, None, use_bot, fallback).await
     }
 
     pub async fn reply_message(&self, text: &str, reply_id: &str, use_bot: bool, fallback: bool) -> Result<(), String> {
-        ask(&self.tx, REPLY_ERRORS, |resp| KickCmd::ReplyToMessage {
-            text: text.to_string(),
-            reply_id: reply_id.to_string(),
-            use_bot,
-            fallback,
-            resp,
+        self.send_chat_parts(text, Some(reply_id), use_bot, fallback).await
+    }
+
+    async fn send_chat_parts(
+        &self,
+        text: &str,
+        mut parent: Option<&str>,
+        use_bot: bool,
+        fallback: bool,
+    ) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Err("Kick: the message is empty".into());
+        }
+        // Kick and Twitch both accept 500 characters. At most four UTF-8 bytes per
+        // scalar also keeps each part below Kick's separate 2,048-byte limit.
+        if text.len() <= crate::twitch::MAX_CHAT_CHARS {
+            return self.send_chat_part(text.to_owned(), parent, use_bot, fallback).await;
+        }
+        for part in crate::twitch::split_chat_message(text) {
+            self.send_chat_part(part, parent.take(), use_bot, fallback).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_chat_part(
+        &self,
+        text: String,
+        parent: Option<&str>,
+        use_bot: bool,
+        fallback: bool,
+    ) -> Result<(), String> {
+        ask(&self.tx, REPLY_ERRORS, |resp| match parent {
+            Some(id) => KickCmd::ReplyToMessage {
+                text,
+                reply_id: id.to_owned(),
+                use_bot,
+                fallback,
+                resp,
+            },
+            None => KickCmd::SendMessage {
+                text,
+                use_bot,
+                fallback,
+                resp,
+            },
         })
         .await
     }
@@ -309,6 +406,21 @@ impl KickHandle {
             resp,
         })
         .await
+    }
+
+    /// Kick omits tags from /channels. Refuse to replace an unknown list with a single tag.
+    pub async fn change_tag(&self, uid: u64, tag: &str, add: bool) -> Result<(), String> {
+        if uid == 0 {
+            return Err("Log in to Kick before editing tags".into());
+        }
+        let live = self
+            .api("GET", &format!("/users/livestreams?user_id={uid}"), None)
+            .await?;
+        if let Some(tags) = edited_tags(&live, tag, add)? {
+            self.api("PATCH", "/channels", Some(json!({"custom_tags":tags})))
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn set_channel_tags(&self, tags: Vec<String>) -> Result<(), String> {
@@ -635,7 +747,11 @@ impl Runner {
         if let Some(r) = reply_id.filter(|r| !r.is_empty()) {
             body["reply_to_message_id"] = json!(r);
         }
-        api(&token, "POST", "/chat", Some(body)).await.map(drop)
+        let reply = api(&token, "POST", "/chat", Some(body)).await?;
+        if reply["data"]["is_sent"] == false {
+            return Err("Kick did not send the chat message".into());
+        }
+        Ok(())
     }
 
     async fn set_channel_title_api(&self, title: &str) -> Result<(), String> {
@@ -771,7 +887,8 @@ fn monitor_pusher(
         tokio::select! {
             biased;
             () = logout => disconnect_pusher(&engine, &connected),
-            () = reader => {}
+            () = reader => {},
+            () = follows::watch_channel(&engine) => {}
         }
     }
 }
@@ -806,7 +923,7 @@ pub async fn delete_message(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>
 pub const KICK_REDIRECT: &str = "http://127.0.0.1:45563/callback";
 const KICK_TOKEN_URL: &str = "https://id.kick.com/oauth/token";
 const KICK_SCOPES: &str =
-    "user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage events:subscribe channel:rewards:read channel:rewards:write ads:read ads:write";
+    "user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage events:subscribe channel:rewards:read channel:rewards:write ads:read ads:write kicks:read";
 /// The bot only chats.
 const KICK_BOT_SCOPES: &str = "user:read chat:write";
 
@@ -959,7 +1076,8 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>, bot: bool) -> Result<KickAc
         None
     };
     let id = app.as_ref().map_or(id, |(app, _)| app.clone());
-    let l = crate::oauth::Login::bind(45563, "/callback").await?;
+    let mut l = crate::oauth::Login::bind(45563, "/callback").await?;
+    l.service = "Kick";
     let e = crate::commands::url_encode;
     // `redirect=127.0.0.1` first: kick.com rewrites the first 127.0.0.1 in the URL to localhost
     // (Kick's documented workaround), which would break the redirect_uri match.
@@ -1965,17 +2083,7 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 ..Default::default()
             });
         }
-        "FollowersUpdated" => {
-            // Also sent on unfollows and with no name for some; only named follows fire.
-            let name = data["username"].as_str().unwrap_or("");
-            if name.is_empty() || data["followed"] == false {
-                return;
-            }
-            let id = data.get("user_id").or_else(|| data.get("id"));
-            kick_user(&mut args, &json!({"username": name, "id": id}));
-            args.insert("followersCount".into(), data["followersCount"].clone());
-            kick(engine, T_KICK_FOLLOW, "KickFollow", "Follow", &args);
-        }
+        "FollowersUpdated" => follows::pusher(engine, channel, data),
         "StreamerIsLive" | "LivestreamStarted" | "StreamOnline" => {
             let l = &data["livestream"];
             let started = l["created_at"].as_str().map_or_else(now, String::from);
@@ -2976,7 +3084,7 @@ mod tests {
         };
         config.actions = serde_json::from_value(json!({"actions": [
             on("authed", T_KICK_AUTHENTICATED), on("up", T_KICK_CONNECTED), on("down", T_KICK_DISCONNECTED),
-            on("pin", T_KICK_MESSAGE_PINNED)]}))
+            on("pin", T_KICK_MESSAGE_PINNED), on("follow", T_KICK_FOLLOW)]}))
         .unwrap();
 
         let (tx, _rx) = watch::channel(config);
@@ -3007,7 +3115,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut ran: Vec<String> = engine.history().iter().map(|r| r.name.clone()).collect();
         ran.sort();
-        assert_eq!(ran, ["authed", "down", "pin", "up"]);
+        assert_eq!(ran, ["authed", "down", "follow", "pin", "up"]);
+        let history = engine.history();
+        let follow = history.iter().find(|r| r.name == "follow").unwrap();
+        assert_eq!(follow.args["user"], "Follower1");
+        assert_eq!(follow.args["userId"], 55);
     }
 
     /// A socket that goes quiet (no close, no pong) is dropped and opened again: chat didn't just stop.
@@ -3374,10 +3486,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn kick_long_command_lists_are_sent_in_order_and_stop_on_failure() {
+        let (kick, mut rx) = KickHandle::detached();
+        let list = (0..150).map(|i| format!("!ação{i}")).collect::<Vec<_>>().join(", ");
+        let receive = async {
+            let mut parts = Vec::new();
+            loop {
+                let KickCmd::SendMessage {
+                    text,
+                    use_bot,
+                    fallback,
+                    resp,
+                } = rx.recv().await.unwrap()
+                else {
+                    panic!("expected a chat message")
+                };
+                assert!(use_bot && fallback && text.len() <= 2048 && text.chars().count() <= 500);
+                parts.push(text);
+                resp.send(Ok(())).unwrap();
+                if parts.join(" ").len() >= list.len() {
+                    break;
+                }
+            }
+            assert!(parts.len() > 1);
+            assert_eq!(parts.join(" "), list);
+        };
+        let (sent, ()) = tokio::join!(kick.send_message(&list, true, true), receive);
+        sent.unwrap();
+        let long = "😀".repeat(1100);
+        let receive = async {
+            let KickCmd::ReplyToMessage {
+                reply_id, text, resp, ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("expected reply")
+            };
+            assert_eq!(reply_id, "parent");
+            assert_eq!(text.len(), 2000);
+            resp.send(Ok(())).unwrap();
+            let KickCmd::SendMessage { resp, .. } = rx.recv().await.unwrap() else {
+                panic!("only the first part replies")
+            };
+            resp.send(Err("refused".into())).unwrap();
+        };
+        let (sent, ()) = tokio::join!(kick.reply_message(&long, "parent", false, false), receive);
+        assert_eq!(sent.unwrap_err(), "refused");
+        assert!(kick.send_message("  ", false, false).await.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tag_changes_preserve_the_current_live_tags() {
+        let stream = json!({"data":[{"tags":["a","b"]}]});
+        assert_eq!(edited_tags(&stream, "C", true).unwrap().unwrap(), ["a", "b", "C"]);
+        assert_eq!(edited_tags(&stream, "B", false).unwrap().unwrap(), ["a"]);
+        assert!(edited_tags(&stream, "A", true).unwrap().is_none());
+        for data in [json!([]), json!([{}]), json!([{"tags":[1]}])] {
+            assert!(edited_tags(&json!({"data":data}), "C", true).is_err());
+        }
+        assert!(edited_tags(&json!({"data":[{"tags":vec!["a";10]}]}), "b", true).is_err());
+    }
+
     #[test]
     fn kick_ads_and_tags_metadata() {
         assert!(super::KICK_SCOPES.contains("ads:read"));
         assert!(super::KICK_SCOPES.contains("ads:write"));
+        assert!(super::KICK_SCOPES.contains("kicks:read"));
 
         // Verify triggers registered
         assert_eq!(

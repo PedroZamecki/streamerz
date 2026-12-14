@@ -86,7 +86,8 @@ pub mod fakes {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    /// Answers OBS requests from a table and keeps every request it got.
+    /// Answers OBS requests from a table (by type, or `Type#name` for one scene, source or input) and
+    /// keeps every request it got.
     #[derive(Default)]
     pub struct FakeObs {
         pub answers: RefCell<HashMap<String, Value>>,
@@ -119,7 +120,18 @@ pub mod fakes {
             self.seen
                 .borrow_mut()
                 .push((connection_id.map(String::from), request_type.into(), request_data));
-            let answer = self.answers.borrow().get(request_type).cloned();
+            // An answer for one scene, source or input (`Type#name`) before the one for every request.
+            let named = ["sceneName", "sourceName", "inputName"].iter().find_map(|key| {
+                self.seen
+                    .borrow()
+                    .last()
+                    .and_then(|r| r.2[*key].as_str().map(str::to_owned))
+            });
+            let answers = self.answers.borrow();
+            let answer = named
+                .and_then(|name| answers.get(&format!("{request_type}#{name}")))
+                .or_else(|| answers.get(request_type))
+                .cloned();
             Box::pin(async move { answer.ok_or_else(|| format!("no answer for {request_type}")) })
         }
         fn send_batch<'a>(

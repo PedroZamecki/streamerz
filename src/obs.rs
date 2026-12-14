@@ -701,6 +701,11 @@ async fn run_conn_loop(
                                             engine.emit("Obs", "Connected", || json!(args));
                                             crate::core::preflight::on_obs_connected(&engine, &info.id);
                                             tokio::task::spawn_local(publish_catalog(engine.clone(), info.id.clone()));
+                                            // Already streaming when it connected (or when Streamerz started).
+                                            tokio::task::spawn_local(crate::core::outputs::refresh_streaming(
+                                                engine.clone(),
+                                                info.id.clone(),
+                                            ));
                                             break;
                                         }
                                     }
@@ -913,6 +918,7 @@ async fn publish_catalog(engine: Rc<Engine>, connection: String) {
 
 fn fire_disconnected(engine: &Rc<Engine>, info: &ObsConnInfo) {
     crate::core::outputs::reset_connection(&info.id);
+    crate::core::outputs::forget_streaming(&info.id);
     crate::core::stream::obs_changed();
     let args = obs_args(info);
     SEEN.with_borrow_mut(|m| {
@@ -948,6 +954,13 @@ pub(crate) fn handle_obs_message(
             let event_type = d.get("eventType").and_then(Value::as_str).unwrap_or("");
             let event_data = d.get("eventData").and_then(Value::as_object);
             crate::core::outputs::observe(&info.id, event_type, &d["eventData"]);
+            // A multistream or vertical output that started or stopped changes what is streamed.
+            if event_type == "VendorEvent" {
+                let kind = d.pointer("/eventData/eventType").and_then(Value::as_str).unwrap_or("");
+                if kind.contains("start") || kind.contains("stop") {
+                    tokio::task::spawn_local(crate::core::outputs::refresh_streaming(engine.clone(), info.id.clone()));
+                }
+            }
 
             let mut args = obs_args(info);
             args.insert("eventType".into(), event_type.to_string().into());
@@ -1017,6 +1030,7 @@ pub(crate) fn handle_obs_message(
                     }
                     let active = state == "OBS_WEBSOCKET_OUTPUT_STARTED";
                     let info_id = info.id.clone();
+                    tokio::task::spawn_local(crate::core::outputs::refresh_streaming(engine.clone(), info.id.clone()));
                     if active {
                         engine.notify_stream_started();
                         crate::core::stream::obs_changed();

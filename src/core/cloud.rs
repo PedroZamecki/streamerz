@@ -146,6 +146,22 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     Ok(json!({"accepted": true}))
 }
 
+/// A saved Streamerz account signs back in at start (one refresh, no keyring prompt).
+pub fn resume_at_start(engine: &Rc<Engine>) {
+    if !engine.cloud.has_saved() {
+        return;
+    }
+    let engine = engine.clone();
+    tokio::task::spawn_local(async move {
+        let Ok(_operation) = engine.cloud.operation.try_lock() else {
+            return;
+        };
+        if engine.cloud.resume().await.is_ok() {
+            crate::host::changed();
+        }
+    });
+}
+
 async fn run(engine: &Rc<Engine>, what: &str) -> Result<(), String> {
     let result = match what {
         "login" => login(engine).await,
@@ -254,7 +270,7 @@ async fn choose_pack(engine: &Rc<Engine>) -> Result<(), String> {
     Ok(())
 }
 
-async fn login(engine: &Engine) -> Result<(), cloud::Error> {
+pub(super) async fn login(engine: &Engine) -> Result<(), cloud::Error> {
     if engine.cloud.has_session() || engine.cloud.has_saved() {
         return engine.cloud.account().await;
     }

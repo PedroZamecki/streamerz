@@ -27,6 +27,23 @@ pub struct Ask {
     /// How many lines Streamerz's own script adds above the page's first: taken off an error's line,
     /// so it is the line of the file.
     pub script_lines: u64,
+    /// Also give the picture in the answer (`inlineImage`), small enough for an assistant to look at.
+    pub inline: bool,
+}
+
+/// The longest side of a picture given in the answer: a larger page is scaled down to it.
+pub const INLINE_SIDE: u32 = 1280;
+/// The most base64 a picture in the answer may take (about 2 MB of PNG); past it, a JPEG is given.
+pub const INLINE_BASE64: usize = 2_800_000;
+
+/// How much a picture of `width` by `height` is scaled for the answer.
+pub fn inline_scale(width: u32, height: u32) -> f64 {
+    let longest = width.max(height).max(1);
+    if longest <= INLINE_SIDE {
+        1.0
+    } else {
+        f64::from(INLINE_SIDE) / f64::from(longest)
+    }
 }
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -173,11 +190,7 @@ pub(crate) fn launch(width: u32, height: u32, mute: bool) -> Result<Browser, Str
 
 /// `launch`, with `extra` switches for the browser.
 pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -> Result<Browser, String> {
-    use crate::browsers::BrowserEngine;
-    let browser = crate::browsers::installed()
-        .into_iter()
-        .find(|b| matches!(b.engine, BrowserEngine::Chromium | BrowserEngine::Edge))
-        .ok_or("This needs Chrome, Chromium, Brave or Edge on this computer, and none was found.")?;
+    let browser = chromium()?;
     sweep_stale_profiles();
     let profile = std::env::temp_dir().join(format!(
         "{PROFILE_PREFIX}{}-{}",
@@ -203,6 +216,32 @@ pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -
         command.arg("--mute-audio");
     }
     command.args(extra);
+    start(command, profile, browser.name)
+}
+
+/// A Chromium browser found on this computer.
+fn chromium() -> Result<crate::browsers::Browser, String> {
+    use crate::browsers::BrowserEngine;
+    crate::browsers::installed()
+        .into_iter()
+        .find(|b| matches!(b.engine, BrowserEngine::Chromium | BrowserEngine::Edge))
+        .ok_or_else(|| "This needs Chrome, Chromium, Brave or Edge on this computer, and none was found.".into())
+}
+
+/// A Chromium browser's window on `url`, for the person to use, with the profile folder `profile`
+/// (new, removed with the browser) and its debugging socket open.
+pub(crate) fn launch_window(profile: PathBuf, url: &str) -> Result<Browser, String> {
+    let browser = chromium()?;
+    std::fs::create_dir(&profile).map_err(|e| format!("cannot make a folder for the browser: {e}"))?;
+    let mut command = std::process::Command::new(&browser.exe);
+    command
+        .arg("--remote-debugging-port=0")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(["--no-first-run", "--no-default-browser-check", "--new-window", url]);
+    start(command, profile, browser.name)
+}
+
+fn start(command: std::process::Command, profile: PathBuf, name: &str) -> Result<Browser, String> {
     // In Flatpak, the browser is the host's. It ends with Streamerz, also when Streamerz is killed
     // (a TikTok live's browser runs for hours).
     let mut command = tokio::process::Command::from(crate::sandbox::on_host_tied(command));
@@ -224,11 +263,11 @@ pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -
     let mut started = Browser {
         child: None,
         profile,
-        name: browser.name.to_string(),
+        name: name.to_string(),
         #[cfg(windows)]
         _job: None,
     };
-    let child = child.map_err(|e| format!("cannot start {}: {e}", browser.name))?;
+    let child = child.map_err(|e| format!("cannot start {name}: {e}"))?;
     #[cfg(windows)]
     {
         started._job = crate::core::renderer_job::RendererJob::attach(&child).ok();
@@ -399,11 +438,39 @@ async fn drive(profile: &std::path::Path, ask: &Ask, ready: impl FnOnce()) -> Re
     tokio::fs::write(&path, &png)
         .await
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mut inline = Value::Null;
+    if ask.inline {
+        // The browser scales the picture down itself: no image code in Streamerz.
+        let scale = inline_scale(ask.width, ask.height);
+        let size = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+        let clip = json!({"x": 0, "y": 0, "width": ask.width, "height": ask.height, "scale": scale});
+        let mut data = if scale < 1.0 {
+            call!(page, "Page.captureScreenshot", json!({"format": "png", "clip": clip}))?["data"].clone()
+        } else {
+            shot["data"].clone()
+        };
+        let mut mime = "image/png";
+        let see_through = backdrop(&ask.background)["a"] == 0;
+        if data.as_str().map_or(0, str::len) > INLINE_BASE64 && !see_through {
+            data = call!(
+                page,
+                "Page.captureScreenshot",
+                json!({"format": "jpeg", "quality": 80, "clip": clip})
+            )?["data"]
+                .clone();
+            mime = "image/jpeg";
+        }
+        if data.as_str().is_some_and(|d| !d.is_empty() && d.len() <= INLINE_BASE64) {
+            inline = json!({"data": data, "mimeType": mime, "width": size(ask.width), "height": size(ask.height)});
+        }
+    }
     let _ = call!(none, "Browser.close", json!({}));
-    Ok(
-        json!({"path": path.display().to_string(), "width": ask.width, "height": ask.height, "bytes": png.len(),
-        "console": console, "errors": errors}),
-    )
+    let mut out = json!({"path": path.display().to_string(), "width": ask.width, "height": ask.height, "bytes": png.len(),
+        "console": console, "errors": errors});
+    if !inline.is_null() {
+        out["inlineImage"] = inline;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -494,6 +561,15 @@ mod tests {
             browser.close(Duration::ZERO).await;
             assert!(!profile.exists() && !std::path::Path::new(&format!("/proc/{pid}")).exists());
         });
+    }
+
+    #[test]
+    fn a_large_page_is_scaled_down_for_the_answer() {
+        assert_eq!(inline_scale(1280, 720), 1.0);
+        assert_eq!(inline_scale(320, 180), 1.0);
+        assert_eq!(inline_scale(1920, 1080), 1280.0 / 1920.0);
+        assert_eq!(inline_scale(1080, 1920), 1280.0 / 1920.0);
+        assert_eq!(inline_scale(0, 0), 1.0);
     }
 
     #[test]

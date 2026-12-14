@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>{{title}} | Streamerz</title>
+<style>
+* { box-sizing: border-box }
+body {
+  --accent: #047857;
+  --paper: white;
+  --line: #e4e4e7;
+  --quiet: #52525b;
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  color: #18181b;
+  background: #f4f4f5;
+  font: 16px/1.55 system-ui, sans-serif;
+  text-align: center;
+}
+.error { --accent: #be123c }
+.warning { --accent: #a16207 }
+@media (prefers-color-scheme: dark) {
+  body {
+    --accent: #6ee7b7;
+    --paper: #18181b;
+    --line: #303036;
+    --quiet: #b4b4be;
+    color: #fafafa;
+    background: #101012;
+  }
+  .error { --accent: #fda4af }
+  .warning { --accent: #fcd34d }
+}
+main { width: min(100%, 30rem); min-width: 0; overflow-wrap: anywhere }
+header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: 20px;
+  font-weight: 680;
+  letter-spacing: -.04em;
+  margin-bottom: 24px;
+}
+section {
+  padding: 42px clamp(20px, 6vw, 46px);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--paper);
+  box-shadow: 0 12px 40px #0000000a, 0 2px 4px #00000006;
+}
+.status {
+  display: grid;
+  place-items: center;
+  width: 68px;
+  height: 68px;
+  margin: auto;
+  border-radius: 50%;
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.status svg {
+  display: none;
+  width: 36px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ok .status .ok, .error .status .error, .warning .status .warning { display: block }
+h1 { margin: 22px 0 10px; font-size: 1.65rem; letter-spacing: -.04em; line-height: 1.2; text-wrap: balance }
+p { margin: 0; color: var(--quiet); text-wrap: balance }
+.detail { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); font-size: .875rem }
+.detail:empty { display: none }
+@media (prefers-reduced-motion: no-preference) {
+  section { animation: enter .24s ease-out }
+  @keyframes enter { from { opacity: 0; transform: translateY(6px) } }
+}
+</style>
+</head>
+<body class="{{kind}}">
+<main>
+<header><svg aria-hidden="true" width="29" height="29" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.2" baseProfile="tiny" viewBox="0 0 1080 1080"><defs><linearGradient id="linear-gradient-1" x1="191.762" y1="986.62" x2="891.762" y2="93.38" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#93278f"/><stop offset="1" stop-color="#1b1464"/></linearGradient></defs><g id="Layer_2" data-name="Layer 2"><g><path d="M891.762 93.38 L422.845 93.38 C295.221 93.38 191.762 193.36 191.762 316.69 C191.762 440.021 295.221 540 422.845 540 L660.679 540 C788.303 540 891.762 639.979 891.762 763.31 C891.762 886.64 788.303 986.62 660.679 986.62 L191.762 986.62" fill="none" stroke="#ffffff" stroke-width="185" stroke-linecap="round" stroke-linejoin="round"/><path d="M412.296 316.691 L890 316.691 L193.524 761.692 L683.43 761.692" fill="none" stroke="#ffffff" stroke-width="185" stroke-linecap="round" stroke-linejoin="round"/></g></g><g id="Layer_1" data-name="Layer 1"><g><path d="M891.762 93.38 L422.845 93.38 C295.221 93.38 191.762 193.36 191.762 316.69 C191.762 440.021 295.221 540 422.845 540 L660.679 540 C788.303 540 891.762 639.979 891.762 763.31 C891.762 886.64 788.303 986.62 660.679 986.62 L191.762 986.62" fill="none" stroke="url(#linear-gradient-1)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M412.296 316.691 L890 316.691 L193.524 761.692 L683.43 761.692" fill="none" stroke="url(#linear-gradient-1)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M891.762 93.38 L422.845 93.38 C295.221 93.38 191.762 193.36 191.762 316.69 C191.762 440.021 295.221 540 422.845 540 L660.679 540 C788.303 540 891.762 639.979 891.762 763.31 C891.762 886.64 788.303 986.62 660.679 986.62 L191.762 986.62" fill="none" stroke="url(#linear-gradient-1)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/><path d="M412.296 316.691 L890 316.691 L193.524 761.692 L683.43 761.692" fill="none" stroke="url(#linear-gradient-1)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/></g></g></svg>Streamerz</header>
+<section>
+<div class="status" aria-hidden="true">
+<svg class="ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+<svg class="error" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>
+<svg class="warning" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><circle cx="12" cy="17" r=".5"/></svg>
+</div>
+<h1>{{title}}</h1>
+<p>{{message}}</p>
+<p class="detail">{{detail}}</p>
+</section>
+</main>
+</body>
+</html>

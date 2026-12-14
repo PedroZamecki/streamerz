@@ -1,5 +1,174 @@
 # Streamerz plan
 
+## Version 1.15.0
+
+Both repositories move together: `release/1.15.0` here, `feat/web-redesign-1.15` in streamerz-web (on top of
+the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay backward compatible.
+
+### Fixes from 1.14.0
+
+- [x] On the Stream page, show useful actions on read-only cards and collapse title line breaks.
+  When TikTok loses trailing characters, suggest emoji only if two other matching titles agree.
+  Label the suggestion and keep it out of saved titles and edits.
+- [x] Start alert setup with local tokens, limit sign-in time and retry dropped sockets automatically.
+  Keep hosted Streamlabs off during review and StreamElements off pending registration.
+
+
+- [x] Split long Kick command responses at word boundaries. Send the parts in order,
+  link only the first part to a parent message and stop if Kick rejects a part.
+
+- [ ] Kick follows: use signed individual `channel.followed` events for the watched broadcaster. The hosted relay and the local app route require live verification and deployment before this is complete.
+
+- [x] Streamerz account resumes at start: a saved sign-in is unlocked without a keyring prompt and
+  refreshed once, like Twitch. "Resume sign-in" only shows when the keyring is locked or the API is down.
+- [x] Sign-in pages: the browser tab after every login (Streamerz account, Twitch, Kick, YouTube,
+  Spotify, Streamlabs, StreamElements, own apps) is one small, self-contained page in the Streamerz look,
+  with the result, what to do next and no outside requests. Designed by the design agent.
+- [x] Streamlabs and StreamElements check the Streamerz API before opening the browser: when the
+  Streamerz app isn't available yet (waiting for the provider's review, or the helper is off), the card
+  says so plainly, points to "your own app" or a token, and never sends the user through a login that
+  can only fail. A late refusal names the provider, not Streamerz.
+
+### Kick follows, one by one (owner decision, 2026-12-13: sources in Kick's Advanced settings)
+
+Kick's public chat feed carries no follows (31 minutes on xQc: +491 followers, 0 events). Checked on
+2026-12-13: Kick's own activity feed gets each follow as `FollowerAdded` (follower id, slug, name) on
+`private-channel_<channel id>` of `wss://realtime.us-east-1.platform.kick.com/connection/websocket`
+(Centrifugo). Its channel token comes from `POST web.kick.com/api/v1/realtime/auth/channel` only with the
+kick.com website session (`session_token` as `Bearer`); the official OAuth token, cookies alone or no login
+get an empty token. Kick's documented route is the signed `channel.followed` webhook, which needs a public
+address: Streamer.bot does it through its own website.
+
+- [ ] kick.com session (local, free, nothing on our servers): the user signs in to kick.com once in a
+  browser window Streamerz opens with its own profile, Streamerz keeps the session sealed, opens the
+  realtime connection and the private channel, renews both tokens before they expire (connection 2,700 s,
+  channel 3,600 s), and runs Kick Follow per `FollowerAdded`, without repeats. When Kick stops giving a
+  channel token the card says the kick.com session ended. Undocumented: Kick can change it without warning.
+- [ ] Streamerz relay (official webhooks, on the owner's Cloudflare): only for accounts the owner turns on
+  by hand (later the paid plans from US$0.50); only for the channel of the Kick login on that desktop; the
+  desktop checks Kick's own signature, so the relay can't invent or change a follow; missed follows kept for
+  24 hours.
+- [x] Streamlabs forwards identified Kick follows from its existing socket. Link the same Kick channel
+  in Streamlabs. A quick re-follow was missing from the live sample. Widget tests carry `isTest`.
+- [x] Accounts > Kick > Follows offers Automatic, kick.com session, Streamerz relay, Streamlabs
+  and Off. The old webhook switch migrates to Relay. A personal app uses the local signed callback.
+  Automatic combines the available sources. It checks the watched channel against the Kick login
+  before accepting Streamlabs events. Explicit Streamlabs also works without a Kick login if the user
+  has linked that same channel. No follow is inferred from a change in totals.
+- [x] Expose the choice through `kick_follows` and show limits in the picker, action details, forms,
+  Help and MCP descriptions. Show a setup warning for a missing follow source. Keep unsupported
+  Kick ad events out of the picker and explain them in imported actions.
+- [ ] Verify each source with a real follow on the final desktop build and deploy the gated relay.
+  The earlier live staging run predates the account and channel restrictions.
+
+### Connectors between Streamerz and streamerz-web
+
+- [ ] One versioned contract: `GET /api/v1/capabilities` (which helpers are on, which features the
+  account has, the oldest supported desktop) read once per need, never polled; golden fixtures shared by
+  both repositories' tests. The route and the helper check before a sign-in are done.
+- [ ] "Open in Streamerz" from the website (templates, overlays, packs) through the paired device,
+  never through a local port the page can reach.
+- [ ] MCP and the core expose every account operation (status, back up, restore, packs).
+
+### Website redesign (design agent)
+
+- [x] New look and structure for streamerz.app: home, download, guides, Studio, Marketplace, account,
+  sign-in result pages, in English and pt-BR, keeping its rules (static first, strict CSP, Lucide).
+- [ ] Present live setup backups and AI overlays once they work.
+
+### Live setup backup
+
+Study: OBS reads its collection list only at start and rewrites its files on every switch and on exit,
+and obs-websocket can't import a collection or quit OBS, so a restore writes with OBS closed (Streamerz
+waits for it to exit, writes atomically, offers to start it and checks the result over the websocket).
+OBS's own export carries no media and resets devices. Media doesn't compress and xz or zstd -19 cost over
+200 MB of RAM, so text is deflated (already built in) and media stored as is: no new dependency.
+
+- [x] Inventory (read-only, in Doctor and MCP): which OBS install (native, Flatpak, Snap, portable,
+  Windows), its version, collections, profiles, every file a scene uses (known fields plus any setting
+  holding an existing absolute path or `file://` URL, fonts by name, whole folders for local HTML),
+  plugins the collections need (`plugin_manager/modules.json`, the OBS log) and the secrets to protect.
+- [x] Local snapshots: files stored once by SHA-256 with an index that skips unchanged files, every
+  snapshot complete on its own, one buffer of memory; Streamerz's settings and secrets taken from the
+  running app. Same-computer restore with the existing verify, safety copy and rollback steps. Paths are
+  stored as tokens at their JSON places already (built for the export); secrets are kept apart with the
+  machine protection of `secrets.rs`. On the Backups page and in MCP (`obs_inventory`, `setup_backup`).
+- [ ] Restore preview: what changes per collection and profile, missing plugins (with the Flatpak command
+  when there is one) and fonts, sources needing a camera or window picked, stream keys to paste, an OBS
+  older than the backup. Done: collections, profiles, files, user files left alone, missing plugins and
+  fonts, an older OBS, waiting for OBS to close and Start OBS. Left: the Flatpak command, camera and
+  window picks, stream keys to paste (those come with other computers). A user file with different content is never overwritten (restored files go to
+  `Documents/Streamerz/OBS/<collection>`, visible so Snap OBS can read it); a collection with the same name
+  comes back as "<name> (restored)". Plugin binaries are never copied.
+- [ ] Export as one ZIP (streamed, over 4 GB), paths stored as tokens (`{OBS_CONFIG}`, `{HOME}`,
+  `{VIDEOS}`, `{COLLECTION_ASSETS}`) at recorded places, so restore sets values instead of replacing text.
+  Collections inside use `./files/...`, so OBS alone can import them after unzipping.
+- [ ] Other Linux installs, then Windows and Linux both ways: platform-only sources (PipeWire, xcomposite,
+  v4l2 against window, game and dshow capture, Pulse against WASAPI) mapped to the equivalent kind or
+  flagged for the user; `global.ini [Locations]` never copied blindly.
+- [ ] Secrets (stream keys, OBS's platform tokens, the websocket password) in a separate part: machine
+  protected locally, left out of exports unless the user sets a password (then sealed with `ring`).
+- [x] Choose what goes in a backup, locally and online. The chooser shows estimated sizes for OBS
+  scene collections, OBS profiles, scene media, Streamerz settings, actions and commands, Community
+  data, overlays and sounds. Restoring a selection leaves other Streamerz categories alone.
+  MCP `setup_backup` accepts `kinds` and adds `sizes`, `online_list`, `upload`, `download` and
+  `online_delete`. Unlock online backups in the app only.
+- [ ] Optional: a snapshot when OBS disconnects.
+- [x] Version 1.15.0 ships with local setup backups only. The website has no R2 binding.
+  Online setup backups are off by default. Upload keeps a local copy. Download verifies the files
+  and saves a local copy for preview before restore. Free accounts get 5 MB and one snapshot without
+  scene media or sounds. US$0.50 a month gives 100 MB and five snapshots. US$1 a month gives 300 MB
+  and ten snapshots. Grant plans by hand until checkout is available in streamerz-web.
+- [x] Encrypt the manifest and file parts on the desktop. PBKDF2-HMAC-SHA256 derives a key from
+  the passphrase and account salt. Each computer protects its saved key. AES-256-GCM seals parts of
+  up to 8 MiB with a nonce derived from the content using HMAC. The desktop skips parts the account
+  already has. The server sees categories, dates, sizes and sealed hashes. Names, paths, labels and
+  file contents stay encrypted.
+
+#### Online setup backup contract (v1, both repositories)
+
+Under `/api/v1/desktop/setup/`, with the desktop's access token, behind `SETUP_BACKUP_ENABLED`; sealed
+parts live in the R2 bucket bound as `SETUP_BACKUPS` at `u/<user id>/<hash>`, owned rows in `private`.
+
+- `GET quota`: `{plan, limitBytes, usedBytes, maxSnapshots, media, salt}` (`salt` for the passphrase key,
+  made once per account).
+- `POST parts/check` `{hashes: [...]}` (at most 1,000 SHA-256 hex of sealed parts): `{missing: [...]}`.
+- `PUT parts/<hash>`: the sealed bytes, at most 32 MiB (bigger files go in several parts); the server
+  checks the hash and the quota (413 over it) and stores it once.
+- `GET parts/<hash>`: the sealed bytes, only to their owner.
+- `POST snapshots` `{manifest, parts: [...], label, made, kinds: [...]}` (`manifest` sealed and base64,
+  at most 1 MB; every part already stored): `{id}`; over the snapshot count the oldest goes first.
+- `GET snapshots`: `[{id, label, made, size, kinds}]`; `GET snapshots/<id>`: `{manifest, parts}`;
+  `DELETE snapshots/<id>`: parts no snapshot uses any more are deleted.
+- Errors: `{error}` with `quota_exceeded` (413), `media_not_in_plan` (403), `not_found` (404),
+  `setup_backup_disabled` (404). `GET /api/v1/capabilities` says `setupBackup: true` when it is on.
+
+### AI overlays
+
+Study (Meld Studio's Spark): one generated HTML/CSS/JS page per overlay, three.js shapes and canvas
+particles, no generated media; its strength is the agent loop (write files, read console, run JS in the
+page, fire simulated events, undo points), and its scene screenshot says nothing about masking the camera.
+Streamerz does the same through MCP with any assistant, offline, and with privacy that tests prove.
+Everything below runs only while a tool is called and reuses the Chromium `overlay_shot` already finds.
+
+- [x] Study Meld Studio's AI overlay creation and list what Streamerz needs.
+- [x] Pictures come back inline in MCP results, so assistants without file access see them.
+- [x] `obs_layout`: canvas, scenes, items, positions, groups and filters, every source sorted by kind;
+  unknown kinds count as private, capture and camera settings are never read, other browser sources keep
+  only their host.
+- [x] `obs_stage_shot`: the scene drawn from that layout alone, with a camera silhouette and test patterns
+  for game, screen and window captures, and the real Streamerz overlays in place. Tests prove no
+  screenshot request reaches OBS; the dev `obs_request` and `ui shot` paths can't leak one either.
+- [ ] Animation: timed scenarios stored in the overlay and `overlay_frames` (one contact sheet of frames at
+  set times with movement numbers), checks for broken text (`[object Object]`), long names (`set:edge`),
+  and the page's CPU, frame rate and memory.
+- [ ] Reproduce a screenshot: `overlay_reference` keeps the image and a plan of elements with a confidence
+  each, `overlay_compare` scores each element, the assistant iterates until the score stops improving.
+- [ ] Assets: pinned local copies of three.js and Lottie, downloaded fonts, frames from the user's video
+  or GIF; undo for an assistant's edits (a small history per overlay).
+
+- [ ] Run the full release checks and measure hidden memory and idle CPU with isolated settings.
+
 ## Version 1.14.0
 
 - [x] Accounts and Integrations redesigned: one page per platform with its state, logins and settings;
@@ -322,7 +491,7 @@ version. Implement its phases on that branch, following `AGENTS.md`.
 | Editor | Native GPUI window + tray (starts hidden), with the same tabs and panes as Streamer.bot: Actions (groups tree, sub-actions list, triggers list), Commands, Platforms, Stream Apps, Integrations, Servers/Clients, Settings, Log. The zinc look, dark and light. Tools: action history (last N runs with their args, re-run), pending queue view (running/queued per queue, clear), test trigger (fire any trigger with sample args). |
 | Storage | One `streamerz.json` next to the exe: settings, actions, commands, timers, queues, globals, user data and tokens. Gitignored. Written atomically (temp file + rename) with a `.bak` of the previous version. A save after a failed load keeps the damaged settings in a separate `.damaged` copy. |
 | Twitch | EventSub WebSocket for chat and every event, Helix REST for sub-actions, no IRC. Broadcaster account plus an optional bot account (chat is sent as the bot when set, as in Streamer.bot). Device-code OAuth with our public client ID, so there's no secret in the exe. |
-| Kick | Read through Kick's public Pusher websocket (what kick.com uses): chat, follows, subs, gifts and more, with no login. The official API with OAuth is used to send chat and moderate. Kick requires a secret even for refresh, so the Streamerz Kick app logs in through the Worker's stateless token helper (it adds the secret and stores nothing). The **user's own Kick app** (client ID + secret pasted in Settings) stays the no-server path and wins when set. Official webhooks are optional, through a user-run tunnel to the local HTTP server, with signatures verified (RSA-SHA256, Kick's public key). |
+| Kick | Read through Kick's public Pusher websocket (what kick.com uses): chat, subs, gifts and more, with no login. Individual follows need a source in Accounts > Kick. The official API with OAuth is used to send chat and moderate. Kick requires a secret even for refresh, so the Streamerz Kick app logs in through the Worker's stateless token helper (it adds the secret and stores nothing). The **user's own Kick app** (client ID + secret pasted in Settings) stays the no-server path and wins when set. Official webhooks are optional, through a user-run tunnel to the local HTTP server, with signatures verified (RSA-SHA256, Kick's public key). |
 | YouTube | Read chat and events through InnerTube (what the youtube.com page uses): no quota, no login. The official Data API with Google OAuth, through **the user's own Google client** (Desktop app, pasted in Accounts > YouTube > Advanced, like Kick: nothing shared is shipped) is used to send messages, moderate and set the title/description. If InnerTube breaks, the fallback is the official gRPC `liveChatMessages.streamList`, which Streamer.bot itself uses. |
 | OAuth apps | Twitch has a shared app: a public client ID with no secret (device code). Kick has a shared app whose secret lives only in the Worker, with the user's own app as the fallback. YouTube uses the user's own app. No secret is ever in the repo or the exe. |
 | Security | Tokens and cookies live in the OS keychain (Windows DPAPI, Linux Secret Service; `streamerz.json` with 0600 when there is none), are revoked on logout and never logged. The WebSocket and HTTP servers refuse browser origins other than local ones (`null`, `file://`, localhost) and an allowlist in Servers; clients without an Origin (apps) are unchanged. Importing actions that run programs asks first. Minimum scopes per account. |

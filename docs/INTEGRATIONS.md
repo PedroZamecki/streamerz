@@ -38,8 +38,30 @@ In the Integrations page (Donations & alerts):
   Streamerz asks every 15 s whether your page changed (what DonorDrive asks for), so a donation
   shows up within 15 s.
 
-Each one connects only when it's filled in, and reconnects a minute after it drops. Tip, Donation and
-Charity Donation triggers have Streamer.bot's Range (Min and Max amount).
+Tip, Donation and Charity Donation triggers can filter by minimum and maximum amount.
+
+### Connect alerts in 1.15.0
+
+Both public sign-ins are off. Open **Integrations**, choose **Donations & alerts**, then **Set up**.
+Leave **Legacy token (local)** selected and paste the token only into its masked field. Choose
+**Save and connect**. Select the right channel in StreamElements before copying its JWT. For
+Kick follows, the Kick account linked in Streamlabs must match the watched channel.
+
+Streamlabs and StreamElements reconnect automatically after a temporary failure. The first
+retry is after two seconds. Delays double up to one minute. A socket that never finishes
+sign-in times out after 15 seconds. A refused local token needs attention. Check the selected
+channel and replace a revoked token in Settings. Disconnect stops retries and keeps the token.
+Use **Forget credentials** to remove the saved sign-in from the app.
+
+For a private OAuth test, choose **Your own app (local)** and register the exact callback
+shown in the form. Enter the client ID and secret locally. The Streamlabs app requests
+only `socket.token`. Before approval the app owner must whitelist the testing account.
+StreamElements needs a registered client for OAuth. A personal JWT works without one.
+
+- [Streamlabs application registration](https://dev.streamlabs.com/docs/register-your-application)
+- [Streamlabs API scopes](https://dev.streamlabs.com/docs/scopes)
+- [StreamElements personal access](https://github.com/StreamElements/api-docs/blob/main/docs/Personal%20Access.md)
+- [StreamElements OAuth](https://github.com/StreamElements/api-docs/blob/main/docs/OAuth2.md)
 
 ## Webhooks and remote integrations
 

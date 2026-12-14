@@ -513,6 +513,53 @@ mod tests {
 
     /// The built-ins are ordinary commands, on every platform, each with its own alias.
     #[test]
+    fn kick_commands_list_reaches_chat_in_order() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({}));
+            let (kick, mut sent) = crate::kick::KickHandle::detached();
+            engine.set_kick(kick);
+            let names: Vec<_> = (0..100).map(|i| format!("!item{i:03}")).collect();
+            engine.change(|c| {
+                c.commands.push(defaults().remove(0));
+                for name in &names {
+                    c.commands.push(
+                        json!({"command":name,"sources":2097152,"id":crate::engine::uuid()})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    );
+                }
+            });
+            let chat = crate::commands::Chat {
+                platform: "kick".into(),
+                source: 2097152,
+                user_id: "1".into(),
+                user: "viewer".into(),
+                text: "!commands".into(),
+                ..Default::default()
+            };
+            assert_eq!(engine.chat(&chat), 1);
+            let mut parts = Vec::new();
+            for _ in 0..3 {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(3), sent.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let crate::kick::KickCmd::SendMessage { text, resp, .. } = msg else {
+                    panic!("expected chat")
+                };
+                assert!(text.chars().count() <= 500);
+                parts.push(text);
+                resp.send(Ok(())).unwrap();
+            }
+            assert_eq!(parts.join(" "), format!("Commands: !commands, {}", names.join(", ")));
+            crate::engine::tests::settle().await;
+            assert!(sent.try_recv().is_err());
+        });
+    }
+
+    #[test]
     fn the_defaults_are_distinct_commands_on_every_platform() {
         let all = defaults();
         let mut aliases: Vec<String> = all
