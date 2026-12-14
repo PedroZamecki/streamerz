@@ -111,6 +111,18 @@ fn compare(store: &store::Store, target: &Path, entry: &Entry) -> Here {
     }
 }
 
+/// OBS and its plugins can write the same Windows media path with either separator.
+/// Only normalize known file references, never arbitrary scene text or Unix file names.
+fn normalize_windows_reference(value: &mut Value) {
+    let Value::String(path) = value else { return };
+    if path.contains('\\')
+        && (path.starts_with(r"\\")
+            || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()))
+    {
+        *path = path.replace('\\', "/");
+    }
+}
+
 /// The same settings, whatever their spacing or key order (OBS rewrites its files).
 fn same_settings(path: &str, a: &[u8], b: &[u8]) -> bool {
     if a == b {
@@ -324,7 +336,7 @@ pub fn plan(
         }
     }
     // Collections, their file settings pointed at where the files are now.
-    let existing: Vec<(String, Value)> = current
+    let mut existing: Vec<(String, Value)> = current
         .collections
         .iter()
         .filter_map(|c| {
@@ -338,14 +350,19 @@ pub fn plan(
             .entry(&c.file)
             .ok_or_else(|| format!("{}: not in the backup", c.name))?;
         let mut json: Value = serde_json::from_slice(&store::read_object(root, entry)?).map_err(|e| e.to_string())?;
+        let mut same_name = existing.iter_mut().find(|(n, _)| *n == c.name);
         for r in &c.refs {
             let Some(to) = placed.get(&r.file) else { continue };
+            if !r.url {
+                if let Some(slot) = same_name.as_mut().and_then(|(_, now)| now.pointer_mut(&r.ptr)) {
+                    normalize_windows_reference(slot);
+                }
+            }
             let value = if r.url { file_url(to) } else { slashed(to) };
             if let Some(slot) = json.pointer_mut(&r.ptr) {
                 *slot = Value::String(value);
             }
         }
-        let same_name = existing.iter().find(|(n, _)| *n == c.name);
         let (to, status) = match same_name {
             Some((_, now)) if *now == json => (c.name.clone(), "same"),
             Some(_) => (restored_name(&c.name, &|n| names.iter().any(|x| x == n)), "renamed"),
@@ -738,6 +755,20 @@ mod tests {
         )
         .unwrap();
         (p, tokens, m, store)
+    }
+
+    #[test]
+    fn windows_media_separators_do_not_change_a_collection() {
+        for (path, expected) in [
+            (r"C:\Scenes\media/intro.mp4", "C:/Scenes/media/intro.mp4"),
+            (r"\\server\share\frame.png", "//server/share/frame.png"),
+            (r"/home/user/a\b.png", r"/home/user/a\b.png"),
+            (r"file:///C:/a\b", r"file:///C:/a\b"),
+        ] {
+            let mut value = Value::String(path.into());
+            normalize_windows_reference(&mut value);
+            assert_eq!(value, expected);
+        }
     }
 
     #[test]

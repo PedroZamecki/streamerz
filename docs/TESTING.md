@@ -1164,3 +1164,18 @@ Excluded a development-mode run that did not establish the two connections.
 
 Native Windows execution, signing, extension store checks, GitHub artifact reuse,
 publication and signed repository updates were not tested locally.
+
+### Windows restore follow-up (2026-12-14)
+
+Windows CI on aaf48721 proposed a second scene collection for an unchanged setup.
+The restore preview now compares Windows drive and network paths with consistent
+separators for known media references. The original two failing tests are unchanged.
+
+- `cargo test --bin Streamerz obs_setup::restore` passed all six tests on Linux,
+  including mixed separators, a network share, a Unix path and a file URL.
+- `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and
+  `python3 -P dev/check.py --windows` passed. The run included 1,607 core tests
+  (16 ignored), 197 frontend tests, five voice tests and Windows type-checking.
+- Repeated the versioned Linux build, scenario and packaging commands above.
+  All 192 scenarios passed and the package contents passed validation.
+  Native Windows execution and signing remain CI-only checks.
