@@ -1152,6 +1152,9 @@ pub fn read_view(engine: &Rc<Engine>, view: &Value, peek: bool) -> Value {
         sections.push(json!({"id":format!("{slug}.channel"),"kind":if browser{"identity"}else{"channel"},"card":browser,
             "title":tr(if browser{"accounts.channel_read"}else{"accounts.channel"}),"identity":room,"role":code,"about":tr(hint),
             "buttons":[button(&format!("{slug}.channel"),tr(if known{"accounts.change_channel"}else{"accounts.channel_pick"}),"search")]}));
+        if p == P::Kick {
+            sections.push(kick_follows_card(engine, &config));
+        }
         if browser {
             let (h, t) = sending_state(&config, &engine.tiktok_bridge);
             sections.push(json!({"id":"tiktok.sending","kind":"identity","card":true,"title":tr("accounts.row_sending"),
@@ -1821,7 +1824,11 @@ const TIKTOK_ADVANCED: &[F] = &[
 const KICK_ADVANCED: &[F] = &[
     ("clientId", "accounts.field.client_id", Text),
     ("clientSecret", "accounts.field.client_secret", Secret),
-    ("followWebhook", "accounts.field.kick_follow_webhook", Bool),
+    (
+        "follows",
+        "accounts.field.kick_follows",
+        Pick(crate::kick::follows::FollowSource::LABELS),
+    ),
 ];
 
 fn advanced_platform(kind: &str) -> Option<P> {
@@ -1853,7 +1860,7 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
         P::Kick => {
             item["clientId"] = config.kick.client_id.clone().into();
             item["clientSecret"] = config.kick.client_secret.clone().into();
-            item["followWebhook"] = config.kick.follow_webhook.into();
+            item["follows"] = config.kick.follow_source().index().into();
         }
         P::TikTok => {
             item["sendGap"] = (config.tiktok.send_gap().as_millis() as u64).into();
@@ -1866,7 +1873,11 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
 
 fn hint(p: P) -> String {
     match p {
-        P::Kick => trf("accounts.kick.help", &[("url", crate::kick::KICK_REDIRECT)]),
+        P::Kick => format!(
+            "{}\n\n{}",
+            trf("accounts.kick.help", &[("url", crate::kick::KICK_REDIRECT)]),
+            tr("accounts.kick_follows.help")
+        ),
         P::YouTube => tr("accounts.youtube.help").into(),
         P::Twitch => format!(
             "{}\n\n{}",
@@ -1890,9 +1901,25 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
     // A few plain fields: no JSON to edit.
     let mut form = json!({"kind": kind, "title": trf("accounts.settings_title", &[("platform", p.name())]),
         "hint": hint(p), "new": item.clone(), "json": false,
-        "fields": fields.iter().map(|(key, label, widget)| json!({
-            "key": key, "label": tr(label), "widget": widget,
-            "holds": widget.about(), "value": crate::automation::edits::shown(widget, object.get(*key))})).collect::<Vec<_>>()});
+        "fields": fields.iter().map(|(key, label, widget)| {
+            let mut field = json!({"key": key, "label": tr(label), "widget": widget,
+                "holds": widget.about(), "value": crate::automation::edits::shown(widget, object.get(*key))});
+            if let Pick(options) = widget {
+                field["widget"]["options"] = json!(options.iter().map(|option| tr(option)).collect::<Vec<_>>());
+            }
+            field
+        }).collect::<Vec<_>>()});
+    if p == P::Kick && engine.config().kick.session_token.is_empty() {
+        let label = if engine.kick_follows.session_ended.get() {
+            "accounts.kick_follows.sign_in_again"
+        } else {
+            "accounts.kick_follows.sign_in"
+        };
+        form["fields"].as_array_mut()?.push(json!({
+            "key":"kickSignIn", "label":tr("accounts.kick_follows.session_field"), "buttonLabel":tr(label), "widget":{"kind":"button","icon":"log-in"},
+            "press":{"request":{"request":"StreamerzKickFollows","op":"sign_in"}}
+        }));
+    }
     form["item"] = item;
     Some(Ok(form))
 }
@@ -1920,8 +1947,13 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
         P::Kick => {
             config.kick.client_id = text("clientId");
             config.kick.client_secret = text("clientSecret");
-            if let Some(enabled) = on("followWebhook") {
-                config.kick.follow_webhook = enabled;
+            if let Some(source) = item
+                .get("follows")
+                .and_then(Value::as_u64)
+                .and_then(|i| crate::kick::follows::FollowSource::ALL.get(i as usize))
+            {
+                config.kick.follows = *source;
+                config.kick.legacy_follow_webhook = false;
             }
         }
         P::YouTube => {
@@ -2027,10 +2059,46 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
         }
         "logout" | "bot_logout" => logout(engine, p, what == "bot_logout"),
         "channel" => return Ok(finder(engine, p)),
+        "follows_sign_in" if p == P::Kick => crate::kick::session::start_sign_in(engine),
+        "follows_sign_out" if p == P::Kick => crate::kick::session::sign_out(engine),
         "set_channel" | "own_channel" => return choose_channel(engine, p, (what == "set_channel").then_some(id)),
         _ => return Err(format!("accounts has no action {action}")),
     }
     accepted
+}
+
+/// Kick's Follows card: the source chosen, the one that runs and its state, and the kick.com sign-in.
+fn kick_follows_card(engine: &Rc<Engine>, config: &crate::Config) -> Value {
+    use crate::kick::follows::FollowSource;
+    let (_, health, text) = crate::kick::follows::status(engine);
+    let choice = config.kick.follow_source();
+    let follows = &engine.kick_follows;
+    let mut actions = Vec::new();
+    if !config.kick.session_token.is_empty() {
+        actions.push(button(
+            "kick.follows_sign_out",
+            tr("accounts.kick_follows.sign_out"),
+            "log-out",
+        ));
+    } else if matches!(choice, FollowSource::Auto | FollowSource::Session) && !follows.signing_in.get() {
+        let again = follows.session_ended.get();
+        actions.push(button(
+            "kick.follows_sign_in",
+            tr(if again {
+                "accounts.kick_follows.sign_in_again"
+            } else {
+                "accounts.kick_follows.sign_in"
+            }),
+            "log-in",
+        ));
+    }
+    actions.push(
+        json!({"id":"settings","form":"account_kick","label":tr("accounts.kick_follows.change"),"icon":"settings"}),
+    );
+    json!({"kind":"identity","card":true,"id":"kick.follows","title":tr("accounts.kick_follows.title"),
+        "state":state(health, tr(text)),
+        "about":trf("accounts.kick_follows.chosen", &[("source", tr(FollowSource::LABELS[choice.index()]))]),
+        "buttons":actions})
 }
 
 /// Twitch's "more permissions" row, while the login lacks what a few tools need.
@@ -3048,7 +3116,10 @@ mod tests {
                 let form = external_form(&engine, kind).unwrap().unwrap();
                 assert_eq!(form["json"], false, "no Edit JSON for a few plain fields");
                 let fields = form["fields"].as_array().unwrap();
-                assert_eq!(fields.len(), external_fields(kind).unwrap().len());
+                assert_eq!(
+                    fields.len(),
+                    external_fields(kind).unwrap().len() + usize::from(kind == "account_kick")
+                );
                 assert!(fields
                     .iter()
                     .all(|field| field["key"] != "autoConnect"
@@ -3342,16 +3413,27 @@ mod tests {
             );
             let form = ask(json!({"request":"StreamerzEntityForm","kind":"account_kick"}));
             assert_eq!(form["status"], "ok");
+            assert_eq!(
+                form["fields"][3]["press"]["request"],
+                json!({"request":"StreamerzKickFollows","op":"sign_in"})
+            );
             let saved = ask(
                 json!({"request":"StreamerzEditEntity","kind":"account_kick","changes":[{"field":0,"value":"abc"}]}),
             );
             assert_eq!(saved["status"], "ok");
             assert_eq!(engine.config().kick.client_id, "abc");
-            let saved = ask(
-                json!({"request":"StreamerzEditEntity","kind":"account_kick","changes":[{"field":2,"value":true}]}),
-            );
+            let saved =
+                ask(json!({"request":"StreamerzEditEntity","kind":"account_kick","changes":[{"field":2,"value":1}]}));
             assert_eq!(saved["status"], "ok");
-            assert!(engine.config().kick.follow_webhook);
+            assert_eq!(
+                engine.config().kick.follow_source(),
+                crate::kick::follows::FollowSource::Session
+            );
+            let form = ask(json!({"request":"StreamerzEntityForm","kind":"account_kick"}));
+            assert_eq!(
+                form["fields"][2]["widget"]["options"][0],
+                tr("accounts.kick_follows.auto")
+            );
             let set =
                 ask(json!({"request":"StreamerzCoreSetting","domain":"accounts","key":"kick.autostart","value":false}));
             assert_eq!(set["status"], "ok");
@@ -3527,6 +3609,7 @@ mod tests {
                     item[*key] = match *key {
                         "subCounterRollover" => json!(12),
                         "videoId" => json!("abcdefghijk"),
+                        "follows" => json!(2),
                         other => json!(format!("{other}-value")),
                     };
                 }
@@ -3540,6 +3623,7 @@ mod tests {
                     .as_array()
                     .unwrap()
                     .iter()
+                    .filter(|field| field["widget"]["kind"] != "button")
                     .map(|field| field["key"].as_str().unwrap())
                     .collect();
                 let keys: Vec<&str> = fields.iter().map(|(key, _, _)| *key).collect();

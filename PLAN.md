@@ -19,7 +19,7 @@ the unmerged 1.14 OAuth helpers). Web changes ship first, behind flags, and stay
   says so plainly, points to "your own app" or a token, and never sends the user through a login that
   can only fail. A late refusal names the provider, not Streamerz.
 
-### Kick follows, one by one (owner decision, 2026-12-13: both ways, chosen in Kick's Advanced)
+### Kick follows, one by one (owner decision, 2026-12-13: sources in Kick's Advanced settings)
 
 Kick's public chat feed carries no follows (31 minutes on xQc: +491 followers, 0 events). Checked on
 2026-12-13: Kick's own activity feed gets each follow as `FollowerAdded` (follower id, slug, name) on
@@ -38,8 +38,18 @@ address: Streamer.bot does it through its own website.
   by hand (later the paid plans from US$0.50); only for the channel of the Kick login on that desktop; the
   desktop checks Kick's own signature, so the relay can't invent or change a follow; missed follows kept for
   24 hours.
-- [ ] Kick's Advanced chooses: automatic (relay when the account has it, else the kick.com session), one of
-  the two, or off. Live test of each against a real follow before ticking.
+- [x] Streamlabs forwards identified Kick follows from its existing socket. Link the same Kick channel
+  in Streamlabs. A quick re-follow was missing from the live sample. Widget tests carry `isTest`.
+- [x] Accounts > Kick > Follows offers Automatic, kick.com session, Streamerz relay, Streamlabs
+  and Off. The old webhook switch migrates to Relay. A personal app uses the local signed callback.
+  Automatic combines the available sources. It checks the watched channel against the Kick login
+  before accepting Streamlabs events. Explicit Streamlabs also works without a Kick login if the user
+  has linked that same channel. No follow is inferred from a change in totals.
+- [x] Expose the choice through `kick_follows` and show limits in the picker, action details, forms,
+  Help and MCP descriptions. Show a setup warning for a missing follow source. Keep unsupported
+  Kick ad events out of the picker and explain them in imported actions.
+- [ ] Verify each source with a real follow on the final desktop build and deploy the gated relay.
+  The earlier live staging run predates the account and channel restrictions.
 
 ### Connectors between Streamerz and streamerz-web
 
@@ -470,7 +480,7 @@ version. Implement its phases on that branch, following `AGENTS.md`.
 | Editor | Native GPUI window + tray (starts hidden), with the same tabs and panes as Streamer.bot: Actions (groups tree, sub-actions list, triggers list), Commands, Platforms, Stream Apps, Integrations, Servers/Clients, Settings, Log. The zinc look, dark and light. Tools: action history (last N runs with their args, re-run), pending queue view (running/queued per queue, clear), test trigger (fire any trigger with sample args). |
 | Storage | One `streamerz.json` next to the exe: settings, actions, commands, timers, queues, globals, user data and tokens. Gitignored. Written atomically (temp file + rename) with a `.bak` of the previous version. A save after a failed load keeps the damaged settings in a separate `.damaged` copy. |
 | Twitch | EventSub WebSocket for chat and every event, Helix REST for sub-actions, no IRC. Broadcaster account plus an optional bot account (chat is sent as the bot when set, as in Streamer.bot). Device-code OAuth with our public client ID, so there's no secret in the exe. |
-| Kick | Read through Kick's public Pusher websocket (what kick.com uses): chat, follows, subs, gifts and more, with no login. The official API with OAuth is used to send chat and moderate. Kick requires a secret even for refresh, so the Streamerz Kick app logs in through the Worker's stateless token helper (it adds the secret and stores nothing). The **user's own Kick app** (client ID + secret pasted in Settings) stays the no-server path and wins when set. Official webhooks are optional, through a user-run tunnel to the local HTTP server, with signatures verified (RSA-SHA256, Kick's public key). |
+| Kick | Read through Kick's public Pusher websocket (what kick.com uses): chat, subs, gifts and more, with no login. Individual follows need a source in Accounts > Kick. The official API with OAuth is used to send chat and moderate. Kick requires a secret even for refresh, so the Streamerz Kick app logs in through the Worker's stateless token helper (it adds the secret and stores nothing). The **user's own Kick app** (client ID + secret pasted in Settings) stays the no-server path and wins when set. Official webhooks are optional, through a user-run tunnel to the local HTTP server, with signatures verified (RSA-SHA256, Kick's public key). |
 | YouTube | Read chat and events through InnerTube (what the youtube.com page uses): no quota, no login. The official Data API with Google OAuth, through **the user's own Google client** (Desktop app, pasted in Accounts > YouTube > Advanced, like Kick: nothing shared is shipped) is used to send messages, moderate and set the title/description. If InnerTube breaks, the fallback is the official gRPC `liveChatMessages.streamList`, which Streamer.bot itself uses. |
 | OAuth apps | Twitch has a shared app: a public client ID with no secret (device code). Kick has a shared app whose secret lives only in the Worker, with the user's own app as the fallback. YouTube uses the user's own app. No secret is ever in the repo or the exe. |
 | Security | Tokens and cookies live in the OS keychain (Windows DPAPI, Linux Secret Service; `streamerz.json` with 0600 when there is none), are revoked on logout and never logged. The WebSocket and HTTP servers refuse browser origins other than local ones (`null`, `file://`, localhost) and an allowlist in Servers; clients without an Origin (apps) are unchanged. Importing actions that run programs asks first. Minimum scopes per account. |

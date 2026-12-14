@@ -106,6 +106,20 @@ struct Session {
 #[derive(Clone, Deserialize)]
 pub struct Account {
     pub display_name: String,
+    /// What the Streamerz team turned on for this account: a list of names (`["kick_follows"]`), or an
+    /// object of switches.
+    #[serde(default)]
+    pub features: Value,
+}
+
+impl Account {
+    pub fn has(&self, feature: &str) -> bool {
+        match &self.features {
+            Value::Array(list) => list.iter().any(|f| f == feature),
+            Value::Object(map) => map.get(feature) == Some(&Value::Bool(true)),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -266,8 +280,27 @@ impl Cloud {
         });
     }
 
+    /// Signed in (offline), with an account that has `features`.
+    #[cfg(test)]
+    pub(crate) fn test_account(&self, features: Value) {
+        *self.session.borrow_mut() = Some(Session {
+            access: "test".into(),
+            refresh: String::new(),
+            expires: Instant::now() + Duration::from_secs(180),
+        });
+        self.status.borrow_mut().account = Some(Account {
+            display_name: "Test".into(),
+            features,
+        });
+    }
+
     pub fn status(&self) -> std::cell::Ref<'_, Status> {
         self.status.borrow()
+    }
+
+    /// Whether the signed-in account has `feature` turned on.
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.has_session() && self.status.borrow().account.as_ref().is_some_and(|a| a.has(feature))
     }
 
     pub fn has_session(&self) -> bool {
@@ -378,6 +411,8 @@ impl Cloud {
             let _ = self.forget();
         }
         self.status.borrow_mut().account = Some(result?);
+        // What the account may use can change what runs (Kick follows through the relay).
+        self.session_changed.notify_waiters();
         Ok(())
     }
 
@@ -471,6 +506,7 @@ impl Cloud {
     pub async fn account(&self) -> Result<()> {
         let account = self.authenticated("GET", "/account", &Value::Null).await?;
         self.status.borrow_mut().account = Some(account);
+        self.session_changed.notify_waiters();
         Ok(())
     }
 

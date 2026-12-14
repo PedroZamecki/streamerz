@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn split_and_merge() {
         let mut v = json!({
-            "kick": {"clientSecret": "s", "bot": {"token": {"accessToken": "a", "refreshToken": "", "expiresAt": 5}}},
+            "kick": {"clientSecret": "s", "sessionToken":"fake", "bot": {"token": {"accessToken": "a", "refreshToken": "", "expiresAt": 5}}},
             "obs": {"connections": [{"name": "x", "password": "p"}]},
             "tiktok": {"broadcaster": {"sessionCookie": "c"}},
             "twitch": {"broadcaster": {"token": {"tokenType": "bearer"}}},
@@ -617,7 +617,9 @@ mod tests {
         });
         let orig = v.clone();
         let s = split(&mut v);
-        assert_eq!(s.len(), 4, "{s:?}");
+        assert_eq!(s.len(), 5, "{s:?}");
+        assert_eq!(s["kick/sessionToken"], "fake");
+        assert_eq!(v["kick"]["sessionToken"], "");
         assert_eq!(s["obs/connections/0/password"], "p");
         assert_eq!(v["kick"]["bot"]["token"]["accessToken"], "");
         assert_eq!(v["globals"]["myToken"], "user data");

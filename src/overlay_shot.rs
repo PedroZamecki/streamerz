@@ -190,11 +190,7 @@ pub(crate) fn launch(width: u32, height: u32, mute: bool) -> Result<Browser, Str
 
 /// `launch`, with `extra` switches for the browser.
 pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -> Result<Browser, String> {
-    use crate::browsers::BrowserEngine;
-    let browser = crate::browsers::installed()
-        .into_iter()
-        .find(|b| matches!(b.engine, BrowserEngine::Chromium | BrowserEngine::Edge))
-        .ok_or("This needs Chrome, Chromium, Brave or Edge on this computer, and none was found.")?;
+    let browser = chromium()?;
     sweep_stale_profiles();
     let profile = std::env::temp_dir().join(format!(
         "{PROFILE_PREFIX}{}-{}",
@@ -220,6 +216,32 @@ pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -
         command.arg("--mute-audio");
     }
     command.args(extra);
+    start(command, profile, browser.name)
+}
+
+/// A Chromium browser found on this computer.
+fn chromium() -> Result<crate::browsers::Browser, String> {
+    use crate::browsers::BrowserEngine;
+    crate::browsers::installed()
+        .into_iter()
+        .find(|b| matches!(b.engine, BrowserEngine::Chromium | BrowserEngine::Edge))
+        .ok_or_else(|| "This needs Chrome, Chromium, Brave or Edge on this computer, and none was found.".into())
+}
+
+/// A Chromium browser's window on `url`, for the person to use, with the profile folder `profile`
+/// (new, removed with the browser) and its debugging socket open.
+pub(crate) fn launch_window(profile: PathBuf, url: &str) -> Result<Browser, String> {
+    let browser = chromium()?;
+    std::fs::create_dir(&profile).map_err(|e| format!("cannot make a folder for the browser: {e}"))?;
+    let mut command = std::process::Command::new(&browser.exe);
+    command
+        .arg("--remote-debugging-port=0")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(["--no-first-run", "--no-default-browser-check", "--new-window", url]);
+    start(command, profile, browser.name)
+}
+
+fn start(command: std::process::Command, profile: PathBuf, name: &str) -> Result<Browser, String> {
     // In Flatpak, the browser is the host's. It ends with Streamerz, also when Streamerz is killed
     // (a TikTok live's browser runs for hours).
     let mut command = tokio::process::Command::from(crate::sandbox::on_host_tied(command));
@@ -241,11 +263,11 @@ pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -
     let mut started = Browser {
         child: None,
         profile,
-        name: browser.name.to_string(),
+        name: name.to_string(),
         #[cfg(windows)]
         _job: None,
     };
-    let child = child.map_err(|e| format!("cannot start {}: {e}", browser.name))?;
+    let child = child.map_err(|e| format!("cannot start {name}: {e}"))?;
     #[cfg(windows)]
     {
         started._job = crate::core::renderer_job::RendererJob::attach(&child).ok();

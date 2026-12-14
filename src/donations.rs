@@ -1388,7 +1388,9 @@ async fn keep_source(
                 }
                 ("Streamlabs", "event") => {
                     let kind = d["type"].as_str().unwrap_or("");
-                    if matches!(kind, "donation" | "merch" | "streamlabscharitydonation") {
+                    if kind == "follow" {
+                        crate::kick::follows::streamlabs(&e, d);
+                    } else if matches!(kind, "donation" | "merch" | "streamlabscharitydonation") {
                         let outer_id = d["event_id"].as_str().unwrap_or("");
                         for (idx, m) in d["message"].as_array().into_iter().flatten().enumerate() {
                             let is_test = m["isTest"].as_bool().unwrap_or(false);
@@ -1980,6 +1982,61 @@ mod tests {
             while ws.next().await.is_some() {}
         });
         (url, rx)
+    }
+
+    #[test]
+    fn streamlabs_socket_routes_only_identified_kick_follows() {
+        use crate::engine::tests::{action, engine, run};
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let mut a = action("follow", "Follow", json!([]));
+            a["triggers"] = json!([{"type":crate::kick::T_KICK_FOLLOW}]);
+            let e = engine(json!({"actions":[a]}));
+            e.change(|c| {
+                c.kick.channel = "channel".into();
+                c.kick.channel_user_id = Some(42);
+                c.kick.follows = crate::kick::follows::FollowSource::Streamlabs;
+            });
+            e.kick_start().set_connected(true);
+            let packet = |platform: &str, id: &str| {
+                format!(
+                    "42{}",
+                    json!(["event",{
+                        "type":"follow","for":platform,"event_id":id,"message":[{"id":"101","name":"Fan"}]
+                    }])
+                )
+            };
+            let (url, _) = fake_socket_io(
+                false,
+                vec![
+                    packet("twitch_account", "other"),
+                    packet("kick_account", "one"),
+                    packet("kick_account", "one"),
+                ],
+            )
+            .await;
+            let _socket = crate::emote_events::Abort(tokio::task::spawn_local(keep(
+                e.clone(),
+                "Streamlabs",
+                url,
+                None,
+                None,
+                Rc::new(Cell::new(false)),
+                handle_streamlabs,
+            )));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while e.history().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            crate::engine::tests::settle().await;
+            let history = e.history();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].args["userId"], 101);
+            assert_eq!(history[0].args["messageId"], "one:0");
+        });
     }
 
     #[test]

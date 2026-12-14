@@ -517,6 +517,12 @@ def main():
                                  'giftType': 1, 'repeatEnd': True})
             assert preview['matches'] is True and preview['runsActions'] is False
             call('tiktok_bridge', action='status')
+            follows = call('kick_follows')
+            assert follows['source'] in ('auto', 'session', 'relay', 'streamlabs', 'off'), follows
+            was = follows['source']
+            assert call('kick_follows', op='set', source='streamlabs')['source'] == 'streamlabs'
+            assert call('kick_follows', op='set', source='off')['source'] == 'off'
+            assert call('kick_follows', op='set', source=was)['source'] == was
             # Exercise integration failures without starting connections or changing the browser.
             for name, args in [
                 ('obs_request', {'requestType': 'GetSceneList'}),

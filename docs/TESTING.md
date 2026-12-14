@@ -1099,3 +1099,27 @@ message ID, so retry and upstream completeness remain unverified. Public net
 growth cannot measure individual delivery. A second run on YoDa was stopped
 when the tunnel went offline and has no result. Kick listed zero subscriptions
 before and after testing. The production Cloudflare deployment stayed unchanged.
+
+
+### Streamlabs and Kick sources (2026-12-14 UTC)
+
+The Streamlabs socket for a linked Kick account received two first follows about
+1.3 seconds after each appeared in Kick's history. Both included the follower's
+Kick user ID and name. One person unfollowed and followed again about 20 seconds
+later. That re-follow appeared in Kick's history and was absent from Streamlabs.
+The widget test was marked `isTest`. This sampled the live provider before the
+desktop changes. It cannot establish a delivery rate for the integrated build.
+
+Automatic combines eligible feeds. Streamlabs supplies no broadcaster ID, so
+the Kick account merged in Streamlabs must be the same channel. A saved Kick
+login for a different channel prevents delivery. Without a Kick login, only
+explicit Streamlabs accepts those messages. The status confirms the socket
+connection. It cannot verify the merge. Different feeds are paired once per
+follower and broadcaster within 120 seconds, up to 5,000 recent deliveries.
+Distinct IDs from the same feed still count. Two separate follows seen only by
+different providers in that window can look like a duplicate.
+
+For a live check, use an enabled Kick Follow action without outgoing steps.
+Compare History with Kick's activity feed by user ID and time. Check a second
+account, a quick re-follow and a Streamlabs widget test separately. A test
+action can run real sub-actions, so inspect `isTest` before acting on it.

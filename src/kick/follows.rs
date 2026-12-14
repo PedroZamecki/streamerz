@@ -1,14 +1,89 @@
 //! Individual follows only. A public total can't identify a follower or distinguish
-//! simultaneous follows and unfollows. The official feed uses the broadcaster's user id.
+//! simultaneous follows and unfollows. Kick's Advanced picks where they come from: the kick.com
+//! website session (unofficial, `session.rs`), the Streamerz relay of Kick's signed webhooks (or the
+//! user's own app posting to the local HTTP server), Streamlabs, automatic or off.
 use super::*;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use std::{cell::RefCell, collections::VecDeque, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    time::Instant,
+};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const EVENT: &str = "channel.followed";
+/// The Streamerz account feature that opens the relay.
+pub(crate) const RELAY_FEATURE: &str = "kick_follows";
+
+/// Where follows come from, as chosen in Kick's Advanced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowSource {
+    /// Combine available sources for the watched channel, pairing their deliveries.
+    #[default]
+    Auto,
+    Session,
+    Relay,
+    Streamlabs,
+    Off,
+}
+
+impl FollowSource {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Session, Self::Relay, Self::Streamlabs, Self::Off];
+    /// The form's options, in the order of `ALL` (locale keys).
+    pub const LABELS: &'static [&'static str] = &[
+        "accounts.kick_follows.auto",
+        "accounts.kick_follows.session",
+        "accounts.kick_follows.relay",
+        "accounts.kick_follows.streamlabs",
+        "accounts.kick_follows.off",
+    ];
+
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Session => "session",
+            Self::Relay => "relay",
+            Self::Streamlabs => "streamlabs",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+}
+
+/// The way follows would come, from the choice and what is available.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Way {
+    None,
+    Session,
+    Relay,
+}
+
+pub(crate) fn way(choice: FollowSource, relay: bool, session: bool) -> Way {
+    match choice {
+        FollowSource::Auto if relay => Way::Relay,
+        FollowSource::Auto if session => Way::Session,
+        FollowSource::Auto | FollowSource::Off | FollowSource::Streamlabs => Way::None,
+        FollowSource::Session => Way::Session,
+        FollowSource::Relay => Way::Relay,
+    }
+}
 
 pub(super) fn pusher(engine: &Rc<Engine>, channel: &str, data: &Value) {
-    if engine.config().kick.follow_webhook
+    if engine.config().kick.follow_source() != FollowSource::Auto
+        || source(engine).active()
+        || streamlabs_ready(engine)
         || data
             .get("followed")
             .is_some_and(|v| v != true && v != 1 && v != "true" && v != "1")
@@ -27,50 +102,132 @@ pub(super) fn pusher(engine: &Rc<Engine>, channel: &str, data: &Value) {
 }
 
 #[derive(Deserialize)]
-struct Follow {
-    id: String,
-    time: String,
+pub(super) struct Follow {
+    pub(super) id: String,
+    pub(super) time: String,
+    pub(super) broadcaster: u64,
+    pub(super) user_id: u64,
+    pub(super) username: String,
+    pub(super) slug: Option<String>,
+    #[serde(default)]
+    pub(super) followers: Value,
+}
+
+/// What the follows connection is doing now, for the Kick page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Phase {
+    #[default]
+    Connecting,
+    Up,
+    Retrying,
+    /// The relay said this account doesn't have Kick follows.
+    NotEnabled,
+    /// The relay said the channel isn't the Kick login's.
+    NotYours,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Feed {
+    Signed,
+    Session,
+    Streamlabs,
+    Test,
+}
+
+struct Delivery {
     broadcaster: u64,
-    user_id: u64,
-    username: String,
-    slug: Option<String>,
+    user: u64,
+    time: i64,
+    feed: Feed,
+    id: String,
+    sources: u8,
 }
 
 #[derive(Default)]
-pub(crate) struct Webhook {
+pub(crate) struct Follows {
     key: tokio::sync::Mutex<Option<(Instant, Vec<u8>)>>,
-    recent: RefCell<VecDeque<(u64, String)>>,
+    recent: RefCell<VecDeque<Delivery>>,
+    pub(crate) phase: Cell<Phase>,
+    pub(crate) session_phase: Cell<Phase>,
+    /// Kick stopped giving the kick.com session a channel token (cleared by a new sign-in).
+    pub(crate) session_ended: Cell<bool>,
+    /// A sign-in window is open.
+    pub(crate) signing_in: Cell<bool>,
 }
 
 fn message_id(id: &str) -> bool {
     id.len() == 26 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-impl Webhook {
-    fn deliver(&self, engine: &Rc<Engine>, item: Follow) -> bool {
+fn set_phase(engine: &Engine, phase: Phase) {
+    if engine.kick_follows.phase.replace(phase) != phase {
+        crate::host::changed();
+    }
+}
+
+impl Follows {
+    /// Runs Kick Follow once per delivery id. False when it isn't for the channel watched.
+    pub(super) fn deliver(&self, engine: &Rc<Engine>, item: Follow) -> bool {
+        self.ingest(engine, item, Feed::Signed)
+    }
+
+    pub(super) fn ingest(&self, engine: &Rc<Engine>, item: Follow, feed: Feed) -> bool {
         let channel = {
             let cfg = engine.config();
             let k = &cfg.kick;
-            if !k.follow_webhook
-                || k.channel_user_id != Some(item.broadcaster)
+            if k.channel_user_id != Some(item.broadcaster)
                 || item.broadcaster == 0
                 || item.user_id == 0
                 || item.username.trim().is_empty()
-                || !message_id(&item.id)
+                || item.id.is_empty()
+                || item.id.len() > 64
             {
                 return false;
             }
             k.channel.clone()
         };
         let mut recent = self.recent.borrow_mut();
-        if recent.iter().any(|(_, id)| *id == item.id) {
+        if recent
+            .iter()
+            .any(|r| r.broadcaster == item.broadcaster && r.feed == feed && r.id == item.id)
+        {
             return true;
         }
-        if recent.len() == 2048 {
+        // Providers use unrelated event ids. Pair each occurrence at most once per provider,
+        // so a new follow with a different id on the same feed still counts.
+        let time = crate::fmt::parse_iso(&item.time).unwrap_or_else(|| crate::fmt::now_secs() as i64);
+        let bit = 1 << feed as u8;
+        let paired = feed != Feed::Test
+            && recent
+                .iter_mut()
+                .rev()
+                .find(|r| {
+                    r.broadcaster == item.broadcaster
+                        && r.user == item.user_id
+                        && r.feed != Feed::Test
+                        && r.sources != 0
+                        && r.sources & bit == 0
+                        && r.time.abs_diff(time) <= 120
+                })
+                .is_some_and(|r| {
+                    r.sources |= bit;
+                    true
+                });
+        if recent.len() >= 5000 {
             recent.pop_front();
         }
-        recent.push_back((item.broadcaster, item.id.clone()));
+        recent.push_back(Delivery {
+            broadcaster: item.broadcaster,
+            user: item.user_id,
+            time,
+            feed,
+            id: item.id.clone(),
+            sources: if paired { 0 } else { bit },
+        });
         drop(recent);
+        if paired {
+            return true;
+        }
         let mut args = Obj::new();
         crate::platform_args::broadcaster(
             &mut args,
@@ -83,17 +240,48 @@ impl Webhook {
             &mut args,
             &json!({"id":item.user_id,"username":item.username,"slug":item.slug}),
         );
+        args.insert("isTest".into(), (feed == Feed::Test).into());
+        args.insert(
+            "followSource".into(),
+            match feed {
+                Feed::Signed => "webhook",
+                Feed::Session => "session",
+                Feed::Streamlabs | Feed::Test => "streamlabs",
+            }
+            .into(),
+        );
         args.insert("messageId".into(), item.id.into());
         args.insert("eventTimestamp".into(), item.time.into());
-        args.insert("followersCount".into(), Value::Null);
+        args.insert("followersCount".into(), item.followers);
         kick(engine, T_KICK_FOLLOW, "KickFollow", "Follow", &args);
         true
+    }
+
+    /// Whether Kick signed `id.time.body`: with its public key, fetched once an hour and again once
+    /// when a signature fails. None when the key can't be had.
+    async fn signed(&self, id: &str, time: &str, body: &[u8], sig: &[u8]) -> Option<bool> {
+        let mut cache = self.key.lock().await;
+        if cache.as_ref().is_none_or(|(at, _)| at.elapsed().as_secs() >= 3600) {
+            *cache = Some((Instant::now(), public_key().await?));
+        }
+        let (at, key) = cache.as_ref()?;
+        if verified(key, id, time, body, sig) {
+            return Some(true);
+        }
+        // Kick may have changed its key: one more look, unless it was just fetched.
+        if at.elapsed().as_secs() <= 60 {
+            return Some(false);
+        }
+        let key = public_key().await?;
+        let good = verified(&key, id, time, body, sig);
+        *cache = Some((Instant::now(), key));
+        Some(good)
     }
 
     /// POST /kick/follows belongs to the user's own app. The hosted route never
     /// needs access to this server. Verify the exact bytes before parsing the JSON.
     pub(crate) async fn receive(&self, engine: &Rc<Engine>, headers: &[(&str, &str)], body: &[u8]) -> u16 {
-        let active = || engine.kick_connected() && matches!(source(engine), Some(Source::Local(..)));
+        let active = || engine.kick_connected() && matches!(source(engine), Source::Local(..));
         if !active() {
             return 404;
         }
@@ -120,42 +308,51 @@ impl Webhook {
         {
             return 403;
         }
-        let Ok(sig) = BASE64.decode(signature) else { return 403 };
-        if !(256..=512).contains(&sig.len()) {
+        let Some(sig) = signature_bytes(signature) else {
             return 403;
+        };
+        match self.signed(id, time, body, &sig).await {
+            None => return 503,
+            Some(false) => return 403,
+            Some(true) => {}
         }
-        let mut cache = self.key.lock().await;
-        if cache.as_ref().is_none_or(|(at, _)| at.elapsed().as_secs() >= 3600) {
-            let Some(key) = public_key().await else { return 503 };
-            *cache = Some((Instant::now(), key));
-        }
-        let (at, key) = cache.as_ref().unwrap();
-        if !verified(key, id, time, body, &sig) {
-            if at.elapsed().as_secs() > 60 {
-                *cache = None;
-            }
-            return 403;
-        }
-        drop(cache);
         if !active() {
             return 404;
         }
         let Ok(payload) = serde_json::from_slice::<Value>(body) else {
             return 400;
         };
-        let follower = &payload["follower"];
-        if follower["is_anonymous"] == true {
-            return 204;
+        match followed(id, time, &payload) {
+            Some(Some(item)) => {
+                self.deliver(engine, item);
+                204
+            }
+            Some(None) => 204,
+            None => 400,
         }
-        let Ok(item) = serde_json::from_value(json!({
-            "id":id,"time":time,"broadcaster":payload["broadcaster"]["user_id"],
-            "user_id":follower["user_id"],"username":follower["username"],"slug":follower["channel_slug"]
-        })) else {
-            return 400;
-        };
-        self.deliver(engine, item);
-        204
     }
+}
+
+fn signature_bytes(signature: &str) -> Option<Vec<u8>> {
+    BASE64
+        .decode(signature.trim())
+        .ok()
+        .filter(|sig| (256..=512).contains(&sig.len()))
+}
+
+/// The follower of Kick's `channel.followed` payload: None when it isn't one, Some(None) for an
+/// anonymous follow (nothing to run).
+fn followed(id: &str, time: &str, payload: &Value) -> Option<Option<Follow>> {
+    let follower = &payload["follower"];
+    if follower["is_anonymous"] == true {
+        return Some(None);
+    }
+    serde_json::from_value(json!({
+        "id":id,"time":time,"broadcaster":payload["broadcaster"]["user_id"],
+        "user_id":follower["user_id"],"username":follower["username"],"slug":follower["channel_slug"]
+    }))
+    .ok()
+    .map(Some)
 }
 
 fn verified(key: &[u8], id: &str, time: &str, body: &[u8], sig: &[u8]) -> bool {
@@ -195,28 +392,275 @@ async fn public_key() -> Option<Vec<u8>> {
     rsa_key(v["data"]["public_key"].as_str()?)
 }
 
-#[derive(PartialEq)]
+/// What follows come through now, or why none do (a locale key).
+#[derive(Clone, Debug, PartialEq)]
 enum Source {
     Local(u64, String, String),
     Hosted(u64),
-    MissingApp,
-    MissingHttp,
-    SignedOut,
+    Session { uid: u64, channel: u64, token: String },
+    Idle(&'static str),
 }
 
-fn source(engine: &Engine) -> Option<Source> {
+impl Source {
+    fn active(&self) -> bool {
+        !matches!(self, Self::Idle(_))
+    }
+}
+
+mod idle {
+    pub const OFF: &str = "accounts.kick_follows.state_off";
+    pub const UNUSED: &str = "accounts.kick_follows.state_unused";
+    pub const NO_CHANNEL: &str = "accounts.kick_follows.state_no_channel";
+    pub const NOTHING: &str = "accounts.kick_follows.state_nothing";
+    pub const SESSION_MISSING: &str = "accounts.kick_follows.state_session_missing";
+    pub const SESSION_ENDED: &str = "accounts.kick_follows.state_session_ended";
+    pub const SIGNED_OUT: &str = "accounts.kick_follows.state_signed_out";
+    pub const NOT_ENABLED: &str = "accounts.kick_follows.state_not_enabled";
+    pub const KICK_LOGIN: &str = "accounts.kick_follows.state_kick_login";
+    pub const MISSING_APP: &str = "accounts.kick_follows.state_missing_app";
+    pub const MISSING_HTTP: &str = "accounts.kick_follows.state_missing_http";
+}
+
+fn source(engine: &Engine) -> Source {
     let cfg = engine.config();
     let k = &cfg.kick;
-    if !k.follow_webhook || k.channel.is_empty() || !engine.uses_trigger(T_KICK_FOLLOW) {
+    let choice = k.follow_source();
+    if choice == FollowSource::Off {
+        return Source::Idle(idle::OFF);
+    }
+    if k.channel.is_empty() {
+        return Source::Idle(idle::NO_CHANNEL);
+    }
+    if !engine.uses_trigger(T_KICK_FOLLOW) {
+        return Source::Idle(idle::UNUSED);
+    }
+    let signed_in = !k.session_token.is_empty();
+    let ended = engine.kick_follows.session_ended.get();
+    let uid = k.channel_user_id.filter(|id| *id > 0);
+    let relay =
+        engine.cloud.has_feature(RELAY_FEATURE) && k.broadcaster.as_ref().is_some_and(|b| Some(b.user_id) == uid);
+    match way(choice, relay, signed_in) {
+        Way::None if ended => Source::Idle(idle::SESSION_ENDED),
+        Way::None => Source::Idle(idle::NOTHING),
+        Way::Session if !signed_in => Source::Idle(if ended {
+            idle::SESSION_ENDED
+        } else {
+            idle::SESSION_MISSING
+        }),
+        Way::Session => match (uid, k.channel_id.filter(|id| *id > 0)) {
+            (Some(uid), Some(channel)) => Source::Session {
+                uid,
+                channel,
+                token: k.session_token.clone(),
+            },
+            _ => Source::Idle(idle::NO_CHANNEL),
+        },
+        Way::Relay => {
+            let Some(uid) = uid else {
+                return Source::Idle(idle::NO_CHANNEL);
+            };
+            match (k.client_id.trim(), k.client_secret.trim()) {
+                ("", "") if !engine.cloud.has_session() => Source::Idle(idle::SIGNED_OUT),
+                // The relay serves only the channel of the Kick login on this desktop.
+                ("", "") if k.broadcaster.as_ref().is_none_or(|b| b.user_id != uid) => Source::Idle(idle::KICK_LOGIN),
+                ("", "") if !engine.cloud.has_feature(RELAY_FEATURE) => Source::Idle(idle::NOT_ENABLED),
+                ("", "") => Source::Hosted(uid),
+                ("", _) | (_, "") => Source::Idle(idle::MISSING_APP),
+                _ if !cfg.http.auto_start => Source::Idle(idle::MISSING_HTTP),
+                (id, secret) => Source::Local(uid, id.into(), secret.into()),
+            }
+        }
+    }
+}
+
+// Streamlabs identifies the follower, but does not identify the merged broadcaster.
+fn streamlabs_channel(engine: &Engine) -> Option<u64> {
+    let cfg = engine.config();
+    let k = &cfg.kick;
+    let uid = k.channel_user_id.filter(|id| *id > 0)?;
+    let choice = k.follow_source();
+    if !matches!(choice, FollowSource::Auto | FollowSource::Streamlabs)
+        || k.channel.is_empty()
+        || k.broadcaster
+            .as_ref()
+            .map_or(choice == FollowSource::Auto, |b| b.user_id != uid)
+    {
         return None;
     }
-    let uid = k.channel_user_id.filter(|id| *id > 0)?;
-    Some(match (k.client_id.trim(), k.client_secret.trim()) {
-        ("", "") if engine.cloud.has_session() => Source::Hosted(uid),
-        ("", "") => Source::SignedOut,
-        ("", _) | (_, "") => Source::MissingApp,
-        _ if !cfg.http.auto_start => Source::MissingHttp,
-        (id, secret) => Source::Local(uid, id.into(), secret.into()),
+    Some(uid)
+}
+
+fn streamlabs_ready(engine: &Engine) -> bool {
+    engine.kick_connected() && streamlabs_channel(engine).is_some() && engine.donations.borrow().streamlabs.get()
+}
+
+/// Only the authenticated Streamlabs Socket API enters here. Never accept follows over a donation URL.
+pub(crate) fn streamlabs(engine: &Rc<Engine>, event: &Value) {
+    if event["type"] != "follow"
+        || event["for"] != "kick_account"
+        || event["isPreview"] == true
+        || !engine.kick_connected()
+        || !engine.uses_trigger(T_KICK_FOLLOW)
+    {
+        return;
+    }
+    let Some(broadcaster) = streamlabs_channel(engine) else {
+        return;
+    };
+    for (index, m) in event["message"].as_array().into_iter().flatten().enumerate() {
+        if m["isPreview"] == true {
+            continue;
+        }
+        let Some(user_id) = m["id"].as_u64().or_else(|| m["id"].as_str()?.parse().ok()) else {
+            continue;
+        };
+        let Some(name) = m["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 100)
+        else {
+            continue;
+        };
+        let test = m["isTest"] == true || event["isTest"] == true;
+        let at = m["created_at"].as_str().and_then(crate::fmt::parse_iso);
+        let id = match event["event_id"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => format!("{id}:{index}"),
+            None => at
+                .filter(|_| !test)
+                .map_or_else(crate::engine::uuid, |at| format!("{user_id}:{at}")),
+        };
+        engine.kick_follows.ingest(
+            engine,
+            Follow {
+                id,
+                time: at
+                    .map(crate::fmt::iso_utc)
+                    .unwrap_or_else(crate::engine::globals::iso_now),
+                broadcaster,
+                user_id,
+                username: name.into(),
+                slug: None,
+                followers: Value::Null,
+            },
+            if test { Feed::Test } else { Feed::Streamlabs },
+        );
+    }
+}
+
+/// The Follows state for the Kick page and MCP: the way that runs ("session", "relay", "own" or
+/// "none"), its health and what to say (a locale key).
+pub(crate) fn status(engine: &Engine) -> (&'static str, &'static str, &'static str) {
+    if engine.kick_follows.signing_in.get() {
+        return ("session", "busy", "accounts.kick_follows.state_signing_in");
+    }
+    let current = source(engine);
+    let choice = engine.config().kick.follow_source();
+    if engine.uses_trigger(T_KICK_FOLLOW)
+        && (choice == FollowSource::Streamlabs
+            || (choice == FollowSource::Auto && !current.active() && streamlabs_ready(engine)))
+    {
+        if !engine.kick_connected() {
+            return ("streamlabs", "off", "accounts.kick_follows.state_waiting_kick");
+        }
+        if streamlabs_channel(engine).is_none() {
+            return ("streamlabs", "attention", idle::KICK_LOGIN);
+        }
+        return if streamlabs_ready(engine) {
+            ("streamlabs", "up", "accounts.kick_follows.state_sl_up")
+        } else {
+            ("streamlabs", "unset", "accounts.kick_follows.state_sl_missing")
+        };
+    }
+    let way = match &current {
+        Source::Local(..) => "own",
+        Source::Hosted(_) => "relay",
+        Source::Session { .. } => "session",
+        Source::Idle(key) => {
+            let health = match *key {
+                idle::OFF | idle::UNUSED => "off",
+                idle::NOTHING | idle::SESSION_MISSING | idle::NO_CHANNEL => "unset",
+                _ => "attention",
+            };
+            return ("none", health, key);
+        }
+    };
+    if !engine.kick_connected() {
+        return (way, "off", "accounts.kick_follows.state_waiting_kick");
+    }
+    let session_phase = engine.kick_follows.session_phase.get();
+    let phase = if way == "session" {
+        session_phase
+    } else {
+        engine.kick_follows.phase.get()
+    };
+    if choice == FollowSource::Auto && phase != Phase::Up {
+        if session_phase == Phase::Up && secondary_session(engine, &current).is_some() {
+            return ("session", "up", "accounts.kick_follows.state_session_up");
+        }
+        if streamlabs_ready(engine) {
+            return ("streamlabs", "up", "accounts.kick_follows.state_sl_up");
+        }
+    }
+    let (health, key) = match phase {
+        Phase::Connecting => ("busy", "accounts.kick_follows.state_connecting"),
+        Phase::Retrying => ("attention", "accounts.kick_follows.state_retrying"),
+        Phase::NotEnabled => ("attention", idle::NOT_ENABLED),
+        Phase::NotYours => ("attention", "accounts.kick_follows.state_not_yours"),
+        Phase::Up => match way {
+            "session" => ("up", "accounts.kick_follows.state_session_up"),
+            "relay" => ("up", "accounts.kick_follows.state_relay_up"),
+            _ => ("up", "accounts.kick_follows.state_own_up"),
+        },
+    };
+    (way, health, key)
+}
+
+/// The `StreamerzKickFollows` request (MCP's kick_follows): op status, set (with `source`), sign_in or
+/// sign_out. Gives the state after it.
+pub(crate) fn request(engine: &Rc<Engine>, op: &str, source: &str) -> Result<Value, String> {
+    match op {
+        "" | "status" => {}
+        "set" => {
+            let chosen = FollowSource::from_id(source).ok_or_else(|| format!("unknown source {source:?}"))?;
+            engine.change(|c| {
+                c.kick.follows = chosen;
+                c.kick.legacy_follow_webhook = false;
+            });
+            crate::host::changed();
+        }
+        "sign_in" => super::session::start_sign_in(engine),
+        "sign_out" => super::session::sign_out(engine),
+        other => return Err(format!("unknown op {other}")),
+    }
+    let (way, health, text) = status(engine);
+    let cfg = engine.config();
+    Ok(json!({
+        "source": cfg.kick.follow_source().id(),
+        "active": way,
+        "health": health,
+        "state": crate::i18n::tr(text),
+        "sessionSignedIn": !cfg.kick.session_token.is_empty(),
+        "sessionEnded": engine.kick_follows.session_ended.get(),
+        "signingIn": engine.kick_follows.signing_in.get(),
+        "relayAvailable": engine.cloud.has_feature(RELAY_FEATURE),
+        "kickConnected": engine.kick_connected(),
+        "streamlabsReady":streamlabs_ready(engine),
+    }))
+}
+
+fn secondary_session(engine: &Engine, primary: &Source) -> Option<Source> {
+    let cfg = engine.config();
+    let k = &cfg.kick;
+    if !matches!(primary, Source::Hosted(_) | Source::Local(..))
+        || k.follow_source() != FollowSource::Auto
+        || k.session_token.is_empty()
+    {
+        return None;
+    }
+    Some(Source::Session {
+        uid: k.channel_user_id?,
+        channel: k.channel_id?,
+        token: k.session_token.clone(),
     })
 }
 
@@ -226,57 +670,106 @@ pub(super) async fn watch_channel(engine: &Rc<Engine>) {
     let mut cfg = engine.cfg_tx().subscribe();
     loop {
         let current = source(engine);
+        let secondary = secondary_session(engine, &current);
         let changed = async {
             loop {
                 tokio::select! {
                     _=engine.cloud.session_changed.notified()=>{},
                     _=cfg.changed()=>{},
                 }
-                if current != source(engine) {
+                if current != source(engine) || secondary != secondary_session(engine, &current) {
                     break;
                 }
             }
         };
         let listen = async {
-            match &current {
-                None => {}
-                Some(Source::SignedOut) => {
-                    crate::warn("Kick follows: sign in to Streamerz or set up your own Kick app in Accounts.".into())
-                }
-                Some(Source::MissingApp) => crate::warn("Kick follows: set both the Kick client ID and secret.".into()),
-                Some(Source::MissingHttp) => {
-                    crate::warn("Kick follows: enable the HTTP server and forward only POST /kick/follows.".into())
-                }
-                Some(source) => {
-                    let mut failures = 0;
-                    loop {
-                        let result = match source {
-                            Source::Local(uid, id, secret) => subscribe(*uid, id, secret).await,
-                            Source::Hosted(uid) => hosted(engine, *uid, &mut failures).await,
-                            _ => unreachable!(),
-                        };
-                        if result.is_ok() {
-                            if matches!(source, Source::Hosted(_)) {
-                                // The relay requested a fresh session. Resume from the last delivery.
-                                continue;
-                            }
-                            crate::say("Kick: subscribed to individual follows. Waiting for signed deliveries.".into());
-                            break;
-                        }
-                        if failures == 0 {
-                            crate::warn(
-                                "Kick follows: the event service is unavailable or refused the subscription. Retrying."
-                                    .into(),
-                            )
-                        }
-                        tokio::time::sleep(crate::http::reconnect_delay(&mut failures, 300)).await;
-                    }
+            if current.active() {
+                engine.kick_follows.session_phase.set(Phase::Connecting);
+                set_phase(engine, Phase::Connecting);
+                if let Some(session) = &secondary {
+                    tokio::join!(listen(engine, &current), listen(engine, session));
+                } else {
+                    listen(engine, &current).await;
                 }
             }
             std::future::pending::<()>().await
         };
         tokio::select! {biased; _=changed=>{}, _=listen=>{} }
     }
+}
+
+async fn listen(engine: &Rc<Engine>, current: &Source) {
+    let mut failures = 0;
+    loop {
+        let result = match current {
+            Source::Local(uid, id, secret) => match subscribe(*uid, id, secret).await {
+                Ok(()) => {
+                    set_phase(engine, Phase::Up);
+                    crate::say("Kick: subscribed to individual follows. Waiting for signed deliveries.".into());
+                    return;
+                }
+                Err(()) => Stop::Retry,
+            },
+            Source::Hosted(uid) => hosted(engine, *uid, &mut failures).await,
+            Source::Session { uid, channel, token } => {
+                super::session::run(
+                    engine,
+                    &super::session::Endpoints::KICK,
+                    *uid,
+                    *channel,
+                    token,
+                    &mut failures,
+                )
+                .await
+            }
+            Source::Idle(_) => return,
+        };
+        match result {
+            // The relay requested a fresh session. Resume from the last delivery.
+            Stop::Renew => continue,
+            Stop::Retry => {}
+            Stop::NotEnabled => {
+                set_phase(engine, Phase::NotEnabled);
+                crate::warn(
+                    "Kick follows: the relay is for supporters, turned on by the Streamerz team. Not retrying.".into(),
+                );
+                return;
+            }
+            Stop::NotYours => {
+                set_phase(engine, Phase::NotYours);
+                crate::warn("Kick follows: the relay only serves the channel of the Kick login here.".into());
+                return;
+            }
+            Stop::SessionEnded => {
+                crate::warn("Kick follows: the kick.com session ended. Sign in to kick.com again.".into());
+                engine.kick_follows.session_ended.set(true);
+                // The session is dead: forget it. The change stops this listener.
+                engine.change(|c| c.kick.session_token.clear());
+                crate::host::changed();
+                return;
+            }
+        }
+        if failures == 0 {
+            crate::warn("Kick follows: the event service is unavailable or refused the connection. Retrying.".into())
+        }
+        if matches!(current, Source::Session { .. }) {
+            engine.kick_follows.session_phase.set(Phase::Retrying);
+            crate::host::changed();
+        } else {
+            set_phase(engine, Phase::Retrying);
+        }
+        tokio::time::sleep(crate::http::reconnect_delay(&mut failures, 300)).await;
+    }
+}
+
+/// Why a follows connection stopped.
+#[derive(Debug, PartialEq)]
+pub(super) enum Stop {
+    Retry,
+    Renew,
+    NotEnabled,
+    NotYours,
+    SessionEnded,
 }
 
 async fn subscribe(uid: u64, id: &str, secret: &str) -> Result<(), ()> {
@@ -323,50 +816,123 @@ async fn subscribe(uid: u64, id: &str, secret: &str) -> Result<(), ()> {
         .ok_or(())
 }
 
-async fn hosted(engine: &Rc<Engine>, uid: u64, failures: &mut u32) -> Result<(), ()> {
+/// What a refused relay handshake means.
+fn refused(status: u16, body: Option<&[u8]>) -> Stop {
+    let error = body
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    match (status, error.as_str()) {
+        (403, "kick_follows_not_enabled") => Stop::NotEnabled,
+        (403, "kick_channel_not_yours") => Stop::NotYours,
+        _ => Stop::Retry,
+    }
+}
+
+async fn hosted(engine: &Rc<Engine>, uid: u64, failures: &mut u32) -> Stop {
     let cloud = &engine.cloud;
-    let origin = crate::cloud::origin().ok_or(())?.replacen("http", "ws", 1);
+    let Some(origin) = crate::cloud::origin().map(|o| o.replacen("http", "ws", 1)) else {
+        return Stop::Retry;
+    };
     let mut url = format!("{origin}/api/v1/desktop/kick/follows/{uid}");
-    if let Some((_, id)) = engine
-        .kick_webhook
+    if let Some(delivery) = engine
+        .kick_follows
         .recent
         .borrow()
         .iter()
         .rev()
-        .find(|(b, _)| *b == uid)
+        .find(|d| d.broadcaster == uid && d.feed == Feed::Signed)
     {
         url.push_str("?after=");
-        url.push_str(id);
+        url.push_str(&delivery.id);
     }
-    let mut request = url.into_client_request().map_err(|_| ())?;
+    let Ok(mut request) = url.into_client_request() else {
+        return Stop::Retry;
+    };
+    // The relay checks that the Kick login owns the channel.
+    let Ok(kick_token) = super::token(engine, engine.cfg_tx(), false, false).await else {
+        return Stop::Retry;
+    };
     {
         let _operation = cloud.operation.lock().await;
-        let access = cloud.access_with(false).await.map_err(|_| ())?;
-        request
-            .headers_mut()
-            .insert("Authorization", format!("Bearer {access}").parse().map_err(|_| ())?);
+        let Ok(access) = cloud.access_with(false).await else {
+            return Stop::Retry;
+        };
+        let headers = request.headers_mut();
+        for (name, value) in [("Authorization", access), ("Kick-Authorization", kick_token)] {
+            let Ok(value) = format!("Bearer {value}").parse() else {
+                return Stop::Retry;
+            };
+            headers.insert(name, value);
+        }
     }
-    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(30), crate::http::ws_connect(request))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+    let mut ws = match tokio::time::timeout(Duration::from_secs(30), crate::http::ws_connect(request)).await {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
+            return refused(response.status().as_u16(), response.body().as_deref())
+        }
+        _ => return Stop::Retry,
+    };
     *failures = 0;
+    set_phase(engine, Phase::Up);
     crate::say("Kick: connected to individual follows.".into());
     #[cfg(test)]
     println!("listening for follows");
-    read_hosted(engine, uid, &mut ws).await
+    match read_hosted(engine, uid, &mut ws).await {
+        Ok(()) => Stop::Renew,
+        Err(()) => Stop::Retry,
+    }
+}
+
+/// One relay message: Kick's own delivery (`body` is its exact JSON), checked against Kick's
+/// signature here, so the relay can't invent or change a follow.
+#[derive(Deserialize)]
+struct Signed {
+    id: String,
+    time: String,
+    signature: String,
+    body: String,
+}
+
+/// The relay keeps missed follows for 24 hours.
+const RELAY_KEEPS: u64 = 25 * 3600;
+
+async fn relayed(engine: &Rc<Engine>, uid: u64, text: &str) -> Result<(), ()> {
+    let Ok(item) = serde_json::from_str::<Signed>(text) else {
+        return Ok(());
+    };
+    let Some(sig) = signature_bytes(&item.signature) else {
+        return Ok(());
+    };
+    if !message_id(&item.id)
+        || !crate::fmt::parse_iso(&item.time).is_some_and(|t| t.abs_diff(crate::fmt::now_secs() as i64) < RELAY_KEEPS)
+    {
+        return Ok(());
+    }
+    let follows = &engine.kick_follows;
+    // Without Kick's key nothing can be checked: reconnect and get it again from the last delivery.
+    if !follows
+        .signed(&item.id, &item.time, item.body.as_bytes(), &sig)
+        .await
+        .ok_or(())?
+    {
+        return Ok(());
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&item.body) else {
+        return Ok(());
+    };
+    if let Some(Some(follow)) = followed(&item.id, &item.time, &payload) {
+        if follow.broadcaster == uid && engine.cloud.has_session() {
+            follows.deliver(engine, follow);
+        }
+    }
+    Ok(())
 }
 
 async fn read_hosted(engine: &Rc<Engine>, uid: u64, ws: &mut crate::http::Ws) -> Result<(), ()> {
     while let Some(Ok(frame)) = ws.next().await {
         match frame {
-            Message::Text(text) if text.len() <= 16384 => {
-                let item: Follow = serde_json::from_str(&text).map_err(|_| ())?;
-                if item.broadcaster != uid || !engine.cloud.has_session() || !engine.kick_webhook.deliver(engine, item)
-                {
-                    return Err(());
-                }
-            }
+            Message::Text(text) if text.len() <= 32768 => relayed(engine, uid, &text).await?,
             Message::Ping(_) => ws.flush().await.map_err(|_| ())?,
             Message::Close(Some(frame)) if frame.reason == "Renew" => return Ok(()),
             Message::Close(_) => break,
@@ -377,8 +943,176 @@ async fn read_hosted(engine: &Rc<Engine>, uid: u64, ws: &mut crate::http::Ws) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A test RSA key (2048 bits, PKCS#8): signs deliveries as Kick would.
+    const TEST_KEY: &[u8] = include_bytes!("test-signing-key.pk8");
+
+    pub(crate) fn kick_signer() -> ring::signature::RsaKeyPair {
+        ring::signature::RsaKeyPair::from_pkcs8(TEST_KEY).unwrap()
+    }
+
+    fn sign(key: &ring::signature::RsaKeyPair, id: &str, time: &str, body: &str) -> String {
+        let mut sig = vec![0; key.public().modulus_len()];
+        key.sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            format!("{id}.{time}.{body}").as_bytes(),
+            &mut sig,
+        )
+        .unwrap();
+        BASE64.encode(sig)
+    }
+
+    async fn trust(engine: &Engine, key: &ring::signature::RsaKeyPair) {
+        use ring::signature::KeyPair;
+        *engine.kick_follows.key.lock().await = Some((Instant::now(), key.public_key().as_ref().to_vec()));
+    }
+
+    fn follow_engine() -> Rc<Engine> {
+        let mut action = crate::engine::tests::action("follow", "Follow", json!([]));
+        action["triggers"] = json!([{"type": T_KICK_FOLLOW}]);
+        let engine = crate::engine::tests::engine(json!({"actions": [action]}));
+        engine.change(|c| {
+            c.kick.channel = "yoda".into();
+            c.kick.channel_id = Some(7);
+            c.kick.channel_user_id = Some(42);
+        });
+        engine
+    }
+
+    #[test]
+    fn the_choice_picks_the_way() {
+        use FollowSource::*;
+        assert_eq!(way(Auto, true, true), Way::Relay);
+        assert_eq!(way(Auto, false, true), Way::Session);
+        assert_eq!(way(Auto, false, false), Way::None);
+        assert_eq!(way(Session, true, false), Way::Session);
+        assert_eq!(way(Relay, false, true), Way::Relay);
+        assert_eq!(way(Off, true, true), Way::None);
+        for (i, s) in FollowSource::ALL.into_iter().enumerate() {
+            assert_eq!(s.index(), i);
+            assert_eq!(FollowSource::from_id(s.id()), Some(s));
+        }
+    }
+
+    #[test]
+    fn the_old_switch_means_the_relay_until_a_choice_is_made() {
+        let k: KickConfig = serde_json::from_value(json!({"followWebhook": true})).unwrap();
+        assert_eq!(k.follow_source(), FollowSource::Relay);
+        let k: KickConfig = serde_json::from_value(json!({"followWebhook": false})).unwrap();
+        assert_eq!(k.follow_source(), FollowSource::Auto);
+        let k: KickConfig = serde_json::from_value(json!({"followWebhook": true, "follows": "off"})).unwrap();
+        assert_eq!(k.follow_source(), FollowSource::Off);
+        let saved = serde_json::to_value(KickConfig::default()).unwrap();
+        assert!(saved.get("follows").is_none() && saved.get("followWebhook").is_none());
+        let k = KickConfig {
+            follows: FollowSource::Session,
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&k).unwrap()["follows"], "session");
+    }
+
+    #[test]
+    fn the_source_follows_the_account_and_the_session() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|c| {
+                c.kick.channel = "yoda".into();
+                c.kick.channel_id = Some(7);
+                c.kick.channel_user_id = Some(42);
+            });
+            // Nothing opens without a Kick Follow action.
+            assert_eq!(source(&engine), Source::Idle(idle::UNUSED));
+            let engine = follow_engine();
+            assert_eq!(source(&engine), Source::Idle(idle::NOTHING));
+            engine.change(|c| c.kick.session_token = "130|abc".into());
+            assert_eq!(
+                source(&engine),
+                Source::Session {
+                    uid: 42,
+                    channel: 7,
+                    token: "130|abc".into()
+                }
+            );
+            engine.change(|c| c.kick.follows = FollowSource::Relay);
+            assert_eq!(source(&engine), Source::Idle(idle::SIGNED_OUT));
+            engine.change(|c| c.kick.follows = FollowSource::Off);
+            assert_eq!(source(&engine), Source::Idle(idle::OFF));
+            assert_eq!(status(&engine), ("none", "off", idle::OFF));
+            engine.change(|c| {
+                c.kick.follows = FollowSource::Session;
+                c.kick.session_token.clear();
+            });
+            assert_eq!(source(&engine), Source::Idle(idle::SESSION_MISSING));
+            engine.kick_follows.session_ended.set(true);
+            assert_eq!(source(&engine), Source::Idle(idle::SESSION_ENDED));
+            assert_eq!(status(&engine).1, "attention");
+        });
+    }
+
+    #[test]
+    fn the_follow_source_is_seen_and_set_over_the_websocket() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = follow_engine();
+            let ask = |r: Value| crate::servers::answer(&engine, &r, true).unwrap();
+            let seen = ask(json!({"request":"StreamerzKickFollows"}));
+            assert_eq!(seen["status"], "ok", "{seen}");
+            assert_eq!(seen["source"], "auto");
+            assert_eq!(seen["active"], "none");
+            assert_eq!(seen["relayAvailable"], false);
+            let set = ask(json!({"request":"StreamerzKickFollows","op":"set","source":"off"}));
+            assert_eq!(set["source"], "off");
+            assert_eq!(engine.config().kick.follow_source(), FollowSource::Off);
+            pusher(&engine, "yoda", &json!({"username":"Fan","user_id":501}));
+            crate::engine::tests::settle().await;
+            assert!(engine.history().is_empty());
+            assert_eq!(
+                ask(json!({"request":"StreamerzKickFollows","op":"set","source":"sideways"}))["status"],
+                "error"
+            );
+            // An account the team turned the relay on for picks it automatically.
+            engine.cloud.test_account(json!(["kick_follows"]));
+            engine.change(|c| {
+                c.kick.follows = FollowSource::Auto;
+                c.kick.broadcaster = Some(KickAccount {
+                    user_id: 42,
+                    username: "yoda".into(),
+                    token: Default::default(),
+                });
+            });
+            assert_eq!(source(&engine), Source::Hosted(42));
+            engine.cloud.test_account(json!([]));
+            engine.change(|c| c.kick.follows = FollowSource::Relay);
+            assert_eq!(source(&engine), Source::Idle(idle::NOT_ENABLED));
+            engine.cloud.test_account(json!(["kick_follows"]));
+            let seen = ask(json!({"request":"StreamerzKickFollows"}));
+            assert_eq!(
+                (seen["active"].as_str(), seen["relayAvailable"].as_bool()),
+                (Some("relay"), Some(true))
+            );
+        });
+    }
+
+    #[test]
+    fn a_refused_relay_says_why() {
+        assert_eq!(
+            refused(403, Some(br#"{"error":"kick_follows_not_enabled"}"#)),
+            Stop::NotEnabled
+        );
+        assert_eq!(
+            refused(403, Some(br#"{"error":"kick_channel_not_yours"}"#)),
+            Stop::NotYours
+        );
+        assert_eq!(refused(403, None), Stop::Retry);
+        assert_eq!(
+            refused(503, Some(br#"{"error":"kick_follows_not_enabled"}"#)),
+            Stop::Retry
+        );
+    }
 
     #[test]
     fn renewal_returns_before_the_transport_closes() {
@@ -412,28 +1146,137 @@ mod tests {
     }
 
     #[test]
+    fn relayed_follows_need_kicks_signature() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = follow_engine();
+            engine.cloud.test_account(json!([]));
+            let key = kick_signer();
+            trust(&engine, &key).await;
+            let time = crate::fmt::iso_utc(crate::fmt::now_secs() as i64);
+            let body = |user: u64, name: &str| {
+                json!({"broadcaster":{"user_id":42,"username":"yoda","channel_slug":"yoda"},
+                    "follower":{"is_anonymous":false,"user_id":user,"username":name,"channel_slug":name.to_lowercase()}})
+                .to_string()
+            };
+            let message = |id: &str, body: &str, signature: &str| {
+                json!({"id":id,"time":time,"signature":signature,"body":body}).to_string()
+            };
+            let good = body(123, "Follower");
+            let id = "01KCF0000000000000000000A1";
+            let signed = sign(&key, id, &time, &good);
+            relayed(&engine, 42, &message(id, &good, &signed)).await.unwrap();
+            // The same delivery again (a resend after a reconnect) runs nothing more.
+            relayed(&engine, 42, &message(id, &good, &signed)).await.unwrap();
+            // A changed body with the old signature, a forged signature and garbage are dropped.
+            let changed = body(666, "Forged");
+            let other = "01KCF0000000000000000000A2";
+            relayed(&engine, 42, &message(other, &changed, &signed)).await.unwrap();
+            relayed(&engine, 42, &message(other, &changed, &BASE64.encode([7u8; 256])))
+                .await
+                .unwrap();
+            relayed(&engine, 42, "not json").await.unwrap();
+            // Signed by Kick, but for another channel.
+            let elsewhere = good.replace("\"user_id\":42", "\"user_id\":43");
+            let third = "01KCF0000000000000000000A3";
+            relayed(
+                &engine,
+                42,
+                &message(third, &elsewhere, &sign(&key, third, &time, &elsewhere)),
+            )
+            .await
+            .unwrap();
+            crate::engine::tests::settle().await;
+            let history = engine.history();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].args["user"], "Follower");
+            assert_eq!(history[0].args["userId"], 123);
+            assert_eq!(history[0].args["messageId"], id);
+        });
+    }
+
+    #[test]
+    fn streamlabs_matches_kick_deliveries_without_losing_distinct_follows() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let engine = follow_engine();
+            engine.kick_start().set_connected(true);
+            let mut event = json!({"type":"follow","for":"kick_account","event_id":"abc",
+                "message":[{"name":"Fan","id":"501"},{"id":502,"name":"Other"},{"name":"Nobody"},
+                {"name":"Preview","id":"503","isPreview":true}]});
+            streamlabs(&engine, &event);
+            engine.change(|c| {
+                c.kick.broadcaster = Some(KickAccount {
+                    user_id: 43,
+                    ..Default::default()
+                })
+            });
+            streamlabs(&engine, &event);
+            engine.change(|c| c.kick.broadcaster.as_mut().unwrap().user_id = 42);
+            let mut other = event.clone();
+            other["for"] = "twitch_account".into();
+            streamlabs(&engine, &other);
+            crate::engine::tests::settle().await;
+            assert!(engine.history().is_empty());
+            streamlabs(&engine, &event);
+            streamlabs(&engine, &event);
+            let mut follow = json!({"id":"signed-a","time":crate::engine::globals::iso_now(),"broadcaster":42,"user_id":501,"username":"Fan"});
+            assert!(engine
+                .kick_follows
+                .deliver(&engine, serde_json::from_value(follow.clone()).unwrap()));
+            follow["id"] = "private-a".into();
+            assert!(engine.kick_follows.ingest(
+                &engine,
+                serde_json::from_value(follow.clone()).unwrap(),
+                Feed::Session
+            ));
+            crate::engine::tests::settle().await;
+            assert_eq!(engine.history().len(), 2);
+            follow["id"] = "signed-b".into();
+            assert!(engine
+                .kick_follows
+                .deliver(&engine, serde_json::from_value(follow).unwrap()));
+            event["message"] = json!([{"name":"Fan","id":"501"}]);
+            event["event_id"] = "new".into();
+            streamlabs(&engine, &event);
+            event["message"] = json!([{"name":"Fan","display_name":"Fan","id":501,
+                "created_at":"2026-12-14 01:48:56","isTest":true}]);
+            streamlabs(&engine, &event);
+            engine.change(|c| c.kick.follows = FollowSource::Off);
+            event["event_id"] = "off".into();
+            streamlabs(&engine, &event);
+            crate::engine::tests::settle().await;
+            let history = engine.history();
+            assert_eq!(history.len(), 4);
+            assert_eq!(history.iter().filter(|h| h.args["isTest"] == true).count(), 1);
+            assert_eq!(
+                history.iter().filter(|h| h.args["followSource"] == "webhook").count(),
+                1
+            );
+            let ready = crate::core::requirements::Readiness::capture(&engine);
+            assert!(ready
+                .for_code(crate::automation::requirements::Kind::Trigger, T_KICK_FOLLOW, "")
+                .iter()
+                .any(|w| w.code == "kick_follow_source"));
+        });
+    }
+
+    #[test]
     fn individual_follows_reach_history_once() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
-            let mut action = crate::engine::tests::action("follow", "Follow", json!([]));
-            action["triggers"] = json!([{"type": T_KICK_FOLLOW}]);
-            let engine = crate::engine::tests::engine(json!({"actions": [action]}));
-            engine.change(|c| {
-                c.kick.channel = "yoda".into();
-                c.kick.channel_user_id = Some(42);
-                c.kick.follow_webhook = true;
-            });
+            let engine = follow_engine();
             let data = json!({"id":"00000000000000000000000001","time":"2026-12-13T18:00:00Z","broadcaster":42,"user_id":123,"username":"Follower","slug":"follower"});
             assert!(engine
-                .kick_webhook
+                .kick_follows
                 .deliver(&engine, serde_json::from_value(data.clone()).unwrap()));
             assert!(engine
-                .kick_webhook
+                .kick_follows
                 .deliver(&engine, serde_json::from_value(data.clone()).unwrap()));
             let mut wrong = data;
             wrong["broadcaster"] = 43.into();
             assert!(!engine
-                .kick_webhook
+                .kick_follows
                 .deliver(&engine, serde_json::from_value(wrong).unwrap()));
             crate::engine::tests::settle().await;
             let history = engine.history();
@@ -449,15 +1292,31 @@ mod tests {
         let mut input = String::new();
         std::io::stdin().read_line(&mut input).unwrap();
         let (port, token) = input.trim().split_once(' ').unwrap();
+        let mut pem = String::new();
+        let mut login = String::new();
+        std::io::stdin().read_line(&mut pem).unwrap();
+        std::io::stdin().read_line(&mut login).unwrap();
         crate::engine::tests::run(async {
             let mut action = crate::engine::tests::action("follow", "Test", json!([]));
             action["triggers"] = json!([{"type": T_KICK_FOLLOW}]);
             let e = crate::engine::tests::engine(json!({"actions": [action]}));
+            e.cloud.test_account(json!(["kick_follows"]));
             e.cloud.local_test_session(port.parse().unwrap(), token.into());
+            let key = rsa_key(&serde_json::from_str::<String>(&pem).unwrap()).unwrap();
+            *e.kick_follows.key.lock().await = Some((Instant::now(), key));
             e.change(|c| {
                 c.kick.channel = "test".into();
                 c.kick.channel_user_id = Some(42);
-                c.kick.follow_webhook = true;
+                c.kick.follows = FollowSource::Relay;
+                c.kick.broadcaster = Some(KickAccount {
+                    user_id: 42,
+                    username: "test".into(),
+                    token: KickToken {
+                        access_token: login.trim().into(),
+                        expires_at: u64::MAX,
+                        ..Default::default()
+                    },
+                });
             });
             tokio::select! {
                 _ = watch_channel(&e) => panic!("listener stopped"),

@@ -296,7 +296,7 @@ pub struct Engine {
     twitch: RefCell<Option<crate::twitch::TwitchHandle>>,
     obs: RefCell<Option<Rc<dyn crate::ports::ObsPort>>>,
     kick: RefCell<Option<crate::kick::KickHandle>>,
-    pub(crate) kick_webhook: crate::kick::follows::Webhook,
+    pub(crate) kick_follows: crate::kick::follows::Follows,
     youtube: RefCell<Option<crate::youtube::YouTubeHandle>>,
     tiktok: RefCell<Option<crate::tiktok::TikTokHandle>>,
     /// The Streamerz for TikTok extension, when connected (sending through the browser).
@@ -755,7 +755,7 @@ impl Engine {
             twitch: RefCell::default(),
             obs: RefCell::default(),
             kick: RefCell::default(),
-            kick_webhook: Default::default(),
+            kick_follows: Default::default(),
             youtube: RefCell::default(),
             tiktok: RefCell::default(),
             tiktok_bridge: Default::default(),
@@ -1781,13 +1781,14 @@ impl Engine {
                 | 35002
                 | 35010..=35012
                 | 35020..=35022
-                | 35030
-                | 35031
+                | 35030..=35034
+                | 35050..=35051
                 | 35040..=35044
                 | 35101..=35103
                 | 35105..=35108
                 | 35113
                 | 99700..=99706
+                | 43010..=43012
                 | 43001..=43003 => self.rest(ctx, o, kind).await,
                 1000 | 1026 | 1027 | 1035..=1037 => self.community_sub(ctx, o, kind),
                 // Streamlabs Desktop

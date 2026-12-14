@@ -64,9 +64,9 @@ About a minute after Kick connects, then every 5 minutes while the stream is liv
 - Code: 35011
 - Type: KickFollow
 - Category: Kick/Channel & Stream
-- Needs: a Kick channel and Kick connected
+- Needs: Kick connected and a follow source in Accounts > Kick
 
-Fires when someone follows the channel on Kick.
+Fires when a source identifies a Kick follower.
 
 ### Fields
 
@@ -78,12 +78,19 @@ None.
 - `userName`: the follower's Kick slug, or the name in lowercase.
 - `userId`: the follower's Kick user id.
 - `userType`: `kick`.
-- `followersCount`: the channel's follower count.
+- `followersCount`: the channel's follower count if supplied.
+- `followSource`: the source (streamlabs, session or webhook).
+- `isTest`: true for a Streamlabs widget test.
+- `messageId`: the delivery identifier.
+- `eventTimestamp`: the event time, or receipt time when Streamlabs omits it.
 - `broadcastUser`, `broadcastUsername`, `broadcastUserId`: the broadcaster.
 
 ### When
 
-When Kick reports a new follow with a name. Unfollows do not fire it.
+A total alone cannot trigger this action. Automatic pairs events from different sources for
+the same follower within two minutes. Link the same Kick channel in Streamlabs. A quick
+re-follow can be missing there. Streamlabs widget tests also run the action, so check
+`isTest` before sending a message or awarding points.
 
 ## Stream Online
 
@@ -280,9 +287,9 @@ When Kick reports a Kicks gift.
 - Code: 35026
 - Type: KickAdBreakBegin
 - Category: Kick/Channel & Stream
-- Needs: a Kick channel and Kick connected
+- Needs: unavailable
 
-Fires when an ad break starts on the Kick channel.
+Kept for imported actions. Streamerz does not receive this Kick event.
 
 ### Fields
 
@@ -295,7 +302,7 @@ None.
 
 ### When
 
-When Kick reports an ad break has started.
+This trigger cannot fire. Use Get Ad Status to check the current state.
 
 ## Ad Break End
 
@@ -303,9 +310,9 @@ When Kick reports an ad break has started.
 - Code: 35027
 - Type: KickAdBreakEnd
 - Category: Kick/Channel & Stream
-- Needs: a Kick channel and Kick connected
+- Needs: unavailable
 
-Fires when an ad break ends on the Kick channel.
+Kept for imported actions. Streamerz does not receive this Kick event.
 
 ### Fields
 
@@ -317,4 +324,4 @@ None.
 
 ### When
 
-When Kick reports an ad break has completed.
+This trigger cannot fire. Use Get Ad Status to check the current state.

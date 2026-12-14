@@ -1353,6 +1353,11 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(msg) => error(&id, &msg),
             }
         }
+        // Where Kick's individual follows come from: see, set, sign in to kick.com or out.
+        "StreamerzKickFollows" => match crate::kick::follows::request(e, get("op"), get("source")) {
+            Ok(answer) => ok(&id, answer),
+            Err(msg) => error(&id, &msg),
+        },
         "StreamerzTikTokGifts" => ok(&id, crate::tiktok::gifts::status()),
         "StreamerzActionHistory" => ok(
             &id,
@@ -3039,7 +3044,7 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     if method == "POST" && path == "/kick/follows" {
-        let status = e.kick_webhook.receive(e, &headers, &body).await;
+        let status = e.kick_follows.receive(e, &headers, &body).await;
         return http_json_response(&mut tcp, status, None, None, None).await;
     }
     if method == "POST" && path == "/sounds/board/play" {

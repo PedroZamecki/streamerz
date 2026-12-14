@@ -6,6 +6,7 @@
 //! - Triggers (35001..=35025) and sub-actions (35001..=35043, 35101..=35113).
 
 pub(crate) mod follows;
+pub(crate) mod session;
 
 use crate::commands::Chat;
 use crate::engine::Engine;
@@ -123,8 +124,17 @@ pub struct KickConfig {
     pub chatroom_id: Option<u64>,
     /// Not connected at start (it is by default, once there is a channel).
     pub manual_connect: bool,
-    /// Use Kick's signed channel.followed deliveries for this connection.
-    pub follow_webhook: bool,
+    /// Where individual follows come from (Kick's Advanced).
+    #[serde(skip_serializing_if = "follows::FollowSource::is_auto")]
+    pub follows: follows::FollowSource,
+    /// The switch `follows` replaced: on, it meant the relay (or the user's own app). Kept until a
+    /// choice is made, then dropped.
+    #[serde(rename = "followWebhook", skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_follow_webhook: bool,
+    /// The kick.com website's `session_token` (URL-decoded), for the unofficial session source.
+    /// Sealed with the other secrets.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_token: String,
     pub client_id: String,
     pub client_secret: String,
     pub broadcaster: Option<KickAccount>,
@@ -132,6 +142,14 @@ pub struct KickConfig {
 }
 
 impl KickConfig {
+    /// The Follows choice, the old switch read as the relay.
+    pub fn follow_source(&self) -> follows::FollowSource {
+        match self.follows {
+            follows::FollowSource::Auto if self.legacy_follow_webhook => follows::FollowSource::Relay,
+            chosen => chosen,
+        }
+    }
+
     fn refresh_target(&mut self, bot: bool, login: &KickAccount, credentials: (&str, &str)) -> Option<&mut KickToken> {
         if (self.client_id.as_str(), self.client_secret.as_str()) != credentials {
             return None;
@@ -260,6 +278,36 @@ impl ConnectionCommand for KickCmd {
 
 const REPLY_ERRORS: ReplyErrors = ReplyErrors::new("Kick runner is down");
 
+fn edited_tags(live: &Value, tag: &str, add: bool) -> Result<Option<Vec<String>>, String> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Err("Enter a Kick tag".into());
+    }
+    let mut tags = live
+        .pointer("/data/0/tags")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|s| s.as_str().map(String::from))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or("Kick did not return the live tags. No tags were changed")?;
+    let has = |s: &String| s.eq_ignore_ascii_case(tag);
+    if tags.iter().any(has) == add {
+        return Ok(None);
+    }
+    if add {
+        if tags.len() >= 10 {
+            return Err("Kick allows up to 10 tags".into());
+        }
+        tags.push(tag.into());
+    } else {
+        tags.retain(|s| !has(s));
+    }
+    Ok(Some(tags))
+}
+
 impl KickHandle {
     /// A test's handle that dropped its connection (Disconnect keeps the handle).
     #[cfg(test)]
@@ -313,6 +361,21 @@ impl KickHandle {
             resp,
         })
         .await
+    }
+
+    /// Kick omits tags from /channels. Refuse to replace an unknown list with a single tag.
+    pub async fn change_tag(&self, uid: u64, tag: &str, add: bool) -> Result<(), String> {
+        if uid == 0 {
+            return Err("Log in to Kick before editing tags".into());
+        }
+        let live = self
+            .api("GET", &format!("/users/livestreams?user_id={uid}"), None)
+            .await?;
+        if let Some(tags) = edited_tags(&live, tag, add)? {
+            self.api("PATCH", "/channels", Some(json!({"custom_tags":tags})))
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn set_channel_tags(&self, tags: Vec<String>) -> Result<(), String> {
@@ -639,7 +702,11 @@ impl Runner {
         if let Some(r) = reply_id.filter(|r| !r.is_empty()) {
             body["reply_to_message_id"] = json!(r);
         }
-        api(&token, "POST", "/chat", Some(body)).await.map(drop)
+        let reply = api(&token, "POST", "/chat", Some(body)).await?;
+        if reply["data"]["is_sent"] == false {
+            return Err("Kick did not send the chat message".into());
+        }
+        Ok(())
     }
 
     async fn set_channel_title_api(&self, title: &str) -> Result<(), String> {
@@ -811,7 +878,7 @@ pub async fn delete_message(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>
 pub const KICK_REDIRECT: &str = "http://127.0.0.1:45563/callback";
 const KICK_TOKEN_URL: &str = "https://id.kick.com/oauth/token";
 const KICK_SCOPES: &str =
-    "user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage events:subscribe channel:rewards:read channel:rewards:write ads:read ads:write";
+    "user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage events:subscribe channel:rewards:read channel:rewards:write ads:read ads:write kicks:read";
 /// The bot only chats.
 const KICK_BOT_SCOPES: &str = "user:read chat:write";
 
@@ -3375,9 +3442,22 @@ mod tests {
     }
 
     #[test]
+    fn tag_changes_preserve_the_current_live_tags() {
+        let stream = json!({"data":[{"tags":["a","b"]}]});
+        assert_eq!(edited_tags(&stream, "C", true).unwrap().unwrap(), ["a", "b", "C"]);
+        assert_eq!(edited_tags(&stream, "B", false).unwrap().unwrap(), ["a"]);
+        assert!(edited_tags(&stream, "A", true).unwrap().is_none());
+        for data in [json!([]), json!([{}]), json!([{"tags":[1]}])] {
+            assert!(edited_tags(&json!({"data":data}), "C", true).is_err());
+        }
+        assert!(edited_tags(&json!({"data":[{"tags":vec!["a";10]}]}), "b", true).is_err());
+    }
+
+    #[test]
     fn kick_ads_and_tags_metadata() {
         assert!(super::KICK_SCOPES.contains("ads:read"));
         assert!(super::KICK_SCOPES.contains("ads:write"));
+        assert!(super::KICK_SCOPES.contains("kicks:read"));
 
         // Verify triggers registered
         assert_eq!(
