@@ -8,8 +8,18 @@ pub fn icon_tone(cx: &App) -> Hsla {
     crate::theme::icon_tone(cx)
 }
 
-/// A button's inside: an icon in the quiet icon tone, or in the button's own text colour (`tone` None:
-/// a primary button's grey icon would vanish on its filled background). Put in a button with
+/// The icon colour of a button. A primary one takes its filled background's text colour: left to the
+/// icon's own default it came out light grey on white, like a disabled control.
+fn button_tone(primary: bool, cx: &App) -> Hsla {
+    if primary {
+        cx.theme().button_primary_foreground
+    } else {
+        icon_tone(cx)
+    }
+}
+
+/// A button's inside: an icon in `tone` (the quiet icon tone, or a primary button's text colour), or in
+/// the inherited colour with None. Put in a button with
 /// `.child(...)`, not `.label(...)`, so the label keeps the page's 13px size.
 fn body_in(icon: Option<&str>, label: Option<String>, tone: Option<Hsla>) -> Div {
     div()
@@ -37,7 +47,7 @@ pub fn with_body(button: Button, icon: Option<&str>, label: Option<String>, cx: 
 /// `with_body` for a button that may be primary: then its icon takes the button's text colour.
 pub fn filled(button: Button, icon: Option<&str>, label: Option<String>, primary: bool, cx: &App) -> Button {
     let icon_only = label.is_none();
-    let body = body_in(icon, label, (!primary).then(|| icon_tone(cx)));
+    let body = body_in(icon, label, Some(button_tone(primary, cx)));
     // Unit tests see every inside its button cuts off (`clipped_bodies`); other builds have no probe.
     #[cfg(all(test, feature = "test-support"))]
     let body = body.relative().child(
@@ -106,6 +116,27 @@ pub fn brand_logo(id: impl Into<ElementId>, name: &str, size: Pixels, cx: &App) 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_primary_button_icon_reads_on_its_fill_in_both_themes(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::ActiveTheme;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for dark in [true, false] {
+                crate::theme::apply(dark, cx);
+                let rgb = |c: gpui_kit::Hsla| {
+                    let c = c.to_rgb();
+                    [c.r, c.g, c.b]
+                };
+                let ratio = streamerz_common::color::contrast(
+                    rgb(super::button_tone(true, cx)),
+                    rgb(cx.theme().button_primary),
+                );
+                assert!(ratio >= 4.5, "dark {dark}: {ratio}");
+            }
+        });
+    }
+
     #[test]
     fn every_light_grey_logo_follows_the_theme() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/icons");
