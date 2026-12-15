@@ -1013,13 +1013,19 @@ pub(crate) fn add_template_with(
     }
     let first = made.actions.first().map(|a| format!("a:{}", a.id)).unwrap_or_default();
     let timers = !made.timers.is_empty();
+    // What was made, so whoever asked can say it and open it without reading everything again.
+    let created = json!({
+        "actions": made.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "group": a.group, "enabled": a.enabled})).collect::<Vec<_>>(),
+        "commands": made.commands.iter().map(|c| json!({"id": c.get("id"), "name": c.get("name"), "command": c.get("command")})).collect::<Vec<_>>(),
+        "timers": made.timers.iter().map(|t| json!({"id": t.get("id"), "name": t.get("name")})).collect::<Vec<_>>(),
+    });
     let mut result = Ok(());
     engine.change(|config| result = made.add_to(config));
     result?;
     if timers {
         engine.timers();
     }
-    Ok(json!({"accepted": true, "saved": first}))
+    Ok(json!({"accepted": true, "saved": first, "created": created}))
 }
 
 fn shown(label: &'static str) -> &'static str {

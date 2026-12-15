@@ -33,6 +33,8 @@ pub enum Event {
     Image,
     /// A new picture of the overlay preview.
     Preview,
+    /// The assistant's chat moved on (a reply, a tool call, a finished turn).
+    Assistant,
     Theme,
     Input,
     Toggle,
@@ -107,6 +109,10 @@ pub fn changed() {
 
 pub fn chat() {
     emit(Event::Chat);
+}
+
+pub fn assistant() {
+    emit(Event::Assistant);
 }
 
 pub fn logged() {

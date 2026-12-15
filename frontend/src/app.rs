@@ -80,6 +80,13 @@ pub struct Frontend {
     window_save_task: Option<Task<()>>,
     /// The navigation, drawn again only when it changes (not on every frame of the page).
     sidebar: Option<Entity<Sidebar>>,
+    /// The assistant is on: its button, shortcuts and drawer exist.
+    assistant: bool,
+    /// The assistant's drawer, only while open.
+    drawer: Option<Entity<crate::controls::ai_drawer::AiDrawer>>,
+    drawer_subscription: Option<Subscription>,
+    /// The command dialog, only while open.
+    palette: Option<WeakEntity<crate::controls::command_palette::CommandPalette>>,
 }
 
 /// Reads for changes the core tells of come at most this often (see `page_changed`).
@@ -157,6 +164,126 @@ impl Frontend {
             last_window: None,
             window_save_task: None,
             sidebar: None,
+            assistant: false,
+            drawer: None,
+            drawer_subscription: None,
+            palette: None,
+        }
+    }
+    /// The assistant was turned on or off: off, its drawer closes and its button goes.
+    pub fn set_assistant(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.assistant = on;
+        if !on {
+            self.drawer = None;
+            self.drawer_subscription = None;
+        }
+        self.sync_sidebar(cx);
+        cx.notify();
+    }
+    fn sync_sidebar(&self, cx: &mut Context<Self>) {
+        let (assistant, open) = (self.assistant, self.drawer.is_some());
+        if let Some(sidebar) = self.sidebar.clone() {
+            cx.defer(move |cx| {
+                sidebar.update(cx, |sidebar, cx| {
+                    if (sidebar.assistant, sidebar.drawer_open) != (assistant, open) {
+                        sidebar.assistant = assistant;
+                        sidebar.drawer_open = open;
+                        cx.notify();
+                    }
+                })
+            });
+        }
+    }
+    /// The page the assistant talks about: its domain and the view the window reads it with.
+    fn origin(&self) -> Value {
+        json!({"domain": self.selected.to_lowercase().replace(' ', "_"), "view": self.view, "generation": self.generation})
+    }
+    /// Ctrl+Shift+A, Ctrl+J and the sidebar's Ask AI: open the drawer, or close it.
+    pub fn toggle_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.assistant {
+            return;
+        }
+        if self.drawer.take().is_some() {
+            self.drawer_subscription = None;
+        } else {
+            self.open_assistant(window, cx);
+        }
+        self.sync_sidebar(cx);
+        cx.notify();
+    }
+    fn open_assistant(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::controls::ai_drawer::AiDrawer> {
+        if let Some(drawer) = &self.drawer {
+            return drawer.clone();
+        }
+        let origin = self.origin();
+        let drawer = cx.new(|cx| crate::controls::ai_drawer::AiDrawer::new(origin, window, cx));
+        self.drawer_subscription = Some(cx.subscribe(&drawer, |this, _, event, cx| match event {
+            crate::controls::ai_drawer::DrawerEvent::Close => {
+                this.drawer = None;
+                this.drawer_subscription = None;
+                this.sync_sidebar(cx);
+                cx.notify();
+            }
+        }));
+        self.drawer = Some(drawer.clone());
+        self.sync_sidebar(cx);
+        drawer
+    }
+    /// The assistant's chat moved on: an open drawer reads it again.
+    pub fn assistant_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(drawer) = &self.drawer {
+            drawer.update(cx, |drawer, _| drawer.read());
+        }
+    }
+    /// Ctrl+K: the command dialog.
+    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|palette| palette.upgrade().is_some()) || window.has_active_dialog(cx) {
+            return;
+        }
+        let owner = cx.entity().downgrade();
+        let palette = crate::controls::command_palette::open(window, cx, move |event, window, cx| {
+            let _ = owner.update(cx, |this, cx| this.follow_palette(event, window, cx));
+        });
+        self.palette = Some(palette.downgrade());
+    }
+    fn follow_palette(
+        &mut self,
+        event: &crate::controls::command_palette::PaletteEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::controls::command_palette::PaletteEvent;
+        match event {
+            PaletteEvent::Navigate { domain, item } => {
+                let page = self
+                    .navigation
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|section| section["pages"].as_array().into_iter().flatten())
+                    .filter_map(|page| page["id"].as_str())
+                    .find(|id| id.to_lowercase().replace(' ', "_") == *domain)
+                    .map(str::to_owned);
+                if let Some(page) = page {
+                    self.navigate_to(&page, true, window, cx);
+                    if let Some(item) = item {
+                        self.view["tab"] = item.as_str().into();
+                        self.request_read();
+                    }
+                }
+            }
+            PaletteEvent::Ask(query) => {
+                if self.assistant {
+                    let drawer = self.open_assistant(window, cx);
+                    let query = query.clone();
+                    drawer.update(cx, |drawer, cx| drawer.draft(&query, window, cx));
+                    cx.notify();
+                }
+            }
         }
     }
     /// Something the page shows may have changed (the core said so): read now, but under a stream of
@@ -263,7 +390,7 @@ impl Frontend {
         let shown_lists: Vec<Entity<List>> = self
             .lists
             .iter()
-            .filter(|list| shown.as_deref().is_none_or(|kind| list.read(cx).kind() == kind))
+            .filter(|list| shown.as_deref().is_none_or(|kind| list.read(cx).tab() == kind))
             .cloned()
             .collect();
         // While a newly picked tab's table is still in flight, keep the previous tab on screen so there
@@ -455,6 +582,8 @@ impl Frontend {
                 folded: self.folded,
                 small: false,
                 pressed: None,
+                assistant: self.assistant,
+                drawer_open: self.drawer.is_some(),
             })
         });
         let small = sidebar_small(f32::from(window.viewport_size().width));
@@ -640,6 +769,20 @@ impl Frontend {
     }
     pub fn apply(&mut self, mut value: Value, window: &mut Window, cx: &mut Context<Self>) {
         let id = value["id"].as_str().unwrap_or_default().to_owned();
+        if id.starts_with("palette") {
+            if let Some(palette) = self.palette.as_ref().and_then(WeakEntity::upgrade) {
+                palette.update(cx, |palette, cx| palette.apply(&id, value, window, cx));
+            }
+            return;
+        }
+        if id.starts_with("assistant") {
+            if let Some(drawer) = self.drawer.clone() {
+                drawer.update(cx, |drawer, cx| drawer.apply(&id, value, window, cx));
+            } else if let Some(err) = crate::error::StreamerzError::from_response(&value) {
+                window.push_notification(err.summary_line(), cx);
+            }
+            return;
+        }
         if crate::controls::chat::picture_tip_reply(&id, &value, cx) {
             return;
         }
@@ -937,7 +1080,15 @@ impl Frontend {
         cx.notify();
     }
     fn content_width(&self, window: &Window) -> f32 {
-        content_width_for(f32::from(window.viewport_size().width), self.folded)
+        let viewport = f32::from(window.viewport_size().width);
+        content_width_for(viewport - self.drawer_beside(viewport), self.folded)
+    }
+    /// The width the open drawer takes beside the page (none when it goes over it).
+    fn drawer_beside(&self, viewport: f32) -> f32 {
+        self.drawer
+            .as_ref()
+            .and_then(|_| crate::controls::ai_drawer::width_for(viewport))
+            .unwrap_or(0.)
     }
 }
 
@@ -1039,6 +1190,17 @@ impl Render for Frontend {
         let small = f32::from(window.viewport_size().width) < 700.;
         let (title, page_icon) = page_title(&self.navigation, &self.selected);
         let navigation = self.sidebar(window, cx);
+        let drawer = self.drawer.clone().map(|drawer| {
+            (
+                drawer,
+                crate::controls::ai_drawer::width_for(f32::from(window.viewport_size().width)),
+            )
+        });
+        if let Some(drawer) = &self.drawer {
+            // The drawer follows the page that is open.
+            let origin = self.origin();
+            drawer.update(cx, |drawer, cx| drawer.set_origin(origin, cx));
+        }
         // The page frame (docs/UI.md): 16 left, 16 top, 12 bottom, 12 between its parts. It has no
         // right padding: the parts above the body take it themselves (`head`) and the body takes it
         // inside its own box, so a scrollbar sits within the 16px right gutter.
@@ -1477,7 +1639,54 @@ impl Render for Frontend {
             .on_action(cx.listener(|_this, _: &CoreRedo, _window, _cx| {
                 send(json!({"request": "StreamerzCoreAction", "domain": "actions", "action": "redo", "id": "redo"}));
             }))
-            .child(div().flex_1().min_h_0().flex().child(navigation).child(content))
+            .on_action(cx.listener(|this, _: &crate::OpenPalette, window, cx| this.open_palette(window, cx)))
+            .when(self.assistant, |root| {
+                root.on_action(
+                    cx.listener(|this, _: &crate::ToggleAssistant, window, cx| this.toggle_assistant(window, cx)),
+                )
+                .on_action(cx.listener(|this, _: &crate::OpenAiSettings, window, cx| {
+                    this.navigate_to("MCP", true, window, cx);
+                    this.view["tab"] = "assistant".into();
+                    this.request_read();
+                }))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .relative()
+                    .child(navigation)
+                    .child(content)
+                    .when_some(drawer, |row, (drawer, beside)| match beside {
+                        Some(width) => row.child(
+                            div()
+                                .w(px(width))
+                                .flex_shrink_0()
+                                .h_full()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .child(drawer),
+                        ),
+                        // A narrow window: over the page, from the right, on a dimmed page.
+                        None => row.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .justify_end()
+                                .bg(gpui_kit::black().opacity(0.4))
+                                .child(
+                                    div()
+                                        .w(px((f32::from(window.viewport_size().width) - 48.).clamp(280., 420.)))
+                                        .h_full()
+                                        .border_l_1()
+                                        .border_color(cx.theme().border)
+                                        .child(drawer),
+                                ),
+                        ),
+                    }),
+            )
             .child(bar)
     }
 }

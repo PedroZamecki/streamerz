@@ -87,7 +87,11 @@ pub fn read_with(engine: &Rc<Engine>, domain: &str, view: &Value) -> Result<Valu
         }
         "crashes" => vec![crashes()],
         "plugins" => vec![plugins(engine)],
-        "mcp" => mcp(engine),
+        "mcp" => {
+            let (tables, shown) = mcp(engine, view);
+            tabs = Some(shown);
+            tables
+        }
         "groups" => vec![groups(engine)],
         "community" => {
             let (tables, shown) = community(engine, view);
@@ -1163,10 +1167,51 @@ fn agent_state(state: crate::agents::State) -> (&'static str, &'static str, &'st
     }
 }
 
-fn mcp(engine: &Rc<Engine>) -> Vec<Value> {
-    use crate::agents::State;
+/// The AI & MCP page's tabs: the assistant drawer, the agents found, and Streamerz's own MCP server.
+const MCP_TABS: [(&str, &str); 3] = [
+    ("assistant", "mcp.tab.assistant"),
+    ("agents", "mcp.tab.agents"),
+    ("server", "mcp.tab.server"),
+];
+
+/// Only the tab shown is read: finding the agents touches their config files.
+fn mcp(engine: &Rc<Engine>, view: &Value) -> (Vec<Value>, Value) {
+    let selected = MCP_TABS
+        .iter()
+        .map(|(id, _)| *id)
+        .find(|id| view["tab"] == *id)
+        .unwrap_or("assistant");
+    let tabs = json!({"label": tr("mcp.tab.label"), "selected": selected,
+        "options": MCP_TABS.iter().map(|(id, label)| json!({"id": id, "label": tr(label)})).collect::<Vec<_>>()});
+    let mut tables = match selected {
+        "assistant" => vec![mcp_assistant(engine)],
+        "agents" => vec![mcp_agents(engine)],
+        _ => {
+            let (connection, tools) = mcp_server_tab(engine);
+            vec![connection, tools]
+        }
+    };
+    for table in &mut tables {
+        table["tab"] = selected.into();
+    }
+    (tables, tabs)
+}
+
+/// The assistant drawer's settings, as a form.
+fn mcp_assistant(engine: &Rc<Engine>) -> Value {
+    let inline = super::sections::assistant(engine);
+    json!({"kind": "ai_assistant_settings", "presentation": "settings", "domain": "mcp", "title": tr("mcp.assistant.title"),
+        "showTitle": true, "icon": "sparkles", "guide": "", "columns": [], "actions": [], "inline": inline,
+        "rows": [{"id": "ai_assistant_settings", "kind": "ai_assistant_settings", "singleton": true,
+            "name": tr("mcp.assistant.title"), "health": "standby", "text": tr("mcp.assistant.about")}]})
+}
+
+fn mcp_agents(engine: &Rc<Engine>) -> Value {
+    use crate::agents::{GuideState, State};
     let server = mcp_server(engine);
     let found = crate::agents::found(&crate::agents::Places::here(), &server);
+    let default = engine.config().ai_assistant.default_agent.clone();
+    let tests = super::ai_assistant::tests();
     let rows = found
         .iter()
         .map(|agent| {
@@ -1177,14 +1222,41 @@ fn mcp(engine: &Rc<Engine>) -> Vec<Value> {
                 detail += tr("agents.no_cli");
             }
             let name = agent.kind.name;
+            let chats = super::ai_runtime::adapter_for(agent.kind.id).is_some() && agent.cli.is_some();
+            let tested = tests.iter().find(|(id, _, _)| id == agent.kind.id);
+            let chat = match (chats, tested) {
+                (false, _) if agent.cli.is_some() => json!({"health": "off", "text": tr("ai.agent.terminal")}),
+                (false, _) => json!({"health": "off", "text": tr("ai.agent.setup_only")}),
+                (true, Some((_, true, _))) => json!({"health": "up", "text": tr("ai.agent.ready")}),
+                (true, Some((_, false, _))) => json!({"health": "down", "text": tr("ai.agent.failed")}),
+                (true, None) => json!({"health": "standby", "text": tr("ai.agent.untested")}),
+            };
+            let skill = match agent.guide {
+                GuideState::Unsupported => json!({"health": "off", "text": tr("mcp.skill.none")}),
+                GuideState::Available => json!({"health": "standby", "text": tr("mcp.skill.available")}),
+                GuideState::Installed => json!({"health": "up", "text": tr("mcp.skill.installed")}),
+                GuideState::Outdated => json!({"health": "attention", "text": tr("mcp.skill.outdated")}),
+            };
+            let default = default == agent.kind.id;
+            let shown_name = if default {
+                trf("mcp.agent.default", &[("name", name)])
+            } else {
+                name.to_owned()
+            };
             json!({"id": agent.kind.id, "name": name, "enabled": true,
                 "can": {"add_streamerz": agent.state != State::Added, "remove_streamerz": agent.state != State::Ready,
                     "open_chat": agent.cli.is_some(), "open_file": agent.file.is_file(),
-                    "open_folder": agent.file.parent().is_some_and(|folder| folder.is_dir())},
+                    "open_folder": agent.file.parent().is_some_and(|folder| folder.is_dir()),
+                    "set_default": chats && !default, "test_agent": chats,
+                    "install_skill": matches!(agent.guide, GuideState::Available | GuideState::Outdated)},
                 "detail": detail, "detailHealth": health, "cells": [
-                    match agent_logo(agent.kind.id) { Some(logo) => json!({"brand": logo, "text": name}), None => note("bot", name) },
-                    if agent.cli.is_some() { note("terminal", tr("agents.kind.cli")) } else { note("app-window", tr("agents.kind.app")) },
+                    match agent_logo(agent.kind.id) {
+                        Some(logo) => json!({"brand": logo, "text": shown_name}),
+                        None => note(if default { "star" } else { "bot" }, &shown_name),
+                    },
+                    chat,
                     json!({"health": health, "text": state}),
+                    skill,
                     agent.file.display().to_string()]})
         })
         .collect();
@@ -1194,9 +1266,10 @@ fn mcp(engine: &Rc<Engine>) -> Vec<Value> {
         tr("agents.empty"),
         vec![
             column("agent", "agents.header.agent", 230),
-            column("kind", "agents.header.kind", 110),
-            column("state", "agents.header.state", 130),
-            column("config", "agents.header.config", 420),
+            column("chat", "mcp.header.chat", 130),
+            column("state", "mcp.header.mcp", 130),
+            column("skill", "mcp.header.skill", 120),
+            column("config", "agents.header.config", 360),
         ],
         rows,
         vec![
@@ -1211,6 +1284,9 @@ fn mcp(engine: &Rc<Engine>) -> Vec<Value> {
                 b
             },
             button("open_chat", "btn.open_chat", "terminal", true),
+            button("set_default", "mcp.btn.set_default", "star", true),
+            button("test_agent", "mcp.btn.test_agent", "flask-conical", true),
+            button("install_skill", "mcp.btn.install_skill", "book-open", true),
             button("open_file", "btn.open_file", "external-link", true),
             button("open_folder", "btn.open_folder", "folder-open", false),
             {
@@ -1227,14 +1303,55 @@ fn mcp(engine: &Rc<Engine>) -> Vec<Value> {
     agents["selectFirst"] = true.into();
     agents["strip"] = true.into();
     // Open folder needs a selected agent: its row says whether the folder exists.
-    agents["actions"][4]["needs"] = "row".into();
+    agents["actions"][7]["needs"] = "row".into();
+    agents
+}
+
+/// Streamerz's own MCP server: where it listens, and the tools it offers, each testable when it only reads.
+fn mcp_server_tab(engine: &Rc<Engine>) -> (Value, Value) {
+    let server = mcp_server(engine);
     let url = mcp_url(&engine.config());
     let connection = json!({"kind": "mcp_connection", "presentation": "settings", "domain": "mcp", "title": tr("agents.cfg.title"),
         "showTitle": true, "icon": "plug", "guide": "", "columns": [], "actions": [],
         "inline": super::sections::mcp_connection(&engine.config(), &trf("agents.cfg.about", &[("url", &url), ("command", &server.command)])),
         "rows": [{"id": "mcp_connection", "kind": "mcp_connection", "singleton": true, "name": tr("agents.cfg.title"), "health": "standby",
-            "text": trf("agents.cfg.about", &[("url", &url), ("command", &server.command)])}]});
-    vec![agents, connection]
+            "text": trf("agents.cfg.about", &[("url", &url), ("command", &server.command)])}],
+        "actions": [{"id": "copy_config", "label": tr("btn.copy_config"), "icon": "copy", "top": true}]});
+    let rows = super::mcp_tools::names()
+        .map(|name| {
+            let effect = super::mcp_tools::effect(name);
+            let testable = super::mcp_tools::testable(name);
+            let about = super::mcp_tools::describe(name)
+                .and_then(|tool| tool["description"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            json!({"id": name, "name": name, "enabled": true, "can": {"test_call": testable.is_ok()},
+            "detail": about, "cells": [
+                note("wrench", name),
+                crate::i18n::lookup(&format!("mcp.category.{}", super::mcp_tools::category(name))).unwrap_or_default(),
+                crate::i18n::lookup(&format!("ai.effect.{}", effect.id())).unwrap_or_default(),
+                match testable {
+                    Ok(()) => json!({"health": "up", "text": tr("mcp.test.safe")}),
+                    Err(reason) => json!({"health": "off", "text": tr(reason)}),
+                }]})
+        })
+        .collect();
+    let mut tools = table(
+        "mcp_tool",
+        "",
+        tr("mcp.tools.empty"),
+        vec![
+            column("tool", "mcp.header.tool", 200),
+            column("category", "mcp.header.category", 120),
+            column("effect", "mcp.header.effect", 220),
+            column("test", "mcp.header.test", 260),
+        ],
+        rows,
+        vec![button("test_call", "mcp.btn.test_call", "play", true)],
+    );
+    tools["title"] = tr("mcp.tools.title").into();
+    tools["showTitle"] = true.into();
+    tools["guide"] = tr("mcp.tools.about").into();
+    (connection, tools)
 }
 
 pub const MCP_FIELDS: &[crate::automation::schema::F] = &[
@@ -1791,6 +1908,48 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
         }
         ("plugins", "open_folder") => open_folder(&crate::engine::plugins::dir()),
         ("mcp", "copy_config") => Ok(json!({"copy": mcp_server(engine).snippet(), "message": tr("agents.copied")})),
+        ("mcp", "set_default") => {
+            if !super::ai_assistant::choices(engine)
+                .iter()
+                .any(|choice| choice.id == id && choice.agent.is_some())
+            {
+                return Err(tr("ai.agent.setup_only_about").into());
+            }
+            engine.change(|config| config.ai_assistant.default_agent = id.to_owned());
+            crate::host::assistant();
+            accepted
+        }
+        ("mcp", "test_agent") => super::ai_assistant::test_agent(engine, id),
+        ("mcp", "open_terminal") => act(engine, "mcp", "open_chat", id),
+        ("mcp", "install_skill") => {
+            let kind = crate::agents::KINDS
+                .iter()
+                .find(|kind| kind.id == id)
+                .ok_or("that agent is gone")?;
+            let path = crate::agents::install_skill(kind, &crate::agents::Places::here())
+                .map_err(|error| trf("agents.cant_write", &[("name", kind.name), ("error", &error)]))?;
+            crate::say(format!(
+                "Installed the Streamerz guide for {} at {}",
+                kind.name,
+                path.display()
+            ));
+            accepted
+        }
+        ("mcp", "test_call") => {
+            let answer = match super::mcp_tools::test_request(id, &json!({})) {
+                Ok(Ok(local)) => local,
+                Ok(Err(request)) => crate::servers::answer(engine, &request, true).unwrap_or_default(),
+                Err(reason) => return Err(reason),
+            };
+            let (text, cut) = super::mcp_tools::bounded(&answer, 16 * 1024);
+            let mut shown = format!("```json\n{text}\n```");
+            if cut {
+                shown += "\n\n";
+                shown += tr("mcp.test.cut");
+            }
+            super::prompts::markdown_notice(trf("mcp.test.title", &[("tool", id)]), Vec::new(), shown);
+            accepted
+        }
         ("mcp", "open_file" | "open_folder" | "add_streamerz" | "remove_streamerz" | "open_chat") => {
             let server = mcp_server(engine);
             let found = crate::agents::found(&crate::agents::Places::here(), &server);

@@ -602,6 +602,56 @@ pub fn mcp_connection(config: &crate::Config, about: &str) -> Value {
     ]}]})
 }
 
+/// The assistant drawer's settings (AI & MCP, Assistant tab). The agents listed are those that can
+/// chat here; finding them reads their config files only.
+pub fn assistant(engine: &Rc<Engine>) -> Value {
+    let settings = engine.config().ai_assistant.clone();
+    let agents: Vec<(String, String)> = super::ai_assistant::choices(engine)
+        .into_iter()
+        .filter(|choice| choice.agent.is_some())
+        .map(|choice| (choice.id, choice.name))
+        .collect();
+    let mut rows = vec![row(
+        "ai_enabled",
+        tr("mcp.assistant.enabled"),
+        tr("mcp.assistant.enabled_about"),
+        switch(settings.enabled),
+    )];
+    if agents.is_empty() {
+        rows.push(json!({"about": tr("mcp.assistant.no_agents")}));
+    } else {
+        let mut options = vec![tr("mcp.assistant.first_agent").to_owned()];
+        options.extend(agents.iter().map(|(_, name)| name.clone()));
+        let at = agents
+            .iter()
+            .position(|(id, _)| *id == settings.default_agent)
+            .map_or(0, |index| index + 1);
+        rows.push(row(
+            "ai_default_agent",
+            tr("mcp.assistant.agent"),
+            tr("mcp.assistant.agent_about"),
+            choice(at, options),
+        ));
+    }
+    rows.push(row(
+        "ai_approval",
+        tr("mcp.assistant.approval"),
+        tr("mcp.assistant.approval_about"),
+        choice(
+            usize::from(settings.approval_mode == super::ai_assistant::Mode::Direct),
+            vec![tr("mcp.assistant.ask").into(), tr("mcp.assistant.direct").into()],
+        ),
+    ));
+    rows.push(row(
+        "ai_context",
+        tr("mcp.assistant.context"),
+        tr("mcp.assistant.context_about"),
+        switch(settings.include_context),
+    ));
+    rows.push(json!({"about": tr("mcp.assistant.limits")}));
+    json!({"domain": "mcp", "sections": [{"title": "", "icon": "", "flow": true, "rows": rows}]})
+}
+
 /// Change one setting by its row key. Choices arrive as their index.
 pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Result<Value, String> {
     if super::setup::supports(domain) {
@@ -624,6 +674,30 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             .ok_or_else(|| format!("{key}: a choice from 0 to {}", limit - 1))
     };
     match (domain, key) {
+        ("mcp", "ai_enabled") => {
+            super::ai_assistant::set_enabled(engine, need_bool()?)?;
+        }
+        ("mcp", "ai_context") => {
+            let value = need_bool()?;
+            engine.change(|config| config.ai_assistant.include_context = value);
+            crate::host::assistant();
+        }
+        ("mcp", "ai_approval") => {
+            let mode = [super::ai_assistant::Mode::Confirm, super::ai_assistant::Mode::Direct][need_index(2)?];
+            engine.change(|config| config.ai_assistant.approval_mode = mode);
+            crate::host::assistant();
+        }
+        ("mcp", "ai_default_agent") => {
+            let agents: Vec<String> = super::ai_assistant::choices(engine)
+                .into_iter()
+                .filter(|choice| choice.agent.is_some())
+                .map(|choice| choice.id)
+                .collect();
+            let at = need_index(agents.len() + 1)?;
+            let id = if at == 0 { String::new() } else { agents[at - 1].clone() };
+            engine.change(|config| config.ai_assistant.default_agent = id);
+            crate::host::assistant();
+        }
         ("mcp", "address" | "port" | "endpoint") => {
             let text = value.as_str().ok_or_else(|| format!("{key}: text"))?.trim().to_owned();
             let mut item = super::settings::read(&engine.config(), "mcp_connection")

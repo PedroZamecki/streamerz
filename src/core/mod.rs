@@ -2,9 +2,13 @@
 
 pub mod accounts;
 pub mod actions;
+pub mod ai_assistant;
+pub mod ai_context;
+pub mod ai_runtime;
 pub mod chat;
 pub mod clipboard;
 pub mod cloud;
+pub mod command_palette;
 pub mod connections;
 pub mod doctor;
 pub mod frontend;
@@ -12,6 +16,7 @@ pub mod images;
 pub mod integrations;
 pub mod log;
 pub mod login;
+pub mod mcp_tools;
 pub mod moderation;
 pub mod moderation_activity;
 pub mod moderation_chat;

@@ -52,6 +52,11 @@ pub fn clear() {
     });
 }
 
+/// How many edits can be undone: an edit recorded later sits above this depth.
+pub fn depth() -> usize {
+    STACKS.with_borrow(|stacks| stacks.undo.len())
+}
+
 /// Returns whether there are items in the undo stack.
 pub fn can_undo() -> bool {
     STACKS.with_borrow(|stacks| !stacks.undo.is_empty())

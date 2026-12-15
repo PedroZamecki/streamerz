@@ -637,6 +637,21 @@ fn error(id: &Value, msg: &str) -> Value {
     crate::error::StreamerzError::from_message(msg).to_json_response(id)
 }
 
+/// The catalog lists StreamerzCatalog gives out.
+const CATALOG_KEYS: &[&str] = &[
+    "obs.scenes",
+    "obs.sources",
+    "obs.outputs",
+    "twitch.rewards",
+    "kick.rewards",
+    "sound.devices",
+    "voices",
+    "tiktok.gifts",
+    "midi.inputs",
+    "midi.outputs",
+    "youtube.broadcasts",
+];
+
 /// Streamer.bot permits ordinary requests when authentication is optional.
 fn privileged(kind: &str) -> bool {
     kind.starts_with("Streamerz")
@@ -674,7 +689,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         "StreamerzAnswerPrompt" => match req["promptId"]
             .as_u64()
             .ok_or_else(|| "promptId: an integer".to_owned())
-            .and_then(|prompt| crate::core::prompts::answer(prompt, req["value"].clone()))
+            .and_then(|prompt| crate::core::prompts::answer_from(prompt, req["value"].clone(), private_pipe))
         {
             Ok(()) => ok(&id, json!({"answered": true})),
             Err(message) => error(&id, &message),
@@ -952,6 +967,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 crate::core::stream::act(e, get("action"))
             } else if crate::core::accounts::supports(get("domain")) || get("domain") == "connections" {
                 crate::core::accounts::act(e, get("domain"), get("action"), get("itemId"))
+            } else if get("domain") == "ai_assistant" {
+                crate::core::ai_assistant::act(e, get("action"), &req["value"])
+            } else if get("domain") == "command_palette" {
+                crate::core::command_palette::act(e, get("action"), &req["value"])
             } else {
                 crate::core::pages::act(e, get("domain"), get("action"), get("itemId"))
             };
@@ -1359,13 +1378,68 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Err(msg) => error(&id, &msg),
         },
         "StreamerzTikTokGifts" => ok(&id, crate::tiktok::gifts::status()),
-        "StreamerzActionHistory" => ok(
-            &id,
-            json!({"runs":e.history().iter().rev().map(|record|
-            json!({"actionId":record.action_id,"name":record.name,"queuedAt":record.queued_at,
-                "durationMs":record.ms,"outcome":record.outcome,"executionStatus":record.outcome.status()})
-        ).collect::<Vec<_>>()}),
-        ),
+        // The latest runs first: `actionId` keeps one action's, `limit` caps them, `args` adds the
+        // arguments each started and ended with.
+        "StreamerzActionHistory" => {
+            let action = get("actionId");
+            let limit = req["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
+            let with_args = req["args"] == true;
+            ok(
+                &id,
+                json!({"runs":e.history().iter().rev().filter(|record| action.is_empty() || record.action_id == action)
+                .take(limit).map(|record| {
+                    let mut run = json!({"actionId":record.action_id,"name":record.name,"queuedAt":record.queued_at,
+                        "durationMs":record.ms,"outcome":record.outcome,"executionStatus":record.outcome.status()});
+                    if with_args {
+                        run["args"] = Value::Object(record.args.clone());
+                        run["after"] = Value::Object(record.after.clone());
+                    }
+                    run
+                }).collect::<Vec<_>>()}),
+            )
+        }
+        // The lists the connections already found (OBS scenes, rewards, voices...): one by `key`, or all.
+        "StreamerzCatalog" => {
+            let list = |key: &str| {
+                json!(crate::catalog::get(key)
+                    .into_iter()
+                    .map(|(id, name)| json!({"id": id, "name": name}))
+                    .collect::<Vec<_>>())
+            };
+            match get("key") {
+                "" => ok(
+                    &id,
+                    json!({"lists": CATALOG_KEYS.iter().map(|key| (key.to_string(), list(key))).collect::<serde_json::Map<_, _>>()}),
+                ),
+                key if CATALOG_KEYS.contains(&key) => ok(&id, json!({"key": key, "items": list(key)})),
+                key => error(&id, &format!("no list {key}; one of {}", CATALOG_KEYS.join(", "))),
+            }
+        }
+        // What the assistant would be shown of a page: the redacted packet, its summary and size.
+        "StreamerzAiContext" => {
+            let domain = match get("domain") {
+                "" => crate::core::navigation::domain(&e.config().window.tab),
+                domain => domain.to_owned(),
+            };
+            match crate::core::ai_context::collect(e, &domain, &req["view"], 0) {
+                Ok(packet) => ok(
+                    &id,
+                    json!({"domain": packet.domain, "summary": packet.summary,
+                    "withheld": packet.withheld, "bytes": packet.json.len(), "packet": serde_json::from_str::<Value>(&packet.json).unwrap_or_default()}),
+                ),
+                Err(crate::core::ai_context::Refused::Oversize(size, limit)) => {
+                    error(&id, &format!("the page is {size} bytes, over the {limit} limit"))
+                }
+                Err(crate::core::ai_context::Refused::Failed(message)) => error(&id, &message),
+            }
+        }
+        // The assistant's MCP server says a call finished (see StreamerzAssistantGate).
+        "StreamerzAssistantDone" => {
+            match crate::core::ai_assistant::done(e, get("token"), get("callId"), req["ok"] != false, get("summary")) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzCountdown" => {
             let clock_id = get("clockId");
             match crate::templates::clock::get(&e.config(), clock_id, crate::templates::clock::now_ms()) {
@@ -1570,13 +1644,24 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 None => error(&id, &format!("no trigger {t}")),
             }
         }
-        // Dev mode only: the log's last lines (up to `lines`, default 50).
-        "GetLog" if e.dev() => {
-            let n = req.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize;
-            ok(&id, json!({"lines": crate::log_tail_tagged(n)}))
+        // The log's last lines (up to `lines`, default 50). `level` (debug, info, warn, error) keeps
+        // that level and above and `since` (unix seconds) the newer ones, as objects.
+        "GetLog" => {
+            let n = req.get("lines").and_then(Value::as_u64).unwrap_or(50).min(2000) as usize;
+            let level = req["level"].as_str().unwrap_or_default();
+            let since = req["since"].as_i64();
+            if level.is_empty() && since.is_none() {
+                ok(&id, json!({"lines": crate::log_tail_tagged(n)}))
+            } else {
+                let level = crate::Level::ALL
+                    .into_iter()
+                    .find(|lv| lv.tag().eq_ignore_ascii_case(level))
+                    .unwrap_or(crate::Level::Debug);
+                ok(&id, json!({"entries": crate::log_lines(n, level, since.unwrap_or(0))}))
+            }
         }
-        // Dev mode only: what's connected, and how much is set up.
-        "GetStatus" if e.dev() => {
+        // What's connected, and how much is set up.
+        "GetStatus" => {
             let c = e.config();
             ok(
                 &id,
@@ -2436,6 +2521,15 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        // The assistant's MCP server asks before each call: let through, asked in the window, or
+        // refused. It may wait for the streamer's answer.
+        "StreamerzAssistantGate" => {
+            let text = |key: &str| req[key].as_str().unwrap_or_default();
+            match crate::core::ai_assistant::gate(e, text("token"), text("tool"), &req["arguments"]).await {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzConnectors" | "StreamerzObsRequest" => {
             if kind == "StreamerzConnectors" {
                 ok(&id, connectors(e))
@@ -2515,6 +2609,36 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
     serve_api(e, s, ws, conn, route, local_peer).await
 }
 
+/// Requests one connection may have running at once.
+const IN_FLIGHT: usize = 32;
+
+/// A reply as a client without moderation access may see it: no browser feeds, held YouTube
+/// messages or raid details.
+fn public_reply(mut reply: Value, moderation_access: bool) -> Value {
+    if !moderation_access {
+        if let Some(chat) = reply.get_mut("chat").and_then(Value::as_object_mut) {
+            chat.remove("browserFeeds");
+        }
+        if let Some(held) = reply
+            .get_mut("chat")
+            .and_then(|chat| chat.get_mut("held"))
+            .and_then(Value::as_array_mut)
+        {
+            held.retain(|message| message["platform"] != "youtube");
+        }
+        for path in ["/chat/lines", "/card/messages"] {
+            if let Some(lines) = reply.pointer_mut(path).and_then(Value::as_array_mut) {
+                for line in lines.iter_mut().filter_map(Value::as_object_mut) {
+                    line.remove("raidTag");
+                    line.remove("raidSource");
+                    line.remove("raidChannel");
+                }
+            }
+        }
+    }
+    reply
+}
+
 async fn serve_api(
     e: &Rc<Engine>,
     s: &WsSettings,
@@ -2544,10 +2668,16 @@ async fn serve_api(
     let _subscription = Subscription(e, conn);
     let mut subs = events::Subs::new();
     let mut authed = false;
+    // Requests answer as they finish, so a slow one (a download, a question waiting for the streamer)
+    // never holds up the next: up to IN_FLIGHT at a time, then reading waits for one to end.
+    let mut running = futures_util::stream::FuturesUnordered::new();
     let session = async {
         loop {
             tokio::select! {
-                m = stream.next() => {
+                Some((reply, moderation_access)) = running.next(), if !running.is_empty() => {
+                    send_websocket(&mut sink, text(public_reply(reply, moderation_access))).await?;
+                }
+                m = stream.next(), if running.len() < IN_FLIGHT => {
                     let t = match m {
                         Some(Ok(Message::Text(t))) => t,
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
@@ -2570,7 +2700,7 @@ async fn serve_api(
                         return Ok(());
                     }
                     let moderation_access = (local_peer && route == WebSocketRoute::Api) || (s.enable_auth && authed);
-                    let mut reply = match kind {
+                    let reply = match kind {
                         "StreamerzChat" if !moderation_access
                             && (matches!(req["op"].as_str(), Some("browser_setup" | "quick")) || (req["op"] == "held" && req["platform"] == "youtube")) =>
                         {
@@ -2600,26 +2730,15 @@ async fn serve_api(
                                 None => error(&id, "no window"),
                             } }
                         }
-                        _ => dispatch(e, &req, s.enable_auth, authed, false).await,
+                        _ => {
+                            let (e, enable_auth) = (e.clone(), s.enable_auth);
+                            running.push(Box::pin(async move {
+                                (dispatch(&e, &req, enable_auth, authed, false).await, moderation_access)
+                            }) as std::pin::Pin<Box<dyn std::future::Future<Output = (Value, bool)>>>);
+                            continue;
+                        }
                     };
-                    if !moderation_access {
-                        if let Some(chat) = reply.get_mut("chat").and_then(Value::as_object_mut) {
-                            chat.remove("browserFeeds");
-                        }
-                        if let Some(held) = reply.get_mut("chat").and_then(|chat| chat.get_mut("held")).and_then(Value::as_array_mut) {
-                            held.retain(|message| message["platform"] != "youtube");
-                        }
-                        for path in ["/chat/lines", "/card/messages"] {
-                            if let Some(lines) = reply.pointer_mut(path).and_then(Value::as_array_mut) {
-                                for line in lines.iter_mut().filter_map(Value::as_object_mut) {
-                                    line.remove("raidTag");
-                                    line.remove("raidSource");
-                                    line.remove("raidChannel");
-                                }
-                            }
-                        }
-                    }
-                    send_websocket(&mut sink, text(reply)).await?;
+                    send_websocket(&mut sink, text(public_reply(reply, moderation_access))).await?;
                 }
                 event = queue.front() => {
                     send_websocket(&mut sink, Message::Text(event.to_string().into())).await?;

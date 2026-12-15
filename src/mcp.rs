@@ -5,8 +5,12 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -33,7 +37,7 @@ fn server() -> crate::agents::Server {
 }
 
 /// (name, description, input schema properties, required)
-const TOOLS: &[(&str, &str, &str, &[&str])] = &[
+pub(crate) const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("setup_overview", "Start here. One snapshot of the whole setup without secrets: version, workspace, what is installed on this computer (OBS and its WebSocket server, Pear Desktop, assistants and their setup guide, browsers), accounts and channels, servers (flags overlays with the HTTP server off), OBS and Streamlabs Desktop connections, integrations, counts of actions, commands, timers and overlays, and the doctor's totals. Works on normal installs; if Streamerz is not running it still reports what is installed.", "{}", &[]),
     ("doctor", "Check the whole setup end to end and list what to fix, most urgent first: missing logins and scopes, disconnected services used by actions, OBS readiness, overlays with the HTTP server off, actions nothing starts or that do nothing, steps naming actions, queues, commands, timers or OBS connections that are gone, commands that do nothing or listen nowhere, duplicate aliases, timers that run nothing, outdated assistant entries. Each check has severity (blocker, warning, info, ok), state {health, text, tip}, target, uiFix and mcpFix (the tool call that fixes it). Read-only: opens no connection. Run it at the end of every setup or change. scope narrows it; selected lists services (obs, twitch, overlays...) to report even when not set up.", r#"{"scope": {"type": "string", "enum": ["all", "accounts", "obs", "overlays", "automations", "servers", "agents", "integrations"]}, "selected": {"type": "array", "items": {"type": "string"}}}"#, &[]),
     ("create_chat_command", "Make a chat command in one call, with readable values instead of bit masks: name, aliases (like [\"!discord\", \"!dc\"]), reply (chat text; %user% is who wrote, %rawInput% the text after the command), platforms (default all), permission (everyone, subscribers, vips, moderators, broadcaster; default everyone), cooldownSecs per user (default 5), globalCooldownSecs (default 0), replyAll, group, enabled (default true), caseSensitive. Refuses an alias another enabled command uses. Returns id, name, aliases and warnings.", r#"{"name": {"type": "string"}, "aliases": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "reply": {"type": "string"}, "platforms": {"type": "array", "items": {"type": "string", "enum": ["twitch", "youtube", "kick", "tiktok"]}}, "permission": {"type": "string", "enum": ["everyone", "subscribers", "vips", "moderators", "broadcaster"]}, "cooldownSecs": {"type": "number", "minimum": 0}, "globalCooldownSecs": {"type": "number", "minimum": 0}, "replyAll": {"type": "boolean"}, "group": {"type": "string"}, "enabled": {"type": "boolean"}, "caseSensitive": {"type": "boolean"}}"#, &["name", "aliases", "reply"]),
@@ -43,11 +47,11 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("prompts", "Read pending input, confirm, choice, wait and notice prompts. Prompts survive closing the window. Twitch device login codes appear in the window.", "{}", &[]),
     ("answer_prompt", "Answer a pending prompt once. Send a string for input, a boolean for confirm or an option ID for choice. Null cancels input or choice. Any value cancels a wait (including Twitch device login) or closes a notice.", r#"{"promptId":{"type":"integer"},"value":{}}"#, &["promptId","value"]),
     ("connection", "Connect, disconnect or refresh OBS Studio or Streamlabs Desktop. Omit itemId for all configured connections. Connect and disconnect require a configured connection. Refresh returns kind and connections with id, name, connected, failure, address, autoConnect, reconnect, retryInterval and secret (a boolean). Streamlabs Desktop also includes default.", r#"{"kind":{"type":"string","enum":["obs_connection","slobs_connection"]},"action":{"type":"string","enum":["connect","disconnect","refresh"]},"itemId":{"type":"string"}}"#, &["kind","action"]),
-    ("core_view", "Read a core list model, including semantic cells and current connection state, without a frontend.", r#"{"domain":{"type":"string","enum":["commands","timers","files","stream_apps","servers","queues","globals","history","backups","crashes","settings","notifications","donations","groups","group_members","plugins","mcp","community","integrations","polls","rewards","stream","moderation","user_card","accounts","tiktok_sending","actions","actions_picker","templates","overlays","overlay_examples","sounds","chat","chat_options","obs_companion","log","spotify","quick_configure"]},"itemId":{"type":"string","description":"The row id for user_card (platform|user id), the group id for group_members"},"level":{"type":"integer","minimum":0,"description":"log: the least level shown (0 debug, 1 info, 2 warning, 3 error; default 1)"},"search":{"type":"string","description":"log: only the lines with these words"},"actionId":{"type":"string","description":"actions: the action (id, or the a:<id> row id) whose triggers and sub-actions to include"},"kind":{"type":"string","description":"actions_picker: trigger, sub or template"},"view":{"type":"object","description":"Accounts tab: twitch, youtube, kick, tiktok or cloud. Integrations tab: all, music, donations or webhooks, with optional query text. quick_configure: {\"tab\":\"guided|ai\",\"step\":\"channels|obs|extras|check\",\"skipped\":[step],\"selected\":[service]} (reading only looks: it connects and writes nothing). Omit view for the aggregate model. A page's view state by table kind: {\"tab\":\"quote\",\"community_user\":{\"sort\":{\"column\":\"name\",\"desc\":false},\"hidden\":[\"tiktok\"]}}. overlays: {\"overlay\":\"<group>:<file>\",\"overlayTab\":\"settings|test|media|live|alerts|code\"} reads that overlay's own page (toolbar, tabs and the tab's form or files) as the window shows it. templates: {\"tab\":\"template_installed|template_library\",\"template_library\":{\"hidden\":[categories]}}"}}"#, &["domain"]),
+    ("core_view", "Read a core list model, including semantic cells and current connection state, without a frontend.", r#"{"domain":{"type":"string","enum":["commands","timers","files","stream_apps","servers","queues","globals","history","backups","crashes","settings","notifications","donations","groups","group_members","plugins","mcp","community","integrations","polls","rewards","stream","moderation","user_card","accounts","tiktok_sending","actions","actions_picker","templates","overlays","overlay_examples","sounds","chat","chat_options","obs_companion","log","spotify","quick_configure","ai_assistant","command_palette"]},"itemId":{"type":"string","description":"The row id for user_card (platform|user id), the group id for group_members"},"level":{"type":"integer","minimum":0,"description":"log: the least level shown (0 debug, 1 info, 2 warning, 3 error; default 1)"},"search":{"type":"string","description":"log: only the lines with these words"},"actionId":{"type":"string","description":"actions: the action (id, or the a:<id> row id) whose triggers and sub-actions to include"},"kind":{"type":"string","description":"actions_picker: trigger, sub or template"},"view":{"type":"object","description":"Accounts tab: twitch, youtube, kick, tiktok or cloud. Integrations tab: all, music, donations or webhooks, with optional query text. ai_assistant: {\"sessionId\",\"origin\":{\"domain\",\"view\"}} (the assistant drawer, off unless turned on). command_palette: {\"query\",\"generation\",\"offset\"} (the Ctrl+K commands). quick_configure: {\"tab\":\"guided|ai\",\"step\":\"channels|obs|extras|check\",\"skipped\":[step],\"selected\":[service]} (reading only looks: it connects and writes nothing). Omit view for the aggregate model. A page's view state by table kind: {\"tab\":\"quote\",\"community_user\":{\"sort\":{\"column\":\"name\",\"desc\":false},\"hidden\":[\"tiktok\"]}}. overlays: {\"overlay\":\"<group>:<file>\",\"overlayTab\":\"settings|test|media|live|alerts|code\"} reads that overlay's own page (toolbar, tabs and the tab's form or files) as the window shows it. templates: {\"tab\":\"template_installed|template_library\",\"template_library\":{\"hidden\":[categories]}}"}}"#, &["domain"]),
     ("core_status", "How many of the connections that are set up are up, and each one's state.", r#"{}"#, &[]),
     ("automation_warnings", "Find triggers and sub-actions that won't work as things are (Twitch not connected or not logged in, a channel that is not an Affiliate or Partner so it can't run ads, OBS down, Spotify not set up). Nothing is disabled; each item says what is wrong, why and where to fix it. No arguments: every affected item plus each service's state. actionId (id or name) and kind (trigger or subaction) narrow it. code and connectionId require kind. With kind and code: what that type needs and whether it is ready now.", r#"{"actionId":{"type":"string"},"kind":{"type":"string","enum":["trigger","subaction"]},"code":{"type":"integer"},"connectionId":{"type":"string"}}"#, &[]),
     ("core_save", "Write the settings to disk now.", r#"{}"#, &[]),
-    ("core_action", "Run a page operation from a core_view model's actions (for example queues: pause, pause_all; history: run_again, clear; backups: backup_now, restore, delete, folder.backup, folder.restore and folder.change (portable preferences in a folder the user picks; they ask first); crashes: delete; community: card, card_group (itemId platform|user id|group id), open_profile, quote_delete, credits_reset, credits_test; moderation: refresh, unban (Twitch user ID), kick_open, kick_dashboard, kick_unban_observed (Kick user ID), kick_activity_clear, tiktok_open, tiktok_handoff, requests_refresh, automod_allow, automod_deny, terms_refresh, term_remove, shield_refresh, shield_on, shield_off, settings_refresh, chat_refresh, suspicious_monitor, suspicious_restrict, suspicious_remove, youtube_unban (recorded ban ID), link_delete, rules_preview, rules_enforce, rules_off, rule_delete, rule_log_clear; forms moderation_twitch_ban, moderation_kick_ban, moderation_kick_unban, moderation_kick_delete_message, moderation_youtube_ban, moderation_tiktok_handoff, moderation_term, moderation_automod_settings, moderation_chat_settings, moderation_link:<id>, moderation_apply:<id>, moderation_rule:<id> and moderation_resolve:<approved|denied>:<request id>; stream: refresh, clear_tags, obs.start_all, obs.stop_all, twitch.marker, twitch.clip, twitch.snooze, youtube.studio; obs_companion: check_now, save_script, copy_script, copy_path, open_folder; metadata, ads and thumbnail use entity_form/edit_entity kinds stream_info, stream_info.<platform>, stream_ad, stream_ad.<platform>, stream_thumbnail. For YouTube broadcast creation, use stream_youtube_create. For stream key linking and going live, read the form kind on the YouTube card and pass it to entity_form and edit_entity. polls: end, lock, resolve, cancel, refresh, started with entity_form/edit_entity kinds poll and prediction). accounts: <platform>.connect, .disconnect, .login, .logout, .bot_login, .bot_logout; .channel returns a finder. Use search_channels to find a handle, then <platform>.set_channel with itemId set to that handle, or <platform>.own_channel. Use twitch.more_permissions to request more permissions. Logins may open prompts. Use unlock to unlock stored credentials. Advanced account settings are entity_form/edit_entity kinds account_twitch, account_youtube and account_kick. tiktok_sending: setup:N, retry, remove, copy_path. connections: retry with itemId set to the connection key from core_status. Other operations use the row id from the model unless specified. overlays (the Overlays page; rows are pages, id <group>:<file>): copy_url, add_to_obs (a dock page gets the OBS steps instead), open, test (made-up chat, alert and song to that overlay's open pages), open_folder, delete, guide; overlay_examples (the bundled examples, rows by slug): add_example; its forms include overlay:example_obs:<slug> and overlay:obs_setup:<row id> (disclosed server enable and explicit OBS destination), overlay:settings:<row id>, overlay:page:<row id> (title, size, dock, what the pages may do), overlay:export:<row id> (writes the .streamerz file), overlay:import (a file path or https address; asks before it installs) and overlay:new. actions (the Actions page; core_view actions with actionId lists groups, actions and the open action's triggers and sub-actions; ids are a:<action id>, g:<group>, or the trigger or sub-action id): action_toggle, action_delete, action_run, action_move (to=group), group_delete, group_icon_clear, template_add (code=template name), and with actionId and itemId: trigger_toggle, trigger_delete, trigger_help, sub_toggle, sub_delete, sub_help, sub_up, sub_down, sub_in, sub_out, sub_move (to=target). Forms are entity_form kinds act:action_add, act:action_edit, act:action_duplicate, act:group_add, act:group_rename, act:group_icon, act:group_settings, act:import, act:export, act:trigger_add (actionId, code), act:trigger_edit, act:trigger_test, act:sub_add (actionId, code, anchor), act:sub_edit; use the kind in the reply with edit_entity. sounds (the Sounds page: tables sounds_playing, sounds_library, sounds_board, sounds_voices, sounds_output): stop_all, stop and pause (itemId a playing sound's id), play, copy_path, used_by, new_action, to_board and open_folder (itemId a file's path), pad_play, pad_action, pad_up, pad_remove (itemId a pad's id), board_dock (its address), test_default, test_monitor, voice_preview (itemId the voice form's kind, value its fields); forms sound_volume:<id>, sound_add:, sound_pad:<id or empty>, sounds_output:. Overlay settings buttons: press:<setting>, play:<setting>, sound:<setting> (value {file, volume}), control:<control> with itemId the overlay. rewards: refresh, reset, toggle, pause, delete (itemId the reward's row id). Integrations: pear.connect, pear.cancel, pear.disconnect, pear.retry, http.enable, {service}.copy_url, donordrive.retry, spotify.disconnect and {provider}.sign_in, connect, disconnect, retry, cancel, copy_redirect or forget for streamlabs and streamelements. Spotify: connect, disconnect, open_dashboard, copy_redirect, check_local. log: open_folder. quick_configure (first-run setup): refresh, review/skip_step/continue (itemId a step), skip and finish (mark setup done), connect_obs (itemId an OBS connection id, or empty to add one from OBS's own settings), review_agent (itemId an assistant id: opens a prompt listing every file it changes; nothing is written until the person approves it), copy_prompt, check_now; its rows also carry buttons of accounts, integrations, overlay_examples and mcp, run with their own domain. templates (the Templates page; Installed rows are encoded group names, Library rows built-in template names): set_enabled (value true or false; the template's own members keep their switches), inspect_actions (shows the group on the Actions page; refused when its creator protects it), setup (the page that sets up what it needs), uninstall_preview, uninstall (only what it owns), install (a built-in, by name), preview and checks (itemId an authoring form kind, value its fields; nothing is saved). Its forms are entity_form kinds template:create (itemId g:<group> turns that group into a template), template:edit:<group>, template:configure:<group or built-in name>, template:export:<group>. actions also has templates_show, templates_hide and templates_back.", r#"{"domain":{"type":"string","enum":["queues","history","backups","crashes","settings","groups","community","plugins","mcp","polls","rewards","stream","moderation","accounts","tiktok_sending","connections","actions","templates","overlays","overlay_examples","sounds","obs_companion","log","spotify","integrations","donations","quick_configure"]},"action":{"type":"string"},"itemId":{"type":"string"},"value":{"description":"sounds voice_preview: the voice form's values (itemId its kind); overlays sound:<setting>: {file, volume}"},"actionId":{"type":"string","description":"actions: the open action, for trigger_* and sub_* operations"},"code":{"type":"string","description":"actions: the picked template name (template_add)"},"to":{"type":"string","description":"actions: the group (action_move) or the target sub-action id (sub_move)"}}"#, &["domain", "action"]),
+    ("core_action", "Run a page operation from a core_view model's actions (for example command_palette: execute with value {resultId, query, expectedRev} (navigation comes back as an intent; OBS changes and actions ask first); ai_assistant: set_enabled, send, stop, new_chat, select_chat, rename_chat, delete_chat, set_mode, context, inspect, decline, undo, with value; mcp: set_default, test_agent, install_skill, open_terminal, test_call (itemId an agent id or a read-only tool name); queues: pause, pause_all; history: run_again, clear; backups: backup_now, restore, delete, folder.backup, folder.restore and folder.change (portable preferences in a folder the user picks; they ask first); crashes: delete; community: card, card_group (itemId platform|user id|group id), open_profile, quote_delete, credits_reset, credits_test; moderation: refresh, unban (Twitch user ID), kick_open, kick_dashboard, kick_unban_observed (Kick user ID), kick_activity_clear, tiktok_open, tiktok_handoff, requests_refresh, automod_allow, automod_deny, terms_refresh, term_remove, shield_refresh, shield_on, shield_off, settings_refresh, chat_refresh, suspicious_monitor, suspicious_restrict, suspicious_remove, youtube_unban (recorded ban ID), link_delete, rules_preview, rules_enforce, rules_off, rule_delete, rule_log_clear; forms moderation_twitch_ban, moderation_kick_ban, moderation_kick_unban, moderation_kick_delete_message, moderation_youtube_ban, moderation_tiktok_handoff, moderation_term, moderation_automod_settings, moderation_chat_settings, moderation_link:<id>, moderation_apply:<id>, moderation_rule:<id> and moderation_resolve:<approved|denied>:<request id>; stream: refresh, clear_tags, obs.start_all, obs.stop_all, twitch.marker, twitch.clip, twitch.snooze, youtube.studio; obs_companion: check_now, save_script, copy_script, copy_path, open_folder; metadata, ads and thumbnail use entity_form/edit_entity kinds stream_info, stream_info.<platform>, stream_ad, stream_ad.<platform>, stream_thumbnail. For YouTube broadcast creation, use stream_youtube_create. For stream key linking and going live, read the form kind on the YouTube card and pass it to entity_form and edit_entity. polls: end, lock, resolve, cancel, refresh, started with entity_form/edit_entity kinds poll and prediction). accounts: <platform>.connect, .disconnect, .login, .logout, .bot_login, .bot_logout; .channel returns a finder. Use search_channels to find a handle, then <platform>.set_channel with itemId set to that handle, or <platform>.own_channel. Use twitch.more_permissions to request more permissions. Logins may open prompts. Use unlock to unlock stored credentials. Advanced account settings are entity_form/edit_entity kinds account_twitch, account_youtube and account_kick. tiktok_sending: setup:N, retry, remove, copy_path. connections: retry with itemId set to the connection key from core_status. Other operations use the row id from the model unless specified. overlays (the Overlays page; rows are pages, id <group>:<file>): copy_url, add_to_obs (a dock page gets the OBS steps instead), open, test (made-up chat, alert and song to that overlay's open pages), open_folder, delete, guide; overlay_examples (the bundled examples, rows by slug): add_example; its forms include overlay:example_obs:<slug> and overlay:obs_setup:<row id> (disclosed server enable and explicit OBS destination), overlay:settings:<row id>, overlay:page:<row id> (title, size, dock, what the pages may do), overlay:export:<row id> (writes the .streamerz file), overlay:import (a file path or https address; asks before it installs) and overlay:new. actions (the Actions page; core_view actions with actionId lists groups, actions and the open action's triggers and sub-actions; ids are a:<action id>, g:<group>, or the trigger or sub-action id): action_toggle, action_delete, action_run, action_move (to=group), group_delete, group_icon_clear, template_add (code=template name), and with actionId and itemId: trigger_toggle, trigger_delete, trigger_help, sub_toggle, sub_delete, sub_help, sub_up, sub_down, sub_in, sub_out, sub_move (to=target). Forms are entity_form kinds act:action_add, act:action_edit, act:action_duplicate, act:group_add, act:group_rename, act:group_icon, act:group_settings, act:import, act:export, act:trigger_add (actionId, code), act:trigger_edit, act:trigger_test, act:sub_add (actionId, code, anchor), act:sub_edit; use the kind in the reply with edit_entity. sounds (the Sounds page: tables sounds_playing, sounds_library, sounds_board, sounds_voices, sounds_output): stop_all, stop and pause (itemId a playing sound's id), play, copy_path, used_by, new_action, to_board and open_folder (itemId a file's path), pad_play, pad_action, pad_up, pad_remove (itemId a pad's id), board_dock (its address), test_default, test_monitor, voice_preview (itemId the voice form's kind, value its fields); forms sound_volume:<id>, sound_add:, sound_pad:<id or empty>, sounds_output:. Overlay settings buttons: press:<setting>, play:<setting>, sound:<setting> (value {file, volume}), control:<control> with itemId the overlay. rewards: refresh, reset, toggle, pause, delete (itemId the reward's row id). Integrations: pear.connect, pear.cancel, pear.disconnect, pear.retry, http.enable, {service}.copy_url, donordrive.retry, spotify.disconnect and {provider}.sign_in, connect, disconnect, retry, cancel, copy_redirect or forget for streamlabs and streamelements. Spotify: connect, disconnect, open_dashboard, copy_redirect, check_local. log: open_folder. quick_configure (first-run setup): refresh, review/skip_step/continue (itemId a step), skip and finish (mark setup done), connect_obs (itemId an OBS connection id, or empty to add one from OBS's own settings), review_agent (itemId an assistant id: opens a prompt listing every file it changes; nothing is written until the person approves it), copy_prompt, check_now; its rows also carry buttons of accounts, integrations, overlay_examples and mcp, run with their own domain. templates (the Templates page; Installed rows are encoded group names, Library rows built-in template names): set_enabled (value true or false; the template's own members keep their switches), inspect_actions (shows the group on the Actions page; refused when its creator protects it), setup (the page that sets up what it needs), uninstall_preview, uninstall (only what it owns), install (a built-in, by name), preview and checks (itemId an authoring form kind, value its fields; nothing is saved). Its forms are entity_form kinds template:create (itemId g:<group> turns that group into a template), template:edit:<group>, template:configure:<group or built-in name>, template:export:<group>. actions also has templates_show, templates_hide and templates_back.", r#"{"domain":{"type":"string","enum":["queues","history","backups","crashes","settings","groups","community","plugins","mcp","polls","rewards","stream","moderation","accounts","tiktok_sending","connections","actions","templates","overlays","overlay_examples","sounds","obs_companion","log","spotify","integrations","donations","quick_configure","ai_assistant","command_palette"]},"action":{"type":"string"},"itemId":{"type":"string"},"value":{"description":"sounds voice_preview: the voice form's values (itemId its kind); overlays sound:<setting>: {file, volume}"},"actionId":{"type":"string","description":"actions: the open action, for trigger_* and sub_* operations"},"code":{"type":"string","description":"actions: the picked template name (template_add)"},"to":{"type":"string","description":"actions: the group (action_move) or the target sub-action id (sub_move)"}}"#, &["domain", "action"]),
     ("core_setting", "Change a setting by its row key. Choices take their index, switches a boolean and text a string. For the mcp connection, address, port (a decimal string from 1 to 65535) and endpoint all take strings.", r#"{"domain":{"type":"string","enum":["settings","notifications","mcp","chat_options","obs_companion","stream","spotify","accounts"]},"key":{"type":"string"},"value":{}}"#, &["domain", "key", "value"]),
     ("entity_form", "Read a core entity form, including current values and field types. Credentials are masked. Omit itemId for a new item. Action editor forms (kinds act:...) also take actionId, code (the trigger or sub-action type, from core_view actions_picker) and anchor (the sub-action to add beside). Moderation includes moderation_warn:<observed user ID>. Use the kind in the reply when saving; it can contain a state revision.", r#"{"kind":{"type":"string"},"itemId":{"type":"string"},"actionId":{"type":"string"},"code":{"type":"string"},"anchor":{"type":"string"}}"#, &["kind"]),
     ("edit_entity", "Save changed fields or JSON through core validation. Each changes item is {field: integer, value}, using the field index from entity_form. JSON must keep the item ID. A masked or omitted secret keeps the stored value. Timers include linked-action checks and explicit enable/draft state; save them atomically through this tool.", r#"{"kind":{"type":"string"},"itemId":{"type":"string"},"changes":{"type":"array","items":{"type":"object","properties":{"field":{"type":"integer","minimum":0},"value":{}},"required":["field","value"],"additionalProperties":false}},"json":{"type":"string"}}"#, &["kind"]),
@@ -55,12 +59,14 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
 
     ("run_subaction", "Execute a sub-action directly on the core and return its resulting arguments. This performs real operations. Use describe first.", r#"{"item":{"type":"object"}}"#, &["item"]),
     ("describe_entity", "Shared fields and a default item for a configurable core entity. Works without a frontend or a running instance.", r#"{"kind":{"type":"string","enum":["command","timer","file_watcher","file_tail","websocket_client","websocket_server","obs_connection","slobs_connection","server_websocket","server_http","server_udp","server_stream_deck","queue","user_group","quote","global","mcp_connection","integration_pear","donations_streamelements","donations_streamlabs","donations_donordrive","donations_kofi","donations_patreon"]}}"#, &["kind"]),
-    ("core_read", "Read a core domain without a frontend. Account credentials are omitted.", r#"{"domain":{"type":"string","enum":["actions","commands","timers","files","queues","groups","globals","community","history","chat","polls","accounts","servers","stream_apps","integrations","donations","plugins","settings","log","crashes","backups","mcp"]}}"#, &["domain"]),
-    ("action_history", "Recent action runs, reported errors, failed step type and skipped steps. Completed means no error was reported, not a remote delivery receipt.", "{}", &[]),
+    ("core_read", "Read a core domain without a frontend. Account credentials are omitted.", r#"{"domain":{"type":"string","enum":["actions","commands","timers","files","queues","groups","globals","community","history","chat","polls","accounts","servers","stream_apps","integrations","donations","plugins","settings","log","crashes","backups","mcp","stream","moderation","rewards","overlays","sounds"]}}"#, &["domain"]),
+    ("action_history", "Recent action runs, newest first: reported errors, failed step type and skipped steps. Completed means no error was reported, not a remote delivery receipt. actionId keeps one action's runs, limit caps them, args adds the arguments each run started and ended with.", r#"{"actionId": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}, "args": {"type": "boolean", "description": "Default false"}}"#, &[]),
+    ("catalog", "What the connections already found, without asking them again: OBS scenes, sources and outputs, Twitch and Kick rewards, sound devices, voices, TikTok gifts, MIDI ports and YouTube broadcasts, as id and name. key picks one list; none gives them all. Empty until that service connected.", r#"{"key": {"type": "string", "enum": ["obs.scenes", "obs.sources", "obs.outputs", "twitch.rewards", "kick.rewards", "sound.devices", "voices", "tiktok.gifts", "midi.inputs", "midi.outputs", "youtube.broadcasts"]}}"#, &[]),
+    ("ai_context", "What the assistant drawer would attach of a page: a redacted, size-capped summary of what the page shows (secrets, paths, links and chat text are withheld and counted). domain is a page's domain (default: the page the window shows); view is the page's view, as core_view takes it.", r#"{"domain": {"type": "string"}, "view": {"type": "object"}}"#, &[]),
     ("tiktok_gifts", "Read TikTok's gift catalog (IDs, names, coin values, combo support and pictures). Refresh loads the live room's list through the paired browser account while live, else TikTok's public list.", r#"{"refresh":{"type":"boolean"}}"#, &[]),
     ("preview_gift_trigger", "Test a TikTok gift against an exact ID, combo phase and total coin bounds. Uses the live matcher. Offline and sends nothing.", r#"{"trigger":{"type":"object"},"gift":{"type":"object"}}"#, &["trigger","gift"]),
-    ("status", "What's connected (Twitch, YouTube, Kick, TikTok, OBS, Streamlabs Desktop, StreamElements, Streamlabs), the version, and how many actions, commands and timers are set up. Needs STREAMERZ_DEV=1.", "{}", &[]),
-    ("log", "The last lines of Streamerz's log. Needs STREAMERZ_DEV=1.", r#"{"lines": {"type": "integer", "description": "How many (default 50)", "minimum": 0}}"#, &[]),
+    ("status", "What's connected (Twitch, YouTube, Kick, TikTok, OBS, Streamlabs Desktop, StreamElements, Streamlabs), the version, and how many actions, commands and timers are set up.", "{}", &[]),
+    ("log", "The last lines of Streamerz's log. level keeps that level and above, since (unix seconds) the newer lines; with either, lines come as objects with level, at and text.", r#"{"lines": {"type": "integer", "description": "How many (default 50)", "minimum": 0, "maximum": 2000}, "level": {"type": "string", "enum": ["debug", "info", "warn", "error"]}, "since": {"type": "integer", "minimum": 0}}"#, &[]),
     ("search_channels", "Channels by name on Twitch, Kick, YouTube or TikTok. TikTok needs its browser extension. Returns handle, name, picture, detail and live state.", r#"{"platform": {"type": "string", "enum": ["twitch", "kick", "youtube", "tiktok"]}, "query": {"type": "string"}}"#, &["platform", "query"]),
     ("list_actions", "Every action: id, name, group, enabled, trigger and sub-action counts.", "{}", &[]),
     ("run_action", "Run an action by name or id, with arguments.", r#"{"action": {"type": "string", "description": "Name or id"}, "args": {"type": "object"}}"#, &["action"]),
@@ -161,9 +167,28 @@ fn protocol_version(requested: &Value) -> &'static str {
     }
 }
 
+/// The turn's token when this server runs for the assistant drawer: its calls then go through the
+/// broker, and the tools it may never use aren't offered.
+fn assistant_token() -> Option<String> {
+    std::env::var("STREAMERZ_ASSISTANT")
+        .ok()
+        .filter(|token| !token.is_empty())
+}
+
+/// Whether the assistant drawer's agent may be offered `name` at all.
+fn offered(name: &str, assistant: bool) -> bool {
+    !assistant
+        || !matches!(
+            crate::core::mcp_tools::classify(name, &json!({})),
+            crate::core::mcp_tools::Class::Refuse(_)
+        )
+}
+
 fn tools() -> Value {
+    let assistant = assistant_token().is_some();
     let list: Vec<Value> = TOOLS
         .iter()
+        .filter(|(name, ..)| offered(name, assistant))
         .map(|(name, about, props, required)| {
             json!({"name": name, "description": about, "inputSchema": {"type": "object",
                 "properties": serde_json::from_str::<Value>(props).expect("tool schema"), "required": required, "additionalProperties": false}})
@@ -174,7 +199,7 @@ fn tools() -> Value {
 
 /// Reject malformed tool arguments before they can reach a running instance.
 #[allow(clippy::result_large_err)]
-fn validate_arguments(name: &str, args: &Value) -> crate::error::Result<()> {
+pub(crate) fn validate_arguments(name: &str, args: &Value) -> crate::error::Result<()> {
     let (_, _, props, required) = TOOLS
         .iter()
         .find(|t| t.0 == name)
@@ -305,6 +330,8 @@ fn answer_within(req: &Value) -> Duration {
             _,
         ) => 35,
         ("StreamerzSearchChannels", _) => 60,
+        // The streamer may take a while to look at what the assistant wants to do.
+        ("StreamerzAssistantGate", _) => 15 * 60,
         _ => 10,
     };
     Duration::from_secs(seconds)
@@ -331,98 +358,241 @@ fn chat_request(arguments: &Value) -> Value {
     request
 }
 
+/// Requests waiting for their answer, by id.
+type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
+/// One open connection: requests go out through `out`, and a reader hands each answer to the request
+/// with its id, so many can wait at once (a question for the streamer never holds up the rest).
+struct Link {
+    out: mpsc::UnboundedSender<Message>,
+    waiting: Waiting,
+    alive: Arc<AtomicBool>,
+    /// The instance asked for a password this side doesn't have.
+    refused: Arc<AtomicBool>,
+    tasks: [tokio::task::AbortHandle; 2],
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Link {
+    /// Why a dead link can't be used.
+    fn gone(&self) -> crate::error::StreamerzError {
+        if self.refused.load(Ordering::Acquire) {
+            auth_refused()
+        } else {
+            crate::error::StreamerzError::network("Streamerz closed the connection; check its WebSocket settings")
+        }
+    }
+
+    fn open(ws: Ws, password: Option<String>) -> Self {
+        let (mut sink, mut stream) = ws.split();
+        let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
+        let waiting: Waiting = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        let refused = Arc::new(AtomicBool::new(false));
+        let writer = tokio::spawn(async move {
+            while let Some(message) = outgoing.recv().await {
+                if tokio::time::timeout(Duration::from_secs(10), sink.send(message))
+                    .await
+                    .map_or(true, |sent| sent.is_err())
+                {
+                    break;
+                }
+            }
+        });
+        let (answers, live, again, no_password) = (waiting.clone(), alive.clone(), out.clone(), refused.clone());
+        let reader = tokio::spawn(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                let Message::Text(text) = message else { continue };
+                let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                if v["request"] == "Hello" && v.get("authentication").is_some() {
+                    let auth = &v["authentication"];
+                    match &password {
+                        Some(password) => {
+                            let answer = crate::servers::auth_response(
+                                password,
+                                auth["salt"].as_str().unwrap_or_default(),
+                                auth["challenge"].as_str().unwrap_or_default(),
+                            );
+                            let _ = again.send(Message::Text(
+                                json!({"request": "Authenticate", "id": "mcp-auth", "authentication": answer})
+                                    .to_string()
+                                    .into(),
+                            ));
+                        }
+                        None => {
+                            no_password.store(true, Ordering::Release);
+                            let refused = auth_refused().to_json_response(&Value::Null);
+                            for (_, waiter) in answers.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default() {
+                                let _ = waiter.send(refused.clone());
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let Some(id) = v["id"].as_str() else { continue };
+                let waiter = answers.lock().ok().and_then(|mut w| w.remove(id));
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(v);
+                }
+            }
+            live.store(false, Ordering::Release);
+            // Whoever still waits learns the connection is gone.
+            if let Ok(mut w) = answers.lock() {
+                w.clear();
+            }
+        });
+        Self {
+            out,
+            waiting,
+            alive,
+            refused,
+            tasks: [writer.abort_handle(), reader.abort_handle()],
+        }
+    }
+}
+
+fn auth_refused() -> crate::error::StreamerzError {
+    crate::error::StreamerzError::auth_required(
+        "This instance requires WebSocket authentication. Set STREAMERZ_PASSWORD, or the password in its WebSocket settings.",
+    )
+}
+
+/// The WebSocket password: STREAMERZ_PASSWORD, else the one in the instance's own settings when it
+/// asks for one.
+fn password() -> Option<String> {
+    if let Some(password) = std::env::var("STREAMERZ_PASSWORD").ok().filter(|p| !p.is_empty()) {
+        return Some(password);
+    }
+    let c: Value = std::fs::read(crate::config_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let w = &c["websockets"];
+    (w["enableAuth"] == true)
+        .then(|| w["authPassword"].as_str().unwrap_or_default().to_owned())
+        .filter(|p| !p.is_empty())
+}
+
+#[derive(Default)]
 struct Client {
-    ws: Option<Ws>,
-    next: u64,
+    link: Mutex<Option<Arc<Link>>>,
+    /// One connection attempt at a time.
+    connecting: tokio::sync::Mutex<()>,
+    next: AtomicU64,
 }
 
 impl Client {
-    /// One request to the running instance, its answer.
-    #[allow(clippy::result_large_err)]
-    async fn ask(&mut self, mut req: Value) -> crate::error::Result<Value> {
-        if self.ws.is_none() {
-            let u = url();
-            let (ws, _) = tokio::time::timeout(Duration::from_secs(10), crate::http::ws_connect(u.as_str()))
-                .await
-                .map_err(|_| {
-                    crate::error::StreamerzError::network(format!(
-                        "connection to Streamerz at {u} timed out after 10 s"
-                    ))
-                })?
-                .map_err(|e| {
-                    crate::error::StreamerzError::network(format!(
-                        "streamerz isn't running at {u} ({e}); start it, with STREAMERZ_DEV=1 for the testing tools"
-                    ))
-                })?;
-            self.ws = Some(ws);
-        }
-        self.next += 1;
-        let id = format!("mcp{}", self.next);
-        req["id"] = id.clone().into();
-        let ws = self
-            .ws
-            .as_mut()
-            .ok_or_else(|| crate::error::StreamerzError::network("no connection"))?;
-        let sent = tokio::time::timeout(Duration::from_secs(10), ws.send(Message::Text(req.to_string().into()))).await;
-        if !matches!(sent, Ok(Ok(()))) {
-            self.ws = None;
-            return Err(crate::error::StreamerzError::network(
-                "the connection to streamerz dropped; try again",
-            ));
-        }
-        let wait = async {
-            while let Some(Ok(m)) = ws.next().await {
-                if let Message::Text(t) = m {
-                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
-                    if v.get("authentication").is_some() && v["request"] == "Hello" {
-                        return Some(crate::error::StreamerzError::auth_required(
-                            "This instance requires WebSocket authentication. Use a separate local development instance with authentication off.",
-                        )
-                        .to_json_response(&Value::Null));
-                    }
-                    if v["id"] == id.as_str() {
-                        return Some(v);
-                    }
-                }
-            }
-            None
-        };
-        let within = answer_within(&req);
-        match tokio::time::timeout(within, wait).await {
-            Ok(Some(v)) if v["status"] == "error" => {
-                let error = crate::error::StreamerzError::from_response(&v).unwrap_or_else(|| {
-                    crate::error::StreamerzError::unexpected(v["error"].as_str().unwrap_or("error"))
-                });
-                if error.code == "auth.required" {
-                    self.ws = None;
-                }
-                Err(error)
-            }
-            // Unknown requests are answered with just their id.
-            Ok(Some(v)) if v.get("status").is_none() => Err(crate::error::StreamerzError::not_found(format!(
-                "streamerz doesn't know {} (the testing ones need it started with STREAMERZ_DEV=1)",
-                req["request"]
-            ))),
-            Ok(Some(v)) => Ok(v),
-            Ok(None) => {
-                self.ws = None;
-                Err(crate::error::StreamerzError::network(
-                    "Streamerz closed the connection; check its WebSocket settings",
-                ))
-            }
-            Err(_) => {
-                self.ws = None;
-                Err(no_answer(&req, within))
+    /// A client on an open socket (tests).
+    #[cfg(test)]
+    fn on(ws: Ws) -> Self {
+        let client = Self::default();
+        *client.link.lock().unwrap() = Some(Arc::new(Link::open(ws, None)));
+        client
+    }
+
+    #[cfg(test)]
+    fn connected(&self) -> bool {
+        self.link
+            .lock()
+            .is_ok_and(|link| link.as_ref().is_some_and(|l| l.alive.load(Ordering::Acquire)))
+    }
+
+    fn drop_link(&self, which: &Arc<Link>) {
+        if let Ok(mut link) = self.link.lock() {
+            if link.as_ref().is_some_and(|l| Arc::ptr_eq(l, which)) {
+                *link = None;
             }
         }
     }
 
     #[allow(clippy::result_large_err)]
-    async fn call(&mut self, name: &str, a: &Value) -> crate::error::Result<Value> {
+    async fn link(&self) -> crate::error::Result<Arc<Link>> {
+        let _one = self.connecting.lock().await;
+        if let Some(link) = self.link.lock().ok().and_then(|l| l.clone()) {
+            if link.alive.load(Ordering::Acquire) {
+                return Ok(link);
+            }
+            // A connection that ended is reported once; the next request connects again.
+            self.drop_link(&link);
+            return Err(link.gone());
+        }
+        let u = url();
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), crate::http::ws_connect(u.as_str()))
+            .await
+            .map_err(|_| {
+                crate::error::StreamerzError::network(format!("connection to Streamerz at {u} timed out after 10 s"))
+            })?
+            .map_err(|e| {
+                crate::error::StreamerzError::network(format!(
+                    "streamerz isn't running at {u} ({e}); start it, with STREAMERZ_DEV=1 for the testing tools"
+                ))
+            })?;
+        let link = Arc::new(Link::open(ws, password()));
+        if let Ok(mut slot) = self.link.lock() {
+            *slot = Some(link.clone());
+        }
+        Ok(link)
+    }
+
+    /// One request to the running instance, its answer.
+    #[allow(clippy::result_large_err)]
+    async fn ask(&self, mut req: Value) -> crate::error::Result<Value> {
+        let link = self.link().await?;
+        let id = format!("mcp{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        req["id"] = id.clone().into();
+        let (sender, answer) = oneshot::channel();
+        if let Ok(mut waiting) = link.waiting.lock() {
+            waiting.insert(id.clone(), sender);
+        }
+        if link.out.send(Message::Text(req.to_string().into())).is_err() {
+            self.drop_link(&link);
+            return Err(link.gone());
+        }
+        let within = answer_within(&req);
+        let answer = tokio::time::timeout(within, answer).await;
+        if let Ok(mut waiting) = link.waiting.lock() {
+            waiting.remove(&id);
+        }
+        match answer {
+            Ok(Ok(v)) if v["status"] == "error" => {
+                let error = crate::error::StreamerzError::from_response(&v).unwrap_or_else(|| {
+                    crate::error::StreamerzError::unexpected(v["error"].as_str().unwrap_or("error"))
+                });
+                if error.code == "auth.required" {
+                    self.drop_link(&link);
+                }
+                Err(error)
+            }
+            // Unknown requests are answered with just their id.
+            Ok(Ok(v)) if v.get("status").is_none() => Err(crate::error::StreamerzError::not_found(format!(
+                "streamerz doesn't know {} (the testing ones need it started with STREAMERZ_DEV=1)",
+                req["request"]
+            ))),
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_)) => {
+                self.drop_link(&link);
+                Err(link.gone())
+            }
+            Err(_) => Err(no_answer(&req, within)),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn call(&self, name: &str, a: &Value) -> crate::error::Result<Value> {
         validate_arguments(name, a)?;
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match name {
-            "action_history" => self.ask(json!({"request":"StreamerzActionHistory"})).await,
+            "action_history" => self.ask(json!({"request":"StreamerzActionHistory", "actionId": s("actionId"), "limit": a["limit"], "args": a["args"]})).await,
+            "catalog" => self.ask(json!({"request": "StreamerzCatalog", "key": s("key")})).await,
+            "ai_context" => self.ask(json!({"request": "StreamerzAiContext", "domain": s("domain"), "view": a["view"]})).await,
             "tiktok_gifts" => self.ask(json!({"request":"StreamerzTikTokGifts", "refresh":a["refresh"]})).await,
             "preview_gift_trigger" => crate::tiktok::gifts::preview(
                 a["trigger"]
@@ -448,7 +618,7 @@ impl Client {
             "core_read" => self.ask(json!({"request": "StreamerzCoreRead", "domain": s("domain")})).await,
             "status" => self.ask(json!({"request": "GetStatus"})).await,
             "log" => {
-                self.ask(json!({"request": "GetLog", "lines": a["lines"].as_u64().unwrap_or(50)}))
+                self.ask(json!({"request": "GetLog", "lines": a["lines"].as_u64().unwrap_or(50), "level": a["level"], "since": a["since"]}))
                     .await
             }
             "search_channels" => {
@@ -808,7 +978,7 @@ impl Client {
     /// create_simple_automation: built by the running app, tried offline here (a dry run never reaches
     /// a real service), then saved exactly as it was tried.
     #[allow(clippy::result_large_err)]
-    async fn automation(&mut self, a: &Value) -> crate::error::Result<Value> {
+    async fn automation(&self, a: &Value) -> crate::error::Result<Value> {
         let mut req = a.clone();
         req["request"] = "StreamerzCreateAutomation".into();
         if let Some(o) = req.as_object_mut() {
@@ -863,7 +1033,7 @@ fn scenario(sc: Value) -> crate::error::Result<crate::scenario::Outcome> {
 /// What every assistant reads first.
 const INSTRUCTIONS: &str =
     "Start with setup_overview: it shows what is set up, connected and installed, and works on normal \
-installs (never call the dev-only status, log, fire_trigger, inject_chat or chat_out unless Streamerz runs with \
+installs (never call the dev-only fire_trigger, inject_chat or chat_out unless Streamerz runs with \
 STREAMERZ_DEV=1). Prefer the high-level tools over assembling JSON: list_templates and add_template, \
 create_chat_command, create_simple_automation (keep dryRun true), patch_entity and configure_obs_quickstart. \
 Use describe and docs before writing a type code yourself, and get before save (save replaces the whole item). \
@@ -993,7 +1163,7 @@ const CHEATSHEET: &str = "# Streamerz cheat sheet
 Order: setup_overview, then high-level tools, then doctor (always last; fix blockers, rerun).
 
 ## Tools
-- setup_overview: what is set up, connected and installed. Use it, not the dev-only status.
+- setup_overview: what is set up, connected and installed. Use it before status, which only says what is connected.
 - doctor {scope?}: what to fix; each check has mcpFix, the call that fixes it.
 - list_templates / add_template {name}: ready-made actions (thank follows, socials, !discord).
 - create_chat_command {name, aliases, reply, platforms?, permission?, cooldownSecs?}
@@ -1024,7 +1194,7 @@ describe and docs list each type's own variables (%bits%, %amount%, %viewers%...
 ";
 
 /// Answer one JSON-RPC message; None for notifications.
-async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
+async fn handle(c: &Client, m: &Value) -> Option<Value> {
     if !m.is_object()
         || m["jsonrpc"] != "2.0"
         || !m["method"].is_string()
@@ -1101,7 +1271,44 @@ async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
             if !args.is_object() {
                 return Some(rpc_error(id, -32602, "arguments must be an object"));
             }
-            let (content, failed) = match c.call(name, args).await {
+            let token = assistant_token();
+            if !offered(name, token.is_some()) {
+                return Some(rpc_error(id, -32602, &format!("no tool {name}")));
+            }
+            // For the assistant drawer, the app decides first: let through, asked, or refused.
+            let mut call_id = None;
+            if let Some(token) = &token {
+                let gate = c
+                    .ask(json!({"request": "StreamerzAssistantGate", "token": token, "tool": name, "arguments": args}))
+                    .await;
+                match gate {
+                    Ok(answer) if answer["allow"] == true => call_id = answer["callId"].as_str().map(str::to_owned),
+                    Ok(answer) => {
+                        let reason = answer["reason"].as_str().unwrap_or("not allowed");
+                        let text = format!("The streamer did not allow {name}: {reason}");
+                        return Some(json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"content": [{"type": "text", "text": text}], "isError": true}}));
+                    }
+                    Err(error) => {
+                        return Some(json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"content": [{"type": "text", "text": error.format_mcp()}], "isError": true}}));
+                    }
+                }
+            }
+            let answer = c.call(name, args).await;
+            if let (Some(token), Some(call)) = (&token, &call_id) {
+                let summary = match &answer {
+                    Ok(v) => crate::core::mcp_tools::bounded(v, 2000).0,
+                    Err(e) => e.format_mcp(),
+                };
+                let _ = c
+                    .ask(
+                        json!({"request": "StreamerzAssistantDone", "token": token, "callId": call,
+                        "ok": answer.is_ok(), "summary": summary}),
+                    )
+                    .await;
+            }
+            let (content, failed) = match answer {
                 Ok(v) => (content_of(name, args, v), false),
                 Err(e) => (vec![json!({"type": "text", "text": e.format_mcp()})], true),
             };
@@ -1165,23 +1372,55 @@ pub fn run() {
             return;
         }
     };
-    let mut c = Client { ws: None, next: 0 };
-    let stdout = std::io::stdout();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+    // Requests are answered as they finish: one waiting for the streamer never holds up the rest.
+    const AT_ONCE: u32 = 16;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let client = std::rc::Rc::new(Client::default());
+        let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE as usize));
+        // stdin is read off the runtime (the standard reader blocks), a line at a time.
+        let (lines_tx, mut lines) = mpsc::unbounded_channel::<String>();
+        tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if lines_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(line) = lines.recv().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let m = match serde_json::from_str::<Value>(&line) {
+                Ok(m) => m,
+                Err(_) => {
+                    reply(&rpc_error(Value::Null, -32700, "Parse error"));
+                    continue;
+                }
+            };
+            let Ok(permit) = limit.clone().acquire_owned().await else {
+                break;
+            };
+            let client = client.clone();
+            tokio::task::spawn_local(async move {
+                if let Some(answer) = handle(&client, &m).await {
+                    reply(&answer);
+                }
+                drop(permit);
+            });
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(m) => rt.block_on(handle(&mut c, &m)),
-            Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
-        };
-        if let Some(reply) = reply {
-            let mut o = stdout.lock();
-            let _ = writeln!(o, "{reply}");
-            let _ = o.flush();
-        }
-    }
+        // stdin closed: let what was asked finish.
+        let _ = limit.acquire_many(AT_ONCE).await;
+    });
+}
+
+/// One message to the client, on its own line.
+fn reply(message: &Value) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{message}");
+    let _ = o.flush();
 }
 
 #[cfg(test)]
@@ -1240,7 +1479,7 @@ mod tests {
     fn protocol_errors_and_notifications_do_not_dispatch() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             for message in [
                 json!(null),
                 json!([]),
@@ -1248,16 +1487,16 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": {}, "method": "ping"}),
                 json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
             ] {
-                assert_eq!(handle(&mut client, &message).await.unwrap()["error"]["code"], -32600);
+                assert_eq!(handle(&client, &message).await.unwrap()["error"]["code"], -32600);
             }
             assert!(handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
             )
             .await
             .is_none());
             let reply = handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "id": 7, "method": "ping", "params": []}),
             )
             .await
@@ -1265,17 +1504,17 @@ mod tests {
             assert_eq!(reply["error"]["code"], -32602);
             assert_eq!(reply["id"], 7);
             let reply = handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "list_templates"}}),
             )
             .await
             .unwrap();
             assert_eq!(reply["result"]["isError"], false);
-            let reply = handle(&mut client, &json!({"jsonrpc": "2.0", "id": 9, "method": "missing"}))
+            let reply = handle(&client, &json!({"jsonrpc": "2.0", "id": 9, "method": "missing"}))
                 .await
                 .unwrap();
             assert_eq!(reply["error"]["code"], -32601);
-            assert!(client.ws.is_none());
+            assert!(!client.connected());
         });
         for name in ["log", "docs_search"] {
             let args = if name == "log" {
@@ -1309,13 +1548,13 @@ mod tests {
                 ws.close(None).await.unwrap();
             });
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}")).await.unwrap();
-            let mut client = Client { ws: Some(ws), next: 0 };
+            let client = Client::on(ws);
             assert!(client.call("status", &json!({})).await.is_ok());
             let err = client.call("status", &json!({})).await.unwrap_err();
             assert_eq!(err.description, "service unavailable");
             assert!(!err.recommendation.is_empty());
             assert!(client.call("status", &json!({})).await.is_err());
-            assert!(client.ws.is_none());
+            assert!(!client.connected());
             server.await.unwrap();
         });
     }
@@ -1340,10 +1579,10 @@ mod tests {
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
                 .await
                 .unwrap();
-            let mut client = Client { ws: Some(ws), next: 0 };
+            let client = Client::on(ws);
             let error = client.call("status", &json!({})).await.unwrap_err();
             assert_eq!(error.code, "auth.required");
-            assert!(client.ws.is_none());
+            assert!(!client.connected());
             server.await.unwrap();
         });
     }
@@ -1429,7 +1668,7 @@ mod tests {
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
                 .await
                 .unwrap();
-            let mut client = Client { ws: Some(ws), next: 0 };
+            let client = Client::on(ws);
             for (name, _, props, required) in TOOLS {
                 let props: Value = serde_json::from_str(props).unwrap();
                 let mut args = json!({});
@@ -1478,7 +1717,7 @@ mod tests {
     fn song_request_template_is_reachable() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             let result = client.call("song_request_template", &json!({})).await.unwrap();
             assert_eq!(result["commands"].as_array().unwrap().len(), 13);
             assert_eq!(result["actions"][0]["subActions"][0]["type"], 99802);
@@ -1508,7 +1747,7 @@ mod tests {
     fn agents_are_reachable() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             let list = client.call("agents", &json!({})).await.unwrap();
             assert!(list["agents"].is_array());
             let e = client
@@ -1730,10 +1969,60 @@ mod tests {
     }
 
     #[test]
+    fn the_assistant_drawer_is_never_offered_the_tools_it_may_not_use() {
+        for name in ["request", "ui", "answer_prompt", "agent_setup"] {
+            assert!(offered(name, false), "{name}");
+            assert!(!offered(name, true), "{name}");
+        }
+        for name in ["list_actions", "catalog", "ai_context", "core_view", "doctor"] {
+            assert!(offered(name, true), "{name}");
+        }
+        // The gate can wait for the streamer; ordinary requests keep their short wait.
+        assert!(answer_within(&json!({"request": "StreamerzAssistantGate"})) >= Duration::from_secs(600));
+    }
+
+    #[test]
+    fn requests_wait_side_by_side_on_one_connection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                // Both requests come before either is answered; the second is answered first.
+                let mut asked = Vec::new();
+                for _ in 0..2 {
+                    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                        panic!("request")
+                    };
+                    asked.push(serde_json::from_str::<Value>(&text).unwrap());
+                }
+                for request in asked.iter().rev() {
+                    let reply = json!({"id": request["id"], "status": "ok", "request": request["request"]});
+                    ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+                }
+            });
+            let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+                .await
+                .unwrap();
+            let client = Client::on(ws);
+            let (slow, fast) = tokio::join!(
+                client.ask(json!({"request": "StreamerzAssistantGate"})),
+                client.ask(json!({"request": "GetStatus"}))
+            );
+            assert_eq!(slow.unwrap()["request"], "StreamerzAssistantGate");
+            assert_eq!(fast.unwrap()["request"], "GetStatus");
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
     fn dev_only_tools_describe_the_dev_flag() {
         for name in [
-            "status",
-            "log",
             "chat_out",
             "inject_chat",
             "fire_trigger",
@@ -1785,7 +2074,7 @@ mod tests {
 
     #[tokio::test]
     async fn docs_search_uses_the_reference_summary() {
-        let mut client = Client { ws: None, next: 0 };
+        let client = Client::default();
         let reply = client
             .call("docs_search", &json!({"query": "Seven TVEmote Added"}))
             .await
@@ -1796,12 +2085,12 @@ mod tests {
             .find(|item| item["kind"] == "trigger" && item["code"] == 180)
             .unwrap();
         assert_eq!(entry["about"], crate::docs::summary("trigger", 180).unwrap());
-        assert!(client.ws.is_none());
+        assert!(!client.connected());
     }
 
     #[tokio::test]
     async fn list_subactions_example_uses_the_name_returned_by_the_tool() {
-        let mut client = Client { ws: None, next: 0 };
+        let client = Client::default();
         let reply = client
             .call("list_subactions", &json!({"filter": "Message"}))
             .await
@@ -1967,7 +2256,7 @@ mod tests {
     fn initialize_negotiates_supported_versions() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             for (requested, expected) in [
                 ("2024-11-05", "2024-11-05"),
                 ("2025-03-26", "2025-06-18"),
@@ -1975,7 +2264,7 @@ mod tests {
                 ("2099-01-01", "2025-06-18"),
             ] {
                 let reply = handle(
-                    &mut client,
+                    &client,
                     &json!({
                         "jsonrpc": "2.0", "id": "init", "method": "initialize",
                         "params": {"protocolVersion": requested}
@@ -1996,14 +2285,14 @@ mod tests {
     fn malformed_tool_calls_return_invalid_params() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             for params in [
                 json!({}),
                 json!({"name": "no_such_tool"}),
                 json!({"name": "get", "arguments": []}),
             ] {
                 let reply = handle(
-                    &mut client,
+                    &client,
                     &json!({
                         "jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": params
                     }),
@@ -2021,9 +2310,9 @@ mod tests {
     fn structured_mcp_tool_error_includes_title_description_and_recommendation() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             let reply = handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "get"}}),
             )
             .await

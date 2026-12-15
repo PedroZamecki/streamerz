@@ -71,6 +71,7 @@ pub fn supports(domain: &str) -> bool {
         || super::rewards::supports(domain)
         || super::sounds::supports(domain)
         || super::setup::supports(domain)
+        || matches!(domain, "ai_assistant" | "command_palette")
 }
 
 /// The crash report's trail: the page the frontend opened last, noted when it changes. Whether the
@@ -152,6 +153,12 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     }
     if domain == "chat" {
         return super::chat::read(engine, request);
+    }
+    if domain == "ai_assistant" {
+        return Ok(super::ai_assistant::read(engine, &request["view"]));
+    }
+    if domain == "command_palette" {
+        return Ok(super::command_palette::read(engine, &request["view"]));
     }
     if super::setup::supports(domain) {
         return Ok(super::setup::read(engine, &request["view"]));

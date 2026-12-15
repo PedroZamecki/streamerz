@@ -454,6 +454,11 @@ impl List {
     pub fn kind(&self) -> &str {
         self.model["kind"].as_str().unwrap_or_default()
     }
+    /// The page tab it is on: its own `tab` when several lists share one (AI & MCP's server tab), else
+    /// its kind.
+    pub fn tab(&self) -> &str {
+        self.model["tab"].as_str().unwrap_or_else(|| self.kind())
+    }
     /// A list that carries a connection state and buttons under its table (Stream Apps).
     pub fn has_connection(&self) -> bool {
         self.model["connection"].is_object()

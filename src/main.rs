@@ -320,6 +320,13 @@ pub struct Config {
     /// The pages the window shows: all of them, or only the ones for moderating.
     #[serde(default, skip_serializing_if = "core::navigation::Workspace::is_automation")]
     pub workspace: core::navigation::Workspace,
+    /// The assistant drawer: off until the user turns it on, then which agent and how it asks.
+    #[serde(
+        default,
+        rename = "aiAssistant",
+        skip_serializing_if = "core::ai_assistant::Settings::is_default"
+    )]
+    pub ai_assistant: core::ai_assistant::Settings,
     /// What a new release does: ask first, install in the background, or nothing.
     pub updates: update::Updates,
     pub notifications: notify::Settings,
@@ -390,6 +397,7 @@ impl Default for Config {
             moderation_links: Vec::new(),
             moderation_rules: Default::default(),
             workspace: Default::default(),
+            ai_assistant: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
             pear: pear::PearConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
@@ -461,6 +469,9 @@ pub struct WindowState {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub table_layouts: std::collections::BTreeMap<String, TableLayout>,
+    /// The command palette's latest picks, newest first (ids of its entries).
+    #[serde(default, rename = "recentCommands", skip_serializing_if = "Vec::is_empty")]
+    pub recent_commands: Vec<String>,
 }
 
 /// A table's layout as the user left it.
@@ -522,6 +533,7 @@ impl Default for WindowState {
             nav_collapsed: false,
             chat: ChatLimits::default(),
             table_layouts: Default::default(),
+            recent_commands: Vec::new(),
         }
     }
 }
@@ -720,6 +732,24 @@ pub fn log_tail_tagged(n: usize) -> Vec<String> {
             .map(|(lv, _, l)| format!("[{}] {l}", lv.tag()))
             .collect()
     });
+    out
+}
+
+/// The last `n` log lines at `level` or above, logged at or after `since` (unix seconds), oldest first.
+pub fn log_lines(n: usize, level: Level, since: i64) -> Vec<serde_json::Value> {
+    let rank = |lv: Level| Level::ALL.iter().position(|l| *l == lv).unwrap_or(0);
+    let mut out = Vec::new();
+    status(|s| {
+        out = s
+            .log
+            .iter()
+            .rev()
+            .filter(|(lv, at, _)| rank(*lv) >= rank(level) && *at >= since)
+            .take(n)
+            .map(|(lv, at, line)| serde_json::json!({"level": lv.tag(), "at": at, "text": line}))
+            .collect();
+    });
+    out.reverse();
     out
 }
 

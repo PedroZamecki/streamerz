@@ -22,7 +22,17 @@ use std::sync::{Arc, Mutex};
 use app::Frontend;
 pub use error::{ActiveError, ErrorAction, StreamerzError};
 
-gpui_kit::actions!(streamerz, [CoreUndo, CoreRedo, CoreSave]);
+gpui_kit::actions!(
+    streamerz,
+    [
+        CoreUndo,
+        CoreRedo,
+        CoreSave,
+        OpenPalette,
+        ToggleAssistant,
+        OpenAiSettings
+    ]
+);
 
 /// A picture the app is built with, by the path the window loads it from: a platform's logo
 /// (`brands/twitch.svg`), a badge (`badges/kick-vip.svg`) or a Lucide icon (`icons/heart.svg`).
@@ -90,6 +100,11 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
             KeyBinding::new("ctrl-z", CoreUndo, None),
             KeyBinding::new("ctrl-y", CoreRedo, None),
             KeyBinding::new("ctrl-shift-z", CoreRedo, None),
+            KeyBinding::new("ctrl-k", OpenPalette, None),
+            KeyBinding::new("ctrl-shift-a", ToggleAssistant, None),
+            KeyBinding::new("ctrl-j", ToggleAssistant, None),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-k", OpenPalette, None),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-z", CoreUndo, None),
             #[cfg(target_os = "macos")]
@@ -195,7 +210,9 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
             }
         })
         .detach();
-        view.update(cx, |view, _| {
+        let assistant = ready["assistant"] == true;
+        view.update(cx, |view, cx| {
+            view.set_assistant(assistant, cx);
             view.request_read();
             view.request_status();
         });
@@ -239,6 +256,12 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         // The user asked for the window (a start, the tray, a second start): in front of the others.
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "raise")) {
                             let _ = window_handle.update(cx, |_, window, _| window.activate_window());
+                        }
+                        if let Some(on) = value["assistant"].as_bool() {
+                            view.update(cx, |view, cx| view.set_assistant(on, cx));
+                        }
+                        if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "assistant")) {
+                            view.update(cx, |view, cx| view.assistant_changed(cx));
                         }
                         if value["navigation"].is_array() {
                             let navigation = value["navigation"].clone();

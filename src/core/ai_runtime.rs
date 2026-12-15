@@ -1,0 +1,955 @@
+//! How the assistant talks to an agent installed on this computer: one turn at a time, as a child
+//! process started from an argument list (no shell), its prompt on stdin and structured events on
+//! stdout. Claude Code (`stream-json`), Codex (`exec --json`) and any agent that speaks the Agent Client
+//! Protocol over stdio (OpenCode, Gemini CLI, one set up by hand). The only tools it gets are
+//! Streamerz's own MCP server, scoped to the turn; the child is ended on Stop, on disable and when
+//! the turn is dropped.
+
+use futures_util::future::LocalBoxFuture;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
+
+/// What an agent says during a turn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Text to add to its answer.
+    Text(String),
+    /// It calls a tool (its own name for it, and the arguments).
+    Tool { call: String, name: String, args: Value },
+    /// A tool it called finished.
+    ToolDone { call: String, ok: bool, result: String },
+    /// Its own handle for this conversation, to resume it next turn.
+    Provider(String),
+    /// It stopped with an error.
+    Failed(String),
+}
+
+/// Streamerz's MCP server as the agent starts it for one turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scope {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// One turn for an agent.
+pub struct Turn {
+    pub prompt: String,
+    /// An empty folder of its own: the agent starts there and finds nothing of the user's.
+    pub cwd: PathBuf,
+    pub mcp: Scope,
+    /// The agent's own handle of the conversation, when it gave one.
+    pub resume: Option<String>,
+}
+
+pub type Sink = Rc<dyn Fn(Event)>;
+
+/// An agent's transport. Tests drive a fake one; the app starts the real ones.
+pub trait Backend {
+    /// Runs one turn to its end. `stop` asks it to end early: it cancels and the child goes.
+    fn run(&self, turn: Turn, sink: Sink, stop: Rc<Notify>) -> LocalBoxFuture<'static, Result<(), String>>;
+}
+
+/// How an agent is driven.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Adapter {
+    /// Claude Code: `claude -p --output-format stream-json`.
+    Claude,
+    /// Codex: `codex exec --json`.
+    Codex,
+    /// Agent Client Protocol over stdio, started with these arguments.
+    Acp(Vec<String>),
+}
+
+impl Adapter {
+    pub fn transport(&self) -> &'static str {
+        match self {
+            Adapter::Claude | Adapter::Codex => "cli",
+            Adapter::Acp(_) => "acp",
+        }
+    }
+}
+
+/// The adapter for a known agent: only agents whose structured protocol Streamerz speaks.
+pub fn adapter_for(id: &str) -> Option<Adapter> {
+    Some(match id {
+        "claude" => Adapter::Claude,
+        "codex" => Adapter::Codex,
+        "opencode" => Adapter::Acp(vec!["acp".into()]),
+        "gemini" => Adapter::Acp(vec!["--experimental-acp".into()]),
+        _ => return None,
+    })
+}
+
+/// An agent ready to be started.
+#[derive(Clone, Debug)]
+pub struct Agent {
+    pub program: PathBuf,
+    pub adapter: Adapter,
+}
+
+/// A TOML basic string.
+fn toml_text(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
+}
+
+/// The arguments for one turn, and the MCP config file Claude reads.
+pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>) {
+    match adapter {
+        Adapter::Claude => {
+            let env: serde_json::Map<String, Value> = turn
+                .mcp
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                .collect();
+            let config = json!({"mcpServers": {"streamerz": {"type": "stdio", "command": turn.mcp.command,
+                "args": turn.mcp.args, "env": env}}});
+            let mut args: Vec<String> = [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--mcp-config",
+                "mcp.json",
+                "--strict-mcp-config",
+                "--allowedTools",
+                "mcp__streamerz",
+                "--disallowedTools",
+                "Bash Edit Write MultiEdit NotebookEdit WebFetch WebSearch Read Glob Grep Task TodoWrite BashOutput KillShell",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            if let Some(resume) = &turn.resume {
+                args.push("--resume".into());
+                args.push(resume.clone());
+            }
+            (args, Some(config))
+        }
+        Adapter::Codex => {
+            let env = turn
+                .mcp
+                .env
+                .iter()
+                .map(|(key, value)| format!("{key} = {}", toml_text(value)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let args = vec![
+                "exec".into(),
+                "--json".into(),
+                "--skip-git-repo-check".into(),
+                "--sandbox".into(),
+                "read-only".into(),
+                "-c".into(),
+                "approval_policy=\"never\"".into(),
+                "-c".into(),
+                format!("mcp_servers.streamerz.command={}", toml_text(&turn.mcp.command)),
+                "-c".into(),
+                format!(
+                    "mcp_servers.streamerz.args=[{}]",
+                    turn.mcp
+                        .args
+                        .iter()
+                        .map(|a| toml_text(a))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "-c".into(),
+                format!("mcp_servers.streamerz.env={{ {env} }}"),
+                "-".into(),
+            ];
+            (args, None)
+        }
+        Adapter::Acp(args) => (args.clone(), None),
+    }
+}
+
+/// The text of a tool result as agents give it: a string, or a list of text parts.
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                part["text"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| part.as_str().map(str::to_owned))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// The tool's name without the MCP server's prefix (`mcp__streamerz__list_actions`).
+pub fn tool_name(name: &str) -> String {
+    name.strip_prefix("mcp__streamerz__")
+        .or_else(|| name.strip_prefix("streamerz__"))
+        .or_else(|| name.strip_prefix("streamerz/"))
+        .or_else(|| name.strip_prefix("streamerz."))
+        .unwrap_or(name)
+        .to_owned()
+}
+
+/// What a parser remembers between lines.
+#[derive(Default)]
+pub struct Parse {
+    texts: usize,
+}
+
+impl Parse {
+    fn text(&mut self, text: &str, out: &mut Vec<Event>) {
+        if text.is_empty() {
+            return;
+        }
+        let gap = if self.texts > 0 { "\n\n" } else { "" };
+        self.texts += 1;
+        out.push(Event::Text(format!("{gap}{text}")));
+    }
+}
+
+/// One line of Claude Code's `stream-json`.
+pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
+    let mut out = Vec::new();
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return out;
+    };
+    match value["type"].as_str() {
+        Some("system") => {
+            if let Some(id) = value["session_id"].as_str() {
+                out.push(Event::Provider(id.to_owned()));
+            }
+        }
+        Some("assistant") => {
+            for part in value["message"]["content"].as_array().into_iter().flatten() {
+                match part["type"].as_str() {
+                    Some("text") => state.text(part["text"].as_str().unwrap_or_default(), &mut out),
+                    Some("tool_use") => out.push(Event::Tool {
+                        call: part["id"].as_str().unwrap_or_default().to_owned(),
+                        name: tool_name(part["name"].as_str().unwrap_or_default()),
+                        args: part["input"].clone(),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        Some("user") => {
+            for part in value["message"]["content"].as_array().into_iter().flatten() {
+                if part["type"] == "tool_result" {
+                    out.push(Event::ToolDone {
+                        call: part["tool_use_id"].as_str().unwrap_or_default().to_owned(),
+                        ok: part["is_error"] != true,
+                        result: result_text(&part["content"]),
+                    });
+                }
+            }
+        }
+        Some("result") => {
+            if let Some(id) = value["session_id"].as_str() {
+                out.push(Event::Provider(id.to_owned()));
+            }
+            if value["is_error"] == true || value["subtype"].as_str().is_some_and(|s| s.starts_with("error")) {
+                let reason = value["result"]
+                    .as_str()
+                    .or(value["subtype"].as_str())
+                    .unwrap_or("error")
+                    .to_owned();
+                out.push(Event::Failed(reason));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// One line of `codex exec --json` (the item events, and the older `msg` ones).
+pub fn parse_codex(line: &str, state: &mut Parse) -> Vec<Event> {
+    let mut out = Vec::new();
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return out;
+    };
+    let item = &value["item"];
+    match (value["type"].as_str(), item["type"].as_str()) {
+        (Some("thread.started"), _) => {
+            if let Some(id) = value["thread_id"].as_str() {
+                out.push(Event::Provider(id.to_owned()));
+            }
+        }
+        (Some("item.completed"), Some("agent_message")) => {
+            state.text(item["text"].as_str().unwrap_or_default(), &mut out)
+        }
+        (Some("item.started"), Some("mcp_tool_call")) => out.push(Event::Tool {
+            call: item["id"].as_str().unwrap_or_default().to_owned(),
+            name: tool_name(item["tool"].as_str().unwrap_or_default()),
+            args: item["arguments"].clone(),
+        }),
+        (Some("item.completed"), Some("mcp_tool_call")) => out.push(Event::ToolDone {
+            call: item["id"].as_str().unwrap_or_default().to_owned(),
+            ok: item["status"] != "failed" && item["error"].is_null(),
+            result: if item["error"].is_null() {
+                result_text(&item["result"]["content"])
+            } else {
+                result_text(&item["error"]["message"])
+            },
+        }),
+        (Some("turn.failed"), _) => out.push(Event::Failed(
+            value["error"]["message"].as_str().unwrap_or("error").to_owned(),
+        )),
+        (Some("error"), _) => out.push(Event::Failed(value["message"].as_str().unwrap_or("error").to_owned())),
+        _ => {
+            if value["msg"]["type"] == "agent_message" {
+                state.text(value["msg"]["message"].as_str().unwrap_or_default(), &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// A process started from `program` and `args`, on the host in Flatpak, its window hidden on Windows,
+/// ended with Streamerz and when dropped.
+fn command(program: &Path, args: &[String], cwd: &Path) -> tokio::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.args(args).current_dir(cwd);
+    let command = crate::sandbox::on_host_tied(command);
+    let mut command = tokio::process::Command::from(command);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
+}
+
+/// The last bytes of what the child said on stderr, for an error message.
+async fn tail(stderr: Option<tokio::process::ChildStderr>) -> String {
+    let Some(mut stderr) = stderr else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut bytes).await;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim();
+    let start = text.len().saturating_sub(600);
+    let mut start = start;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+impl Backend for Agent {
+    fn run(&self, turn: Turn, sink: Sink, stop: Rc<Notify>) -> LocalBoxFuture<'static, Result<(), String>> {
+        let agent = self.clone();
+        Box::pin(async move {
+            let (args, config) = arguments(&agent.adapter, &turn);
+            if let Some(config) = config {
+                std::fs::write(turn.cwd.join("mcp.json"), config.to_string()).map_err(|e| e.to_string())?;
+            }
+            let mut child = command(&agent.program, &args, &turn.cwd)
+                .spawn()
+                .map_err(|error| format!("{}: {error}", agent.program.display()))?;
+            let stdout = child.stdout.take().ok_or("no output from the agent")?;
+            let stdin = child.stdin.take().ok_or("no input to the agent")?;
+            let stderr = child.stderr.take();
+            let errors = tokio::task::spawn_local(tail(stderr));
+            let result = match &agent.adapter {
+                Adapter::Acp(_) => acp(tokio::io::BufReader::new(stdout), stdin, &turn, &sink, &stop).await,
+                adapter => {
+                    let parse = if *adapter == Adapter::Claude {
+                        parse_claude
+                    } else {
+                        parse_codex
+                    };
+                    lines(stdout, stdin, &turn.prompt, parse, &sink, &stop).await
+                }
+            };
+            match result {
+                Ok(true) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Ok(())
+                }
+                Ok(false) => {
+                    let status = child.wait().await.map_err(|e| e.to_string())?;
+                    let said = errors.await.unwrap_or_default();
+                    if status.success() {
+                        Ok(())
+                    } else if said.is_empty() {
+                        Err(format!("{} ended ({status})", agent.program.display()))
+                    } else {
+                        Err(said)
+                    }
+                }
+                Err(error) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
+/// A CLI turn: the prompt goes in and the input closes, then every line out is parsed until the end
+/// or Stop. True when stopped.
+async fn lines(
+    stdout: tokio::process::ChildStdout,
+    mut stdin: tokio::process::ChildStdin,
+    prompt: &str,
+    parse: fn(&str, &mut Parse) -> Vec<Event>,
+    sink: &Sink,
+    stop: &Notify,
+) -> Result<bool, String> {
+    stdin.write_all(prompt.as_bytes()).await.map_err(|e| e.to_string())?;
+    drop(stdin);
+    let mut reader = tokio::io::BufReader::new(stdout).lines();
+    let mut state = Parse::default();
+    loop {
+        tokio::select! {
+            line = reader.next_line() => match line {
+                Ok(Some(line)) => parse(&line, &mut state).into_iter().for_each(|event| sink(event)),
+                Ok(None) => return Ok(false),
+                Err(error) => return Err(error.to_string()),
+            },
+            _ = stop.notified() => return Ok(true),
+        }
+    }
+}
+
+/// One JSON-RPC message on its own line.
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, message: Value) -> Result<(), String> {
+    let mut line = message.to_string();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
+    writer.flush().await.map_err(|e| e.to_string())
+}
+
+/// The answer to an agent's own request: a permission for one of Streamerz's tools is given (the
+/// broker asks the user itself), anything else (files, terminals, other tools) is refused.
+fn answer_request(message: &Value) -> Value {
+    let id = message["id"].clone();
+    if message["method"] == "session/request_permission" {
+        let call = &message["params"]["toolCall"];
+        let ours = [&call["title"], &call["rawInput"]["server"], &call["toolCallId"]]
+            .iter()
+            .any(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|text| text.to_ascii_lowercase().contains("streamerz"))
+            });
+        let wanted = if ours { "allow_once" } else { "reject_once" };
+        let option = message["params"]["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|option| option["kind"] == wanted)
+            .and_then(|option| option["optionId"].as_str());
+        return match option {
+            Some(option) => {
+                json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "selected", "optionId": option}}})
+            }
+            None => json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}),
+        };
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not offered by Streamerz"}})
+}
+
+/// What a `session/update` says, as events.
+fn acp_update(update: &Value) -> Vec<Event> {
+    match update["sessionUpdate"].as_str() {
+        Some("agent_message_chunk") => update["content"]["text"]
+            .as_str()
+            .map(|text| vec![Event::Text(text.to_owned())])
+            .unwrap_or_default(),
+        Some("tool_call") => vec![Event::Tool {
+            call: update["toolCallId"].as_str().unwrap_or_default().to_owned(),
+            name: tool_name(update["title"].as_str().unwrap_or_default()),
+            args: update["rawInput"].clone(),
+        }],
+        Some("tool_call_update") if matches!(update["status"].as_str(), Some("completed" | "failed")) => {
+            vec![Event::ToolDone {
+                call: update["toolCallId"].as_str().unwrap_or_default().to_owned(),
+                ok: update["status"] == "completed",
+                result: result_text(&update["rawOutput"]),
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Reads until the answer to request `id`, handling the agent's notifications and requests meanwhile.
+async fn acp_answer<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut tokio::io::Lines<R>,
+    writer: &mut W,
+    id: u64,
+    sink: &Sink,
+) -> Result<Value, String> {
+    loop {
+        let line = reader
+            .next_line()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("the agent closed the connection")?;
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message["id"] == id && message.get("method").is_none() {
+            if let Some(error) = message.get("error") {
+                return Err(error["message"].as_str().unwrap_or("error").to_owned());
+            }
+            return Ok(message["result"].clone());
+        }
+        if message.get("method").is_some() && message.get("id").is_some() {
+            send(writer, answer_request(&message)).await?;
+        } else if message["method"] == "session/update" {
+            acp_update(&message["params"]["update"])
+                .into_iter()
+                .for_each(|event| sink(event));
+        }
+    }
+}
+
+/// `initialize`: the agent says which protocol and what it can do.
+pub async fn acp_hello<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut tokio::io::Lines<R>,
+    writer: &mut W,
+) -> Result<Value, String> {
+    send(
+        writer,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+            "clientInfo": {"name": "Streamerz", "version": crate::brand::VERSION}}}),
+    )
+    .await?;
+    let quiet: Sink = Rc::new(|_| {});
+    acp_answer(reader, writer, 1, &quiet).await
+}
+
+/// One ACP turn: initialize, a new session with Streamerz's MCP server, the prompt, the updates until
+/// the agent says it stopped. Stop sends `session/cancel` and waits a little for the agent to end the
+/// turn. True when stopped.
+pub async fn acp<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: R,
+    mut writer: W,
+    turn: &Turn,
+    sink: &Sink,
+    stop: &Notify,
+) -> Result<bool, String> {
+    let mut reader = reader.lines();
+    acp_hello(&mut reader, &mut writer).await?;
+    let env: Vec<Value> = turn
+        .mcp
+        .env
+        .iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    send(
+        &mut writer,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": turn.cwd,
+            "mcpServers": [{"name": "streamerz", "command": turn.mcp.command, "args": turn.mcp.args, "env": env}]}}),
+    )
+    .await?;
+    let session = acp_answer(&mut reader, &mut writer, 2, sink).await?;
+    let session = session["sessionId"]
+        .as_str()
+        .ok_or("the agent gave no session")?
+        .to_owned();
+    send(
+        &mut writer,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": session,
+            "prompt": [{"type": "text", "text": turn.prompt}]}}),
+    )
+    .await?;
+    tokio::select! {
+        answer = acp_answer(&mut reader, &mut writer, 3, sink) => {
+            let answer = answer?;
+            if answer["stopReason"] == "refusal" {
+                return Err("the agent refused".into());
+            }
+            Ok(false)
+        }
+        _ = stop.notified() => {
+            send(&mut writer, json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})).await?;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), acp_answer(&mut reader, &mut writer, 3, sink)).await;
+            Ok(true)
+        }
+    }
+}
+
+/// Test agent: no inference, no change. A CLI says its version; an ACP agent answers `initialize`.
+pub async fn check(agent: &Agent) -> Result<String, String> {
+    let cwd = std::env::temp_dir();
+    let within = std::time::Duration::from_secs(15);
+    match &agent.adapter {
+        Adapter::Acp(args) => {
+            let mut child = command(&agent.program, args, &cwd).spawn().map_err(|e| e.to_string())?;
+            let stdout = child.stdout.take().ok_or("no output")?;
+            let mut stdin = child.stdin.take().ok_or("no input")?;
+            let mut reader = tokio::io::BufReader::new(stdout).lines();
+            let hello = tokio::time::timeout(within, acp_hello(&mut reader, &mut stdin))
+                .await
+                .map_err(|_| "the agent did not answer".to_owned())?;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let hello = hello?;
+            Ok(format!(
+                "ACP {}{}",
+                hello["protocolVersion"],
+                hello["agentInfo"]["version"]
+                    .as_str()
+                    .map(|v| format!(", {v}"))
+                    .unwrap_or_default()
+            ))
+        }
+        _ => {
+            let mut child = command(&agent.program, &["--version".to_owned()], &cwd)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            drop(child.stdin.take());
+            let mut stdout = child.stdout.take().ok_or("no output")?;
+            let mut text = String::new();
+            let read =
+                tokio::time::timeout(within, tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut text)).await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            read.map_err(|_| "the agent did not answer".to_owned())?
+                .map_err(|e| e.to_string())?;
+            let version = text.lines().next().unwrap_or_default().trim().to_owned();
+            if version.is_empty() {
+                Err("the agent said nothing".into())
+            } else {
+                Ok(version)
+            }
+        }
+    }
+}
+
+/// A folder of its own for one turn, removed with what is in it when dropped.
+pub struct Workspace(pub PathBuf);
+
+impl Workspace {
+    pub fn new() -> Result<Workspace, String> {
+        let dir = std::env::temp_dir().join(format!("streamerz-assistant-{:016x}", crate::math::secure_u64()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(Workspace(dir))
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn scope() -> Scope {
+        Scope {
+            command: "/opt/Streamerz".into(),
+            args: vec!["--mcp".into()],
+            env: vec![("STREAMERZ_ASSISTANT".into(), "t0k".into())],
+        }
+    }
+
+    fn turn() -> Turn {
+        Turn {
+            prompt: "hello".into(),
+            cwd: PathBuf::from("/tmp/x"),
+            mcp: scope(),
+            resume: None,
+        }
+    }
+
+    #[test]
+    fn only_known_structured_agents_get_an_adapter() {
+        assert_eq!(adapter_for("claude"), Some(Adapter::Claude));
+        assert_eq!(adapter_for("codex"), Some(Adapter::Codex));
+        assert!(matches!(adapter_for("opencode"), Some(Adapter::Acp(_))));
+        assert!(matches!(adapter_for("gemini"), Some(Adapter::Acp(_))));
+        for id in ["cursor", "antigravity", "vscode", "zed", "copilot", "windsurf"] {
+            assert_eq!(adapter_for(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn claude_gets_only_the_scoped_server_and_no_shell_or_file_tools() {
+        let (args, config) = arguments(&Adapter::Claude, &turn());
+        assert!(args.contains(&"--strict-mcp-config".to_owned()));
+        let denied = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        for tool in ["Bash", "Edit", "Write", "Read", "WebFetch"] {
+            assert!(args[denied + 1].split(' ').any(|t| t == tool), "{tool}");
+        }
+        let config = config.unwrap();
+        assert_eq!(config["mcpServers"]["streamerz"]["command"], "/opt/Streamerz");
+        assert_eq!(config["mcpServers"]["streamerz"]["env"]["STREAMERZ_ASSISTANT"], "t0k");
+        assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
+        let mut resumed = turn();
+        resumed.resume = Some("abc".into());
+        let (args, _) = arguments(&Adapter::Claude, &resumed);
+        assert!(args.windows(2).any(|w| w == ["--resume", "abc"]));
+    }
+
+    #[test]
+    fn codex_runs_read_only_with_the_scoped_server() {
+        let (args, config) = arguments(&Adapter::Codex, &turn());
+        assert!(config.is_none());
+        assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(args
+            .iter()
+            .any(|a| a == "mcp_servers.streamerz.command=\"/opt/Streamerz\""));
+        assert!(args.iter().any(|a| a.contains("STREAMERZ_ASSISTANT = \"t0k\"")));
+        assert_eq!(args.last().unwrap(), "-");
+    }
+
+    #[test]
+    fn claude_stream_json_becomes_text_and_tool_events() {
+        let mut state = Parse::default();
+        let mut events = Vec::new();
+        for line in [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"t1","name":"mcp__streamerz__list_actions","input":{}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"3 actions"}]}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"You have 3."}]}}"#,
+            r#"not json"#,
+            r#"{"type":"result","subtype":"success","session_id":"s1","result":"You have 3."}"#,
+        ] {
+            events.extend(parse_claude(line, &mut state));
+        }
+        assert_eq!(
+            events,
+            vec![
+                Event::Provider("s1".into()),
+                Event::Text("Looking.".into()),
+                Event::Tool {
+                    call: "t1".into(),
+                    name: "list_actions".into(),
+                    args: json!({})
+                },
+                Event::ToolDone {
+                    call: "t1".into(),
+                    ok: true,
+                    result: "3 actions".into()
+                },
+                Event::Text("\n\nYou have 3.".into()),
+                Event::Provider("s1".into()),
+            ]
+        );
+        let failed = parse_claude(
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#,
+            &mut state,
+        );
+        assert_eq!(failed, vec![Event::Failed("error_max_turns".into())]);
+    }
+
+    #[test]
+    fn codex_items_become_text_and_tool_events() {
+        let mut state = Parse::default();
+        let mut events = Vec::new();
+        for line in [
+            r#"{"type":"thread.started","thread_id":"th"}"#,
+            r#"{"type":"item.started","item":{"id":"i1","type":"mcp_tool_call","server":"streamerz","tool":"doctor","arguments":{"scope":"obs"}}}"#,
+            r#"{"type":"item.completed","item":{"id":"i1","type":"mcp_tool_call","status":"completed","result":{"content":[{"type":"text","text":"ok"}]}}}"#,
+            r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"All good."}}"#,
+            r#"{"type":"turn.failed","error":{"message":"quota"}}"#,
+        ] {
+            events.extend(parse_codex(line, &mut state));
+        }
+        assert_eq!(events[0], Event::Provider("th".into()));
+        assert_eq!(
+            events[1],
+            Event::Tool {
+                call: "i1".into(),
+                name: "doctor".into(),
+                args: json!({"scope": "obs"})
+            }
+        );
+        assert_eq!(
+            events[2],
+            Event::ToolDone {
+                call: "i1".into(),
+                ok: true,
+                result: "ok".into()
+            }
+        );
+        assert_eq!(events[3], Event::Text("All good.".into()));
+        assert_eq!(events[4], Event::Failed("quota".into()));
+    }
+
+    /// A pretend ACP agent on the other end of two pipes: it answers initialize and session/new,
+    /// streams two chunks and a tool call, asks permission for a shell and for Streamerz, then ends
+    /// the turn (or waits for session/cancel when `hold`).
+    pub async fn fake_acp(
+        reader: impl AsyncBufRead + Unpin,
+        mut writer: impl AsyncWrite + Unpin,
+        hold: bool,
+        seen: Rc<RefCell<Vec<Value>>>,
+    ) {
+        let mut lines = reader.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            seen.borrow_mut().push(message.clone());
+            let id = message["id"].clone();
+            match message["method"].as_str() {
+                Some("initialize") => send(
+                    &mut writer,
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}}),
+                )
+                .await
+                .unwrap(),
+                Some("session/new") => send(
+                    &mut writer,
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "S"}}),
+                )
+                .await
+                .unwrap(),
+                Some("session/prompt") => {
+                    for chunk in ["Hel", "lo"] {
+                        send(&mut writer, json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S",
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}}})).await.unwrap();
+                    }
+                    send(&mut writer, json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S",
+                        "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "streamerz/list_actions", "status": "pending", "rawInput": {}}}})).await.unwrap();
+                    for (n, title) in [(90, "Run shell"), (91, "streamerz/list_actions")] {
+                        send(&mut writer, json!({"jsonrpc": "2.0", "id": n, "method": "session/request_permission", "params": {"sessionId": "S",
+                            "toolCall": {"toolCallId": "c1", "title": title},
+                            "options": [{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]}})).await.unwrap();
+                    }
+                    // The answers come back before the turn ends, as a real agent waits for them.
+                    for _ in 0..2 {
+                        if let Ok(Some(line)) = lines.next_line().await {
+                            seen.borrow_mut().push(serde_json::from_str(&line).unwrap());
+                        }
+                    }
+                    send(&mut writer, json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S",
+                        "update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": "2 actions"}}})).await.unwrap();
+                    if !hold {
+                        send(
+                            &mut writer,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        seen.borrow_mut().push(json!({"held": id}));
+                    }
+                }
+                Some("session/cancel") => {
+                    let held = seen.borrow().iter().find_map(|m| m.get("held").cloned()).unwrap();
+                    send(
+                        &mut writer,
+                        json!({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "cancelled"}}),
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collecting() -> (Sink, Rc<RefCell<Vec<Event>>>) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let into = events.clone();
+        (Rc::new(move |event| into.borrow_mut().push(event)), events)
+    }
+
+    #[test]
+    fn an_acp_turn_streams_text_and_tools_and_refuses_what_is_not_streamerz() {
+        crate::engine::tests::run(async {
+            let (client, agent) = tokio::io::duplex(64 * 1024);
+            let (agent_read, agent_write) = tokio::io::split(agent);
+            let (client_read, client_write) = tokio::io::split(client);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            tokio::task::spawn_local(fake_acp(
+                tokio::io::BufReader::new(agent_read),
+                agent_write,
+                false,
+                seen.clone(),
+            ));
+            let (sink, events) = collecting();
+            let stopped = acp(
+                tokio::io::BufReader::new(client_read),
+                client_write,
+                &turn(),
+                &sink,
+                &Notify::new(),
+            )
+            .await
+            .unwrap();
+            assert!(!stopped);
+            let events = events.borrow();
+            let text: String = events
+                .iter()
+                .filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None })
+                .collect();
+            assert_eq!(text, "Hello");
+            assert!(events.contains(&Event::Tool {
+                call: "c1".into(),
+                name: "list_actions".into(),
+                args: json!({})
+            }));
+            assert!(events.contains(&Event::ToolDone {
+                call: "c1".into(),
+                ok: true,
+                result: "2 actions".into()
+            }));
+            let seen = seen.borrow();
+            let new = seen.iter().find(|m| m["method"] == "session/new").unwrap();
+            assert_eq!(new["params"]["mcpServers"][0]["name"], "streamerz");
+            assert_eq!(new["params"]["mcpServers"][0]["env"][0]["value"], "t0k");
+            let init = seen.iter().find(|m| m["method"] == "initialize").unwrap();
+            assert_eq!(init["params"]["clientCapabilities"]["terminal"], false);
+            let answer = |n: u64| {
+                seen.iter().find(|m| m["id"] == n && m.get("method").is_none()).unwrap()["result"]["outcome"]
+                    ["optionId"]
+                    .clone()
+            };
+            assert_eq!(answer(90), "no", "a shell is refused");
+            assert_eq!(answer(91), "yes", "Streamerz's tools go to the broker");
+        });
+    }
+
+    #[test]
+    fn stop_cancels_an_acp_turn() {
+        crate::engine::tests::run(async {
+            let (client, agent) = tokio::io::duplex(64 * 1024);
+            let (agent_read, agent_write) = tokio::io::split(agent);
+            let (client_read, client_write) = tokio::io::split(client);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            tokio::task::spawn_local(fake_acp(
+                tokio::io::BufReader::new(agent_read),
+                agent_write,
+                true,
+                seen.clone(),
+            ));
+            let (sink, _) = collecting();
+            let stop = Rc::new(Notify::new());
+            let stopping = stop.clone();
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                stopping.notify_one();
+            });
+            let stopped = acp(
+                tokio::io::BufReader::new(client_read),
+                client_write,
+                &turn(),
+                &sink,
+                &stop,
+            )
+            .await
+            .unwrap();
+            assert!(stopped);
+            assert!(seen.borrow().iter().any(|m| m["method"] == "session/cancel"));
+        });
+    }
+}
