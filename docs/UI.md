@@ -551,7 +551,8 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until a picture comes (or when OBS can't
   give one, or a layer is rotated) a layer is drawn from the layout. Under the stage one
   context bar, as OBS has it: the selected layer's name, Transform, Refresh (browser sources), Play, Pause
-  and Restart (media), Cutout, Filters, Edit overlay (Streamerz overlays) and More; zoom, fit, snapping and
+  and Restart (media), Cutout, Filters, and for a Streamerz overlay its Settings and Controls (its own
+  forms, in dialogs) and Edit overlay, and More; the preview menu, zoom, fit, snapping and
   refresh at its right, and Test on a Streamerz overlay layer (OBS reloads it first when no page of it is
   open). Arrow keys move the selected layer by 1 px (Shift: 10); presses made while one move is on its way
   are added up into the next. Below 1000 px it takes two rows (canvases and view first). Failed studio

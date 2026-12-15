@@ -43,6 +43,18 @@ fn row_id(group: &str, file: &str) -> String {
     format!("{}:{}", enc(group), enc(file))
 }
 
+/// What the Stream page offers on a layer showing an overlay: its row id (for its forms; a page saved
+/// to disk names no file, so its first page stands in) and how many live controls it has. None when
+/// the overlay is gone.
+pub fn layer_info(c: &crate::Config, group: &str, file: &str) -> Option<Value> {
+    let file = if !file.is_empty() && groups::file_path(c, group, file).is_some() {
+        file.to_owned()
+    } else {
+        overlays::list(c).into_iter().find(|(g, _)| g == group)?.1
+    };
+    Some(json!({"id": row_id(group, &file), "controls": groups::controls(c, group).len()}))
+}
+
 /// The group and file a row id names, when that page is still there.
 fn row(engine: &Rc<Engine>, id: &str) -> Result<(String, String), String> {
     let (group, file) = id.split_once(':').ok_or_else(gone)?;
@@ -81,7 +93,7 @@ async fn reload_in_obs(engine: &Rc<Engine>, group: &str) -> usize {
     let Some(port) = engine.obs().filter(|p| p.is_connected(Some(&conn))) else {
         return 0;
     };
-    let http_port = engine.config().http.port;
+    let ours = super::obs_layout::Ours::of(&engine.config());
     let list = port
         .send_request(Some(&conn), "GetInputList", json!({"inputKind": "browser_source"}))
         .await
@@ -100,7 +112,7 @@ async fn reload_in_obs(engine: &Rc<Engine>, group: &str) -> usize {
             continue;
         };
         let url = settings["inputSettings"]["url"].as_str().unwrap_or_default();
-        if super::obs_layout::overlay_of(url, http_port).as_deref() == Some(group) {
+        if super::obs_layout::overlay_of(url, &ours).as_deref() == Some(group) {
             let press = json!({"inputName": name, "propertyName": "refreshnocache"});
             if port
                 .send_request(Some(&conn), "PressInputPropertiesButton", press)
@@ -1123,11 +1135,23 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
 
 /// The Live tab: a form of the overlay's controls, each set as it changes, and their OBS dock.
 fn live_sections(config: &crate::Config, group: &str, id: &str) -> Vec<Value> {
-    let controls = groups::controls(config, group);
-    if controls.is_empty() {
+    let fields = live_fields(config, group);
+    if fields.is_empty() {
         return vec![json!({"text": tr("overlays.live.none")})];
     }
-    let fields: Vec<Value> = controls
+    let dock = overlays::controls_url(config, group);
+    vec![
+        json!({"form": {"kind": format!("{FORMS}live:{id}"), "title": tr("overlays.tab.live"), "live": true,
+            "json": false, "hint": tr("overlays.live.hint"), "item": {"id": id}, "fields": fields}}),
+        json!({"title": tr("overlays.live.dock"), "text": tr("overlays.live.dock_how"),
+            "rows": [{"text": tr("overlays.live.dock_address"), "detail": dock, "icon": "panel-right-open",
+                "button": {"id": "control_dock_copy", "label": tr("overlays.btn.copy_url"), "icon": "copy"}}]}),
+    ]
+}
+
+/// The overlay's live controls as form fields, in their order (a change names its field by index).
+fn live_fields(config: &crate::Config, group: &str) -> Vec<Value> {
+    groups::controls(config, group)
         .iter()
         .map(|(c, v)| {
             let label = c.shown_label();
@@ -1150,15 +1174,7 @@ fn live_sections(config: &crate::Config, group: &str, id: &str) -> Vec<Value> {
                     "value": v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())}),
             }
         })
-        .collect();
-    let dock = overlays::controls_url(config, group);
-    vec![
-        json!({"form": {"kind": format!("{FORMS}live:{id}"), "title": tr("overlays.tab.live"), "live": true,
-            "json": false, "hint": tr("overlays.live.hint"), "item": {"id": id}, "fields": fields}}),
-        json!({"title": tr("overlays.live.dock"), "text": tr("overlays.live.dock_how"),
-            "rows": [{"text": tr("overlays.live.dock_address"), "detail": dock, "icon": "panel-right-open",
-                "button": {"id": "control_dock_copy", "label": tr("overlays.btn.copy_url"), "icon": "copy"}}]}),
-    ]
+        .collect()
 }
 
 /// The Live tab's changes: each control set as the form now holds it (`changes`: field and value).
@@ -1862,6 +1878,20 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             out["json"] = false.into();
             Ok(out)
         }
+        // The overlay's live controls in a dialog (the Stream page's Controls): applied when it's saved.
+        "controls" => {
+            let (group, _) = row(engine, &id)?;
+            let fields = live_fields(&config, &group);
+            let hint = if fields.is_empty() {
+                tr("overlays.live.none")
+            } else {
+                tr("overlays.controls.hint")
+            };
+            let mut out = form(kind, trf("overlays.controls.title", &[("name", &group)]), hint, fields);
+            out["okLabel"] = tr("overlays.controls.apply").into();
+            out["json"] = false.into();
+            Ok(out)
+        }
         "settings" => {
             let (group, _) = row(engine, &id)?;
             let mut form = super::actions::group_settings_form(&config, &group);
@@ -2094,6 +2124,14 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
             save_rest_of_draft(engine, &group, request)?;
         }
         return Ok(saved);
+    }
+    if name == "controls" {
+        let (group, _) = row(engine, &id)?;
+        if preview {
+            return Ok(json!({"accepted": true}));
+        }
+        live_changes(engine, &group, request)?;
+        return Ok(json!({"saved": id, "message": tr("overlays.controls.applied")}));
     }
     if name == "test" {
         let (group, _) = row(engine, &id)?;
@@ -3289,6 +3327,36 @@ mod tests {
             .is_err());
             assert!(press(&e, &json!({"itemId": group, "action": "press:nothing"})).is_err());
             assert!(is_press("play:enter") && !is_press("media_play:x"));
+        });
+    }
+
+    #[test]
+    fn the_stream_page_sets_an_overlay_s_controls_in_a_dialog() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            let example = crate::examples::package("countdown-to").unwrap();
+            let mut group = String::new();
+            e.change(|c| group = crate::package::install(c, &example).unwrap().0);
+            // A layer of the overlay (a page saved to disk names no file): its row and its controls.
+            let info = layer_info(&e.config(), &group, "").unwrap();
+            let id = info["id"].as_str().unwrap().to_owned();
+            assert_eq!(id, format!("{}:index.html", enc(&group)));
+            assert_eq!(info["controls"], 3);
+            assert!(layer_info(&e.config(), "Gone", "").is_none());
+            let kind = format!("overlay:controls:{id}");
+            let form = form_for(&e, &json!({"kind": kind})).unwrap();
+            assert_eq!(form["fields"].as_array().unwrap().len(), 3);
+            assert_eq!(form["okLabel"], "Apply");
+            // A draft of the dialog changes nothing; saving it sets the controls.
+            let change = json!({"kind": kind, "changes": [{"field": 0, "value": false}, {"field": 1, "value": 90.0}]});
+            edit_form(&e, &change, true).unwrap();
+            assert_ne!(groups::control_values(&e.config(), &group)["size"], 90);
+            assert_eq!(edit_form(&e, &change, false).unwrap()["saved"], id);
+            assert_eq!(
+                groups::control_values(&e.config(), &group),
+                json!({"show": false, "size": 90})
+            );
         });
     }
 

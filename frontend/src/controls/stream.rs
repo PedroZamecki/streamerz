@@ -3156,9 +3156,26 @@ impl Sections {
                 bar = bar.child(menu_button("layer-filters", "studio.filters", "filter", filters, cx));
             }
             if item["category"] == "overlay" {
+                // A Streamerz overlay is set up right here: its settings and live controls in dialogs.
+                if let Some(id) = item["overlay"]["id"].as_str() {
+                    bar = bar.child(button(
+                        json!({"id":"overlay_settings","form":format!("overlay:settings:{id}"),"icon":"settings",
+                            "label":tr("studio.overlay_settings")}),
+                        short,
+                        cx,
+                    ));
+                    if item["overlay"]["controls"].as_u64().unwrap_or(0) > 0 {
+                        bar = bar.child(button(
+                            json!({"id":"overlay_controls","form":format!("overlay:controls:{id}"),"icon":"zap",
+                                "label":tr("studio.overlay_controls")}),
+                            short,
+                            cx,
+                        ));
+                    }
+                }
                 bar = bar.child(button(
                     json!({"id":"overlay_open","go":"Overlays","icon":"pencil","label":tr("studio.edit_overlay")}),
-                    short,
+                    true,
                     cx,
                 ));
             }

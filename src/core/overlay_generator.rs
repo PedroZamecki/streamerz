@@ -1118,8 +1118,8 @@ pub async fn safe_stage(engine: &Rc<Engine>, fallback_w: u32, fallback_h: u32) -
         return (default_stage, false);
     };
     let obs = engine.obs_start();
-    let http_port = engine.config().http.port;
-    let Ok(layout) = super::obs_layout::read(obs.as_ref(), Some(&conn_id), &json!({"filters": false}), http_port).await
+    let ours = super::obs_layout::Ours::of(&engine.config());
+    let Ok(layout) = super::obs_layout::read(obs.as_ref(), Some(&conn_id), &json!({"filters": false}), ours).await
     else {
         return (default_stage, false);
     };

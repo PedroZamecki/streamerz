@@ -30,12 +30,29 @@ pub const PERMISSIONS: &[(&str, &str)] = &[
 /// The token a group's pages call back with: only a page Streamerz served (or saved) has it, and it
 /// names the group, so a call can do what that group may and nothing else.
 pub fn token(c: &Config, group: &str) -> String {
+    token_with(&c.overlay_key, group)
+}
+
+/// `token` from the install's overlay key alone.
+pub fn token_with(key: &str, group: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(c.overlay_key.as_bytes());
+    h.update(key.as_bytes());
     h.update([0]);
     h.update(group.as_bytes());
     crate::fmt::hex(&h.finalize()[..16])
+}
+
+/// The mark an OBS browser source's address carries (`?streamerz=`) to say it shows one of this
+/// install's overlays, wherever it is served from. Made from the overlay key, so another install's
+/// address, or a made-up one, doesn't pass; short, and not the page's token (which can call back).
+pub fn obs_mark(key: &str, group: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    h.update(b"\x01obs\x00");
+    h.update(group.as_bytes());
+    crate::fmt::hex(&h.finalize()[..6])
 }
 
 /// The group a page's call is from, when it carries that group's token; else the answer refusing it.
@@ -597,7 +614,8 @@ pub fn obs_source(c: &Config, group: &str, file: &str) -> (String, Value) {
         (1920, 1080)
     };
     // Kept loaded while hidden: an overlay that reloads each time its scene shows loses its state.
-    let settings = json!({"url": url(c, group, file), "width": width, "height": height, "shutdown": false,
+    let address = format!("{}?streamerz={}", url(c, group, file), obs_mark(&c.overlay_key, group));
+    let settings = json!({"url": address, "width": width, "height": height, "shutdown": false,
         "restart_when_active": false});
     (name, settings)
 }

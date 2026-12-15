@@ -1117,7 +1117,13 @@ fn monitor_wire(choice: &str) -> Option<&'static str> {
 /// At most this many inputs are looked at for the mixer (each costs a few requests).
 const MIXER_MAX: usize = 32;
 
-async fn read_snap(port: &dyn ObsPort, conn: &str, inspected: Option<String>, http_port: u16) -> Result<Snap, String> {
+async fn read_snap(
+    port: &dyn ObsPort,
+    conn: &str,
+    inspected: Option<String>,
+    ours: impl Into<super::obs_layout::Ours>,
+) -> Result<Snap, String> {
+    let ours = ours.into();
     let mut s = Snap {
         generation: generation(conn),
         record: "unknown",
@@ -1134,10 +1140,10 @@ async fn read_snap(port: &dyn ObsPort, conn: &str, inspected: Option<String>, ht
         wanted["scene"] = scene.clone().into();
     }
     // A scene inspected before but gone since: read the program scene instead.
-    let layout = match super::obs_layout::read(port, Some(conn), &wanted, http_port).await {
+    let layout = match super::obs_layout::read(port, Some(conn), &wanted, ours.clone()).await {
         Ok(layout) => layout,
         Err(_) if inspected.is_some() => {
-            super::obs_layout::read(port, Some(conn), &json!({"filters": true}), http_port).await?
+            super::obs_layout::read(port, Some(conn), &json!({"filters": true}), ours.clone()).await?
         }
         Err(e) => return Err(e),
     };
@@ -1349,7 +1355,7 @@ async fn read_snap(port: &dyn ObsPort, conn: &str, inspected: Option<String>, ht
                 let (w, h) = canvas_size(canvas);
                 let ask_layout = json!({"scene": scene, "filters": true, "canvasUuid": uuid,
                     "canvasVideoSettings": {"baseWidth": w, "baseHeight": h}});
-                if let Ok(layout) = super::obs_layout::read(port, Some(conn), &ask_layout, http_port).await {
+                if let Ok(layout) = super::obs_layout::read(port, Some(conn), &ask_layout, ours.clone()).await {
                     s.scenes.retain(|n| !names.contains(n));
                     s.portrait = Some(Box::new(Snap {
                         canvas_id: oid("c", &[uuid]),
@@ -1387,8 +1393,8 @@ pub async fn refresh(engine: &Rc<Engine>) {
     }
     let inspected = PICK.with_borrow(|p| p.scene.clone());
     let before = generation(&conn.id);
-    let http_port = engine.config().http.port;
-    let read = window_read(read_snap(port.as_ref(), &conn.id, inspected, http_port)).await;
+    let ours = super::obs_layout::Ours::of(&engine.config());
+    let read = window_read(read_snap(port.as_ref(), &conn.id, inspected, ours)).await;
     READING.set(false);
     let Some(read) = read else { return };
     FAILED.with_borrow_mut(|f| *f = read.is_err().then(|| conn.id.clone()));
@@ -1939,7 +1945,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         (Some(c), Some(s)) => (
             telemetry_json(s),
             transport_json(s, c),
-            canvases_json(s, &owned, extra_canvases),
+            with_overlays(canvases_json(s, &owned, extra_canvases), &engine.config()),
             inputs_json(s),
             mixer_json(s),
         ),
@@ -2045,6 +2051,28 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
         engine.change(|c| c.window.studio_view = next);
     }
     Ok(json!({"preview": shown}))
+}
+
+/// Overlay layers get what the Stream page offers for them: their settings and live controls.
+fn with_overlays(mut canvases: Vec<Value>, config: &crate::Config) -> Vec<Value> {
+    fn walk(items: &mut Value, config: &crate::Config) {
+        for item in items.as_array_mut().into_iter().flatten() {
+            if let Some(group) = item["overlay"]["name"].as_str().map(str::to_owned) {
+                let file = item["overlay"]["file"].as_str().unwrap_or_default().to_owned();
+                if let Some(info) = super::overlays::layer_info(config, &group, &file) {
+                    item["overlay"]["id"] = info["id"].clone();
+                    item["overlay"]["controls"] = info["controls"].clone();
+                }
+            }
+            walk(&mut item["children"], config);
+        }
+    }
+    for canvas in &mut canvases {
+        for scene in canvas["scenes"].as_array_mut().into_iter().flatten() {
+            walk(&mut scene["items"], config);
+        }
+    }
+    canvases
 }
 
 fn receipt_json(r: &masks::Receipt) -> Value {

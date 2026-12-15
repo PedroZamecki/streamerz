@@ -16,6 +16,12 @@ An overlay needs no actions. When it does (a poll started by `!poll`, a wheel th
    `http://127.0.0.1:7474/overlays/<overlay>/<file>`
 4. `http://127.0.0.1:7474/overlays` lists every overlay.
 
+The address Add to OBS gives carries a mark (`?streamerz=...`) made from this install's own key: the
+Stream page knows the source as one of your overlays wherever it is served from (another computer, a
+changed port, `localhost`), and a page saved to disk with **Save as page** by the token inside it. An
+address without the mark still counts on this computer, for an overlay you have. A known overlay layer
+gets **Settings**, **Controls** (its live controls), **Test** and **Edit** on the Stream page.
+
 **Page and permissions** sets a page's name, the size Add to OBS gives it, whether it is made for a dock,
 and what the overlay's pages may ask Streamerz to do. For a dock page **Add to OBS** shows the steps in
 OBS (Docks, Custom browser docks) with the address already copied.
