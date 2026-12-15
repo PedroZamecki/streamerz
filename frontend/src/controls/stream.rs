@@ -1363,7 +1363,7 @@ impl Sections {
     }
 
     pub(super) fn render_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let model = self.model.clone();
+        let model = std::rc::Rc::clone(&self.model);
         let st = &model["studio"];
         let width = self.fit.max(200.);
         let narrow = width < 640.;

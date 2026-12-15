@@ -50,7 +50,7 @@ pub struct Sections {
     key_menu: KeyMenu,
     menu_id: String,
     endpoints: Option<Entity<TableState<Rows>>>,
-    model: Value,
+    model: std::rc::Rc<Value>,
     domain: String,
     /// Where responses to this page's requests come back, as an id prefix.
     route: String,
@@ -98,7 +98,7 @@ impl Sections {
             menu_id: String::new(),
             endpoints: None,
             domain: model["domain"].as_str().unwrap_or_default().to_owned(),
-            model: Value::Null,
+            model: std::rc::Rc::new(Value::Null),
             route,
             selects: HashMap::new(),
             inputs: HashMap::new(),
@@ -292,7 +292,7 @@ impl Sections {
         if model["studio"].is_object() {
             self.sync_studio(&model, window, cx);
         }
-        self.model = model;
+        self.model = std::rc::Rc::new(model);
         // An open dialog follows the core too (a login finishing, an extension connecting).
         if !window.has_active_dialog(cx) {
             self.dialog = None;

@@ -562,7 +562,18 @@ pub fn generation(conn: &str) -> u64 {
 pub fn visible(on: bool) {
     ACTIVE.set(on.then(crate::host::windows_closed));
     if !on {
-        SNAP.with_borrow_mut(|s| s.clear());
+        SNAP.with_borrow_mut(|s| {
+            s.clear();
+            s.shrink_to_fit();
+        });
+        FRAMES.with_borrow_mut(|f| {
+            f.clear();
+            f.shrink_to_fit();
+        });
+        DONE.with_borrow_mut(|d| {
+            d.clear();
+            d.shrink_to_fit();
+        });
         FAILED.with_borrow_mut(|s| *s = None);
     }
 }
@@ -579,7 +590,7 @@ fn bump(conn: &str) {
     });
 }
 
-/// OBS disconnected: what it said is dropped at once (and any preview with it).
+/// OBS disconnected: what it said is dropped at once (and any preview or cutout draft with it).
 pub fn disconnected(conn: &str) {
     bump(conn);
     DOCTOR.with_borrow_mut(|d| {
@@ -587,6 +598,9 @@ pub fn disconnected(conn: &str) {
     });
     FRAMES.with_borrow_mut(|f| {
         f.remove(conn);
+    });
+    DRAFTS.with_borrow_mut(|all| {
+        all.retain(|_, d| d.connection != conn);
     });
 }
 
@@ -2097,11 +2111,12 @@ pub async fn run(
     origin: &str,
 ) -> Result<Value, String> {
     let request_id = value["requestId"].as_str().unwrap_or_default().to_owned();
-    let fingerprint = json!([action, item_id, value]).to_string();
-    if side_effect(action) && (request_id.is_empty() || request_id.len() > 128) {
+    let is_write = side_effect(action);
+    if is_write && (request_id.is_empty() || request_id.len() > 128) {
         return Err(crate::i18n::trf("studio.bad_value", &[("name", "requestId")]));
     }
-    if side_effect(action) {
+    let fingerprint = if is_write {
+        let fp = json!([action, item_id, value]).to_string();
         let key = format!("{origin}\u{1f}{request_id}");
         let seen = DONE.with_borrow(|d| {
             d.iter()
@@ -2109,26 +2124,36 @@ pub async fn run(
                 .map(|(_, f, r)| (f.clone(), r.clone()))
         });
         if let Some((f, result)) = seen {
-            return if f == fingerprint {
+            return if f == fp {
                 result
             } else {
                 Err(tr("studio.request_reused").into())
             };
         }
-    }
-    let key = format!("{origin}/{request_id}");
-    if side_effect(action) && !IN_FLIGHT.with_borrow_mut(|set| set.insert(key.clone())) {
-        return Err(tr("studio.pending").into());
-    }
+        fp
+    } else {
+        String::new()
+    };
+    let key = if is_write {
+        let k = format!("{origin}/{request_id}");
+        if !IN_FLIGHT.with_borrow_mut(|set| set.insert(k.clone())) {
+            return Err(tr("studio.pending").into());
+        }
+        k
+    } else {
+        String::new()
+    };
     let result = run_inner(engine, action, item_id, value, origin).await;
-    IN_FLIGHT.with_borrow_mut(|set| set.remove(&key));
-    if side_effect(action) && !request_id.is_empty() {
-        DONE.with_borrow_mut(|d| {
-            d.push((format!("{origin}\u{1f}{request_id}"), fingerprint, result.clone()));
-            if d.len() > 64 {
-                let _ = d.remove(0);
-            }
-        });
+    if is_write {
+        IN_FLIGHT.with_borrow_mut(|set| set.remove(&key));
+        if !request_id.is_empty() {
+            DONE.with_borrow_mut(|d| {
+                d.push((format!("{origin}\u{1f}{request_id}"), fingerprint, result.clone()));
+                if d.len() > 64 {
+                    let _ = d.remove(0);
+                }
+            });
+        }
     }
     result
 }
@@ -2632,6 +2657,11 @@ async fn cutout(
     };
     let store = |d: Draft| {
         DRAFTS.with_borrow_mut(|all| {
+            if !all.contains_key(origin) && all.len() >= 16 {
+                if let Some(evict) = all.keys().find(|k| k.as_str() != "frontend").cloned() {
+                    all.remove(&evict);
+                }
+            }
             all.insert(origin.to_owned(), d);
         });
         crate::host::changed();

@@ -515,41 +515,62 @@ pub fn record_checkpoint(group: &str, actor: &str, summary: &str, files: Vec<Fil
         files: redacted,
         bytes,
     };
+    // Recording a fresh edit invalidates any future redo branch for this overlay.
+    REDO_HISTORY.with_borrow_mut(|map| {
+        map.remove(group);
+    });
     HISTORY.with_borrow_mut(|map| {
         let queue = map.entry(group.to_owned()).or_default();
         queue.push_back(cp);
         while queue.len() > MAX_CHECKPOINTS_PER_OVERLAY {
             queue.pop_front();
         }
-        // Enforce 4 MiB global memory budget across all overlays, evicting oldest globally.
-        loop {
-            let total: usize = map.values().flat_map(|q| q.iter()).map(|c| c.bytes).sum();
-            if total <= MAX_TOTAL_HISTORY_BYTES {
-                break;
-            }
-            let oldest_group = map
-                .iter()
-                .filter_map(|(g, q)| q.front().map(|c| (g.clone(), c.id.clone())))
-                .min_by_key(|(_, id)| {
-                    id.strip_prefix("chg-")
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .unwrap_or(u64::MAX)
-                })
-                .map(|(g, _)| g);
-            let Some(g) = oldest_group else { break };
-            if let Some(q) = map.get_mut(&g) {
-                q.pop_front();
-                if q.is_empty() {
-                    map.remove(&g);
-                }
-            }
-        }
     });
-    // Recording a fresh edit invalidates any future redo branch for this overlay.
-    REDO_HISTORY.with_borrow_mut(|map| {
-        map.remove(group);
-    });
+    enforce_history_budget();
     id
+}
+
+fn checkpoint_seq(id: &str) -> u64 {
+    id.strip_prefix("chg-")
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
+
+fn evict_oldest(map: &mut BTreeMap<String, VecDeque<Checkpoint>>) -> bool {
+    let oldest_group = map
+        .iter()
+        .filter_map(|(g, q)| q.front().map(|c| (g.clone(), checkpoint_seq(&c.id))))
+        .min_by_key(|(_, seq)| *seq)
+        .map(|(g, _)| g);
+    let Some(g) = oldest_group else { return false };
+    if let Some(q) = map.get_mut(&g) {
+        q.pop_front();
+        if q.is_empty() {
+            map.remove(&g);
+        }
+    }
+    true
+}
+
+/// Enforces the 4 MiB shared memory cap across BOTH undo and redo stacks, evicting oldest redo
+/// checkpoints first so active undo history is preserved.
+fn enforce_history_budget() {
+    loop {
+        let undo_bytes: usize =
+            HISTORY.with_borrow(|m| m.values().flat_map(|q| q.iter()).map(|c| c.bytes).sum::<usize>());
+        let redo_bytes: usize =
+            REDO_HISTORY.with_borrow(|m| m.values().flat_map(|q| q.iter()).map(|c| c.bytes).sum::<usize>());
+        if undo_bytes.saturating_add(redo_bytes) <= MAX_TOTAL_HISTORY_BYTES {
+            break;
+        }
+        let dropped_redo = REDO_HISTORY.with_borrow_mut(evict_oldest);
+        if dropped_redo {
+            continue;
+        }
+        if !HISTORY.with_borrow_mut(evict_oldest) {
+            break;
+        }
+    }
 }
 
 fn utc_iso_now() -> String {
@@ -727,6 +748,7 @@ pub fn undo_latest(engine: &Rc<Engine>, group: &str, apply: bool, actor: &str) -
             q.pop_front();
         }
     });
+    enforce_history_budget();
     Ok(out)
 }
 
@@ -888,5 +910,57 @@ mod tests {
             assert_eq!(list[0]["actor"], "mcp");
             forget(&group);
         });
+    }
+
+    #[test]
+    fn shared_history_budget_caps_undo_and_redo_together() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let big = "x".repeat(400 * 1024);
+        for idx in 0..10 {
+            let group = format!("BudgetOverlay{idx}");
+            let snap = FileSnapshot {
+                file: "index.html".into(),
+                before: Some(big.clone()),
+                after: Some(big.clone()),
+            };
+            record_checkpoint(&group, "user", "big", vec![snap]);
+        }
+        // Populate redo entries as well and verify redo is evicted first to keep undo + redo <= cap.
+        REDO_HISTORY.with_borrow_mut(|map| {
+            let q = map.entry("BudgetOverlay0".into()).or_default();
+            for n in 0..6 {
+                let snap = FileSnapshot {
+                    file: "index.html".into(),
+                    before: Some(big.clone()),
+                    after: Some(big.clone()),
+                };
+                q.push_back(Checkpoint {
+                    id: format!("redo-{n}"),
+                    group: "BudgetOverlay0".into(),
+                    at: utc_iso_now(),
+                    actor: "user".into(),
+                    summary: "redo".into(),
+                    bytes: big.len() * 2 + snap.file.len(),
+                    files: vec![snap],
+                });
+            }
+        });
+        enforce_history_budget();
+        let undo_bytes: usize =
+            HISTORY.with_borrow(|m| m.values().flat_map(|q| q.iter()).map(|c| c.bytes).sum::<usize>());
+        let redo_bytes: usize =
+            REDO_HISTORY.with_borrow(|m| m.values().flat_map(|q| q.iter()).map(|c| c.bytes).sum::<usize>());
+        let total = undo_bytes + redo_bytes;
+        assert!(
+            total <= MAX_TOTAL_HISTORY_BYTES,
+            "combined undo+redo bytes {total} exceeded {MAX_TOTAL_HISTORY_BYTES}"
+        );
+        assert!(
+            undo_bytes > 0,
+            "undo entries should survive while redo is evicted first"
+        );
+        for idx in 0..10 {
+            forget(&format!("BudgetOverlay{idx}"));
+        }
     }
 }
