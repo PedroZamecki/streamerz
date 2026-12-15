@@ -1,7 +1,7 @@
 # Testing
 
 How Streamerz is tested: every trigger, sub-action and request, on Linux and Windows. The goal is simple:
-nothing in `src/types.rs` ships without a test that runs it, or a written reason why it can't.
+nothing in `crates/streamerz-schema/src/types.rs` ships without a test that runs it, or a written reason why it can't.
 
 ## What "tested" means
 
@@ -1202,3 +1202,39 @@ separators for known media references. The original two failing tests are unchan
   Local code exchange and refresh used a simulated upstream. No live OAuth grant
   was tested. Both public helpers remain disabled. Native Windows execution,
   artifact reuse, signing and store publication require the release workflows.
+
+### Faster builds and tests (2026-12-14)
+
+Measured on 12 cores shared with other builds (load 5 to 25), so cold numbers are rough; the
+edit loops repeat within a few seconds. An edit is a comment added to `src/core/stream.rs`.
+
+| Step | Before | After |
+| --- | --- | --- |
+| `cargo check --bin Streamerz` after an edit | 7.3 s | 3.8 to 5.7 s |
+| `cargo build --profile fast` after an edit | 33.6 s | 18.3 to 25.6 s |
+| `cargo test --profile ci-test --no-run` after an edit | 5 min 53 s | 23.8 to 25.9 s |
+| Running the unit tests | 75.0 s | 33.6 s |
+| Cold `cargo check` / fast build / test build | 8 min 26 s / 14 min / 15 min 19 s | dependencies unchanged |
+
+- The test build is incremental locally (CI keeps `CARGO_INCREMENTAL=0`). The two leaf crates alone
+  took the non-incremental test build after an edit from 353 s to 247 s.
+- `scenario::tests::scenarios` ran the 23 files one after another for 41 s, holding the test lock
+  everyone else waited on. Each file now runs in a process of its own, all at once (8.6 s).
+- `fmt::locale()` keeps tests in en-US with `cfg!(test)`, which is off for a dependency: the program's
+  tests turn on `streamerz-common`'s `test-support` (a dev-dependency feature, off in normal builds),
+  and a test checks it.
+- Linux debug info stays in `.dwo` files: the fast binary went from 564 MB to 315 MB and the linker
+  from 9 s to a fraction of that. Backtraces still show files and lines.
+- Release builds with the same flags and `STREAMERZ_VERSION=v1.15.0`: 38,201,296 bytes before and
+  38,221,368 after (+0.05%, cross-crate inlining). Hidden, no integrations, isolated config, second
+  start: 13.89 to 14.01 MB RSS before and 13.87 to 13.91 MB after, 0 CPU ticks in 30 s for both.
+  The published v1.15.0 (linked by mold in CI) measured 13.5 to 13.6 MB the same way.
+- Passed: `cargo fmt --all --check`, `cargo test --profile ci-test --workspace --exclude
+  streamerz-frontend --locked` (1,566 + 39 + 10 tests, with a decimal comma locale), `cargo test --profile ci-test -p
+  streamerz-frontend --features test-support --locked` (199), `cargo clippy --profile ci-test
+  --workspace --all-targets --locked -- -D warnings`, `cargo build --release --locked` with all 192
+  scenarios, `cargo xwin check --locked --target x86_64-pc-windows-msvc --target-dir target/xwin`,
+  actionlint, and the release workflow and check script unit tests.
+- Not tested here: CI itself (it runs when the version's pull request is pushed), native Windows
+  tests (the leaf crates' Windows-only tests now run there with `--lib`), and mold or sccache through
+  `dev/build-env.sh`, as neither is installed on this machine.
