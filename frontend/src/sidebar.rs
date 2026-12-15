@@ -232,7 +232,11 @@ impl Render for Sidebar {
                             .child(Icon::empty().path("icons/sparkles.svg").size(px(ICON_SIZE)))
                             .when(!narrow, |row| row.child(div().min_w_0().truncate().child(label))),
                     )
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::ToggleAssistant), cx)),
+                    .on_click(cx.listener(|this: &mut Sidebar, _, window, cx| {
+                        if let Some(owner) = this.owner.upgrade() {
+                            owner.update(cx, |owner, cx| owner.toggle_assistant(window, cx));
+                        }
+                    })),
             )
         });
         let (name, version) = self.version.split_once(' ').unwrap_or((self.version.as_str(), ""));

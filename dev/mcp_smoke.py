@@ -240,6 +240,23 @@ def check_overlays(call, scratch, http_port):
     assert call('overlay_delete', overlay=new_name)['groupKept'] is False
     call('overlay_read', expected_error=f'no overlay named {new_name}', overlay=new_name)
 
+    palette = call('overlay_palette', source='preset', preset='glass', solidBackground=True)
+    assert palette['contrast'] and all(pair['state'] == 'pass' for pair in palette['contrast']), palette
+    gen = call('overlay_generate', type='alerts', preset='glass', name='MCP Generated', aspect='9:16')
+    assert gen['created'] is True and gen['overlay'] == 'MCP Generated', gen
+    dup = call('overlay_duplicate', overlay='MCP Generated', name='MCP Generated Copy')
+    assert dup['overlay'] == 'MCP Generated Copy', dup
+    hist = call('overlay_history', overlay='MCP Generated', action='list')
+    assert isinstance(hist['history'], list), hist
+    frames_path = scratch / 'overlay-frames.png'
+    frames = call('overlay_frames', allowed_error='This needs Chrome, Chromium, Brave or Edge',
+                  overlay='MCP Generated', path=str(frames_path),
+                  timestampsMs=[0, 200], width=320, height=180)
+    if frames is not None:
+        assert frames_path.is_file() and frames_path.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'), frames
+    assert call('overlay_delete', overlay='MCP Generated Copy')['groupKept'] is False
+    assert call('overlay_delete', overlay='MCP Generated')['groupKept'] is False
+
 
 def check_audio(call, scratch):
     file = str(scratch / 'silence.wav')
@@ -379,7 +396,7 @@ def main():
         (config_home / 'streamerz/streamerz.json').write_text(json.dumps({
             'start_hidden': False, 'instance_name': instance, 'locale': 'en_US', 'websockets': {'port': port},
         }))
-        env = dict(os.environ, DISPLAY=':99', XDG_CONFIG_HOME=scratch, TMPDIR=scratch, HOME=scratch,
+        env = dict(os.environ, DISPLAY=os.environ.get('DISPLAY', ':99'), XDG_CONFIG_HOME=scratch, TMPDIR=scratch, HOME=scratch,
                    STREAMERZ_DEV='1', STREAMERZ_DEV_PORT=str(port),
                    STREAMERZ_URL=f'ws://127.0.0.1:{port}/')
         if setup_only:
@@ -463,7 +480,12 @@ def main():
                 'steps': [{'run': 'test'}], 'expect': {'log': ['MCP scenario ran']}})
             assert scenario['passed'], scenario
             call('request', json={'request': 'GetActions'})
-            call('ui', do='windows')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                wins = call('ui', allowed_error='no window', do='windows')
+                if wins and wins.get('result', '').strip():
+                    break
+                time.sleep(.1)
             shot = call('ui', do=f'shot {scratch}/window.png')
             assert (config_home / 'window.png').is_file(), shot
             window_png = (config_home / 'window.png').read_bytes()
@@ -517,6 +539,13 @@ def main():
                                  'giftType': 1, 'repeatEnd': True})
             assert preview['matches'] is True and preview['runsActions'] is False
             call('tiktok_bridge', action='status')
+            cat = call('catalog')
+            assert isinstance(cat, dict), cat
+            ctx = call('ai_context', domain='stream')
+            assert isinstance(ctx, dict), ctx
+            studio = call('stream_studio')
+            assert isinstance(studio, dict) and 'image' not in str(studio).lower()[:100], studio
+            call('stream_action', expected_error='Connect OBS', action='doctor.check')
             follows = call('kick_follows')
             assert follows['source'] in ('auto', 'session', 'relay', 'streamlabs', 'streamelements', 'off'), follows
             assert isinstance(follows['recent'], list), follows

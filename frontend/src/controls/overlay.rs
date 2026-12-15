@@ -141,13 +141,14 @@ pub(super) fn light_squares(bounds: Bounds<Pixels>, cell: f32) -> Vec<Bounds<Pix
     let (columns, rows) = ((width / cell).ceil() as usize, (height / cell).ceil() as usize);
     let mut squares = Vec::with_capacity(columns * rows / 2 + 1);
     for row in 0..rows {
+        let y = row as f32 * cell;
+        let h = (height - y).min(cell);
         for column in (0..columns).filter(|column| (row + column) % 2 == 1) {
+            let x = column as f32 * cell;
+            let w = (width - x).min(cell);
             squares.push(Bounds::new(
-                point(
-                    bounds.origin.x + px(column as f32 * cell),
-                    bounds.origin.y + px(row as f32 * cell),
-                ),
-                size(px(cell), px(cell)),
+                point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                size(px(w), px(h)),
             ));
         }
     }
@@ -2120,7 +2121,21 @@ mod tests {
         // 50 columns by 32 rows (the last one cut by the stage), half of them light.
         assert_eq!(squares.len(), 50 * 32 / 2);
         let last = squares.iter().map(|b| f32::from(b.bottom())).fold(0., f32::max);
-        assert!(last >= 520., "{last}");
+        let right = squares.iter().map(|b| f32::from(b.right())).fold(0., f32::max);
+        assert!(
+            (last - 520.).abs() < 0.01,
+            "bottom must meet stage edge without overflowing: {last}"
+        );
+        assert!(
+            (right - 810.).abs() < 0.01,
+            "right must meet stage edge without overflowing: {right}"
+        );
+        // Non-multiple width (372 x 210): edge tiles must never spill past bounds.
+        let odd = Bounds::new(point(px(0.), px(0.)), size(px(372.), px(210.)));
+        for tile in light_squares(odd, 16.) {
+            assert!(f32::from(tile.right()) <= 372.01, "{tile:?}");
+            assert!(f32::from(tile.bottom()) <= 210.01, "{tile:?}");
+        }
         assert!(light_squares(Bounds::default(), 16.).is_empty());
     }
 

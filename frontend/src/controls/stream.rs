@@ -113,6 +113,7 @@ fn button(b: Value, short: bool, cx: &Context<Sections>) -> Button {
         .small()
         .h(px(CONTROL_HEIGHT))
         .when(b["primary"] == true, |b| b.primary())
+        .accessibility_label(label.clone())
         .tooltip(tip)
         .disabled(b["enabled"] == false)
         .on_click(cx.listener(move |page, _, window, cx| page.press(b.clone(), window, cx)));
@@ -1048,11 +1049,7 @@ impl Sections {
         let main = &st["canvases"][0];
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));
         let pair = vertical["inspectedId"].is_string();
-        let dual = pair
-            && self
-                .studio
-                .dual
-                .unwrap_or(f32::from(window.viewport_size().width) >= 860.);
+        let dual = pair && self.studio.dual.unwrap_or(width >= 460.);
         let mut tools = row();
         if pair {
             tools = tools.child(button(
@@ -1369,9 +1366,8 @@ impl Sections {
         let model = self.model.clone();
         let st = &model["studio"];
         let width = self.fit.max(200.);
-        let win = f32::from(window.viewport_size().width);
-        let narrow = win < 860.;
-        let wide = win >= 1180.;
+        let narrow = width < 640.;
+        let wide = width >= 960.;
         let mut page = stack_col()
             .id("studio")
             .w_full()
@@ -1478,7 +1474,7 @@ impl Sections {
                 .into_any_element();
         }
         let active = find(&st["canvases"], &self.studio.canvas);
-        let mut telemetry = row();
+        let mut telemetry = row().gap(px(SPACE_MD));
         for (k, label, arg) in [
             ("fps", "studio.fps", "value"),
             ("renderMs", "studio.render", "value"),
@@ -1491,7 +1487,13 @@ impl Sections {
                 continue;
             }
             let val = val.as_str().map(str::to_owned).unwrap_or_else(|| val.to_string());
-            telemetry = telemetry.child(notice::note(&trf(label, &[(arg, &val)]), cx));
+            telemetry = telemetry.child(
+                div()
+                    .text_size(px(FONT_CAPTION))
+                    .line_height(px(LINE_CAPTION))
+                    .text_color(theme::quiet(cx))
+                    .child(trf(label, &[(arg, &val)])),
+            );
         }
         page = page.child(telemetry);
         if narrow {

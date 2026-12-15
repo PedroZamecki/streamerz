@@ -532,7 +532,18 @@ def main():
                 click("Webhooks")
                 click("Copy URL")
                 load_page("MCP")
+                click("Agents")
+                click("MCP Server")
                 assert any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))), "MCP port field"
+                click("Assistant")
+                # Command Palette opens via Ctrl+K even without a focused text input and closes on Escape.
+                subprocess.run(["xdotool", "windowfocus", window, "key", "ctrl+k"], env=env, check=True)
+                deadline = time.monotonic() + 5
+                while not [e for e in json.loads(ui("bounds Search commands")) if e["label"] == "Search commands"] and time.monotonic() < deadline:
+                    time.sleep(.05)
+                assert any(e["label"] == "Search commands" for e in json.loads(ui("bounds Search commands"))), "Command palette did not open on Ctrl+K"
+                subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
+                time.sleep(.2)
                 # Actions: the tree, the open action's editor, the pickers, the forms and the operations are the core's.
                 def actions_page(action=""):
                     return ws.ask({"request": "StreamerzCoreView", "domain": "actions", "actionId": action, "id": "actions"})["actions"]

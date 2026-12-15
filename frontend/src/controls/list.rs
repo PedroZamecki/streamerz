@@ -595,6 +595,9 @@ impl List {
     pub fn shown_tabs(&self) -> Option<&Value> {
         self.show.as_ref()
     }
+    pub fn is_inline_settings(&self) -> bool {
+        self.is_settings() && self.inline.is_some()
+    }
     pub fn set_show(&mut self, tabs: Option<Value>, cx: &mut Context<Self>) {
         if self.show != tabs {
             self.show = tabs;

@@ -91,6 +91,8 @@ pub struct Frontend {
     drawer_subscription: Option<Subscription>,
     /// The command dialog, only while open.
     palette: Option<WeakEntity<crate::controls::command_palette::CommandPalette>>,
+    /// Root focus handle so window-wide shortcuts (Ctrl+K, Ctrl+Shift+A, Ctrl+S) fire on every page.
+    focus: Option<FocusHandle>,
 }
 
 /// Reads for changes the core tells of come at most this often (see `page_changed`).
@@ -174,6 +176,7 @@ impl Frontend {
             drawer: None,
             drawer_subscription: None,
             palette: None,
+            focus: None,
         }
     }
     /// The assistant was turned on or off: off, its drawer closes and its button goes.
@@ -211,6 +214,9 @@ impl Frontend {
         }
         if self.drawer.take().is_some() {
             self.drawer_subscription = None;
+            if let Some(focus) = &self.focus {
+                focus.focus(window, cx);
+            }
         } else {
             self.open_assistant(window, cx);
         }
@@ -227,14 +233,19 @@ impl Frontend {
         }
         let origin = self.origin();
         let drawer = cx.new(|cx| crate::controls::ai_drawer::AiDrawer::new(origin, window, cx));
-        self.drawer_subscription = Some(cx.subscribe(&drawer, |this, _, event, cx| match event {
-            crate::controls::ai_drawer::DrawerEvent::Close => {
-                this.drawer = None;
-                this.drawer_subscription = None;
-                this.sync_sidebar(cx);
-                cx.notify();
-            }
-        }));
+        self.drawer_subscription = Some(
+            cx.subscribe_in(&drawer, window, |this, _, event, window, cx| match event {
+                crate::controls::ai_drawer::DrawerEvent::Close => {
+                    this.drawer = None;
+                    this.drawer_subscription = None;
+                    if let Some(focus) = &this.focus {
+                        focus.focus(window, cx);
+                    }
+                    this.sync_sidebar(cx);
+                    cx.notify();
+                }
+            }),
+        );
         self.drawer = Some(drawer.clone());
         self.sync_sidebar(cx);
         drawer
@@ -374,6 +385,12 @@ impl Frontend {
             }
         }
     }
+    /// Whether the page's header renders the tab strip (multi-table tabs, section pages, or inline settings).
+    fn tabs_in_head(&self, visible: &[Entity<List>], cx: &App) -> bool {
+        visible.len() != 1
+            || self.sections.is_some()
+            || visible.first().is_some_and(|list| list.read(cx).is_inline_settings())
+    }
     /// The page's tabs go to the list that shows them as a "Show" combo before its search.
     fn show_tabs(&self, cx: &mut Context<Self>) {
         let page = self.selected.to_lowercase().replace(' ', "_");
@@ -381,7 +398,9 @@ impl Frontend {
         if let Some(kind) = self.view["tab"].as_str() {
             tabs["selected"] = kind.into();
         }
-        let shown = tabs.is_object() && self.data["domain"].as_str() == Some(page.as_str());
+        let visible = self.visible_lists(cx);
+        let shown =
+            tabs.is_object() && self.data["domain"].as_str() == Some(page.as_str()) && !self.tabs_in_head(&visible, cx);
         for list in &self.lists {
             list.update(cx, |list, cx| list.set_show(shown.then(|| tabs.clone()), cx));
         }
@@ -1515,7 +1534,7 @@ impl Render for Frontend {
         if let Some(sections) = &self.sections {
             sections.update(cx, |sections, cx| sections.set_fit(content_width, cx));
         }
-        if (visible.len() != 1 || self.sections.is_some())
+        if self.tabs_in_head(&visible, cx)
             && self.data["tabs"].is_object()
             && self.data["domain"].as_str() == Some(page.as_str())
         {
@@ -1536,6 +1555,7 @@ impl Render for Frontend {
             let bar = crate::controls::tabs::bar(&tabs, window, cx, move |kind, _, cx| {
                 let _ = owner.update(cx, |this, cx| {
                     this.view["tab"] = kind.into();
+                    this.show_tabs(cx);
                     this.request_read();
                     cx.notify();
                 });
@@ -1715,7 +1735,12 @@ impl Render for Frontend {
             );
         // Every downloaded picture in the window comes from one cache with a budget.
         let pictures = crate::controls::picture::cache(cx);
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        if window.focused(cx).is_none() {
+            focus.focus(window, cx);
+        }
         div()
+            .track_focus(&focus)
             .image_cache(pictures)
             .size_full()
             .flex()
@@ -2247,6 +2272,48 @@ mod tests {
                 assert_eq!(this.lists.len(), 1);
                 assert_eq!(this.list_subscriptions.len(), 1);
                 assert!(this.list_subscriptions.contains_key("moderation_rule"));
+            });
+        })
+        .unwrap();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn multi_table_tab_keeps_tabs_out_of_child_lists(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let (window, frontend) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |this, cx| {
+                this.select("MCP", window, cx);
+                let gen = this.generation;
+                this.apply(
+                    json!({
+                        "id": format!("page:{gen}"),
+                        "domain": "mcp",
+                        "tabs": {
+                            "label": "Show",
+                            "selected": "server",
+                            "options": [
+                                {"id": "assistant", "label": "Assistant"},
+                                {"id": "agents", "label": "Agents"},
+                                {"id": "server", "label": "MCP Server"}
+                            ]
+                        },
+                        "tables": [
+                            {"kind": "mcp_connection", "tab": "server", "title": "MCP connection", "columns": [], "rows": []},
+                            {"kind": "mcp_tools", "tab": "server", "title": "Tools", "columns": [], "rows": []}
+                        ]
+                    }),
+                    window,
+                    cx,
+                );
+                let visible = this.visible_lists(cx);
+                assert_eq!(visible.len(), 2);
+                assert!(this.tabs_in_head(&visible, cx));
+                assert!(
+                    visible.iter().all(|l| l.read(cx).shown_tabs().is_none()),
+                    "child tables must not repeat the page-level tab bar"
+                );
             });
         })
         .unwrap();
