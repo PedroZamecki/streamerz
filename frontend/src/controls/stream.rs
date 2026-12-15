@@ -172,6 +172,16 @@ fn bind(a: &Value, item: &str, mut value: Value) -> Value {
     b
 }
 
+fn button_id(b: &Value, label: &str, short: bool) -> SharedString {
+    SharedString::from(format!(
+        "studio-{}-{}-{}-{}",
+        text(&b["id"]),
+        text(&b["itemId"]),
+        label,
+        if short { "s" } else { "f" }
+    ))
+}
+
 fn button(b: Value, short: bool, cx: &Context<Sections>) -> Button {
     let label = text(&b["label"]).to_owned();
     let icon = text(&b["icon"]).to_owned();
@@ -181,7 +191,7 @@ fn button(b: Value, short: bool, cx: &Context<Sections>) -> Button {
         &label
     }
     .to_owned();
-    let id = SharedString::from(format!("studio-{}-{}-{}", text(&b["id"]), text(&b["itemId"]), label));
+    let id = button_id(&b, &label, short);
     let button = Button::new(id)
         .small()
         .h(px(CONTROL_HEIGHT))
@@ -2559,6 +2569,15 @@ mod tests {
         assert!(
             gy >= 88.,
             "background label at y={gy} should clear foreground box bottom (88)"
+        );
+    }
+
+    #[test]
+    fn short_and_labeled_studio_buttons_use_distinct_ids() {
+        let cmd = json!({"id": "cutout.cancel", "itemId": "draft-1", "label": "Cancel"});
+        assert_ne!(
+            super::button_id(&cmd, "Cancel", true),
+            super::button_id(&cmd, "Cancel", false)
         );
     }
 }
