@@ -422,7 +422,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             };
             json!({"id": row_id(&group, &file), "name": overlays::page_name(&page), "enabled": true,
                 "can": {"connect": !connected, "disconnect": connected, "obs_setup": !page.dock, "add_to_obs": page.dock,
-                    "export": !package::is_marketplace(&meta)},
+                    "export": !package::is_marketplace(&meta), "duplicate": !package::is_marketplace(&meta) && !meta.template.locked},
                 "confirm": {"delete": delete, "disconnect": trf("overlays.disconnect_confirm", &[("name", &group)]),
                     "test": trf("overlays.preview.send_confirm", &[("name", &group)])},
                 "detail": if meta.description.is_empty() { address.clone() } else { format!("{}\n{address}", meta.description) },
@@ -446,8 +446,11 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     };
     let mut examples = top(button("examples", "overlays.btn.examples", "layout-template", false));
     examples["dialog"] = EXAMPLES.into();
-    let mut new = top(form_button("new", "overlays.btn.new", "plus", false));
-    new["primary"] = true.into();
+    let new = top(form_button("new", "overlays.btn.new", "plus", false));
+    let mut generate = top(button("generate", "overlays.generate", "sparkles", false));
+    generate["primary"] = true.into();
+    generate["view"] = super::overlay_generator::DOMAIN.into();
+    generate["viewId"] = "new".into();
     let guide = super::status::failure("http")
         .and_then(|failure| failure["text"].as_str().map(str::to_owned))
         .unwrap_or_else(|| {
@@ -475,12 +478,14 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         else { icon(top(button("server_state", "overlays.server_state", "server", false))) },
         top(form_button("import", "btn.import", "download", false)),
         new,
+        generate,
         icon(top(button("guide", "overlays.btn.guide", "book-open", false))),
         icon(top(button("refresh", "btn.refresh", "refresh-cw", false))),
         {"id":"obs_setup", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "form":"overlay:obs_setup:", "hideDisabled":true},
         {"id":"add_to_obs", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "hideDisabled":true},
         {"id": "open_page", "label": tr("overlays.btn.open_page"), "icon": "panel-right-open", "needs": "row", "view": "overlay"},
         button("copy_url", "overlays.btn.copy_url", "copy", true),
+        form_button("duplicate", "overlays.duplicate", "copy-plus", true),
         button("open", "overlays.btn.open", "external-link", true),
         tip(button("test", "overlays.preview.list_test", "play", true), "overlays.preview.list_test"),
         tip(button("inspect", "overlays.btn.inspect", "activity", true), "overlays.inspect.tip"),
@@ -571,8 +576,19 @@ pub fn page(engine: &Rc<Engine>, id: &str, tab: &str) -> Result<Value, String> {
     page_with(engine, id, tab, false)
 }
 
-/// `page`; a `peek` (an assistant's read) only looks: the tab the window shows next stays as it was.
+/// `page`; a `peek` only looks: the tab the window shows next stays as it was.
 pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result<Value, String> {
+    page_with_file(engine, id, tab, None, peek)
+}
+
+/// `page_with` plus an optional selected file ID for the inline Code tab.
+pub fn page_with_file(
+    engine: &Rc<Engine>,
+    id: &str,
+    tab: &str,
+    file_id: Option<&str>,
+    peek: bool,
+) -> Result<Value, String> {
     let (group, file) = row(engine, id)?;
     let config = engine.config();
     let meta = groups::meta(&config, &group);
@@ -607,6 +623,7 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
             form_button("obs_setup", "overlays.btn.add_to_obs", "monitor-play", true)
         },
         button("copy_url", "overlays.btn.copy_url", "copy", true),
+        form_button("duplicate", "overlays.duplicate", "copy-plus", true),
         button("open", "overlays.btn.open", "external-link", true),
         button("open_folder", "btn.open_folder", "folder-open", true),
     ];
@@ -618,7 +635,7 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
             b["form"] = format!("{}{id}", b["form"].as_str().unwrap_or_default()).into();
         }
         // The lesser ones go under More, in this order.
-        if matches!(b["id"].as_str(), Some("open" | "open_folder" | "export")) {
+        if matches!(b["id"].as_str(), Some("duplicate" | "open" | "open_folder" | "export")) {
             b["overflow"] = true.into();
         }
     }
@@ -710,7 +727,7 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
             }
         }
     }
-    Ok(json!({"domain": DOMAIN, "overlay": {
+    let mut overlay_obj = json!({
         "id": id,
         "group": group,
         "file": file,
@@ -723,13 +740,18 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
         "dock": info.dock,
         "toolbar": toolbar,
         "draft": engine.overlay_draft(&group).len(),
+        "codeDraft": super::overlay_history::unsaved_count(&group),
         "live": live_edit(&group),
         "quickTest": quick_test(engine, &meta,live_edit(&group)),
         "snapshot": snapshot(engine),
         "tabs": {"options": options, "selected": tab},
         "tab": tab,
         "sections": sections,
-    }}))
+    });
+    if tab == "code" {
+        overlay_obj["code"] = super::overlay_history::code_model(&config, &group, file_id);
+    }
+    Ok(json!({"domain": DOMAIN, "overlay": overlay_obj}))
 }
 
 /// The Test beside the preview: its default sample and the presets this page can show. A page of
@@ -1153,6 +1175,175 @@ pub fn press(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     }
 }
 
+/// Request-aware entry point for `core_action` on `domain: "overlays"`, supporting inline code
+/// drafts, undo/redo history, duplicate overlay, and handoff alongside existing actions.
+pub fn act_req(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let action = req["action"].as_str().unwrap_or_default();
+    let id = req["itemId"].as_str().unwrap_or_default();
+    let value = &req["value"];
+    match action {
+        "code_draft" => {
+            let (group, _) = row(engine, id)?;
+            let file_id = value["fileId"].as_str().unwrap_or_default();
+            let text = value["text"].as_str().unwrap_or_default();
+            let base_rev = value["baseRev"].as_str();
+            super::overlay_history::set_code_draft(&engine.config(), &group, file_id, text, base_rev)
+        }
+        "code_history" => {
+            let (group, _) = row(engine, id)?;
+            let config = engine.config();
+            Ok(json!({
+                "rev": super::overlay_history::overlay_rev(&config, &group),
+                "history": super::overlay_history::list_checkpoints(&group),
+            }))
+        }
+        "restore_draft" => {
+            let (group, _) = row(engine, id)?;
+            let change_id = value["changeId"].as_str().unwrap_or_default();
+            let apply = value["apply"] == true;
+            super::overlay_history::restore_checkpoint(engine, &group, change_id, apply, "user")
+        }
+        "undo_code" => {
+            let (group, _) = row(engine, id)?;
+            let apply = value["apply"] == true;
+            super::overlay_history::undo_latest(engine, &group, apply, "user")
+        }
+        "redo_code" => {
+            let (group, _) = row(engine, id)?;
+            let apply = value["apply"] == true;
+            super::overlay_history::redo_latest(engine, &group, apply, "user")
+        }
+        "save_code" => {
+            let (group, _) = row(engine, id)?;
+            let base_rev = value["baseRev"].as_str();
+            let summary = value["summary"].as_str();
+            let actor = if req["from"] == "mcp" { "mcp" } else { "user" };
+            super::overlay_history::save_code_drafts(engine, &group, base_rev, actor, summary)
+        }
+        "revert_code" => {
+            let (group, _) = row(engine, id)?;
+            let file_id = value["fileId"].as_str().filter(|s| !s.is_empty());
+            let dropped = super::overlay_history::revert_code_drafts(&group, file_id);
+            Ok(json!({"accepted": true, "reverted": dropped}))
+        }
+        "duplicate" => {
+            let (group, _) = row(engine, id)?;
+            let wanted = value["name"].as_str().unwrap_or_default();
+            let include_draft = value["includeDraft"] == true;
+            duplicate_overlay(engine, &group, wanted, include_draft)
+        }
+        "customize_ai" => super::overlay_generator::customize_overlay_with_ai(engine, id),
+        _ => act(engine, action, id),
+    }
+}
+
+/// Duplicates an installed overlay under a fresh identity, cloning owned pages, files, settings,
+/// test data and local assets (optionally merging unsaved drafts), while leaving connected actions,
+/// OBS assignments, secrets, marketplace locks, live flags and undo history behind.
+pub fn duplicate_overlay(
+    engine: &Rc<Engine>,
+    source_group: &str,
+    wanted_name: &str,
+    include_draft: bool,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    let config = engine.config();
+    if source_group.trim().is_empty() || !groups::has_overlay(&config, source_group) {
+        return Err(format!("no overlay named {source_group}"));
+    }
+    let source_meta = groups::meta(&config, source_group);
+    if package::is_marketplace(&source_meta) || source_meta.template.locked {
+        return Err(tr("cloud.pack_export_unavailable").into());
+    }
+    let base_name = if wanted_name.trim().is_empty() {
+        format!("{source_group} copy")
+    } else {
+        wanted_name.trim().to_owned()
+    };
+    let target_name = super::overlay_generator::unique_name(&config, &base_name)?;
+
+    // Read every owned file from disk so the copy is completely self-contained.
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let draft_files = if include_draft {
+        super::overlay_history::draft_texts(source_group)
+    } else {
+        Default::default()
+    };
+    let mut cloned_files = Vec::with_capacity(source_meta.files.len());
+    for file in &source_meta.files {
+        let encoded = if let Some(draft_text) = draft_files.get(&file.name) {
+            b64.encode(draft_text.as_bytes())
+        } else if let Some(bytes) = groups::read_file(&config, source_group, &file.name) {
+            b64.encode(&bytes)
+        } else {
+            file.content.clone()
+        };
+        cloned_files.push(groups::File {
+            name: file.name.clone(),
+            content: encoded,
+            size: 0,
+        });
+    }
+    let mut cloned_meta = source_meta.clone();
+    cloned_meta.files = cloned_files;
+    // Leave secrets/runtime store, marketplace lock, and install receipt behind.
+    cloned_meta.store.clear();
+    cloned_meta.template.locked = false;
+    cloned_meta.template.installed.clear();
+    if cloned_meta.template.id.starts_with("streamerz:pack:") {
+        cloned_meta.template.id.clear();
+    }
+    for page in &mut cloned_meta.template.pages {
+        if page.title == source_group {
+            page.title = target_name.clone();
+        }
+    }
+    let mut values = groups::values(&config, source_group);
+    if include_draft {
+        for (k, v) in engine.overlay_draft(source_group) {
+            values.insert(k, v);
+        }
+    }
+    let first_page_file = cloned_meta
+        .files
+        .iter()
+        .find(|f| groups::is_page(&f.name))
+        .map(|f| f.name.clone())
+        .unwrap_or_else(|| "index.html".into());
+    drop(config);
+
+    let mut write_err = None;
+    engine.change(|c| {
+        if let Err(e) = groups::set_meta(c, &target_name, cloned_meta) {
+            write_err = Some(e);
+            return;
+        }
+        if let Err(e) = groups::set_values(c, &target_name, values) {
+            groups::remove(c, &target_name);
+            write_err = Some(e);
+        }
+    });
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+
+    let config = engine.config();
+    let new_row = row_id(&target_name, &first_page_file);
+    let checks = package::checks(&config, &target_name);
+    let url = overlays::url(&config, &target_name, &first_page_file);
+    let mut out = described(&config, &target_name);
+    out["overlay"] = target_name.clone().into();
+    out["group"] = target_name.clone().into();
+    out["rowId"] = new_row.clone().into();
+    out["saved"] = new_row.clone().into();
+    out["open"] = new_row.into();
+    out["url"] = url.into();
+    out["checks"] = checks.into();
+    out["includeDraft"] = include_draft.into();
+    out["message"] = trf("overlays.duplicate.done", &[("name", &target_name)]).into();
+    Ok(out)
+}
+
 /// Run one of the page's operations on a row.
 pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String> {
     if action == "cloud.choose_pack" {
@@ -1291,6 +1482,9 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
             let (group, file) = row(engine, id)?;
             let mut result = Ok(false);
             engine.change(|config| result = remove_files(config, &group, Some(&file)));
+            if !groups::has_overlay(&engine.config(), &group) {
+                super::overlay_history::forget(&group);
+            }
             result.map(|_| json!({"accepted": true}))
         }
         "disconnect" => {
@@ -1557,6 +1751,32 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let config = engine.config();
     match name.as_str() {
         "example_obs" | "obs_setup" => obs_setup_form(engine, &name, &id),
+        "duplicate" => {
+            let (group, _) = row(engine, &id)?;
+            let suggested = super::overlay_generator::unique_name(&config, &format!("{group} copy"))
+                .unwrap_or_else(|_| format!("{group} copy"));
+            let has_draft =
+                !engine.overlay_draft(&group).is_empty() || super::overlay_history::unsaved_count(&group) > 0;
+            let hint = if has_draft {
+                tr("overlays.duplicate.hint_draft")
+            } else {
+                tr("overlays.duplicate.hint")
+            };
+            let mut fields = vec![field("name", tr("dialogs.name"), "text", suggested.into())];
+            if has_draft {
+                fields.push(field(
+                    "includeDraft",
+                    tr("overlays.duplicate.include_draft"),
+                    "bool",
+                    true.into(),
+                ));
+            }
+            let mut out = form(kind, tr("overlays.duplicate").into(), hint, fields);
+            out["focusField"] = 0.into();
+            out["okLabel"] = tr("overlays.duplicate").into();
+            out["json"] = false.into();
+            Ok(out)
+        }
         "rename" => {
             let (group, _) = row(engine, &id)?;
             let hint = if groups::listed(&config, &group) {
@@ -1846,6 +2066,15 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     }
     let text = |key: &str| item[key].as_str().unwrap_or_default().trim().to_owned();
     match name.as_str() {
+        "duplicate" => {
+            let (group, _) = row(engine, &id)?;
+            let wanted = text("name");
+            if wanted.is_empty() {
+                return Err(tr("lists.name_required").into());
+            }
+            let include_draft = item.get("includeDraft").and_then(Value::as_bool).unwrap_or(false);
+            duplicate_overlay(engine, &group, &wanted, include_draft)
+        }
         "rename" => {
             let (group, file) = row(engine, &id)?;
             let wanted = text("name");
@@ -2542,9 +2771,125 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             Ok(out)
         }
         "save" => {
+            // Snapshot text files before modifying an existing overlay so Undo history tracks MCP edits too.
+            let before_snaps: Vec<(String, Option<String>)> = if !overlay.is_empty()
+                && groups::has_overlay(&engine.config(), &overlay)
+            {
+                let config = engine.config();
+                req["files"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(name, _)| super::overlay_history::is_code_file(name))
+                    .map(|(name, _)| {
+                        let old = groups::read_file(&config, &overlay, name)
+                            .and_then(|b| String::from_utf8(b).ok());
+                        (name.clone(), old)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut result = Err(String::new());
             engine.change(|config| result = save(config, req));
+            if result.is_ok() && !before_snaps.is_empty() {
+                let config = engine.config();
+                let snaps: Vec<super::overlay_history::FileSnapshot> = before_snaps
+                    .into_iter()
+                    .filter_map(|(file, before)| {
+                        let after = groups::read_file(&config, &overlay, &file)
+                            .and_then(|b| String::from_utf8(b).ok());
+                        (before != after).then_some(super::overlay_history::FileSnapshot { file, before, after })
+                    })
+                    .collect();
+                if !snaps.is_empty() {
+                    let summary = if snaps.len() == 1 {
+                        format!("Saved {}", snaps[0].file)
+                    } else {
+                        format!("Saved {} files", snaps.len())
+                    };
+                    let change_id = super::overlay_history::record_checkpoint(&overlay, "mcp", &summary, snaps);
+                    if let Ok(ref mut out) = result {
+                        out["changeId"] = change_id.into();
+                    }
+                }
+            }
             result
+        }
+        "palette" => super::overlay_generator::mcp_palette(engine, req).await,
+        "generate" => super::overlay_generator::mcp_generate(engine, req).await,
+        "duplicate" => {
+            known()?;
+            let wanted = text("name");
+            let include_draft = req["includeDraft"] == true;
+            duplicate_overlay(engine, &overlay, &wanted, include_draft)
+        }
+        "history" => {
+            known()?;
+            match text("action").as_str() {
+                "" | "list" => {
+                    let config = engine.config();
+                    Ok(json!({
+                        "overlay": overlay,
+                        "rev": super::overlay_history::overlay_rev(&config, &overlay),
+                        "history": super::overlay_history::list_checkpoints(&overlay),
+                        "cap": super::overlay_history::MAX_CHECKPOINTS_PER_OVERLAY,
+                    }))
+                }
+                "restore" => {
+                    let change_id = text("changeId");
+                    if change_id.is_empty() {
+                        return Err("changeId is required".into());
+                    }
+                    let apply = req["apply"] != false;
+                    super::overlay_history::restore_checkpoint(engine, &overlay, &change_id, apply, "mcp")
+                }
+                "undo" => {
+                    let apply = req["apply"] != false;
+                    super::overlay_history::undo_latest(engine, &overlay, apply, "mcp")
+                }
+                "redo" => {
+                    let apply = req["apply"] != false;
+                    super::overlay_history::redo_latest(engine, &overlay, apply, "mcp")
+                }
+                other => Err(format!("unknown history action {other}: list, restore, undo or redo")),
+            }
+        }
+        "frames" => {
+            known()?;
+            server_on(engine)?;
+            let config = engine.config();
+            let file = page_asked(&config, &overlay, &text("file"))?;
+            let page = overlays::page_of(&config, &overlay, &file);
+            let size = |key: &str, own: u32, usual: u32| {
+                req[key]
+                    .as_u64()
+                    .map(|n| n.clamp(16, 8192) as u32)
+                    .unwrap_or(if own == 0 { usual } else { own })
+            };
+            let timestamps_ms: Vec<u64> = req["timestampsMs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .collect();
+            let ask = crate::overlay_shot::FramesAsk {
+                url: overlays::url(&config, &overlay, &file),
+                width: size("width", page.width, 1280),
+                height: size("height", page.height, 720),
+                timestamps_ms,
+                background: text("background"),
+                path: text("path"),
+                script_lines: overlays::script_lines(),
+                inline: req["inline"] != false,
+            };
+            drop(config);
+            let rounds = req["test"].as_u64().unwrap_or(1).min(20);
+            let (engine2, group) = (engine.clone(), overlay.clone());
+            crate::overlay_shot::take_frames(ask, move || {
+                send_samples(&engine2, &group, rounds);
+            })
+            .await
         }
         "rename" => {
             known()?;
@@ -2567,6 +2912,9 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             let file = (!file.is_empty()).then_some(file.as_str());
             let mut result = Ok(false);
             engine.change(|config| result = remove_files(config, &overlay, file));
+            if !groups::has_overlay(&engine.config(), &overlay) {
+                super::overlay_history::forget(&overlay);
+            }
             result.map(|kept| json!({"groupKept": kept}))
         }
         "test" => {
@@ -2676,7 +3024,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             })
             .await
         }
-        other => Err(format!("no overlay op {other}: list, read, save, rename, delete, test, inspect, obs, connect, disconnect, examples, add_example, shot")),
+        other => Err(format!("no overlay op {other}: list, read, save, rename, delete, test, inspect, obs, connect, disconnect, examples, add_example, shot, palette, generate, duplicate, history, frames")),
     }
 }
 
@@ -3182,7 +3530,7 @@ mod tests {
             assert_eq!(rows[0]["cells"][3], "");
             assert_eq!(
                 rows[0]["can"],
-                json!({"connect": true, "disconnect": false, "obs_setup": true, "add_to_obs":false, "export": true})
+                json!({"connect": true, "disconnect": false, "obs_setup": true, "add_to_obs": false, "export": true, "duplicate": true})
             );
             let page = String::from_utf8(groups::read_file(&e.config(), "Clock", "index.html").unwrap()).unwrap();
             assert!(page.contains("streamerz.onSettings"));
@@ -3316,7 +3664,7 @@ mod tests {
             assert_eq!(rows[0]["cells"][3], json!({"text": "An empty group", "icon": "link"}));
             assert_eq!(
                 rows[0]["can"],
-                json!({"connect": false, "disconnect": true, "obs_setup":true, "add_to_obs":false, "export": true})
+                json!({"connect": false, "disconnect": true, "obs_setup": true, "add_to_obs": false, "export": true, "duplicate": true})
             );
             assert!(rows[0]["confirm"]["delete"]
                 .as_str()
@@ -3642,6 +3990,161 @@ mod tests {
                 assert!(row["detailNote"].as_str().is_some_and(|s| !s.is_empty()));
                 assert_eq!(row["cells"].as_array().unwrap().len(), 3);
             }
+        });
+    }
+
+    #[test]
+    fn duplicate_code_tab_undo_redo_and_overlay_mcp_ops_work() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            // 1. palette op: preset + fixContrast
+            let pal = request(
+                &e,
+                &json!({
+                    "op": "palette",
+                    "source": "preset",
+                    "preset": "neon",
+                    "solidBackground": true,
+                    "fixContrast": true
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(pal["source"], "preset");
+            assert_eq!(pal["preset"], "neon");
+            assert!(pal["contrast"].as_array().unwrap().iter().all(|c| c["state"] == "pass"));
+
+            // 2. generate op: suggestionsOnly + create in 9:16
+            let sugg = request(&e, &json!({"op": "generate", "suggestionsOnly": true}))
+                .await
+                .unwrap();
+            assert_eq!(sugg["suggestions"].as_array().unwrap().len(), 7);
+            let generated = request(
+                &e,
+                &json!({
+                    "op": "generate",
+                    "type": "alerts",
+                    "preset": "glass",
+                    "name": "Brand Alerts",
+                    "aspect": "9:16",
+                    "solidBackground": true
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(generated["created"], true);
+            assert_eq!(generated["overlay"], "Brand Alerts");
+            assert_eq!(generated["layout"]["width"], 960);
+            let row = generated["rowId"].as_str().unwrap().to_owned();
+
+            // Connect original to actions and add runtime store secret to verify duplicate leaves them behind.
+            e.change(|c| {
+                groups::connect(c, "Brand Alerts", "").unwrap();
+                let mut m = groups::meta(c, "Brand Alerts");
+                m.store = "runtime-store-id".into();
+                groups::set_meta(c, "Brand Alerts", m).unwrap();
+            });
+
+            // 3. Code tab read + draft + save + undo + redo + history MCP op
+            let code_page = super::super::view::read_request(
+                &e,
+                &json!({"domain": DOMAIN, "view": {"overlay": row, "overlayTab": "code", "fileId": "style.css"}}),
+            )
+            .unwrap();
+            assert_eq!(code_page["overlay"]["code"]["selectedFile"], "style.css");
+            let rev0 = code_page["overlay"]["code"]["rev"].as_str().unwrap().to_owned();
+            act_req(
+                &e,
+                &json!({
+                    "action": "code_draft",
+                    "itemId": row,
+                    "value": {"fileId": "style.css", "text": "body { color: #ffffff; }", "baseRev": rev0}
+                }),
+            )
+            .unwrap();
+            let saved = act_req(
+                &e,
+                &json!({"action": "save_code", "itemId": row, "value": {"baseRev": rev0}}),
+            )
+            .unwrap();
+            assert_eq!(saved["state"], "done");
+            assert!(saved["changeId"].is_string());
+
+            let hist = request(
+                &e,
+                &json!({"op": "history", "overlay": "Brand Alerts", "action": "list"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(hist["history"].as_array().unwrap().len(), 1);
+
+            let undone = request(
+                &e,
+                &json!({"op": "history", "overlay": "Brand Alerts", "action": "undo"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(undone["undone"], true);
+            assert_eq!(undone["applied"], true);
+            let css_after_undo =
+                String::from_utf8(groups::read_file(&e.config(), "Brand Alerts", "style.css").unwrap()).unwrap();
+            assert!(css_after_undo.contains(":root"));
+
+            let redone = request(
+                &e,
+                &json!({"op": "history", "overlay": "Brand Alerts", "action": "redo"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(redone["redone"], true);
+            let css_after_redo =
+                String::from_utf8(groups::read_file(&e.config(), "Brand Alerts", "style.css").unwrap()).unwrap();
+            assert_eq!(css_after_redo, "body { color: #ffffff; }");
+
+            // 4. Duplicate overlay (with draft excluded vs included) leaves actions, secrets and history behind.
+            let rev_now = super::super::overlay_history::overlay_rev(&e.config(), "Brand Alerts");
+            act_req(
+                &e,
+                &json!({
+                    "action": "code_draft",
+                    "itemId": row,
+                    "value": {"fileId": "style.css", "text": "body { color: #00ff00; }", "baseRev": rev_now}
+                }),
+            )
+            .unwrap();
+            let dup = request(
+                &e,
+                &json!({"op": "duplicate", "overlay": "Brand Alerts", "includeDraft": true}),
+            )
+            .await
+            .unwrap();
+            let copy_name = dup["overlay"].as_str().unwrap().to_owned();
+            assert_eq!(copy_name, "Brand Alerts copy");
+            assert!(
+                !groups::listed(&e.config(), &copy_name),
+                "duplicate must not connect to Actions"
+            );
+            assert_ne!(
+                groups::meta(&e.config(), &copy_name).store,
+                "runtime-store-id",
+                "duplicate must allocate a fresh store folder instead of copying the source store"
+            );
+            assert!(
+                super::super::overlay_history::list_checkpoints(&copy_name).is_empty(),
+                "duplicate must not copy undo history"
+            );
+            let copy_css = String::from_utf8(groups::read_file(&e.config(), &copy_name, "style.css").unwrap()).unwrap();
+            assert_eq!(copy_css, "body { color: #00ff00; }");
+
+            // 5. frames op fails cleanly when HTTP server is off (verifies validation & routing without browser).
+            e.change(|c| c.http.auto_start = false);
+            assert!(request(&e, &json!({"op": "frames", "overlay": "Brand Alerts"}))
+                .await
+                .is_err());
+
+            super::super::overlay_history::forget("Brand Alerts");
+            super::super::overlay_history::forget(&copy_name);
         });
     }
 }

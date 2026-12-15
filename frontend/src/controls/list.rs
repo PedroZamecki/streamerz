@@ -807,9 +807,10 @@ impl List {
             Action::Custom(index) => {
                 let spec = self.model["actions"][index].clone();
                 if let Some(key) = spec["view"].as_str() {
+                    let target_id = spec["viewId"].as_str().map(str::to_owned).unwrap_or_else(|| id.clone());
                     cx.emit(ViewChange::Open {
                         key: key.to_owned(),
-                        id: id.clone(),
+                        id: target_id,
                     });
                     return;
                 }
@@ -1106,6 +1107,16 @@ impl List {
                 }
                 self.form = None;
                 window.close_dialog(cx);
+                if let Some(message) = value["message"].as_str() {
+                    window.push_notification(message.to_owned(), cx);
+                }
+                if let Some(open_id) = value["open"].as_str().filter(|s| !s.is_empty()) {
+                    cx.emit(ViewChange::Open {
+                        key: "overlay".into(),
+                        id: open_id.to_owned(),
+                    });
+                    return false;
+                }
                 true
             }
             "act" => {

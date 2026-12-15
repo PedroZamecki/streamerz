@@ -17,6 +17,7 @@ pub mod log;
 pub mod markdown;
 pub mod notice;
 pub mod overlay;
+pub mod overlay_generator;
 pub mod page;
 pub mod picker;
 pub mod picture;

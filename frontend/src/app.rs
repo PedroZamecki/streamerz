@@ -7,6 +7,7 @@ use crate::{
         list::{List, ViewChange},
         log::{Filter, LogView},
         overlay::{OverlayEvent, OverlayPage},
+        overlay_generator::{OverlayGeneratorEvent, OverlayGeneratorPage},
         prompt::Prompt,
         sections::{Navigate, Sections},
     },
@@ -62,6 +63,9 @@ pub struct Frontend {
     /// An overlay opened from the Overlays list, drawn in place of the list.
     overlay: Option<Entity<OverlayPage>>,
     overlay_subscription: Option<Subscription>,
+    /// The three-step local overlay generator opened inside the Overlays page.
+    overlay_generator: Option<Entity<OverlayGeneratorPage>>,
+    overlay_generator_subscription: Option<Subscription>,
     error: Option<crate::error::StreamerzError>,
     active_errors: Vec<crate::error::ActiveError>,
     recovered_crash: Option<Value>,
@@ -150,6 +154,8 @@ impl Frontend {
             sections_subscription: None,
             overlay: None,
             overlay_subscription: None,
+            overlay_generator: None,
+            overlay_generator_subscription: None,
             error: None,
             active_errors,
             recovered_crash,
@@ -357,6 +363,12 @@ impl Frontend {
                 // Each overlay comes back on the tab the core remembers for it.
                 if let Some(view) = self.view.as_object_mut() {
                     view.remove("overlayTab");
+                    view.remove("fileId");
+                    if key == "overlay" {
+                        view.remove("overlay_generator");
+                    } else if key == "overlay_generator" {
+                        view.remove("overlay");
+                    }
                 }
                 self.view[key] = id.as_str().into();
             }
@@ -699,6 +711,8 @@ impl Frontend {
         self.query_subscription = None;
         self.overlay = None;
         self.overlay_subscription = None;
+        self.overlay_generator = None;
+        self.overlay_generator_subscription = None;
         self.log = None;
         self.log_subscription = None;
         self.chat = None;
@@ -736,15 +750,40 @@ impl Frontend {
             overlay.update(cx, |overlay, _| overlay.want_frame());
         }
     }
-    /// Back from an overlay's page to the Overlays list.
+    /// Back from an overlay's page or generator to the Overlays list.
     fn close_overlay(&mut self) {
         if let Some(view) = self.view.as_object_mut() {
             view.remove("overlay");
             view.remove("overlayTab");
+            view.remove("fileId");
+            view.remove("overlay_generator");
         }
     }
+    /// Opens the shared assistant drawer for the overlay generator's prepared draft context.
+    pub fn customize_overlay_with_ai(
+        &mut self,
+        _id: String,
+        _brief: Value,
+        _prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.assistant {
+            return;
+        }
+        if self.drawer.is_some() {
+            self.assistant_changed(cx);
+        } else {
+            self.open_assistant(window, cx);
+        }
+        cx.notify();
+    }
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // An overlay's page goes back to its list first (asking when there is a draft).
+        // The generator or an overlay's page steps back to its list first (asking when dirty).
+        if let Some(generator) = self.overlay_generator.clone() {
+            generator.update(cx, |generator, cx| generator.leave(window, cx));
+            return;
+        }
         if let Some(overlay) = self.overlay.clone() {
             overlay.update(cx, |overlay, cx| overlay.leave(window, cx));
             return;
@@ -880,6 +919,14 @@ impl Frontend {
             }
             return;
         }
+        if let Some(operation) = id.strip_prefix(&format!("overlay_generator:{}:", self.generation)) {
+            if let Some(generator) = self.overlay_generator.clone() {
+                if generator.update(cx, |generator, cx| generator.apply(operation, value, window, cx)) {
+                    self.request_read();
+                }
+            }
+            return;
+        }
         if let Some(operation) = id.strip_prefix(&format!("overlay:{}:", self.generation)) {
             if let Some(overlay) = self.overlay.clone() {
                 if overlay.update(cx, |overlay, cx| overlay.apply(operation, value, window, cx)) {
@@ -976,6 +1023,51 @@ impl Frontend {
                     }
                 }
             }
+            if value["overlayGenerator"].is_object() {
+                let model = value["overlayGenerator"].clone();
+                if let Some(draft_id) = model["draftId"].as_str().filter(|s| !s.is_empty()) {
+                    self.view["overlay_generator"] = draft_id.into();
+                }
+                match &self.overlay_generator {
+                    Some(generator) => generator.update(cx, |g, cx| g.update_model(model, window, cx)),
+                    None => {
+                        let route = format!("overlay_generator:{}", self.generation);
+                        let generator = cx.new(|cx| OverlayGeneratorPage::new(model, route, window, cx));
+                        generator.update(cx, |g, cx| g.focus(window, cx));
+                        self.overlay_generator_subscription = Some(cx.subscribe_in(
+                            &generator,
+                            window,
+                            |this, _, event: &OverlayGeneratorEvent, window, cx| {
+                                match event {
+                                    OverlayGeneratorEvent::Back => {
+                                        this.close_overlay();
+                                        this.request_read();
+                                    }
+                                    OverlayGeneratorEvent::OpenOverlay(row_id) => {
+                                        this.close_overlay();
+                                        this.view["overlay"] = row_id.as_str().into();
+                                        this.request_read();
+                                    }
+                                    OverlayGeneratorEvent::CustomizeWithAi { id, brief, prompt } => {
+                                        this.customize_overlay_with_ai(
+                                            id.clone(),
+                                            brief.clone(),
+                                            prompt.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        ));
+                        self.overlay_generator = Some(generator);
+                    }
+                }
+            } else {
+                self.overlay_generator = None;
+                self.overlay_generator_subscription = None;
+            }
             if value["overlay"].is_object() {
                 let model = value["overlay"].clone();
                 match &self.overlay {
@@ -988,7 +1080,22 @@ impl Frontend {
                             Some(cx.subscribe(&overlay, |this, _, event: &OverlayEvent, cx| {
                                 match event {
                                     OverlayEvent::Back => this.close_overlay(),
-                                    OverlayEvent::Tab(tab) => this.view["overlayTab"] = tab.as_str().into(),
+                                    OverlayEvent::Tab(tab) => {
+                                        this.view["overlayTab"] = tab.as_str().into();
+                                        if tab != "code" {
+                                            if let Some(view) = this.view.as_object_mut() {
+                                                view.remove("fileId");
+                                            }
+                                        }
+                                    }
+                                    OverlayEvent::CodeFile(file_id) => {
+                                        this.view["overlayTab"] = "code".into();
+                                        this.view["fileId"] = file_id.as_str().into();
+                                    }
+                                    OverlayEvent::Open(row_id) => {
+                                        this.close_overlay();
+                                        this.view["overlay"] = row_id.as_str().into();
+                                    }
                                 }
                                 this.request_read();
                                 cx.notify();
@@ -1236,6 +1343,9 @@ impl Render for Frontend {
         if let Some(overlay) = &self.overlay {
             overlay.update(cx, |overlay, cx| overlay.set_fit(content_width, cx));
         }
+        if let Some(generator) = &self.overlay_generator {
+            generator.update(cx, |generator, cx| generator.set_fit(content_width, cx));
+        }
         for (index, list) in visible.iter().enumerate() {
             let page_title = title.clone();
             let single = list_sections == 1 && self.sections.is_none();
@@ -1259,7 +1369,7 @@ impl Render for Frontend {
         if let Some(sections) = self.sections.clone().filter(|_| header_actions.is_none()) {
             header_actions = sections.update(cx, |sections, cx| sections.page_buttons(false, cx));
         }
-        if self.chat.is_none() && self.overlay.is_none() {
+        if self.chat.is_none() && self.overlay.is_none() && self.overlay_generator.is_none() {
             head = head.child(crate::controls::page::header(
                 page_icon.as_deref(),
                 title,
@@ -1462,7 +1572,9 @@ impl Render for Frontend {
         // The body takes the frame's right padding inside its own box, so a scrollbar draws within it.
         let body = || div().flex_1().min_h_0().pr(px(theme::PAGE_PAD_X));
         let mut body_view = None;
-        if let Some(overlay) = &self.overlay {
+        if let Some(generator) = &self.overlay_generator {
+            body_view = Some(body().child(generator.clone()).into_any_element());
+        } else if let Some(overlay) = &self.overlay {
             body_view = Some(body().child(overlay.clone()).into_any_element());
         } else if let Some(log) = &self.log {
             body_view = Some(body().child(log.clone()).into_any_element());

@@ -92,6 +92,7 @@ const READ: &[&str] = &[
     "overlays",
     "overlay_read",
     "overlay_inspect",
+    "overlay_palette",
     "list_plugins",
     "song_request_template",
     "pear_song_request_template",
@@ -120,6 +121,7 @@ const EDIT: &[&str] = &[
     "core_setting",
     "overlay_save",
     "overlay_rename",
+    "overlay_duplicate",
     "overlay_draft",
     "overlay_connect",
     "overlay_examples",
@@ -162,6 +164,7 @@ const EXTERNAL: &[&str] = &[
     "answer_prompt",
     "obs_stage_shot",
     "overlay_shot",
+    "overlay_frames",
     "ui",
     "request",
 ];
@@ -175,6 +178,8 @@ const MIXED: &[&str] = &[
     "obs_preflight",
     "kick_follows",
     "overlay_preview",
+    "overlay_generate",
+    "overlay_history",
 ];
 
 /// The tools the Tool explorer may run as a Test call: reads of local state that start nothing,
@@ -292,8 +297,13 @@ pub fn classify(name: &str, args: &Value) -> Class {
         "ui" => return Class::Refuse("the window's test tools are not available to the assistant"),
         "answer_prompt" => return Class::Refuse("only you can answer a question Streamerz asks"),
         "agent_setup" => return Class::Refuse("the assistant can't change another assistant's setup"),
-        "obs_stage_shot" | "overlay_shot" => {
+        "obs_stage_shot" | "overlay_shot" | "overlay_frames" => {
             return Class::Refuse("pictures of the screen are never given to the assistant")
+        }
+        "overlay_palette"
+            if args["source"] == "image" || args["path"].as_str().is_some_and(|path| !path.trim().is_empty()) =>
+        {
+            return Class::Refuse("local image files are not available to the assistant")
         }
         "core_setting"
             if args["key"]
@@ -314,6 +324,23 @@ pub fn classify(name: &str, args: &Value) -> Class {
         Effect::Destructive | Effect::External => Class::Always,
         Effect::Unknown => Class::Refuse("this tool is not classified"),
         Effect::Mixed => {
+            match name {
+                "overlay_generate" => {
+                    return if args["suggestionsOnly"] == true || args["dryRun"] == true {
+                        Class::Allow
+                    } else {
+                        Class::Review
+                    };
+                }
+                "overlay_history" => {
+                    return if matches!(args["action"].as_str(), None | Some("" | "list")) {
+                        Class::Allow
+                    } else {
+                        Class::Review
+                    };
+                }
+                _ => {}
+            }
             let reading = match name {
                 "chat" => op(args) == "read",
                 "sounds" | "voices" => matches!(op(args), "" | "list"),
@@ -474,10 +501,34 @@ mod tests {
             "agent_setup",
             "obs_stage_shot",
             "overlay_shot",
+            "overlay_frames",
             "nope",
         ] {
             assert!(matches!(classify(refused, &json!({})), Class::Refuse(_)), "{refused}");
         }
+        assert_eq!(classify("overlay_palette", &json!({"source": "preset"})), Class::Allow);
+        assert!(matches!(
+            classify("overlay_palette", &json!({"source": "image", "path": "/tmp/a.png"})),
+            Class::Refuse(_)
+        ));
+        assert_eq!(
+            classify("overlay_generate", &json!({"suggestionsOnly": true})),
+            Class::Allow
+        );
+        assert_eq!(classify("overlay_generate", &json!({"dryRun": true})), Class::Allow);
+        assert_eq!(classify("overlay_generate", &json!({"type": "alerts"})), Class::Review);
+        assert_eq!(
+            classify("overlay_duplicate", &json!({"overlay": "Alerts"})),
+            Class::Review
+        );
+        assert_eq!(
+            classify("overlay_history", &json!({"overlay": "Alerts", "action": "list"})),
+            Class::Allow
+        );
+        assert_eq!(
+            classify("overlay_history", &json!({"overlay": "Alerts", "action": "undo"})),
+            Class::Review
+        );
         assert!(matches!(
             classify("core_setting", &json!({"domain": "settings", "key": "ai_assistant"})),
             Class::Refuse(_)

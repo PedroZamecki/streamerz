@@ -4,55 +4,9 @@
 //! readable on what it is drawn on (WCAG contrast). High contrast makes quiet text and lines stronger.
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{px, rgb, App, Global, Hsla, Rgba};
+use streamerz_common::color::{mix, Rgb, Tones};
 
-/// A colour as red, green and blue from 0 to 1 (sRGB).
-type Rgb = [f32; 3];
-
-fn from_hex(n: u32) -> Rgb {
-    [
-        ((n >> 16) & 255) as f32 / 255.,
-        ((n >> 8) & 255) as f32 / 255.,
-        (n & 255) as f32 / 255.,
-    ]
-}
-
-fn parse(text: &serde_json::Value) -> Option<Rgb> {
-    let hex = text.as_str()?.strip_prefix('#')?;
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
-        .map(from_hex)
-}
-
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
-}
-
-fn luminance(c: Rgb) -> f32 {
-    let channel = |c: f32| {
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(c[0]) + 0.7152 * channel(c[1]) + 0.0722 * channel(c[2])
-}
-
-/// WCAG contrast ratio, from 1 to 21.
-fn contrast(a: Rgb, b: Rgb) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
-/// `colour`, moved toward white or black (away from `on`) just enough to reach `ratio` against `on`.
-fn readable(colour: Rgb, on: Rgb, ratio: f32) -> Rgb {
-    let target = if luminance(on) < 0.5 { [1.; 3] } else { [0.; 3] };
-    (0..=20)
-        .map(|step| mix(colour, target, step as f32 / 20.))
-        .find(|candidate| contrast(*candidate, on) >= ratio)
-        .unwrap_or(target)
-}
+pub use streamerz_common::color::Look;
 
 fn hsla(c: Rgb) -> Hsla {
     Rgba {
@@ -64,222 +18,16 @@ fn hsla(c: Rgb) -> Hsla {
     .into()
 }
 
-/// A desktop palette, as `host::appearance` sends it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Palette {
-    background: Rgb,
-    foreground: Rgb,
-    sidebar: Option<Rgb>,
-    table: Option<Rgb>,
-    raised: Option<Rgb>,
-    red: Option<Rgb>,
-    green: Option<Rgb>,
-    yellow: Option<Rgb>,
-    blue: Option<Rgb>,
-}
+/// The tones in use, kept by the app.
+struct Applied(Tones);
 
-/// How the window should look: the backend's `appearance`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Look {
-    pub dark: bool,
-    pub contrast: bool,
-    accent: Option<Rgb>,
-    palette: Option<Palette>,
-}
-
-impl Look {
-    /// Streamerz's own zinc colours.
-    pub fn zinc(dark: bool) -> Self {
-        Self {
-            dark,
-            contrast: false,
-            accent: None,
-            palette: None,
-        }
-    }
-
-    pub fn from_appearance(value: &serde_json::Value) -> Self {
-        let p = &value["palette"];
-        let palette = parse(&p["background"])
-            .zip(parse(&p["foreground"]))
-            .map(|(background, foreground)| Palette {
-                background,
-                foreground,
-                sidebar: parse(&p["sidebar"]),
-                table: parse(&p["table"]),
-                raised: parse(&p["raised"]),
-                red: parse(&p["red"]),
-                green: parse(&p["green"]),
-                yellow: parse(&p["yellow"]),
-                blue: parse(&p["blue"]),
-            });
-        Self {
-            dark: value["dark"].as_bool().unwrap_or(true),
-            contrast: value["contrast"].as_bool().unwrap_or(false),
-            accent: parse(&value["accent"]),
-            palette,
-        }
-    }
-}
-
-/// Every colour the window paints with, worked out once per look.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Tones {
-    look: Look,
-    background: Rgb,
-    foreground: Rgb,
-    border: Rgb,
-    muted: Rgb,
-    muted_foreground: Rgb,
-    sidebar: Rgb,
-    table: Rgb,
-    primary: Rgb,
-    primary_foreground: Rgb,
-    switch: Rgb,
-    button: Rgb,
-    input: Rgb,
-    strong: Rgb,
-    quiet: Rgb,
-    icon: Rgb,
-    nav_foreground: Rgb,
-    nav_selected: Rgb,
-    nav_divider: Rgb,
-    sidebar_border: Rgb,
-    row: Rgb,
-    row_hover: Rgb,
-    row_border: Rgb,
-    badge: Rgb,
-    link: Rgb,
-    /// Health: up, down, busy (and attention, locked), unset (and off), standby.
-    up: Rgb,
-    down: Rgb,
-    busy: Rgb,
-    unset: Rgb,
-    standby: Rgb,
-}
-
-impl Global for Tones {}
-
-impl Tones {
-    pub fn of(look: &Look) -> Self {
-        let mut tones = match &look.palette {
-            Some(palette) => Self::desktop(look, palette),
-            None => Self::zinc(look),
-        };
-        if let Some(accent) = look.accent {
-            tones.primary = accent;
-            tones.link = readable(accent, tones.background, 4.5);
-        }
-        if look.contrast {
-            tones.link = readable(tones.link, tones.background, 7.);
-        }
-        // Text on a primary button: white, unless the colour is too pale for it (WCAG 3:1 for UI text).
-        tones.primary_foreground = if contrast([1.; 3], tones.primary) >= 3. {
-            [1.; 3]
-        } else {
-            [0.; 3]
-        };
-        tones
-    }
-
-    /// The zinc palette (its values unchanged when nothing else is asked for).
-    fn zinc(look: &Look) -> Self {
-        let pick = |dark: u32, light: u32| from_hex(if look.dark { dark } else { light });
-        let mut tones = Self {
-            look: *look,
-            background: pick(0x18181b, 0xf4f4f5),
-            foreground: pick(0xf4f4f5, 0x09090b),
-            border: pick(0x3f3f46, 0xd4d4d8),
-            muted: pick(0x27272a, 0xe4e4e7),
-            muted_foreground: pick(0x919196, 0x71717a),
-            sidebar: pick(0x101013, 0xf9f9fa),
-            table: pick(0x09090b, 0xffffff),
-            primary: pick(0x3b82f6, 0x2563eb),
-            primary_foreground: [1.; 3],
-            switch: pick(0x4f4f51, 0xb9b9ba),
-            button: pick(0x2e2e30, 0xdcdcdd),
-            input: pick(0x4f4f51, 0xb5b5b5),
-            strong: pick(0xf4f4f5, 0x09090b),
-            quiet: pick(0x7e7e80, 0x848485),
-            icon: pick(0xbdbdbe, 0x434345),
-            nav_foreground: pick(0xb4b4b5, 0x4c4c4d),
-            nav_selected: pick(0x2b2b2e, 0xdcdcdd),
-            nav_divider: pick(0x2b2b2e, 0xdcdcdd),
-            sidebar_border: pick(0x2b2b2e, 0xd4d4d8),
-            row: pick(0x18181b, 0xf4f4f5),
-            row_hover: pick(0x222226, 0xebebee),
-            row_border: pick(0x27272a, 0xe4e4e7),
-            badge: pick(0x27272a, 0xe4e4e7),
-            link: pick(0x93c5fd, 0x1d4ed8),
-            up: pick(0x3cb371, 0x166534),
-            down: pick(0xe06050, 0xb91c1c),
-            busy: pick(0xe0a830, 0x92400e),
-            unset: pick(0x999999, 0x52525b),
-            standby: pick(0x64b5f6, 0x1d4ed8),
-        };
-        // Quiet text reads at WCAG AA (4.5:1) on the window: the original greys fell just short of it.
-        tones.quiet = readable(tones.quiet, tones.background, 4.5);
-        tones.muted_foreground = readable(tones.muted_foreground, tones.background, 4.5);
-        if look.contrast {
-            tones.quiet = readable(tones.quiet, tones.background, 7.);
-            tones.muted_foreground = readable(tones.muted_foreground, tones.background, 7.);
-            tones.border = mix(tones.border, tones.foreground, 0.35);
-            tones.row_border = mix(tones.row_border, tones.foreground, 0.35);
-            tones.sidebar_border = mix(tones.sidebar_border, tones.foreground, 0.35);
-        }
-        tones
-    }
-
-    /// A desktop palette: its own surfaces where it names them, mixes of its background and text
-    /// elsewhere, and text and icon colours checked against the background.
-    fn desktop(look: &Look, p: &Palette) -> Self {
-        let (bg, fg) = (p.background, p.foreground);
-        // Recessed surfaces go toward black on dark themes and toward white on light ones.
-        let deep = if look.dark { [0.; 3] } else { [1.; 3] };
-        let line = |t: f32| mix(bg, fg, if look.contrast { t * 2.2 } else { t });
-        let text = |t: f32, ratio: f32| readable(mix(fg, bg, t), bg, if look.contrast { 7. } else { ratio });
-        let state = |colour: Option<Rgb>, zinc: Rgb| readable(colour.unwrap_or(zinc), bg, 3.);
-        let zinc = Self::zinc(&Look { palette: None, ..*look });
-        Self {
-            look: *look,
-            background: bg,
-            foreground: fg,
-            border: line(0.18),
-            muted: p.raised.unwrap_or(mix(bg, fg, 0.08)),
-            muted_foreground: text(0.4, 4.5),
-            sidebar: p.sidebar.unwrap_or(mix(bg, deep, 0.3)),
-            table: p.table.unwrap_or(mix(bg, deep, 0.55)),
-            primary: zinc.primary,
-            primary_foreground: [1.; 3],
-            switch: mix(bg, fg, 0.28),
-            button: mix(bg, fg, 0.1),
-            input: mix(bg, fg, 0.28),
-            strong: fg,
-            quiet: text(0.45, 4.5),
-            icon: text(0.2, 4.5),
-            nav_foreground: text(0.25, 4.5),
-            nav_selected: mix(bg, fg, 0.1),
-            nav_divider: line(0.1),
-            sidebar_border: line(0.1),
-            row: bg,
-            row_hover: mix(bg, fg, 0.05),
-            row_border: line(0.09),
-            badge: mix(bg, fg, 0.09),
-            link: readable(p.blue.unwrap_or(zinc.link), bg, 4.5),
-            up: state(p.green, zinc.up),
-            down: state(p.red, zinc.down),
-            busy: state(p.yellow, zinc.busy),
-            unset: text(0.45, 3.),
-            standby: state(p.blue, zinc.standby),
-        }
-    }
-}
+impl Global for Applied {}
 
 /// The look in use: the zinc colours for this mode until a look is applied.
 fn tones(cx: &App) -> Tones {
     use gpui_kit::component::ActiveTheme;
-    cx.try_global::<Tones>()
-        .copied()
+    cx.try_global::<Applied>()
+        .map(|applied| applied.0)
         .unwrap_or_else(|| Tones::of(&Look::zinc(cx.theme().is_dark())))
 }
 
@@ -293,7 +41,7 @@ pub fn apply(dark: bool, cx: &mut App) {
 pub fn follow(appearance: &serde_json::Value, cx: &mut App) {
     cx.set_reduce_motion(appearance["animations"] == false);
     let look = Look::from_appearance(appearance);
-    if cx.try_global::<Tones>().map(|tones| tones.look) != Some(look) {
+    if cx.try_global::<Applied>().map(|applied| applied.0.look) != Some(look) {
         apply_look(&look, cx);
     }
 }
@@ -373,7 +121,7 @@ pub fn apply_look(look: &Look, cx: &mut App) {
             colors.info = hsla(t.standby);
         }
     });
-    cx.set_global(t);
+    cx.set_global(Applied(t));
     cx.refresh_windows();
 }
 
@@ -501,6 +249,7 @@ pub fn health(state: &str, cx: &App) -> Hsla {
 mod tests {
     use super::*;
     use serde_json::json;
+    use streamerz_common::color::{contrast, from_hex, luminance, readable};
 
     #[test]
     fn without_the_desktop_the_zinc_colours_stay_as_they_were_and_quiet_text_reads() {

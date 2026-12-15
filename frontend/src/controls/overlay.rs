@@ -9,6 +9,7 @@ use crate::theme::{self, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, SPACE_LG, SPAC
 use gpui_kit::base::ElementExt;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
+    input::{InputEvent, Textarea, TextareaState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
     switch::Switch,
@@ -27,6 +28,10 @@ pub enum OverlayEvent {
     Back,
     /// Another tab: the next read brings its body.
     Tab(String),
+    /// Another file selected inside the Code tab.
+    CodeFile(String),
+    /// Open another overlay row (for example after duplicating).
+    Open(String),
 }
 
 /// From this width of content on, the preview sits beside the tabs; under it, above them.
@@ -78,6 +83,12 @@ pub struct OverlayPage {
     saving: bool,
     /// Back once the save asked for by Leave, Save has worked; on an error the page stays.
     leaving: bool,
+    /// Inline code editor for the Code tab (HTML / CSS / JS).
+    code_input: Option<Entity<TextareaState>>,
+    code_file: String,
+    code_syncing: bool,
+    _code_edits: Option<Subscription>,
+    code_saving: bool,
 }
 
 /// What can be behind the preview: see-through (a checkerboard), dark, light, or the OBS scene.
@@ -241,6 +252,11 @@ impl OverlayPage {
             draft_invalid: false,
             saving: false,
             leaving: false,
+            code_input: None,
+            code_file: String::new(),
+            code_syncing: false,
+            _code_edits: None,
+            code_saving: false,
         };
         page.update_model(model, window, cx);
         page
@@ -347,6 +363,45 @@ impl OverlayPage {
         {
             self.connection.clear();
             self.clear_scene(window);
+        }
+        if model["tab"] == "code" && model["code"].is_object() {
+            let selected_file = model["code"]["selectedFile"].as_str().unwrap_or_default().to_owned();
+            let text = model["code"]["text"].as_str().unwrap_or_default().to_owned();
+            let file_changed = selected_file != self.code_file;
+            if self.code_input.is_none() || file_changed {
+                let area = cx.new(|cx| TextareaState::new(window, cx).default_value(text.clone()));
+                let route = self.route.clone();
+                let sub = cx.subscribe_in(&area, window, move |page, area, event: &InputEvent, _, cx| {
+                    if page.code_syncing || !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let file_id = page.code_file.clone();
+                    if file_id.is_empty() {
+                        return;
+                    }
+                    let next_text = area.read(cx).value().to_string();
+                    let base_rev = page.model["code"]["baseRev"].as_str().unwrap_or_default().to_owned();
+                    send(json!({
+                        "request": "StreamerzCoreAction",
+                        "domain": "overlays",
+                        "action": "code_draft",
+                        "itemId": page.id(),
+                        "value": {"fileId": file_id, "text": next_text, "baseRev": base_rev},
+                        "id": format!("{route}:code-draft"),
+                    }));
+                });
+                self.code_input = Some(area);
+                self._code_edits = Some(sub);
+                self.code_file = selected_file;
+            } else if let Some(area) = &self.code_input {
+                // Keep synced when a restore, revert or undo replaces the buffer from core.
+                if area.read(cx).value().as_str() != text && self.model["code"]["text"].as_str() != Some(text.as_str())
+                {
+                    self.code_syncing = true;
+                    area.update(cx, |area, cx| area.set_value(text, window, cx));
+                    self.code_syncing = false;
+                }
+            }
         }
         self.model = model;
         self.start_preview(false);
@@ -694,12 +749,43 @@ impl OverlayPage {
                 }
                 false
             }
+            "code-draft" => {
+                if let Some(count) = value["unsavedCount"].as_u64() {
+                    self.model["codeDraft"] = json!(count);
+                    self.model["code"]["unsavedCount"] = json!(count);
+                }
+                self.model["code"]["validationError"] = value["validationError"].clone();
+                cx.notify();
+                false
+            }
+            "code-save" => {
+                self.code_saving = false;
+                if value["state"] == "conflict" {
+                    let msg = value["error"]["detail"]
+                        .as_str()
+                        .unwrap_or_else(|| tr("overlays.code.conflict_detail"));
+                    window.push_notification(msg.to_owned(), cx);
+                    return true;
+                }
+                window.push_notification(tr("overlays.saved").to_owned(), cx);
+                self.start_preview(true);
+                true
+            }
+            "code-revert" | "code-undo" | "code-redo" | "code-restore" => {
+                self.code_file.clear();
+                self.code_input = None;
+                true
+            }
             "dialog-save" => {
                 if self.dialog.take().is_some() {
                     window.close_dialog(cx);
                 }
                 if let Some(message) = value["message"].as_str() {
                     window.push_notification(message.to_owned(), cx);
+                }
+                if let Some(open_id) = value["open"].as_str().filter(|s| !s.is_empty()) {
+                    cx.emit(OverlayEvent::Open(open_id.to_owned()));
+                    return false;
                 }
                 true
             }
@@ -1364,9 +1450,336 @@ impl OverlayPage {
             .into_any_element()
     }
 
+    /// Inline HTML / CSS / JS code editor and bounded Undo/Redo history panel for the Code tab.
+    fn code_editor_block(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let code = self.model.get("code").filter(|v| v.is_object())?;
+        let files = code["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let selected = code["selectedFile"].as_str().unwrap_or_default();
+        let protected = code["protected"] == true;
+        let conflict = code["conflict"] == true;
+        let unsaved = code["unsavedCount"].as_u64().unwrap_or(0);
+        let open_pages = code["openPages"].as_u64().unwrap_or(0);
+        let can_undo = code["canUndo"] == true;
+        let can_redo = code["canRedo"] == true;
+        let history_count = code["history"].as_array().map_or(0, Vec::len);
+
+        let mut file_bar = div().flex().flex_wrap().items_center().gap(px(SPACE_XS));
+        for (idx, file) in files.iter().enumerate() {
+            let name = file["name"].as_str().unwrap_or_default().to_owned();
+            let dirty = file["dirty"] == true;
+            let active = name == selected;
+            let pick_name = name.clone();
+            let label = if dirty { format!("{name} *") } else { name };
+            let mut b = Button::new(("code-file", idx))
+                .small()
+                .h(px(CONTROL_HEIGHT))
+                .icon(Icon::empty().path("icons/file-code.svg").size(px(13.)))
+                .label(label)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(OverlayEvent::CodeFile(pick_name.clone()));
+                }));
+            if active {
+                b = b.primary();
+            } else {
+                b = b.ghost();
+            }
+            file_bar = file_bar.child(b);
+        }
+
+        let history_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .child(
+                Button::new("code-undo")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .ghost()
+                    .disabled(protected || !can_undo)
+                    .icon(Icon::empty().path("icons/rotate-ccw.svg").size(px(13.)))
+                    .tooltip(tr("btn.undo"))
+                    .accessibility_label(tr("btn.undo"))
+                    .on_click(cx.listener(|page, _, _, _| {
+                        send(json!({
+                            "request": "StreamerzCoreAction",
+                            "domain": "overlays",
+                            "action": "undo_code",
+                            "itemId": page.id(),
+                            "value": {"apply": false},
+                            "id": format!("{}:code-undo", page.route),
+                        }));
+                    })),
+            )
+            .child(
+                Button::new("code-redo")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .ghost()
+                    .disabled(protected || !can_redo)
+                    .icon(Icon::empty().path("icons/rotate-cw.svg").size(px(13.)))
+                    .tooltip(tr("overlays.code.redo"))
+                    .accessibility_label(tr("overlays.code.redo"))
+                    .on_click(cx.listener(|page, _, _, _| {
+                        send(json!({
+                            "request": "StreamerzCoreAction",
+                            "domain": "overlays",
+                            "action": "redo_code",
+                            "itemId": page.id(),
+                            "value": {"apply": false},
+                            "id": format!("{}:code-redo", page.route),
+                        }));
+                    })),
+            )
+            .child(
+                Button::new("code-history")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .ghost()
+                    .icon(Icon::empty().path("icons/history.svg").size(px(13.)))
+                    .label(if history_count > 0 {
+                        format!("{} ({history_count})", tr("overlays.code.history"))
+                    } else {
+                        tr("overlays.code.history").to_owned()
+                    })
+                    .on_click(cx.listener(|page, _, window, cx| page.open_code_history(window, cx))),
+            );
+
+        let mut col = div().flex().flex_col().gap(px(SPACE_SM)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_SM))
+                .child(file_bar)
+                .child(history_bar),
+        );
+
+        if protected {
+            col = col.child(super::notice::info(tr("overlays.code.protected"), cx));
+        }
+        if conflict {
+            col = col.child(super::notice::info(tr("overlays.code.conflict_detail"), cx));
+        }
+        if let Some(err) = code.get("validationError").filter(|v| v.is_object()) {
+            let line = err["line"].as_u64().unwrap_or(1);
+            let col_num = err["column"].as_u64().unwrap_or(1);
+            let msg = err["message"].as_str().unwrap_or("Syntax error");
+            let formatted = format!("{selected}:{line}:{col_num}: {msg}");
+            col = col.child(super::notice::error(
+                &crate::error::StreamerzError::from_message(&formatted),
+                cx,
+            ));
+        }
+
+        if let Some(area) = &self.code_input {
+            let editor = Textarea::new(area)
+                .appearance(false)
+                .aria_label(selected.to_owned())
+                .h(px(280.))
+                .font_family(cx.theme().mono_font_family.clone())
+                .disabled(protected || self.code_saving);
+            col = col.child(
+                div()
+                    .w_full()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(cx.theme().input)
+                    .bg(cx.theme().background)
+                    .p(px(SPACE_XS))
+                    .child(editor),
+            );
+        }
+
+        let base_rev = code["baseRev"].as_str().unwrap_or_default().to_owned();
+        let footer = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(SPACE_SM))
+            .when(unsaved > 0, |row| {
+                row.child(
+                    div()
+                        .text_size(px(FONT_CAPTION))
+                        .text_color(theme::quiet(cx))
+                        .child(crate::i18n::trf(
+                            "overlays.draft.count",
+                            &[("count", &unsaved.to_string())],
+                        )),
+                )
+                .child(
+                    Button::new("code-revert")
+                        .small()
+                        .h(px(CONTROL_HEIGHT))
+                        .disabled(self.code_saving)
+                        .label(tr("overlays.draft.revert"))
+                        .on_click(cx.listener(|page, _, _, _| {
+                            send(json!({
+                                "request": "StreamerzCoreAction",
+                                "domain": "overlays",
+                                "action": "revert_code",
+                                "itemId": page.id(),
+                                "value": {},
+                                "id": format!("{}:code-revert", page.route),
+                            }));
+                        })),
+                )
+            })
+            .child(
+                Button::new("code-save")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .primary()
+                    .disabled(protected || unsaved == 0 || self.code_saving || code["validationError"].is_object())
+                    .label(tr("btn.save"))
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        let base_rev = base_rev.clone();
+                        let send_save = move |page: &mut OverlayPage, cx: &mut Context<OverlayPage>| {
+                            page.code_saving = true;
+                            send(json!({
+                                "request": "StreamerzCoreAction",
+                                "domain": "overlays",
+                                "action": "save_code",
+                                "itemId": page.id(),
+                                "value": {"baseRev": base_rev},
+                                "id": format!("{}:code-save", page.route),
+                            }));
+                            cx.notify();
+                        };
+                        if open_pages > 0 {
+                            let owner = cx.entity().downgrade();
+                            super::dialog::confirm(
+                                window,
+                                cx,
+                                tr("btn.save").into(),
+                                crate::i18n::trf(
+                                    "overlays.code.save_live_confirm",
+                                    &[("count", &open_pages.to_string())],
+                                ),
+                                false,
+                                move |_, cx| {
+                                    let _ = owner.update(cx, |page, cx| send_save(page, cx));
+                                },
+                            );
+                        } else {
+                            send_save(page, cx);
+                        }
+                    })),
+            );
+
+        Some(col.child(footer).into_any_element())
+    }
+
+    fn open_code_history(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let history = self.model["code"]["history"].as_array().cloned().unwrap_or_default();
+        let item_id = self.id().to_owned();
+        let route = self.route.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let mut list = div().flex().flex_col().gap(px(SPACE_SM));
+            if history.is_empty() {
+                list = list.child(super::page::guide(tr("overlays.code.history_empty"), cx));
+            } else {
+                for (idx, cp) in history.iter().enumerate() {
+                    let change_id = cp["id"].as_str().unwrap_or_default().to_owned();
+                    let actor = cp["actor"].as_str().unwrap_or("user").to_owned();
+                    let at = cp["atShown"]
+                        .as_str()
+                        .or_else(|| cp["at"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let summary = cp["summary"].as_str().unwrap_or_default().to_owned();
+                    let file_count = cp["fileCount"].as_u64().unwrap_or(0);
+                    let diff_text: String = cp["diffs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|d| d["diff"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let restore_id = change_id.clone();
+                    let restore_item = item_id.clone();
+                    let restore_route = route.clone();
+                    list = list.child(
+                        div()
+                            .p(px(SPACE_SM))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::row_border(cx))
+                            .bg(theme::row_surface(cx))
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_SM))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_BODY))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::strong(cx))
+                                            .child(summary),
+                                    )
+                                    .child(
+                                        Button::new(("code-restore-btn", idx))
+                                            .small()
+                                            .h(px(CONTROL_HEIGHT))
+                                            .icon(Icon::empty().path("icons/rotate-ccw.svg").size(px(13.)))
+                                            .label(tr("overlays.code.restore_draft"))
+                                            .on_click(move |_, window, cx| {
+                                                send(json!({
+                                                    "request": "StreamerzCoreAction",
+                                                    "domain": "overlays",
+                                                    "action": "restore_draft",
+                                                    "itemId": restore_item,
+                                                    "value": {"changeId": restore_id, "apply": false},
+                                                    "id": format!("{restore_route}:code-restore"),
+                                                }));
+                                                super::dialog::dismiss(window, cx);
+                                            }),
+                                    ),
+                            )
+                            .child(div().text_size(px(FONT_CAPTION)).text_color(theme::quiet(cx)).child(
+                                crate::i18n::trf(
+                                    "overlays.code.history_meta",
+                                    &[("actor", &actor), ("at", &at), ("count", &file_count.to_string())],
+                                ),
+                            ))
+                            .when(!diff_text.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .p(px(SPACE_XS))
+                                        .rounded(px(4.))
+                                        .bg(cx.theme().background)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(FONT_CAPTION))
+                                        .text_color(theme::quiet(cx))
+                                        .child(diff_text),
+                                )
+                            }),
+                    );
+                }
+            }
+            let footer = super::dialog::close_footer(cx);
+            super::dialog::shell(dialog, tr("overlays.code.history"), 560., window, cx)
+                .child(super::dialog::body(list))
+                .footer(footer)
+        });
+    }
+
     /// The tab's sections: a heading, a guide, the form, buttons and a list, each when it has one.
     fn tab_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut column = div().flex().flex_col().gap(px(SPACE_LG)).min_w_0();
+        if self.model["tab"] == "code" {
+            if let Some(editor) = self.code_editor_block(cx) {
+                column = column.child(editor);
+            }
+        }
         let mut form_drawn = false;
         let mut rows_seen = 0;
         for (index, section) in self.model["sections"].as_array().into_iter().flatten().enumerate() {
@@ -1417,7 +1830,9 @@ impl OverlayPage {
 
 impl OverlayPage {
     fn draft(&self) -> u64 {
-        self.model["draft"].as_u64().unwrap_or(0) + u64::from(self.description_dirty)
+        self.model["draft"].as_u64().unwrap_or(0)
+            + self.model["codeDraft"].as_u64().unwrap_or(0)
+            + u64::from(self.description_dirty)
     }
 
     /// Save everything pending, from any tab. On Settings its form is saved (it brings in the files

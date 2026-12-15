@@ -1,7 +1,9 @@
 //! Leaf helpers the program and its tests share: .NET-style formatting and the local time, `$math()$`,
-//! file writes, and zip archives.
+//! file writes, zip archives, the colours, and enough of pictures to read theirs.
 
+pub mod color;
 pub mod fileio;
 pub mod fmt;
 pub mod math;
+pub mod picture;
 pub mod zip;

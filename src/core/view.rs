@@ -64,6 +64,7 @@ pub fn supports(domain: &str) -> bool {
         || super::chat::supports(domain)
         || super::pages::supports(domain)
         || super::overlays::supports(domain)
+        || super::overlay_generator::supports(domain)
         || super::polls::supports(domain)
         || super::moderation::supports(domain)
         || super::stream::supports(domain)
@@ -166,11 +167,27 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     if super::setup::supports(domain) {
         return Ok(super::setup::read(engine, &request["view"]));
     }
+    if super::overlay_generator::supports(domain) {
+        return super::overlay_generator::read(engine, &request["view"]);
+    }
+    // The local overlay generator opened inside the Overlays page.
+    let generating = request["view"]["overlay_generator"]
+        .as_str()
+        .filter(|id| !id.is_empty());
+    if let (super::overlays::DOMAIN, Some(draft)) = (domain, generating) {
+        let mut view = request["view"].clone();
+        if view["draftId"].is_null() && draft != "new" {
+            view["draftId"] = draft.into();
+        }
+        let generator = super::overlay_generator::read(engine, &view)?;
+        return Ok(json!({"domain": super::overlays::DOMAIN, "overlayGenerator": generator}));
+    }
     // An overlay's own page: opened from the Overlays list, or asked by its group (`overlay:<group>`).
     let opened = request["view"]["overlay"].as_str().filter(|id| !id.is_empty());
     if let (super::overlays::DOMAIN, Some(id)) = (domain, opened) {
         let tab = request["view"]["overlayTab"].as_str().unwrap_or_default();
-        return super::overlays::page_with(engine, id, tab, request["peek"] == true);
+        let file_id = request["view"]["fileId"].as_str();
+        return super::overlays::page_with_file(engine, id, tab, file_id, request["peek"] == true);
     }
     if let Some(group) = domain.strip_prefix("overlay:") {
         let id = super::overlays::first_page(engine, group)?;
@@ -236,6 +253,9 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     }
     if super::moderation::supports(domain) {
         return super::moderation::read(engine);
+    }
+    if super::overlay_generator::supports(domain) {
+        return super::overlay_generator::read(engine, &Value::Null);
     }
     if super::overlays::supports(domain) {
         return super::overlays::read(engine, domain);

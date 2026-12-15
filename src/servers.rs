@@ -951,10 +951,12 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 crate::core::actions::act(e, req)
             } else if crate::core::templates::supports(get("domain")) {
                 crate::core::templates::act(e, req)
+            } else if crate::core::overlay_generator::supports(get("domain")) {
+                crate::core::overlay_generator::act(e, req)
             } else if crate::core::overlays::supports(get("domain")) && crate::core::overlays::is_press(get("action")) {
                 crate::core::overlays::press(e, req)
             } else if crate::core::overlays::supports(get("domain")) {
-                crate::core::overlays::act(e, get("action"), get("itemId"))
+                crate::core::overlays::act_req(e, req)
             } else if crate::core::rewards::supports(get("domain")) {
                 crate::core::rewards::act(e, get("action"), get("itemId"))
             } else if crate::core::sounds::supports(get("domain")) {

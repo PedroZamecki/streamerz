@@ -6885,6 +6885,7 @@ dependencies = [
  "log",
  "raw-window-handle",
  "serde_json",
+ "streamerz-common",
  "windows-sys 0.61.2",
 ]
 
