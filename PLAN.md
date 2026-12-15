@@ -1,5 +1,43 @@
 # Streamerz plan
 
+## Version 1.16.0
+
+Three repositories move together: `release/1.16.0` here, `feat/release-1.16` in `streamerz-web`, and `main` in the standalone `streamerz-extension` repository.
+
+### Faster local builds and test harnesses
+
+- [x] Move leaf modules into workspace crates (`crates/streamerz-common`, `crates/streamerz-schema`), enable incremental `ci-test` builds and Linux split debug info, run scenario files in parallel processes, and add `dev/build-env.sh` plus `dev/check.py --fast --timing`.
+- [x] Add `dev/fake_obs.py` (obs-websocket v5 + 8 plugin profiles + privacy sentinel), `dev/verify-contracts.py` (cross-repo extension protocol v2, VPS relay and format-1 Studio contracts), and `dev/test-suite.py` (parallel suite runner and profiler).
+
+### OBS Stream Studio, HUD cutouts and Plugin Doctor
+
+- [x] Real-time Stream Studio on the Stream page: dual 16:9 main and 9:16 Aitum Vertical canvases, Scenes & Layers controls, Audio Mixer, Multi-RTMP / Aitum Multistream / Aitum Stream Suite destinations, Stream Manager, and strictly local preview rendering that never exposes OBS captures to MCP or external assistants.
+- [x] Guided vertical HUD cutout and source-clone/masking wizard: prefers Exeldro `source-clone` plus `advanced_masks_filter`, falls back cleanly to a helper scene with `crop_filter` and `mask_filter_v2` plus generated RGBA PNG masks, and leaves master source filters untouched.
+- [x] OBS Plugin Doctor (8 plugin checks with status, install guidance and fallback explanation) plus `stream_studio` and `stream_action` MCP tools.
+
+### Global Assistant drawer, Command Palette and expanded MCP
+
+- [x] Opt-in Global Ask AI drawer (off by default with zero background tasks, sockets or allocated state), local CLI/ACP agent adapters, redacted context inspector, human confirmation prompts for state changes, and 3-tab `AI & MCP` page (`Assistant`, `Agents`, `MCP Server`).
+- [x] `Ctrl+K` Command Palette covering pages, actions, connections, overlays and quick tools across the desktop window.
+- [x] Expanded MCP server (124 tools): `catalog`, `ai_context`, `stream_studio`, `stream_action`, `overlay_palette`, `overlay_generate`, `overlay_duplicate`, `overlay_history`, `overlay_frames`, plus WebSocket password authentication and `kick_follows` / donation actions.
+
+### Overlay generator, live code editor and web Studio parity
+
+- [x] Brand color extractor, WCAG 2.2 contrast checker, 6 palette presets and 7 templates (16:9 and 9:16) in both desktop Overlays and `streamerz-web` Studio, plus desktop 3-step generator, Duplicate overlay, inline Code tab with compare-and-swap save and bounded undo/redo history (shared 4 MiB cap across undo and redo).
+
+### Integrations, Kick self-hosted relay, platform fixes and standalone extension
+
+- [x] Streamlabs and StreamElements upgrades: verified channel identity, session recent activity, local test-alert pipeline confirmation, StreamElements loyalty lookup and Store Redemption trigger (1206).
+- [x] Self-hosted Kick webhook relay (`streamerz-web/vps-relay/`) and desktop Custom VPS relay client with 64 KiB cap, sealed secret storage, local RSA-SHA256 signature verification, event-group selection and `test_relay` verification.
+- [x] Platform limit fixes across Twitch, Kick, YouTube and TikTok (message byte/character splits, rate/retry guards and validation).
+- [x] Standalone `streamerz-extension` repository (TikTok Bridge 1.6.0, Moderation Bridge 1.2.0, 340 px light/dark status popup in EN and pt-BR), Protocol v2 sync (`dev/sync-extension.py`) and dynamic Firefox `.xpi` release resolver.
+
+### Performance and verification
+
+- [x] Release optimization pass: `Rc<Value>` frame rendering in Stream Studio, dropping idle Studio caches and shrinking buffers on hide-to-tray/disconnect, shared 4 MiB undo+redo cap, and zero background threads or polling when idle.
+- [x] Run full local verification, EN and pt-BR UI smokes, 124-tool MCP smoke, Windows `cargo xwin check`, and release hidden RSS/CPU measurements (under 25 MB RSS and 0.00% idle CPU).
+- [ ] Verify against live OBS Studio plugins, live platform accounts (Twitch, Kick, YouTube, TikTok, Streamlabs, StreamElements), native Windows execution, release signing, and GitHub Actions CI.
+
 ## Version 1.15.0
 
 Both repositories move together: `release/1.15.0` here, `feat/web-redesign-1.15` in streamerz-web (on top of

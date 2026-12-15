@@ -1238,3 +1238,42 @@ edit loops repeat within a few seconds. An edit is a comment added to `src/core/
 - Not tested here: CI itself (it runs when the version's pull request is pushed), native Windows
   tests (the leaf crates' Windows-only tests now run there with `--lib`), and mold or sccache through
   `dev/build-env.sh`, as neither is installed on this machine.
+
+### Version 1.16.0 local verification (2026-12-15)
+
+- Formatting, lint and unit tests (on commit `96662e60`):
+  - `cargo fmt --all --check`: passed.
+  - `cargo clippy --profile ci-test --workspace --all-targets --locked -- -D warnings`: passed.
+  - `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`: 1,660 core tests passed (17 ignored), 45 `streamerz-common` passed, 10 `streamerz-schema` passed (0 failed).
+  - `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked`: 202 passed, 0 failed.
+  - `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin`: passed in 38.0 s.
+- Scripts, contracts, locales and secrets:
+  - `python3 -P dev/locale.py check`: passed (4,561 keys).
+  - `python3 -P dev/verify-contracts.py --strict`: 3/3 passed (`extension-protocol`, `kick-vps-relay`, `studio-format1`).
+  - `python3 -P dev/sync-extension.py --strict-missing`: passed against `streamerz-extension`.
+  - `python3 -P dev/test-suite.py --suite js,python,contracts,obs`: 172/172 passed in 1.81 s (75 JS, 87 Python, 3 contracts, 7 OBS).
+  - `node dev/test-subathon-overlay.cjs`: passed.
+  - `python3 -P dev/package-extensions.py`: built Chrome (50.1 KB), Edge (50.1 KB) and Firefox (49.2 KB) packages.
+  - `python3 -P dev/scan_secrets.py`: no secrets in staged changes; history scan of `release/1.16.0` had 0 findings (40 local findings existed only on unpushed temporary `t3/*` worktree branches).
+  - Conventional commit check: 14/14 commits on `origin/main..HEAD` and 8/8 on `streamerz-web` `main..HEAD` matched single-line `<= 72` char rules.
+- Hidden-display UI and MCP smokes (`cargo build --profile fast --features dev-ui --locked`, Xvfb 1920x1080):
+  - `dev/ui-smoke.py target/fast/Streamerz` (English, including `Ctrl+K` Command Palette, Ask AI and 3-tab MCP page): passed; post-hide RSS 9,236 KiB, idle CPU 0.00%.
+  - `dev/ui-smoke.py target/fast/Streamerz --locale pt_BR`: passed with zero horizontal overflow.
+  - `dev/mcp_smoke.py target/fast/Streamerz`: passed all 124 MCP tools.
+  - `dev/mcp_smoke.py target/fast/Streamerz --setup-only`: passed.
+- Release build, conformance scenarios and hidden budget (`STREAMERZ_VERSION=1.16.0 cargo build --release --locked`):
+  - Release binary size: `40,456,704` bytes (38.58 MiB) vs `38,221,368` bytes on v1.15.0 (+5.85%).
+  - `LC_ALL=C target/release/Streamerz --scenario tests/scenarios`: 193 of 193 scenarios passed. Running without `LC_ALL=C` on a `LC_NUMERIC=pt_BR.UTF-8` host formats `0.3` as `0,3` in the `Play Sound` log assertion, matching OS locale formatting behavior.
+  - Hidden release measurements (`--hidden`, `setup_completed: true`, isolated config, 24 s warmup, 30 s sample at 5 s intervals, 2 runs each):
+
+| Scenario | RSS (KiB) | PSS (MiB) | USS (MiB) | Threads | Idle CPU (30 s) |
+| --- | --- | --- | --- | --- | --- |
+| Clean hidden (`--hidden`, no integrations) | 6,932 to 7,024 (6.77 to 6.86 MiB) | 2.36 to 2.42 | 2.10 to 2.16 | 2 | 0 ticks (0.00%) |
+| Hidden + live `dev/fake_obs.py --plugins all` connected | 13,780 to 13,836 (13.46 to 13.51 MiB) | 8.71 to 8.75 | 8.07 to 8.10 | 2 | 0 ticks (0.00%) |
+
+- Companion repositories:
+  - `streamerz-web` (`feat/release-1.16`, `2f94b64`): unit/copy/icon/VPS-relay tests, Astro build (425 pages), Playwright 375 px + 1280 px (`21/21` site + `7/7` studio), `legacy-scan` (0 findings), Wrangler dry-run, real Postgres 17 pgTAP (66/66), `supabase:check`, integration and Mailpit E2E (`3/3`) passed.
+  - `streamerz-extension` (`main`, `d4ce346`): `npm run check` passed (lint clean, 4 store ZIPs built, 103/103 tests passed, Chromium and Firefox smoke tested).
+- Unavailable or not tested locally:
+  - `actionlint` and `cargo-audit` were not installed on PATH.
+  - Live OBS Studio with real third-party plugins, live Twitch/Kick/YouTube/TikTok/Streamlabs/StreamElements accounts, real Kick webhook deliveries, native Windows execution, Linux distro packaging for 1.16.0, release signing, and GitHub Actions CI or extension store publication.

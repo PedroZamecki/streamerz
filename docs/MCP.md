@@ -237,3 +237,27 @@ options through `entity_form` and `edit_entity`. YouTube category and privacy al
 `stream_info`. Use the field indexes and choices returned by the form. Twitch content labels are
 booleans; omitted fields keep their current values. The dev `ui` command `form KIND` opens a real core
 form on the current sections page, allowing offline layout checks without connecting an account.
+
+## Stream Studio, Overlay Studio and Assistant context (1.16.0)
+
+- `catalog`: searches pages, actions, commands, connections, overlays and quick tools (the same index
+  as the `Ctrl+K` Command Palette).
+- `ai_context`: returns the redacted page/app summary prepared for the opt-in Assistant drawer. Secrets,
+  credentials, file paths and OBS captures are excluded by design.
+- `stream_studio`: reads the connected OBS Studio state for Stream Studio (horizontal and Aitum Vertical
+  canvases, scenes, layers, audio mixer, multistream destinations, Plugin Doctor checks and cutout wizard
+  state) without capturing OBS frames.
+- `stream_action`: executes validated Stream Studio mutations (scene switch, layer visibility/lock/order,
+  audio mute/volume, output start/stop, cutout wizard steps) using idempotent `requestId` tokens.
+- `overlay_palette`: extracts dominant brand colors from an image or returns WCAG 2.2 contrast ratios and
+  built-in palette presets.
+- `overlay_generate`: creates a new overlay from one of the 7 built-in templates (16:9 or 9:16) with
+  chosen palette colors and settings.
+- `overlay_duplicate`: clones an existing overlay (including unsaved inline code drafts) under a new name.
+- `overlay_history`: lists, previews or restores bounded per-overlay checkpoints (up to 10 checkpoints per
+  overlay within a shared 4 MiB undo+redo memory cap).
+- `overlay_frames`: renders a timed contact sheet of overlay frames in headless Chromium to check animations,
+  text overflow and runtime errors.
+- `kick_follows` adds `test_relay` and `forget_relay_secret` for the Custom VPS relay, and `core_action`
+  on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
+  `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.

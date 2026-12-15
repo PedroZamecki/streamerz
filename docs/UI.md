@@ -523,6 +523,23 @@ extension's actual version independently of the bundled version. Explicit re-pai
 from an unpacked copy. Browser-scoped setup actions may sit beside the browser they affect; dialog-wide
 Cancel, Close and commit actions stay in the footer. No setup or diagnostic read changes browser profiles.
 
+## Stream Studio, Assistant drawer, Command Palette and Overlay Generator (1.16.0)
+
+- **Command Palette (`Ctrl+K`)**: global modal over the root window bound through a lazy root `FocusHandle`.
+  Searches pages, actions, connections, overlays and quick tools from `core::command_palette` and restores
+  root focus on close.
+- **Global Ask AI drawer and `AI & MCP` page**: Ask AI is opt-in and off by default (zero background tasks or
+  allocated state when disabled). The `AI & MCP` page splits into three header tabs (`Assistant`, `Agents`,
+  `MCP Server`) rendered once in the page header (`tabs_in_head`) so child inline settings lists never repeat
+  tab bars.
+- **OBS Stream Studio**: lives on the Stream page alongside Stream Manager. Layout breakpoints (`narrow`,
+  `wide`, `dual`) measure the studio content width (`self.fit`) rather than the outer window viewport so
+  controls never squeeze beside an open Assistant drawer. Telemetry counters sit on one inline row, and
+  checkerboard preview tiles clip strictly inside their canvas bounds.
+- **Overlay Generator and inline Code tab**: Overlays adds a 3-step generator (template, brand palette with
+  WCAG 2.2 contrast readout, name/aspect ratio), Duplicate overlay, and a Code tab with compare-and-swap save
+  and bounded undo/redo history.
+
 ## Check before finishing
 
 - Reuse the shared helpers before adding a new control or pattern. If a reusable helper is missing, extend
