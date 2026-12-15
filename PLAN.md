@@ -11,13 +11,13 @@ Three repositories move together: `release/1.16.0` here, `feat/release-1.16` in 
 
 ### OBS Stream Studio, HUD cutouts and Plugin Doctor
 
-- [x] Real-time Stream Studio on the Stream page: dual 16:9 main and 9:16 Aitum Vertical canvases, Scenes & Layers controls, Audio Mixer, Multi-RTMP / Aitum Multistream / Aitum Stream Suite destinations, Stream Manager, and strictly local preview rendering that never exposes OBS captures to MCP or external assistants.
+- [x] OBS-style Stream Studio on the Stream page: single compact top bar (`OBS Studio` and `Live Manager` modes), direct-manipulation 16:9 main and 9:16 Aitum Vertical canvas with per-source privacy censoring and zero screenshot polling, Scenes & Layers dock, live stereo VU Audio Mixer subscribed only while Stream Studio is visible, Multi-RTMP / Aitum Multistream / Aitum Stream Suite destinations, and strictly local layout rendering that never exposes OBS captures to MCP or external assistants.
 - [x] Guided vertical HUD cutout and source-clone/masking wizard: prefers Exeldro `source-clone` plus `advanced_masks_filter`, falls back cleanly to a helper scene with `crop_filter` and `mask_filter_v2` plus generated RGBA PNG masks, and leaves master source filters untouched.
-- [x] OBS Plugin Doctor (8 plugin checks with status, install guidance and fallback explanation) plus `stream_studio` and `stream_action` MCP tools.
+- [x] OBS Plugin Doctor (3-column table of 8 plugin checks with status, install guidance and fallback explanation) plus `stream_studio` and `stream_action` MCP tools.
 
-### Global Assistant drawer, Command Palette and expanded MCP
+### Floating Assistant bubble, Command Palette and expanded MCP
 
-- [x] Opt-in Global Ask AI drawer (off by default with zero background tasks, sockets or allocated state), local CLI/ACP agent adapters, redacted context inspector, human confirmation prompts for state changes, and 3-tab `AI & MCP` page (`Assistant`, `Agents`, `MCP Server`).
+- [x] Opt-in floating draggable Ask AI button and hovering bubble chat popover (off by default with zero background tasks, sockets or allocated state), local CLI/ACP agent adapters, redacted context inspector, human confirmation prompts for state changes, and 3-tab `AI & MCP` page (`Assistant` with embedded workspace, `Agents` with search and default selector, `MCP Server` with live listener status, distinct category filters and tool schema detail pane).
 - [x] `Ctrl+K` Command Palette covering pages, actions, connections, overlays and quick tools across the desktop window.
 - [x] Expanded MCP server (124 tools): `catalog`, `ai_context`, `stream_studio`, `stream_action`, `overlay_palette`, `overlay_generate`, `overlay_duplicate`, `overlay_history`, `overlay_frames`, plus WebSocket password authentication and `kick_follows` / donation actions.
 

@@ -1241,35 +1241,36 @@ edit loops repeat within a few seconds. An edit is a comment added to `src/core/
 
 ### Version 1.16.0 local verification (2026-12-15)
 
-- Formatting, lint and unit tests (on commit `96662e60`):
+- Formatting, lint and unit tests (verified through commit `b213e9db`):
   - `cargo fmt --all --check`: passed.
   - `cargo clippy --profile ci-test --workspace --all-targets --locked -- -D warnings`: passed.
-  - `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`: 1,660 core tests passed (17 ignored), 45 `streamerz-common` passed, 10 `streamerz-schema` passed (0 failed).
-  - `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked`: 202 passed, 0 failed.
-  - `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin`: passed in 38.0 s.
+  - `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`: 1,662 core tests passed (17 ignored), 45 `streamerz-common` passed, 10 `streamerz-schema` passed (0 failed).
+  - `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked`: 209 passed, 0 failed.
+  - `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin`: passed.
 - Scripts, contracts, locales and secrets:
-  - `python3 -P dev/locale.py check`: passed (4,561 keys).
+  - `python3 -P dev/locale.py check`: passed (4,584 keys).
   - `python3 -P dev/verify-contracts.py --strict`: 3/3 passed (`extension-protocol`, `kick-vps-relay`, `studio-format1`).
   - `python3 -P dev/sync-extension.py --strict-missing`: passed against `streamerz-extension`.
-  - `python3 -P dev/test-suite.py --suite js,python,contracts,obs`: 172/172 passed in 1.81 s (75 JS, 87 Python, 3 contracts, 7 OBS).
+  - `python3 -P dev/test-suite.py --suite js,python,contracts,obs`: 172/172 passed in 3.29 s (75 JS, 87 Python, 3 contracts, 7 OBS).
   - `node dev/test-subathon-overlay.cjs`: passed.
   - `python3 -P dev/package-extensions.py`: built Chrome (50.1 KB), Edge (50.1 KB) and Firefox (49.2 KB) packages.
-  - `python3 -P dev/scan_secrets.py`: no secrets in staged changes; history scan of `release/1.16.0` had 0 findings (40 local findings existed only on unpushed temporary `t3/*` worktree branches).
-  - Conventional commit check: 14/14 commits on `origin/main..HEAD` and 8/8 on `streamerz-web` `main..HEAD` matched single-line `<= 72` char rules.
+  - `python3 -P dev/scan_secrets.py`: no secrets in staged changes; history scan of `release/1.16.0` had 0 findings (local findings existed only on unpushed temporary `t3/*` worktree branches).
+  - Conventional commit check: all commits on `origin/main..HEAD` and `streamerz-web` `main..HEAD` matched single-line `<= 72` char rules.
 - Hidden-display UI and MCP smokes (`cargo build --profile fast --features dev-ui --locked`, Xvfb 1920x1080):
-  - `dev/ui-smoke.py target/fast/Streamerz` (English, including `Ctrl+K` Command Palette, Ask AI and 3-tab MCP page): passed; post-hide RSS 9,236 KiB, idle CPU 0.00%.
+  - `dev/ui-smoke.py target/fast/Streamerz` (English, including `Ctrl+K` Command Palette, floating Ask AI bubble and 3-tab MCP page): passed; post-hide RSS 9,260 KiB, idle CPU 0.00%.
   - `dev/ui-smoke.py target/fast/Streamerz --locale pt_BR`: passed with zero horizontal overflow.
   - `dev/mcp_smoke.py target/fast/Streamerz`: passed all 124 MCP tools.
   - `dev/mcp_smoke.py target/fast/Streamerz --setup-only`: passed.
+  - Hidden-display screenshot pass across 19 v1.16.0 states (OBS Studio 1280 px and 620 px, Live Manager, Plugin Doctor, Cutout Wizard Steps 1 to 3, AI & MCP all 3 tabs, floating Ask AI bubble chat, Command Palette, Overlay Generator Steps 1 to 2, Overlay Code tab, Donations and Kick VPS relay): 19/19 passed with `overflow=[]`.
 - Release build, conformance scenarios and hidden budget (`STREAMERZ_VERSION=1.16.0 cargo build --release --locked`):
-  - Release binary size: `40,456,704` bytes (38.58 MiB) vs `38,221,368` bytes on v1.15.0 (+5.85%).
+  - Release binary size: `40,408,320` bytes (38.54 MiB) vs `38,221,368` bytes on v1.15.0 (+5.72%).
   - `LC_ALL=C target/release/Streamerz --scenario tests/scenarios`: 193 of 193 scenarios passed. Running without `LC_ALL=C` on a `LC_NUMERIC=pt_BR.UTF-8` host formats `0.3` as `0,3` in the `Play Sound` log assertion, matching OS locale formatting behavior.
   - Hidden release measurements (`--hidden`, `setup_completed: true`, isolated config, 24 s warmup, 30 s sample at 5 s intervals, 2 runs each):
 
 | Scenario | RSS (KiB) | PSS (MiB) | USS (MiB) | Threads | Idle CPU (30 s) |
 | --- | --- | --- | --- | --- | --- |
-| Clean hidden (`--hidden`, no integrations) | 6,932 to 7,024 (6.77 to 6.86 MiB) | 2.36 to 2.42 | 2.10 to 2.16 | 2 | 0 ticks (0.00%) |
-| Hidden + live `dev/fake_obs.py --plugins all` connected | 13,780 to 13,836 (13.46 to 13.51 MiB) | 8.71 to 8.75 | 8.07 to 8.10 | 2 | 0 ticks (0.00%) |
+| Clean hidden (`--hidden`, no integrations) | 6,848 to 6,992 (6.69 to 6.83 MiB) | 2.20 to 2.25 | 2.06 to 2.07 | 2 | 0 ticks (0.00%) |
+| Hidden + live `dev/fake_obs.py --plugins all` connected | 17,204 to 17,388 (16.80 to 16.98 MiB) | 12.09 to 12.21 | 11.81 to 11.92 | 2 | 0 ticks (0.00%) |
 
 - Companion repositories:
   - `streamerz-web` (`feat/release-1.16`, `2f94b64`): unit/copy/icon/VPS-relay tests, Astro build (425 pages), Playwright 375 px + 1280 px (`21/21` site + `7/7` studio), `legacy-scan` (0 findings), Wrangler dry-run, real Postgres 17 pgTAP (66/66), `supabase:check`, integration and Mailpit E2E (`3/3`) passed.

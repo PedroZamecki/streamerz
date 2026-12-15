@@ -523,22 +523,26 @@ extension's actual version independently of the bundled version. Explicit re-pai
 from an unpacked copy. Browser-scoped setup actions may sit beside the browser they affect; dialog-wide
 Cancel, Close and commit actions stay in the footer. No setup or diagnostic read changes browser profiles.
 
-## Stream Studio, Assistant drawer, Command Palette and Overlay Generator (1.16.0)
+## Stream Studio, floating Assistant bubble, Command Palette and Overlay Generator (1.16.0)
 
 - **Command Palette (`Ctrl+K`)**: global modal over the root window bound through a lazy root `FocusHandle`.
   Searches pages, actions, connections, overlays and quick tools from `core::command_palette` and restores
   root focus on close.
-- **Global Ask AI drawer and `AI & MCP` page**: Ask AI is opt-in and off by default (zero background tasks or
-  allocated state when disabled). The `AI & MCP` page splits into three header tabs (`Assistant`, `Agents`,
-  `MCP Server`) rendered once in the page header (`tabs_in_head`) so child inline settings lists never repeat
-  tab bars.
-- **OBS Stream Studio**: lives on the Stream page alongside Stream Manager. Layout breakpoints (`narrow`,
-  `wide`, `dual`) measure the studio content width (`self.fit`) rather than the outer window viewport so
-  controls never squeeze beside an open Assistant drawer. Telemetry counters sit on one inline row, and
-  checkerboard preview tiles clip strictly inside their canvas bounds.
-- **Overlay Generator and inline Code tab**: Overlays adds a 3-step generator (template, brand palette with
-  WCAG 2.2 contrast readout, name/aspect ratio), Duplicate overlay, and a Code tab with compare-and-swap save
-  and bounded undo/redo history.
+- **Floating Ask AI launcher and `AI & MCP` page**: Ask AI is opt-in and off by default (zero background tasks
+  or allocated state when disabled). When enabled, a cached floating draggable button (`controls/ai_drawer.rs`,
+  5 px click-vs-drag threshold, viewport-clamped anchor) opens a hovering bubble chat popover anchored clear of
+  the button and bottom status bar without squeezing the page behind it. The `AI & MCP` page splits into three
+  header tabs (`Assistant`, `Agents`, `MCP Server`) rendered once in the page header (`tabs_in_head`); the
+  `Assistant` tab embeds the full workspace and hides the floating button so it never overlaps the composer.
+- **OBS Stream Studio**: lives on the Stream page with a single compact 40 px top bar switching between
+  `OBS Studio` and `Live Manager`. The canvas renders direct-manipulation layers (drag, 8-handle resize,
+  Alt-drag crop, magnetic snapping, zoom/fit, right-click Transform) with default privacy censoring for capture
+  and camera sources and zero screenshot polling. The Audio Mixer subscribes to live stereo `InputVolumeMeters`
+  only while Stream Studio is visible, updating isolated per-fader VU entities at 20 Hz without redrawing the
+  canvas. Layout breakpoints measure `self.fit` cleanly down to 620 px with zero horizontal overflow.
+- **Overlay Generator and inline Code tab**: Overlays adds a 3-step generator (brand palette with 5-color
+  preset thumbnails and WCAG 2.2 contrast readout, template picker, name/aspect ratio), Duplicate overlay, and
+  a Code tab with compare-and-swap save and bounded undo/redo history (shared 4 MiB cap).
 
 ## Check before finishing
 
