@@ -152,7 +152,7 @@ fn round(n: f64) -> f64 {
 /// Where an item is on its scene, from its transform as obs-websocket gives it: the frame (its box
 /// before rotation, with the point it turns around), the four corners after rotation, and where the
 /// cropped source sits in the frame (bounds can fit it inside a bigger box).
-fn geometry(t: &Value) -> Value {
+pub(super) fn geometry(t: &Value) -> Value {
     let (source_w, source_h) = (num(&t["sourceWidth"]), num(&t["sourceHeight"]));
     let (left, right) = (num(&t["cropLeft"]), num(&t["cropRight"]));
     let (top, bottom) = (num(&t["cropTop"]), num(&t["cropBottom"]));

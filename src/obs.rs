@@ -727,9 +727,22 @@ async fn run_conn_loop(
                         crate::error(format!("OBS '{}': identification failed", info.name));
                     }
                 } else {
+                    // The Studio mixer borrows this socket only while it is on screen.
+                    let mut meters = crate::core::obs_studio::meter_subscription();
+                    let mut subscribed = false;
+                    meters.mark_changed();
                     // Step 2: Active communication loop
                     loop {
                         tokio::select! {
+                            _ = meters.changed() => {
+                                let wanted = meters.borrow_and_update().as_deref() == Some(&info.id);
+                                if wanted != subscribed {
+                                    let mask = EVENT_SUBSCRIPTIONS_ALL | if wanted {1 << 16} else {0};
+                                    let packet = json!({"op":OP_REIDENTIFY,"d":{"eventSubscriptions":mask}});
+                                    if sink.send(Message::Text(packet.to_string().into())).await.is_err(){break;}
+                                    subscribed = wanted;
+                                }
+                            }
                             cmd_opt = cmd_rx.recv() => {
                                 match cmd_opt {
                                     Some(ConnCmd::Request(req)) => {
@@ -940,6 +953,33 @@ pub(crate) fn handle_obs_message(
     pending: &mut HashMap<String, oneshot::Sender<Result<Value, String>>>,
     batch_pending: &mut HashMap<String, oneshot::Sender<Result<Vec<Value>, String>>>,
 ) {
+    // High-volume audio never enters the general trigger or JSON event paths.
+    if txt.contains("InputVolumeMeters") {
+        #[derive(Deserialize)]
+        struct Packet<'a> {
+            op: u64,
+            #[serde(borrow)]
+            d: Event<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Event<'a> {
+            #[serde(rename = "eventType")]
+            kind: &'a str,
+            #[serde(rename = "eventData", borrow)]
+            data: Audio<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Audio<'a> {
+            #[serde(borrow)]
+            inputs: &'a serde_json::value::RawValue,
+        }
+        if let Ok(packet) = serde_json::from_str::<Packet>(txt) {
+            if packet.op == OP_EVENT && packet.d.kind == "InputVolumeMeters" {
+                crate::core::obs_studio::meter_event(&info.id, packet.d.data.inputs);
+                return;
+            }
+        }
+    }
     let v: Value = match serde_json::from_str(txt) {
         Ok(val) => val,
         Err(_) => return,

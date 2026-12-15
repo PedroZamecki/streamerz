@@ -559,9 +559,145 @@ pub fn generation(conn: &str) -> u64 {
     GENERATION.with_borrow(|g| g.get(conn).copied().unwrap_or(1))
 }
 
+/// A single outstanding window read provides back pressure. No timer, event bus
+/// messages or per-input JSON objects are needed for the audio stream.
+#[derive(Default)]
+struct Meters {
+    conn: String,
+    levels: Vec<(String, [u8; 4])>,
+    last: Option<Instant>,
+    reply: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+thread_local! {
+    static METERS: RefCell<Meters> = RefCell::default();
+    static LISTEN: tokio::sync::watch::Sender<Option<String>> = tokio::sync::watch::channel(None).0;
+}
+
+pub(crate) fn meter_subscription() -> tokio::sync::watch::Receiver<Option<String>> {
+    LISTEN.with(|tx| tx.subscribe())
+}
+
+fn stop_meters() {
+    METERS.with_borrow_mut(|m| *m = Meters::default());
+    LISTEN.with(|tx| {
+        tx.send_if_modified(|id| id.take().is_some());
+    });
+}
+
+async fn next_meter(conn: String) -> Result<Value, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    SNAP.with_borrow(|all| {
+        let s = all.get(&conn).ok_or_else(|| tr("studio.changed").to_owned())?;
+        METERS.with_borrow_mut(|m| {
+            if m.conn != conn || !m.levels.iter().map(|(n, _)| n).eq(s.mixer.iter().map(|c| &c.name)) {
+                m.conn.clone_from(&conn);
+                m.levels = s.mixer.iter().map(|c| (c.name.clone(), [0; 4])).collect();
+                m.last = None;
+            }
+            m.reply = Some(tx);
+        });
+        Ok::<_, String>(())
+    })?;
+    LISTEN.with(|tx| {
+        tx.send_if_modified(|id| {
+            if id.as_ref() == Some(&conn) {
+                return false;
+            }
+            *id = Some(conn);
+            true
+        });
+    });
+    Ok(json!({"levels":rx.await.ok()}))
+}
+
+#[derive(serde::Deserialize)]
+struct MeterInput<'a> {
+    #[serde(borrow, rename = "inputName")]
+    name: std::borrow::Cow<'a, str>,
+    #[serde(rename = "inputLevelsMul", deserialize_with = "stereo")]
+    levels: [[f32; 3]; 2],
+}
+
+fn stereo<'de, D: serde::Deserializer<'de>>(de: D) -> Result<[[f32; 3]; 2], D::Error> {
+    struct Channels;
+    impl<'de> serde::de::Visitor<'de> for Channels {
+        type Value = [[f32; 3]; 2];
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("OBS channels")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let left = seq.next_element()?.unwrap_or_default();
+            let right = seq.next_element()?.unwrap_or(left);
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok([left, right])
+        }
+    }
+    de.deserialize_seq(Channels)
+}
+
+fn meter_byte(mul: f32) -> u8 {
+    ((1. + mul.max(0.001).log10() / 3.) * 255.).round() as u8
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut Meters {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("OBS inputs")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        // Decay even when OBS no longer includes an inactive input.
+        for (_, v) in &mut self.levels {
+            for [mag, peak] in v.as_chunks_mut::<2>().0 {
+                *mag = mag.saturating_sub(12);
+                *peak = peak.saturating_sub(5);
+            }
+        }
+        while let Some(input) = seq.next_element::<MeterInput>()? {
+            if let Some((_, v)) = self.levels.iter_mut().find(|(n, _)| *n == input.name) {
+                for (channel, [mag, peak, _]) in input.levels.into_iter().enumerate() {
+                    let i = 2 * channel;
+                    v[i] = v[i].max(meter_byte(mag));
+                    v[i + 1] = v[i + 1].max(meter_byte(peak));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn meter_event(conn: &str, inputs: &serde_json::value::RawValue) {
+    use serde::Deserializer;
+    if !active() {
+        return;
+    }
+    METERS.with_borrow_mut(|m| {
+        if m.conn != conn
+            || serde_json::Deserializer::from_str(inputs.get())
+                .deserialize_seq(&mut *m)
+                .is_err()
+        {
+            return;
+        }
+        if m.last.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {
+            return;
+        }
+        if let Some(reply) = m.reply.take() {
+            use std::fmt::Write;
+            let mut packed = String::with_capacity(m.levels.len() * 8);
+            for (_, v) in &m.levels {
+                let _ = write!(packed, "{:08x}", u32::from_be_bytes(*v));
+            }
+            m.last = Some(Instant::now());
+            let _ = reply.send(packed);
+        }
+    });
+}
+
 pub fn visible(on: bool) {
     ACTIVE.set(on.then(crate::host::windows_closed));
     if !on {
+        stop_meters();
         SNAP.with_borrow_mut(|s| {
             s.clear();
             s.shrink_to_fit();
@@ -583,6 +719,9 @@ pub(super) fn active() -> bool {
 }
 
 fn bump(conn: &str) {
+    if METERS.with_borrow(|m| m.conn == conn) {
+        stop_meters();
+    }
     FAILED.with_borrow_mut(|s| *s = None);
     GENERATION.with_borrow_mut(|g| *g.entry(conn.into()).or_insert(1) += 1);
     SNAP.with_borrow_mut(|s| {
@@ -696,6 +835,15 @@ pub fn observe(conn: &str, event: &str, data: &Value) {
                 }
                 patch_filter(&mut s.layout["items"], &source, &filter, &on);
             }
+            "SceneItemTransformChanged" if data["sceneItemTransform"]["sourceWidth"].is_number() => {
+                patch_item(
+                    &mut s.layout["items"],
+                    &text("sceneName"),
+                    s.inspected.as_deref(),
+                    data["sceneItemId"].as_i64(),
+                    ("transform", data["sceneItemTransform"].clone()),
+                );
+            }
             "SceneItemCreated"
             | "SceneItemRemoved"
             | "SceneItemListReindexed"
@@ -717,6 +865,9 @@ pub fn observe(conn: &str, event: &str, data: &Value) {
             _ => return false,
         }
         s.revision += 1;
+        if !matches!(event, "InputVolumeChanged" | "SceneItemTransformChanged") {
+            s.edit_floor = s.revision;
+        }
         if let Some(portrait) = s.portrait.as_mut() {
             portrait.revision = s.revision;
         }
@@ -743,6 +894,11 @@ fn patch_item(items: &mut Value, scene: &str, inspected: Option<&str>, id: Optio
         for item in list {
             if item["id"].as_i64() == id {
                 item[key] = value.clone();
+                if key == "transform" {
+                    if let Value::Object(place) = super::obs_layout::geometry(&value) {
+                        item.as_object_mut().unwrap().extend(place);
+                    }
+                }
             }
         }
     }
@@ -831,6 +987,8 @@ struct Channel {
 struct Snap {
     generation: u64,
     revision: u64,
+    // Oldest window revision still referring to this same set of layers and inputs.
+    edit_floor: u64,
     observed_at_ms: u64,
     stale: bool,
     requests: Option<Vec<String>>,
@@ -1138,8 +1296,12 @@ pub async fn refresh(engine: &Rc<Engine>) {
     let inspected = PICK.with_borrow(|p| p.scene.clone());
     let before = generation(&conn.id);
     let http_port = engine.config().http.port;
+    let window_read = active();
     let read = read_snap(port.as_ref(), &conn.id, inspected, http_port).await;
     READING.set(false);
+    if window_read && !active() {
+        return;
+    }
     FAILED.with_borrow_mut(|f| *f = read.is_err().then(|| conn.id.clone()));
     if let Ok(mut snap) = read {
         if generation(&conn.id) != before {
@@ -1148,6 +1310,7 @@ pub async fn refresh(engine: &Rc<Engine>) {
         SNAP.with_borrow_mut(|all| {
             let old = all.get(&conn.id);
             snap.revision = old.map_or(1, |o| o.revision + 1);
+            snap.edit_floor = snap.revision;
             if let Some(secondary) = snap.portrait.as_mut() {
                 secondary.revision = snap.revision;
             }
@@ -1258,6 +1421,22 @@ fn layer_json(item: &Value, parent: &str, revision: u64, owned: &[(String, i64)]
         action("layer.up", copy("studio.raise"), "arrow-up", None),
         action("layer.down", copy("studio.lower"), "arrow-down", None),
     ];
+    for (op, label, icon) in [
+        ("stretch", "studio.stretch", "layout-template"),
+        ("flipX", "studio.flip_x", "arrow-right"),
+        ("flipY", "studio.flip_y", "arrow-down"),
+        ("reset", "studio.reset", "rotate-ccw"),
+    ] {
+        let mut a = action(
+            "layer.transform",
+            copy(label),
+            icon,
+            lock_why.or(geometry.is_none().then_some("studio.no_size")),
+        );
+        a["value"] = json!({"op":op});
+        actions.push(a);
+    }
+    actions.push(action("studio.ask_ai", copy("studio.ask_layer"), "sparkles", None));
     let visual = !matches!(category, "audio" | "group" | "scene") && has_size;
     if visual {
         actions.push(action("cutout.begin", copy("cutout.open"), "scissors", None));
@@ -1295,6 +1474,9 @@ fn layer_json(item: &Value, parent: &str, revision: u64, owned: &[(String, i64)]
         "sourceSize": if has_size { json!({"width": item["sourceWidth"].as_f64().unwrap_or(0.0) as u64,
             "height": item["sourceHeight"].as_f64().unwrap_or(0.0) as u64}) } else { Value::Null },
         "geometry": geometry,
+        "bounded": item["transform"]["boundsType"].as_str().is_some_and(|b|b != "OBS_BOUNDS_NONE"),
+        "color": item["color"],
+        "overlay": (category=="overlay").then(||json!({"name":item["overlay"]["name"],"file":item["overlay"]["file"]})),
         "transform": transform,
         "badges": badges, "filters": filters, "children": children,
         "icon": category_icon(category), "actions": actions,
@@ -1448,6 +1630,16 @@ fn transport_json(snap: &Snap, conn: &Conn) -> Value {
         if paused { "play" } else { "pause" },
         busy("studio.pause").or((!recording).then_some("studio.not_recording")),
     );
+    let buffer = action(
+        "studio.replay",
+        copy(if snap.replay == Some(true) {
+            "studio.stop_buffer"
+        } else {
+            "studio.start_buffer"
+        }),
+        "timer",
+        snap.replay.is_none().then_some("studio.unknown_state"),
+    );
     let replay = action(
         "studio.saveReplay",
         copy("studio.save_replay"),
@@ -1495,7 +1687,7 @@ fn transport_json(snap: &Snap, conn: &Conn) -> Value {
         "studioMode": snap.studio_mode, "transitioning": snap.transitioning,
         "transitionId": snap.transition.as_deref().map(|t| oid("t", &[t])),
         "transitions": snap.transitions.iter().map(|(name, kind)| json!({"id": oid("t", &[name]), "name": name, "kind": kind})).collect::<Vec<_>>(),
-        "pending": snap.pending, "actions": [record, pause, replay, cam, mode, take],
+        "pending": snap.pending, "actions": [record, pause, buffer, replay, cam, mode, take],
     })
 }
 
@@ -1631,9 +1823,8 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         })
         .collect();
     let chosen = chosen(engine);
-    let snap = chosen
-        .as_ref()
-        .and_then(|c| SNAP.with_borrow(|s| s.get(&c.id).cloned()))
+    SNAP.with_borrow(|snapshots| {
+    let snap = chosen.as_ref().and_then(|c| snapshots.get(&c.id))
         .filter(|s| chosen.as_ref().is_some_and(|c| s.generation == generation(&c.id)));
     let state = match (&chosen, &snap) {
         _ if all.is_empty() => "off",
@@ -1673,7 +1864,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
     };
     let plugins = plugins_json(conn_id.as_deref(), chosen.is_some());
     let doctor = doctor_summary(&plugins);
-    let draft = conn_id.as_deref().and_then(|c| draft_json("window", c, snap.as_ref()));
+    let draft = conn_id.as_deref().and_then(|c| draft_json("window", c, snap));
     let doctor_action = action(
         "doctor.check",
         copy("doctor.title"),
@@ -1692,7 +1883,9 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "actions": [
             action("studio.refresh", copy("btn.refresh"), "refresh-cw", chosen.is_none().then_some("doctor.offline")),
             doctor_action,
+            action("studio.ask_ai",copy("studio.ask"),"sparkles",None),
         ],
+    })
     })
 }
 
@@ -1840,6 +2033,13 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
                 _ => Err(tr("studio.not_recording").into()),
             }
         }
+        "studio.replay" => {
+            let on = flag(value, "enabled")?;
+            if snap.replay != Some(!on) {
+                return Err(tr("studio.unknown_state").into());
+            }
+            one(if on { "StartReplayBuffer" } else { "StopReplayBuffer" }, json!({}))
+        }
         "studio.saveReplay" => {
             // Saving never starts the buffer.
             if snap.replay != Some(true) {
@@ -1934,6 +2134,22 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
                     patch.insert("positionX".into(), (pos.0 + (bw - (x1 - x0)) / 2.0 - x0).into());
                     patch.insert("positionY".into(), (pos.1 + (bh - (y1 - y0)) / 2.0 - y0).into());
                 }
+                "flipX" | "flipY" => {
+                    let axis = if op == "flipX" { "scaleX" } else { "scaleY" };
+                    patch.insert(axis.into(), (-t[axis].as_f64().unwrap_or(1.)).into());
+                }
+                "reset" | "stretch" => {
+                    let w = item["sourceWidth"].as_f64().unwrap_or_default();
+                    let h = item["sourceHeight"].as_f64().unwrap_or_default();
+                    if w <= 0. || h <= 0. {
+                        return Err(tr("studio.no_size").into());
+                    }
+                    let (sx, sy) = if op == "stretch" { (bw / w, bh / h) } else { (1., 1.) };
+                    patch = serde_json::from_value(json!({"positionX":0,"positionY":0,"alignment":5,
+                        "rotation":0,"scaleX":sx,"scaleY":sy,"boundsType":"OBS_BOUNDS_NONE",
+                        "cropTop":0,"cropLeft":0,"cropRight":0,"cropBottom":0}))
+                    .unwrap();
+                }
                 "fit" => {
                     if t["boundsType"].as_str().is_some_and(|b| b != "OBS_BOUNDS_NONE") {
                         return Err(tr("studio.bounded").into());
@@ -1977,6 +2193,8 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
                             "cropTop",
                             "cropRight",
                             "cropBottom",
+                            "boundsWidth",
+                            "boundsHeight",
                         ];
                         if !allowed.contains(&k.as_str()) {
                             return Err(crate::i18n::trf("studio.bad_value", &[("name", k)]));
@@ -1988,10 +2206,21 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
                         if k.starts_with("crop") && (n < 0.0 || n.fract() != 0.0) {
                             return Err(crate::i18n::trf("studio.bad_value", &[("name", k)]));
                         }
-                        if k.starts_with("scale") && n == 0.0 {
+                        if k.starts_with("bounds") && n <= 0.0 || k.starts_with("scale") && n == 0.0 {
                             return Err(crate::i18n::trf("studio.bad_value", &[("name", k)]));
                         }
                         patch.insert(k.clone(), v.clone());
+                    }
+                    for (first, last, axis) in [
+                        ("cropLeft", "cropRight", "sourceWidth"),
+                        ("cropTop", "cropBottom", "sourceHeight"),
+                    ] {
+                        let crop = |k: &str| patch.get(k).unwrap_or(&t[k]).as_f64().unwrap_or(0.);
+                        if (patch.contains_key(first) || patch.contains_key(last))
+                            && crop(first) + crop(last) >= item[axis].as_f64().unwrap_or_default()
+                        {
+                            return Err(crate::i18n::trf("studio.bad_value", &[("name", first)]));
+                        }
                     }
                     if patch.is_empty() {
                         return Err(tr("studio.already").into());
@@ -2097,7 +2326,13 @@ type Completed = (String, String, Result<Value, String>);
 fn side_effect(action: &str) -> bool {
     !matches!(
         action,
-        "studio.refresh" | "scene.inspect" | "layer.select" | "doctor.check" | "studio.pick" | "cutout.reconcile"
+        "studio.ask_ai"
+            | "studio.refresh"
+            | "scene.inspect"
+            | "layer.select"
+            | "doctor.check"
+            | "studio.pick"
+            | "cutout.reconcile"
     )
 }
 
@@ -2174,6 +2409,87 @@ fn scope(engine: &Engine, value: &Value) -> Result<String, String> {
     Ok(conn)
 }
 
+/// Only categorical and numeric fields go into the draft. Even user-chosen
+/// scene, source, filter and plugin version strings can contain credentials.
+fn studio_brief(snap: Option<&Snap>, item_id: &str, plugins: &[Value]) -> Value {
+    fn walk(items: &Value, parent: &str, selected: &str, brief: &mut Vec<Value>) {
+        for item in items.as_array().into_iter().flatten().take(128) {
+            if brief.len() >= 128 {
+                break;
+            }
+            let category = super::obs_layout::category(
+                item["kind"].as_str().unwrap_or_default(),
+                "",
+                item["category"] == "group",
+            );
+            let id = oid("l", &[parent, &item["id"].as_i64().unwrap_or_default().to_string()]);
+            let mut placement = Map::new();
+            for k in [
+                "positionX",
+                "positionY",
+                "scaleX",
+                "scaleY",
+                "rotation",
+                "cropLeft",
+                "cropRight",
+                "cropTop",
+                "cropBottom",
+                "sourceWidth",
+                "sourceHeight",
+            ] {
+                if let Some(n) = item["transform"][k].as_f64() {
+                    placement.insert(k.into(), n.into());
+                }
+            }
+            brief.push(
+                json!({"selected":id==selected,"category":if item["category"]=="overlay" {"overlay"}else{category},
+                "visible":item["visible"]==true,"locked":item["locked"]==true,"transform":placement}),
+            );
+            walk(
+                &item["items"],
+                item["name"].as_str().unwrap_or_default(),
+                selected,
+                brief,
+            );
+        }
+    }
+    let mut layers = Vec::new();
+    if let Some(s) = snap {
+        walk(
+            &s.layout["items"],
+            s.inspected.as_deref().unwrap_or_default(),
+            item_id,
+            &mut layers,
+        );
+    }
+    let doctor: Vec<_> = plugins
+        .iter()
+        .map(|p| json!({"id":p["id"],"state":p["state"]}))
+        .collect();
+    json!({"canvas":snap.and_then(|s|s.base),"layers":layers,"doctor":doctor})
+}
+
+fn ask_studio(engine: &Rc<Engine>, item: &str, value: &Value) -> Result<Value, String> {
+    let conn = selected_connection(engine);
+    let plugins = plugins_json(conn.as_deref(), conn.is_some());
+    let brief = SNAP.with_borrow(|all| {
+        let snap = conn
+            .as_ref()
+            .and_then(|c| all.get(c))
+            .and_then(|s| target_canvas(s, value["canvasId"].as_str().unwrap_or("main")).ok());
+        studio_brief(snap, item, &plugins)
+    });
+    super::ai_assistant::open_with_context(
+        engine,
+        tr(if item.is_empty() {
+            "studio.prompt"
+        } else {
+            "studio.prompt_layer"
+        }),
+        brief,
+    )
+}
+
 async fn run_inner(
     engine: &Rc<Engine>,
     action: &str,
@@ -2182,6 +2498,7 @@ async fn run_inner(
     origin: &str,
 ) -> Result<Value, String> {
     match action {
+        "studio.ask_ai" => return ask_studio(engine, item_id, value),
         "studio.pick" => {
             // A view choice: which connection, scene and layer the window shows. Nothing goes to OBS.
             PICK.with_borrow_mut(|p| {
@@ -2240,56 +2557,80 @@ async fn run_inner(
     if action.starts_with("cutout.") {
         return cutout(engine, &conn, action, item_id, value, origin).await;
     }
-    let snap = SNAP
-        .with_borrow(|s| s.get(&conn).cloned())
-        .ok_or_else(|| tr("studio.changed").to_owned())?;
-    if value["generation"].as_u64() != Some(snap.generation)
-        || value["connectionId"] != conn
-        || snap.stale
-        || snap.pending.iter().any(|p| p == action)
-    {
-        return Err(tr("studio.changed").into());
-    }
-    let target = target_canvas(&snap, value["canvasId"].as_str().unwrap_or("main"))?;
-    if (action.starts_with("layer.")
-        || action == "scene.activate"
-        || action.starts_with("mixer.")
-        || action == "filter.enabled")
-        && value["revision"].as_u64() != Some(snap.revision)
-    {
-        return Err(tr("studio.changed").into());
-    }
-    if action.starts_with("layer.")
-        && target
-            .inspected
-            .as_deref()
-            .is_none_or(|n| value["sceneId"] != oid("s", &[n]))
-    {
-        return Err(tr("studio.changed").into());
-    }
-    if action == "studio.transition"
-        && (snap
-            .preview
-            .as_deref()
-            .is_none_or(|n| value["previewId"] != oid("s", &[n]))
-            || snap
-                .transition
+    let (requests, activated) = SNAP.with_borrow(|all| -> Result<_, String> {
+        let snap = all.get(&conn).ok_or_else(|| tr("studio.changed").to_owned())?;
+        if value["generation"].as_u64() != Some(snap.generation)
+            || value["connectionId"] != conn
+            || snap.stale
+            || snap.pending.iter().any(|p| p == action)
+        {
+            return Err(tr("studio.changed").into());
+        }
+        // Absolute gestures may run ahead of the window receiving their own
+        // volume/transform echoes. Never rebase across a structural change.
+        let mut rebased;
+        let value = if origin == "window"
+            && value["intermediate"].is_boolean()
+            && (action == "mixer.volume" || action == "layer.transform" && value["op"] == "patch")
+            && value["revision"]
+                .as_u64()
+                .is_some_and(|r| (snap.edit_floor..snap.revision).contains(&r))
+        {
+            rebased = value.clone();
+            rebased["revision"] = snap.revision.into();
+            &rebased
+        } else {
+            value
+        };
+        let target = target_canvas(snap, value["canvasId"].as_str().unwrap_or("main"))?;
+        if (action.starts_with("layer.")
+            || action == "scene.activate"
+            || action.starts_with("mixer.")
+            || action == "filter.enabled")
+            && value["revision"].as_u64() != Some(snap.revision)
+        {
+            return Err(tr("studio.changed").into());
+        }
+        if action.starts_with("layer.")
+            && target
+                .inspected
                 .as_deref()
-                .is_none_or(|n| value["transitionId"] != oid("t", &[n])))
-    {
-        return Err(tr("studio.changed").into());
-    }
-    if target.canvas_id != "main" && !action.starts_with("layer.") && action != "filter.enabled" {
-        return Err(tr("studio.canvas_limited").into());
-    }
-    let requests = plan_command(target, action, item_id, value)?;
-    if snap
-        .requests
-        .as_ref()
-        .is_some_and(|list| requests.iter().any(|(kind, _)| !list.iter().any(|r| r == kind)))
-    {
-        return Err(tr("studio.failed").into());
-    }
+                .is_none_or(|n| value["sceneId"] != oid("s", &[n]))
+        {
+            return Err(tr("studio.changed").into());
+        }
+        if action == "studio.transition"
+            && (snap
+                .preview
+                .as_deref()
+                .is_none_or(|n| value["previewId"] != oid("s", &[n]))
+                || snap
+                    .transition
+                    .as_deref()
+                    .is_none_or(|n| value["transitionId"] != oid("t", &[n])))
+        {
+            return Err(tr("studio.changed").into());
+        }
+        if target.canvas_id != "main" && !action.starts_with("layer.") && action != "filter.enabled" {
+            return Err(tr("studio.canvas_limited").into());
+        }
+        let requests = plan_command(target, action, item_id, value)?;
+        if snap
+            .requests
+            .as_ref()
+            .is_some_and(|list| requests.iter().any(|(kind, _)| !list.iter().any(|r| r == kind)))
+        {
+            return Err(tr("studio.failed").into());
+        }
+        Ok((
+            requests,
+            if action == "scene.activate" {
+                scene_name(snap, item_id)
+            } else {
+                None
+            },
+        ))
+    })?;
     let port = connected(engine, &conn)?;
     let pending = matches!(
         action,
@@ -2318,10 +2659,13 @@ async fn run_inner(
         }
         sent.push(kind);
     }
+    if origin == "window" && value["intermediate"] == true && matches!(action, "layer.transform" | "mixer.volume") {
+        return Ok(json!({"accepted":true}));
+    }
     // Structural edits are read back; small ones arrive as OBS events.
     if action == "scene.activate" {
         PICK.with_borrow_mut(|p| {
-            p.scene = scene_name(&snap, item_id);
+            p.scene = activated;
             p.layer = None;
         });
     }
@@ -2344,6 +2688,9 @@ async fn run_inner(
 
 /// The window's click: the action runs on its own and the page shows how it went.
 pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str, value: &Value) -> Result<Value, String> {
+    if action == "studio.ask_ai" {
+        return ask_studio(engine, item_id, value);
+    }
     // Quick checks first, so a click that can't work says why at once.
     if !matches!(action, "doctor.open" | "studio.pick") {
         scope(engine, value)?;
@@ -2944,6 +3291,59 @@ thread_local! {
 /// straight back to the window and are never kept, logged or put on the event bus. Too soon after the
 /// last one, or with one still on its way, nothing is asked (`skipped`).
 pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    if req["meters"].is_boolean() {
+        if !active() || req["meters"] == false {
+            stop_meters();
+            return Ok(json!({}));
+        }
+        if let Some(conn) = req["connectionId"]
+            .as_str()
+            .filter(|c| METERS.with_borrow(|m| m.conn == *c) && req["generation"] == generation(c))
+        {
+            return next_meter(conn.into()).await;
+        }
+        let conn = scope(engine, req)?;
+        if selected_connection(engine).as_ref() != Some(&conn) {
+            return Err(tr("studio.changed").into());
+        }
+        return next_meter(conn).await;
+    }
+    if active() && req["textPreview"] == true {
+        let conn = scope(engine, req)?;
+        let port = connected(engine, &conn)?;
+        let names = SNAP.with_borrow(|all| {
+            let Some(s) = all.get(&conn) else { return vec![] };
+            std::iter::once(s)
+                .chain(s.portrait.as_deref())
+                .flat_map(|s| s.layout["items"].as_array().into_iter().flatten())
+                .filter(|i| i["category"] == "text" && i["visible"] == true)
+                .filter_map(|i| i["name"].as_str().map(str::to_owned))
+                .take(16)
+                .collect::<Vec<_>>()
+        });
+        let mut previews = Map::new();
+        for name in names {
+            if !active() || req["generation"] != generation(&conn) {
+                return Err(tr("studio.changed").into());
+            }
+            if let Ok(data) = ask(port.as_ref(), &conn, "GetInputSettings", json!({"inputName":name})).await {
+                let settings = &data["inputSettings"];
+                if settings["read_from_file"] != true && settings["from_file"] != true {
+                    if let Some(text) = settings["text"].as_str() {
+                        previews.insert(
+                            oid("i", &[&name]),
+                            text.chars()
+                                .take(120)
+                                .map(|c| if c.is_control() { ' ' } else { c })
+                                .collect::<String>()
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(json!({"previews":previews}));
+    }
     if !active() || cfg!(feature = "dev-ui") {
         return Err(tr("studio.local_only").into());
     }
