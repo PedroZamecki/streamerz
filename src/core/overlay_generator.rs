@@ -611,6 +611,7 @@ pub fn evaluate_contrast(
     let check = |fg: Role, bg: Role, usage: ContrastUsage, unknown_backdrop: bool| -> ContrastCheck {
         let min = usage.minimum();
         if unknown_backdrop {
+            let pair_name = format!("{} / {}", role_label(fg), role_label(bg));
             return ContrastCheck {
                 foreground: fg,
                 background: bg,
@@ -618,7 +619,7 @@ pub fn evaluate_contrast(
                 ratio: None,
                 minimum: min,
                 state: "unknown".into(),
-                label: tr("overlays.generate.unknown").to_owned(),
+                label: trf("overlays.generate.pair_unknown", &[("pair", &pair_name)]),
             };
         }
         let fg_c = rgb(fg);
@@ -1578,6 +1579,7 @@ fn presets_model() -> Vec<Value> {
                 "id": preset.id(),
                 "label": tr(preset.label_key()),
                 "thumbnailRef": format!("preset:{}", preset.id()),
+                "colors": preset.verified_palette(),
             })
         })
         .collect()

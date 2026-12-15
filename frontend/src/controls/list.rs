@@ -1216,17 +1216,31 @@ impl List {
             })
             .sum();
         let room = self.available_width(window, cx) - reserved;
-        // The search keeps room to type in.
+        // The search keeps room to type in; when secondary buttons fold to icons, keep the primary CTA label visible if it fits.
         let fold = wanted + 8. * actions.len() as f32 + 180. > room;
+        let is_primary = |action: Action| {
+            matches!(action, Action::Custom(index) if self.model["actions"][index]["primary"] == true)
+                || (matches!(action, Action::Add) && self.model["addTop"] == true && self.model["addPrimary"] != false)
+        };
+        let keep_primary_label = fold && {
+            let folded_with_primary: f32 = actions
+                .iter()
+                .map(|action| {
+                    if is_primary(*action) && !icon_only(*action) {
+                        label_width(&action.label(&self.model))
+                    } else {
+                        40.
+                    }
+                })
+                .sum();
+            folded_with_primary + 8. * actions.len() as f32 + 180. <= room
+        };
         actions
             .into_iter()
             .map(|action| {
                 let label = action.label(&self.model);
-                let words = !fold && !icon_only(action);
-                let primary = matches!(action, Action::Custom(index) if self.model["actions"][index]["primary"] == true)
-                    || (matches!(action, Action::Add)
-                        && self.model["addTop"] == true
-                        && self.model["addPrimary"] != false);
+                let primary = is_primary(action);
+                let words = (!fold || (primary && keep_primary_label)) && !icon_only(action);
                 let tip = action.tip(&self.model);
                 let button = Button::new(SharedString::from(format!("top-{}", action.id(&self.model))))
                     .small()

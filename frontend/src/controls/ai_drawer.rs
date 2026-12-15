@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 /// What the drawer asks of the window.
 pub enum DrawerEvent {
     Close,
+    Expand,
 }
 impl EventEmitter<DrawerEvent> for AiDrawer {}
 
@@ -39,6 +40,10 @@ pub struct AiDrawer {
     generation: u64,
     /// The page it talks about: its domain and view, as the window has them.
     origin: Value,
+    /// Embedded full-page workspace on AI & MCP -> Assistant instead of side drawer.
+    workspace: bool,
+    /// Request id prefix so drawer and workspace never collide.
+    prefix: &'static str,
     /// A send waits for its answer: the button is busy until then.
     sending: bool,
     notice: Option<String>,
@@ -48,6 +53,20 @@ pub struct AiDrawer {
 
 impl AiDrawer {
     pub fn new(origin: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(origin, false, "assistant", window, cx)
+    }
+
+    pub fn workspace(origin: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(origin, true, "assistant-ws", window, cx)
+    }
+
+    fn build(
+        origin: Value,
+        workspace: bool,
+        prefix: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder(tr("ai.composer.placeholder")));
         let subscriptions = vec![
             cx.subscribe_in(&composer, window, |drawer, _, event: &InputEvent, window, cx| {
@@ -59,12 +78,16 @@ impl AiDrawer {
                 }
             }),
         ];
-        composer.update(cx, |input, cx| input.focus(window, cx));
+        if !workspace {
+            composer.update(cx, |input, cx| input.focus(window, cx));
+        }
         let mut drawer = Self {
             model: Value::Null,
             composer,
             generation: 0,
             origin,
+            workspace,
+            prefix,
             sending: false,
             notice: None,
             scroll: ScrollHandle::new(),
@@ -88,14 +111,14 @@ impl AiDrawer {
         send(
             json!({"request": "StreamerzCoreView", "domain": "ai_assistant", "peek": true,
             "view": {"origin": self.origin, "sessionId": self.model["sessionId"]},
-            "id": format!("assistant:{}", self.generation)}),
+            "id": format!("{}:{}", self.prefix, self.generation)}),
         );
     }
 
     fn act(&self, action: &str, value: Value) {
         send(
             json!({"request": "StreamerzCoreAction", "domain": "ai_assistant", "action": action, "value": value,
-            "id": format!("assistant-act:{action}")}),
+            "id": format!("{}-act:{action}", self.prefix)}),
         );
     }
 
@@ -113,9 +136,10 @@ impl AiDrawer {
         });
     }
 
-    /// An answer for the drawer (`assistant:` and `assistant-act:` ids).
+    /// An answer for the drawer (`<prefix>:` and `<prefix>-act:` ids).
     pub fn apply(&mut self, id: &str, value: Value, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(generation) = id.strip_prefix("assistant:") {
+        let read_prefix = format!("{}:", self.prefix);
+        if let Some(generation) = id.strip_prefix(&read_prefix) {
             if generation.parse() == Ok(self.generation)
                 && crate::error::StreamerzError::from_response(&value).is_none()
             {
@@ -133,7 +157,8 @@ impl AiDrawer {
             }
             return;
         }
-        let action = id.strip_prefix("assistant-act:").unwrap_or_default();
+        let act_prefix = format!("{}-act:", self.prefix);
+        let action = id.strip_prefix(&act_prefix).unwrap_or_default();
         if action == "send" {
             self.sending = false;
         }
@@ -201,18 +226,41 @@ impl AiDrawer {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let agents = self.model["agents"].as_array().cloned().unwrap_or_default();
         let current = self.model["agentId"].as_str().unwrap_or_default().to_owned();
-        let name = agents
-            .iter()
-            .find(|agent| agent["id"] == current.as_str())
+        let active_agent = agents.iter().find(|agent| agent["id"] == current.as_str());
+        let name = active_agent
             .and_then(|agent| agent["name"].as_str())
             .unwrap_or(tr("ai.title"))
             .to_owned();
+        let health_state = active_agent
+            .and_then(|agent| agent["health"]["state"].as_str())
+            .unwrap_or(if self.model["state"] == "no_agent" {
+                "off"
+            } else {
+                "standby"
+            });
+        let health_tip = active_agent
+            .and_then(|agent| agent["health"]["text"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let (health_icon, health_color) = super::health::appearance(health_state, cx);
         let picker = div()
-            .max_w(px(140.))
-            .truncate()
+            .id("ai-agent-status")
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .max_w(px(150.))
             .text_size(px(FONT_CAPTION))
             .text_color(crate::theme::quiet(cx))
-            .child(name);
+            .when(!health_tip.is_empty(), |el| {
+                el.tooltip(crate::controls::tip::tip(health_tip, true))
+            })
+            .child(
+                Icon::empty()
+                    .path(format!("icons/{health_icon}.svg"))
+                    .size(px(12.))
+                    .text_color(health_color),
+            )
+            .child(div().min_w_0().truncate().child(name));
         let icon_button = |id: &'static str, icon: &'static str, label: &'static str| {
             Button::new(id)
                 .ghost()
@@ -252,6 +300,10 @@ impl AiDrawer {
                 })),
             )
             .child(
+                icon_button("ai-expand", "maximize-2", tr("ai.expand"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DrawerEvent::Expand))),
+            )
+            .child(
                 icon_button("ai-settings", "settings", tr("ai.settings")).on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(crate::OpenAiSettings), cx);
                 }),
@@ -273,16 +325,19 @@ impl AiDrawer {
             .px(px(SPACE_MD))
             .py(px(SPACE_XS))
             .flex_shrink_0()
-            .border_b_1()
+            .border_t_1()
             .border_color(cx.theme().border)
             .text_size(px(FONT_CAPTION))
             .line_height(px(LINE_CAPTION))
-            .child(Switch::new("ai-context").small().checked(on).on_click(cx.listener(
-                |drawer, checked: &bool, _, cx| {
-                    drawer.act("context", json!({"include": *checked}));
-                    cx.notify();
-                },
-            )))
+            .child(
+                Switch::new(SharedString::from(format!("{}-context", self.prefix)))
+                    .small()
+                    .checked(on)
+                    .on_click(cx.listener(|drawer, checked: &bool, _, cx| {
+                        drawer.act("context", json!({"include": *checked}));
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .flex_1()
@@ -292,7 +347,7 @@ impl AiDrawer {
                     .child(summary),
             )
             .child(
-                Button::new("ai-inspect")
+                Button::new(SharedString::from(format!("{}-inspect", self.prefix)))
                     .ghost()
                     .small()
                     .label(tr("ai.inspect"))
@@ -450,6 +505,191 @@ impl AiDrawer {
             )
     }
 
+    fn recipes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let recipes = self.model["recipes"].as_array().cloned().unwrap_or_default();
+        let mut rows = div().flex().flex_col().gap(px(SPACE_SM));
+        for (chunk_idx, pair) in recipes.chunks(2).enumerate() {
+            let mut line = div().flex().gap(px(SPACE_SM));
+            for (offset, recipe) in pair.iter().enumerate() {
+                let idx = chunk_idx * 2 + offset;
+                let prompt = recipe["prompt"].as_str().unwrap_or_default().to_owned();
+                let label = recipe["label"].as_str().unwrap_or_default().to_owned();
+                let icon = recipe["icon"].as_str().unwrap_or("sparkles").to_owned();
+                line = line.child(
+                    div()
+                        .id((SharedString::from(format!("{}-recipe", self.prefix)), idx))
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(SPACE_SM))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(crate::theme::row_border(cx))
+                        .bg(crate::theme::row_surface(cx))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_XS))
+                        .on_click(cx.listener(move |drawer, _, window, cx| drawer.draft(&prompt, window, cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .child(
+                                    Icon::empty()
+                                        .path(format!("icons/{icon}.svg"))
+                                        .size(px(14.))
+                                        .text_color(crate::theme::icon_tone(cx)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(crate::theme::strong(cx))
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_CAPTION))
+                                .line_height(px(LINE_CAPTION))
+                                .text_color(crate::theme::quiet(cx))
+                                .line_clamp(2)
+                                .child(recipe["prompt"].as_str().unwrap_or_default().to_owned()),
+                        ),
+                );
+            }
+            if pair.len() == 1 {
+                line = line.child(div().flex_1().min_w_0());
+            }
+            rows = rows.child(line);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_SM))
+            .child(
+                div()
+                    .text_size(px(FONT_CAPTION))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(crate::theme::strong(cx))
+                    .child(tr("ai.recipes")),
+            )
+            .child(rows)
+    }
+
+    fn sessions_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sessions = self.model["sessions"].as_array().cloned().unwrap_or_default();
+        let active_id = self.model["sessionId"].as_str().unwrap_or_default().to_owned();
+        let mut list = div()
+            .id("ai-ws-sessions")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_XS))
+            .p(px(SPACE_SM))
+            .overflow_y_scroll();
+        if sessions.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(SPACE_XS))
+                    .py(px(SPACE_SM))
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(crate::theme::quiet(cx))
+                    .child(tr("ai.no_sessions")),
+            );
+        } else {
+            for (idx, session) in sessions.iter().enumerate() {
+                let sid = session["id"].as_str().unwrap_or_default().to_owned();
+                let title = session["title"].as_str().unwrap_or_default().to_owned();
+                let shown_at = session["shownAt"].as_str().unwrap_or_default().to_owned();
+                let selected = sid == active_id;
+                let pick = sid.clone();
+                list = list.child(
+                    div()
+                        .id(("ai-session", idx))
+                        .px(px(SPACE_SM))
+                        .py(px(SPACE_XS))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.bg(crate::theme::badge_bg(cx))
+                                .border_1()
+                                .border_color(cx.theme().primary)
+                        })
+                        .when(!selected, |el| el.bg(crate::theme::row_surface(cx)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .on_click(cx.listener(move |drawer, _, _, cx| {
+                            drawer.act("select_chat", json!({"sessionId": pick}));
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(FONT_BODY))
+                                .font_weight(if selected { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                .text_color(crate::theme::strong(cx))
+                                .child(title),
+                        )
+                        .when(!shown_at.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(FONT_CAPTION))
+                                    .text_color(crate::theme::quiet(cx))
+                                    .child(shown_at),
+                            )
+                        }),
+                );
+            }
+        }
+        div()
+            .w(px(236.))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_XS))
+                    .px(px(SPACE_MD))
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_size(px(FONT_BODY))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(crate::theme::strong(cx))
+                            .child(tr("ai.sessions")),
+                    )
+                    .child(
+                        Button::new("ai-ws-new")
+                            .ghost()
+                            .small()
+                            .icon(Icon::empty().path("icons/square-pen.svg"))
+                            .tooltip(tr("ai.new_chat"))
+                            .accessibility_label(tr("ai.new_chat"))
+                            .on_click(cx.listener(|drawer, _, _, cx| {
+                                drawer.act("new_chat", json!({"agentId": drawer.model["agentId"]}));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(list)
+    }
+
     fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
         let direct = self.model["mode"] == "direct";
@@ -547,12 +787,12 @@ impl AiDrawer {
 }
 
 impl Render for AiDrawer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let timeline = self.model["timeline"].as_array().cloned().unwrap_or_default();
         let ready = self.model.is_object();
         let no_agent = self.model["state"] == "no_agent";
         let mut body = div()
-            .id("ai-timeline")
+            .id(SharedString::from(format!("{}-timeline", self.prefix)))
             .flex_1()
             .min_h_0()
             .flex()
@@ -570,6 +810,9 @@ impl Render for AiDrawer {
             ));
         } else if timeline.is_empty() && ready {
             body = body.child(self.starters(cx));
+            if self.workspace && !self.model["recipes"].as_array().is_none_or(Vec::is_empty) {
+                body = body.child(self.recipes(cx));
+            }
         }
         for (index, entry) in timeline.iter().enumerate() {
             body = body.child(self.entry(index, entry, cx));
@@ -581,6 +824,32 @@ impl Render for AiDrawer {
                 .unwrap_or_default()
                 .to_owned();
             body = body.child(super::notice::warn("ai-error", &detail, cx));
+        }
+        if self.workspace {
+            let wide = f32::from(window.viewport_size().width) >= 860.;
+            let chat_pane = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(body)
+                .child(self.context_strip(cx))
+                .child(self.composer(cx));
+            return div()
+                .id("ai-workspace")
+                .test_support()
+                .size_full()
+                .flex()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .overflow_hidden()
+                .text_size(px(FONT_BODY))
+                .line_height(px(LINE_BODY))
+                .when(wide, |el| el.child(self.sessions_rail(cx)))
+                .child(chat_pane);
         }
         div()
             .id("ai-drawer")
@@ -594,8 +863,8 @@ impl Render for AiDrawer {
             .text_size(px(FONT_BODY))
             .line_height(px(LINE_BODY))
             .child(self.header(cx))
-            .child(self.context_strip(cx))
             .child(body)
+            .child(self.context_strip(cx))
             .child(self.composer(cx))
             .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {

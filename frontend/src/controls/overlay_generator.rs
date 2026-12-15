@@ -761,6 +761,37 @@ impl OverlayGeneratorPage {
             let label = preset["label"].as_str().unwrap_or_default().to_owned();
             let active = pid == selected_preset;
             let pick_id = pid.clone();
+            let pcolors = &preset["colors"];
+            let c_bg = hex_to_hsla(pcolors["background"].as_str().unwrap_or("#18181b"), cx.theme().muted);
+            let c_surf = hex_to_hsla(pcolors["surface"].as_str().unwrap_or("#27272a"), cx.theme().muted);
+            let c_pri = hex_to_hsla(pcolors["primary"].as_str().unwrap_or("#6366f1"), cx.theme().primary);
+            let c_acc = hex_to_hsla(pcolors["accent"].as_str().unwrap_or("#22d3ee"), cx.theme().primary);
+            let c_txt = hex_to_hsla(pcolors["text"].as_str().unwrap_or("#fafafa"), cx.theme().foreground);
+            let thumb = div()
+                .w_full()
+                .h(px(28.))
+                .rounded(px(4.))
+                .bg(c_bg)
+                .border_1()
+                .border_color(theme::row_border(cx))
+                .p(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().w(px(3.)).h_full().rounded(px(2.)).bg(c_pri))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .rounded(px(3.))
+                        .bg(c_surf)
+                        .px(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().w(px(38.)).h(px(4.)).rounded(px(2.)).bg(c_txt))
+                        .child(div().size(px(8.)).rounded_full().bg(c_acc)),
+                );
             preset_grid = preset_grid.child(
                 div()
                     .id(("gen-preset-tile", idx))
@@ -783,25 +814,32 @@ impl OverlayGeneratorPage {
                         page.send_action("patch", json!({"changes": {"preset": pick_id}}), "patch");
                     }))
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap(px(SPACE_XS))
+                    .child(thumb)
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(FONT_BODY))
-                            .font_weight(if active { FontWeight::BOLD } else { FontWeight::NORMAL })
-                            .text_color(theme::strong(cx))
-                            .child(label),
-                    )
-                    .when(active, |tile| {
-                        tile.child(
-                            Icon::empty()
-                                .path("icons/check.svg")
-                                .size(px(13.))
-                                .text_color(cx.theme().primary),
-                        )
-                    }),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(FONT_BODY))
+                                    .font_weight(if active { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                    .text_color(theme::strong(cx))
+                                    .child(label),
+                            )
+                            .when(active, |tile| {
+                                tile.child(
+                                    Icon::empty()
+                                        .path("icons/check.svg")
+                                        .size(px(13.))
+                                        .text_color(cx.theme().primary),
+                                )
+                            }),
+                    ),
             );
         }
 
@@ -1037,6 +1075,9 @@ impl OverlayGeneratorPage {
                     let mut row = div().flex().gap(px(SPACE_MD));
                     for (idx, item) in pair {
                         row = row.child(self.render_suggestion_card(*idx, item, cx));
+                    }
+                    if pair.len() == 1 {
+                        row = row.child(div().flex_1().min_w(px(260.)));
                     }
                     rows = rows.child(row);
                 }

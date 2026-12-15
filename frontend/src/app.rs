@@ -89,6 +89,8 @@ pub struct Frontend {
     /// The assistant's drawer, only while open.
     drawer: Option<Entity<crate::controls::ai_drawer::AiDrawer>>,
     drawer_subscription: Option<Subscription>,
+    /// The embedded assistant workspace shown on AI & MCP -> Assistant while enabled.
+    assistant_workspace: Option<Entity<crate::controls::ai_drawer::AiDrawer>>,
     /// The command dialog, only while open.
     palette: Option<WeakEntity<crate::controls::command_palette::CommandPalette>>,
     /// Root focus handle so window-wide shortcuts (Ctrl+K, Ctrl+Shift+A, Ctrl+S) fire on every page.
@@ -175,6 +177,7 @@ impl Frontend {
             assistant: false,
             drawer: None,
             drawer_subscription: None,
+            assistant_workspace: None,
             palette: None,
             focus: None,
         }
@@ -185,6 +188,7 @@ impl Frontend {
         if !on {
             self.drawer = None;
             self.drawer_subscription = None;
+            self.assistant_workspace = None;
         }
         self.sync_sidebar(cx);
         cx.notify();
@@ -244,16 +248,28 @@ impl Frontend {
                     this.sync_sidebar(cx);
                     cx.notify();
                 }
+                crate::controls::ai_drawer::DrawerEvent::Expand => {
+                    this.drawer = None;
+                    this.drawer_subscription = None;
+                    this.sync_sidebar(cx);
+                    this.navigate_to("MCP", true, window, cx);
+                    this.view["tab"] = "assistant".into();
+                    this.request_read();
+                    cx.notify();
+                }
             }),
         );
         self.drawer = Some(drawer.clone());
         self.sync_sidebar(cx);
         drawer
     }
-    /// The assistant's chat moved on: an open drawer reads it again.
+    /// The assistant's chat moved on: an open drawer or embedded workspace reads it again.
     pub fn assistant_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(drawer) = &self.drawer {
             drawer.update(cx, |drawer, _| drawer.read());
+        }
+        if let Some(ws) = &self.assistant_workspace {
+            ws.update(cx, |ws, _| ws.read());
         }
     }
     /// Ctrl+K: the command dialog.
@@ -830,6 +846,12 @@ impl Frontend {
         if id.starts_with("palette") {
             if let Some(palette) = self.palette.as_ref().and_then(WeakEntity::upgrade) {
                 palette.update(cx, |palette, cx| palette.apply(&id, value, window, cx));
+            }
+            return;
+        }
+        if id.starts_with("assistant-ws") {
+            if let Some(ws) = self.assistant_workspace.clone() {
+                ws.update(cx, |ws, cx| ws.apply(&id, value, window, cx));
             }
             return;
         }
@@ -1591,6 +1613,20 @@ impl Render for Frontend {
         }
         // The body takes the frame's right padding inside its own box, so a scrollbar draws within it.
         let body = || div().flex_1().min_h_0().pr(px(theme::PAGE_PAD_X));
+        let want_assistant_ws = self.assistant
+            && self.data["domain"] == "mcp"
+            && self.data["tabs"]["selected"] == "assistant"
+            && visible.len() == 1
+            && visible[0].read(cx).kind() == "ai_assistant_settings";
+        if want_assistant_ws {
+            if self.assistant_workspace.is_none() {
+                let origin = self.origin();
+                self.assistant_workspace =
+                    Some(cx.new(|cx| crate::controls::ai_drawer::AiDrawer::workspace(origin, window, cx)));
+            }
+        } else if self.assistant_workspace.is_some() {
+            self.assistant_workspace = None;
+        }
         let mut body_view = None;
         if let Some(generator) = &self.overlay_generator {
             body_view = Some(body().child(generator.clone()).into_any_element());
@@ -1616,6 +1652,18 @@ impl Render for Frontend {
                                 && self.view["query"] == self.data["query"]),
                         |body| body.child(sections.clone()),
                     )
+                    .into_any_element(),
+            );
+        } else if let Some(ws) = &self.assistant_workspace {
+            body_view = Some(
+                body()
+                    .id("assistant-tab-layout")
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_MD))
+                    .overflow_y_scroll()
+                    .child(div().flex_shrink_0().child(visible[0].clone()))
+                    .child(div().flex_1().min_h(px(340.)).child(ws.clone()))
                     .into_any_element(),
             );
         } else if visible.len() == 1 {

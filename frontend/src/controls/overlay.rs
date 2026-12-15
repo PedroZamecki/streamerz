@@ -998,7 +998,21 @@ impl OverlayPage {
                     .items_center()
                     .justify_center()
                     .p(px(SPACE_MD))
-                    .child(super::page::guide(&self.preview_note, cx)),
+                    .child(
+                        div()
+                            .id("overlay-preview-notice")
+                            .max_w(px(380.))
+                            .px(px(SPACE_MD))
+                            .py(px(SPACE_SM))
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_size(px(FONT_BODY))
+                            .line_height(px(theme::LINE_BODY))
+                            .text_color(theme::strong(cx))
+                            .child(self.preview_note.clone()),
+                    ),
             ),
         };
         stage = if self.actual_size {
@@ -1594,80 +1608,96 @@ impl OverlayPage {
         }
 
         let base_rev = code["baseRev"].as_str().unwrap_or_default().to_owned();
+        let status_label = if unsaved > 0 {
+            crate::i18n::trf("overlays.draft.count", &[("count", &unsaved.to_string())])
+        } else {
+            tr("overlays.code.saved").to_owned()
+        };
         let footer = div()
+            .w_full()
+            .pt(px(SPACE_SM))
+            .border_t_1()
+            .border_color(cx.theme().border)
             .flex()
             .flex_wrap()
             .items_center()
-            .justify_end()
+            .justify_between()
             .gap(px(SPACE_SM))
-            .when(unsaved > 0, |row| {
-                row.child(
-                    div()
-                        .text_size(px(FONT_CAPTION))
-                        .text_color(theme::quiet(cx))
-                        .child(crate::i18n::trf(
-                            "overlays.draft.count",
-                            &[("count", &unsaved.to_string())],
-                        )),
-                )
-                .child(
-                    Button::new("code-revert")
-                        .small()
-                        .h(px(CONTROL_HEIGHT))
-                        .disabled(self.code_saving)
-                        .label(tr("overlays.draft.revert"))
-                        .on_click(cx.listener(|page, _, _, _| {
-                            send(json!({
-                                "request": "StreamerzCoreAction",
-                                "domain": "overlays",
-                                "action": "revert_code",
-                                "itemId": page.id(),
-                                "value": {},
-                                "id": format!("{}:code-revert", page.route),
-                            }));
-                        })),
-                )
-            })
             .child(
-                Button::new("code-save")
-                    .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .primary()
-                    .disabled(protected || unsaved == 0 || self.code_saving || code["validationError"].is_object())
-                    .label(tr("btn.save"))
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        let base_rev = base_rev.clone();
-                        let send_save = move |page: &mut OverlayPage, cx: &mut Context<OverlayPage>| {
-                            page.code_saving = true;
-                            send(json!({
-                                "request": "StreamerzCoreAction",
-                                "domain": "overlays",
-                                "action": "save_code",
-                                "itemId": page.id(),
-                                "value": {"baseRev": base_rev},
-                                "id": format!("{}:code-save", page.route),
-                            }));
-                            cx.notify();
-                        };
-                        if open_pages > 0 {
-                            let owner = cx.entity().downgrade();
-                            super::dialog::confirm(
-                                window,
-                                cx,
-                                tr("btn.save").into(),
-                                crate::i18n::trf(
-                                    "overlays.code.save_live_confirm",
-                                    &[("count", &open_pages.to_string())],
-                                ),
-                                false,
-                                move |_, cx| {
-                                    let _ = owner.update(cx, |page, cx| send_save(page, cx));
-                                },
-                            );
-                        } else {
-                            send_save(page, cx);
-                        }
-                    })),
+                div()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(if unsaved > 0 {
+                        theme::strong(cx)
+                    } else {
+                        theme::quiet(cx)
+                    })
+                    .child(status_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        Button::new("code-revert")
+                            .small()
+                            .h(px(CONTROL_HEIGHT))
+                            .disabled(unsaved == 0 || self.code_saving)
+                            .label(tr("overlays.draft.revert"))
+                            .on_click(cx.listener(|page, _, _, _| {
+                                send(json!({
+                                    "request": "StreamerzCoreAction",
+                                    "domain": "overlays",
+                                    "action": "revert_code",
+                                    "itemId": page.id(),
+                                    "value": {},
+                                    "id": format!("{}:code-revert", page.route),
+                                }));
+                            })),
+                    )
+                    .child(
+                        Button::new("code-save")
+                            .small()
+                            .h(px(CONTROL_HEIGHT))
+                            .primary()
+                            .disabled(
+                                protected || unsaved == 0 || self.code_saving || code["validationError"].is_object(),
+                            )
+                            .label(tr("btn.save"))
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                let base_rev = base_rev.clone();
+                                let send_save = move |page: &mut OverlayPage, cx: &mut Context<OverlayPage>| {
+                                    page.code_saving = true;
+                                    send(json!({
+                                        "request": "StreamerzCoreAction",
+                                        "domain": "overlays",
+                                        "action": "save_code",
+                                        "itemId": page.id(),
+                                        "value": {"baseRev": base_rev},
+                                        "id": format!("{}:code-save", page.route),
+                                    }));
+                                    cx.notify();
+                                };
+                                if open_pages > 0 {
+                                    let owner = cx.entity().downgrade();
+                                    super::dialog::confirm(
+                                        window,
+                                        cx,
+                                        tr("btn.save").into(),
+                                        crate::i18n::trf(
+                                            "overlays.code.save_live_confirm",
+                                            &[("count", &open_pages.to_string())],
+                                        ),
+                                        false,
+                                        move |_, cx| {
+                                            let _ = owner.update(cx, |page, cx| send_save(page, cx));
+                                        },
+                                    );
+                                } else {
+                                    send_save(page, cx);
+                                }
+                            })),
+                    ),
             );
 
         Some(col.child(footer).into_any_element())

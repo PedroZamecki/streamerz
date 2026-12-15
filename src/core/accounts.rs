@@ -1944,6 +1944,7 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
             field
         }).collect::<Vec<_>>()});
     if p == P::Kick {
+        form["okLabel"] = tr("btn.save").into();
         let custom_idx = crate::kick::follows::FollowSource::CustomVps.index();
         if let Some(fields_arr) = form["fields"].as_array_mut() {
             // Conditional Custom VPS fields (indices 4, 5, 6).

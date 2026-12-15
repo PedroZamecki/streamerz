@@ -1185,9 +1185,9 @@ fn mcp(engine: &Rc<Engine>, view: &Value) -> (Vec<Value>, Value) {
         "options": MCP_TABS.iter().map(|(id, label)| json!({"id": id, "label": tr(label)})).collect::<Vec<_>>()});
     let mut tables = match selected {
         "assistant" => vec![mcp_assistant(engine)],
-        "agents" => vec![mcp_agents(engine)],
+        "agents" => vec![mcp_agents_default(engine), mcp_agents(engine)],
         _ => {
-            let (connection, tools) = mcp_server_tab(engine);
+            let (connection, tools) = mcp_server_tab(engine, view);
             vec![connection, tools]
         }
     };
@@ -1204,6 +1204,31 @@ fn mcp_assistant(engine: &Rc<Engine>) -> Value {
         "showTitle": true, "icon": "sparkles", "guide": "", "columns": [], "actions": [], "inline": inline,
         "rows": [{"id": "ai_assistant_settings", "kind": "ai_assistant_settings", "singleton": true,
             "name": tr("mcp.assistant.title"), "health": "standby", "text": tr("mcp.assistant.about")}]})
+}
+
+/// Compact default-assistant picker on the Agents tab.
+fn mcp_agents_default(engine: &Rc<Engine>) -> Value {
+    let inline = super::sections::agents_default(engine);
+    json!({"kind": "agent_default", "presentation": "settings", "domain": "mcp", "title": tr("mcp.agents.default_label"),
+        "showTitle": false, "icon": "star", "guide": "", "columns": [], "actions": [], "inline": inline,
+        "rows": [{"id": "agent_default", "kind": "agent_default", "singleton": true,
+            "name": tr("mcp.agents.default_label"), "health": "standby", "text": tr("mcp.assistant.agent_about")}]})
+}
+
+fn abbreviate_home(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    if !home.is_empty() {
+        let trimmed = home.trim_end_matches(['/', '\\']);
+        if let Some(rest) = raw.strip_prefix(trimmed) {
+            if rest.is_empty() || rest.starts_with(['/', '\\']) {
+                return format!("~{rest}");
+            }
+        }
+    }
+    raw
 }
 
 fn mcp_agents(engine: &Rc<Engine>) -> Value {
@@ -1257,7 +1282,7 @@ fn mcp_agents(engine: &Rc<Engine>) -> Value {
                     chat,
                     json!({"health": health, "text": state}),
                     skill,
-                    agent.file.display().to_string()]})
+                    abbreviate_home(&agent.file)]})
         })
         .collect();
     let mut agents = table(
@@ -1298,6 +1323,7 @@ fn mcp_agents(engine: &Rc<Engine>) -> Value {
         ],
     );
     agents["guide"] = tr("agents.intro").into();
+    agents["search"] = true.into();
     agents["detail"] = tr("agents.selection_hint").into();
     agents["detailStatus"] = true.into();
     agents["selectFirst"] = true.into();
@@ -1307,8 +1333,47 @@ fn mcp_agents(engine: &Rc<Engine>) -> Value {
     agents
 }
 
+fn format_tool_detail(name: &str) -> String {
+    let Some(tool) = super::mcp_tools::describe(name) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(desc) = tool["description"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(desc.to_owned());
+    }
+    let required: Vec<&str> = tool["inputSchema"]["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if let Some(props) = tool["inputSchema"]["properties"].as_object() {
+        if props.is_empty() {
+            parts.push(tr("mcp.tools.no_params").to_owned());
+        } else {
+            let mut lines = vec![format!("{}:", tr("mcp.tools.params_heading"))];
+            for (pname, pschema) in props {
+                let ptype = pschema["type"].as_str().unwrap_or("any");
+                let req = if required.contains(&pname.as_str()) {
+                    ", required"
+                } else {
+                    ""
+                };
+                let pdesc = pschema["description"].as_str().unwrap_or_default();
+                if pdesc.is_empty() {
+                    lines.push(format!("  {pname} ({ptype}{req})"));
+                } else {
+                    lines.push(format!("  {pname} ({ptype}{req}): {pdesc}"));
+                }
+            }
+            parts.push(lines.join("\n"));
+        }
+    }
+    parts.join("\n\n")
+}
+
 /// Streamerz's own MCP server: where it listens, and the tools it offers, each testable when it only reads.
-fn mcp_server_tab(engine: &Rc<Engine>) -> (Value, Value) {
+fn mcp_server_tab(engine: &Rc<Engine>, view: &Value) -> (Value, Value) {
     let server = mcp_server(engine);
     let url = mcp_url(&engine.config());
     let connection = json!({"kind": "mcp_connection", "presentation": "settings", "domain": "mcp", "title": tr("agents.cfg.title"),
@@ -1317,15 +1382,32 @@ fn mcp_server_tab(engine: &Rc<Engine>) -> (Value, Value) {
         "rows": [{"id": "mcp_connection", "kind": "mcp_connection", "singleton": true, "name": tr("agents.cfg.title"), "health": "standby",
             "text": trf("agents.cfg.about", &[("url", &url), ("command", &server.command)])}],
         "actions": [{"id": "copy_config", "label": tr("btn.copy_config"), "icon": "copy", "top": true}]});
+    let mut categories: Vec<&'static str> = Vec::new();
+    for name in super::mcp_tools::names() {
+        let cat = super::mcp_tools::category(name);
+        if !categories.contains(&cat) {
+            categories.push(cat);
+        }
+    }
+    let hidden_raw: Vec<&str> = view["mcp_tool"]["hidden"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let hidden: Vec<&str> = if categories.iter().all(|c| hidden_raw.contains(c)) {
+        Vec::new()
+    } else {
+        hidden_raw
+    };
     let rows = super::mcp_tools::names()
+        .filter(|name| !hidden.contains(&super::mcp_tools::category(name)))
         .map(|name| {
             let effect = super::mcp_tools::effect(name);
             let testable = super::mcp_tools::testable(name);
-            let about = super::mcp_tools::describe(name)
-                .and_then(|tool| tool["description"].as_str().map(str::to_owned))
-                .unwrap_or_default();
+            let detail = format_tool_detail(name);
             json!({"id": name, "name": name, "enabled": true, "can": {"test_call": testable.is_ok()},
-            "detail": about, "cells": [
+            "detail": detail, "cells": [
                 note("wrench", name),
                 crate::i18n::lookup(&format!("mcp.category.{}", super::mcp_tools::category(name))).unwrap_or_default(),
                 crate::i18n::lookup(&format!("ai.effect.{}", effect.id())).unwrap_or_default(),
@@ -1342,8 +1424,8 @@ fn mcp_server_tab(engine: &Rc<Engine>) -> (Value, Value) {
         vec![
             column("tool", "mcp.header.tool", 200),
             column("category", "mcp.header.category", 120),
-            column("effect", "mcp.header.effect", 220),
-            column("test", "mcp.header.test", 260),
+            column("effect", "mcp.header.effect", 200),
+            column("test", "mcp.header.test", 220),
         ],
         rows,
         vec![button("test_call", "mcp.btn.test_call", "play", true)],
@@ -1351,6 +1433,18 @@ fn mcp_server_tab(engine: &Rc<Engine>) -> (Value, Value) {
     tools["title"] = tr("mcp.tools.title").into();
     tools["showTitle"] = true.into();
     tools["guide"] = tr("mcp.tools.about").into();
+    tools["search"] = true.into();
+    tools["selectFirst"] = true.into();
+    tools["detailSide"] = true.into();
+    tools["detail"] = tr("mcp.tools.select_hint").into();
+    tools["filter"] = json!({
+        "options": categories.iter().map(|cat| json!({
+            "id": cat,
+            "label": crate::i18n::lookup(&format!("mcp.category.{cat}")).unwrap_or(*cat),
+            "icon": "tag",
+            "shown": !hidden.contains(cat),
+        })).collect::<Vec<_>>()
+    });
     (connection, tools)
 }
 

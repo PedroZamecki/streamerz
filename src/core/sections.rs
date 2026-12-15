@@ -588,18 +588,62 @@ fn donations(engine: &Rc<Engine>) -> Vec<Value> {
     ]
 }
 
-/// The MCP page's connection fields (address, port, route) as one row of inputs that save when left.
+/// The MCP page's connection fields (address, port, route) plus listener and password status.
 pub fn mcp_connection(config: &crate::Config, about: &str) -> Value {
     let field = |key: &str, label: &str, value: String| {
         row(key, label, "", json!({"type": "text", "value": value, "commit": true}))
     };
     let websocket = &config.websockets;
+    let failed = crate::error::active_list()
+        .into_iter()
+        .find(|entry| entry.key == "server.websocket");
+    let (listener_health, listener_text) = if websocket.auto_start && failed.is_none() {
+        ("up", tr("mcp.connection.listener_on"))
+    } else if failed.is_some() {
+        ("down", tr("mcp.connection.listener_off"))
+    } else {
+        ("off", tr("mcp.connection.listener_off"))
+    };
+    let auth_on = websocket.enable_auth && !websocket.auth_password.trim().is_empty();
+    let auth_text = tr(if auth_on {
+        "mcp.connection.auth_on"
+    } else {
+        "mcp.connection.auth_off"
+    });
     json!({"domain": "mcp", "sections": [{"title": "", "icon": "", "flow": true, "rows": [
+        json!({"status": {"health": listener_health, "text": format!("{listener_text} ({auth_text})")}}),
         field("address", tr("agents.cfg.address"), websocket.address.clone()),
         field("port", tr("agents.cfg.port"), websocket.port.to_string()),
         field("endpoint", tr("agents.cfg.route"), websocket.endpoint.clone()),
         json!({"about": about}),
     ]}]})
+}
+
+/// Compact default-assistant selector shown at the top of the Agents tab.
+pub fn agents_default(engine: &Rc<Engine>) -> Value {
+    let settings = engine.config().ai_assistant.clone();
+    let agents: Vec<(String, String)> = super::ai_assistant::choices(engine)
+        .into_iter()
+        .filter(|choice| choice.agent.is_some())
+        .map(|choice| (choice.id, choice.name))
+        .collect();
+    let rows = if agents.is_empty() {
+        vec![json!({"about": tr("mcp.assistant.no_agents")})]
+    } else {
+        let mut options = vec![tr("mcp.assistant.first_agent").to_owned()];
+        options.extend(agents.iter().map(|(_, name)| name.clone()));
+        let at = agents
+            .iter()
+            .position(|(id, _)| *id == settings.default_agent)
+            .map_or(0, |index| index + 1);
+        vec![row(
+            "ai_default_agent",
+            tr("mcp.agents.default_label"),
+            tr("mcp.assistant.agent_about"),
+            choice(at, options),
+        )]
+    };
+    json!({"domain": "mcp", "sections": [{"title": "", "icon": "", "flow": true, "rows": rows}]})
 }
 
 /// The assistant drawer's settings (AI & MCP, Assistant tab). The agents listed are those that can

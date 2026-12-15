@@ -192,9 +192,30 @@ impl Sections {
                 self.studio.doctor = item.into();
                 self.studio.feed.clear(window);
                 let page = cx.entity().downgrade();
+                let can_check = self.model["studio"]["connectionId"].is_string();
                 window.open_dialog(cx, move |shell, window, cx| {
                     let mut content = div();
                     let _ = page.update(cx, |p, cx| content = p.doctor(window, cx));
+                    let refresh_page = page.clone();
+                    let refresh = Button::new("doctor-refresh")
+                        .small()
+                        .h(px(CONTROL_HEIGHT))
+                        .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                        .label(tr("studio.check_again"))
+                        .disabled(!can_check)
+                        .on_click(move |_, _, cx| {
+                            let _ = refresh_page.update(cx, |p, cx| {
+                                p.studio_send("doctor.check", "", json!({}));
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element();
+                    let close = Button::new("doctor-close")
+                        .small()
+                        .h(px(CONTROL_HEIGHT))
+                        .primary()
+                        .label(tr("dialogs.close"))
+                        .on_click(|_, window, cx| dialog::dismiss(window, cx));
                     dialog::shell(shell, tr("doctor.title").to_owned(), 840., window, cx)
                         .child(dialog::body(
                             div()
@@ -203,7 +224,7 @@ impl Sections {
                                 .overflow_y_scroll()
                                 .child(content),
                         ))
-                        .footer(dialog::close_footer(cx))
+                        .footer(dialog::footer(Some(refresh), close, cx))
                 });
             }
             "local.plugin" => {
@@ -284,17 +305,17 @@ impl Sections {
         cx.notify();
     }
 
-    fn studio_table(
+    fn studio_columns_table(
         &mut self,
         key: &'static str,
-        title: &str,
+        columns: Vec<Value>,
         items: Vec<Value>,
         (width, limit): (f32, usize),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = items.len().clamp(1, limit);
-        let model = json!({"columns":[{"key":"name","label":title,"width":width}],"rows":items,"actions":[]});
+        let model = json!({"columns":columns,"rows":items,"actions":[]});
         let table = self
             .studio
             .tables
@@ -350,6 +371,25 @@ impl Sections {
             .into_any_element()
     }
 
+    fn studio_table(
+        &mut self,
+        key: &'static str,
+        title: &str,
+        items: Vec<Value>,
+        (width, limit): (f32, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.studio_columns_table(
+            key,
+            vec![json!({"key":"name","label":title,"width":width})],
+            items,
+            (width, limit),
+            window,
+            cx,
+        )
+    }
+
     fn doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let plugins = list(&self.model["studio"]["plugins"]);
         let selected = plugins
@@ -358,6 +398,10 @@ impl Sections {
             .or_else(|| plugins.first())
             .cloned()
             .unwrap_or_default();
+        let width = (f32::from(window.viewport_size().width) - 4. * SPACE_LG).min(780.);
+        let col_plugin = (width * 0.27).clamp(150., 210.).floor();
+        let col_status = (width * 0.21).clamp(120., 170.).floor();
+        let col_enables = (width - col_plugin - col_status).max(200.);
         let mut rows = Vec::new();
         for p in plugins {
             let mut cmds = vec![command(
@@ -370,34 +414,75 @@ impl Sections {
             for a in list(&p["actions"]) {
                 cmds.push(bind(a, text(&p["id"]), json!({})));
             }
-            let label = format!("{} ({})", text(&p["name"]), text(&p["status"]["label"]));
-            rows.push(table_row(text(&p["id"]), &label, "puzzle", &p["status"], cmds));
+            let name = text(&p["name"]).to_owned();
+            let status_label = text(&p["status"]["label"]).to_owned();
+            let benefit = text(&p["benefit"]).to_owned();
+            rows.push(json!({
+                "id": text(&p["id"]),
+                "name": name,
+                "commands": cmds,
+                "cells": [
+                    {"text": name, "icon": "puzzle", "tip": name},
+                    {"text": status_label, "health": p["status"]["health"], "tip": status_label},
+                    {"text": benefit, "tip": benefit}
+                ]
+            }));
         }
-        let width = (f32::from(window.viewport_size().width) - 4. * SPACE_LG).min(760.);
-        let table = self.studio_table("plugins", tr("doctor.plugin"), rows, (width, 8), window, cx);
+        let cols = vec![
+            json!({"key":"name","label":tr("doctor.plugin"),"width":col_plugin}),
+            json!({"key":"status","label":tr("doctor.status"),"width":col_status}),
+            json!({"key":"enables","label":tr("doctor.enables"),"width":col_enables}),
+        ];
+        let table = self.studio_columns_table("plugins", cols, rows, (width, 8), window, cx);
         let doctor = &self.model["studio"]["doctor"];
-        let mut view = stack_col().child(notice::note(text(&doctor["summary"]), cx));
-        if doctor["checked"].is_object() {
-            view = view.child(notice::note(text(&doctor["checked"]), cx));
+        let conn_id = self.model["studio"]["connectionId"].as_str().unwrap_or_default();
+        let conn_name = list(&self.model["studio"]["connections"])
+            .iter()
+            .find(|c| c["id"] == conn_id)
+            .and_then(|c| c["name"].as_str())
+            .unwrap_or_default();
+        let mut meta = row().gap(px(SPACE_MD));
+        if !conn_name.is_empty() {
+            meta = meta.child(notice::note(&trf("doctor.connection", &[("name", conn_name)]), cx));
         }
+        meta = meta.child(notice::note(text(&doctor["summary"]), cx));
+        if doctor["checked"].is_object() {
+            meta = meta.child(notice::note(text(&doctor["checked"]), cx));
+        }
+        let mut view = stack_col().child(meta);
         if self.model["studio"]["connectionId"].is_null() {
             view = view.child(notice::info(tr("doctor.offline"), cx));
         }
-        let mut view = view
-            .child(table)
-            .child(heading(text(&selected["name"]), cx))
-            .child(state(&selected["status"], cx))
-            .child(text(&selected["benefit"]).to_owned());
+        let benefit_text = text(&selected["benefit"]).to_owned();
+        let mut detail = stack_col()
+            .p(px(SPACE_MD))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::row_border(cx))
+            .bg(theme::row_surface(cx))
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading(text(&selected["name"]), cx))
+                    .child(state(&selected["status"], cx)),
+            )
+            .child(benefit_text.clone());
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(benefit_text);
         for line in list(&selected["evidence"]).iter().chain(list(&selected["guide"])) {
-            view = view.child(notice::note(text(line), cx));
+            let line_text = text(line).trim().to_owned();
+            if !line_text.is_empty() && seen.insert(line_text.clone()) {
+                detail = detail.child(notice::note(&line_text, cx));
+            }
         }
-        view.child(
-            row().children(
-                list(&selected["actions"])
-                    .iter()
-                    .map(|a| button(bind(a, text(&selected["id"]), json!({})), false, cx)),
-            ),
-        )
+        let actions: Vec<_> = list(&selected["actions"])
+            .iter()
+            .map(|a| button(bind(a, text(&selected["id"]), json!({})), false, cx))
+            .collect();
+        if !actions.is_empty() {
+            detail = detail.child(row().children(actions));
+        }
+        view.child(table).child(detail)
     }
 
     fn fields(&mut self, key: &str, fields: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Entity<Form> {
@@ -613,7 +698,7 @@ impl Sections {
         for (i, a) in list(&st["mixer"]).iter().enumerate() {
             let id = text(&a["id"]);
             let mut actions = vec![bind(&a["actions"][0], id, json!({"muted":a["muted"]!=true}))];
-            let slider = json!({"key":"volumeDb","label":trf("studio.db",&[("value",&a["volumeDb"].to_string())]),"value":a["volumeDb"],"widget":{"kind":"slider","min":-100,"max":26,"step":0.1}});
+            let slider = json!({"key":"volumeDb","label":"","value":a["volumeDb"],"widget":{"kind":"slider","min":-100,"max":26,"step":0.1,"suffix":" dB"}});
             actions.push(command("local.fields", tr("btn.save"), "check", id, json!({"key":id})));
             let next = match text(&a["monitor"]) {
                 "off" => "both",
@@ -669,9 +754,10 @@ impl Sections {
         }
         let empty = list(&st["mixer"]).is_empty();
         stack_col()
+            .gap(px(SPACE_XS))
             .child(heading(tr("studio.audio"), cx))
             .when(empty, |d| d.child(notice::note(tr("studio.no_mixer"), cx)))
-            .child(div().id("mix-scroll").max_h(px(168.)).overflow_y_scroll().child(strips))
+            .child(div().id("mix-scroll").w_full().pb(px(SPACE_SM)).child(strips))
     }
 
     fn right_pane(&mut self, model: &Value, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -740,8 +826,28 @@ impl Sections {
                 pane = pane
                     .child(notice::note(tr("studio.include_note"), cx))
                     .child(self.studio_table("outputs", tr("studio.include"), rows, (width, 10), window, cx));
+                let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
                 for d in list(&st["destinations"]).iter().filter(|d| d["limitation"].is_object()) {
-                    pane = pane.child(notice::note(text(&d["limitation"]), cx));
+                    let msg = text(&d["limitation"]).trim().to_owned();
+                    if msg.is_empty() {
+                        continue;
+                    }
+                    let name = text(&d["name"]).to_owned();
+                    if let Some((_, names)) = grouped.iter_mut().find(|(m, _)| *m == msg) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    } else {
+                        grouped.push((msg, vec![name]));
+                    }
+                }
+                for (msg, names) in grouped {
+                    let line = if names.is_empty() {
+                        msg
+                    } else {
+                        format!("{}: {msg}", names.join(", "))
+                    };
+                    pane = pane.child(notice::note(&line, cx));
                 }
                 pane = pane.child(self.manager(model, cx));
             }
@@ -841,6 +947,57 @@ fn fitted(size: &Value, width: f32, height: f32) -> (f32, f32, f32) {
     }
     let scale = (width / w).min(height / h);
     (w * scale, h * scale, scale)
+}
+
+/// Places schematic item label pills so overlapping layers (e.g. an overlay in the upper-left
+/// corner above a full-canvas game capture) never collide or wrap outside their box.
+/// Input `boxes` are in paint order (back-to-front): `(x, y, w, h, label)`.
+/// Returns `(label_x, label_y, max_w)` in stage coordinates for each item in the same index order.
+fn place_schematic_labels(boxes: &[(f32, f32, f32, f32, &str)], stage_w: f32, stage_h: f32) -> Vec<(f32, f32, f32)> {
+    const LABEL_H: f32 = 16.;
+    const PAD: f32 = 3.;
+    const GAP: f32 = 3.;
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut out = vec![(0., 0., 0.); boxes.len()];
+    // Assign front-most (smallest/topmost) layers first so overlays keep top-left and full-screen
+    // background layers step cleanly out from underneath them.
+    for (idx, &(bx, by, bw, bh, name)) in boxes.iter().enumerate().rev() {
+        let avail_w = (bw - 2. * PAD).clamp(24., (stage_w - bx - PAD).max(24.));
+        let est_w = (name.chars().count() as f32 * 6.5 + 10.).min(avail_w);
+        let lx = (bx + PAD).clamp(0., (stage_w - est_w).max(0.));
+        let min_y = (by + PAD).clamp(0., (stage_h - LABEL_H).max(0.));
+        let max_y = (by + bh - LABEL_H - PAD).clamp(min_y, (stage_h - LABEL_H).max(min_y));
+        let collides = |x: f32, y: f32, w: f32, placed: &[(f32, f32, f32, f32)]| -> bool {
+            placed.iter().any(|&(px, py, pw, ph)| {
+                x < px + pw + GAP && x + w + GAP > px && y < py + ph + GAP && y + LABEL_H + GAP > py
+            })
+        };
+        let mut ly = min_y;
+        if collides(lx, ly, est_w, &placed) {
+            let mut found = None;
+            let mut candidate = min_y;
+            for _ in 0..8 {
+                if !collides(lx, candidate, est_w, &placed) {
+                    found = Some(candidate);
+                    break;
+                }
+                candidate += LABEL_H + GAP;
+                if candidate > max_y {
+                    break;
+                }
+            }
+            if let Some(y_ok) = found {
+                ly = y_ok;
+            } else if !collides(lx, max_y, est_w, &placed) {
+                ly = max_y;
+            } else {
+                ly = (min_y + LABEL_H + GAP).min(max_y);
+            }
+        }
+        placed.push((lx, ly, est_w, LABEL_H));
+        out[idx] = (lx, ly, avail_w);
+    }
+    out
 }
 
 fn bounds_of(item: &Value) -> Option<(f32, f32, f32, f32)> {
@@ -964,12 +1121,17 @@ impl Sections {
                     .object_fit(ObjectFit::Contain),
             );
         }
-        for item in list(&scene["items"]).iter().rev().filter(|i| i["visible"] == true) {
+        let visible_items: Vec<&Value> = list(&scene["items"])
+            .iter()
+            .rev()
+            .filter(|i| i["visible"] == true)
+            .collect();
+        let mut item_boxes: Vec<(&Value, f32, f32, f32, f32)> = Vec::new();
+        for item in visible_items {
             let Some((x, y, iw, ih)) = bounds_of(item) else {
                 continue;
             };
-            let layer = text(&item["id"]).to_owned();
-            let selected = self.studio.selected == layer;
+            let layer = text(&item["id"]);
             let delta = self
                 .studio
                 .drag
@@ -977,23 +1139,49 @@ impl Sections {
                 .filter(|d| d.layer == layer)
                 .map(|d| d.delta)
                 .unwrap_or_default();
+            item_boxes.push((item, x * scale + delta.0, y * scale + delta.1, iw * scale, ih * scale));
+        }
+        let label_specs: Vec<(f32, f32, f32, f32, &str)> = item_boxes
+            .iter()
+            .map(|&(item, bx, by, bw, bh)| (bx, by, bw, bh, text(&item["name"])))
+            .collect();
+        let label_slots = place_schematic_labels(&label_specs, w, h);
+        for ((item, bx, by, bw, bh), (lx, ly, max_w)) in item_boxes.into_iter().zip(label_slots) {
+            let layer = text(&item["id"]).to_owned();
+            let selected = self.studio.selected == layer;
             let locked = item["locked"] == true;
             let target = id.clone();
+            let item_name = text(&item["name"]).to_owned();
             let mut box_el = div()
                 .id(SharedString::from(format!("item-{layer}")))
                 .absolute()
-                .left(px(x * scale + delta.0))
-                .top(px(y * scale + delta.1))
-                .w(px(iw * scale))
-                .h(px(ih * scale))
+                .left(px(bx))
+                .top(px(by))
+                .w(px(bw))
+                .h(px(bh))
                 .overflow_hidden()
                 .cursor_pointer()
                 .when(image.is_none(), |el| {
-                    el.bg(cx.theme().muted.opacity(0.8))
+                    el.bg(cx.theme().muted.opacity(0.65))
                         .border_1()
                         .border_color(cx.theme().border)
-                        .text_size(px(FONT_CAPTION))
-                        .child(text(&item["name"]).to_owned())
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px((lx - bx).max(2.)))
+                                .top(px((ly - by).max(2.)))
+                                .max_w(px(max_w))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(cx.theme().background.opacity(0.88))
+                                .text_color(theme::strong(cx))
+                                .text_size(px(FONT_CAPTION))
+                                .line_height(px(14.))
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(item_name.clone()),
+                        )
                 })
                 .when(selected, |el| el.border_2().border_color(cx.theme().ring));
             box_el = box_el.on_mouse_down(
@@ -1049,20 +1237,30 @@ impl Sections {
         let main = &st["canvases"][0];
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));
         let pair = vertical["inspectedId"].is_string();
-        let dual = pair && self.studio.dual.unwrap_or(width >= 460.);
+        let dual = pair && self.studio.dual.unwrap_or(width >= 640.);
         let mut tools = row();
         if pair {
-            tools = tools.child(button(
-                command(
-                    "local.dual",
-                    tr(if dual { "studio.single" } else { "studio.dual" }),
-                    "layout-template",
-                    "",
-                    json!({"dual":!dual}),
-                ),
-                false,
-                cx,
-            ));
+            let mut single_btn = command("local.dual", tr("studio.single"), "square", "", json!({"dual":false}));
+            single_btn["primary"] = (!dual).into();
+            let mut dual_btn = command(
+                "local.dual",
+                tr("studio.dual"),
+                "layout-template",
+                "",
+                json!({"dual":true}),
+            );
+            dual_btn["primary"] = dual.into();
+            tools = tools
+                .child(button(single_btn, false, cx))
+                .child(button(dual_btn, false, cx));
+            if !dual {
+                for c in [main, vertical] {
+                    let cid = text(&c["id"]);
+                    let mut pick = command("local.canvas", text(&c["name"]), "monitor-play", cid, json!({}));
+                    pick["primary"] = (c["id"] == active["id"]).into();
+                    tools = tools.child(button(pick, false, cx));
+                }
+            }
         }
         let on = self.studio.feed.fps > 0;
         let mut switch = local(
@@ -1108,7 +1306,7 @@ impl Sections {
                     cx,
                 ));
         }
-        let height = (f32::from(window.viewport_size().height) - 480.).clamp(200., 520.);
+        let height = (f32::from(window.viewport_size().height) - 525.).clamp(155., 400.);
         let mut images = div().flex().items_center().min_w_0().gap(px(SPACE_SM));
         if dual {
             self.demand(&[main, vertical], window, cx);
@@ -1164,55 +1362,146 @@ impl Sections {
         let step = d["step"].as_u64().unwrap_or(1);
         let r = &d["recipe"];
         let scope = json!({"revision":d["revision"]});
-        let mut panel = stack_col().child(heading(&trf("cutout.step", &[("step", &step.to_string())]), cx));
-        let mut footer = row();
-        let mut back = button(bind(&d["actions"][2], id, scope.clone()), false, cx);
+        let cancel_cmd = bind(&d["actions"][2], id, scope.clone());
+        let mut body_col = stack_col().gap(px(SPACE_MD));
+        let mut right_actions = row().gap(px(SPACE_SM));
         if step == 1 {
             let target = find(&st["canvases"], text(&d["canvasId"]));
-            panel = panel
+            let inputs_with_size: Value = list(&st["inputs"])
+                .iter()
+                .map(|inp| {
+                    let mut copy = inp.clone();
+                    if inp["size"].is_object() {
+                        copy["name"] = trf(
+                            "studio.size",
+                            &[
+                                ("name", text(&inp["name"])),
+                                ("width", &inp["size"]["width"].to_string()),
+                                ("height", &inp["size"]["height"].to_string()),
+                            ],
+                        )
+                        .into();
+                    }
+                    copy
+                })
+                .collect();
+            let chosen_input = find(&st["inputs"], text(&d["sourceId"]));
+            let chosen_scene = find(&target["scenes"], text(&d["sceneId"]));
+            let target_is_live = chosen_scene["program"] == true;
+            body_col = body_col
                 .child(notice::note(tr("cutout.source"), cx))
-                .child(choose_draft(d, &st["inputs"], "sourceId", &d["sourceId"], cx))
+                .child(choose_draft(d, &inputs_with_size, "sourceId", &d["sourceId"], cx));
+            if chosen_input["size"].is_object() {
+                body_col = body_col.child(notice::note(
+                    &trf(
+                        "studio.size",
+                        &[
+                            ("name", text(&chosen_input["name"])),
+                            ("width", &chosen_input["size"]["width"].to_string()),
+                            ("height", &chosen_input["size"]["height"].to_string()),
+                        ],
+                    ),
+                    cx,
+                ));
+            }
+            body_col = body_col
                 .child(notice::note(tr("cutout.target_canvas"), cx))
                 .child(choose_draft(d, &st["canvases"], "canvasId", &d["canvasId"], cx))
                 .child(notice::note(tr("cutout.target_scene"), cx))
-                .child(choose_draft(d, &target["scenes"], "sceneId", &d["sceneId"], cx));
+                .child(choose_draft(d, &target["scenes"], "sceneId", &d["sceneId"], cx))
+                .child(notice::info(tr("cutout.safe_note"), cx));
+            if target_is_live {
+                body_col = body_col.child(notice::warn("cutout-live-warn", tr("studio.on_program"), cx));
+            }
             if !r.is_null() {
-                footer = footer.child(button(update_draft(d, tr("field.next"), json!({"step":2})), false, cx));
+                let mut next = update_draft(d, tr("field.next"), json!({"step":2}));
+                next["primary"] = true.into();
+                right_actions = right_actions.child(button(next, false, cx));
             }
         } else {
-            footer = footer.child(back);
-            back = button(update_draft(d, tr("cutout.back"), json!({"step":step-1})), false, cx);
+            let back_btn = button(update_draft(d, tr("cutout.back"), json!({"step":step - 1})), false, cx);
+            right_actions = right_actions.child(back_btn);
             let crop = step == 2;
             let (key, region, size) = if crop {
                 ("cutout.region", &r["region"], &r["sourceSize"])
             } else {
                 ("cutout.place", &r["placement"], &r["targetSize"])
             };
-            let (w, h, k) = fitted(size, (self.fit - SPACE_LG).clamp(120., 560.), 230.);
+            let (w, h, k) = fitted(size, (self.fit - SPACE_LG * 4.).clamp(200., 520.), 200.);
             let n = |key: &str| region[key].as_f64().unwrap_or_default() as f32 * k;
-            let radius = match text(&r["shape"]["kind"]) {
-                "circle" | "ellipse" => n("width").min(n("height")) / 2.,
-                _ => r["shape"]["radiusPx"].as_f64().unwrap_or_default() as f32 * k,
+            let rx = n("x");
+            let ry = n("y");
+            let rw = n("width");
+            let rh = n("height");
+            let shape_kind = text(&r["shape"]["kind"]);
+            let radius = match shape_kind {
+                "circle" | "ellipse" => rw.min(rh) / 2.,
+                "rounded_rect" => r["shape"]["radiusPx"].as_f64().unwrap_or_default() as f32 * k,
+                _ => 0.,
+            };
+            let handle = |hx: f32, hy: f32| {
+                div()
+                    .absolute()
+                    .left(px(hx - 3.))
+                    .top(px(hy - 3.))
+                    .size(px(6.))
+                    .rounded(px(1.))
+                    .bg(cx.theme().primary)
+                    .border_1()
+                    .border_color(cx.theme().background)
+            };
+            let grid_line_v = |x_pos: f32| {
+                div()
+                    .absolute()
+                    .left(px(x_pos))
+                    .top(px(0.))
+                    .w(px(1.))
+                    .h_full()
+                    .bg(cx.theme().foreground.opacity(0.18))
+            };
+            let grid_line_h = |y_pos: f32| {
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(y_pos))
+                    .w_full()
+                    .h(px(1.))
+                    .bg(cx.theme().foreground.opacity(0.18))
             };
             let guide = div()
                 .relative()
                 .overflow_hidden()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(cx.theme().border)
                 .bg(cx.theme().muted)
                 .w(px(w))
                 .h(px(h))
+                .child(grid_line_v(w / 3.))
+                .child(grid_line_v(w * 2. / 3.))
+                .child(grid_line_h(h / 3.))
+                .child(grid_line_h(h * 2. / 3.))
                 .child(
                     div()
                         .absolute()
-                        .left(px(n("x")))
-                        .top(px(n("y")))
-                        .w(px(n("width")))
-                        .h(px(n("height")))
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
                         .rounded(px(radius))
-                        .bg(cx.theme().primary.opacity(0.15))
+                        .bg(cx.theme().primary.opacity(0.18))
                         .border_2()
                         .border_color(cx.theme().ring),
-                );
-            panel = panel.child(guide);
+                )
+                .child(handle(rx, ry))
+                .child(handle(rx + rw / 2., ry))
+                .child(handle(rx + rw, ry))
+                .child(handle(rx, ry + rh / 2.))
+                .child(handle(rx + rw, ry + rh / 2.))
+                .child(handle(rx, ry + rh))
+                .child(handle(rx + rw / 2., ry + rh))
+                .child(handle(rx + rw, ry + rh));
+            body_col = body_col.child(div().w_full().flex().justify_center().child(guide));
             let mut fields = vec![];
             for (i, (k, label)) in [
                 ("x", "cutout.x"),
@@ -1226,15 +1515,27 @@ impl Sections {
                 fields.push(field(k, label, &region[*k], i / 2));
             }
             if crop {
-                panel=panel.child(heading(tr("cutout.region"),cx)).child(choose_draft(d,&d["regions"],"regionPreset",&r["regionPreset"],cx))
-                    .child(heading(tr("cutout.shape"),cx)).child(choose_draft(d,&d["shapes"],"shapeKind",&r["shape"]["kind"],cx))
-                    .child(choose_draft(d,&json!([{"id":"auto","label":tr("cutout.auto")},{"id":"advanced","label":tr("cutout.advanced")},{"id":"builtin","label":tr("cutout.builtin")}]),"backend",&r["backend"],cx));
-                for (k, label) in [("radiusPx", "cutout.radius"), ("featherPx", "cutout.feather")] {
-                    fields.push(field(k, label, &r["shape"][k], 2));
+                body_col = body_col
+                    .child(heading(tr("cutout.region"), cx))
+                    .child(choose_draft(d, &d["regions"], "regionPreset", &r["regionPreset"], cx))
+                    .child(heading(tr("cutout.shape"), cx))
+                    .child(choose_draft(d, &d["shapes"], "shapeKind", &r["shape"]["kind"], cx))
+                    .child(choose_draft(
+                        d,
+                        &json!([{"id":"auto","label":tr("cutout.auto")},{"id":"advanced","label":tr("cutout.advanced")},{"id":"builtin","label":tr("cutout.builtin")}]),
+                        "backend",
+                        &r["backend"],
+                        cx,
+                    ));
+                if shape_kind == "rounded_rect" {
+                    fields.push(field("radiusPx", "cutout.radius", &r["shape"]["radiusPx"], 2));
                 }
-                footer = footer.child(button(update_draft(d, tr("field.next"), json!({"step":3})), false, cx));
+                fields.push(field("featherPx", "cutout.feather", &r["shape"]["featherPx"], 2));
+                let mut next = update_draft(d, tr("field.next"), json!({"step":3}));
+                next["primary"] = true.into();
+                right_actions = right_actions.child(button(next, false, cx));
             } else {
-                panel = panel.child(choose_draft(
+                body_col = body_col.child(choose_draft(
                     d,
                     &d["placements"],
                     "placementPreset",
@@ -1243,26 +1544,26 @@ impl Sections {
                 ));
                 if d["plan"].is_object() {
                     for line in list(&d["plan"]["creates"]).iter().chain(list(&d["plan"]["warnings"])) {
-                        panel = panel.child(notice::note(text(line), cx));
+                        body_col = body_col.child(notice::note(text(line), cx));
                     }
-                    panel = panel.child(state(&d["status"], cx));
+                    body_col = body_col.child(state(&d["status"], cx));
                     if d["status"]["reason"].is_object() {
-                        panel = panel.child(notice::info(text(&d["status"]["reason"]), cx));
+                        body_col = body_col.child(notice::info(text(&d["status"]["reason"]), cx));
                     }
-                    footer = footer.child(button(
-                        bind(
-                            &d["actions"][0],
-                            id,
-                            json!({"revision":d["revision"],"planId":d["plan"]["id"]}),
-                        ),
-                        false,
-                        cx,
-                    ));
+                    let mut apply = bind(
+                        &d["actions"][0],
+                        id,
+                        json!({"revision":d["revision"],"planId":d["plan"]["id"]}),
+                    );
+                    apply["primary"] = true.into();
+                    right_actions = right_actions.child(button(apply, false, cx));
                 } else {
-                    footer = footer.child(button(bind(&d["actions"][1], id, scope.clone()), false, cx));
+                    let mut plan = bind(&d["actions"][1], id, scope.clone());
+                    plan["primary"] = true.into();
+                    right_actions = right_actions.child(button(plan, false, cx));
                 }
             }
-            panel = panel.child(self.fields(key, fields, window, cx)).child(button(
+            body_col = body_col.child(self.fields(key, fields, window, cx)).child(button(
                 command(
                     "local.fields",
                     tr("studio.adjust"),
@@ -1287,7 +1588,7 @@ impl Sections {
                     cx,
                 ));
             }
-            panel = panel
+            body_col = body_col
                 .child(profiles)
                 .child(self.fields(
                     "cutout.profile",
@@ -1307,10 +1608,68 @@ impl Sections {
                     cx,
                 ));
         }
-        panel.child(
-            footer
-                .child(back)
-                .child(button(local("local.doctor", "doctor.title", "puzzle"), true, cx)),
+        let body_max_h = (f32::from(window.viewport_size().height) - 255.).clamp(240., 460.);
+        let header_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                row().gap(px(SPACE_SM)).child(heading(tr("cutout.open"), cx)).child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(theme::badge_bg(cx))
+                        .text_size(px(FONT_CAPTION))
+                        .text_color(theme::quiet(cx))
+                        .child(trf("cutout.step_of", &[("step", &step.to_string())])),
+                ),
+            )
+            .child(button(cancel_cmd.clone(), true, cx));
+        let left_actions = row()
+            .gap(px(SPACE_SM))
+            .child(button(cancel_cmd, false, cx))
+            .child(button(local("local.doctor", "doctor.title", "puzzle"), false, cx));
+        let footer_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .px(px(SPACE_LG))
+            .py(px(SPACE_SM))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(left_actions)
+            .child(right_actions);
+        div().w_full().flex().justify_center().py(px(SPACE_SM)).child(
+            div()
+                .id("cutout-wizard-dialog")
+                .w_full()
+                .max_w(px(760.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(header_bar)
+                .child(
+                    div()
+                        .id("cutout-wizard-body")
+                        .max_h(px(body_max_h))
+                        .overflow_y_scroll()
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_MD))
+                        .child(body_col),
+                )
+                .child(footer_bar),
         )
     }
 
@@ -1542,7 +1901,7 @@ impl Sections {
             deck = deck.child(
                 stack_col()
                     .w(px(center))
-                    .gap(px(SECTION_GAP))
+                    .gap(px(SPACE_SM))
                     .child(self.stage(st, active, center, window, cx))
                     .child(self.mixer(st, center, window, cx)),
             );
@@ -1556,7 +1915,7 @@ impl Sections {
 
 #[cfg(test)]
 mod tests {
-    use super::fitted;
+    use super::{fitted, place_schematic_labels};
     use serde_json::json;
 
     #[test]
@@ -1568,5 +1927,24 @@ mod tests {
         let (w, h, _) = fitted(&json!({"width":1080,"height":1920}), 160., 300.);
         assert_eq!(w, 160.);
         assert!((h - 284.444).abs() < 0.01);
+    }
+
+    #[test]
+    fn schematic_labels_never_overlap_when_boxes_share_origin() {
+        // Back-to-front: full-canvas Game Capture, then upper-left Overlay Clock.
+        let boxes = [
+            (0., 0., 360., 202.5, "Game Capture"),
+            (0., 0., 80., 28., "Overlay Clock"),
+        ];
+        let placed = place_schematic_labels(&boxes, 360., 202.5);
+        assert_eq!(placed.len(), 2);
+        let (gx, gy, _) = placed[0];
+        let (ox, oy, _) = placed[1];
+        // Overlay Clock keeps the upper-left corner; Game Capture shifts cleanly below it.
+        assert!(oy <= 4., "expected foreground overlay near top-left, got y={oy}");
+        assert!(
+            gy >= oy + 16.,
+            "background label ({gx},{gy}) overlaps foreground label ({ox},{oy})"
+        );
     }
 }

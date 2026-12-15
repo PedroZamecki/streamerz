@@ -560,7 +560,9 @@ fn state_name(assistant: &Assistant, has_agent: bool) -> &'static str {
 }
 
 /// The context strip: what goes with the next message from the page `origin`.
-fn context(engine: &Rc<Engine>, assistant: &mut Assistant, origin: &Value, include: bool) -> Value {
+/// `collected` is computed outside `STATE`'s `RefCell` borrow so collecting context from pages like
+/// `mcp` (`agents` tab) can safely read `ai_assistant::tests()` without re-entering `STATE`.
+fn context(assistant: &mut Assistant, origin: &Value, include: bool, collected: Option<(String, Summary)>) -> Value {
     if !include {
         return json!({"state": "off", "summary": tr("ai.context.off"), "packet": null});
     }
@@ -568,15 +570,7 @@ fn context(engine: &Rc<Engine>, assistant: &mut Assistant, origin: &Value, inclu
     if domain.is_empty() {
         return json!({"state": "off", "summary": tr("ai.context.none"), "packet": null});
     }
-    let key = format!("{domain}:{}", origin["view"]);
-    if assistant.summary.as_ref().is_none_or(|(known, _)| *known != key) {
-        let made = ai_context::collect(
-            engine,
-            domain,
-            &origin["view"],
-            origin["generation"].as_u64().unwrap_or(0),
-        )
-        .map(|packet| (packet.summary, packet.json.len()));
+    if let Some((key, made)) = collected {
         assistant.summary = Some((key, made));
     }
     let pinned = assistant.pins.iter().find(|(_, packet)| packet.domain == domain);
@@ -600,6 +594,27 @@ fn context(engine: &Rc<Engine>, assistant: &mut Assistant, origin: &Value, inclu
 /// `origin: {domain, view, generation}`).
 pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
     let settings = engine.config().ai_assistant.clone();
+    let origin = &view["origin"];
+    let domain = origin["domain"].as_str().unwrap_or_default();
+    let need_summary = if settings.enabled && settings.include_context && !domain.is_empty() {
+        let key = format!("{domain}:{}", origin["view"]);
+        let stale = with(engine, |assistant| {
+            assistant.summary.as_ref().is_none_or(|(known, _)| *known != key)
+        })
+        .unwrap_or(false);
+        stale.then(|| {
+            let made = ai_context::collect(
+                engine,
+                domain,
+                &origin["view"],
+                origin["generation"].as_u64().unwrap_or(0),
+            )
+            .map(|packet| (packet.summary, packet.json.len()));
+            (key, made)
+        })
+    } else {
+        None
+    };
     let model = with(engine, |assistant| {
         if let Some(id) = view["sessionId"]
             .as_str()
@@ -648,7 +663,7 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
             .collect();
         let state = state_name(assistant, agent.is_some());
         let domain = view["origin"]["domain"].as_str().unwrap_or_default();
-        let context = context(engine, assistant, &view["origin"], settings.include_context);
+        let context = context(assistant, origin, settings.include_context, need_summary);
         let change = assistant.change.as_ref().map(|change| {
             let ours = super::undo::depth() == change.after;
             json!({"id": change.id, "target": change.target, "undo": ours,
@@ -801,6 +816,31 @@ fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
     let default_mode = engine.config().ai_assistant.approval_mode;
     let origin = &value["origin"];
     let wanted = string(value, "agentId").to_owned();
+    let pin_id = value["packetId"].as_str().filter(|id| !id.is_empty());
+    let origin_domain = origin["domain"].as_str().unwrap_or_default();
+    // Collect live context outside STATE's borrow so page models (such as mcp/agents) never re-enter STATE.
+    let live_packet = if include && pin_id.is_none() && !origin_domain.is_empty() {
+        Some(
+            ai_context::collect(
+                engine,
+                origin_domain,
+                &origin["view"],
+                origin["generation"].as_u64().unwrap_or(0),
+            )
+            .map_err(|refused| match refused {
+                Refused::Oversize(size, limit) => trf(
+                    "ai.context.size",
+                    &[
+                        ("size", &super::pages::size(size as u64)),
+                        ("limit", &super::pages::size(limit as u64)),
+                    ],
+                ),
+                Refused::Failed(reason) => reason,
+            })?,
+        )
+    } else {
+        None
+    };
     let prepared = with(engine, |assistant| -> Result<_, String> {
         if assistant.turn.is_some() {
             return Err(tr("ai.send.busy").into());
@@ -815,31 +855,19 @@ fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
         let (name, backend) = backend(engine, &agent).ok_or(tr("ai.agent.unavailable"))?;
         // The page: the bytes that were inspected, else read now and frozen.
         let packet = if include {
-            let domain = origin["domain"].as_str().unwrap_or_default();
-            match value["packetId"].as_str().filter(|id| !id.is_empty()) {
+            match pin_id {
                 Some(id) => {
                     let (_, packet) = assistant
                         .pins
                         .iter()
                         .find(|(pin, _)| pin == id)
                         .ok_or(tr("ai.context.changed"))?;
-                    if packet.domain != domain {
+                    if packet.domain != origin_domain {
                         return Err(tr("ai.context.changed").into());
                     }
                     Some(packet.clone())
                 }
-                None if domain.is_empty() => None,
-                None => Some(
-                    ai_context::collect(engine, domain, &origin["view"], origin["generation"].as_u64().unwrap_or(0)).map_err(
-                        |refused| match refused {
-                            Refused::Oversize(size, limit) => trf(
-                                "ai.context.size",
-                                &[("size", &super::pages::size(size as u64)), ("limit", &super::pages::size(limit as u64))],
-                            ),
-                            Refused::Failed(reason) => reason,
-                        },
-                    )?,
-                ),
+                None => live_packet,
             }
         } else {
             None
@@ -1347,6 +1375,37 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value) -> Result<Value, St
     if !enabled(engine) {
         return Err(tr("ai.off").into());
     }
+    if action == "inspect" {
+        let origin = &value["origin"];
+        let domain = string(origin, "domain");
+        let packet = ai_context::collect(
+            engine,
+            domain,
+            &origin["view"],
+            origin["generation"].as_u64().unwrap_or(0),
+        )
+        .map_err(|refused| match refused {
+            Refused::Oversize(size, limit) => trf(
+                "ai.context.size",
+                &[
+                    ("size", &super::pages::size(size as u64)),
+                    ("limit", &super::pages::size(limit as u64)),
+                ],
+            ),
+            Refused::Failed(reason) => reason,
+        })?;
+        return with(engine, |assistant| {
+            let id = assistant.id("packet");
+            let answer = json!({"packetId": id, "json": packet.json, "bytes": packet.bytes(), "withheld": packet.withheld,
+                "summary": packet.summary, "limitBytes": ai_context::LIMIT, "domain": packet.domain});
+            assistant.pins.retain(|(_, pin)| pin.domain == packet.domain);
+            assistant.pins.truncate(1);
+            assistant.pins.push((id, packet));
+            assistant.changed();
+            answer
+        })
+        .ok_or_else(|| tr("ai.off").into());
+    }
     let mut prompts = Vec::new();
     let result = with(engine, |assistant| -> Result<Value, String> {
         let done = json!({"state": "done"});
@@ -1371,7 +1430,10 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value) -> Result<Value, St
                 if title.is_empty() {
                     return Err(tr("ai.chat.title_empty").into());
                 }
-                assistant.session(string(value, "sessionId")).ok_or(tr("ai.chat.gone"))?.title = title;
+                assistant
+                    .session(string(value, "sessionId"))
+                    .ok_or(tr("ai.chat.gone"))?
+                    .title = title;
                 done
             }
             "delete_chat" => {
@@ -1418,25 +1480,6 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value) -> Result<Value, St
                 prompts.push(prompt);
                 done
             }
-            "inspect" => {
-                let origin = &value["origin"];
-                let domain = string(origin, "domain");
-                let packet = ai_context::collect(engine, domain, &origin["view"], origin["generation"].as_u64().unwrap_or(0))
-                    .map_err(|refused| match refused {
-                        Refused::Oversize(size, limit) => trf(
-                            "ai.context.size",
-                            &[("size", &super::pages::size(size as u64)), ("limit", &super::pages::size(limit as u64))],
-                        ),
-                        Refused::Failed(reason) => reason,
-                    })?;
-                let id = assistant.id("packet");
-                let answer = json!({"packetId": id, "json": packet.json, "bytes": packet.bytes(), "withheld": packet.withheld,
-                    "summary": packet.summary, "limitBytes": ai_context::LIMIT, "domain": packet.domain});
-                assistant.pins.retain(|(_, pin)| pin.domain == packet.domain);
-                assistant.pins.truncate(1);
-                assistant.pins.push((id, packet));
-                answer
-            }
             "unpin" => {
                 assistant.pins.clear();
                 done
@@ -1447,7 +1490,11 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value) -> Result<Value, St
             }
             "undo" => {
                 let id = string(value, "changeId");
-                let change = assistant.change.as_ref().filter(|change| change.id == id).ok_or(tr("ai.tool.undo_stale"))?;
+                let change = assistant
+                    .change
+                    .as_ref()
+                    .filter(|change| change.id == id)
+                    .ok_or(tr("ai.tool.undo_stale"))?;
                 if super::undo::depth() != change.after {
                     return Err(tr("ai.tool.undo_stale").into());
                 }
@@ -1468,7 +1515,12 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value) -> Result<Value, St
 
 /// What Test agent found this run, by agent id: whether it answered, and what it said.
 pub fn tests() -> Vec<(String, bool, String)> {
-    with_existing(|assistant| assistant.tests.clone()).unwrap_or_default()
+    STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|state| state.as_ref().map(|assistant| assistant.tests.clone()))
+            .unwrap_or_default()
+    })
 }
 
 /// Test agent: a capability check only, no message to a provider. Its result shows in the lists.
@@ -1927,6 +1979,32 @@ mod tests {
             let prompt = &prompts.borrow()[0];
             assert!(prompt.contains("draft-context") && prompt.contains("d1") && !prompt.contains("x.test"));
             assert!(open_with_context(&self::engine(false), "x", Value::Null).is_err());
+            use_backend(None);
+            shut_down();
+        });
+    }
+
+    #[test]
+    fn reading_inspecting_and_sending_from_mcp_agents_never_reenters_state() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            shut_down();
+            let engine = engine(true);
+            let origin = json!({"domain": "mcp", "view": {"tab": "agents"}, "generation": 1});
+            // Previously panicked with "RefCell already borrowed" when mcp_agents called tests().
+            let model = read(&engine, &json!({"origin": origin}));
+            assert_eq!(model["enabled"], true);
+            assert!(model["context"]["state"].is_string());
+            let inspected = act(&engine, "inspect", &json!({"origin": origin})).unwrap();
+            assert_eq!(inspected["domain"], "mcp");
+            let prompts = fake(&engine, vec![], false);
+            send(
+                &engine,
+                &json!({"agentId": "fake", "text": "Check my MCP agents", "origin": origin}),
+            )
+            .unwrap();
+            settle().await;
+            assert!(!prompts.borrow().is_empty());
             use_backend(None);
             shut_down();
         });
