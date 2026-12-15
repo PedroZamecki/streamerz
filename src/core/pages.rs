@@ -1441,7 +1441,18 @@ fn mcp_server_tab(engine: &Rc<Engine>, view: &Value) -> (Value, Value) {
         "options": categories.iter().map(|cat| json!({
             "id": cat,
             "label": crate::i18n::lookup(&format!("mcp.category.{cat}")).unwrap_or(*cat),
-            "icon": "tag",
+            "icon": match *cat {
+                "setup" => "sliders-horizontal",
+                "automation" => "zap",
+                "core" => "settings",
+                "chat" => "message-square",
+                "obs" => "monitor-play",
+                "overlays" => "layers",
+                "media" => "music",
+                "assistant" => "sparkles",
+                "advanced" => "terminal",
+                _ => "tag",
+            },
             "shown": !hidden.contains(cat),
         })).collect::<Vec<_>>()
     });
@@ -2506,6 +2517,27 @@ mod tests {
                 }
             }
             assert!(read(&engine, "nothing").is_err());
+        });
+    }
+
+    #[test]
+    fn mcp_tool_category_filters_use_distinct_icons() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let (_, tools) = mcp_server_tab(&engine, &json!({}));
+            let options = tools["filter"]["options"].as_array().unwrap();
+            assert!(!options.is_empty());
+            let mut seen = std::collections::HashSet::new();
+            for opt in options {
+                let icon = opt["icon"].as_str().unwrap();
+                assert_ne!(icon, "tag", "category {:?} fell back to generic tag icon", opt["id"]);
+                assert!(
+                    seen.insert(icon.to_owned()),
+                    "duplicate category icon {icon:?} on {:?}",
+                    opt["id"]
+                );
+            }
         });
     }
 }

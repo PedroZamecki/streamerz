@@ -603,6 +603,7 @@ impl Sections {
         }
         let actions: Vec<_> = list(&selected["actions"])
             .iter()
+            .filter(|a| text(&a["id"]) != "doctor.check")
             .map(|a| button(bind(a, text(&selected["id"]), json!({})), false, cx))
             .collect();
         if !actions.is_empty() {
@@ -1333,8 +1334,9 @@ impl Gesture {
 }
 
 fn place_schematic_labels(boxes: &[(f32, f32, f32, f32, &str)], stage_w: f32, stage_h: f32) -> Vec<(f32, f32, f32)> {
-    // Reserve the actual clipping width. If all rows are occupied, omit the
-    // lowest label instead of painting over a higher one.
+    // Reserve the actual clipping width. Prefer spots clear of foreground boxes
+    // so a background label never crosses a smaller overlay or its center icon;
+    // if none fit, fall back to avoiding only foreground label pills.
     let mut slots = vec![(0., 0., 0.); boxes.len()];
     for (i, &(x, y, w, h, name)) in boxes.iter().enumerate().rev() {
         let left = x.max(0.) + 4.;
@@ -1342,15 +1344,40 @@ fn place_schematic_labels(boxes: &[(f32, f32, f32, f32, &str)], stage_w: f32, st
         if width < 32. {
             continue;
         }
-        let mut top = y.max(0.) + 4.;
-        while top + 20. <= (y + h).min(stage_h) {
-            if slots[i + 1..].iter().all(|&(a, b, c)| {
+        let max_y = (y + h).min(stage_h);
+        let clear_of_pills = |top: f32| {
+            slots[i + 1..].iter().all(|&(a, b, c)| {
                 c == 0. || a + c + 4. <= left || a >= left + width + 4. || b + 24. <= top || b >= top + 24.
-            }) {
-                slots[i] = (left, top, width);
+            })
+        };
+        let mut placed = None;
+        let mut top = y.max(0.) + 4.;
+        while top + 20. <= max_y {
+            let blocker = boxes[i + 1..].iter().find(|&&(bx, by, bw, bh, _)| {
+                bx + bw + 4. > left && bx < left + width + 4. && by + bh + 4. > top && by < top + 24.
+            });
+            if let Some(&(_, by, _, bh, _)) = blocker {
+                top = (top + 24.).max(by + bh + 6.);
+                continue;
+            }
+            if clear_of_pills(top) {
+                placed = Some((left, top, width));
                 break;
             }
             top += 24.;
+        }
+        if placed.is_none() {
+            let mut top = y.max(0.) + 4.;
+            while top + 20. <= max_y {
+                if clear_of_pills(top) {
+                    placed = Some((left, top, width));
+                    break;
+                }
+                top += 24.;
+            }
+        }
+        if let Some(slot) = placed {
+            slots[i] = slot;
         }
     }
     slots
@@ -2426,7 +2453,7 @@ impl Sections {
         let active = find(&st["canvases"], &self.studio.canvas);
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));
         let dual = self.studio.dual && vertical["inspectedId"].is_string();
-        let height = (f32::from(window.viewport_size().height) - if width < 720. { 506. } else { 338. }).max(125.);
+        let height = (f32::from(window.viewport_size().height) - if width < 720. { 520. } else { 388. }).max(125.);
         let focus = self.studio.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let mut mat = div()
             .flex()
@@ -2516,6 +2543,22 @@ mod tests {
         assert!(
             gy >= oy + 16.,
             "background label ({gx},{gy}) overlaps foreground label ({ox},{oy})"
+        );
+    }
+
+    #[test]
+    fn background_label_clears_foreground_box_when_room_below() {
+        let boxes = [
+            (0., 0., 760., 428., "Game Capture (1920 x 1080)"),
+            (16., 16., 185., 72., "Overlay Clock (460 x 180)"),
+        ];
+        let placed = place_schematic_labels(&boxes, 760., 428.);
+        let (_, gy, _) = placed[0];
+        let (_, oy, _) = placed[1];
+        assert!(oy <= 20.5);
+        assert!(
+            gy >= 88.,
+            "background label at y={gy} should clear foreground box bottom (88)"
         );
     }
 }

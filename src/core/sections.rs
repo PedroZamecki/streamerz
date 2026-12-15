@@ -1010,14 +1010,14 @@ mod tests {
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             let model = mcp_connection(&engine.config(), "about");
-            let keys: Vec<_> = model["sections"][0]["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["key"].clone())
-                .collect();
-            assert_eq!(keys[..3], [json!("address"), json!("port"), json!("endpoint")]);
-            assert_eq!(model["sections"][0]["rows"][1]["control"]["commit"], true);
+            let rows = model["sections"][0]["rows"].as_array().unwrap();
+            assert!(rows[0]["status"]["health"].is_string());
+            let keys: Vec<_> = rows.iter().filter_map(|row| row["key"].as_str()).collect();
+            assert_eq!(keys, ["address", "port", "endpoint"]);
+            assert_eq!(
+                rows.iter().find(|row| row["key"] == "port").unwrap()["control"]["commit"],
+                true
+            );
             assert!(set(&engine, "mcp", "port", &json!("abc")).is_err());
             assert!(set(&engine, "mcp", "port", &json!("0")).is_err());
             assert!(set(&engine, "mcp", "port", &json!(8110)).is_err());

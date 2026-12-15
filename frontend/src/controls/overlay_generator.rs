@@ -1392,6 +1392,7 @@ impl Render for OverlayGeneratorPage {
             .justify_between()
             .gap(px(SPACE_SM))
             .pt(px(SPACE_SM))
+            .pr(px(56.))
             .border_t_1()
             .border_color(theme::row_border(cx))
             .child(

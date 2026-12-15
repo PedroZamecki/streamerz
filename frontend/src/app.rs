@@ -210,6 +210,10 @@ impl Frontend {
     }
 
     fn toggle_assistant(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = &self.assistant_workspace {
+            ws.update(cx, |drawer, cx| drawer.focus(window, cx));
+            return;
+        }
         if self.drawer(cx).is_some() {
             self.close_assistant(window, cx);
         } else {
@@ -218,6 +222,10 @@ impl Frontend {
     }
 
     fn open_assistant(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<AiDrawer>> {
+        if let Some(ws) = &self.assistant_workspace {
+            ws.update(cx, |drawer, cx| drawer.focus(window, cx));
+            return Some(ws.clone());
+        }
         let launcher = self.assistant.as_ref()?;
         if let Some(drawer) = self.drawer(cx) {
             drawer.update(cx, |drawer, cx| drawer.focus(window, cx));
@@ -1800,9 +1808,10 @@ impl Render for Frontend {
                     .child(content),
             )
             .child(bar)
-            .when_some(self.assistant.as_ref(), |root, launcher| {
-                root.child(launcher.clone().cached(StyleRefinement::default().absolute().inset_0()))
-            })
+            .when_some(
+                self.assistant.as_ref().filter(|_| self.assistant_workspace.is_none()),
+                |root, launcher| root.child(launcher.clone().cached(StyleRefinement::default().absolute().inset_0())),
+            )
     }
 }
 
@@ -2008,6 +2017,52 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("ask-ai").is_none());
             assert!(window.try_find("ai-drawer").is_none());
+        })
+        .unwrap();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn the_floating_launcher_hides_while_the_assistant_workspace_is_open(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext};
+        let (window, frontend) = open_wide(cx, 1280.);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |app, cx| {
+                app.set_assistant(true, cx);
+                app.selected = "MCP".into();
+                let gen = app.generation;
+                app.apply(
+                    json!({
+                        "id": format!("page:{gen}"),
+                        "status": "ok",
+                        "domain": "mcp",
+                        "tabs": {
+                            "selected": "assistant",
+                            "options": [{"id": "assistant", "label": "Assistant"}]
+                        },
+                        "tables": [{
+                            "kind": "ai_assistant_settings",
+                            "domain": "mcp",
+                            "tab": "assistant",
+                            "presentation": "settings",
+                            "columns": [],
+                            "rows": [],
+                            "actions": []
+                        }]
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(
+                frontend.read(cx).assistant_workspace.is_some(),
+                "AI & MCP Assistant tab should open the embedded workspace"
+            );
+            assert!(
+                window.try_find("ask-ai").is_none(),
+                "floating Ask AI button must hide when the full Assistant workspace is on screen"
+            );
         })
         .unwrap();
     }
