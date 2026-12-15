@@ -1,6 +1,5 @@
-//! The assistant drawer: a chat with an AI agent about the page that is open, beside the page (a
-//! dialog-like panel over it in a narrow window). The core runs the agent and keeps the chat
-//! (`ai_assistant`); this shows it and sends what is typed. It exists only while open.
+//! Floating launcher and chat. The embedded workspace shares the conversation controls.
+//! The core owns the transcript and agent.
 use crate::i18n::{tr, trf};
 use crate::send;
 use crate::theme::{
@@ -16,21 +15,224 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::{json, Value};
 
-/// What the drawer asks of the window.
-pub enum DrawerEvent {
-    Close,
-    Expand,
-}
-impl EventEmitter<DrawerEvent> for AiDrawer {}
+const BUTTON: f32 = 44.;
+const INSET: f32 = 12.;
+const BOTTOM: f32 = 52.;
+const GAP: f32 = 10.;
 
-/// The drawer's width beside the page, by window width; None: it goes over the page.
-pub fn width_for(viewport: f32) -> Option<f32> {
-    if viewport >= 1024. {
-        Some(380.)
-    } else if viewport >= 860. {
-        Some(320.)
+#[derive(Default)]
+pub struct AiLauncher {
+    pub drawer: Option<Entity<AiDrawer>>,
+    pub expand_draft: Option<String>,
+    anchor: Option<Point<f32>>,
+    press: Option<Press>,
+    health: Option<&'static str>,
+}
+
+struct Press {
+    pointer: Point<Pixels>,
+    button: Point<Pixels>,
+    dragged: bool,
+}
+
+impl Press {
+    fn moved(&mut self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        let delta = position - self.pointer;
+        self.dragged |= f32::from(delta.x).powi(2) + f32::from(delta.y).powi(2) >= 25.;
+        self.dragged.then(|| self.button + delta)
+    }
+}
+
+/// The range of top-left positions, excluding the bottom bar.
+fn travel(viewport: Size<Pixels>) -> Point<f32> {
+    point(
+        (f32::from(viewport.width) - BUTTON - INSET * 2.).max(0.),
+        (f32::from(viewport.height) - BUTTON - INSET - BOTTOM).max(0.),
+    )
+}
+
+fn anchor(position: Point<Pixels>, viewport: Size<Pixels>) -> Point<f32> {
+    let span = travel(viewport);
+    let ratio = |p: Pixels, max: f32| ((f32::from(p) - INSET) / max.max(1.)).clamp(0., 1.);
+    point(ratio(position.x, span.x), ratio(position.y, span.y))
+}
+
+fn button_position(anchor: Option<Point<f32>>, viewport: Size<Pixels>) -> Point<Pixels> {
+    let span = travel(viewport);
+    let offset = match anchor {
+        Some(ratio) => point(span.x * ratio.x, span.y * ratio.y),
+        None => point((span.x - 8.).max(0.), (span.y - 4.).max(0.)),
+    };
+    point(px(INSET + offset.x.round()), px(INSET + offset.y.round()))
+}
+
+fn bubble_bounds(button: Point<Pixels>, viewport: Size<Pixels>) -> Bounds<Pixels> {
+    let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
+    let (x, y) = (f32::from(button.x), f32::from(button.y));
+    let width = (w - 32.).clamp(300., 400.).min((w - INSET * 2.).max(0.));
+    let height = (h - 110.).clamp(340., 560.).min((h - BOTTOM - INSET).max(0.));
+    let right = x + BUTTON / 2. >= w / 2.;
+    let aligned = if right { x + BUTTON - width } else { x };
+    let left = aligned.clamp(INSET, (w - width - INSET).max(INSET));
+    let above = y - GAP - INSET;
+    let below = h - BOTTOM - y - BUTTON - GAP;
+    // Near the middle neither side may have enough height. Keep the button reachable
+    // beside the chat when possible, otherwise use the taller available strip.
+    let (left, top, height) = if above >= height {
+        (left, y - GAP - height, height)
+    } else if below >= height {
+        (left, y + BUTTON + GAP, height)
+    } else if x >= INSET + width + GAP || w - x - BUTTON >= INSET + width + GAP {
+        let side = if right { x - GAP - width } else { x + BUTTON + GAP };
+        (
+            side,
+            (y + (BUTTON - height) / 2.).clamp(INSET, (h - height - BOTTOM).max(INSET)),
+            height,
+        )
+    } else if above > below {
+        (left, INSET, above.max(0.))
     } else {
-        None
+        (left, y + BUTTON + GAP, below.max(0.))
+    };
+    Bounds::new(point(px(left), px(top)), size(px(width), px(height)))
+}
+
+impl AiLauncher {
+    pub fn set_health(&mut self, state: &'static str, cx: &mut Context<Self>) {
+        if self.health != Some(state) {
+            self.health = Some(state);
+            cx.notify();
+        }
+    }
+
+    fn move_button(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        if let Some(position) = self.press.as_mut().and_then(|press| press.moved(position)) {
+            let next = Some(anchor(position, window.viewport_size()));
+            if next != self.anchor {
+                self.anchor = next;
+                cx.notify();
+            }
+        }
+    }
+
+    fn release(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.press.is_none() {
+            return;
+        }
+        self.move_button(event.position, window, cx);
+        if self.press.take().is_some_and(|press| !press.dragged) {
+            window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+impl Render for AiLauncher {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let at = button_position(self.anchor, viewport);
+        let open = self.drawer.is_some();
+        let button = Bounds::new(at, size(px(BUTTON), px(BUTTON)));
+        let surface = cx.theme().background;
+        let accent = cx.theme().primary;
+        let (_, color) = super::health::appearance(self.health.unwrap_or("standby"), cx);
+        let mut layer = div().absolute().inset_0();
+        if let Some(drawer) = &self.drawer {
+            let bounds = bubble_bounds(at, viewport);
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(bounds.origin.x)
+                    .top(bounds.origin.y)
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .occlude()
+                    .rounded(px(12.))
+                    .shadow_lg()
+                    .on_mouse_down_out(move |event, window, cx| {
+                        if !button.contains(&event.position) && !window.has_active_dialog(cx) {
+                            window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
+                        }
+                    })
+                    .child(drawer.clone()),
+            );
+        }
+        let fab = div()
+            .id("ask-ai")
+            .test_support()
+            .role(Role::Button)
+            .aria_label(tr("ai.ask"))
+            .absolute()
+            .left(at.x)
+            .top(at.y)
+            .size(px(BUTTON))
+            .occlude()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(if open { accent } else { cx.theme().border })
+            .shadow_md()
+            .bg(if open { accent } else { surface })
+            .text_color(if open {
+                cx.theme().primary_foreground
+            } else {
+                cx.theme().foreground
+            })
+            .hover(move |style| style.border_color(accent))
+            .tooltip(super::tip::tip(tr("ai.ask_tooltip"), true))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.press = Some(Press {
+                        pointer: event.position,
+                        button: at,
+                        dragged: false,
+                    });
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+            .on_click(|event, window, cx| {
+                if !matches!(event, ClickEvent::Mouse(_)) {
+                    window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
+                }
+            })
+            .child(Icon::empty().path("icons/sparkles.svg").size(px(20.)))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(1.))
+                    .bottom(px(1.))
+                    .size(px(11.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(surface)
+                    .bg(color),
+            );
+        layer.child(fab).when(self.press.is_some(), |layer| {
+            // Capture motion across the page only while the primary button is down.
+            layer.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(CursorStyle::ClosedHand)
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.move_button(event.position, window, cx);
+                        } else {
+                            this.press = None;
+                            cx.notify();
+                        }
+                    })),
+            )
+        })
     }
 }
 
@@ -40,7 +242,7 @@ pub struct AiDrawer {
     generation: u64,
     /// The page it talks about: its domain and view, as the window has them.
     origin: Value,
-    /// Embedded full-page workspace on AI & MCP -> Assistant instead of side drawer.
+    /// Embedded full-page workspace on AI & MCP -> Assistant instead of the popover.
     workspace: bool,
     /// Request id prefix so drawer and workspace never collide.
     prefix: &'static str,
@@ -48,7 +250,7 @@ pub struct AiDrawer {
     sending: bool,
     notice: Option<String>,
     scroll: ScrollHandle,
-    _subscriptions: Vec<Subscription>,
+    _subscription: Subscription,
 }
 
 impl AiDrawer {
@@ -67,17 +269,23 @@ impl AiDrawer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder(tr("ai.composer.placeholder")));
-        let subscriptions = vec![
-            cx.subscribe_in(&composer, window, |drawer, _, event: &InputEvent, window, cx| {
-                // Enter sends; Shift+Enter is a new line.
-                if let InputEvent::PressEnter { secondary, shift } = event {
-                    if !*shift && !*secondary {
-                        drawer.send(window, cx);
-                    }
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .submit_on_enter(true)
+                .placeholder(tr("ai.composer.placeholder"))
+        });
+        let subscription = cx.subscribe_in(&composer, window, |drawer, _, event: &InputEvent, window, cx| {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false
                 }
-            }),
-        ];
+            ) {
+                drawer.send(window, cx);
+            }
+        });
         if !workspace {
             composer.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -91,10 +299,18 @@ impl AiDrawer {
             sending: false,
             notice: None,
             scroll: ScrollHandle::new(),
-            _subscriptions: subscriptions,
+            _subscription: subscription,
         };
         drawer.read();
         drawer
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn message(&self, cx: &App) -> String {
+        self.composer.read(cx).value().to_string()
     }
 
     /// The page changed: the context strip follows it.
@@ -110,7 +326,7 @@ impl AiDrawer {
         self.generation += 1;
         send(
             json!({"request": "StreamerzCoreView", "domain": "ai_assistant", "peek": true,
-            "view": {"origin": self.origin, "sessionId": self.model["sessionId"]},
+            "view": {"origin": self.origin},
             "id": format!("{}:{}", self.prefix, self.generation)}),
         );
     }
@@ -143,16 +359,20 @@ impl AiDrawer {
             if generation.parse() == Ok(self.generation)
                 && crate::error::StreamerzError::from_response(&value).is_none()
             {
-                let draft = value["draft"]["text"]
-                    .as_str()
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned);
-                self.model = value;
-                if let Some(text) = draft {
-                    self.draft(&text, window, cx);
-                    self.act("take_draft", json!({}));
+                // Only the popover consumes handoffs. A simultaneous workspace read
+                // must not race it or insert a second copy of the prompt.
+                if !self.workspace && value["draft"]["id"] != self.model["draft"]["id"] {
+                    if let Some(text) = value["draft"]["text"].as_str().filter(|text| !text.is_empty()) {
+                        self.draft(text, window, cx);
+                        self.act("take_draft", json!({}));
+                    }
                 }
-                self.scroll.scroll_to_bottom();
+                if value["timeline"].as_array().is_some_and(|entries| !entries.is_empty()) {
+                    self.scroll.scroll_to_bottom();
+                } else {
+                    self.scroll.set_offset(Point::default());
+                }
+                self.model = value;
                 cx.notify();
             }
             return;
@@ -166,8 +386,11 @@ impl AiDrawer {
             self.notice = Some(error.summary_line());
         } else {
             self.notice = None;
-            if action == "send" {
-                self.composer.update(cx, |input, cx| input.set_value("", window, cx));
+            if matches!(action, "send" | "new_chat" | "select_chat") {
+                self.composer.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.focus(window, cx);
+                });
             }
             if action == "inspect" {
                 self.show_packet(&value, window, cx);
@@ -223,32 +446,45 @@ impl AiDrawer {
         });
     }
 
+    fn active_agent(&self) -> Option<&Value> {
+        self.model["agents"]
+            .as_array()?
+            .iter()
+            .find(|agent| agent["id"] == self.model["agentId"])
+    }
+
+    pub fn health(&self) -> &'static str {
+        match self.active_agent().and_then(|agent| agent["health"]["state"].as_str()) {
+            Some("up") => "up",
+            Some("down") => "down",
+            Some("off") => "off",
+            _ if self.model["state"] == "no_agent" => "off",
+            _ => "standby",
+        }
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let agents = self.model["agents"].as_array().cloned().unwrap_or_default();
-        let current = self.model["agentId"].as_str().unwrap_or_default().to_owned();
-        let active_agent = agents.iter().find(|agent| agent["id"] == current.as_str());
+        let active_agent = self.active_agent();
         let name = active_agent
             .and_then(|agent| agent["name"].as_str())
-            .unwrap_or(tr("ai.title"))
+            .unwrap_or_default()
             .to_owned();
-        let health_state = active_agent
-            .and_then(|agent| agent["health"]["state"].as_str())
-            .unwrap_or(if self.model["state"] == "no_agent" {
-                "off"
-            } else {
-                "standby"
-            });
         let health_tip = active_agent
             .and_then(|agent| agent["health"]["text"].as_str())
             .unwrap_or_default()
             .to_owned();
-        let (health_icon, health_color) = super::health::appearance(health_state, cx);
+        let (health_icon, health_color) = super::health::appearance(self.health(), cx);
         let picker = div()
             .id("ai-agent-status")
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
-            .max_w(px(150.))
+            .min_w_0()
+            .max_w(px(138.))
+            .rounded_full()
+            .bg(crate::theme::badge_bg(cx))
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS))
             .text_size(px(FONT_CAPTION))
             .text_color(crate::theme::quiet(cx))
             .when(!health_tip.is_empty(), |el| {
@@ -274,43 +510,48 @@ impl AiDrawer {
             .items_center()
             .gap(px(SPACE_XS))
             .px(px(SPACE_MD))
-            .h(px(40.))
+            .h(px(44.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                Icon::empty()
-                    .path("icons/sparkles.svg")
-                    .text_color(crate::theme::icon_tone(cx)),
+                div()
+                    .size(px(26.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .bg(crate::theme::badge_bg(cx))
+                    .child(
+                        Icon::empty()
+                            .path("icons/sparkles.svg")
+                            .size(px(16.))
+                            .text_color(crate::theme::strong(cx)),
+                    ),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .text_size(px(FONT_SECTION_TITLE))
                     .font_weight(FontWeight::BOLD)
-                    .truncate()
-                    .child(tr("ai.title")),
+                    .child(tr("ai.ask")),
             )
-            .child(picker)
+            .child(div().flex_1())
+            .when(active_agent.is_some(), |row| row.child(picker))
             .child(
-                icon_button("ai-new", "square-pen", tr("ai.new_chat")).on_click(cx.listener(|drawer, _, _, cx| {
+                icon_button("ai-new", "plus", tr("ai.new_chat")).on_click(cx.listener(|drawer, _, _, cx| {
                     drawer.act("new_chat", json!({"agentId": drawer.model["agentId"]}));
                     cx.notify();
                 })),
             )
             .child(
-                icon_button("ai-expand", "maximize-2", tr("ai.expand"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DrawerEvent::Expand))),
-            )
-            .child(
-                icon_button("ai-settings", "settings", tr("ai.settings")).on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(crate::OpenAiSettings), cx);
-                }),
+                icon_button("ai-expand", "maximize", tr("ai.expand"))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::OpenAiSettings), cx)),
             )
             .child(
                 icon_button("ai-close", "x", tr("dialogs.close"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DrawerEvent::Close))),
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::ToggleAssistant), cx)),
             )
     }
 
@@ -348,8 +589,9 @@ impl AiDrawer {
             )
             .child(
                 Button::new(SharedString::from(format!("{}-inspect", self.prefix)))
-                    .ghost()
+                    .outline()
                     .small()
+                    .rounded(px(16.))
                     .label(tr("ai.inspect"))
                     .disabled(!on)
                     .on_click(cx.listener(|drawer, _, _, cx| {
@@ -368,8 +610,8 @@ impl AiDrawer {
                 .max_w(relative(0.85))
                 .px(px(SPACE_MD))
                 .py(px(SPACE_SM))
-                .rounded(cx.theme().radius)
-                .bg(crate::theme::row_surface(cx))
+                .rounded(px(16.))
+                .bg(crate::theme::badge_bg(cx))
                 .child(entry["text"].as_str().unwrap_or_default().to_owned())
                 .into_any_element(),
             "assistant" => {
@@ -379,6 +621,13 @@ impl AiDrawer {
                     .id(SharedString::from(id.clone()))
                     .w_full()
                     .min_w_0()
+                    .border_l_2()
+                    .border_color(if streaming {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .pl(px(SPACE_SM))
                     .child(if text.is_empty() && streaming {
                         div()
                             .text_color(crate::theme::quiet(cx))
@@ -392,8 +641,12 @@ impl AiDrawer {
             kind => {
                 // A tool call or a question about one: what, how it went, and what can be done.
                 let health = &entry["health"];
-                let state = health["state"].as_str().unwrap_or("standby").to_owned();
-                let (icon, color) = super::health::appearance(&state, cx);
+                let state = health["state"].as_str().unwrap_or(match entry["state"].as_str() {
+                    Some("pending") => "attention",
+                    Some("approved") => "up",
+                    _ => "standby",
+                });
+                let (icon, color) = super::health::appearance(state, cx);
                 let title = if kind == "confirmation" {
                     entry["operation"].as_str().unwrap_or_default().to_owned()
                 } else {
@@ -419,7 +672,8 @@ impl AiDrawer {
                     .gap(px(SPACE_XS))
                     .px(px(SPACE_MD))
                     .py(px(SPACE_SM))
-                    .rounded(cx.theme().radius)
+                    .rounded(px(10.))
+                    .bg(crate::theme::row_surface(cx))
                     .border_1()
                     .border_color(crate::theme::row_border(cx))
                     .child(
@@ -481,23 +735,30 @@ impl AiDrawer {
     }
 
     fn starters(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let starters = self.model["starters"].as_array().cloned().unwrap_or_default();
+        let starters = self.model["starters"].as_array().into_iter().flatten();
         div()
             .flex()
             .flex_col()
             .gap(px(SPACE_SM))
-            .child(div().text_color(crate::theme::quiet(cx)).child(tr("ai.empty.title")))
+            .child(
+                div()
+                    .text_size(px(FONT_SECTION_TITLE))
+                    .font_weight(FontWeight::BOLD)
+                    .child(tr("ai.welcome")),
+            )
+            .child(super::notice::note(tr("ai.empty.title"), cx))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(SPACE_SM))
-                    .children(starters.into_iter().enumerate().map(|(index, starter)| {
+                    .children(starters.enumerate().map(|(index, starter)| {
                         let prompt = starter["prompt"].as_str().unwrap_or_default().to_owned();
                         let icon = starter["icon"].as_str().unwrap_or("sparkles").to_owned();
                         Button::new(("ai-starter", index))
                             .small()
                             .outline()
+                            .rounded(px(16.))
                             .icon(Icon::empty().path(format!("icons/{icon}.svg")))
                             .label(starter["label"].as_str().unwrap_or_default().to_owned())
                             .on_click(cx.listener(move |drawer, _, window, cx| drawer.draft(&prompt, window, cx)))
@@ -506,7 +767,7 @@ impl AiDrawer {
     }
 
     fn recipes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let recipes = self.model["recipes"].as_array().cloned().unwrap_or_default();
+        let recipes = self.model["recipes"].as_array().map(Vec::as_slice).unwrap_or_default();
         let mut rows = div().flex().flex_col().gap(px(SPACE_SM));
         for (chunk_idx, pair) in recipes.chunks(2).enumerate() {
             let mut line = div().flex().gap(px(SPACE_SM));
@@ -581,7 +842,7 @@ impl AiDrawer {
     }
 
     fn sessions_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sessions = self.model["sessions"].as_array().cloned().unwrap_or_default();
+        let sessions = self.model["sessions"].as_array().map(Vec::as_slice).unwrap_or_default();
         let active_id = self.model["sessionId"].as_str().unwrap_or_default().to_owned();
         let mut list = div()
             .id("ai-ws-sessions")
@@ -678,7 +939,7 @@ impl AiDrawer {
                         Button::new("ai-ws-new")
                             .ghost()
                             .small()
-                            .icon(Icon::empty().path("icons/square-pen.svg"))
+                            .icon(Icon::empty().path("icons/plus.svg"))
                             .tooltip(tr("ai.new_chat"))
                             .accessibility_label(tr("ai.new_chat"))
                             .on_click(cx.listener(|drawer, _, _, cx| {
@@ -697,14 +958,128 @@ impl AiDrawer {
             .flex()
             .flex_col()
             .gap(px(SPACE_SM))
-            .p(px(SPACE_MD))
+            .mx(px(SPACE_MD))
+            .mb(px(SPACE_MD))
+            .p(px(SPACE_SM))
+            .rounded(px(12.))
             .flex_shrink_0()
-            .border_t_1()
+            .border_1()
+            .bg(crate::theme::row_surface(cx))
             .border_color(cx.theme().border)
+            .child(
+                Textarea::new(&self.composer)
+                    .aria_label(tr("ai.composer.placeholder"))
+                    .appearance(false),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        Button::new("ai-mode")
+                            .outline()
+                            .rounded(px(16.))
+                            .small()
+                            .label(if direct {
+                                tr("ai.mode.direct")
+                            } else {
+                                tr("ai.mode.ask")
+                            })
+                            .tooltip(tr("mcp.assistant.approval_about"))
+                            .on_click(cx.listener(move |drawer, _, _, cx| {
+                                drawer.act("set_mode", json!({"mode": if direct { "confirm" } else { "direct" }}));
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(if busy {
+                        Button::new("ai-stop")
+                            .h(px(CONTROL_HEIGHT))
+                            .icon(Icon::empty().path("icons/square.svg"))
+                            .w(px(CONTROL_HEIGHT))
+                            .px_0()
+                            .rounded(px(CONTROL_HEIGHT / 2.))
+                            .accessibility_label(tr("ai.stop"))
+                            .tooltip(tr("ai.stop"))
+                            .on_click(cx.listener(|drawer, _, _, cx| {
+                                drawer.act("stop", json!({}));
+                                cx.notify();
+                            }))
+                    } else {
+                        Button::new("ai-send")
+                            .h(px(CONTROL_HEIGHT))
+                            .primary()
+                            .icon(Icon::empty().path("icons/arrow-up.svg"))
+                            .w(px(CONTROL_HEIGHT))
+                            .px_0()
+                            .rounded(px(CONTROL_HEIGHT / 2.))
+                            .accessibility_label(tr("ai.send"))
+                            .tooltip(tr("ai.send"))
+                            .disabled(self.sending)
+                            .on_click(cx.listener(|drawer, _, window, cx| drawer.send(window, cx)))
+                    }),
+            )
+    }
+}
+
+impl Render for AiDrawer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let timeline = self.model["timeline"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let ready = self.model.is_object();
+        let no_agent = self.model["state"] == "no_agent";
+        let mut body = div()
+            .id(SharedString::from(format!("{}-timeline", self.prefix)))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_MD))
+            .p(px(SPACE_MD))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
+        if no_agent {
+            body = body.child(super::notice::empty(
+                "bot",
+                tr("ai.empty.no_agent"),
+                tr("ai.empty.no_agent_help"),
+                cx,
+            ));
+        } else if timeline.is_empty() && ready {
+            body = body.child(self.starters(cx));
+            if !self.model["recipes"].as_array().is_none_or(Vec::is_empty) {
+                if self.workspace {
+                    body = body.child(self.recipes(cx));
+                } else {
+                    body = body.child(
+                        div().flex().child(
+                            Button::new("ai-open-recipes")
+                                .ghost()
+                                .small()
+                                .icon(Icon::empty().path("icons/book-open.svg"))
+                                .label(tr("ai.open_recipes"))
+                                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::OpenAiSettings), cx)),
+                        ),
+                    );
+                }
+            }
+        }
+        for (index, entry) in timeline.iter().enumerate() {
+            body = body.child(self.entry(index, entry, cx));
+        }
+        if let Some(error) = self.model["error"].as_object() {
+            let detail = error
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            body = body.child(super::notice::warn("ai-error", &detail, cx));
+        }
+        body = body
             .when_some(self.notice.clone(), |el, notice| {
                 el.child(super::notice::warn("ai-notice", &notice, cx))
             })
-            .when_some(self.model["change"].as_object().cloned(), |el, change| {
+            .when_some(self.model["change"].as_object(), |el, change| {
                 let target = change
                     .get("target")
                     .and_then(Value::as_str)
@@ -714,6 +1089,10 @@ impl AiDrawer {
                 let id = change.get("id").cloned().unwrap_or_default();
                 el.child(
                     div()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p(px(SPACE_SM))
                         .flex()
                         .items_center()
                         .gap(px(SPACE_SM))
@@ -736,95 +1115,7 @@ impl AiDrawer {
                                 })),
                         ),
                 )
-            })
-            .child(
-                Textarea::new(&self.composer)
-                    .aria_label(tr("ai.composer.placeholder"))
-                    .min_h(px(LINE_BODY * 3. + SPACE_SM * 2.))
-                    .max_h(px(LINE_BODY * 8. + SPACE_SM * 2.)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_SM))
-                    .child(
-                        Button::new("ai-mode")
-                            .ghost()
-                            .small()
-                            .label(if direct {
-                                tr("mcp.assistant.direct")
-                            } else {
-                                tr("mcp.assistant.ask")
-                            })
-                            .tooltip(tr("mcp.assistant.approval_about"))
-                            .on_click(cx.listener(move |drawer, _, _, cx| {
-                                drawer.act("set_mode", json!({"mode": if direct { "confirm" } else { "direct" }}));
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(if busy {
-                        Button::new("ai-stop")
-                            .h(px(CONTROL_HEIGHT))
-                            .icon(Icon::empty().path("icons/square.svg"))
-                            .label(tr("ai.stop"))
-                            .on_click(cx.listener(|drawer, _, _, cx| {
-                                drawer.act("stop", json!({}));
-                                cx.notify();
-                            }))
-                    } else {
-                        Button::new("ai-send")
-                            .h(px(CONTROL_HEIGHT))
-                            .primary()
-                            .icon(Icon::empty().path("icons/send.svg"))
-                            .label(tr("ai.send"))
-                            .disabled(self.sending)
-                            .on_click(cx.listener(|drawer, _, window, cx| drawer.send(window, cx)))
-                    }),
-            )
-    }
-}
-
-impl Render for AiDrawer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let timeline = self.model["timeline"].as_array().cloned().unwrap_or_default();
-        let ready = self.model.is_object();
-        let no_agent = self.model["state"] == "no_agent";
-        let mut body = div()
-            .id(SharedString::from(format!("{}-timeline", self.prefix)))
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_MD))
-            .p(px(SPACE_MD))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll);
-        if no_agent {
-            body = body.child(super::notice::empty(
-                "bot",
-                tr("ai.empty.no_agent"),
-                tr("ai.empty.no_agent_help"),
-                cx,
-            ));
-        } else if timeline.is_empty() && ready {
-            body = body.child(self.starters(cx));
-            if self.workspace && !self.model["recipes"].as_array().is_none_or(Vec::is_empty) {
-                body = body.child(self.recipes(cx));
-            }
-        }
-        for (index, entry) in timeline.iter().enumerate() {
-            body = body.child(self.entry(index, entry, cx));
-        }
-        if let Some(error) = self.model["error"].as_object() {
-            let detail = error
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            body = body.child(super::notice::warn("ai-error", &detail, cx));
-        }
+            });
         if self.workspace {
             let wide = f32::from(window.viewport_size().width) >= 860.;
             let chat_pane = div()
@@ -855,7 +1146,11 @@ impl Render for AiDrawer {
             .id("ai-drawer")
             .test_support()
             .role(Role::Complementary)
-            .aria_label(tr("ai.title"))
+            .aria_label(tr("ai.ask"))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .overflow_hidden()
             .size_full()
             .flex()
             .flex_col()
@@ -866,22 +1161,86 @@ impl Render for AiDrawer {
             .child(body)
             .child(self.context_strip(cx))
             .child(self.composer(cx))
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.emit(DrawerEvent::Close);
+            .capture_key_down(|event, window, cx| {
+                if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
                 }
-            }))
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{anchor, bubble_bounds, button_position, Press, BOTTOM, BUTTON, GAP, INSET};
+    use gpui_kit::{point, px, size};
+
     #[test]
-    fn the_drawer_sits_beside_wide_pages_and_over_narrow_ones() {
-        assert_eq!(super::width_for(1280.), Some(380.));
-        assert_eq!(super::width_for(1024.), Some(380.));
-        assert_eq!(super::width_for(900.), Some(320.));
-        assert_eq!(super::width_for(860.), Some(320.));
-        assert_eq!(super::width_for(859.), None);
+    fn a_five_pixel_move_commits_to_a_drag_even_if_the_pointer_returns() {
+        let mut press = Press {
+            pointer: point(px(30.), px(40.)),
+            button: point(px(20.), px(20.)),
+            dragged: false,
+        };
+        assert_eq!(press.moved(point(px(34.), px(42.))), None);
+        assert_eq!(press.moved(point(px(33.), px(44.))), Some(point(px(23.), px(24.))));
+        assert_eq!(press.moved(press.pointer), Some(press.button));
+    }
+
+    #[test]
+    fn dragging_outside_the_window_and_resizing_keep_the_button_in_reach() {
+        let wide = size(px(1280.), px(820.));
+        let narrow = size(px(620.), px(760.));
+        assert_eq!(button_position(None, wide), point(px(1216.), px(720.)));
+        let start = point(px(962.), px(318.));
+        let relative = anchor(start, wide);
+        for viewport in [wide, narrow, wide] {
+            let min = point(px(INSET), px(INSET));
+            let max = point(
+                viewport.width - px(INSET + BUTTON),
+                viewport.height - px(BOTTOM + BUTTON),
+            );
+            for (p, expected) in [(point(px(-900.), px(-700.)), min), (point(px(4000.), px(5000.)), max)] {
+                assert_eq!(button_position(Some(anchor(p, viewport)), viewport), expected);
+            }
+            let at = button_position(Some(relative), viewport);
+            assert!((min.x..=max.x).contains(&at.x) && (min.y..=max.y).contains(&at.y));
+            if viewport == wide {
+                assert_eq!(at, start);
+            }
+        }
+    }
+
+    #[test]
+    fn the_chat_clears_the_button_and_bottom_bar_at_every_corner_and_in_the_middle() {
+        for viewport in [size(px(1280.), px(820.)), size(px(620.), px(760.))] {
+            for rx in [0., 0.5, 1.] {
+                for ry in [0., 0.5, 1.] {
+                    let at = button_position(Some(point(rx, ry)), viewport);
+                    let chat = bubble_bounds(at, viewport);
+                    assert!(chat.left() >= px(INSET) && chat.right() <= viewport.width - px(INSET));
+                    assert!(chat.top() >= px(INSET) && chat.bottom() <= viewport.height - px(BOTTOM));
+                    assert!(
+                        chat.right() <= at.x - px(GAP)
+                            || chat.left() >= at.x + px(BUTTON + GAP)
+                            || chat.bottom() <= at.y - px(GAP)
+                            || chat.top() >= at.y + px(BUTTON + GAP)
+                    );
+                    if ry != 0.5 {
+                        assert_eq!(chat.size, size(px(400.), px(560.)));
+                        if rx == 0. {
+                            assert_eq!(chat.left(), at.x);
+                        } else if rx == 1. {
+                            assert_eq!(chat.right(), at.x + px(BUTTON));
+                        }
+                        if ry == 0. {
+                            assert_eq!(chat.top(), at.y + px(BUTTON + GAP));
+                        } else {
+                            assert_eq!(chat.bottom(), at.y - px(GAP));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@ use crate::sidebar::Sidebar;
 use crate::{
     controls::{
         actions::{ActionsPage, Opened},
+        ai_drawer::{AiDrawer, AiLauncher},
         chat::{ChatView, Go},
         list::{List, ViewChange},
         log::{Filter, LogView},
@@ -84,13 +85,10 @@ pub struct Frontend {
     window_save_task: Option<Task<()>>,
     /// The navigation, drawn again only when it changes (not on every frame of the page).
     sidebar: Option<Entity<Sidebar>>,
-    /// The assistant is on: its button, shortcuts and drawer exist.
-    assistant: bool,
-    /// The assistant's drawer, only while open.
-    drawer: Option<Entity<crate::controls::ai_drawer::AiDrawer>>,
-    drawer_subscription: Option<Subscription>,
+    /// Only allocated while enabled. The launcher owns the chat while it is open.
+    assistant: Option<Entity<AiLauncher>>,
     /// The embedded assistant workspace shown on AI & MCP -> Assistant while enabled.
-    assistant_workspace: Option<Entity<crate::controls::ai_drawer::AiDrawer>>,
+    assistant_workspace: Option<Entity<AiDrawer>>,
     /// The command dialog, only while open.
     palette: Option<WeakEntity<crate::controls::command_palette::CommandPalette>>,
     /// Root focus handle so window-wide shortcuts (Ctrl+K, Ctrl+Shift+A, Ctrl+S) fire on every page.
@@ -174,98 +172,68 @@ impl Frontend {
             last_window: None,
             window_save_task: None,
             sidebar: None,
-            assistant: false,
-            drawer: None,
-            drawer_subscription: None,
+            assistant: None,
             assistant_workspace: None,
             palette: None,
             focus: None,
         }
     }
-    /// The assistant was turned on or off: off, its drawer closes and its button goes.
     pub fn set_assistant(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.assistant = on;
+        if on == self.assistant.is_some() {
+            return;
+        }
+        self.assistant = on.then(|| cx.new(|_| AiLauncher::default()));
         if !on {
-            self.drawer = None;
-            self.drawer_subscription = None;
             self.assistant_workspace = None;
         }
-        self.sync_sidebar(cx);
         cx.notify();
     }
-    fn sync_sidebar(&self, cx: &mut Context<Self>) {
-        let (assistant, open) = (self.assistant, self.drawer.is_some());
-        if let Some(sidebar) = self.sidebar.clone() {
-            cx.defer(move |cx| {
-                sidebar.update(cx, |sidebar, cx| {
-                    if (sidebar.assistant, sidebar.drawer_open) != (assistant, open) {
-                        sidebar.assistant = assistant;
-                        sidebar.drawer_open = open;
-                        cx.notify();
-                    }
-                })
-            });
-        }
+
+    fn drawer(&self, cx: &App) -> Option<Entity<AiDrawer>> {
+        self.assistant.as_ref()?.read(cx).drawer.clone()
     }
+
     /// The page the assistant talks about: its domain and the view the window reads it with.
     fn origin(&self) -> Value {
         json!({"domain": self.selected.to_lowercase().replace(' ', "_"), "view": self.view, "generation": self.generation})
     }
-    /// Ctrl+Shift+A, Ctrl+J and the sidebar's Ask AI: open the drawer, or close it.
-    pub fn toggle_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.assistant {
-            return;
+    fn close_assistant(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(launcher) = &self.assistant {
+            launcher.update(cx, |launcher, cx| {
+                launcher.drawer = None;
+                cx.notify();
+            });
         }
-        if self.drawer.take().is_some() {
-            self.drawer_subscription = None;
-            if let Some(focus) = &self.focus {
-                focus.focus(window, cx);
-            }
+        if let Some(focus) = &self.focus {
+            focus.focus(window, cx);
+        }
+    }
+
+    fn toggle_assistant(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drawer(cx).is_some() {
+            self.close_assistant(window, cx);
         } else {
             self.open_assistant(window, cx);
         }
-        self.sync_sidebar(cx);
-        cx.notify();
     }
-    fn open_assistant(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<crate::controls::ai_drawer::AiDrawer> {
-        if let Some(drawer) = &self.drawer {
-            return drawer.clone();
+
+    fn open_assistant(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<AiDrawer>> {
+        let launcher = self.assistant.as_ref()?;
+        if let Some(drawer) = self.drawer(cx) {
+            drawer.update(cx, |drawer, cx| drawer.focus(window, cx));
+            return Some(drawer);
         }
-        let origin = self.origin();
-        let drawer = cx.new(|cx| crate::controls::ai_drawer::AiDrawer::new(origin, window, cx));
-        self.drawer_subscription = Some(
-            cx.subscribe_in(&drawer, window, |this, _, event, window, cx| match event {
-                crate::controls::ai_drawer::DrawerEvent::Close => {
-                    this.drawer = None;
-                    this.drawer_subscription = None;
-                    if let Some(focus) = &this.focus {
-                        focus.focus(window, cx);
-                    }
-                    this.sync_sidebar(cx);
-                    cx.notify();
-                }
-                crate::controls::ai_drawer::DrawerEvent::Expand => {
-                    this.drawer = None;
-                    this.drawer_subscription = None;
-                    this.sync_sidebar(cx);
-                    this.navigate_to("MCP", true, window, cx);
-                    this.view["tab"] = "assistant".into();
-                    this.request_read();
-                    cx.notify();
-                }
-            }),
-        );
-        self.drawer = Some(drawer.clone());
-        self.sync_sidebar(cx);
-        drawer
+        let drawer = cx.new(|cx| AiDrawer::new(self.origin(), window, cx));
+        launcher.update(cx, |launcher, cx| {
+            launcher.drawer = Some(drawer.clone());
+            cx.notify();
+        });
+        Some(drawer)
     }
+
     /// The assistant's chat moved on: an open drawer or embedded workspace reads it again.
     pub fn assistant_changed(&mut self, cx: &mut Context<Self>) {
-        if let Some(drawer) = &self.drawer {
+        if let Some(drawer) = self.drawer(cx) {
             drawer.update(cx, |drawer, _| drawer.read());
         }
         if let Some(ws) = &self.assistant_workspace {
@@ -310,11 +278,8 @@ impl Frontend {
                 }
             }
             PaletteEvent::Ask(query) => {
-                if self.assistant {
-                    let drawer = self.open_assistant(window, cx);
-                    let query = query.clone();
-                    drawer.update(cx, |drawer, cx| drawer.draft(&query, window, cx));
-                    cx.notify();
+                if let Some(drawer) = self.open_assistant(window, cx) {
+                    drawer.update(cx, |drawer, cx| drawer.draft(query, window, cx));
                 }
             }
         }
@@ -629,8 +594,6 @@ impl Frontend {
                 folded: self.folded,
                 small: false,
                 pressed: None,
-                assistant: self.assistant,
-                drawer_open: self.drawer.is_some(),
             })
         });
         let small = sidebar_small(f32::from(window.viewport_size().width));
@@ -794,24 +757,16 @@ impl Frontend {
             view.remove("overlay_generator");
         }
     }
-    /// Opens the shared assistant drawer for the overlay generator's prepared draft context.
-    pub fn customize_overlay_with_ai(
-        &mut self,
-        _id: String,
-        _brief: Value,
-        _prompt: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.assistant {
-            return;
-        }
-        if self.drawer.is_some() {
-            self.assistant_changed(cx);
+    /// The core prepared a draft. An existing chat needs a fresh read to pick it up.
+    fn ask_with_context(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drawer) = self.drawer(cx) {
+            drawer.update(cx, |drawer, cx| {
+                drawer.focus(window, cx);
+                drawer.read();
+            });
         } else {
             self.open_assistant(window, cx);
         }
-        cx.notify();
     }
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The generator or an overlay's page steps back to its list first (asking when dirty).
@@ -849,15 +804,21 @@ impl Frontend {
             }
             return;
         }
-        if id.starts_with("assistant-ws") {
-            if let Some(ws) = self.assistant_workspace.clone() {
-                ws.update(cx, |ws, cx| ws.apply(&id, value, window, cx));
-            }
-            return;
+        if self.assistant.is_some() && value["intent"]["op"] == "ask" && !id.starts_with("overlay_generator:") {
+            self.ask_with_context(window, cx);
         }
         if id.starts_with("assistant") {
-            if let Some(drawer) = self.drawer.clone() {
+            let chat = if id.starts_with("assistant-ws") {
+                self.assistant_workspace.clone()
+            } else {
+                self.drawer(cx)
+            };
+            if let Some(drawer) = chat {
                 drawer.update(cx, |drawer, cx| drawer.apply(&id, value, window, cx));
+                if let Some(launcher) = &self.assistant {
+                    let health = drawer.read(cx).health();
+                    launcher.update(cx, |launcher, cx| launcher.set_health(health, cx));
+                }
             } else if let Some(err) = crate::error::StreamerzError::from_response(&value) {
                 window.push_notification(err.summary_line(), cx);
             }
@@ -1089,14 +1050,12 @@ impl Frontend {
                                         this.view["overlay"] = row_id.as_str().into();
                                         this.request_read();
                                     }
-                                    OverlayGeneratorEvent::CustomizeWithAi { id, brief, prompt } => {
-                                        this.customize_overlay_with_ai(
-                                            id.clone(),
-                                            brief.clone(),
-                                            prompt.clone(),
-                                            window,
-                                            cx,
-                                        );
+                                    OverlayGeneratorEvent::CustomizeWithAi {
+                                        id: _id,
+                                        brief: _brief,
+                                        prompt: _prompt,
+                                    } => {
+                                        this.ask_with_context(window, cx);
                                     }
                                 }
                                 cx.notify();
@@ -1229,14 +1188,7 @@ impl Frontend {
     }
     fn content_width(&self, window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().width);
-        content_width_for(viewport - self.drawer_beside(viewport), self.folded)
-    }
-    /// The width the open drawer takes beside the page (none when it goes over it).
-    fn drawer_beside(&self, viewport: f32) -> f32 {
-        self.drawer
-            .as_ref()
-            .and_then(|_| crate::controls::ai_drawer::width_for(viewport))
-            .unwrap_or(0.)
+        content_width_for(viewport, self.folded)
     }
 }
 
@@ -1338,13 +1290,7 @@ impl Render for Frontend {
         let small = f32::from(window.viewport_size().width) < 700.;
         let (title, page_icon) = page_title(&self.navigation, &self.selected);
         let navigation = self.sidebar(window, cx);
-        let drawer = self.drawer.clone().map(|drawer| {
-            (
-                drawer,
-                crate::controls::ai_drawer::width_for(f32::from(window.viewport_size().width)),
-            )
-        });
-        if let Some(drawer) = &self.drawer {
+        if let Some(drawer) = self.drawer(cx) {
             // The drawer follows the page that is open.
             let origin = self.origin();
             drawer.update(cx, |drawer, cx| drawer.set_origin(origin, cx));
@@ -1613,7 +1559,7 @@ impl Render for Frontend {
         }
         // The body takes the frame's right padding inside its own box, so a scrollbar draws within it.
         let body = || div().flex_1().min_h_0().pr(px(theme::PAGE_PAD_X));
-        let want_assistant_ws = self.assistant
+        let want_assistant_ws = self.assistant.is_some()
             && self.data["domain"] == "mcp"
             && self.data["tabs"]["selected"] == "assistant"
             && visible.len() == 1
@@ -1621,8 +1567,12 @@ impl Render for Frontend {
         if want_assistant_ws {
             if self.assistant_workspace.is_none() {
                 let origin = self.origin();
-                self.assistant_workspace =
-                    Some(cx.new(|cx| crate::controls::ai_drawer::AiDrawer::workspace(origin, window, cx)));
+                self.assistant_workspace = Some(cx.new(|cx| AiDrawer::workspace(origin, window, cx)));
+            }
+            if let (Some(launcher), Some(ws)) = (&self.assistant, &self.assistant_workspace) {
+                if let Some(text) = launcher.update(cx, |launcher, _| launcher.expand_draft.take()) {
+                    ws.update(cx, |chat, cx| chat.draft(&text, window, cx));
+                }
             }
         } else if self.assistant_workspace.is_some() {
             self.assistant_workspace = None;
@@ -1825,11 +1775,16 @@ impl Render for Frontend {
                 send(json!({"request": "StreamerzCoreAction", "domain": "actions", "action": "redo", "id": "redo"}));
             }))
             .on_action(cx.listener(|this, _: &crate::OpenPalette, window, cx| this.open_palette(window, cx)))
-            .when(self.assistant, |root| {
+            .when(self.assistant.is_some(), |root| {
                 root.on_action(
                     cx.listener(|this, _: &crate::ToggleAssistant, window, cx| this.toggle_assistant(window, cx)),
                 )
                 .on_action(cx.listener(|this, _: &crate::OpenAiSettings, window, cx| {
+                    if let (Some(launcher), Some(chat)) = (&this.assistant, this.drawer(cx)) {
+                        let text = chat.read(cx).message(cx);
+                        launcher.update(cx, |launcher, _| launcher.expand_draft = Some(text));
+                    }
+                    this.close_assistant(window, cx);
                     this.navigate_to("MCP", true, window, cx);
                     this.view["tab"] = "assistant".into();
                     this.request_read();
@@ -1842,37 +1797,12 @@ impl Render for Frontend {
                     .flex()
                     .relative()
                     .child(navigation)
-                    .child(content)
-                    .when_some(drawer, |row, (drawer, beside)| match beside {
-                        Some(width) => row.child(
-                            div()
-                                .w(px(width))
-                                .flex_shrink_0()
-                                .h_full()
-                                .border_l_1()
-                                .border_color(cx.theme().border)
-                                .child(drawer),
-                        ),
-                        // A narrow window: over the page, from the right, on a dimmed page.
-                        None => row.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .justify_end()
-                                .bg(gpui_kit::black().opacity(0.4))
-                                .child(
-                                    div()
-                                        .w(px((f32::from(window.viewport_size().width) - 48.).clamp(280., 420.)))
-                                        .h_full()
-                                        .border_l_1()
-                                        .border_color(cx.theme().border)
-                                        .child(drawer),
-                                ),
-                        ),
-                    }),
+                    .child(content),
             )
             .child(bar)
+            .when_some(self.assistant.as_ref(), |root, launcher| {
+                root.child(launcher.clone().cached(StyleRefinement::default().absolute().inset_0()))
+            })
     }
 }
 
@@ -2020,6 +1950,66 @@ mod tests {
         });
         let frontend = slot.borrow().clone().expect("frontend created");
         (window, frontend)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn the_launcher_is_opt_in_and_only_a_click_creates_the_floating_chat(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{point, px, test::TestWindowExt, AppContext, Modifiers, MouseButton, VisualTestContext};
+        let (window, frontend) = open_wide(cx, 1280.);
+        let at = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(frontend.read(cx).assistant.is_none());
+                assert!(window.try_find("ask-ai").is_none());
+                assert!(window.try_find("ai-drawer").is_none());
+                frontend.update(cx, |app, cx| app.set_assistant(true, cx));
+                window.render_frame(cx);
+                assert!(frontend.read(cx).drawer(cx).is_none());
+                window.find("ask-ai").bounds().center()
+            })
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let left = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        let target = point(px(40.), px(40.));
+        visual.simulate_mouse_down(at, left, modifiers);
+        visual.simulate_mouse_move(target, left, modifiers);
+        visual.simulate_mouse_up(target, left, modifiers);
+        visual.run_until_parked();
+        let width = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find("ask-ai").bounds().center(), target);
+                assert!(frontend.read(cx).drawer(cx).is_none());
+                frontend.read(cx).content_width(window)
+            })
+            .unwrap();
+        visual.simulate_mouse_down(target, left, modifiers);
+        visual.simulate_mouse_up(target, left, modifiers);
+        visual.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("ai-drawer").is_some());
+            assert_eq!(frontend.read(cx).content_width(window), width);
+        })
+        .unwrap();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(frontend.read_with(cx, |app, cx| app.drawer(cx).is_none()));
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |app, cx| {
+                app.toggle_assistant(window, cx);
+                assert!(app.drawer(cx).is_some());
+                app.set_assistant(false, cx);
+                app.toggle_assistant(window, cx);
+                assert!(app.assistant.is_none() && app.drawer(cx).is_none() && app.assistant_workspace.is_none());
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("ask-ai").is_none());
+            assert!(window.try_find("ai-drawer").is_none());
+        })
+        .unwrap();
     }
 
     /// An icon-only button shows its whole icon: the toolkit's label padding in a fixed-width button

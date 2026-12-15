@@ -25,10 +25,6 @@ pub struct Sidebar {
     pub small: bool,
     /// Page already selected on mouse-down, so the matching mouse-up `on_click` skips a duplicate read.
     pub pressed: Option<String>,
-    /// The assistant is on: the Ask AI button shows above the footer (nothing of it otherwise).
-    pub assistant: bool,
-    /// Its drawer is open.
-    pub drawer_open: bool,
 }
 
 impl Render for Sidebar {
@@ -208,37 +204,6 @@ impl Render for Sidebar {
                 );
             }
         }
-        let ask = self.assistant.then(|| {
-            let label = tr("ai.ask");
-            div().flex_shrink_0().py(px(theme::SPACE_XS)).child(
-                Button::new("ask-ai")
-                    .small()
-                    .h(px(theme::CONTROL_HEIGHT))
-                    .w_full()
-                    .ghost()
-                    .selected(self.drawer_open)
-                    .when(narrow, |button| button.px(px(0.)))
-                    .accessibility_label(label)
-                    .tooltip(tr("ai.ask_tooltip"))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .when(narrow, |row| row.justify_center())
-                            .gap(px(theme::SPACE_SM))
-                            .text_size(px(theme::FONT_BODY))
-                            .text_color(theme::nav_foreground(cx))
-                            .child(Icon::empty().path("icons/sparkles.svg").size(px(ICON_SIZE)))
-                            .when(!narrow, |row| row.child(div().min_w_0().truncate().child(label))),
-                    )
-                    .on_click(cx.listener(|this: &mut Sidebar, _, window, cx| {
-                        if let Some(owner) = this.owner.upgrade() {
-                            owner.update(cx, |owner, cx| owner.toggle_assistant(window, cx));
-                        }
-                    })),
-            )
-        });
         let (name, version) = self.version.split_once(' ').unwrap_or((self.version.as_str(), ""));
         let footer = div()
             .id("about")
@@ -311,7 +276,6 @@ impl Render for Sidebar {
             .border_color(theme::sidebar_border(cx))
             .child(fold_button)
             .child(navigation)
-            .children(ask)
             .child(footer)
     }
 }
