@@ -77,6 +77,7 @@ const READ: &[&str] = &[
     "countdown",
     "prompts",
     "core_view",
+    "stream_studio",
     "core_status",
     "core_read",
     "status",
@@ -134,6 +135,7 @@ const EXTERNAL: &[&str] = &[
     "run_subaction",
     "configure_obs_quickstart",
     "obs_outputs_control",
+    "stream_action",
     "obs_request",
     "overlay_add_to_obs",
     "overlay_test",
@@ -222,7 +224,7 @@ pub fn category(name: &str) -> &'static str {
     if name.starts_with("overlay") {
         return "overlays";
     }
-    if name.starts_with("obs_") || name == "configure_obs_quickstart" {
+    if name.starts_with("obs_") || name.starts_with("stream_") || name == "configure_obs_quickstart" {
         return "obs";
     }
     if name.starts_with("spotify_")

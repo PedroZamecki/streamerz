@@ -1617,6 +1617,9 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str, item_id: &str) -> Option<R
     if let Some(form) = super::polls::external_form(kind) {
         return Some(form);
     }
+    if kind == "stream_youtube_setup" {
+        return Some(super::stream::setup_form(engine));
+    }
     if let Some(form) = super::stream::external_form(kind) {
         return Some(form);
     }

@@ -1448,6 +1448,18 @@ async fn look(e: &Rc<Engine>, platform: usize, ready: bool) -> Info {
     info
 }
 
+pub(super) async fn refresh_inventory(engine: &Rc<Engine>) {
+    let (obs, inventories) = look_obs(engine).await;
+    SEEN.with_borrow_mut(|seen| {
+        seen.obs = obs;
+        seen.obs_inventories = inventories;
+    });
+}
+
+pub(crate) async fn refresh_obs(engine: &Rc<Engine>) {
+    tokio::join!(refresh_inventory(engine), super::obs_studio::refresh(engine));
+}
+
 /// Reads already-connected OBS Studio instances without opening new connections or background timers.
 async fn look_obs(e: &Rc<Engine>) -> (Vec<ObsState>, Vec<(String, crate::core::outputs::Inventory)>) {
     let Some(obs) = e.obs() else {
@@ -1599,8 +1611,18 @@ fn ask_inner(engine: &Rc<Engine>, steps: Vec<Step>, force: bool, clear_note: boo
                 }
             }
         };
-        let (i0, i1, i2, i3, (obs, obs_inventories)) =
-            tokio::join!(read(TWITCH), read(KICK), read(YOUTUBE), read(TIKTOK), look_obs(&e));
+        let (i0, i1, i2, i3, (obs, obs_inventories), ()) = tokio::join!(
+            read(TWITCH),
+            read(KICK),
+            read(YOUTUBE),
+            read(TIKTOK),
+            look_obs(&e),
+            async {
+                if super::obs_studio::active() {
+                    super::obs_studio::refresh(&e).await;
+                }
+            },
+        );
         let applied = SEEN.with(|seen| {
             let mut seen = seen.borrow_mut();
             if !seen.finish(sequence) {
@@ -1776,6 +1798,8 @@ pub fn tiktok_live_started(e: &Rc<Engine>) {
         return;
     }
     let e = e.clone();
+    crate::core::stream_studio::note_tiktok_title_state("applying", None, None);
+    crate::host::changed();
     tokio::task::spawn_local(async move {
         let mut error = String::new();
         for attempt in 0..TIKTOK_TITLE_TRIES {
@@ -1797,6 +1821,7 @@ pub fn tiktok_live_started(e: &Rc<Engine>) {
                             c.tiktok.next_title.clear();
                         }
                     });
+                    crate::core::stream_studio::note_tiktok_title_state("applied", None, Some(title.clone()));
                     crate::say(format!("TikTok: set the live's title to the one saved for it: {title}"));
                     ASKED.set(None);
                     crate::host::changed();
@@ -1805,6 +1830,8 @@ pub fn tiktok_live_started(e: &Rc<Engine>) {
                 Err(why) => error = why,
             }
         }
+        crate::core::stream_studio::note_tiktok_title_state("failed", Some(error.clone()), None);
+        crate::host::changed();
         crate::error(format!(
             "TikTok: couldn't set the title saved for this live ({error}). It stays saved for the next one."
         ));
@@ -1911,6 +1938,105 @@ pub fn opened() {
     ASKED.set(None);
 }
 
+fn stream_context(engine: &Engine, now: &Seen) -> super::stream_studio::StreamContext {
+    let c = engine.config();
+    let channel_for = |i: usize| -> (String, String) {
+        match i {
+            TWITCH => {
+                let id = c
+                    .twitch
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.user_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| c.twitch.channel.trim().to_owned());
+                let name = c
+                    .twitch
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.login.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| c.twitch.channel.trim().to_owned());
+                (id, name)
+            }
+            KICK => {
+                let id = c
+                    .kick
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.username.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| c.kick.channel.trim().to_owned());
+                (id.clone(), id)
+            }
+            YOUTUBE => {
+                let id = c
+                    .youtube
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.channel_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| c.youtube.channel_id.trim().to_owned());
+                let name = c
+                    .youtube
+                    .broadcaster
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| id.clone());
+                (id, name)
+            }
+            _ => {
+                let id = c.tiktok.channel.trim().to_owned();
+                (id.clone(), id)
+            }
+        }
+    };
+    let next_tiktok = c.tiktok.next_title.clone();
+    let platforms = (0..4)
+        .map(|i| {
+            let (channel_id, channel) = channel_for(i);
+            let info = &now.info[i];
+            super::stream_studio::PlatformSnap {
+                slug: PLATFORMS[i].0,
+                name: PLATFORMS[i].1,
+                channel_id,
+                channel,
+                shown: now.access.shown[i],
+                ready: now.access.ready[i],
+                live: info.live,
+                since: info.since,
+                viewers: now.viewers[i].or(info.viewers),
+                title: info.title.clone(),
+                description: info.description.clone(),
+                category_id: info.category_id.clone(),
+                tags: info.tags.clone(),
+                privacy: info.privacy.clone(),
+                broadcast_id: info.broadcast_id.clone(),
+                bound_stream: info.bound_stream.clone(),
+                stream_inputs: info.stream_inputs.clone(),
+                auto_start: info.auto_start,
+                auto_stop: info.auto_stop,
+                latency: info.latency.clone(),
+                dvr: info.dvr,
+                made_for_kids: info.made_for_kids,
+                next_title: if i == TIKTOK {
+                    next_tiktok.clone()
+                } else {
+                    String::new()
+                },
+            }
+        })
+        .collect();
+    super::stream_studio::StreamContext {
+        received: now.received,
+        busy: now.busy,
+        obs_streaming: now.obs.iter().any(|o| o.streaming),
+        platforms,
+        inventories: now.obs_inventories.clone(),
+    }
+}
+
 /// The page; `refresh` asks the platforms again when it's due (not on a read ahead of a click).
 pub fn read(engine: &Rc<Engine>, refresh: bool) -> Result<Value, String> {
     if refresh {
@@ -1918,7 +2044,35 @@ pub fn read(engine: &Rc<Engine>, refresh: bool) -> Result<Value, String> {
     }
     let mut now = seen();
     now.viewers = engine.chat_viewers();
-    Ok(json!({"domain": DOMAIN, "sections": model(&now)}))
+    let sections = model(&now);
+    let ctx = stream_context(engine, &now);
+    Ok(super::stream_studio::compose(engine, sections, &ctx, "window"))
+}
+
+/// Request-scoped read supporting `peek: true` and `view` selectors without changing OBS scenes.
+pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
+    let peek = request["peek"] == true;
+    let ahead = request["ahead"] == true;
+    if !peek && !ahead {
+        refresh_if_due(engine);
+        if super::obs_studio::stale(engine) {
+            let e = engine.clone();
+            tokio::task::spawn_local(async move {
+                super::obs_studio::refresh(&e).await;
+                crate::host::changed();
+            });
+        }
+    }
+    let mut now = seen();
+    now.viewers = engine.chat_viewers();
+    let sections = model(&now);
+    let ctx = stream_context(engine, &now);
+    let origin = if request["mcp"] == true || request["from"] == "mcp" || peek {
+        "mcp"
+    } else {
+        "window"
+    };
+    Ok(super::stream_studio::compose(engine, sections, &ctx, origin))
 }
 
 // The page
@@ -2222,7 +2376,7 @@ fn platform_card(seen: &Seen, i: usize) -> Value {
     } else {
         ("up", tr("stream.state_ready"), String::new())
     };
-    let mut card = json!({"card": true, "brand": slug, "title": name,
+    let mut card = json!({"id": format!("platform.{slug}"), "card": true, "brand": slug, "title": name,
         "state": {"health": health, "text": short, "tip": tip}});
     let key = |what: &str| format!("{slug}.{what}");
     let mut lines = Vec::new();
@@ -2646,6 +2800,7 @@ fn obs_outputs_section(seen: &Seen) -> Option<Value> {
         }
     }
     Some(json!({
+        "id": "obs-outputs",
         "title": tr("preflight.outputs_title"),
         "icon": "radio",
         "rows": rows,
@@ -2697,7 +2852,7 @@ fn model(seen: &Seen) -> Vec<Value> {
         rows.push(json!({"status": state(obs_health, &obs_text)}));
     }
     if !rows.is_empty() {
-        sections.push(json!({"title": "", "icon": "", "rows": rows}));
+        sections.push(json!({"id": "stream-overview", "title": "", "icon": "", "rows": rows}));
     }
     let shown = |i: &usize| seen.access.shown[*i];
     let mut cards: Vec<_> = (0..4).filter(shown).filter(|i| !disconnected(seen, *i)).collect();
@@ -2736,6 +2891,51 @@ fn clear_tags_steps(seen: &Seen) -> Vec<Step> {
             _ => (i, video(None, None, Some(Vec::new()))),
         })
         .collect()
+}
+
+/// Whether this `domain="stream"` action runs asynchronously (studio, everywhere, setup, tiktok.retry).
+pub fn is_async_action(action: &str) -> bool {
+    super::obs_studio::handles(action) || super::stream_studio::handles(action)
+}
+
+/// Async dispatcher for studio, cutout, plugin doctor, everywhere and setup actions.
+pub async fn act_async(engine: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Value, String> {
+    let action = req["action"].as_str().unwrap_or_default();
+    let item_id = req["itemId"].as_str().unwrap_or_default();
+    let origin = if req["mcp"] == true || req["from"] == "mcp" || !private_pipe {
+        "mcp"
+    } else {
+        "window"
+    };
+    if super::obs_studio::handles(action) {
+        return super::obs_studio::run(engine, action, item_id, &req["value"], origin).await;
+    }
+    if super::stream_studio::handles(action) {
+        let mut now = seen();
+        now.viewers = engine.chat_viewers();
+        let ctx = stream_context(engine, &now);
+        return super::stream_studio::run_action(engine, action, item_id, req, &ctx).await;
+    }
+    act(engine, action)
+}
+
+/// Request-aware synchronous action handler (keeps legacy callers and sync actions working).
+pub fn act_req(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let action = req["action"].as_str().unwrap_or_default();
+    let item_id = req["itemId"].as_str().unwrap_or_default();
+    if super::obs_studio::handles(action) {
+        return super::obs_studio::act(engine, action, item_id, &req["value"]);
+    }
+    if super::stream_studio::handles(action) {
+        let e = engine.clone();
+        let req_owned = req.clone();
+        let op = format!("op{}", &crate::engine::uuid()[..8]);
+        tokio::task::spawn_local(async move {
+            let _ = act_async(&e, &req_owned, true).await;
+        });
+        return Ok(json!({"accepted": true, "operationId": op}));
+    }
+    act(engine, action)
 }
 
 /// Run one button. Changing the stream, running an ad and setting the thumbnail are forms
@@ -2890,6 +3090,9 @@ fn kind_of(kind: &str) -> Option<(&str, Option<usize>)> {
 }
 
 pub fn external_fields(kind: &str) -> Option<&'static [F]> {
+    if kind == "stream_youtube_setup" {
+        return Some(super::stream_studio::YOUTUBE_SETUP_FIELDS);
+    }
     if kind == "stream_youtube_create" {
         return Some(YOUTUBE_CREATE_FIELDS);
     }
@@ -2914,7 +3117,14 @@ pub fn external_fields(kind: &str) -> Option<&'static [F]> {
 }
 
 /// A form from its fields, each with, when it can't be used now, why ("-": it doesn't apply, hidden).
-fn form_json(kind: &str, title: &str, ok: &str, fields: &[(&F, String)], item: Value, notes: Vec<String>) -> Value {
+pub(super) fn form_json(
+    kind: &str,
+    title: &str,
+    ok: &str,
+    fields: &[(&F, String)],
+    item: Value,
+    notes: Vec<String>,
+) -> Value {
     let object = item.as_object().cloned().unwrap_or_default();
     let fields: Vec<Value> = fields
         .iter()
@@ -2926,7 +3136,13 @@ fn form_json(kind: &str, title: &str, ok: &str, fields: &[(&F, String)], item: V
                 "description" => tr("stream.description"),
                 "audience" => tr("stream.youtube_audience"),
                 "scheduled_start" => tr("stream.youtube_start_time"),
-                "stream_input" => tr("stream.youtube_stream_key"),
+                "stream_input" | "stream_id" => tr("stream.youtube_stream_key"),
+                "latency" => tr("studio.latency"),
+                "dvr" => tr("studio.dvr"),
+                "auto_start" => tr("studio.auto_start"),
+                "task_game_title" => tr("stream.setup_task_game"),
+                "task_dual_format" => tr("stream.setup_task_dual"),
+                "task_vertical_key" => tr("stream.setup_task_vertical_key"),
                 "auto_stop" => tr("stream.youtube_auto_stop"),
                 "youtube_category" => tr("stream.youtube_category"),
                 "privacy" => tr("stream.privacy"),
@@ -3028,6 +3244,18 @@ fn current(seen: &Seen, platform: Option<usize>) -> (String, String, Vec<String>
         info(pick(|info| !info.category.is_empty())).category,
         info(pick(|info| !info.tags.is_empty())).tags,
     )
+}
+
+pub(super) fn setup_form(engine: &Engine) -> Result<Value, String> {
+    let config = engine.config();
+    let channel = config
+        .youtube
+        .broadcaster
+        .as_ref()
+        .map(|a| a.channel_id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&config.youtube.channel_id);
+    super::stream_studio::youtube_setup_form(channel, &seen().info[YOUTUBE].stream_inputs)
 }
 
 /// The form for one of the page's kinds, filled with what the platforms say now.
@@ -3234,7 +3462,7 @@ fn youtube_form(kind: &str, fields: &[F], seen: &Seen) -> Result<Value, String> 
     }
 }
 
-fn youtube_create_body(item: &Obj, now: i64) -> Result<Value, String> {
+pub(super) fn youtube_create_body(item: &Obj, now: i64) -> Result<Value, String> {
     let title = text_field(item, "title");
     let description = text_field(item, "description");
     let privacy = text_field(item, "privacy");
@@ -3547,6 +3775,17 @@ fn thumbnail_steps(item: &Obj, seen: &Seen) -> Result<Vec<Step>, String> {
 
 /// Run what a form describes; what is wrong with it comes back as the form's error.
 pub fn save_external(engine: &Rc<Engine>, kind: &str, mut item: Obj) -> Option<Result<Value, String>> {
+    if kind == "stream_youtube_setup" {
+        let c = engine.config();
+        let cid = c
+            .youtube
+            .broadcaster
+            .as_ref()
+            .map(|a| a.channel_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| c.youtube.channel_id.trim().to_owned());
+        return Some(super::stream_studio::save_youtube_setup(&cid, &item));
+    }
     if kind.starts_with("stream_youtube_") {
         external_fields(kind)?;
         return Some(youtube_steps(engine, kind, &item, &seen()).and_then(|steps| {

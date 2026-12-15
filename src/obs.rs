@@ -919,6 +919,7 @@ async fn publish_catalog(engine: Rc<Engine>, connection: String) {
 fn fire_disconnected(engine: &Rc<Engine>, info: &ObsConnInfo) {
     crate::core::outputs::reset_connection(&info.id);
     crate::core::outputs::forget_streaming(&info.id);
+    crate::core::obs_studio::disconnected(&info.id);
     crate::core::stream::obs_changed();
     let args = obs_args(info);
     SEEN.with_borrow_mut(|m| {
@@ -954,6 +955,7 @@ pub(crate) fn handle_obs_message(
             let event_type = d.get("eventType").and_then(Value::as_str).unwrap_or("");
             let event_data = d.get("eventData").and_then(Value::as_object);
             crate::core::outputs::observe(&info.id, event_type, &d["eventData"]);
+            crate::core::obs_studio::observe(&info.id, event_type, &d["eventData"]);
             // A multistream or vertical output that started or stopped changes what is streamed.
             if event_type == "VendorEvent" {
                 let kind = d.pointer("/eventData/eventType").and_then(Value::as_str).unwrap_or("");
@@ -1150,7 +1152,9 @@ pub(crate) fn handle_obs_message(
                         .unwrap_or("OBS request returned error");
                     let what = d.get("requestType").and_then(Value::as_str).unwrap_or("request");
                     // An absent optional vendor is a capability result, returned to the caller.
-                    if what != "CallVendorRequest" || comment != "No vendor was found by that name." {
+                    if !crate::core::obs_layout::is_screenshot(what)
+                        && (what != "CallVendorRequest" || comment != "No vendor was found by that name.")
+                    {
                         crate::error(format!("OBS {what}: {comment}"));
                     }
                     let _ = resp_tx.send(Err(comment.to_string()));

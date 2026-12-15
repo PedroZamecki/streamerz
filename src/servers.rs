@@ -964,7 +964,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             } else if crate::core::moderation::supports(get("domain")) {
                 crate::core::moderation::act(e, get("action"), get("itemId"))
             } else if crate::core::stream::supports(get("domain")) {
-                crate::core::stream::act(e, get("action"))
+                crate::core::stream::act_req(e, req)
             } else if crate::core::accounts::supports(get("domain")) || get("domain") == "connections" {
                 crate::core::accounts::act(e, get("domain"), get("action"), get("itemId"))
             } else if get("domain") == "ai_assistant" {
@@ -2517,6 +2517,36 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        "StreamerzCoreView" if req["domain"] == "stream" && !private_pipe => {
+            if req["refresh"] == true {
+                crate::core::stream::refresh_obs(e).await;
+            }
+            let mut read = req.clone();
+            read["peek"] = true.into();
+            match crate::core::view::read_request(e, &read) {
+                Ok(fields) => ok(&id, fields),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzStudioFrame" => {
+            if !private_pipe || req["from"] == "mcp" || req["mcp"] == true {
+                error(&id, "StreamerzStudioFrame is only available on the local window pipe")
+            } else {
+                match crate::core::obs_studio::frame(e, req).await {
+                    Ok(fields) => ok(&id, fields),
+                    Err(message) => error(&id, &message),
+                }
+            }
+        }
+        "StreamerzCoreAction"
+            if req["domain"].as_str() == Some(crate::core::stream::DOMAIN)
+                && crate::core::stream::is_async_action(req["action"].as_str().unwrap_or_default()) =>
+        {
+            match crate::core::stream::act_async(e, req, private_pipe).await {
+                Ok(fields) => ok(&id, fields),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzPreflight" => match crate::core::preflight::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
@@ -3467,6 +3497,74 @@ mod tests {
             let cancel = json!({"request":"StreamerzAnswerPrompt","promptId":public["id"]});
             assert_eq!(answer(&e, &cancel, true).unwrap()["status"], "ok");
             assert!(wait.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    #[test]
+    fn studio_pictures_are_private_even_with_forged_window_fields() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let sentinel = "data:image/jpeg;base64,PRIVATE_OBS_SENTINEL";
+            for req in [
+                json!({"request":"StreamerzStudioFrame","private_pipe":true,"image":sentinel,"from":"window"}),
+                json!({"request":"StreamerzCoreAction","domain":"stream","action":"studio.frame","value":{"request":"StreamerzStudioFrame","image":sentinel}}),
+                json!({"request":"StreamerzCoreView","domain":"stream","view":{"request":"StreamerzStudioFrame","image":sentinel}}),
+            ] {
+                let reply = dispatch(&engine, &req, false, true, false).await;
+                assert!(!reply.to_string().contains("PRIVATE_OBS_SENTINEL"));
+                if req["request"] == "StreamerzCoreView" {
+                    assert!(reply["studio"].is_object());
+                } else {
+                    assert_eq!(reply["status"], "error");
+                }
+            }
+        });
+    }
+
+    /// A picture from a local OBS reaches the window pipe only: never MCP, the WebSocket server or a
+    /// later public read, and those can't make Streamerz ask OBS for one either.
+    #[test]
+    fn a_real_obs_picture_reaches_only_the_window_pipe() {
+        crate::engine::tests::run(async {
+            let config: crate::Config = serde_json::from_value(
+                json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),
+            )
+            .unwrap();
+            let engine = crate::engine::Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            let sentinel = "data:image/jpeg;base64,UFJJVkFURV9PQlNfU0VOVElORUw=";
+            obs.answer("GetSourceScreenshot", json!({"imageData": sentinel}));
+            engine.set_obs(obs.clone());
+            crate::core::obs_studio::visible(true);
+            crate::core::obs_studio::test_snapshot("c1", json!({"items": []}));
+            let frame = crate::core::obs_studio::test_frame_request("c1");
+            let public = [
+                frame.clone(),
+                json!({"request": "StreamerzStudioFrame", "from": "mcp", "connectionId": "c1"}),
+                json!({"request": "StreamerzCoreAction", "domain": "stream", "action": "studio.frame", "value": frame}),
+                json!({"request": "StreamerzCoreView", "domain": "stream"}),
+                json!({"request": "StreamerzCoreView", "domain": "stream", "peek": true}),
+            ];
+            for req in &public {
+                let reply = dispatch(&engine, req, false, true, false).await;
+                assert!(!reply.to_string().contains("UFJJVkFURV9PQlNfU0VOVElORUw"), "{req}");
+            }
+            assert!(obs.requests("GetSourceScreenshot").is_empty());
+            // The window asks: the picture comes back on its own pipe, once.
+            let reply = dispatch(&engine, &frame, false, true, true).await;
+            assert_eq!(reply["image"], sentinel);
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            // MCP's tool asks for the same frame: refused before OBS is asked.
+            let mcp = json!({"request": "StreamerzStudioFrame", "from": "mcp", "connectionId": "c1",
+                "generation": frame["generation"], "canvasId": "main", "sceneId": frame["sceneId"]});
+            assert_eq!(dispatch(&engine, &mcp, false, true, true).await["status"], "error");
+            for req in &public {
+                let reply = dispatch(&engine, req, false, true, false).await;
+                assert!(!reply.to_string().contains("UFJJVkFURV9PQlNfU0VOVElORUw"), "{req}");
+            }
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            crate::core::obs_studio::visible(false);
         });
     }
 

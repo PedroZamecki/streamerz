@@ -890,7 +890,7 @@ impl Form {
     }
 
     /// Every field's value by its key: what a field made of parts holds.
-    fn by_key(&self, cx: &App) -> serde_json::Map<String, Value> {
+    pub(super) fn by_key(&self, cx: &App) -> serde_json::Map<String, Value> {
         (0..self.fields.len())
             .filter_map(|index| {
                 let key = self.model["fields"][index]["key"].as_str()?.to_owned();

@@ -91,6 +91,9 @@ fn note_page(domain: &str) -> bool {
     // window opens its first page again, though the last one closed on it.
     let now = (crate::host::windows_closed(), domain.to_owned());
     let opened = SHOWN.with_borrow_mut(|shown| std::mem::replace(shown, now.clone()) != now);
+    if opened {
+        super::obs_studio::visible(domain == "stream");
+    }
     if opened && domain == "stream" {
         super::stream::opened();
     }
@@ -219,7 +222,7 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
         return Ok(super::integrations::read_view(engine, &request["view"]));
     }
     if super::stream::supports(domain) {
-        return super::stream::read(engine, request["ahead"] != true);
+        return super::stream::read_request(engine, request);
     }
     read(engine, domain)
 }

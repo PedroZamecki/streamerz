@@ -268,6 +268,17 @@ impl KeyMenu {
 
 /// A row's menu: every action, greyed where the row can't take it (right-click and keyboard alike).
 fn row_menu(model: &Value, handler: &Handler, row: usize, mut menu: PopupMenu) -> PopupMenu {
+    if let Some(commands) = model["rows"][row]["commands"].as_array() {
+        for (index, cmd) in commands.iter().enumerate() {
+            let handler = handler.clone();
+            menu = menu.item(
+                PopupMenuItem::new(cmd["label"].as_str().unwrap_or_default().to_owned())
+                    .disabled(cmd["enabled"] == false)
+                    .on_click(move |_, window, cx| handler(Action::Custom(index), row, window, cx)),
+            );
+        }
+        return menu;
+    }
     for action in Action::actions(model) {
         let handler = handler.clone();
         menu = menu.item(
@@ -866,6 +877,46 @@ impl TableDelegate for Rows {
             };
             let record = &self.model["rows"][row];
             let value = &record["cells"][column];
+            if let Some(commands) = record["commands"].as_array() {
+                let handler = self.action.clone();
+                let label = value["text"].as_str().unwrap_or_default().to_owned();
+                let tip = value["tip"].as_str().unwrap_or(&label).to_owned();
+                let mut cell = div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .w_full()
+                    .gap(px(crate::theme::SPACE_XS));
+                if let Some(health) = value["health"].as_str() {
+                    let (icon, tone) = super::health::appearance(health, cx);
+                    cell = cell.child(Icon::empty().path(format!("icons/{icon}.svg")).small().text_color(tone));
+                } else if let Some(icon) = value["icon"].as_str() {
+                    cell = cell.child(Icon::empty().path(format!("icons/{icon}.svg")).small());
+                }
+                cell = cell.child(
+                    div()
+                        .id(("row-name", row))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .cursor_pointer()
+                        .tooltip(super::tip::tip(tip, on_page))
+                        .child(label)
+                        .on_click(move |_, window, cx| handler(Action::Custom(0), row, window, cx)),
+                );
+                for (index, cmd) in commands.iter().enumerate().filter(|(_, c)| c["inline"] == true) {
+                    let handler = self.action.clone();
+                    let label = cmd["label"].as_str().unwrap_or_default().to_owned();
+                    let button = Button::new(SharedString::from(format!("row-action-{row}-{index}")))
+                        .small()
+                        .ghost()
+                        .disabled(cmd["enabled"] == false)
+                        .tooltip(label)
+                        .on_click(move |_, window, cx| handler(Action::Custom(index), row, window, cx));
+                    cell = cell.child(super::body::with_body(button, cmd["icon"].as_str(), None, cx));
+                }
+                return cell.into_any_element();
+            }
             if let Some(index) = value["button"].as_u64() {
                 let action = Action::Custom(index as usize);
                 let handler = self.action.clone();

@@ -1,0 +1,3466 @@
+//! The Stream page's studio: what a connected OBS shows and can do, read over the connection already
+//! open, and the changes the streamer makes from Streamerz (switch a scene, show or lock a layer, move
+//! it, mute an input, record, save a replay). OBS renders, encodes and owns everything; Streamerz reads
+//! its replies and asks it to change.
+//!
+//! Nothing here runs on its own: the studio is read when the Stream page reads (opened, Refresh, an
+//! OBS event while it shows), never on a timer. A reply carries no picture, no source setting, no
+//! window title and no file path: the layout comes from `obs_layout` (geometry only), the mixer from
+//! volumes and filter names. The one picture path is `frame`, which only the window's private pipe
+//! reaches (never MCP or the WebSocket server) and which hands its bytes straight back to the window.
+//!
+//! The Plugin Doctor checks OBS plugins and the WebSocket connection read-only (request and kind lists, vendor requests that
+//! only read) and says what each one enables here, with the publisher's page.
+
+use super::obs_masks as masks;
+use crate::{engine::Engine, i18n::tr, ports::ObsPort};
+use serde_json::{json, Map, Value};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+// Copy
+
+fn copy(key: &'static str) -> Value {
+    json!({"key": key, "text": tr(key)})
+}
+
+fn copy_f(key: &'static str, args: &[(&str, &str)]) -> Value {
+    json!({"key": key, "text": crate::i18n::trf(key, args)})
+}
+
+fn status(health: &str, label: &'static str, reason: Option<Value>) -> Value {
+    json!({"health": health, "label": copy(label), "reason": reason.unwrap_or(Value::Null)})
+}
+
+/// One action: its id, label, Lucide icon and whether it can run now (and why not).
+pub fn action(id: &str, label: Value, icon: &str, why: Option<&'static str>) -> Value {
+    json!({"id": id, "label": label, "icon": icon, "enabled": why.is_none(),
+        "reason": why.map_or(Value::Null, copy), "primary": false, "form": Value::Null})
+}
+
+fn primary(mut a: Value) -> Value {
+    a["primary"] = true.into();
+    a
+}
+
+/// An opaque id for a name: stable across reads, so a selection survives a refresh.
+fn oid(prefix: &str, parts: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for b in part.bytes().chain([0x1f]) {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{prefix}{:010x}", hash & 0xff_ffff_ffff)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+async fn ask(port: &dyn ObsPort, conn: &str, kind: &str, data: Value) -> Result<Value, String> {
+    debug_assert!(!super::obs_layout::is_screenshot(kind));
+    tokio::time::timeout(Duration::from_secs(5), port.send_request(Some(conn), kind, data))
+        .await
+        .map_err(|_| format!("OBS {kind} timed out"))?
+}
+
+// The Plugin Doctor
+
+pub struct Plugin {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    /// The publisher's releases page: the only links Streamerz opens for a plugin.
+    pub url: &'static str,
+    pub fork: Option<&'static str>,
+}
+
+pub const PLUGINS: [Plugin; 8] = [
+    Plugin {
+        id: "obs-websocket",
+        name: "doctor.websocket",
+        about: "doctor.websocket.about",
+        url: "https://github.com/obsproject/obs-websocket/releases",
+        fork: None,
+    },
+    Plugin {
+        id: "vertical",
+        name: "doctor.vertical",
+        about: "doctor.vertical.about",
+        url: "https://github.com/Aitum/obs-vertical-canvas/releases",
+        fork: None,
+    },
+    Plugin {
+        id: "multistream",
+        name: "doctor.multistream",
+        about: "doctor.multistream.about",
+        url: "https://github.com/Aitum/obs-aitum-multistream/releases",
+        fork: None,
+    },
+    Plugin {
+        id: "suite",
+        name: "doctor.suite",
+        about: "doctor.suite.about",
+        url: "https://github.com/Aitum/obs-aitum-stream-suite/releases",
+        fork: None,
+    },
+    Plugin {
+        id: "clone",
+        name: "doctor.clone",
+        about: "doctor.clone.about",
+        url: "https://github.com/exeldro/obs-source-clone/releases",
+        fork: None,
+    },
+    Plugin {
+        id: "masks",
+        name: "doctor.masks",
+        about: "doctor.masks.about",
+        url: "https://github.com/FiniteSingularity/obs-advanced-masks/releases",
+        fork: None,
+    },
+    Plugin {
+        id: "move",
+        name: "doctor.move",
+        about: "doctor.move.about",
+        url: "https://github.com/exeldro/obs-move-transition/releases",
+        fork: None,
+    },
+    Plugin {
+        id: "rtmp",
+        name: "doctor.rtmp",
+        about: "doctor.rtmp.about",
+        url: "https://github.com/sorayuki/obs-multi-rtmp/releases",
+        fork: Some("https://github.com/davidcool/obs-multi-rtmp-websocket-support"),
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    Ready,
+    Limited,
+    Unavailable,
+    Unknown,
+    Checking,
+    Error,
+}
+
+impl Check {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Limited => "limited",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+            Self::Checking => "checking",
+            Self::Error => "error",
+        }
+    }
+    fn health(self) -> &'static str {
+        match self {
+            Self::Ready => "up",
+            Self::Limited => "attention",
+            Self::Unavailable | Self::Unknown => "unset",
+            Self::Checking => "busy",
+            Self::Error => "down",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "doctor.ready",
+            Self::Limited => "doctor.limited",
+            Self::Unavailable => "doctor.unavailable",
+            Self::Unknown => "doctor.unknown",
+            Self::Checking => "doctor.checking",
+            Self::Error => "doctor.error",
+        }
+    }
+}
+
+/// What OBS answered, kept only as far as the Doctor needs (kind names, whether a vendor request
+/// worked and the shape of its reply): never a setting, a file or an error payload.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Probes {
+    pub websocket_version: Option<String>,
+    pub requests: Option<Vec<String>>,
+    pub inputs: Option<Result<Vec<String>, ()>>,
+    pub filters: Option<Result<Vec<String>, ()>>,
+    pub transitions: Option<Result<Vec<String>, ()>>,
+    /// `vendor/request`: Ok(reply) or Err(true when the vendor isn't there, false when it failed).
+    pub vendor: HashMap<String, Result<Value, bool>>,
+    /// Advanced Masks: the filter's defaults hold the fields the cutout adapter sets.
+    pub advanced_fields: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    pub id: &'static str,
+    pub check: Check,
+    pub evidence: Vec<Value>,
+    pub version: Option<String>,
+}
+
+/// A vendor's error that means it isn't loaded in this OBS (obs-websocket's 604, or its words).
+fn vendor_missing(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("604") || e.contains("no vendor") || (e.contains("vendor") && e.contains("not found"))
+}
+
+pub async fn probe(port: &dyn ObsPort, conn: &str) -> Probes {
+    let mut p = Probes::default();
+    if let Ok(v) = ask(port, conn, "GetVersion", json!({})).await {
+        p.websocket_version = v["obsWebSocketVersion"]
+            .as_str()
+            .filter(|v| v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            .map(str::to_owned);
+        p.requests = v["availableRequests"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect());
+    }
+    let has = |p: &Probes, r: &str| p.requests.as_ref().is_none_or(|list| list.iter().any(|x| x == r));
+    async fn kinds(port: &dyn ObsPort, conn: &str, request: &str, field: &str) -> Result<Vec<String>, ()> {
+        let v = ask(port, conn, request, json!({"unversioned": false}))
+            .await
+            .map_err(|_| ())?;
+        v[field]
+            .as_array()
+            .map(|list| list.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect())
+            .ok_or(())
+    }
+    if has(&p, "GetInputKindList") {
+        p.inputs = Some(kinds(port, conn, "GetInputKindList", "inputKinds").await);
+    }
+    if has(&p, "GetSourceFilterKindList") {
+        p.filters = Some(kinds(port, conn, "GetSourceFilterKindList", "sourceFilterKinds").await);
+    }
+    if has(&p, "GetTransitionKindList") {
+        p.transitions = Some(kinds(port, conn, "GetTransitionKindList", "transitionKinds").await);
+    }
+    if let Some(Ok(filters)) = &p.filters {
+        if let Some(kind) = filters.iter().find(|k| k.starts_with(masks::ADVANCED_FAMILY)).cloned() {
+            if has(&p, "GetSourceFilterDefaultSettings") {
+                p.advanced_fields = Some(
+                    ask(
+                        port,
+                        conn,
+                        "GetSourceFilterDefaultSettings",
+                        json!({"filterKind": kind}),
+                    )
+                    .await
+                    .is_ok_and(|v| {
+                        masks::ADVANCED_FIELDS
+                            .iter()
+                            .all(|f| v["defaultFilterSettings"].get(*f).is_some())
+                    }),
+                );
+            }
+        }
+    }
+    if has(&p, "CallVendorRequest") {
+        for (vendor, request) in [
+            ("aitum-vertical-canvas", "status"),
+            ("aitum-multistream", "get_outputs"),
+            ("aitum-stream-suite", "get_outputs"),
+            ("aitum-stream-suite", "get_canvas"),
+            ("sorayuki.multi_rtmp", "list_targets"),
+        ] {
+            let got = ask(
+                port,
+                conn,
+                "CallVendorRequest",
+                json!({"vendorName": vendor, "requestType": request, "requestData": {}}),
+            )
+            .await;
+            let result = match got {
+                Ok(v) => {
+                    let data = v["responseData"].clone();
+                    if data["success"] == false || data.get("error").is_some_and(|e| !e.is_null() && e != "") {
+                        Err(false)
+                    } else {
+                        Ok(data)
+                    }
+                }
+                Err(e) => Err(vendor_missing(&e)),
+            };
+            p.vendor.insert(format!("{vendor}/{request}"), result);
+        }
+    }
+    p
+}
+
+fn kind_check(
+    list: &Option<Result<Vec<String>, ()>>,
+    wanted: &str,
+    family: bool,
+) -> (Check, Vec<Value>, Option<String>) {
+    match list {
+        None => (Check::Unknown, vec![copy("doctor.ev_not_checked")], None),
+        Some(Err(())) => (Check::Error, vec![copy("doctor.ev_failed")], None),
+        Some(Ok(kinds)) => {
+            let found = kinds.iter().find(|k| {
+                if family {
+                    k.starts_with(wanted)
+                } else {
+                    k.as_str() == wanted
+                }
+            });
+            match found {
+                Some(kind) => {
+                    let version = kind
+                        .strip_prefix(wanted)
+                        .and_then(|v| v.strip_prefix("_v"))
+                        .map(|v| format!("v{v}"));
+                    (
+                        Check::Ready,
+                        vec![copy_f("doctor.ev_kind_found", &[("kind", kind)])],
+                        version,
+                    )
+                }
+                None => (
+                    Check::Unavailable,
+                    vec![copy_f("doctor.ev_kind_missing", &[("kind", wanted)])],
+                    None,
+                ),
+            }
+        }
+    }
+}
+
+fn vendor_check(p: &Probes, key: &str, valid: impl Fn(&Value) -> bool) -> (Check, Vec<Value>) {
+    match p.vendor.get(key) {
+        None => (Check::Unknown, vec![copy("doctor.ev_not_checked")]),
+        Some(Ok(data)) if valid(data) => (Check::Ready, vec![copy("doctor.ev_vendor_ok")]),
+        Some(Ok(_)) => (Check::Limited, vec![copy("doctor.ev_malformed")]),
+        Some(Err(true)) => (Check::Unavailable, vec![copy("doctor.ev_vendor_missing")]),
+        Some(Err(false)) => (Check::Error, vec![copy("doctor.ev_failed")]),
+    }
+}
+
+/// What each plugin can do on this connection, from what OBS answered.
+pub fn evaluate(p: &Probes) -> Vec<Finding> {
+    let list = |data: &Value, field: &str| data[field].is_array();
+    PLUGINS
+        .iter()
+        .map(|plugin| {
+            let (check, evidence, version) = match plugin.id {
+                "obs-websocket" => match &p.requests {
+                    Some(requests) if requests.iter().any(|r| r == "GetSceneList") => (
+                        Check::Ready,
+                        vec![copy("doctor.websocket.about")],
+                        p.websocket_version.clone(),
+                    ),
+                    Some(_) => (
+                        Check::Limited,
+                        vec![copy("doctor.ev_malformed")],
+                        p.websocket_version.clone(),
+                    ),
+                    None => (Check::Unknown, vec![copy("doctor.ev_not_checked")], None),
+                },
+                "vertical" => {
+                    let (c, e) = vendor_check(p, "aitum-vertical-canvas/status", |d| d["streaming"].is_boolean());
+                    (c, e, None)
+                }
+                "multistream" => {
+                    let (c, e) = vendor_check(p, "aitum-multistream/get_outputs", |d| list(d, "outputs"));
+                    (c, e, None)
+                }
+                "suite" => {
+                    let (c, mut e) = vendor_check(p, "aitum-stream-suite/get_outputs", |d| list(d, "outputs"));
+                    let canvas = vendor_check(p, "aitum-stream-suite/get_canvas", |d| list(d, "canvas")).0;
+                    if c == Check::Ready && canvas != Check::Ready {
+                        e.push(copy("doctor.ev_suite_no_canvas"));
+                        (Check::Limited, e, None)
+                    } else {
+                        (c, e, None)
+                    }
+                }
+                "clone" => kind_check(&p.inputs, masks::CLONE_KIND, false),
+                "masks" => {
+                    let (c, mut e, v) = kind_check(&p.filters, masks::ADVANCED_FAMILY, true);
+                    if c == Check::Ready && p.advanced_fields != Some(true) {
+                        e.push(copy("doctor.ev_masks_adapter"));
+                        (Check::Limited, e, v)
+                    } else {
+                        (c, e, v)
+                    }
+                }
+                "move" => kind_check(&p.transitions, "move_transition", false),
+                _ => {
+                    let (c, mut e) = vendor_check(p, "sorayuki.multi_rtmp/list_targets", |d| list(d, "targets"));
+                    if c == Check::Ready {
+                        e.push(copy("doctor.ev_rtmp_fork"));
+                    }
+                    (c, e, None)
+                }
+            };
+            Finding {
+                id: plugin.id,
+                check,
+                evidence,
+                version,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct DoctorState {
+    generation: u64,
+    checked_at_ms: Option<u64>,
+    checking: bool,
+    findings: Vec<Finding>,
+    probes: Option<Probes>,
+}
+
+thread_local! {
+    static DOCTOR: RefCell<HashMap<String, DoctorState>> = RefCell::default();
+}
+
+/// The seven rows for a connection: the last check, or not checked.
+pub fn plugins_json(conn: Option<&str>, connected: bool) -> Vec<Value> {
+    let state = conn.and_then(|c| DOCTOR.with_borrow(|d| d.get(c).cloned()));
+    let current = state.as_ref().filter(|s| Some(s.generation) == conn.map(generation));
+    PLUGINS
+        .iter()
+        .map(|plugin| {
+            let found = current.and_then(|s| s.findings.iter().find(|f| f.id == plugin.id));
+            let check = match (current, found) {
+                (Some(s), _) if s.checking => Check::Checking,
+                (_, Some(f)) => f.check,
+                _ => Check::Unknown,
+            };
+            let evidence = match found {
+                Some(f) => f.evidence.clone(),
+                None if !connected => vec![copy("doctor.offline")],
+                None => vec![copy("doctor.ev_not_checked")],
+            };
+            let mut actions = vec![
+                action(
+                    "doctor.check",
+                    copy("studio.check_again"),
+                    "refresh-cw",
+                    (!connected).then_some("doctor.offline"),
+                ),
+                action("doctor.open", copy("doctor.open"), "external-link", None),
+            ];
+            if plugin.fork.is_some() {
+                actions.push(action("doctor.open", copy("doctor.fork"), "external-link", None));
+                actions.last_mut().unwrap()["value"] = json!({"page": "fork"});
+            }
+            json!({
+                "id": plugin.id, "name": copy(plugin.name), "state": check.id(),
+                "status": status(check.health(), check.label(), None),
+                "benefit": copy(plugin.about), "evidence": evidence,
+                "version": found.and_then(|f| f.version.clone()),
+                "checkedAtMs": current.and_then(|s| s.checked_at_ms),
+                "guide": [copy("doctor.install"), copy("doctor.restart")],
+                "actions": actions,
+            })
+        })
+        .collect()
+}
+
+/// The Doctor's summary line (ready, limited, not checked) and when it last checked.
+fn doctor_summary(plugins: &[Value]) -> Value {
+    let count = |states: &[&str]| {
+        plugins
+            .iter()
+            .filter(|p| states.contains(&p["state"].as_str().unwrap_or("")))
+            .count()
+    };
+    let (ready, limited) = (count(&["ready"]), count(&["limited"]));
+    let unknown = plugins.len() - ready - limited;
+    let checked = plugins.iter().find_map(|p| p["checkedAtMs"].as_u64()).map(|ms| {
+        let secs = i64::try_from(ms / 1000).unwrap_or_default();
+        copy_f("doctor.last_checked", &[("when", &crate::fmt::shown_when(secs))])
+    });
+    json!({
+        "summary": copy_f("doctor.summary", &[
+            ("ready", &ready.to_string()), ("limited", &limited.to_string()), ("unknown", &unknown.to_string()),
+        ]),
+        "checked": checked,
+    })
+}
+
+async fn check_plugins(engine: &Rc<Engine>, conn: &str) -> Result<(), String> {
+    let port = connected(engine, conn)?;
+    let generation = generation(conn);
+    let already = DOCTOR.with_borrow_mut(|d| {
+        let s = d.entry(conn.into()).or_default();
+        if s.checking && s.generation == generation {
+            return true;
+        }
+        s.checking = true;
+        s.generation = generation;
+        false
+    });
+    if already {
+        return Ok(());
+    }
+    crate::host::changed();
+    let probes = probe(port.as_ref(), conn).await;
+    let findings = evaluate(&probes);
+    DOCTOR.with_borrow_mut(|d| {
+        let s = d.entry(conn.into()).or_default();
+        if s.generation == generation {
+            s.checking = false;
+            s.checked_at_ms = Some(now_ms());
+            s.findings = findings;
+            s.probes = Some(probes);
+        }
+    });
+    crate::host::changed();
+    Ok(())
+}
+
+fn doctor_open(plugin: &str, page: &str) -> Result<Value, String> {
+    let p = PLUGINS
+        .iter()
+        .find(|p| p.id == plugin)
+        .ok_or_else(|| tr("doctor.unknown_plugin").to_owned())?;
+    let url = match page {
+        "fork" => p.fork.ok_or_else(|| tr("doctor.unknown_plugin").to_owned())?,
+        "official" => p.url,
+        _ => return Err(tr("doctor.unknown_plugin").into()),
+    };
+    crate::oauth::open_browser(url);
+    Ok(json!({"opened": url}))
+}
+
+// Connections and generations
+
+thread_local! {
+    /// Bumped when a connection's OBS state can no longer be trusted: it disconnected, or its profile
+    /// or scene collection changed. Replies for an older generation are dropped.
+    static GENERATION: RefCell<HashMap<String, u64>> = RefCell::default();
+    static SNAP: RefCell<HashMap<String, Snap>> = RefCell::default();
+    /// The connection and scenes the window looks at (a view choice, never sent to OBS).
+    static PICK: RefCell<Pick> = RefCell::default();
+    static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
+    static FAILED: RefCell<Option<String>> = const { RefCell::new(None) };
+    static READING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Default)]
+struct Pick {
+    connection: Option<String>,
+    scene: Option<String>,
+    layer: Option<String>,
+}
+
+pub fn generation(conn: &str) -> u64 {
+    GENERATION.with_borrow(|g| g.get(conn).copied().unwrap_or(1))
+}
+
+pub fn visible(on: bool) {
+    ACTIVE.set(on.then(crate::host::windows_closed));
+    if !on {
+        SNAP.with_borrow_mut(|s| s.clear());
+        FAILED.with_borrow_mut(|s| *s = None);
+    }
+}
+
+pub(super) fn active() -> bool {
+    ACTIVE.get() == Some(crate::host::windows_closed())
+}
+
+fn bump(conn: &str) {
+    FAILED.with_borrow_mut(|s| *s = None);
+    GENERATION.with_borrow_mut(|g| *g.entry(conn.into()).or_insert(1) += 1);
+    SNAP.with_borrow_mut(|s| {
+        s.remove(conn);
+    });
+}
+
+/// OBS disconnected: what it said is dropped at once (and any preview with it).
+pub fn disconnected(conn: &str) {
+    bump(conn);
+    DOCTOR.with_borrow_mut(|d| {
+        d.remove(conn);
+    });
+    FRAMES.with_borrow_mut(|f| {
+        f.remove(conn);
+    });
+}
+
+/// An OBS event: small changes are applied to what is known (no request); others make the next
+/// read of the page ask again. Only while the studio was read (the page shows).
+pub fn observe(conn: &str, event: &str, data: &Value) {
+    if matches!(event, "CurrentProfileChanged" | "CurrentSceneCollectionChanged") {
+        bump(conn);
+        DOCTOR.with_borrow_mut(|d| {
+            d.remove(conn);
+        });
+        crate::host::changed();
+        return;
+    }
+    let touched = SNAP.with_borrow_mut(|all| {
+        let Some(s) = all.get_mut(conn) else {
+            return false;
+        };
+        let text = |k: &str| data[k].as_str().unwrap_or_default().to_owned();
+        match event {
+            "CurrentProgramSceneChanged" => {
+                s.program = Some(text("sceneName"));
+                s.stale = true;
+            }
+            "CurrentPreviewSceneChanged" => {
+                s.preview = Some(text("sceneName"));
+                s.stale = true;
+            }
+            "StudioModeStateChanged" => {
+                s.studio_mode = data["studioModeEnabled"].as_bool();
+                s.stale = true;
+            }
+            "VendorEvent" if data["vendorName"] == "aitum-vertical-canvas" => s.stale = true,
+            "InputMuteStateChanged" | "InputVolumeChanged" => {
+                let name = text("inputName");
+                if let Some(c) = s.mixer.iter_mut().find(|c| c.name == name) {
+                    if event == "InputMuteStateChanged" {
+                        c.muted = data["inputMuted"].as_bool();
+                    } else {
+                        c.volume_db = data["inputVolumeDb"].as_f64();
+                    }
+                }
+            }
+            "InputAudioMonitorTypeChanged" => {
+                let name = text("inputName");
+                if let Some(c) = s.mixer.iter_mut().find(|c| c.name == name) {
+                    c.monitor = monitor_of(data["monitorType"].as_str());
+                }
+            }
+            "RecordStateChanged" => {
+                s.record = match data["outputState"].as_str().unwrap_or_default() {
+                    "OBS_WEBSOCKET_OUTPUT_STARTED" | "OBS_WEBSOCKET_OUTPUT_RESUMED" => "recording",
+                    "OBS_WEBSOCKET_OUTPUT_PAUSED" => "paused",
+                    "OBS_WEBSOCKET_OUTPUT_STOPPED" => "stopped",
+                    "OBS_WEBSOCKET_OUTPUT_STARTING" => "starting",
+                    "OBS_WEBSOCKET_OUTPUT_STOPPING" => "stopping",
+                    _ => return false,
+                };
+                s.pending.retain(|p| p != "studio.record" && p != "studio.pause");
+            }
+            "ReplayBufferStateChanged" => s.replay = Some(data["outputActive"] == true),
+            "ReplayBufferSaved" => s.pending.retain(|p| p != "studio.saveReplay"),
+            "VirtualcamStateChanged" => {
+                s.virtual_cam = Some(data["outputActive"] == true);
+                s.pending.retain(|p| p != "studio.virtualCam");
+            }
+            "SceneTransitionStarted" => s.transitioning = Some(true),
+            "SceneTransitionEnded" | "SceneTransitionVideoEnded" => {
+                s.transitioning = Some(false);
+                s.pending.retain(|p| p != "studio.transition");
+            }
+            "CurrentSceneTransitionChanged" => s.transition = Some(text("transitionName")),
+            "SceneItemEnableStateChanged" | "SceneItemLockStateChanged" => {
+                let (scene, id) = (text("sceneName"), data["sceneItemId"].as_i64());
+                let key = if event == "SceneItemEnableStateChanged" {
+                    ("visible", data["sceneItemEnabled"].clone())
+                } else {
+                    ("locked", data["sceneItemLocked"].clone())
+                };
+                patch_item(&mut s.layout["items"], &scene, s.inspected.as_deref(), id, key);
+            }
+            "SourceFilterEnableStateChanged" => {
+                let (source, filter) = (text("sourceName"), text("filterName"));
+                let on = data["filterEnabled"].clone();
+                for c in &mut s.mixer {
+                    if c.name == source {
+                        for f in &mut c.filters {
+                            if f.0 == filter {
+                                f.2 = on == true;
+                            }
+                        }
+                    }
+                }
+                patch_filter(&mut s.layout["items"], &source, &filter, &on);
+            }
+            "SceneItemCreated"
+            | "SceneItemRemoved"
+            | "SceneItemListReindexed"
+            | "SceneItemTransformChanged"
+            | "SceneCreated"
+            | "SceneRemoved"
+            | "SceneNameChanged"
+            | "InputCreated"
+            | "InputRemoved"
+            | "InputNameChanged"
+            | "SourceFilterCreated"
+            | "SourceFilterRemoved"
+            | "SourceFilterNameChanged"
+            | "SourceFilterListReindexed"
+            | "SceneTransitionCreated"
+            | "SceneTransitionRemoved" => {
+                s.stale = true;
+            }
+            _ => return false,
+        }
+        s.revision += 1;
+        if let Some(portrait) = s.portrait.as_mut() {
+            portrait.revision = s.revision;
+        }
+        true
+    });
+    if touched && active() {
+        crate::host::changed();
+    }
+}
+
+fn patch_item(items: &mut Value, scene: &str, inspected: Option<&str>, id: Option<i64>, (key, value): (&str, Value)) {
+    // Only the inspected scene's items are known; a group's are checked by id within it too.
+    if inspected != Some(scene) {
+        if let Some(list) = items.as_array_mut() {
+            for item in list {
+                if item["name"] == scene && item["items"].is_array() {
+                    patch_item(&mut item["items"], scene, Some(scene), id, (key, value.clone()));
+                }
+            }
+        }
+        return;
+    }
+    if let Some(list) = items.as_array_mut() {
+        for item in list {
+            if item["id"].as_i64() == id {
+                item[key] = value.clone();
+            }
+        }
+    }
+}
+
+fn patch_filter(items: &mut Value, source: &str, filter: &str, on: &Value) {
+    for item in items.as_array_mut().into_iter().flatten() {
+        if item["name"] == source {
+            for f in item["filters"].as_array_mut().into_iter().flatten() {
+                if f["name"] == filter {
+                    f["enabled"] = on.clone();
+                }
+            }
+        }
+        patch_filter(&mut item["items"], source, filter, on);
+    }
+}
+
+#[derive(Clone)]
+struct Conn {
+    id: String,
+    name: String,
+    local: bool,
+}
+
+fn connections(engine: &Engine) -> Vec<Conn> {
+    let config = engine.config();
+    let list: Vec<Conn> = config
+        .obs
+        .connections
+        .iter()
+        .map(crate::obs::ObsConnInfo::from_obj)
+        .map(|c| Conn {
+            local: matches!(c.host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"),
+            id: c.id,
+            name: c.name,
+        })
+        .collect();
+    if list.is_empty() && engine.obs().is_some_and(|o| o.is_connected(None)) {
+        return vec![Conn {
+            id: "default".into(),
+            name: "OBS".into(),
+            local: false,
+        }];
+    }
+    list
+}
+
+fn connected(engine: &Engine, conn: &str) -> Result<Rc<dyn ObsPort>, String> {
+    match engine.obs() {
+        Some(port) if port.is_connected(Some(conn)) => Ok(port),
+        _ => Err(tr("doctor.offline").into()),
+    }
+}
+
+/// The connection the studio shows: the one picked if still connected, else the first connected.
+pub(super) fn selected_connection(engine: &Engine) -> Option<String> {
+    chosen(engine).map(|c| c.id)
+}
+
+fn chosen(engine: &Engine) -> Option<Conn> {
+    let port = engine.obs()?;
+    let all = connections(engine);
+    let picked = PICK.with_borrow(|p| p.connection.clone());
+    let live = |c: &&Conn| port.is_connected(Some(&c.id));
+    picked
+        .and_then(|id| all.iter().filter(live).find(|c| c.id == id).cloned())
+        .or_else(|| all.iter().find(live).cloned())
+}
+
+// The snapshot
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Channel {
+    name: String,
+    kind: String,
+    muted: Option<bool>,
+    volume_db: Option<f64>,
+    monitor: Option<&'static str>,
+    tracks: Vec<u64>,
+    /// (name, kind, enabled), in OBS order.
+    filters: Vec<(String, String, bool)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Snap {
+    generation: u64,
+    revision: u64,
+    observed_at_ms: u64,
+    stale: bool,
+    requests: Option<Vec<String>>,
+    /// `obs_layout::read` of the inspected scene: geometry and filter names, no picture, no setting.
+    layout: Value,
+    inspected: Option<String>,
+    scenes: Vec<String>,
+    program: Option<String>,
+    preview: Option<String>,
+    studio_mode: Option<bool>,
+    base: Option<masks::Size>,
+    inputs: Vec<(String, String)>,
+    mixer: Vec<Channel>,
+    vod_track: Option<u64>,
+    stats: Value,
+    stream: Value,
+    record: &'static str,
+    replay: Option<bool>,
+    virtual_cam: Option<bool>,
+    transitioning: Option<bool>,
+    transition: Option<String>,
+    transitions: Vec<(String, String)>,
+    profile: Option<String>,
+    collection: Option<String>,
+    pending: Vec<String>,
+    canvas_id: String,
+    portrait: Option<Box<Snap>>,
+}
+
+fn monitor_of(wire: Option<&str>) -> Option<&'static str> {
+    match wire? {
+        "OBS_MONITORING_TYPE_NONE" => Some("off"),
+        "OBS_MONITORING_TYPE_MONITOR_ONLY" => Some("only"),
+        "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT" => Some("both"),
+        _ => None,
+    }
+}
+
+fn monitor_wire(choice: &str) -> Option<&'static str> {
+    match choice {
+        "off" => Some("OBS_MONITORING_TYPE_NONE"),
+        "only" => Some("OBS_MONITORING_TYPE_MONITOR_ONLY"),
+        "both" => Some("OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT"),
+        _ => None,
+    }
+}
+
+/// At most this many inputs are looked at for the mixer (each costs a few requests).
+const MIXER_MAX: usize = 32;
+
+async fn read_snap(port: &dyn ObsPort, conn: &str, inspected: Option<String>, http_port: u16) -> Result<Snap, String> {
+    let mut s = Snap {
+        generation: generation(conn),
+        record: "unknown",
+        ..Snap::default()
+    };
+    if let Ok(v) = ask(port, conn, "GetVersion", json!({})).await {
+        s.requests = v["availableRequests"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect());
+    }
+    let has = |s: &Snap, r: &str| s.requests.as_ref().is_none_or(|list| list.iter().any(|x| x == r));
+    let mut wanted = json!({"filters": true});
+    if let Some(scene) = &inspected {
+        wanted["scene"] = scene.clone().into();
+    }
+    // A scene inspected before but gone since: read the program scene instead.
+    let layout = match super::obs_layout::read(port, Some(conn), &wanted, http_port).await {
+        Ok(layout) => layout,
+        Err(_) if inspected.is_some() => {
+            super::obs_layout::read(port, Some(conn), &json!({"filters": true}), http_port).await?
+        }
+        Err(e) => return Err(e),
+    };
+    s.scenes = layout["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(str::to_owned))
+        .collect();
+    s.program = layout["programScene"].as_str().map(str::to_owned);
+    s.preview = layout["previewScene"].as_str().map(str::to_owned);
+    s.inspected = layout["scene"].as_str().map(str::to_owned);
+    s.base = match (layout["canvas"]["width"].as_u64(), layout["canvas"]["height"].as_u64()) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some(masks::Size {
+            width: w as u32,
+            height: h as u32,
+        }),
+        _ => None,
+    };
+    s.layout = layout;
+    if has(&s, "GetStudioModeEnabled") {
+        s.studio_mode = ask(port, conn, "GetStudioModeEnabled", json!({}))
+            .await
+            .ok()
+            .and_then(|v| v["studioModeEnabled"].as_bool());
+    }
+    if let Ok(v) = ask(port, conn, "GetInputList", json!({})).await {
+        s.inputs = v["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                Some((
+                    i["inputName"].as_str()?.to_owned(),
+                    i["inputKind"].as_str().unwrap_or_default().to_owned(),
+                ))
+            })
+            .collect();
+    }
+    if let Ok(v) = ask(port, conn, "GetSpecialInputs", json!({})).await {
+        for key in ["desktop1", "desktop2", "mic1", "mic2", "mic3", "mic4"] {
+            if let Some(name) = v[key].as_str().filter(|n| !n.is_empty()) {
+                if !s.inputs.iter().any(|(n, _)| n == name) {
+                    s.inputs.push((name.into(), String::new()));
+                }
+            }
+        }
+    }
+    for (name, kind) in s.inputs.clone().into_iter().take(MIXER_MAX) {
+        let category = super::obs_layout::category(&kind, "", false);
+        // Inputs that never carry sound are not asked.
+        if matches!(category, "image" | "text" | "color" | "scene" | "group") {
+            continue;
+        }
+        let Ok(volume) = ask(port, conn, "GetInputVolume", json!({"inputName": name})).await else {
+            continue;
+        };
+        let mut c = Channel {
+            name: name.clone(),
+            kind,
+            volume_db: volume["inputVolumeDb"].as_f64(),
+            ..Channel::default()
+        };
+        c.muted = ask(port, conn, "GetInputMute", json!({"inputName": name}))
+            .await
+            .ok()
+            .and_then(|v| v["inputMuted"].as_bool());
+        c.monitor = ask(port, conn, "GetInputAudioMonitorType", json!({"inputName": name}))
+            .await
+            .ok()
+            .and_then(|v| monitor_of(v["monitorType"].as_str()));
+        if let Ok(v) = ask(port, conn, "GetInputAudioTracks", json!({"inputName": name})).await {
+            if let Some(tracks) = v["inputAudioTracks"].as_object() {
+                c.tracks = tracks
+                    .iter()
+                    .filter(|(_, on)| **on == true)
+                    .filter_map(|(k, _)| k.parse().ok())
+                    .collect();
+                c.tracks.sort_unstable();
+            }
+        }
+        if let Ok(v) = ask(port, conn, "GetSourceFilterList", json!({"sourceName": name})).await {
+            c.filters = v["filters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    (
+                        f["filterName"].as_str().unwrap_or_default().to_owned(),
+                        f["filterKind"].as_str().unwrap_or_default().to_owned(),
+                        f["filterEnabled"] != false,
+                    )
+                })
+                .collect();
+        }
+        s.mixer.push(c);
+    }
+    // The VOD track is only known in Advanced output mode, where the profile names it.
+    let param = |category: &str, name: &str| {
+        let data = json!({"parameterCategory": category, "parameterName": name});
+        async move {
+            ask(port, conn, "GetProfileParameter", data)
+                .await
+                .ok()
+                .and_then(|v| v["parameterValue"].as_str().map(str::to_owned))
+        }
+    };
+    if param("Output", "Mode").await.as_deref() == Some("Advanced")
+        && param("AdvOut", "VodTrackEnabled")
+            .await
+            .is_some_and(|v| v == "true" || v == "1")
+    {
+        s.vod_track = param("AdvOut", "VodTrackIndex")
+            .await
+            .and_then(|v| v.parse().ok())
+            .filter(|t| (1..=6).contains(t));
+    }
+    if let Ok(v) = ask(port, conn, "GetStats", json!({})).await {
+        s.stats = v;
+    }
+    if let Ok(v) = ask(port, conn, "GetStreamStatus", json!({})).await {
+        s.stream = v;
+    }
+    if let Ok(v) = ask(port, conn, "GetRecordStatus", json!({})).await {
+        s.record = match (v["outputActive"].as_bool(), v["outputPaused"].as_bool()) {
+            (Some(true), Some(true)) => "paused",
+            (Some(true), _) => "recording",
+            (Some(false), _) => "stopped",
+            _ => "unknown",
+        };
+    }
+    if let Ok(v) = ask(port, conn, "GetReplayBufferStatus", json!({})).await {
+        s.replay = v["outputActive"].as_bool();
+    }
+    if let Ok(v) = ask(port, conn, "GetVirtualCamStatus", json!({})).await {
+        s.virtual_cam = v["outputActive"].as_bool();
+    }
+    if let Ok(v) = ask(port, conn, "GetSceneTransitionList", json!({})).await {
+        s.transition = v["currentSceneTransitionName"].as_str().map(str::to_owned);
+        s.transitions = v["transitions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some((
+                    t["transitionName"].as_str()?.to_owned(),
+                    t["transitionKind"].as_str().unwrap_or_default().to_owned(),
+                ))
+            })
+            .collect();
+    }
+    if let Ok(v) = ask(port, conn, "GetProfileList", json!({})).await {
+        s.profile = v["currentProfileName"].as_str().map(str::to_owned);
+    }
+    if let Ok(v) = ask(port, conn, "GetSceneCollectionList", json!({})).await {
+        s.collection = v["currentSceneCollectionName"].as_str().map(str::to_owned);
+    }
+    s.canvas_id = "main".into();
+    // A named vertical scene must resolve uniquely in OBS, and its canvas must have a known size.
+    // A plugin status or a portrait-shaped output alone does not identify a scene.
+    if has(&s, "CallVendorRequest") && has(&s, "GetCanvasList") {
+        let canvases = ask(port, conn, "GetCanvasList", json!({})).await.unwrap_or_default();
+        let vertical = canvases["canvases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                let w = c["width"].as_u64().or_else(|| c["canvasWidth"].as_u64()).unwrap_or(0);
+                let h = c["height"].as_u64().or_else(|| c["canvasHeight"].as_u64()).unwrap_or(0);
+                w > 0 && h > w && c["canvasUuid"].is_string() && c["isMain"] != true
+            })
+            .collect::<Vec<_>>();
+        if let [canvas] = vertical.as_slice() {
+            let status = ask(
+                port,
+                conn,
+                "CallVendorRequest",
+                json!({"vendorName":"aitum-vertical-canvas","requestType":"status","requestData":{}}),
+            )
+            .await
+            .unwrap_or_default();
+            let data = &status["responseData"];
+            if let Some(scene) = data["currentScene"].as_str().filter(|name| {
+                data["streaming"].is_boolean()
+                    && data["success"] != false
+                    && s.scenes.iter().filter(|n| n.as_str() == *name).count() == 1
+                    && s.program.as_deref() != Some(*name)
+                    && s.preview.as_deref() != Some(*name)
+                    && (data["canvasUuid"].is_null() || data["canvasUuid"] == canvas["canvasUuid"])
+            }) {
+                if let Ok(layout) =
+                    super::obs_layout::read(port, Some(conn), &json!({"scene":scene,"filters":true}), http_port).await
+                {
+                    s.portrait = Some(Box::new(Snap {
+                        canvas_id: oid("c", &[canvas["canvasUuid"].as_str().unwrap_or_default()]),
+                        base: Some(masks::Size {
+                            width: canvas["width"]
+                                .as_u64()
+                                .or_else(|| canvas["canvasWidth"].as_u64())
+                                .unwrap_or(0) as u32,
+                            height: canvas["height"]
+                                .as_u64()
+                                .or_else(|| canvas["canvasHeight"].as_u64())
+                                .unwrap_or(0) as u32,
+                        }),
+                        inspected: Some(scene.into()),
+                        program: Some(scene.into()),
+                        scenes: vec![scene.into()],
+                        layout,
+                        generation: s.generation,
+                        ..Snap::default()
+                    }));
+                    s.scenes.retain(|n| n != scene);
+                }
+            }
+        }
+    }
+    s.observed_at_ms = now_ms();
+    Ok(s)
+}
+
+/// Reads the studio again for the connection shown (the Stream page asks: opened, Refresh, an OBS
+/// event while it shows). One read at a time; a reply for an older generation is dropped.
+pub async fn refresh(engine: &Rc<Engine>) {
+    let Some(conn) = chosen(engine) else {
+        return;
+    };
+    let Ok(port) = connected(engine, &conn.id) else {
+        return;
+    };
+    if READING.replace(true) {
+        return;
+    }
+    let inspected = PICK.with_borrow(|p| p.scene.clone());
+    let before = generation(&conn.id);
+    let http_port = engine.config().http.port;
+    let read = read_snap(port.as_ref(), &conn.id, inspected, http_port).await;
+    READING.set(false);
+    FAILED.with_borrow_mut(|f| *f = read.is_err().then(|| conn.id.clone()));
+    if let Ok(mut snap) = read {
+        if generation(&conn.id) != before {
+            return;
+        }
+        SNAP.with_borrow_mut(|all| {
+            let old = all.get(&conn.id);
+            snap.revision = old.map_or(1, |o| o.revision + 1);
+            if let Some(secondary) = snap.portrait.as_mut() {
+                secondary.revision = snap.revision;
+            }
+            snap.pending = old.map(|o| o.pending.clone()).unwrap_or_default();
+            all.insert(conn.id.clone(), snap);
+        });
+    }
+    // The Doctor checks once per generation by itself; after that only when asked.
+    let unchecked = DOCTOR.with_borrow(|d| d.get(&conn.id).is_none_or(|s| s.generation != generation(&conn.id)));
+    if unchecked {
+        let _ = check_plugins(engine, &conn.id).await;
+    }
+}
+
+/// Whether the shown snapshot needs reading again (an OBS event said its structure changed).
+pub fn stale(engine: &Engine) -> bool {
+    !READING.get()
+        && chosen(engine).is_some_and(|c| {
+            FAILED.with_borrow(|f| f.as_ref() != Some(&c.id))
+                && SNAP.with_borrow(|s| s.get(&c.id).is_none_or(|s| s.stale))
+        })
+}
+
+// The public model
+
+fn category_icon(category: &str) -> &'static str {
+    match category {
+        "camera" => "camera",
+        "game" => "monitor-play",
+        "screen" | "window" => "app-window",
+        "media" => "film",
+        "image" => "image",
+        "browser" | "overlay" => "globe",
+        "text" => "type",
+        "audio" => "mic",
+        "group" | "scene" => "folder",
+        _ => "layers",
+    }
+}
+
+fn layer_json(item: &Value, parent: &str, revision: u64, owned: &[(String, i64)]) -> Value {
+    let name = item["name"].as_str().unwrap_or_default();
+    let item_id = item["id"].as_i64().unwrap_or(0);
+    let id = oid("l", &[parent, &item_id.to_string()]);
+    let category = item["category"].as_str().unwrap_or("other");
+    let kind = item["kind"].as_str().unwrap_or(category);
+    let filters: Vec<Value> = item["filters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let fname = f["name"].as_str().unwrap_or_default();
+            let on = f["enabled"] != false;
+            json!({"id": oid("f", &[name, fname]), "revision": revision, "name": fname,
+                "kind": f["kind"].as_str().unwrap_or_default(), "enabled": on,
+                "actions": [action("filter.enabled", copy_f(if on { "studio.filter_off" } else { "studio.filter_on" },
+                    &[("filter", fname), ("name", name)]), if on { "eye-off" } else { "eye" }, None)]})
+        })
+        .collect();
+    let mut badges = Vec::new();
+    if kind == masks::CLONE_KIND {
+        badges.push("clone");
+    }
+    if filters.iter().any(|f| {
+        f["enabled"] == true
+            && f["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("mask_filter") || k.starts_with(masks::ADVANCED_FAMILY))
+    }) {
+        badges.push("masked");
+    }
+    if category == "overlay" {
+        badges.push("overlay");
+    }
+    let visible = item["visible"] != false;
+    let locked = item["locked"] == true;
+    let has_size =
+        item["sourceWidth"].as_f64().is_some_and(|w| w > 0.0) && item["sourceHeight"].as_f64().is_some_and(|h| h > 0.0);
+    let geometry = (has_size && category != "audio").then(|| {
+        json!({"frame": item["frame"], "content": item["content"], "crop": item["crop"], "corners": item["corners"]})
+    });
+    let lock_why = locked.then_some("studio.locked");
+    let mut actions = vec![
+        action(
+            "layer.visible",
+            copy_f(if visible { "studio.hide" } else { "studio.show" }, &[("name", name)]),
+            if visible { "eye" } else { "eye-off" },
+            None,
+        ),
+        action(
+            "layer.lock",
+            copy_f(if locked { "studio.unlock" } else { "studio.lock" }, &[("name", name)]),
+            if locked { "lock" } else { "lock-open" },
+            None,
+        ),
+        action(
+            "layer.fit",
+            copy("studio.fit"),
+            "maximize",
+            lock_why.or(geometry.is_none().then_some("studio.no_size")),
+        ),
+        action(
+            "layer.center",
+            copy("studio.center"),
+            "layout-template",
+            lock_why.or(geometry.is_none().then_some("studio.no_size")),
+        ),
+        action("layer.up", copy("studio.raise"), "arrow-up", None),
+        action("layer.down", copy("studio.lower"), "arrow-down", None),
+    ];
+    let visual = !matches!(category, "audio" | "group" | "scene") && has_size;
+    if visual {
+        actions.push(action("cutout.begin", copy("cutout.open"), "scissors", None));
+    }
+    if owned.iter().any(|(scene, i)| scene == parent && *i == item_id) {
+        actions.push(action("cutout.remove", copy("cutout.remove"), "trash-2", None));
+    }
+    let children: Vec<Value> = item["items"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .rev()
+                .map(|child| layer_json(child, name, revision, owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let transform: Map<String, Value> = [
+        "positionX",
+        "positionY",
+        "scaleX",
+        "scaleY",
+        "rotation",
+        "cropLeft",
+        "cropRight",
+        "cropTop",
+        "cropBottom",
+    ]
+    .into_iter()
+    .filter_map(|k| item["transform"][k].as_f64().map(|v| (k.to_owned(), json!(v))))
+    .collect();
+    json!({
+        "id": id, "revision": revision, "parentId": oid("s", &[parent]), "sceneItemId": item_id,
+        "index": 0, "sourceId": oid("i", &[name]), "name": name, "kind": kind, "category": category,
+        "private": item["private"] == true, "visible": visible, "locked": locked,
+        "sourceSize": if has_size { json!({"width": item["sourceWidth"].as_f64().unwrap_or(0.0) as u64,
+            "height": item["sourceHeight"].as_f64().unwrap_or(0.0) as u64}) } else { Value::Null },
+        "geometry": geometry,
+        "transform": transform,
+        "badges": badges, "filters": filters, "children": children,
+        "icon": category_icon(category), "actions": actions,
+    })
+}
+
+/// Items topmost first (as OBS's own list shows them), each with its index from the top.
+fn layers(snap: &Snap, owned: &[(String, i64)]) -> Vec<Value> {
+    let scene = snap.inspected.clone().unwrap_or_default();
+    let mut list: Vec<Value> = snap.layout["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .rev()
+                .map(|i| layer_json(i, &scene, snap.revision, owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (i, layer) in list.iter_mut().enumerate() {
+        layer["index"] = i.into();
+    }
+    list
+}
+
+fn scenes_json(snap: &Snap, owned: &[(String, i64)]) -> Vec<Value> {
+    let studio = snap.studio_mode == Some(true);
+    snap.scenes
+        .iter()
+        .map(|name| {
+            let program = snap.program.as_deref() == Some(name);
+            let preview = studio && snap.preview.as_deref() == Some(name);
+            let loaded = snap.inspected.as_deref() == Some(name);
+            let st = if program {
+                status("up", "studio.program", None)
+            } else if preview {
+                status("standby", "studio.preview", None)
+            } else {
+                status("off", "studio.scene_idle", None)
+            };
+            let (switch, label) = if studio {
+                ("preview", copy_f("studio.switch_preview", &[("name", name)]))
+            } else {
+                ("program", copy_f("studio.switch_program", &[("name", name)]))
+            };
+            let mut go = action("scene.activate", label, "play", None);
+            go["value"] = json!({"target": switch});
+            let mut actions = vec![primary(go)];
+            if studio {
+                let mut live = action(
+                    "scene.activate",
+                    copy_f("studio.switch_program", &[("name", name)]),
+                    "radio",
+                    None,
+                );
+                live["value"] = json!({"target": "program"});
+                actions.push(live);
+            }
+            actions.push(action("scene.inspect", copy("studio.inspect"), "layers", None));
+            actions.push(action("studio.refresh", copy("btn.refresh"), "refresh-cw", None));
+            json!({"id": oid("s", &[name]), "revision": snap.revision, "name": name, "loaded": loaded,
+                "status": st, "items": if loaded { layers(snap, owned) } else { Vec::new() },
+                "program": program, "preview": preview, "actions": actions})
+        })
+        .collect()
+}
+
+fn mixer_json(snap: &Snap) -> Vec<Value> {
+    snap.mixer
+        .iter()
+        .map(|c| {
+            let name = c.name.as_str();
+            let vod = snap.vod_track.map(|t| c.tracks.contains(&t));
+            let filters: Vec<Value> = c
+                .filters
+                .iter()
+                .map(|(fname, kind, on)| {
+                    json!({"id": oid("f", &[name, fname]), "revision": snap.revision, "name": fname, "kind": kind,
+                        "enabled": on, "actions": [action("filter.enabled",
+                            copy_f(if *on { "studio.filter_off" } else { "studio.filter_on" }, &[("filter", fname), ("name", name)]),
+                            if *on { "eye-off" } else { "eye" }, None)]})
+                })
+                .collect();
+            let muted = c.muted == Some(true);
+            let st = match (c.muted, c.monitor) {
+                (Some(true), _) => status("off", "studio.muted", None),
+                (_, Some("only")) => status("attention", "studio.monitor_only", Some(copy("studio.monitor_warning"))),
+                (Some(false), _) => status("up", "studio.on_air", None),
+                _ => status("unset", "studio.unknown", None),
+            };
+            let mut monitor = action("mixer.monitor", copy("studio.monitor"), "headphones", None);
+            monitor["options"] = json!([
+                {"id": "off", "label": copy("studio.monitor_off")},
+                {"id": "only", "label": copy("studio.monitor_only")},
+                {"id": "both", "label": copy("studio.monitor_both")},
+            ]);
+            json!({
+                "id": oid("a", &[name]), "revision": snap.revision, "inputId": oid("i", &[name]), "name": name,
+                "muted": c.muted, "volumeDb": c.volume_db.map(|d| (d * 10.0).round() / 10.0),
+                "monitor": c.monitor, "tracks": c.tracks, "vodIncluded": vod, "filters": filters, "status": st,
+                "actions": [
+                    action("mixer.mute", copy_f(if muted { "studio.unmute" } else { "studio.mute" }, &[("name", name)]),
+                        if muted { "volume-x" } else { "volume-2" }, None),
+                    action("mixer.volume", copy_f("studio.gain", &[("name", name)]), "sliders-horizontal", None),
+                    monitor,
+                ],
+            })
+        })
+        .collect()
+}
+
+fn telemetry_json(snap: &Snap) -> Value {
+    let st = &snap.stats;
+    let stream = &snap.stream;
+    let congestion = stream["outputCongestion"].as_f64();
+    let health = if stream["outputReconnecting"] == true || congestion.is_some_and(|c| c > 0.5) {
+        status("attention", "studio.telemetry", Some(copy("studio.congested")))
+    } else {
+        status("up", "studio.telemetry", None)
+    };
+    json!({
+        "observedAtMs": snap.observed_at_ms,
+        "fps": st["activeFps"].as_f64().map(|f| (f * 10.0).round() / 10.0),
+        "renderMs": st["averageFrameRenderTime"].as_f64().map(|f| (f * 100.0).round() / 100.0),
+        "droppedFrames": stream["outputSkippedFrames"].as_u64(),
+        "totalFrames": stream["outputTotalFrames"].as_u64(),
+        "congestion": congestion,
+        "outputDurationMs": stream["outputDuration"].as_u64(),
+        "profile": snap.profile, "collection": snap.collection, "status": health,
+    })
+}
+
+fn transport_json(snap: &Snap, conn: &Conn) -> Value {
+    let pending = |p: &str| snap.pending.iter().any(|x| x == p);
+    let busy = |p: &str| pending(p).then_some("studio.pending");
+    let recording = matches!(snap.record, "recording" | "paused");
+    let record = action(
+        "studio.record",
+        copy(if recording {
+            "studio.stop_record"
+        } else {
+            "studio.record"
+        }),
+        if recording { "square" } else { "circle-dot" },
+        busy("studio.record").or((snap.record == "unknown").then_some("studio.unknown_state")),
+    );
+    let paused = snap.record == "paused";
+    let pause = action(
+        "studio.pause",
+        copy(if paused { "studio.resume" } else { "studio.pause" }),
+        if paused { "play" } else { "pause" },
+        busy("studio.pause").or((!recording).then_some("studio.not_recording")),
+    );
+    let replay = action(
+        "studio.saveReplay",
+        copy("studio.save_replay"),
+        "save",
+        busy("studio.saveReplay").or((snap.replay != Some(true)).then_some("studio.replay_off")),
+    );
+    let cam_on = snap.virtual_cam == Some(true);
+    let cam = action(
+        "studio.virtualCam",
+        copy(if cam_on {
+            "studio.stop_camera"
+        } else {
+            "studio.start_camera"
+        }),
+        "video",
+        busy("studio.virtualCam").or(snap.virtual_cam.is_none().then_some("studio.unknown_state")),
+    );
+    let mode = action(
+        "studio.mode",
+        copy("studio.mode"),
+        "layout-template",
+        snap.studio_mode.is_none().then_some("studio.unknown_state"),
+    );
+    let take_why = if snap.studio_mode != Some(true) {
+        Some("studio.mode_off")
+    } else if snap.transitioning == Some(true) || pending("studio.transition") {
+        Some("studio.pending")
+    } else if snap.preview.is_none() {
+        Some("studio.no_preview")
+    } else {
+        None
+    };
+    let take = action(
+        "studio.transition",
+        copy_f(
+            "studio.take",
+            &[("name", snap.transition.as_deref().unwrap_or_default())],
+        ),
+        "replace",
+        take_why,
+    );
+    let _ = conn;
+    json!({
+        "record": snap.record, "replayActive": snap.replay, "virtualCamActive": snap.virtual_cam,
+        "studioMode": snap.studio_mode, "transitioning": snap.transitioning,
+        "transitionId": snap.transition.as_deref().map(|t| oid("t", &[t])),
+        "transitions": snap.transitions.iter().map(|(name, kind)| json!({"id": oid("t", &[name]), "name": name, "kind": kind})).collect::<Vec<_>>(),
+        "pending": snap.pending, "actions": [record, pause, replay, cam, mode, take],
+    })
+}
+
+fn canvases_json(snap: &Snap, conn: &Conn, owned: &[(String, i64)], extra: &[Value]) -> Vec<Value> {
+    let studio = snap.studio_mode == Some(true);
+    let mut list = vec![json!({
+        "id": "main", "name": tr("studio.main"), "providers": ["obs"],
+        "size": snap.base.map(|b| json!({"width": b.width, "height": b.height})),
+        "vertical": snap.base.map(|b| b.height > b.width),
+        "programId": snap.program.as_deref().map(|p| oid("s", &[p])),
+        "previewId": if studio { snap.preview.as_deref().map(|p| oid("s", &[p])) } else { None },
+        "inspectedId": snap.inspected.as_deref().map(|p| oid("s", &[p])),
+        "sceneAccess": if studio { "preview" } else { "program" }, "canPlace": snap.base.is_some(),
+        "canSample": conn.local && snap.requests.as_ref().is_none_or(|r| r.iter().any(|x| x == "GetSourceScreenshot")),
+        "status": status("up", "studio.main", None),
+        "scenes": scenes_json(snap, owned), "actions": [],
+    })];
+    for c in extra {
+        let id = c["canvasUuid"]
+            .as_str()
+            .or_else(|| c["uuid"].as_str())
+            .unwrap_or_default();
+        let name = c["canvasName"]
+            .as_str()
+            .or_else(|| c["name"].as_str())
+            .unwrap_or_default();
+        if c["isMain"] == true || name.eq_ignore_ascii_case("main") {
+            continue;
+        }
+        if id.is_empty() || name.is_empty() || list.iter().any(|l| l["id"] == oid("c", &[id])) {
+            continue;
+        }
+        let w = ["canvasWidth", "width", "baseWidth"]
+            .iter()
+            .find_map(|k| c[*k].as_u64());
+        let h = ["canvasHeight", "height", "baseHeight"]
+            .iter()
+            .find_map(|k| c[*k].as_u64());
+        let size = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => json!({"width": w, "height": h}),
+            _ => Value::Null,
+        };
+        let providers = if c.get("canvasUuid").is_some() {
+            json!(["obs"])
+        } else {
+            json!(["aitum-stream-suite"])
+        };
+        if let Some(p) = snap.portrait.as_deref().filter(|p| p.canvas_id == oid("c", &[id])) {
+            let mut scenes = scenes_json(p, owned);
+            for scene in &mut scenes {
+                scene["actions"] = json!([action("studio.refresh", copy("btn.refresh"), "refresh-cw", None)]);
+            }
+            list.push(
+                json!({"id":p.canvas_id,"name":name,"providers":providers,"size":p.base,"vertical":true,
+                "programId":p.program.as_deref().map(|n|oid("s",&[n])),"previewId":null,
+                "inspectedId":p.inspected.as_deref().map(|n|oid("s",&[n])),"sceneAccess":"inspect",
+                "canPlace":true,"canSample":list[0]["canSample"],"scenes":scenes,"actions":[],
+                "status":status("up","studio.vertical",None)}),
+            );
+            continue;
+        }
+        list.push(json!({
+            "id": oid("c", &[id]), "name": name, "providers": providers, "size": size,
+            "vertical": match (w, h) { (Some(w), Some(h)) => json!(h > w), _ => Value::Null },
+            "programId": null, "previewId": null, "inspectedId": null, "sceneAccess": "none",
+            "canPlace": false, "canSample": false,
+            "status": status("attention", "studio.canvas_read_only", Some(copy("studio.canvas_limited"))),
+            "scenes": [], "actions": [],
+        }));
+    }
+    list
+}
+
+fn inputs_json(snap: &Snap) -> Vec<Value> {
+    // Sizes are known for what the inspected scene shows.
+    let mut sizes: HashMap<String, (u64, u64)> = HashMap::new();
+    fn walk(items: &Value, sizes: &mut HashMap<String, (u64, u64)>) {
+        for i in items.as_array().into_iter().flatten() {
+            let (w, h) = (
+                i["sourceWidth"].as_f64().unwrap_or(0.0) as u64,
+                i["sourceHeight"].as_f64().unwrap_or(0.0) as u64,
+            );
+            if w > 0 && h > 0 {
+                sizes.insert(i["name"].as_str().unwrap_or_default().to_owned(), (w, h));
+            }
+            walk(&i["items"], sizes);
+        }
+    }
+    if let Some(p) = snap.portrait.as_deref() {
+        walk(&p.layout["items"], &mut sizes);
+    }
+    walk(&snap.layout["items"], &mut sizes);
+    snap.inputs
+        .iter()
+        .filter_map(|(name, kind)| {
+            let category = super::obs_layout::category(kind, "", false);
+            if category == "audio" || kind.is_empty() {
+                return None;
+            }
+            let size = sizes.get(name);
+            Some(json!({
+                "id": oid("i", &[name]), "revision": snap.revision, "name": name, "category": category,
+                "size": size.map(|(w, h)| json!({"width": w, "height": h})),
+                "status": if size.is_some() { status("up", "studio.visual", None) }
+                    else { status("unset", "studio.no_size", Some(copy("cutout.source_unseen"))) },
+                "canClone": size.is_some(),
+            }))
+        })
+        .collect()
+}
+
+/// The owned cutout items on a connection: (scene, item id).
+fn owned_items(conn: &str) -> Vec<(String, i64)> {
+    masks::receipts(&masks::dir())
+        .into_iter()
+        .filter(|r| r.connection_id == conn && r.state == "applied")
+        .filter_map(|r| Some((r.scene, r.item?)))
+        .collect()
+}
+
+/// The `studio` model of the Stream page (OBS's part; `stream` adds destinations). `extra_canvases`
+/// are the canvases output discovery found (native and Stream Suite).
+pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
+    let all = connections(engine);
+    let port = engine.obs();
+    let is_on = |id: &str| port.as_ref().is_some_and(|p| p.is_connected(Some(id)));
+    let conns: Vec<Value> = all
+        .iter()
+        .map(|c| {
+            let on = is_on(&c.id);
+            json!({"id": c.id, "name": c.name, "connected": on, "generation": generation(&c.id),
+                "status": if on { status("up", "stream.state_connected", None) } else { status("off", "stream.state_disconnected", None) }})
+        })
+        .collect();
+    let chosen = chosen(engine);
+    let snap = chosen
+        .as_ref()
+        .and_then(|c| SNAP.with_borrow(|s| s.get(&c.id).cloned()))
+        .filter(|s| chosen.as_ref().is_some_and(|c| s.generation == generation(&c.id)));
+    let state = match (&chosen, &snap) {
+        _ if all.is_empty() => "off",
+        (None, _) => "disconnected",
+        (Some(c), None) if FAILED.with_borrow(|f| f.as_ref() == Some(&c.id)) => "partial",
+        (Some(_), None) => "loading",
+        (Some(_), Some(s)) if s.stale => "partial",
+        _ => "ready",
+    };
+    let conn_id = chosen.as_ref().map(|c| c.id.clone());
+    let owned = conn_id.as_deref().map(owned_items).unwrap_or_default();
+    let (telemetry, transport, canvases, inputs, mixer) = match (&chosen, &snap) {
+        (Some(c), Some(s)) => (
+            telemetry_json(s),
+            transport_json(s, c),
+            canvases_json(s, c, &owned, extra_canvases),
+            inputs_json(s),
+            mixer_json(s),
+        ),
+        _ => (Value::Null, Value::Null, Vec::new(), Vec::new(), Vec::new()),
+    };
+    let layer = PICK.with_borrow(|p| p.layer.clone());
+    // Cutout receipts and HUD profiles live on disk: read only with an OBS connection picked.
+    let (receipts, profiles): (Vec<Value>, Vec<Value>) = match &conn_id {
+        Some(conn) => (
+            masks::receipts(&masks::dir())
+                .into_iter()
+                .filter(|r| r.connection_id == *conn)
+                .map(|r| receipt_json(&r))
+                .collect(),
+            masks::profiles(&masks::dir())
+                .into_iter()
+                .map(|p| json!({"id": p.id, "revision": p.revision, "name": p.name, "recipe": p.recipe}))
+                .collect(),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let plugins = plugins_json(conn_id.as_deref(), chosen.is_some());
+    let doctor = doctor_summary(&plugins);
+    let draft = conn_id.as_deref().and_then(|c| draft_json("window", c, snap.as_ref()));
+    let doctor_action = action(
+        "doctor.check",
+        copy("doctor.title"),
+        "puzzle",
+        chosen.is_none().then_some("doctor.offline"),
+    );
+    json!({
+        "version": 1, "revision": snap.as_ref().map_or(0, |s| s.revision), "state": state,
+        "connections": conns, "connectionId": conn_id,
+        "generation": conn_id.as_deref().map(generation),
+        "canvasId": snap.as_ref().map(|_| "main"), "secondaryCanvasId": canvases.iter().skip(1)
+            .find(|c| c["vertical"] == true).map(|c| c["id"].clone()),
+        "layerId": layer, "telemetry": telemetry, "transport": transport, "canvases": canvases,
+        "inputs": inputs, "mixer": mixer, "plugins": plugins, "doctor": doctor,
+        "feed": "chat", "cutout": draft, "profiles": profiles, "receipts": receipts,
+        "actions": [
+            action("studio.refresh", copy("btn.refresh"), "refresh-cw", chosen.is_none().then_some("doctor.offline")),
+            doctor_action,
+        ],
+    })
+}
+
+fn receipt_json(r: &masks::Receipt) -> Value {
+    let live = r.state == "applied";
+    json!({
+        "id": r.id, "revision": r.revision, "connectionId": r.connection_id, "canvasId": r.canvas_id,
+        "sceneId": oid("s", &[&r.scene]),
+        "layerId": r.item.map(|i| oid("l", &[&r.scene, &i.to_string()])),
+        "planId": r.plan_id, "state": r.state,
+        "steps": r.done.iter().enumerate().map(|(i, request)| json!({"id": format!("w{i}"),
+            "label": {"key": "cutout.step_done", "text": request}, "state": "done", "output": null,
+            "vertical": null, "reason": null, "result": null, "actions": []})).collect::<Vec<_>>(),
+        "actions": [
+            action("cutout.undo", copy("btn.undo"), "rotate-ccw", (!live).then_some("cutout.nothing_to_undo")),
+            action("cutout.remove", copy("cutout.remove"), "trash-2", (!live).then_some("cutout.nothing_to_undo")),
+            action("cutout.reconcile", copy("studio.check_again"), "refresh-cw", None),
+        ],
+    })
+}
+
+// Commands
+
+/// What a command acts on, found in the snapshot by its opaque id.
+fn find_layer<'a>(items: &'a Value, parent: &str, id: &str) -> Option<(String, &'a Value)> {
+    for item in items.as_array().into_iter().flatten() {
+        let item_id = item["id"].as_i64().unwrap_or(0).to_string();
+        if oid("l", &[parent, &item_id]) == id {
+            return Some((parent.to_owned(), item));
+        }
+        let name = item["name"].as_str().unwrap_or_default();
+        if let Some(found) = find_layer(&item["items"], name, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn scene_name(snap: &Snap, id: &str) -> Option<String> {
+    snap.scenes.iter().find(|n| oid("s", &[n]) == id).cloned()
+}
+
+fn num(v: &Value, key: &str) -> Result<f64, String> {
+    v[key]
+        .as_f64()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| crate::i18n::trf("studio.bad_value", &[("name", key)]))
+}
+
+fn flag(v: &Value, key: &str) -> Result<bool, String> {
+    v[key]
+        .as_bool()
+        .ok_or_else(|| crate::i18n::trf("studio.bad_value", &[("name", key)]))
+}
+
+/// The box an item covers on the canvas, from its corners after rotation.
+fn bbox(item: &Value) -> Option<(f64, f64, f64, f64)> {
+    let corners = item["corners"].as_array()?;
+    let xs: Vec<f64> = corners.iter().filter_map(|c| c[0].as_f64()).collect();
+    let ys: Vec<f64> = corners.iter().filter_map(|c| c[1].as_f64()).collect();
+    if xs.len() != 4 || ys.len() != 4 {
+        return None;
+    }
+    let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    Some((min(&xs), min(&ys), max(&xs), max(&ys)))
+}
+
+/// The OBS requests a studio command becomes, after checking it against what OBS said. Pure: the
+/// tests run it on made-up snapshots.
+fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Result<Vec<(&'static str, Value)>, String> {
+    let edit = action.starts_with("layer.")
+        || action.starts_with("mixer.")
+        || action.starts_with("filter.")
+        || action == "scene.activate";
+    if edit {
+        if let Some(rev) = value["revision"].as_u64() {
+            if rev != snap.revision {
+                return Err(tr("studio.changed").into());
+            }
+        }
+    }
+    let layer = || -> Result<(String, &Value), String> {
+        let scene = snap.inspected.clone().unwrap_or_default();
+        find_layer(&snap.layout["items"], &scene, item_id).ok_or_else(|| tr("studio.changed").to_owned())
+    };
+    let channel = || -> Result<&Channel, String> {
+        snap.mixer
+            .iter()
+            .find(|c| oid("a", &[&c.name]) == item_id)
+            .ok_or_else(|| tr("studio.changed").to_owned())
+    };
+    let one = |kind: &'static str, data: Value| Ok(vec![(kind, data)]);
+    match action {
+        "scene.activate" => {
+            let name = scene_name(snap, item_id).ok_or_else(|| tr("studio.changed").to_owned())?;
+            match value["target"].as_str().unwrap_or("program") {
+                "program" => one("SetCurrentProgramScene", json!({"sceneName": name})),
+                "preview" if snap.studio_mode == Some(true) => {
+                    one("SetCurrentPreviewScene", json!({"sceneName": name}))
+                }
+                "preview" => Err(tr("studio.mode_off").into()),
+                _ => Err(crate::i18n::trf("studio.bad_value", &[("name", "target")])),
+            }
+        }
+        "studio.mode" => one(
+            "SetStudioModeEnabled",
+            json!({"studioModeEnabled": flag(value, "enabled")?}),
+        ),
+        "studio.transition" => {
+            if snap.studio_mode != Some(true) {
+                return Err(tr("studio.mode_off").into());
+            }
+            if snap.transitioning == Some(true) || snap.pending.iter().any(|p| p == "studio.transition") {
+                return Err(tr("studio.pending").into());
+            }
+            if snap.preview.is_none() {
+                return Err(tr("studio.no_preview").into());
+            }
+            one("TriggerStudioModeTransition", json!({}))
+        }
+        "studio.chooseTransition" => {
+            let (name, _) = snap
+                .transitions
+                .iter()
+                .find(|(n, _)| oid("t", &[n]) == item_id)
+                .ok_or_else(|| tr("studio.changed").to_owned())?;
+            one("SetCurrentSceneTransition", json!({"transitionName": name}))
+        }
+        "studio.record" => {
+            let on = flag(value, "enabled")?;
+            match (on, snap.record) {
+                (true, "stopped") => one("StartRecord", json!({})),
+                (false, "recording" | "paused") => one("StopRecord", json!({})),
+                (_, "unknown") => Err(tr("studio.unknown_state").into()),
+                _ => Err(tr("studio.already").into()),
+            }
+        }
+        "studio.pause" => {
+            let on = flag(value, "enabled")?;
+            match (on, snap.record) {
+                (true, "recording") => one("PauseRecord", json!({})),
+                (false, "paused") => one("ResumeRecord", json!({})),
+                (_, "recording" | "paused") => Err(tr("studio.already").into()),
+                _ => Err(tr("studio.not_recording").into()),
+            }
+        }
+        "studio.saveReplay" => {
+            // Saving never starts the buffer.
+            if snap.replay != Some(true) {
+                return Err(tr("studio.replay_off").into());
+            }
+            if snap.pending.iter().any(|p| p == "studio.saveReplay") {
+                return Err(tr("studio.pending").into());
+            }
+            one("SaveReplayBuffer", json!({}))
+        }
+        "studio.virtualCam" => {
+            let on = flag(value, "enabled")?;
+            match (on, snap.virtual_cam) {
+                (true, Some(false)) => one("StartVirtualCam", json!({})),
+                (false, Some(true)) => one("StopVirtualCam", json!({})),
+                (_, None) => Err(tr("studio.unknown_state").into()),
+                _ => Err(tr("studio.already").into()),
+            }
+        }
+        "layer.visible" | "layer.lock" => {
+            let (scene, item) = layer()?;
+            let id = item["id"].as_i64().unwrap_or(0);
+            let on = flag(value, "enabled")?;
+            if action == "layer.visible" {
+                one(
+                    "SetSceneItemEnabled",
+                    json!({"sceneName": scene, "sceneItemId": id, "sceneItemEnabled": on}),
+                )
+            } else {
+                one(
+                    "SetSceneItemLocked",
+                    json!({"sceneName": scene, "sceneItemId": id, "sceneItemLocked": on}),
+                )
+            }
+        }
+        "layer.reorder" | "layer.up" | "layer.down" => {
+            let (scene, item) = layer()?;
+            let siblings = if scene == snap.inspected.clone().unwrap_or_default() {
+                snap.layout["items"].as_array().cloned().unwrap_or_default()
+            } else {
+                find_group(&snap.layout["items"], &scene)
+            };
+            let id = item["id"].as_i64().unwrap_or(0);
+            let bottom_first = siblings.iter().position(|s| s["id"].as_i64() == Some(id)).unwrap_or(0) as i64;
+            let last = siblings.len().saturating_sub(1) as i64;
+            // The window counts from the top; OBS from the bottom.
+            let to = match action {
+                "layer.up" => bottom_first + 1,
+                "layer.down" => bottom_first - 1,
+                _ => {
+                    last - value["index"]
+                        .as_i64()
+                        .ok_or_else(|| crate::i18n::trf("studio.bad_value", &[("name", "index")]))?
+                }
+            };
+            if !(0..=last).contains(&to) || to == bottom_first {
+                return Err(tr("studio.already").into());
+            }
+            one(
+                "SetSceneItemIndex",
+                json!({"sceneName": scene, "sceneItemId": id, "sceneItemIndex": to}),
+            )
+        }
+        "layer.transform" | "layer.fit" | "layer.center" => {
+            let (scene, item) = layer()?;
+            if item["locked"] == true {
+                return Err(tr("studio.locked").into());
+            }
+            let id = item["id"].as_i64().unwrap_or(0);
+            let t = &item["transform"];
+            let op = match action {
+                "layer.fit" => "fit",
+                "layer.center" => "center",
+                _ => value["op"].as_str().unwrap_or_default(),
+            };
+            let (bw, bh) = snap
+                .base
+                .map(|b| (f64::from(b.width), f64::from(b.height)))
+                .ok_or_else(|| tr("studio.no_size").to_owned())?;
+            let pos = (
+                t["positionX"].as_f64().unwrap_or(0.0),
+                t["positionY"].as_f64().unwrap_or(0.0),
+            );
+            let mut patch = Map::new();
+            match op {
+                "move" => {
+                    patch.insert("positionX".into(), (pos.0 + num(value, "dx")?).into());
+                    patch.insert("positionY".into(), (pos.1 + num(value, "dy")?).into());
+                }
+                "center" => {
+                    let (x0, y0, x1, y1) = bbox(item).ok_or_else(|| tr("studio.no_size").to_owned())?;
+                    patch.insert("positionX".into(), (pos.0 + (bw - (x1 - x0)) / 2.0 - x0).into());
+                    patch.insert("positionY".into(), (pos.1 + (bh - (y1 - y0)) / 2.0 - y0).into());
+                }
+                "fit" => {
+                    if t["boundsType"].as_str().is_some_and(|b| b != "OBS_BOUNDS_NONE") {
+                        return Err(tr("studio.bounded").into());
+                    }
+                    let sw = t["sourceWidth"].as_f64().unwrap_or(0.0)
+                        - t["cropLeft"].as_f64().unwrap_or(0.0)
+                        - t["cropRight"].as_f64().unwrap_or(0.0);
+                    let sh = t["sourceHeight"].as_f64().unwrap_or(0.0)
+                        - t["cropTop"].as_f64().unwrap_or(0.0)
+                        - t["cropBottom"].as_f64().unwrap_or(0.0);
+                    if sw <= 0.0 || sh <= 0.0 {
+                        return Err(tr("studio.no_size").into());
+                    }
+                    let (sin, cos) = t["rotation"].as_f64().unwrap_or(0.0).to_radians().sin_cos();
+                    let (rw, rh) = (sw * cos.abs() + sh * sin.abs(), sw * sin.abs() + sh * cos.abs());
+                    let s = (bw / rw).min(bh / rh);
+                    let sign = |k: &str| if t[k].as_f64().unwrap_or(1.0) < 0.0 { -1.0 } else { 1.0 };
+                    // Where the scaled box's centre must go, through the item's own anchor.
+                    let (x0, y0, x1, y1) = bbox(item).ok_or_else(|| tr("studio.no_size").to_owned())?;
+                    let old = (t["scaleX"].as_f64().unwrap_or(1.0).abs()).max(1e-9);
+                    let k = s / old;
+                    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                    let (nx, ny) = (pos.0 + (cx - pos.0) * k, pos.1 + (cy - pos.1) * k);
+                    patch.insert("scaleX".into(), (s * sign("scaleX")).into());
+                    patch.insert("scaleY".into(), (s * sign("scaleY")).into());
+                    patch.insert("positionX".into(), (pos.0 + bw / 2.0 - nx).into());
+                    patch.insert("positionY".into(), (pos.1 + bh / 2.0 - ny).into());
+                }
+                "patch" => {
+                    let fields = value["patch"]
+                        .as_object()
+                        .ok_or_else(|| crate::i18n::trf("studio.bad_value", &[("name", "patch")]))?;
+                    for (k, v) in fields {
+                        let allowed = [
+                            "positionX",
+                            "positionY",
+                            "scaleX",
+                            "scaleY",
+                            "rotation",
+                            "cropLeft",
+                            "cropTop",
+                            "cropRight",
+                            "cropBottom",
+                        ];
+                        if !allowed.contains(&k.as_str()) {
+                            return Err(crate::i18n::trf("studio.bad_value", &[("name", k)]));
+                        }
+                        let n = v
+                            .as_f64()
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(|| crate::i18n::trf("studio.bad_value", &[("name", k)]))?;
+                        if k.starts_with("crop") && (n < 0.0 || n.fract() != 0.0) {
+                            return Err(crate::i18n::trf("studio.bad_value", &[("name", k)]));
+                        }
+                        if k.starts_with("scale") && n == 0.0 {
+                            return Err(crate::i18n::trf("studio.bad_value", &[("name", k)]));
+                        }
+                        patch.insert(k.clone(), v.clone());
+                    }
+                    if patch.is_empty() {
+                        return Err(tr("studio.already").into());
+                    }
+                }
+                _ => return Err(crate::i18n::trf("studio.bad_value", &[("name", "op")])),
+            }
+            one(
+                "SetSceneItemTransform",
+                json!({"sceneName": scene, "sceneItemId": id, "sceneItemTransform": patch}),
+            )
+        }
+        "mixer.mute" => {
+            let c = channel()?;
+            one(
+                "SetInputMute",
+                json!({"inputName": c.name, "inputMuted": flag(value, "muted")?}),
+            )
+        }
+        "mixer.volume" => {
+            let c = channel()?;
+            let db = num(value, "volumeDb")?;
+            if !(-100.0..=26.0).contains(&db) {
+                return Err(crate::i18n::trf("studio.bad_value", &[("name", "volumeDb")]));
+            }
+            one(
+                "SetInputVolume",
+                json!({"inputName": c.name, "inputVolumeDb": (db * 10.0).round() / 10.0}),
+            )
+        }
+        "mixer.monitor" => {
+            let c = channel()?;
+            let wire = value["monitor"]
+                .as_str()
+                .and_then(monitor_wire)
+                .ok_or_else(|| crate::i18n::trf("studio.bad_value", &[("name", "monitor")]))?;
+            one(
+                "SetInputAudioMonitorType",
+                json!({"inputName": c.name, "monitorType": wire}),
+            )
+        }
+        "filter.enabled" => {
+            let on = flag(value, "enabled")?;
+            // A filter of a mixer input, or of a layer's source: either way it changes that source
+            // everywhere it is used.
+            let found = snap
+                .mixer
+                .iter()
+                .flat_map(|c| c.filters.iter().map(move |f| (c.name.clone(), f.0.clone())))
+                .chain(filters_in(&snap.layout["items"]))
+                .find(|(source, filter)| oid("f", &[source, filter]) == item_id);
+            let (source, filter) = found.ok_or_else(|| tr("studio.changed").to_owned())?;
+            one(
+                "SetSourceFilterEnabled",
+                json!({"sourceName": source, "filterName": filter, "filterEnabled": on}),
+            )
+        }
+        _ => Err(tr("stream.use_form").into()),
+    }
+}
+
+fn find_group(items: &Value, name: &str) -> Vec<Value> {
+    for item in items.as_array().into_iter().flatten() {
+        if item["name"] == name && item["items"].is_array() {
+            return item["items"].as_array().cloned().unwrap_or_default();
+        }
+        let inner = find_group(&item["items"], name);
+        if !inner.is_empty() {
+            return inner;
+        }
+    }
+    Vec::new()
+}
+
+fn filters_in(items: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for item in items.as_array().into_iter().flatten() {
+        let source = item["name"].as_str().unwrap_or_default();
+        for f in item["filters"].as_array().into_iter().flatten() {
+            out.push((source.to_owned(), f["name"].as_str().unwrap_or_default().to_owned()));
+        }
+        out.extend(filters_in(&item["items"]));
+    }
+    out
+}
+
+/// Whether this action is the studio's (the Stream page routes it here).
+pub fn handles(action: &str) -> bool {
+    ["studio.", "scene.", "layer.", "mixer.", "filter.", "doctor.", "cutout."]
+        .iter()
+        .any(|p| action.starts_with(p))
+}
+
+thread_local! {
+    /// Side effects already done, by caller and request id: the same request again gets the same
+    /// answer; the same id with other arguments is refused. Bounded.
+    static IN_FLIGHT: RefCell<std::collections::HashSet<String>> = RefCell::default();
+    static DONE: RefCell<Vec<Completed>> = const { RefCell::new(Vec::new()) };
+}
+
+type Completed = (String, String, Result<Value, String>);
+
+fn side_effect(action: &str) -> bool {
+    !matches!(
+        action,
+        "studio.refresh" | "scene.inspect" | "layer.select" | "doctor.check" | "studio.pick" | "cutout.reconcile"
+    )
+}
+
+/// Runs a studio action and waits for OBS: `scope` is `connectionId` and `generation` in `value`
+/// for both clients. Stale generations are refused.
+pub async fn run(
+    engine: &Rc<Engine>,
+    action: &str,
+    item_id: &str,
+    value: &Value,
+    origin: &str,
+) -> Result<Value, String> {
+    let request_id = value["requestId"].as_str().unwrap_or_default().to_owned();
+    let fingerprint = json!([action, item_id, value]).to_string();
+    if side_effect(action) && (request_id.is_empty() || request_id.len() > 128) {
+        return Err(crate::i18n::trf("studio.bad_value", &[("name", "requestId")]));
+    }
+    if side_effect(action) {
+        let key = format!("{origin}\u{1f}{request_id}");
+        let seen = DONE.with_borrow(|d| {
+            d.iter()
+                .find(|(k, _, _)| *k == key)
+                .map(|(_, f, r)| (f.clone(), r.clone()))
+        });
+        if let Some((f, result)) = seen {
+            return if f == fingerprint {
+                result
+            } else {
+                Err(tr("studio.request_reused").into())
+            };
+        }
+    }
+    let key = format!("{origin}/{request_id}");
+    if side_effect(action) && !IN_FLIGHT.with_borrow_mut(|set| set.insert(key.clone())) {
+        return Err(tr("studio.pending").into());
+    }
+    let result = run_inner(engine, action, item_id, value, origin).await;
+    IN_FLIGHT.with_borrow_mut(|set| set.remove(&key));
+    if side_effect(action) && !request_id.is_empty() {
+        DONE.with_borrow_mut(|d| {
+            d.push((format!("{origin}\u{1f}{request_id}"), fingerprint, result.clone()));
+            if d.len() > 64 {
+                let _ = d.remove(0);
+            }
+        });
+    }
+    result
+}
+
+fn scope(engine: &Engine, value: &Value) -> Result<String, String> {
+    let conn = match value["connectionId"].as_str().filter(|c| !c.is_empty()) {
+        Some(c) => c.to_owned(),
+        None => chosen(engine)
+            .map(|c| c.id)
+            .ok_or_else(|| tr("doctor.offline").to_owned())?,
+    };
+    if let Some(g) = value["generation"].as_u64() {
+        if g != generation(&conn) {
+            return Err(tr("studio.changed").into());
+        }
+    }
+    connected(engine, &conn)?;
+    Ok(conn)
+}
+
+async fn run_inner(
+    engine: &Rc<Engine>,
+    action: &str,
+    item_id: &str,
+    value: &Value,
+    origin: &str,
+) -> Result<Value, String> {
+    match action {
+        "studio.pick" => {
+            // A view choice: which connection, scene and layer the window shows. Nothing goes to OBS.
+            PICK.with_borrow_mut(|p| {
+                if let Some(c) = value["connectionId"].as_str() {
+                    if p.connection.as_deref() != Some(c) {
+                        p.scene = None;
+                        p.layer = None;
+                    }
+                    p.connection = Some(c.into());
+                }
+                if let Some(l) = value["layerId"].as_str() {
+                    p.layer = (!l.is_empty()).then(|| l.to_owned());
+                }
+            });
+            crate::host::changed();
+            return Ok(json!({"picked": true}));
+        }
+        "doctor.open" => return doctor_open(item_id, value["page"].as_str().unwrap_or("official")),
+        _ => {}
+    }
+    let conn = scope(engine, value)?;
+    match action {
+        "studio.refresh" => {
+            SNAP.with_borrow_mut(|s| {
+                if let Some(s) = s.get_mut(&conn) {
+                    s.stale = true;
+                }
+            });
+            refresh(engine).await;
+            crate::host::changed();
+            return Ok(json!({"refreshed": true}));
+        }
+        "doctor.check" => {
+            check_plugins(engine, &conn).await?;
+            return Ok(json!({"plugins": plugins_json(Some(&conn), true)}));
+        }
+        "scene.inspect" => {
+            let name = SNAP
+                .with_borrow(|s| s.get(&conn).and_then(|s| scene_name(s, item_id)))
+                .ok_or_else(|| tr("studio.changed").to_owned())?;
+            PICK.with_borrow_mut(|p| {
+                p.scene = Some(name);
+                p.layer = None;
+            });
+            refresh(engine).await;
+            crate::host::changed();
+            return Ok(json!({"inspected": item_id}));
+        }
+        "layer.select" => {
+            PICK.with_borrow_mut(|p| p.layer = Some(item_id.to_owned()));
+            crate::host::changed();
+            return Ok(json!({"selected": item_id}));
+        }
+        _ => {}
+    }
+    if action.starts_with("cutout.") {
+        return cutout(engine, &conn, action, item_id, value, origin).await;
+    }
+    let snap = SNAP
+        .with_borrow(|s| s.get(&conn).cloned())
+        .ok_or_else(|| tr("studio.changed").to_owned())?;
+    if value["generation"].as_u64() != Some(snap.generation)
+        || value["connectionId"] != conn
+        || snap.stale
+        || snap.pending.iter().any(|p| p == action)
+    {
+        return Err(tr("studio.changed").into());
+    }
+    let target = target_canvas(&snap, value["canvasId"].as_str().unwrap_or("main"))?;
+    if (action.starts_with("layer.")
+        || action == "scene.activate"
+        || action.starts_with("mixer.")
+        || action == "filter.enabled")
+        && value["revision"].as_u64() != Some(snap.revision)
+    {
+        return Err(tr("studio.changed").into());
+    }
+    if action.starts_with("layer.")
+        && target
+            .inspected
+            .as_deref()
+            .is_none_or(|n| value["sceneId"] != oid("s", &[n]))
+    {
+        return Err(tr("studio.changed").into());
+    }
+    if action == "studio.transition"
+        && (snap
+            .preview
+            .as_deref()
+            .is_none_or(|n| value["previewId"] != oid("s", &[n]))
+            || snap
+                .transition
+                .as_deref()
+                .is_none_or(|n| value["transitionId"] != oid("t", &[n])))
+    {
+        return Err(tr("studio.changed").into());
+    }
+    if target.canvas_id != "main" && !action.starts_with("layer.") && action != "filter.enabled" {
+        return Err(tr("studio.canvas_limited").into());
+    }
+    let requests = plan_command(target, action, item_id, value)?;
+    if snap
+        .requests
+        .as_ref()
+        .is_some_and(|list| requests.iter().any(|(kind, _)| !list.iter().any(|r| r == kind)))
+    {
+        return Err(tr("studio.failed").into());
+    }
+    let port = connected(engine, &conn)?;
+    let pending = matches!(
+        action,
+        "studio.record" | "studio.pause" | "studio.saveReplay" | "studio.virtualCam" | "studio.transition"
+    );
+    if pending {
+        SNAP.with_borrow_mut(|s| {
+            if let Some(s) = s.get_mut(&conn) {
+                s.pending.push(action.to_owned());
+            }
+        });
+        crate::host::changed();
+    }
+    let mut sent = Vec::new();
+    for (kind, data) in requests {
+        if let Err(e) = ask(port.as_ref(), &conn, kind, data).await {
+            SNAP.with_borrow_mut(|s| {
+                if let Some(s) = s.get_mut(&conn) {
+                    s.pending.retain(|p| p != action);
+                }
+            });
+            crate::host::changed();
+            let _ = e;
+            // OBS's own error text can name private things: say it in our words.
+            return Err(tr("studio.failed").into());
+        }
+        sent.push(kind);
+    }
+    // Structural edits are read back; small ones arrive as OBS events.
+    if action == "scene.activate" {
+        PICK.with_borrow_mut(|p| {
+            p.scene = scene_name(&snap, item_id);
+            p.layer = None;
+        });
+    }
+    if action.starts_with("layer.")
+        || matches!(
+            action,
+            "scene.activate" | "studio.mode" | "filter.enabled" | "studio.chooseTransition"
+        )
+    {
+        SNAP.with_borrow_mut(|s| {
+            if let Some(s) = s.get_mut(&conn) {
+                s.stale = true;
+            }
+        });
+        refresh(engine).await;
+    }
+    crate::host::changed();
+    Ok(json!({"accepted": true, "sent": sent, "pending": pending}))
+}
+
+/// The window's click: the action runs on its own and the page shows how it went.
+pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str, value: &Value) -> Result<Value, String> {
+    // Quick checks first, so a click that can't work says why at once.
+    if !matches!(action, "doctor.open" | "studio.pick") {
+        scope(engine, value)?;
+    }
+    if action == "doctor.open" {
+        return doctor_open(item_id, value["page"].as_str().unwrap_or("official"));
+    }
+    let (e, action, item_id, value) = (engine.clone(), action.to_owned(), item_id.to_owned(), value.clone());
+    let operation = format!("op{}", &crate::engine::uuid()[..8]);
+    tokio::task::spawn_local(async move {
+        if let Err(message) = run(&e, &action, &item_id, &value, "window").await {
+            NOTE.with_borrow_mut(|n| *n = Some(message));
+            crate::host::changed();
+        }
+    });
+    NOTE.with_borrow_mut(|n| *n = None);
+    Ok(json!({"accepted": true, "operationId": operation}))
+}
+
+thread_local! {
+    /// Why the window's last studio action failed (shown once, cleared by the next one).
+    static NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn note() -> Option<String> {
+    NOTE.with_borrow(Clone::clone)
+}
+
+// The cutout wizard
+
+#[derive(Clone, Debug)]
+struct Draft {
+    id: String,
+    revision: u64,
+    step: u8,
+    connection: String,
+    canvas: String,
+    generation: u64,
+    source: Option<String>,
+    scene: Option<String>,
+    camera: bool,
+    profile: Option<String>,
+    recipe: Option<masks::Recipe>,
+    plan: Option<(String, masks::Plan, masks::Caps)>,
+    error: Option<&'static str>,
+    notes: Vec<&'static str>,
+}
+
+thread_local! {
+    /// One draft per caller (the window, MCP): never shared, never sent to OBS until Apply.
+    static DRAFTS: RefCell<HashMap<String, Draft>> = RefCell::default();
+}
+
+fn draft_json(origin: &str, conn: &str, snap: Option<&Snap>) -> Option<Value> {
+    let d = DRAFTS.with_borrow(|all| all.get(origin).cloned())?;
+    if d.connection != conn {
+        return None;
+    }
+    let live = snap.and_then(|s| {
+        let scene = d.scene.as_deref()?;
+        Some(target_canvas(s, &d.canvas).ok()?.program.as_deref() == Some(scene))
+    });
+    let plan = d.plan.as_ref().map(|(id, p, _)| masks::plan_json(id, p, live));
+    let st = match (&d.error, &d.plan) {
+        (Some(e), _) => json!({"health": "down", "label": copy("cutout.blocked"), "reason": copy(e)}),
+        (None, Some((_, p, _))) if p.blocked.is_some() => {
+            json!({"health": "down", "label": copy("cutout.blocked"), "reason": copy(p.blocked.unwrap_or("cutout.unsafe"))})
+        }
+        _ => status("up", "stream.state_ready", None),
+    };
+    let target = d.scene.clone().unwrap_or_default();
+    let apply_label = if live == Some(true) {
+        copy_f("cutout.apply_live", &[("name", &target)])
+    } else {
+        copy("cutout.apply")
+    };
+    let can_apply = d.plan.as_ref().is_some_and(|(_, p, _)| p.blocked.is_none()) && d.error.is_none();
+    Some(json!({
+        "id": d.id, "revision": d.revision, "step": d.step, "connectionId": d.connection,
+        "generation": d.generation,
+        "sourceId": d.source.as_deref().map(|s| oid("i", &[s])),
+        "canvasId": d.canvas, "sceneId": d.scene.as_deref().map(|s| oid("s", &[s])), "profileId": d.profile,
+        "recipe": d.recipe, "plan": plan, "status": st,
+        "regions": masks::REGION_PRESETS.map(|p| json!({"id":p.id(),"label":tr(p.key())})),
+        "shapes": masks::SHAPES.into_iter().filter(|p| *p!=masks::ShapeKind::Image).map(|p| json!({"id":p.id(),"label":tr(p.key())})).collect::<Vec<_>>(),
+        "placements": masks::PLACEMENTS.map(|p| json!({"id":p.id(),"label":tr(p.key())})),
+        "notes": d.notes.iter().map(|k| copy(k)).collect::<Vec<_>>(),
+        "actions": [
+            primary(action("cutout.apply", apply_label, "plus", (!can_apply).then_some("cutout.plan_first"))),
+            action("cutout.plan", copy("cutout.review"), "check", d.recipe.is_none().then_some("cutout.choose")),
+            action("cutout.cancel", copy("dialogs.cancel"), "x", None),
+        ],
+    }))
+}
+
+fn source_size(snap: &Snap, name: &str) -> Option<(masks::Size, bool)> {
+    fn walk(items: &Value, name: &str) -> Option<(masks::Size, bool)> {
+        for i in items.as_array().into_iter().flatten() {
+            if i["name"] == name {
+                let (w, h) = (i["sourceWidth"].as_f64()?, i["sourceHeight"].as_f64()?);
+                if w >= 1.0 && h >= 1.0 {
+                    return Some((
+                        masks::Size {
+                            width: w as u32,
+                            height: h as u32,
+                        },
+                        i["category"] == "camera",
+                    ));
+                }
+            }
+            if let Some(found) = walk(&i["items"], name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(&snap.layout["items"], name).or_else(|| walk(&snap.portrait.as_deref()?.layout["items"], name))
+}
+
+fn parse<T: serde::de::DeserializeOwned>(v: &Value, name: &str) -> Result<T, String> {
+    serde_json::from_value(v.clone()).map_err(|_| crate::i18n::trf("studio.bad_value", &[("name", name)]))
+}
+
+/// Applies a wizard change to a draft: whole recipes are checked in full; single fields (the window's
+/// controls) are applied to the current recipe. Every edit drops the reviewed plan.
+fn target_canvas<'a>(snap: &'a Snap, id: &str) -> Result<&'a Snap, String> {
+    if id == "main" {
+        return Ok(snap);
+    }
+    snap.portrait
+        .as_deref()
+        .filter(|p| p.canvas_id == id)
+        .ok_or_else(|| tr("studio.canvas_limited").to_owned())
+}
+
+/// One edit to a draft, whole or not at all: a value that doesn't validate leaves the draft as it was.
+fn edit_draft(d: &mut Draft, snap: &Snap, changes: &Value) -> Result<(), String> {
+    let mut next = d.clone();
+    apply_draft_edit(&mut next, snap, changes)?;
+    *d = next;
+    Ok(())
+}
+
+fn apply_draft_edit(d: &mut Draft, snap: &Snap, changes: &Value) -> Result<(), String> {
+    if let Some(id) = changes["canvasId"].as_str() {
+        if id != d.canvas {
+            let target = target_canvas(snap, id)?;
+            d.canvas = id.into();
+            d.scene = target.inspected.clone();
+        }
+    }
+    let target = target_canvas(snap, &d.canvas)?;
+    if let Some(id) = changes["sourceId"].as_str() {
+        let name = snap
+            .inputs
+            .iter()
+            .map(|(n, _)| n)
+            .find(|n| oid("i", &[n]) == id)
+            .cloned()
+            .ok_or_else(|| tr("cutout.source_unseen").to_owned())?;
+        d.source = Some(name);
+        d.recipe = None;
+    }
+    if let Some(id) = changes["sceneId"].as_str() {
+        d.scene = Some(scene_name(target, id).ok_or_else(|| tr("cutout.target_changed").to_owned())?);
+    }
+    let base = target.base.ok_or_else(|| tr("studio.no_size").to_owned())?;
+    if d.recipe.is_none() {
+        if let Some(source) = &d.source {
+            let (size, camera) = source_size(snap, source).ok_or_else(|| tr("cutout.source_unseen").to_owned())?;
+            d.camera = camera;
+            d.recipe = Some(masks::new_recipe(
+                size,
+                base,
+                if camera {
+                    masks::RegionPreset::FaceRound
+                } else {
+                    masks::RegionPreset::MinimapBr
+                },
+                masks::PlacementPreset::FloatingCorner,
+                camera,
+            ));
+        }
+    }
+    if !changes["recipe"].is_null() {
+        let recipe: masks::Recipe = parse(&changes["recipe"], "recipe")?;
+        d.recipe = Some(recipe);
+    }
+    if let Some(r) = d.recipe.as_mut() {
+        if let Some(p) = changes.get("regionPreset").filter(|v| !v.is_null()) {
+            let preset: masks::RegionPreset = parse(p, "regionPreset")?;
+            if preset != masks::RegionPreset::Custom {
+                r.region = masks::preset_region(preset, r.source_size);
+                r.shape = masks::preset_shape(preset, r.region);
+            }
+            r.region_preset = preset;
+        }
+        if let Some(region) = changes.get("region").filter(|v| !v.is_null()) {
+            r.region = parse(region, "region")?;
+            r.region_preset = masks::RegionPreset::Custom;
+        }
+        if let Some(k) = changes.get("shapeKind").filter(|v| !v.is_null()) {
+            let kind: masks::ShapeKind = parse(k, "shapeKind")?;
+            if kind == masks::ShapeKind::Circle {
+                let side = r.region.width.min(r.region.height);
+                r.region.width = side;
+                r.region.height = side;
+            }
+            r.shape = masks::shape_for(kind, r.region);
+        }
+        for (key, field) in [("radiusPx", 0), ("featherPx", 1)] {
+            if let Some(n) = changes[key].as_u64() {
+                let n = u32::try_from(n).map_err(|_| crate::i18n::trf("studio.bad_value", &[("name", key)]))?;
+                if field == 0 {
+                    r.shape.radius_px = n;
+                } else {
+                    r.shape.feather_px = n;
+                }
+            }
+        }
+        if let Some(b) = changes.get("backend").filter(|v| !v.is_null()) {
+            r.backend = parse(b, "backend")?;
+        }
+        if let Some(a) = changes.get("anchor").filter(|v| !v.is_null()) {
+            r.anchor = parse(a, "anchor")?;
+        }
+        if let Some(p) = changes.get("placementPreset").filter(|v| !v.is_null()) {
+            r.placement_preset = parse(p, "placementPreset")?;
+        }
+        if let Some(p) = changes.get("placement").filter(|v| !v.is_null()) {
+            r.placement = parse(p, "placement")?;
+            r.placement_preset = masks::PlacementPreset::Custom;
+        }
+        r.target_size = base;
+        r.placement = masks::place(r.placement_preset, r.anchor, r.region, base, d.camera, r.placement);
+        masks::validate(r).map_err(|k| tr(k).to_owned())?;
+    }
+    if let Some(step) = changes["step"].as_u64() {
+        if !(1..=3).contains(&step) {
+            return Err(crate::i18n::trf("studio.bad_value", &[("name", "step")]));
+        }
+        if step > 1 && (d.recipe.is_none() || d.scene.is_none()) {
+            return Err(tr("cutout.choose").into());
+        }
+        d.step = step as u8;
+    }
+    d.revision += 1;
+    d.plan = None;
+    d.error = None;
+    Ok(())
+}
+
+async fn caps(engine: &Rc<Engine>, conn: &str, master: &str, snap: &Snap) -> masks::Caps {
+    // The Doctor's last check, else a fresh one (read-only).
+    let probes = DOCTOR.with_borrow(|d| {
+        d.get(conn)
+            .filter(|s| s.generation == generation(conn))
+            .and_then(|s| s.probes.clone())
+    });
+    let probes = match probes {
+        Some(p) => p,
+        None => match connected(engine, conn) {
+            Ok(port) => probe(port.as_ref(), conn).await,
+            Err(_) => Probes::default(),
+        },
+    };
+    let filters = probes.filters.clone().and_then(Result::ok).unwrap_or_default();
+    let local = connections(engine).iter().any(|c| c.id == conn && c.local);
+    // A helper scene could start a master's sound that isn't playing yet.
+    let audio = snap.mixer.iter().any(|c| c.name == master);
+    let on_program = snap.program == snap.inspected && source_size(snap, master).is_some();
+    masks::Caps {
+        clone: probes
+            .inputs
+            .clone()
+            .and_then(Result::ok)
+            .is_some_and(|k| k.iter().any(|k| k == masks::CLONE_KIND)),
+        advanced: filters.iter().find(|k| k.starts_with(masks::ADVANCED_FAMILY)).cloned(),
+        advanced_fields: probes.advanced_fields == Some(true),
+        crop: filters.is_empty() || filters.iter().any(|k| k == masks::CROP_KIND),
+        mask: filters.is_empty() || filters.iter().any(|k| k == masks::MASK_KIND),
+        local_files: local,
+        canvas: snap.base,
+        audio_risk: audio && !on_program,
+    }
+}
+
+async fn cutout(
+    engine: &Rc<Engine>,
+    conn: &str,
+    action: &str,
+    item_id: &str,
+    value: &Value,
+    origin: &str,
+) -> Result<Value, String> {
+    let snap = SNAP
+        .with_borrow(|s| s.get(conn).cloned())
+        .ok_or_else(|| tr("studio.changed").to_owned())?;
+    let folder = masks::dir();
+    let draft = |id: &str| -> Result<Draft, String> {
+        let d = DRAFTS
+            .with_borrow(|all| all.get(origin).cloned())
+            .filter(|d| d.id == id && d.connection == conn && d.generation == generation(conn))
+            .ok_or_else(|| tr("cutout.draft_missing").to_owned())?;
+        if let Some(rev) = value["revision"].as_u64() {
+            if rev != d.revision {
+                return Err(tr("cutout.draft_changed").into());
+            }
+        }
+        Ok(d)
+    };
+    let store = |d: Draft| {
+        DRAFTS.with_borrow_mut(|all| {
+            all.insert(origin.to_owned(), d);
+        });
+        crate::host::changed();
+    };
+    match action {
+        "cutout.begin" => {
+            let mut d = Draft {
+                id: format!("d{}", &crate::engine::uuid()[..8]),
+                revision: 0,
+                step: 1,
+                connection: conn.into(),
+                canvas: "main".into(),
+                generation: generation(conn),
+                source: None,
+                scene: None,
+                camera: false,
+                profile: None,
+                recipe: None,
+                plan: None,
+                error: None,
+                notes: Vec::new(),
+            };
+            // From a layer: that layer's source; the target defaults to the scene shown.
+            let mut changes = json!({"canvasId":value["canvasId"]});
+            let from_layer = SNAP.with_borrow(|_| {
+                let scene = snap.inspected.clone().unwrap_or_default();
+                find_layer(&snap.layout["items"], &scene, item_id)
+                    .map(|(_, i)| i["name"].as_str().unwrap_or_default().to_owned())
+            });
+            if let Some(name) = from_layer {
+                changes["sourceId"] = oid("i", &[&name]).into();
+            } else if let Some(s) = value["sourceId"].as_str() {
+                changes["sourceId"] = s.into();
+            }
+            match value["sceneId"].as_str() {
+                Some(s) => changes["sceneId"] = s.into(),
+                None => {
+                    if let Some(p) = target_canvas(&snap, value["canvasId"].as_str().unwrap_or("main"))?
+                        .inspected
+                        .as_deref()
+                    {
+                        changes["sceneId"] = oid("s", &[p]).into();
+                    }
+                }
+            }
+            edit_draft(&mut d, &snap, &changes)?;
+            let out = json!({"draftId": d.id, "revision": d.revision});
+            store(d);
+            Ok(out)
+        }
+        "cutout.update" => {
+            let mut d = draft(item_id)?;
+            edit_draft(&mut d, &snap, &value["changes"])?;
+            let out = json!({"draftId": d.id, "revision": d.revision, "recipe": d.recipe});
+            store(d);
+            Ok(out)
+        }
+        "cutout.cancel" => {
+            draft(item_id)?;
+            DRAFTS.with_borrow_mut(|all| {
+                all.remove(origin);
+            });
+            crate::host::changed();
+            Ok(json!({"cancelled": true}))
+        }
+        "cutout.plan" => {
+            let mut d = draft(item_id)?;
+            let (Some(recipe), Some(master), Some(_)) = (d.recipe.clone(), d.source.clone(), d.scene.clone()) else {
+                return Err(tr("cutout.choose").into());
+            };
+            if d.generation != generation(conn) {
+                return Err(tr("studio.changed").into());
+            }
+            masks::validate(&recipe).map_err(|k| tr(k).to_owned())?;
+            let caps = caps(engine, conn, &master, &snap).await;
+            let plan = masks::resolve(&recipe, &caps);
+            let id = format!("p{}", &crate::engine::uuid()[..8]);
+            let out = masks::plan_json(&id, &plan, None);
+            d.plan = Some((id, plan, caps));
+            d.step = 3;
+            d.revision += 1;
+            store(d);
+            Ok(out)
+        }
+        "cutout.apply" => {
+            let d = draft(item_id)?;
+            let plan_id = value["planId"].as_str().unwrap_or_default();
+            let Some((id, plan, caps)) = d.plan.clone().filter(|(id, _, _)| id == plan_id) else {
+                return Err(tr("cutout.plan_first").into());
+            };
+            if let Some(why) = plan.blocked {
+                return Err(tr(why).into());
+            }
+            // The same plan applied twice: the first answer.
+            if let Some(r) = masks::receipts(&folder).into_iter().find(|r| r.plan_id == id) {
+                return Ok(receipt_json(&r));
+            }
+            let (Some(recipe), Some(master), Some(scene)) = (d.recipe.clone(), d.source.clone(), d.scene.clone())
+            else {
+                return Err(tr("cutout.choose").into());
+            };
+            // Nothing changed since the review: the connection, the source size and the target.
+            if d.generation != generation(conn)
+                || source_size(&snap, &master).map(|s| s.0) != Some(recipe.source_size)
+                || !target_canvas(&snap, &d.canvas)?.scenes.contains(&scene)
+                || target_canvas(&snap, &d.canvas)?.base != Some(recipe.target_size)
+                || snap.stale
+            {
+                return Err(tr("cutout.review_again").into());
+            }
+            let current = self::caps(engine, conn, &master, &snap).await;
+            if current != caps || generation(conn) != d.generation {
+                return Err(tr("cutout.review_again").into());
+            }
+            let fresh = masks::resolve(&recipe, &current);
+            if fresh != plan {
+                return Err(tr("cutout.review_again").into());
+            }
+            let owned = masks::owned_name(&master);
+            let mask_path = if plan.mask == masks::MaskWay::AlphaPng {
+                Some(
+                    masks::mask_file(&folder, &recipe.shape, recipe.region.width, recipe.region.height)?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+            let names = masks::Names {
+                master: master.clone(),
+                target: scene.clone(),
+                owned,
+                mask_path: mask_path.clone(),
+                canvas: snap.base.unwrap_or(recipe.target_size),
+            };
+            let steps = masks::steps(&plan, &recipe, &names);
+            let receipt = masks::Receipt {
+                id: format!("r{}", &crate::engine::uuid()[..8]),
+                revision: 1,
+                connection_id: conn.into(),
+                canvas_id: d.canvas.clone(),
+                scene: scene.clone(),
+                master,
+                plan_id: id,
+                state: "applying".into(),
+                item: None,
+                owned: Vec::new(),
+                mask_path,
+                done: Vec::new(),
+                failed: None,
+            };
+            let port = connected(engine, conn)?;
+            masks::save_receipt(&folder, &receipt)?;
+            let done = masks::apply(port.as_ref(), conn, steps, receipt).await;
+            masks::save_receipt(&folder, &done)?;
+            if done.state != "applied" {
+                return Err(tr(if done.state == "partial" {
+                    "cutout.partial"
+                } else {
+                    "studio.failed"
+                })
+                .into());
+            }
+            DRAFTS.with_borrow_mut(|all| {
+                all.remove(origin);
+            });
+            if let Some(i) = done.item {
+                PICK.with_borrow_mut(|p| p.layer = Some(oid("l", &[&scene, &i.to_string()])));
+            }
+            SNAP.with_borrow_mut(|s| {
+                if let Some(s) = s.get_mut(conn) {
+                    s.stale = true;
+                }
+            });
+            refresh(engine).await;
+            crate::host::changed();
+            Ok(receipt_json(&done))
+        }
+        "cutout.undo" | "cutout.remove" | "cutout.reconcile" => {
+            let list = masks::receipts(&folder);
+            // By receipt id, or by the cutout's layer.
+            let r = list
+                .into_iter()
+                .find(|r| r.id == item_id || r.item.is_some_and(|i| oid("l", &[&r.scene, &i.to_string()]) == item_id))
+                .ok_or_else(|| tr("cutout.nothing_to_undo").to_owned())?;
+            if r.connection_id != conn {
+                return Err(tr("cutout.nothing_to_undo").into());
+            }
+            if action == "cutout.reconcile" {
+                return Ok(receipt_json(&r));
+            }
+            let port = connected(engine, conn)?;
+            if action == "cutout.remove"
+                && !super::prompts::confirm(
+                    tr("cutout.confirm_remove").to_owned(),
+                    tr("dialogs.cancel"),
+                    tr("cutout.remove"),
+                )
+                .await
+                .unwrap_or(false)
+            {
+                return Ok(json!({"removed":false}));
+            }
+            let kept = masks::remove(port.as_ref(), conn, &r)
+                .await
+                .map_err(|_| tr("studio.failed").to_owned())?;
+            let mut r = r;
+            r.state = if kept.is_empty() { "removed" } else { "partial" }.into();
+            masks::save_receipt(&folder, &r)?;
+            SNAP.with_borrow_mut(|s| {
+                if let Some(s) = s.get_mut(conn) {
+                    s.stale = true;
+                }
+            });
+            refresh(engine).await;
+            crate::host::changed();
+            Ok(json!({"removed": kept.is_empty(), "kept": kept}))
+        }
+        "cutout.profileSave" => {
+            let d = draft(item_id)?;
+            let recipe = d.recipe.ok_or_else(|| tr("cutout.choose").to_owned())?;
+            let p = masks::save_profile(
+                &folder,
+                value["profileId"].as_str(),
+                value["profileRevision"].as_u64(),
+                value["name"].as_str().unwrap_or_default(),
+                &recipe,
+            )?;
+            crate::host::changed();
+            Ok(json!({"profileId": p.id, "revision": p.revision}))
+        }
+        "cutout.profileLoad" => {
+            let mut d = draft(item_id)?;
+            let id = value["profileId"].as_str().unwrap_or_default();
+            let p = masks::profiles(&folder)
+                .into_iter()
+                .find(|p| p.id == id && Some(p.revision) == value["profileRevision"].as_u64())
+                .ok_or_else(|| tr("cutout.profile_missing").to_owned())?;
+            let source = d.source.clone().ok_or_else(|| tr("cutout.choose").to_owned())?;
+            let (size, _) = source_size(&snap, &source).ok_or_else(|| tr("cutout.source_unseen").to_owned())?;
+            let base = target_canvas(&snap, &d.canvas)?
+                .base
+                .ok_or_else(|| tr("studio.no_size").to_owned())?;
+            let (recipe, notes) = masks::rescale(&p.recipe, size, base);
+            d.recipe = Some(recipe);
+            d.notes = notes;
+            d.profile = Some(p.id);
+            d.plan = None;
+            d.revision += 1;
+            let out = json!({"draftId": d.id, "revision": d.revision, "recipe": d.recipe});
+            store(d);
+            Ok(out)
+        }
+        _ => Err(tr("stream.use_form").into()),
+    }
+}
+
+/// The draft for MCP or the window, as the public model shows it.
+pub fn draft_for(engine: &Rc<Engine>, origin: &str) -> Value {
+    let Some(conn) = chosen(engine) else {
+        return Value::Null;
+    };
+    let snap = SNAP.with_borrow(|s| s.get(&conn.id).cloned());
+    draft_json(origin, &conn.id, snap.as_ref()).unwrap_or(Value::Null)
+}
+
+// The private preview
+
+/// At most one picture per connection in flight, and at most four a second.
+const FRAME_EVERY: Duration = Duration::from_millis(250);
+/// The longest side of a preview picture.
+const FRAME_MAX: u64 = 640;
+
+thread_local! {
+    static FRAMES: RefCell<HashMap<String, (Instant, bool)>> = RefCell::default();
+}
+
+/// A small picture of one scene, for the window's live preview only. Reached through the private
+/// renderer pipe alone (the WebSocket server and MCP refuse it before it gets here); the bytes go
+/// straight back to the window and are never kept, logged or put on the event bus. Too soon after the
+/// last one, or with one still on its way, nothing is asked (`skipped`).
+pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    if !active() || cfg!(feature = "dev-ui") {
+        return Err(tr("studio.local_only").into());
+    }
+    let conn = scope(engine, req)?;
+    if !connections(engine).iter().any(|c| c.id == conn && c.local) {
+        return Err(tr("studio.local_only").into());
+    }
+    let (scene, base, before) = SNAP
+        .with_borrow(|s| {
+            let root = s.get(&conn).filter(|snap| !snap.stale)?;
+            let snap = target_canvas(root, req["canvasId"].as_str()?).ok()?;
+            let scene = snap
+                .inspected
+                .as_ref()
+                .filter(|n| req["sceneId"] == oid("s", &[n]) && req["generation"] == snap.generation)?;
+            Some((scene.clone(), snap.base?, snap.generation))
+        })
+        .ok_or_else(|| tr("studio.changed").to_owned())?;
+    if base.width == 0 || base.height == 0 {
+        return Err(tr("studio.changed").to_owned());
+    }
+    let port = connected(engine, &conn)?;
+    let go = FRAMES.with_borrow_mut(|f| {
+        let entry = f.entry(conn.clone()).or_insert((Instant::now() - FRAME_EVERY, false));
+        if entry.1 || entry.0.elapsed() < FRAME_EVERY {
+            return false;
+        }
+        *entry = (Instant::now(), true);
+        true
+    });
+    if !go {
+        return Ok(json!({"skipped": true}));
+    }
+    let want = req["maxEdge"].as_u64().unwrap_or(FRAME_MAX).clamp(64, FRAME_MAX);
+    let long = u64::from(base.width.max(base.height));
+    let k = want as f64 / long as f64;
+    let (w, h) = (
+        ((f64::from(base.width) * k).round() as u64).max(8),
+        ((f64::from(base.height) * k).round() as u64).max(8),
+    );
+    let got = tokio::time::timeout(
+        Duration::from_secs(3),
+        port.send_request(
+            Some(&conn),
+            "GetSourceScreenshot",
+            json!({"sourceName": scene, "imageFormat": "jpg", "imageWidth": w, "imageHeight": h, "imageCompressionQuality": 70}),
+        ),
+    )
+    .await;
+    FRAMES.with_borrow_mut(|f| {
+        if let Some(entry) = f.get_mut(&conn) {
+            entry.1 = false;
+        }
+    });
+    // A connection that changed while it was on its way: the late picture is dropped.
+    if !active() || generation(&conn) != before {
+        return Ok(json!({"skipped": true}));
+    }
+    match got {
+        Ok(Ok(v)) => {
+            let data = v["imageData"].as_str().unwrap_or_default();
+            // Limits before the window decodes it: a 640 px JPEG is far below this.
+            if data.len() > 1_500_000
+                || !(data.starts_with("data:image/jpeg;base64,") || data.starts_with("data:image/jpg;base64,"))
+            {
+                return Err(tr("studio.sample_failed").into());
+            }
+            Ok(json!({"image": data, "width": w, "height": h, "sceneId": req["sceneId"]}))
+        }
+        _ => Err(tr("studio.sample_failed").into()),
+    }
+}
+
+/// A window request for one preview picture of the test snapshot's scene.
+#[cfg(test)]
+pub(crate) fn test_frame_request(conn: &str) -> Value {
+    json!({"request": "StreamerzStudioFrame", "connectionId": conn, "generation": generation(conn),
+        "canvasId": "main", "sceneId": oid("s", &["Game"]), "maxEdge": 320})
+}
+
+#[cfg(test)]
+pub(crate) fn test_snapshot(conn: &str, layout: Value) {
+    let mut snap = Snap {
+        generation: generation(conn),
+        revision: 3,
+        record: "stopped",
+        replay: Some(false),
+        virtual_cam: Some(false),
+        studio_mode: Some(false),
+        ..Snap::default()
+    };
+    snap.scenes = vec!["Game".into(), "Vertical".into()];
+    snap.program = Some("Game".into());
+    snap.inspected = Some("Game".into());
+    snap.base = Some(masks::Size {
+        width: 1920,
+        height: 1080,
+    });
+    snap.inputs = vec![("Game capture".into(), "game_capture".into())];
+    snap.layout = layout;
+    SNAP.with_borrow_mut(|s| {
+        s.insert(conn.into(), snap);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probes_all() -> Probes {
+        let mut p = Probes {
+            requests: Some(vec!["GetSceneList".into()]),
+            websocket_version: Some("5.5.0".into()),
+            inputs: Some(Ok(vec!["source-clone".into(), "game_capture".into()])),
+            filters: Some(Ok(vec![
+                "crop_filter".into(),
+                "mask_filter_v2".into(),
+                "advanced_masks_filter_v2".into(),
+            ])),
+            transitions: Some(Ok(vec!["move_transition".into(), "fade_transition".into()])),
+            vendor: HashMap::new(),
+            advanced_fields: Some(true),
+        };
+        p.vendor
+            .insert("aitum-vertical-canvas/status".into(), Ok(json!({"streaming": false})));
+        p.vendor
+            .insert("aitum-multistream/get_outputs".into(), Ok(json!({"outputs": []})));
+        p.vendor
+            .insert("aitum-stream-suite/get_outputs".into(), Ok(json!({"outputs": []})));
+        p.vendor
+            .insert("aitum-stream-suite/get_canvas".into(), Ok(json!({"canvas": []})));
+        p.vendor
+            .insert("sorayuki.multi_rtmp/list_targets".into(), Ok(json!({"targets": []})));
+        p
+    }
+
+    fn checks(p: &Probes) -> Vec<(&'static str, Check)> {
+        evaluate(p).into_iter().map(|f| (f.id, f.check)).collect()
+    }
+
+    #[test]
+    fn the_doctor_has_plugin_and_websocket_rows_with_allowlisted_links() {
+        let all = evaluate(&probes_all());
+        assert_eq!(all.len(), PLUGINS.len());
+        assert!(all.iter().all(|f| f.check == Check::Ready), "{all:?}");
+        let masks = all.iter().find(|f| f.id == "masks").unwrap();
+        assert_eq!(masks.version.as_deref(), Some("v2"));
+        for p in PLUGINS {
+            assert!(p.url.starts_with("https://github.com/") && p.url.ends_with("/releases"));
+        }
+        assert!(doctor_open("nope", "official").is_err());
+        assert!(doctor_open("clone", "fork").is_err());
+    }
+
+    #[test]
+    fn the_doctor_tells_missing_from_failed_and_unchecked() {
+        let mut p = probes_all();
+        p.inputs = Some(Ok(vec!["game_capture".into()]));
+        p.filters = Some(Err(()));
+        p.transitions = None;
+        p.vendor.insert("aitum-multistream/get_outputs".into(), Err(true));
+        p.vendor.insert("aitum-vertical-canvas/status".into(), Err(false));
+        p.vendor.insert("aitum-stream-suite/get_canvas".into(), Err(true));
+        p.vendor.insert(
+            "sorayuki.multi_rtmp/list_targets".into(),
+            Ok(json!({"targets": "oops"})),
+        );
+        let got = checks(&p);
+        assert_eq!(
+            got,
+            [
+                ("obs-websocket", Check::Ready),
+                ("vertical", Check::Error),
+                ("multistream", Check::Unavailable),
+                ("suite", Check::Limited),
+                ("clone", Check::Unavailable),
+                ("masks", Check::Error),
+                ("move", Check::Unknown),
+                ("rtmp", Check::Limited),
+            ]
+        );
+        // Advanced Masks whose fields don't match the adapter: limited, not ready.
+        let mut p = probes_all();
+        p.advanced_fields = Some(false);
+        assert!(checks(&p).contains(&("masks", Check::Limited)));
+        assert!(vendor_missing("Request failed: 604 No vendor was found by that name"));
+        assert!(!vendor_missing("timed out"));
+    }
+
+    #[test]
+    fn unchecked_rows_are_unknown_and_offline_says_so() {
+        let rows = plugins_json(Some("never-checked"), false);
+        assert_eq!(rows.len(), PLUGINS.len());
+        assert!(rows.iter().all(|r| r["state"] == "unknown"));
+        assert_eq!(rows[0]["evidence"][0]["key"], "doctor.offline");
+        // Multi-RTMP also links its websocket fork.
+        assert_eq!(
+            rows.iter().find(|r| r["id"] == "rtmp").unwrap()["actions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(rows.iter().filter(|r| r["id"] != "obs-websocket").count(), 7);
+    }
+
+    fn layout() -> Value {
+        json!({"items": [
+            {"id": 1, "name": "Game capture", "kind": "game_capture", "category": "game", "private": true,
+             "visible": true, "locked": false, "sourceWidth": 1920.0, "sourceHeight": 1080.0,
+             "transform": {"positionX": 0.0, "positionY": 0.0, "scaleX": 1.0, "scaleY": 1.0, "rotation": 0.0,
+                "sourceWidth": 1920.0, "sourceHeight": 1080.0, "boundsType": "OBS_BOUNDS_NONE"},
+             "frame": {"x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0}, "content": {}, "crop": {},
+             "corners": [[0, 0], [1920, 0], [1920, 1080], [0, 1080]],
+             "filters": [{"name": "Sharpen", "kind": "sharpness_filter_v2", "enabled": true}]},
+            {"id": 2, "name": "Cam", "kind": "dshow_input", "category": "camera", "private": true,
+             "visible": true, "locked": true, "sourceWidth": 640.0, "sourceHeight": 480.0,
+             "transform": {"positionX": 100.0, "positionY": 100.0, "scaleX": 0.5, "scaleY": 0.5, "rotation": 0.0,
+                "sourceWidth": 640.0, "sourceHeight": 480.0, "boundsType": "OBS_BOUNDS_NONE"},
+             "corners": [[100, 100], [420, 100], [420, 340], [100, 340]], "filters": []},
+            {"id": 3, "name": "Logo", "kind": "image_source", "category": "image", "private": true,
+             "visible": true, "locked": false, "sourceWidth": 200.0, "sourceHeight": 100.0,
+             "transform": {"positionX": 10.0, "positionY": 20.0, "scaleX": 1.0, "scaleY": 1.0, "rotation": 0.0,
+                "sourceWidth": 200.0, "sourceHeight": 100.0, "boundsType": "OBS_BOUNDS_NONE"},
+             "corners": [[10, 20], [210, 20], [210, 120], [10, 120]], "filters": [
+                {"name": "Mask", "kind": "mask_filter_v2", "enabled": true}]}
+        ]})
+    }
+
+    fn snap() -> Snap {
+        let mut s = Snap {
+            revision: 3,
+            record: "stopped",
+            replay: Some(false),
+            virtual_cam: Some(true),
+            studio_mode: Some(false),
+            base: Some(masks::Size {
+                width: 1920,
+                height: 1080,
+            }),
+            ..Snap::default()
+        };
+        s.scenes = vec!["Game".into(), "Vertical".into()];
+        s.program = Some("Game".into());
+        s.inspected = Some("Game".into());
+        s.layout = layout();
+        s.mixer = vec![Channel {
+            name: "Mic".into(),
+            kind: "pulse_input_capture".into(),
+            muted: Some(false),
+            volume_db: Some(-3.0),
+            monitor: Some("off"),
+            tracks: vec![1, 2],
+            filters: vec![("Noise Gate".into(), "noise_gate_filter".into(), true)],
+        }];
+        s
+    }
+
+    fn lid(item: i64) -> String {
+        oid("l", &["Game", &item.to_string()])
+    }
+
+    #[test]
+    fn layers_are_topmost_first_with_badges_and_icons() {
+        let s = snap();
+        let list = layers(&s, &[("Game".into(), 3)]);
+        let names: Vec<_> = list.iter().map(|l| l["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Logo", "Cam", "Game capture"]);
+        assert_eq!(list[0]["badges"], json!(["masked"]));
+        assert_eq!(list[1]["icon"], "camera");
+        assert_eq!(list[2]["icon"], "monitor-play");
+        assert_eq!(list[0]["index"], 0);
+        // The owned cutout offers Remove; a locked layer can't be fitted.
+        assert!(list[0]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "cutout.remove"));
+        let fit = list[1]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "layer.fit")
+            .unwrap();
+        assert_eq!(fit["enabled"], false);
+        // Nothing private: no setting, no path.
+        let text = serde_json::to_string(&list).unwrap();
+        assert!(!text.contains("inputSettings") && !text.contains("image_path"));
+    }
+
+    #[test]
+    fn scene_commands_follow_studio_mode() {
+        let mut s = snap();
+        let id = oid("s", &["Vertical"]);
+        let got = plan_command(&s, "scene.activate", &id, &json!({"target": "program"})).unwrap();
+        assert_eq!(got, [("SetCurrentProgramScene", json!({"sceneName": "Vertical"}))]);
+        assert!(plan_command(&s, "scene.activate", &id, &json!({"target": "preview"})).is_err());
+        s.studio_mode = Some(true);
+        let got = plan_command(&s, "scene.activate", &id, &json!({"target": "preview"})).unwrap();
+        assert_eq!(got[0].0, "SetCurrentPreviewScene");
+        // A stale revision is refused.
+        assert!(plan_command(&s, "scene.activate", &id, &json!({"target": "program", "revision": 1})).is_err());
+        // The take needs a preview and no transition in progress.
+        assert!(plan_command(&s, "studio.transition", "", &json!({})).is_err());
+        s.preview = Some("Vertical".into());
+        assert_eq!(
+            plan_command(&s, "studio.transition", "", &json!({})).unwrap()[0].0,
+            "TriggerStudioModeTransition"
+        );
+        s.transitioning = Some(true);
+        assert!(plan_command(&s, "studio.transition", "", &json!({})).is_err());
+    }
+
+    #[test]
+    fn transport_commands_check_the_current_state() {
+        let mut s = snap();
+        assert_eq!(
+            plan_command(&s, "studio.record", "", &json!({"enabled": true})).unwrap()[0].0,
+            "StartRecord"
+        );
+        assert!(plan_command(&s, "studio.record", "", &json!({"enabled": false})).is_err());
+        assert!(plan_command(&s, "studio.pause", "", &json!({"enabled": true})).is_err());
+        s.record = "recording";
+        assert_eq!(
+            plan_command(&s, "studio.pause", "", &json!({"enabled": true})).unwrap()[0].0,
+            "PauseRecord"
+        );
+        // A replay is saved only while the buffer runs, and never starts it.
+        assert!(plan_command(&s, "studio.saveReplay", "", &json!({})).is_err());
+        s.replay = Some(true);
+        assert_eq!(
+            plan_command(&s, "studio.saveReplay", "", &json!({})).unwrap()[0].0,
+            "SaveReplayBuffer"
+        );
+        s.pending.push("studio.saveReplay".into());
+        assert!(plan_command(&s, "studio.saveReplay", "", &json!({})).is_err());
+        assert_eq!(
+            plan_command(&s, "studio.virtualCam", "", &json!({"enabled": false})).unwrap()[0].0,
+            "StopVirtualCam"
+        );
+        s.virtual_cam = None;
+        assert!(plan_command(&s, "studio.virtualCam", "", &json!({"enabled": true})).is_err());
+        assert!(plan_command(&s, "studio.record", "", &json!({})).is_err());
+    }
+
+    #[test]
+    fn layer_commands_resolve_the_exact_item_and_respect_the_lock() {
+        let s = snap();
+        let got = plan_command(&s, "layer.visible", &lid(3), &json!({"enabled": false})).unwrap();
+        assert_eq!(
+            got,
+            [(
+                "SetSceneItemEnabled",
+                json!({"sceneName": "Game", "sceneItemId": 3, "sceneItemEnabled": false})
+            )]
+        );
+        let moved = plan_command(
+            &s,
+            "layer.transform",
+            &lid(3),
+            &json!({"op": "move", "dx": 10, "dy": 0}),
+        )
+        .unwrap();
+        assert_eq!(
+            moved[0].1["sceneItemTransform"],
+            json!({"positionX": 20.0, "positionY": 20.0})
+        );
+        // Locked: no transform at all, keyboard or not.
+        assert!(plan_command(&s, "layer.transform", &lid(2), &json!({"op": "move", "dx": 1, "dy": 0})).is_err());
+        let centred = plan_command(&s, "layer.center", &lid(3), &json!({})).unwrap();
+        assert_eq!(
+            centred[0].1["sceneItemTransform"],
+            json!({"positionX": 860.0, "positionY": 490.0})
+        );
+        let fit = plan_command(&s, "layer.fit", &lid(3), &json!({})).unwrap();
+        let t = &fit[0].1["sceneItemTransform"];
+        assert!((t["scaleX"].as_f64().unwrap() - 9.6).abs() < 1e-9);
+        // Only known numeric fields go in a patch; crops are whole pixels.
+        assert!(plan_command(
+            &s,
+            "layer.transform",
+            &lid(3),
+            &json!({"op": "patch", "patch": {"boundsType": 1}})
+        )
+        .is_err());
+        assert!(plan_command(
+            &s,
+            "layer.transform",
+            &lid(3),
+            &json!({"op": "patch", "patch": {"cropLeft": -1}})
+        )
+        .is_err());
+        let p = plan_command(
+            &s,
+            "layer.transform",
+            &lid(3),
+            &json!({"op": "patch", "patch": {"rotation": 90}}),
+        )
+        .unwrap();
+        assert_eq!(p[0].1["sceneItemTransform"], json!({"rotation": 90}));
+        // The window counts from the top: Logo (top) can't go up, it can go down.
+        assert!(plan_command(&s, "layer.up", &lid(3), &json!({})).is_err());
+        assert_eq!(
+            plan_command(&s, "layer.down", &lid(3), &json!({})).unwrap()[0].1["sceneItemIndex"],
+            1
+        );
+        assert_eq!(
+            plan_command(&s, "layer.reorder", &lid(1), &json!({"index": 0})).unwrap()[0].1["sceneItemIndex"],
+            2
+        );
+        assert!(plan_command(&s, "layer.visible", "lnothing", &json!({"enabled": true})).is_err());
+    }
+
+    #[test]
+    fn mixer_and_filter_commands_validate_their_values() {
+        let s = snap();
+        let a = oid("a", &["Mic"]);
+        assert_eq!(
+            plan_command(&s, "mixer.volume", &a, &json!({"volumeDb": -6.04})).unwrap()[0].1,
+            json!({"inputName": "Mic", "inputVolumeDb": -6.0})
+        );
+        assert!(plan_command(&s, "mixer.volume", &a, &json!({"volumeDb": 40})).is_err());
+        assert_eq!(
+            plan_command(&s, "mixer.monitor", &a, &json!({"monitor": "only"})).unwrap()[0].1["monitorType"],
+            "OBS_MONITORING_TYPE_MONITOR_ONLY"
+        );
+        assert!(plan_command(&s, "mixer.monitor", &a, &json!({"monitor": "loud"})).is_err());
+        assert_eq!(
+            plan_command(&s, "mixer.mute", &a, &json!({"muted": true})).unwrap()[0].0,
+            "SetInputMute"
+        );
+        let f = oid("f", &["Mic", "Noise Gate"]);
+        assert_eq!(
+            plan_command(&s, "filter.enabled", &f, &json!({"enabled": false})).unwrap()[0].1,
+            json!({"sourceName": "Mic", "filterName": "Noise Gate", "filterEnabled": false})
+        );
+        let layer_filter = oid("f", &["Game capture", "Sharpen"]);
+        assert!(plan_command(&s, "filter.enabled", &layer_filter, &json!({"enabled": false})).is_ok());
+        let mixer = mixer_json(&s);
+        assert_eq!(mixer[0]["vodIncluded"], Value::Null);
+        let mut s2 = s.clone();
+        s2.vod_track = Some(3);
+        assert_eq!(mixer_json(&s2)[0]["vodIncluded"], false);
+    }
+
+    #[test]
+    fn events_patch_the_snapshot_and_a_profile_change_drops_it() {
+        let conn = "obs-event-test";
+        test_snapshot(conn, layout());
+        observe(conn, "StudioModeStateChanged", &json!({"studioModeEnabled": true}));
+        observe(
+            conn,
+            "SceneItemEnableStateChanged",
+            &json!({"sceneName": "Game", "sceneItemId": 2, "sceneItemEnabled": false}),
+        );
+        observe(
+            conn,
+            "RecordStateChanged",
+            &json!({"outputState": "OBS_WEBSOCKET_OUTPUT_STARTED"}),
+        );
+        let s = SNAP.with_borrow(|s| s.get(conn).cloned()).unwrap();
+        assert_eq!(s.studio_mode, Some(true));
+        assert_eq!(s.record, "recording");
+        assert_eq!(s.layout["items"][1]["visible"], false);
+        observe(conn, "SceneItemCreated", &json!({}));
+        assert!(SNAP.with_borrow(|s| s[conn].stale));
+        let before = generation(conn);
+        observe(conn, "CurrentSceneCollectionChanged", &json!({}));
+        assert_eq!(generation(conn), before + 1);
+        assert!(SNAP.with_borrow(|s| s.get(conn).is_none()));
+    }
+
+    #[test]
+    fn the_public_model_never_holds_pictures_or_settings() {
+        let s = snap();
+        let c = Conn {
+            id: "c1".into(),
+            name: "OBS".into(),
+            local: true,
+        };
+        let all = json!({
+            "canvases": canvases_json(&s, &c, &[], &[json!({"canvasUuid": "u1", "canvasName": "Portrait", "canvasWidth": 1080, "canvasHeight": 1920})]),
+            "mixer": mixer_json(&s), "telemetry": telemetry_json(&s), "transport": transport_json(&s, &c),
+            "inputs": inputs_json(&s),
+        })
+        .to_string();
+        for secret in [
+            "imageData",
+            "data:image",
+            "inputSettings",
+            "image_path",
+            "GetSourceScreenshot",
+        ] {
+            assert!(!all.contains(secret), "{secret}");
+        }
+        let canvases = canvases_json(
+            &s,
+            &c,
+            &[],
+            &[json!({"canvasUuid": "u1", "canvasName": "Portrait", "canvasWidth": 1080, "canvasHeight": 1920})],
+        );
+        assert_eq!(canvases.len(), 2);
+        assert_eq!(canvases[1]["vertical"], true);
+        assert_eq!(canvases[1]["sceneAccess"], "none");
+    }
+
+    #[test]
+    fn a_wizard_draft_starts_from_the_layer_and_validates_each_edit() {
+        let mut s = snap();
+        s.inputs = vec![("Game capture".into(), "game_capture".into())];
+        let mut d = Draft {
+            id: "d1".into(),
+            revision: 0,
+            step: 1,
+            connection: "c1".into(),
+            canvas: "main".into(),
+            generation: 1,
+            source: None,
+            scene: None,
+            camera: false,
+            profile: None,
+            recipe: None,
+            plan: None,
+            error: None,
+            notes: Vec::new(),
+        };
+        edit_draft(
+            &mut d,
+            &s,
+            &json!({"sourceId": oid("i", &["Game capture"]), "sceneId": oid("s", &["Vertical"])}),
+        )
+        .unwrap();
+        let r = d.recipe.clone().unwrap();
+        assert_eq!(r.region_preset, masks::RegionPreset::MinimapBr);
+        assert_eq!(d.scene.as_deref(), Some("Vertical"));
+        edit_draft(&mut d, &s, &json!({"shapeKind": "circle"})).unwrap();
+        let r = d.recipe.clone().unwrap();
+        assert_eq!(r.region.width, r.region.height);
+        assert!(edit_draft(
+            &mut d,
+            &s,
+            &json!({"region": {"x": 1900, "y": 0, "width": 100, "height": 10}})
+        )
+        .is_err());
+        assert_eq!(d.recipe.as_ref().unwrap().region, r.region);
+        edit_draft(&mut d, &s, &json!({"step": 3})).unwrap();
+        assert_eq!(d.step, 3);
+        assert!(edit_draft(&mut d, &s, &json!({"step": 4})).is_err());
+    }
+}

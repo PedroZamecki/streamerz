@@ -10,8 +10,9 @@ pub fn dispatch(message: &serde_json::Value, handle: AnyWindowHandle, view: &Ent
     let id = message["commandId"].clone();
     let view = view.clone();
     let failed_id = id.clone();
-    // A picture of the window is drawn without OBS's still behind the overlay preview: what OBS
-    // shows (a camera, a desktop) never ends up in a file an assistant reads.
+    // A picture of the window is drawn without OBS's pictures (the overlay preview's still, the Stream
+    // Studio's live preview): what OBS shows (a camera, a desktop) never ends up in a file an assistant
+    // reads.
     let shot = command.split_whitespace().next() == Some("shot");
     let hide = move |on: bool| {
         if shot {

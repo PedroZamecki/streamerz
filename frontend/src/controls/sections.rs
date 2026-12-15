@@ -1,4 +1,7 @@
 //! Pages of sections of labelled rows, drawn from a core model. Every change is a core request.
+#[path = "stream.rs"]
+mod stream;
+
 use super::{
     form::Form,
     rows::{KeyMenu, Rows},
@@ -42,6 +45,7 @@ impl EventEmitter<Navigate> for Sections {}
 pub struct Query(pub String);
 impl EventEmitter<Query> for Sections {}
 pub struct Sections {
+    studio: stream::Studio,
     fit: f32,
     key_menu: KeyMenu,
     menu_id: String,
@@ -88,6 +92,7 @@ impl Sections {
             }
         }
         let mut this = Self {
+            studio: stream::Studio::default(),
             fit: 0.,
             key_menu: KeyMenu::default(),
             menu_id: String::new(),
@@ -284,6 +289,9 @@ impl Sections {
         if next != endpoints(&self.model) {
             self.endpoints = next.map(|section| self.endpoint_table(&section, window, cx));
         }
+        if model["studio"].is_object() {
+            self.sync_studio(&model, window, cx);
+        }
         self.model = model;
         // An open dialog follows the core too (a login finishing, an extension connecting).
         if !window.has_active_dialog(cx) {
@@ -307,6 +315,10 @@ impl Sections {
 
     fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
         if button["disabled"] == true || button["enabled"] == false {
+            return;
+        }
+        if button["studio"] == true {
+            self.studio_press(button, window, cx);
             return;
         }
         if button["id"] == "clear_search" {
@@ -344,6 +356,10 @@ impl Sections {
 
     /// Returns whether the page should read the core again.
     pub fn apply(&mut self, operation: &str, value: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ticket) = operation.strip_prefix("studio-frame:") {
+            self.studio_frame(ticket, value, window, cx);
+            return false;
+        }
         if let Some(rest) = operation.strip_prefix("dialog:") {
             return match &self.dialog {
                 Some(dialog) => dialog.update(cx, |dialog, cx| dialog.apply(rest, value, window, cx)),
@@ -1274,6 +1290,9 @@ fn stack<P: ParentElement>(mut block: P, gap: f32, el: impl IntoElement) -> P {
 impl Render for Sections {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.compact = f32::from(window.viewport_size().width) < 700.;
+        if self.model["studio"].is_object() {
+            return self.render_studio(window, cx);
+        }
         // Settings is laid out roomier than the other pages.
         let roomy = self.domain == "settings";
         let mut parts: Vec<(Part, AnyElement)> = Vec::new();
@@ -1969,7 +1988,7 @@ impl Render for Sections {
             page = stack(page, gap, el);
             before = Some(part);
         }
-        page
+        page.into_any_element()
     }
 }
 

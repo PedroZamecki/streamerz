@@ -122,7 +122,7 @@ fn shows_scene(background: &str) -> bool {
 
 /// The light squares of a checkerboard over `bounds`, the first one dark, to the very edges (the
 /// stage clips the last row and column).
-fn light_squares(bounds: Bounds<Pixels>, cell: f32) -> Vec<Bounds<Pixels>> {
+pub(super) fn light_squares(bounds: Bounds<Pixels>, cell: f32) -> Vec<Bounds<Pixels>> {
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     if cell <= 0. || width <= 0. || height <= 0. {
         return Vec::new();
@@ -171,7 +171,7 @@ fn page_point(
 }
 
 /// Bytes from base64 (the picture comes in JSON).
-fn base64(text: &str) -> Vec<u8> {
+pub(super) fn base64(text: &str) -> Vec<u8> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
         b'a'..=b'z' => Some(c - b'a' + 26),
