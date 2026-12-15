@@ -59,12 +59,14 @@ opt-level = 2
 inherits = "dev"
 opt-level = 1
 
-# CI test profile: fast compilation, opt-level 1 for speedy scenario execution, no LTO
+# CI test profile: fast compilation, opt-level 1 for speedy scenario execution, no LTO. Incremental
+# here: a test build after an edit takes 30 s instead of 6 minutes. CI turns it off (CARGO_INCREMENTAL=0
+# in the workflows), as nothing is left to reuse there.
 [profile.ci-test]
 inherits = "dev"
 opt-level = 1
 debug = false
-incremental = false
+incremental = true
 
 
 # Fat LTO with one codegen unit: the program is 28% smaller (51.7 to 37.4 MB) and uses less memory
