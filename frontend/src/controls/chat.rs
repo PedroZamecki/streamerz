@@ -195,7 +195,6 @@ pub struct ChatView {
     read_again: bool,
     /// Bumped whenever a reset/full read supersedes an older in-flight incremental `chat:read`.
     read_token: u64,
-    error: Option<crate::error::StreamerzError>,
     notice: Option<String>,
     pending_sends: HashMap<u64, PendingSend>,
     /// A header or account picture is on its way: the page is read again when pictures land.
@@ -299,7 +298,6 @@ impl ChatView {
             reading: false,
             read_again: false,
             read_token: 0,
-            error: None,
             notice: None,
             pending_sends: HashMap::new(),
             wants_pictures: false,
@@ -1141,11 +1139,12 @@ impl ChatView {
         match operation {
             "read" => {
                 if failed {
-                    self.error = err;
+                    if let Some(err) = &err {
+                        super::notice::raise(err, window, cx);
+                    }
                     self.finish_read();
                     cx.notify();
                 } else {
-                    self.error = None;
                     self.update_model(value, window, cx);
                 }
             }
@@ -1157,11 +1156,12 @@ impl ChatView {
                     return;
                 }
                 if failed {
-                    self.error = err;
+                    if let Some(err) = &err {
+                        super::notice::raise(err, window, cx);
+                    }
                     self.finish_read();
                     cx.notify();
                 } else {
-                    self.error = None;
                     self.update_model(value, window, cx);
                 }
             }
@@ -1200,9 +1200,10 @@ impl ChatView {
             }
             "card" => {
                 if failed {
-                    self.error = err;
+                    if let Some(err) = &err {
+                        super::notice::raise(err, window, cx);
+                    }
                 } else {
-                    self.error = None;
                     self.show_card(value["card"].clone(), window, cx);
                 }
                 cx.notify();
@@ -1311,7 +1312,9 @@ impl ChatView {
                 }
             }
             "history" => {
-                self.error = if failed { err } else { None };
+                if let Some(err) = err.as_ref().filter(|_| failed) {
+                    super::notice::raise(err, window, cx);
+                }
                 self.refresh();
                 cx.notify();
             }
@@ -1324,7 +1327,9 @@ impl ChatView {
                     return;
                 };
                 if failed {
-                    self.error = err;
+                    if let Some(err) = &err {
+                        super::notice::raise(err, window, cx);
+                    }
                     self.notice = None;
                     let input = pending.pane.map_or(&self.all_input, |index| &self.panes[index].input);
                     if input.read(cx).value().is_empty() {
@@ -1334,7 +1339,6 @@ impl ChatView {
                         self.reply = pending.reply;
                     }
                 } else {
-                    self.error = None;
                     self.notice = value["notice"]
                         .as_str()
                         .filter(|text| !text.is_empty())
@@ -1343,7 +1347,9 @@ impl ChatView {
                 cx.notify();
             }
             "clear" => {
-                self.error = if failed { err } else { None };
+                if let Some(err) = err.as_ref().filter(|_| failed) {
+                    super::notice::raise(err, window, cx);
+                }
                 if !failed {
                     self.notice = None;
                 }
@@ -1351,7 +1357,9 @@ impl ChatView {
             }
             "act" | "mode" | "quick" | "show" | "view" | "held" | "browser_setup" | "favorite" | "sender"
             | "card-open" | "prefetch" | "reconnect" => {
-                self.error = if failed { err } else { None };
+                if let Some(err) = err.as_ref().filter(|_| failed) {
+                    super::notice::raise(err, window, cx);
+                }
                 cx.notify();
             }
             _ => {}
@@ -4283,9 +4291,6 @@ impl Render for ChatView {
                 send(json!({"request": "StreamerzChat", "op": "clear", "id": "chat:clear"}));
             })));
         let mut page = div().size_full().flex().flex_col().gap(px(SPACE_SM)).body().child(bar);
-        if let Some(err) = &self.error {
-            page = page.child(super::notice::error(err, cx));
-        }
         if let Some(notice) = &self.notice {
             page = page.child(super::notice::warn("chat-notice", notice, cx));
         }
@@ -4811,11 +4816,11 @@ mod tests {
                 chat.update(cx, |view, cx| {
                     view.apply("view", json!({"status": "error", "error": "unknown view"}), window, cx);
                 });
-                assert!(chat.read(cx).error.is_some());
+                assert_eq!(window.notifications(cx).len(), 1);
                 chat.update(cx, |view, cx| {
                     view.apply("view", json!({"status": "ok"}), window, cx);
                 });
-                assert!(chat.read(cx).error.is_none());
+                assert_eq!(window.notifications(cx).len(), 1, "a success raises nothing");
                 chat.update(cx, |view, cx| {
                     view.apply(
                         "held",
@@ -4824,7 +4829,7 @@ mod tests {
                         cx,
                     );
                 });
-                assert!(chat.read(cx).error.is_some());
+                assert_eq!(window.notifications(cx).len(), 2);
             })
             .unwrap();
         }
@@ -4838,11 +4843,11 @@ mod tests {
                     view.refresh();
                     assert!(view.reading && view.read_again);
                     view.apply("read", json!({"status": "error", "error": "Read failed."}), window, cx);
-                    assert!(view.error.is_some());
+                    assert_eq!(window.notifications(cx).len(), 1);
                     assert!(view.reading);
                     assert!(!view.read_again);
                     view.apply("read", base_chat(Vec::new(), false, 0), window, cx);
-                    assert!(view.error.is_none());
+                    assert_eq!(window.notifications(cx).len(), 1);
                     assert!(!view.reading);
                 });
             })
@@ -4930,7 +4935,7 @@ mod tests {
                         window,
                         cx,
                     );
-                    assert!(view.error.is_some());
+                    assert!(!window.notifications(cx).is_empty());
                     assert!(view.notice.is_none());
                     assert_eq!(twitch.read(cx).value(), long);
                     assert_eq!(youtube.read(cx).value(), "New draft");

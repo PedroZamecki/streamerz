@@ -73,7 +73,6 @@ pub struct Sections {
     opening: bool,
     /// That button's label: the dialog's title when its model has none (Chat settings once had none).
     opening_title: String,
-    error: Option<crate::error::StreamerzError>,
     /// A narrow window: Settings stacks a row's control under its text.
     compact: bool,
     /// The title of the page these sections fill (set by the page; empty in a dialog or inside a list).
@@ -113,7 +112,6 @@ impl Sections {
             opening: false,
             opening_title: String::new(),
             finder: None,
-            error: None,
             compact: false,
             page_title: String::new(),
             subscriptions: Vec::new(),
@@ -395,19 +393,13 @@ impl Sections {
                         cx.notify();
                     });
                 }
-            } else if self.domain == "stream" {
-                // The Stream page keeps its room for the stage: what failed is a short red notice.
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(err.summary_line()),
-                    cx,
-                );
             } else {
-                self.error = Some(err);
+                // A page keeps its room: what failed is a red notification, never a card.
+                super::notice::raise(&err, window, cx);
             }
             cx.notify();
             return operation == "set" || text_key.is_some();
         }
-        self.error = None;
         match operation {
             "dialog-view" => {
                 if let Some(dialog) = &self.dialog {
@@ -1245,8 +1237,6 @@ impl Sections {
 /// The parts of a page, to set the gap above each one (docs/UI.md, "Page frame").
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
-    /// A message from the core, above everything.
-    Error,
     /// A row of buttons or a search box under the guide.
     Toolbar,
     /// What the page is for, right under its header.
@@ -1258,11 +1248,11 @@ enum Part {
 }
 
 /// The gap above `part` when `before` comes right above it: 12 under a guide and above a note, 8 under a
-/// toolbar or a message, 16 between sections.
+/// toolbar, 16 between sections.
 fn gap_above(before: Part, part: Part) -> f32 {
     match (before, part) {
         (_, Part::Note) | (Part::Guide, _) => SPACE_MD,
-        (Part::Error | Part::Toolbar, _) => SPACE_SM,
+        (Part::Toolbar, _) => SPACE_SM,
         _ => SECTION_GAP,
     }
 }
@@ -1302,9 +1292,6 @@ impl Render for Sections {
         // Settings is laid out roomier than the other pages.
         let roomy = self.domain == "settings";
         let mut parts: Vec<(Part, AnyElement)> = Vec::new();
-        if let Some(err) = &self.error {
-            parts.push((Part::Error, super::notice::error(err, cx).into_any_element()));
-        }
         let mut sections = self.model["sections"].as_array().cloned().unwrap_or_default();
         if let Some(search) = self.search.as_ref().filter(|_| self.model["coreSearch"] != true) {
             parts.push((
@@ -2009,7 +1996,6 @@ mod tests {
         assert_eq!(gap_above(Part::Guide, Part::Content), 12.);
         assert_eq!(gap_above(Part::Guide, Part::Toolbar), 12.);
         assert_eq!(gap_above(Part::Toolbar, Part::Content), 8.);
-        assert_eq!(gap_above(Part::Error, Part::Content), 8.);
         assert_eq!(gap_above(Part::Content, Part::Content), 16.);
         assert_eq!(gap_above(Part::Content, Part::Note), 12.);
     }
@@ -2041,7 +2027,7 @@ mod tests {
         }
 
         #[gpui_kit::test]
-        fn the_stream_page_asks_one_live_picture_per_canvas_on_screen(cx: &mut TestAppContext) {
+        fn the_stream_page_asks_one_live_picture_per_canvas_on_screen_only_when_focused(cx: &mut TestAppContext) {
             cx.update(|cx| {
                 gpui_kit::init(cx);
                 crate::theme::apply(true, cx);
@@ -2094,11 +2080,20 @@ mod tests {
                         .collect::<Vec<_>>()
                 })
             };
-            for _ in 0..2 {
-                cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
-                    .unwrap();
-                cx.run_until_parked();
-            }
+            let render = |cx: &mut TestAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                        .unwrap();
+                    cx.run_until_parked();
+                }
+            };
+            // A window in the background asks OBS for nothing.
+            render(cx);
+            assert!(frames().is_empty(), "{:?}", frames());
+            cx.update_window(window.into(), |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            render(cx);
             // The main canvas asks once (a second frame waits for the first); a canvas OBS can't picture asks nothing.
             let asked = frames();
             assert_eq!(asked.len(), 1, "{asked:?}");

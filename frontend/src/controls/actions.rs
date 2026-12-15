@@ -44,7 +44,6 @@ pub struct ActionsPage {
     /// The button that asked for a picker, and its row.
     asked: Option<(Value, Option<Node>)>,
     select_after: Option<String>,
-    error: Option<crate::error::StreamerzError>,
     _subscriptions: Vec<Subscription>,
     /// The open action's panes' subscriptions, dropped with the panes.
     editor_subscriptions: Vec<Subscription>,
@@ -83,7 +82,6 @@ impl ActionsPage {
             picker_choice: String::new(),
             asked: None,
             select_after: None,
-            error: None,
             _subscriptions: vec![subscription],
             editor_subscriptions: Vec::new(),
         };
@@ -276,7 +274,6 @@ impl ActionsPage {
                 "actionId": action, "code": code, "id": format!("{}:act", self.route)}),
             );
         }
-        self.error = None;
         cx.notify();
     }
 
@@ -419,7 +416,7 @@ impl ActionsPage {
                     });
                 }
             } else {
-                self.error = Some(err);
+                super::notice::raise(&err, window, cx);
             }
             cx.notify();
             return false;
@@ -450,7 +447,6 @@ impl ActionsPage {
                         window.push_notification(message.to_owned(), cx);
                     }
                 }
-                self.error = None;
                 self.select_after = value["saved"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                 // Back to Templates, and any other operation that leads to another page.
                 if let Some(page) = value["navigate"].as_str() {
@@ -495,7 +491,7 @@ impl Render for ActionsPage {
                 cx,
             )
         });
-        let mut column = div()
+        let column = div()
             .absolute()
             .top_0()
             .left_0()
@@ -507,9 +503,6 @@ impl Render for ActionsPage {
             .text_size(px(FONT_BODY))
             .line_height(px(LINE_BODY))
             .gap(px(SPACE_SM));
-        if let Some(err) = &self.error {
-            column = column.child(super::notice::error(err, cx));
-        }
         if idle {
             return div()
                 .relative()
@@ -711,6 +704,7 @@ impl Render for ActionsPage {
 mod tests {
     use super::ActionsPage;
     use crate::controls::tree::tests::{is_visible_empty, matching_ids, search_input};
+    use gpui_kit::component::WindowExt;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use gpui_kit::{
         div, px, size, AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
@@ -781,8 +775,8 @@ mod tests {
             page.update(cx, |page, cx| page.apply("picker-form:101", reply, window, cx));
             window.render_frame(cx);
             assert!(
-                page.read(cx).error.is_none(),
-                "not on the page, hidden under the dialog"
+                window.notifications(cx).is_empty(),
+                "not raised on the page, hidden under the dialog"
             );
             let (inside, error) = (window.find("picker").bounds(), window.find("validation-error").bounds());
             assert!(
@@ -846,9 +840,14 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(
+                window.notifications(cx).len(),
+                1,
+                "the error is raised with no action open"
+            );
             assert!(
-                window.try_find("validation-error").is_some(),
-                "the error shows with no action open"
+                window.try_find("validation-error").is_none(),
+                "never a card on the page"
             );
             // The tree knows its width: four buttons don't fit on one line here, so they wrap.
             let (first, last) = (

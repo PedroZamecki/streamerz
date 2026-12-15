@@ -68,7 +68,6 @@ pub struct List {
     fit_width: f32,
     selected_id: String,
     form: Option<Entity<Form>>,
-    error: Option<crate::error::StreamerzError>,
     route: String,
     /// A list in a dialog (a group's members): its entity and the request that fills it.
     dialog_list: Option<Entity<List>>,
@@ -300,7 +299,6 @@ impl List {
             fit_width: 0.,
             selected_id: String::new(),
             form: None,
-            error: None,
             route,
             dialog_list: None,
             dialog_list_sub: None,
@@ -915,12 +913,15 @@ impl List {
             return false;
         }
         if operation == "table" {
-            self.error = crate::error::StreamerzError::from_response(&value);
+            let failed = crate::error::StreamerzError::from_response(&value);
+            if let Some(err) = &failed {
+                super::notice::raise(err, window, cx);
+            }
             if value["layout"].is_object() {
                 self.model["layout"] = value["layout"].clone();
             }
             self.refresh(cx);
-            return self.error.is_none() && !value["layout"].is_object();
+            return failed.is_none() && !value["layout"].is_object();
         }
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
             if matches!(operation, "save" | "json") {
@@ -932,12 +933,11 @@ impl List {
                     });
                 }
             } else {
-                self.error = Some(err);
+                super::notice::raise(&err, window, cx);
             }
             cx.notify();
             return false;
         }
-        self.error = None;
         if let (Some(rest), Some(inline)) = (operation.strip_prefix("inline:"), self.inline.clone()) {
             return inline.update(cx, |inline, cx| inline.apply(rest, value, window, cx));
         }
@@ -1646,9 +1646,6 @@ impl Render for List {
                 },
                 after_guide,
             );
-        }
-        if let Some(err) = &self.error {
-            stack.add(super::notice::error(err, cx), SPACE_SM);
         }
         if let Some(bar) = Self::progress_bar(&self.model["progress"], cx) {
             stack.add(bar, SPACE_SM);

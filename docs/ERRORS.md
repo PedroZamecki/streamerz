@@ -31,7 +31,8 @@ Titles, descriptions and recommendations are translated (`error.*` in `assets/lo
 - Replies to requests, the HTTP API and MCP tools carry the same structure (`to_json_response`,
   `to_http_response`, `format_mcp`). The renderer reads it with `StreamerzError::from_response`; an old
   plain-string reply is upgraded, never lost.
-- The renderer shows an error with `controls::notice::error` (title, description, recommendations, action).
+- The renderer shows a page's error as a red notification with `controls::notice::raise` (title, description,
+  first recommendation); a form or dialog keeps it inline with `controls::notice::error`.
   Do not style an error by hand.
 
 ## One log, one crash list

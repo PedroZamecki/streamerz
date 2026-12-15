@@ -66,6 +66,27 @@ pub fn note(text: &str, cx: &App) -> Div {
         .child(text.to_owned())
 }
 
+/// What a page's action failed with, as a red notification that goes away by itself: the page keeps
+/// its room. The first recommendation says what to do.
+pub fn raise(err: &StreamerzError, window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::notification::Notification;
+    use gpui_kit::component::WindowExt;
+    let mut message = err.description.clone();
+    if let Some(first) = err.all_recommendations().first() {
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(crate::error::tr_or("error.recommended_prefix", "Recommended: "));
+        message.push_str(first);
+    }
+    let note = if message.is_empty() {
+        Notification::error(err.title.clone())
+    } else {
+        Notification::error(message).title(err.title.clone())
+    };
+    window.push_notification(note, cx);
+}
+
 /// Render a structured `StreamerzError` card with title, description, and recommendations.
 pub fn error(err: &StreamerzError, cx: &App) -> impl IntoElement {
     error_card("validation-error", err, None, None, cx)

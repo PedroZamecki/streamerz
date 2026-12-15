@@ -67,7 +67,6 @@ pub struct Frontend {
     /// The three-step local overlay generator opened inside the Overlays page.
     overlay_generator: Option<Entity<OverlayGeneratorPage>>,
     overlay_generator_subscription: Option<Subscription>,
-    error: Option<crate::error::StreamerzError>,
     active_errors: Vec<crate::error::ActiveError>,
     recovered_crash: Option<Value>,
     prompt: Option<Entity<Prompt>>,
@@ -158,7 +157,6 @@ impl Frontend {
             overlay_subscription: None,
             overlay_generator: None,
             overlay_generator_subscription: None,
-            error: None,
             active_errors,
             recovered_crash,
             prompt: None,
@@ -684,7 +682,6 @@ impl Frontend {
             self.read_again = false;
             // The old page's spaced read is left to lapse: this page spaces its own.
             self.changed_waiting = false;
-            self.error = None;
             window.close_dialog(cx);
             // The page on screen stays until the next one is ready: no empty frame in between. Only a
             // slow answer shows the empty page first, so the click is seen to have done something.
@@ -971,7 +968,7 @@ impl Frontend {
             return;
         }
         // The same answer again (a change somewhere the page doesn't show): nothing to draw.
-        if !self.leaving && self.error.is_none() && value == self.data {
+        if !self.leaving && value == self.data {
             if std::mem::take(&mut self.read_again) {
                 self.request_read();
             }
@@ -981,9 +978,8 @@ impl Frontend {
             self.drop_page();
         }
         if let Some(err) = crate::error::StreamerzError::from_response(&value) {
-            self.error = Some(err);
+            crate::controls::notice::raise(&err, window, cx);
         } else if value["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str()) {
-            self.error = None;
             if value["log"].is_object() {
                 match &self.log {
                     Some(log) => log.update(cx, |log, cx| log.update_model(value.clone(), window, cx)),
@@ -1502,10 +1498,6 @@ impl Render for Frontend {
                 dismiss_btn,
                 cx,
             ));
-        }
-        if let Some(err) = &self.error {
-            head_parts += 1;
-            head = head.child(crate::controls::notice::error(err, cx));
         }
         if let Some(sections) = &self.sections {
             sections.update(cx, |sections, cx| sections.set_fit(content_width, cx));
