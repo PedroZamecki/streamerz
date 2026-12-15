@@ -134,6 +134,9 @@ mod tests {
     use super::*;
     use crate::types::{name, SUB_ACTIONS, TRIGGERS};
 
+    /// The program's test data, in tests/data at the repository's root.
+    const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data");
+
     /// Each fixture: unpacked, parsed and written back gives the very same JSON, and so does
     /// packing it again.
     fn round_trip_export(s: &str) {
@@ -147,7 +150,7 @@ mod tests {
     #[test]
     fn exports_round_trip() {
         for f in ["export-v3.json", "export-v10.json", "export-v23.json"] {
-            let json = std::fs::read(format!("tests/data/{f}")).unwrap();
+            let json = std::fs::read(format!("{DATA}/{f}")).unwrap();
             let s = pack(&json);
             assert!(s.starts_with("U0JBRR+LCAAAAAAABA"), "{f}: {s}"); // "SBAE", .NET's gzip header
             round_trip_export(&s);
@@ -156,7 +159,7 @@ mod tests {
 
     #[test]
     fn actions_round_trip() {
-        let b = std::fs::read("tests/data/actions.json").unwrap();
+        let b = std::fs::read(format!("{DATA}/actions.json")).unwrap();
         let a = read_actions(&b).unwrap();
         assert_eq!(a.actions[0].name, "Say hello");
         let sub = &a.actions[0].sub_actions[0];

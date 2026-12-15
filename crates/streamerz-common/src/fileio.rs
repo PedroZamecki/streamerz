@@ -227,7 +227,7 @@ fn temp_beside(path: &Path) -> PathBuf {
 
 /// Windows refuses a rename while another program (an antivirus, a backup tool) has the file open:
 /// that passes in a moment, so it is tried a few times.
-pub(crate) fn retry_rename(mut rename: impl FnMut() -> io::Result<()>, mut wait: impl FnMut()) -> io::Result<()> {
+pub fn retry_rename(mut rename: impl FnMut() -> io::Result<()>, mut wait: impl FnMut()) -> io::Result<()> {
     for _ in 0..4 {
         match rename() {
             Ok(()) => return Ok(()),

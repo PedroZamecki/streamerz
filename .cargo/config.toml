@@ -3,7 +3,7 @@
 fcheck = "check --bin Streamerz"
 fbuild = "build --profile fast --bin Streamerz"
 frun = "run --profile fast --bin Streamerz --"
-ftest = "test --bin Streamerz"
+ftest = "test --bin Streamerz --lib"
 
 # Put the C runtime inside Streamerz.exe, so it runs without the Visual C++ redistributable.
 [target.x86_64-pc-windows-msvc]

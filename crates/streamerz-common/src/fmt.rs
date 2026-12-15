@@ -196,7 +196,12 @@ fn from_local_with(naive: i64, offset_at: impl Fn(i64) -> i32) -> i64 {
 pub fn locale() -> &'static Locale {
     static L: OnceLock<Locale> = OnceLock::new();
     // Tests read the same everywhere: a machine with a decimal comma (pt-BR, de-DE) once failed them.
-    L.get_or_init(if cfg!(test) { Locale::en_us } else { os_locale })
+    // The program's tests turn on `test-support` (a dev-dependency feature, off in every other build).
+    L.get_or_init(if cfg!(any(test, feature = "test-support")) {
+        Locale::en_us
+    } else {
+        os_locale
+    })
 }
 
 /// Parse an ungrouped number formatted in the user's locale.
@@ -1618,7 +1623,7 @@ mod tests {
 /// A Windows error as a person reads it: its message, or (when Windows has none, as for a missing
 /// component) what it means, with its code.
 #[cfg(windows)]
-pub fn win_error(e: &windows::core::Error) -> String {
+pub fn win_error(e: &windows_core::Error) -> String {
     let code = e.code().0 as u32;
     let msg = e.message();
     let msg = msg.trim();
@@ -1635,7 +1640,7 @@ mod win_tests {
     /// A missing component says so, not a bare code or nothing (SAPI and the media session under Wine).
     #[test]
     fn windows_errors_read_as_words() {
-        use windows::core::{Error, HRESULT};
+        use windows_core::{Error, HRESULT};
         let missing = Error::from_hresult(HRESULT(0x8004_0154_u32 as i32));
         assert_eq!(super::win_error(&missing), "not available on this system (0x80040154)");
         let other = super::win_error(&Error::from_hresult(HRESULT(0x8007_0005_u32 as i32)));

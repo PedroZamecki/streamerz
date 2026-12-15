@@ -3,6 +3,9 @@
 
 #![windows_subsystem = "windows"]
 
+// Leaf crates (crates/), named as before so `crate::fmt` and the rest keep working.
+pub use streamerz_common::{fileio, fmt, math, zip};
+pub use streamerz_schema::{model, types};
 mod agents;
 mod automation;
 mod backup;
@@ -27,8 +30,6 @@ mod emotes;
 pub mod engine;
 pub mod error;
 mod examples;
-pub mod fileio;
-mod fmt;
 mod fswatch;
 mod group_icons;
 mod groups;
@@ -40,10 +41,8 @@ pub mod inputs;
 mod instance;
 mod irc;
 pub mod kick;
-mod math;
 mod mcp;
 mod midi;
-pub mod model;
 mod moderator_bridge;
 mod notify;
 mod oauth;
@@ -77,7 +76,6 @@ pub mod tiktok;
 pub mod tiktok_bridge;
 mod tray;
 pub mod twitch;
-pub mod types;
 mod update;
 mod usergroups;
 mod vars;
@@ -86,7 +84,6 @@ mod webcast;
 #[cfg(not(windows))]
 mod x11input;
 pub mod youtube;
-mod zip;
 
 /// Trims heap memory and returns unused virtual memory pages back to the operating system.
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -1785,6 +1782,17 @@ fn under_wine() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The leaf crate's `fmt` is a dependency here, where its own `cfg!(test)` is off: its
+    /// `test-support` feature keeps these tests in en-US on a machine with a decimal comma too.
+    #[test]
+    fn tests_format_numbers_in_en_us_whatever_the_machine() {
+        assert_eq!(
+            crate::fmt::number(crate::fmt::Num::Float(0.5), "0.0").as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(crate::fmt::parse_number("0,5"), None);
+    }
+
     #[test]
     fn tests_write_beside_their_own_settings_never_the_persons() {
         let path = super::config_path();

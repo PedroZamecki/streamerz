@@ -2218,10 +2218,9 @@ mod tests {
         }
 
         let mut source = String::new();
-        collect_rust(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(),
-            &mut source,
-        );
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        collect_rust(root.join("src").as_path(), &mut source);
+        collect_rust(root.join("crates").as_path(), &mut source);
         let keys = source
             .split('"')
             .filter(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))

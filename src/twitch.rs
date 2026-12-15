@@ -181,7 +181,7 @@ pub const BOT_SCOPES: &[&str] = &[
     "user:manage:whispers",
 ];
 
-// Trigger codes from src/types.rs TRIGGERS
+// Trigger codes from types.rs TRIGGERS
 pub const T_FOLLOW: u32 = 101;
 pub const T_CHEER: u32 = 102;
 pub const T_SUB: u32 = 103;

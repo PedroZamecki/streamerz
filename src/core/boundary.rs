@@ -24,5 +24,8 @@ fn backend_modules_do_not_import_a_frontend_toolkit() {
             }
         }
     }
-    check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    // The program and its leaf crates; the window (`frontend/`) is the one place a toolkit belongs.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    check(&root.join("src"));
+    check(&root.join("crates"));
 }

@@ -6849,7 +6849,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "streamerz-common",
  "streamerz-frontend",
+ "streamerz-schema",
  "symphonia",
  "tokio",
  "tokio-native-tls",
@@ -6864,6 +6866,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "streamerz-common"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "windows-core 0.62.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "streamerz-frontend"
 version = "0.0.0"
 dependencies = [
@@ -6873,6 +6886,16 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "streamerz-schema"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

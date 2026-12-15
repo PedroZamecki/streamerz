@@ -1,0 +1,24 @@
+[package]
+name = "streamerz-common"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# No doc tests: the unit tests cover it, and each doc test would be a program of its own.
+[lib]
+doctest = false
+
+# Text, numbers, files and zip archives: no Streamerz module, so a change in the program doesn't rebuild
+# it, and its tests build and run beside the program's.
+[features]
+# The program's unit tests: numbers and dates in en-US whatever the machine's locale.
+test-support = []
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+flate2 = { workspace = true }
+
+[target."cfg(windows)".dependencies]
+windows-core = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_SystemInformation", "Win32_System_Time"] }
