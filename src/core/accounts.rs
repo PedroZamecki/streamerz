@@ -122,7 +122,13 @@ impl P {
             }
             P::Kick => {
                 let a = if bot { &c.kick.bot } else { &c.kick.broadcaster }.as_ref()?;
-                (a.token.access_token.is_empty() && a.token.refresh_token.is_empty()).then(|| gone(locked))
+                if a.token.access_token.is_empty() && a.token.refresh_token.is_empty() {
+                    Some(gone(locked))
+                } else if !bot && a.token.lacks_new_scopes() {
+                    Some(tr("accounts.note.new_permissions"))
+                } else {
+                    None
+                }
             }
             P::TikTok => None,
         }
@@ -131,6 +137,11 @@ impl P {
     /// The account's login ran out (not a locked keyring): only a new login fixes it.
     fn expired(self, c: &crate::Config, bot: bool) -> bool {
         self.account_note(c, bot) == Some(tr("accounts.note.login_expired"))
+    }
+
+    /// A Kick login that works but lacks a newer permission: a new login adds it.
+    fn lacks_permissions(self, c: &crate::Config, bot: bool) -> bool {
+        self == P::Kick && self.account_note(c, bot) == Some(tr("accounts.note.new_permissions"))
     }
 
     /// Forget an account; its revoke URL (Kick and Google need the token in the URL). No token left (a
@@ -1081,6 +1092,13 @@ pub fn read_view(engine: &Rc<Engine>, view: &Value, peek: bool) -> Value {
                             "log-in",
                         ));
                     } else {
+                        if p.lacks_permissions(&config, bot) {
+                            actions.push(button(
+                                &format!("{slug}.{prefix}login"),
+                                tr("accounts.login_again"),
+                                "log-in",
+                            ));
+                        }
                         if p == P::Twitch && !bot {
                             if let Some(more) = more_permissions_row(&config) {
                                 card["detail"] = more["value"].clone();
@@ -1290,7 +1308,7 @@ fn accounts(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 });
                 let prefix = if bot { "bot_" } else { "" };
                 let label_button = match name {
-                    Some(_) if p.expired(&config, bot) => {
+                    Some(_) if p.expired(&config, bot) || p.lacks_permissions(&config, bot) => {
                         button(&format!("{slug}.{prefix}login"), tr("btn.login"), "log-in")
                     }
                     Some(_) => button(&format!("{slug}.{prefix}logout"), tr("btn.logout"), "log-out"),
@@ -1834,6 +1852,9 @@ const KICK_ADVANCED: &[F] = &[
         "accounts.field.kick_follows_fallback",
         Pick(crate::kick::follows::FollowSource::FALLBACK_LABELS),
     ),
+    ("relayUrl", "accounts.kick_follows.relay_url_label", Text),
+    ("relaySecret", "accounts.kick_follows.relay_secret_label", Secret),
+    ("relayEvents", "accounts.kick_follows.relay_events_label", Multi),
 ];
 
 fn advanced_platform(kind: &str) -> Option<P> {
@@ -1871,6 +1892,9 @@ fn advanced_item(config: &crate::Config, p: P) -> Value {
                 .position(|f| *f == config.kick.follows_fallback)
                 .unwrap_or(0)
                 .into();
+            item["relayUrl"] = config.kick.relay_url.clone().into();
+            item["relaySecret"] = config.kick.relay_secret.clone().into();
+            item["relayEvents"] = json!(config.kick.effective_relay_events());
         }
         P::TikTok => {
             item["sendGap"] = (config.tiktok.send_gap().as_millis() as u64).into();
@@ -1919,16 +1943,69 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
             }
             field
         }).collect::<Vec<_>>()});
-    if p == P::Kick && engine.config().kick.session_token.is_empty() {
-        let label = if engine.kick_follows.session_ended.get() {
-            "accounts.kick_follows.sign_in_again"
-        } else {
-            "accounts.kick_follows.sign_in"
-        };
-        form["fields"].as_array_mut()?.push(json!({
-            "key":"kickSignIn", "label":tr("accounts.kick_follows.session_field"), "buttonLabel":tr(label), "widget":{"kind":"button","icon":"log-in"},
-            "press":{"request":{"request":"StreamerzKickFollows","op":"sign_in"}}
-        }));
+    if p == P::Kick {
+        let custom_idx = crate::kick::follows::FollowSource::CustomVps.index();
+        if let Some(fields_arr) = form["fields"].as_array_mut() {
+            // Conditional Custom VPS fields (indices 4, 5, 6).
+            if let Some(url_field) = fields_arr.get_mut(4) {
+                url_field["showIf"] = json!({"field": 2, "equals": custom_idx});
+                url_field["placeholder"] = "https://kick-relay.example.com".into();
+            }
+            if let Some(sec_field) = fields_arr.get_mut(5) {
+                sec_field["showIf"] = json!({"field": 2, "equals": custom_idx});
+                let saved_url = engine.config().kick.relay_url.clone();
+                if !engine.config().kick.relay_secret.trim().is_empty() && !saved_url.is_empty() {
+                    sec_field["note"] = trf(
+                        "accounts.kick_follows.relay_secret_saved_for",
+                        &[("host", crate::kick::follows::relay_host(&saved_url))],
+                    )
+                    .into();
+                }
+            }
+            if let Some(ev_field) = fields_arr.get_mut(6) {
+                ev_field["showIf"] = json!({"field": 2, "equals": custom_idx});
+                ev_field["widget"] = json!({
+                    "kind": "checks",
+                    "options": crate::kick::follows::RELAY_EVENT_GROUPS
+                        .iter()
+                        .map(|(id, label, _)| json!({"id": id, "label": tr(label)}))
+                        .collect::<Vec<_>>()
+                });
+                ev_field["value"] = json!(engine.config().kick.effective_relay_events());
+            }
+            fields_arr.push(json!({
+                "key": "relayTest",
+                "label": tr("accounts.kick_follows.relay_test_btn"),
+                "buttonLabel": tr("accounts.kick_follows.relay_test_btn"),
+                "widget": {"kind": "button", "icon": "radio"},
+                "showIf": {"field": 2, "equals": custom_idx},
+                "press": {"request": {"request": "StreamerzKickFollows", "op": "test_relay"}}
+            }));
+            if !engine.config().kick.relay_secret.trim().is_empty() {
+                fields_arr.push(json!({
+                    "key": "forgetRelaySecret",
+                    "label": tr("accounts.kick_follows.forget_secret"),
+                    "buttonLabel": tr("accounts.kick_follows.forget_secret"),
+                    "widget": {"kind": "button", "icon": "trash-2"},
+                    "showIf": {"field": 2, "equals": custom_idx},
+                    "press": {"request": {"request": "StreamerzKickFollows", "op": "forget_relay_secret"}}
+                }));
+            }
+            if engine.config().kick.session_token.is_empty() {
+                let label = if engine.kick_follows.session_ended.get() {
+                    "accounts.kick_follows.sign_in_again"
+                } else {
+                    "accounts.kick_follows.sign_in"
+                };
+                fields_arr.push(json!({
+                    "key": "kickSignIn",
+                    "label": tr("accounts.kick_follows.session_field"),
+                    "buttonLabel": tr(label),
+                    "widget": {"kind": "button", "icon": "log-in"},
+                    "press": {"request": {"request": "StreamerzKickFollows", "op": "sign_in"}}
+                }));
+            }
+        }
     }
     form["item"] = item;
     Some(Ok(form))
@@ -1953,18 +2030,93 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
     };
     let rollover = item.get("subCounterRollover").and_then(Value::as_u64).unwrap_or(0);
     let on = |key: &str| item.get(key).and_then(Value::as_bool);
-    engine.change(|config| match p {
-        P::Kick => {
-            config.kick.client_id = text("clientId");
-            config.kick.client_secret = text("clientSecret");
-            if let Some(source) = item
-                .get("follows")
-                .and_then(Value::as_u64)
-                .and_then(|i| crate::kick::follows::FollowSource::ALL.get(i as usize))
-            {
-                config.kick.follows = *source;
-                config.kick.legacy_follow_webhook = false;
+    if p == P::Kick {
+        let existing = engine.config().kick.clone();
+        let chosen_source = item
+            .get("follows")
+            .and_then(|v| {
+                v.as_u64()
+                    .and_then(|i| crate::kick::follows::FollowSource::ALL.get(i as usize).copied())
+                    .or_else(|| v.as_str().and_then(crate::kick::follows::FollowSource::from_id))
+            })
+            .unwrap_or_else(|| existing.follow_source());
+        let raw_url = text("relayUrl");
+        let new_secret = item
+            .get("relaySecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != crate::automation::edits::SECRET_MASK)
+            .map(str::to_owned);
+        let parsed_events: Option<Vec<String>> = match item.get("relayEvents") {
+            Some(Value::Array(arr)) => Some(
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            Some(Value::String(s)) => Some(
+                s.split([',', '\n'])
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let normalized_url = if raw_url.is_empty() {
+            if chosen_source == crate::kick::follows::FollowSource::CustomVps {
+                return Some(Err(tr("accounts.kick_follows.relay_url_required").into()));
             }
+            String::new()
+        } else {
+            match crate::kick::follows::normalize_relay_url(&raw_url) {
+                Ok(u) => u,
+                Err(err) => return Some(Err(err)),
+            }
+        };
+        let host_changed = !existing.relay_url.is_empty() && existing.relay_url != normalized_url;
+        // Never forward an existing secret to a changed host.
+        let final_secret = if let Some(sec) = new_secret {
+            sec
+        } else if host_changed {
+            String::new()
+        } else {
+            existing.relay_secret.clone()
+        };
+        if chosen_source == crate::kick::follows::FollowSource::CustomVps && final_secret.is_empty() {
+            return Some(Err(tr("accounts.kick_follows.relay_secret_required").into()));
+        }
+        let final_events = if let Some(ev) = parsed_events {
+            if chosen_source == crate::kick::follows::FollowSource::CustomVps {
+                match crate::kick::follows::validate_relay_events(&ev) {
+                    Ok(valid) => valid,
+                    Err(err) => return Some(Err(err)),
+                }
+            } else {
+                ev
+            }
+        } else {
+            existing.relay_events.clone()
+        };
+        let target_changed = existing.relay_url != normalized_url
+            || existing.relay_secret != final_secret
+            || existing.relay_events != final_events;
+        if target_changed {
+            engine.kick_follows.last_relay_report.borrow_mut().take();
+        }
+        let new_client_secret = item
+            .get("clientSecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| *s != crate::automation::edits::SECRET_MASK)
+            .map(str::to_owned);
+        engine.change(|config| {
+            config.kick.client_id = text("clientId");
+            if let Some(cs) = new_client_secret {
+                config.kick.client_secret = cs;
+            }
+            config.kick.follows = chosen_source;
+            config.kick.legacy_follow_webhook = false;
             if let Some(fallback) = item
                 .get("followsFallback")
                 .and_then(Value::as_u64)
@@ -1972,7 +2124,14 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
             {
                 config.kick.follows_fallback = *fallback;
             }
-        }
+            config.kick.relay_url = normalized_url;
+            config.kick.relay_secret = final_secret;
+            config.kick.relay_events = final_events;
+        });
+        return Some(Ok(json!({"saved": kind})));
+    }
+    engine.change(|config| match p {
+        P::Kick => unreachable!(),
         P::YouTube => {
             config.youtube.video_id = crate::youtube::clean_youtube_video(&text("videoId"));
             config.youtube.client_id = text("clientId");
@@ -2233,7 +2392,11 @@ pub fn check_logins(engine: &Rc<Engine>, remote: bool) {
             match p {
                 P::Twitch => crate::twitch::renew_logins(&engine, &cfg).await,
                 P::YouTube => drop(crate::youtube::token(&engine, &cfg, bot, false).await),
-                P::Kick => drop(crate::kick::token(&engine, &cfg, bot, false).await),
+                P::Kick if bot => drop(crate::kick::token(&engine, &cfg, bot, false).await),
+                P::Kick => {
+                    drop(crate::kick::token(&engine, &cfg, false, false).await);
+                    crate::kick::learn_scopes(&engine, &cfg).await;
+                }
                 P::TikTok => {}
             }
         }
@@ -3141,7 +3304,7 @@ mod tests {
                 let fields = form["fields"].as_array().unwrap();
                 assert_eq!(
                     fields.len(),
-                    external_fields(kind).unwrap().len() + usize::from(kind == "account_kick")
+                    external_fields(kind).unwrap().len() + if kind == "account_kick" { 2 } else { 0 }
                 );
                 assert!(fields
                     .iter()
@@ -3436,10 +3599,16 @@ mod tests {
             );
             let form = ask(json!({"request":"StreamerzEntityForm","kind":"account_kick"}));
             assert_eq!(form["status"], "ok");
-            assert_eq!(
-                form["fields"][4]["press"]["request"],
-                json!({"request":"StreamerzKickFollows","op":"sign_in"})
-            );
+            assert!(form["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["press"]["request"] == json!({"request":"StreamerzKickFollows","op":"sign_in"})));
+            assert!(form["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["press"]["request"] == json!({"request":"StreamerzKickFollows","op":"test_relay"})));
             let saved = ask(
                 json!({"request":"StreamerzEditEntity","kind":"account_kick","changes":[{"field":0,"value":"abc"}]}),
             );
@@ -3634,6 +3803,8 @@ mod tests {
                         "videoId" => json!("abcdefghijk"),
                         "follows" => json!(2),
                         "followsFallback" => json!(3),
+                        "relayUrl" => json!("https://relay.example.com"),
+                        "relayEvents" => json!(["follows", "kicks"]),
                         other => json!(format!("{other}-value")),
                     };
                 }

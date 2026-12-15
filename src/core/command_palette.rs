@@ -662,6 +662,7 @@ mod tests {
 
     #[test]
     fn running_an_action_asks_first_and_runs_once_approved() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         local(async {
             super::super::prompts::clear_for_tests();
             let e = actions();

@@ -375,19 +375,47 @@ impl Engine {
         } else {
             self.kick_start().api("GET", "/channels/rewards", None).await?
         };
+        let kick_made = (platform == "kick" && ids.is_empty()).then(|| self.cfg.borrow().rewards.made.clone());
         Ok(list["data"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|r| Some((r["id"].as_str()?.to_string(), r.clone())))
-            .filter(|(id, _)| ids.is_empty() || ids.contains(id))
+            .filter(|(id, _)| {
+                if !ids.is_empty() {
+                    ids.contains(id)
+                } else if let Some(made) = &kick_made {
+                    made.iter().any(|k| k == &crate::rewards::key("kick", id))
+                } else {
+                    true
+                }
+            })
             .collect())
+    }
+
+    /// Kick lets only the app that created a reward change, delete, accept or reject it: say so before
+    /// asking, instead of a bare 403.
+    pub(super) fn kick_reward_ours(&self, id: &str) -> Result<(), String> {
+        let key = crate::rewards::key("kick", id);
+        if self.cfg.borrow().rewards.made.iter().any(|m| m == &key) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Kick: Streamerz did not create the reward {id}, and Kick only lets the app that made a reward change it"
+            ))
+        }
     }
 
     /// Changes each reward; what failed is said together.
     async fn update_rewards(self: &Rc<Self>, platform: &str, changes: Vec<(String, Value)>) -> Result<(), String> {
         let mut failed = Vec::new();
         for (id, body) in changes {
+            if platform == "kick" {
+                if let Err(e) = self.kick_reward_ours(&id) {
+                    failed.push(format!("{id}: {e}"));
+                    continue;
+                }
+            }
             let r = if platform == "twitch" {
                 let q = [("broadcaster_id", "{broadcaster_id}"), ("id", id.as_str())];
                 self.helix_call("PATCH", "channel_points/custom_rewards", &q, Some(body), false)
@@ -1415,6 +1443,17 @@ impl Engine {
             // Delete Reward
             99604 => {
                 let id = crate::catalog::resolve("kick.rewards", &text("rewardId"));
+                self.kick_reward_ours(&id)?;
+                // Kick answers 204 for an id that does not exist: look first.
+                let listed = kick.api("GET", "/channels/rewards", None).await?;
+                let known = listed["data"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["id"] == id.as_str()));
+                if !known {
+                    crate::kick::reward_removed(&id);
+                    self.change(|c| c.rewards.made.retain(|m| m != &crate::rewards::key("kick", &id)));
+                    return Err(format!("Kick: no reward {id}"));
+                }
                 kick.api(
                     "DELETE",
                     &format!("/channels/rewards/{}", crate::commands::url_encode(&id)),
@@ -1422,6 +1461,7 @@ impl Engine {
                 )
                 .await?;
                 crate::kick::reward_removed(&id);
+                self.change(|c| c.rewards.made.retain(|m| m != &crate::rewards::key("kick", &id)));
             }
             // Get KICKs Leaderboard
             99605 => {
@@ -2256,6 +2296,25 @@ mod tests {
             assert!(!args.contains_key("twitchIsLive"), "{args:?}");
             assert!(!args.contains_key("twitchViewerCount"), "{args:?}");
             assert_eq!(args["isLive"], false);
+        });
+    }
+
+    /// Kick lets only the app that made a reward change or delete it: Streamerz says so before asking.
+    #[test]
+    fn kick_rewards_streamerz_did_not_create_are_refused_before_the_call() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        super::super::tests::run(async {
+            let engine = super::super::tests::engine(json!({"actions": []}));
+            assert!(engine.kick_reward_ours("r1").unwrap_err().contains("did not create"));
+            engine.change(|c| c.rewards.made.push(crate::rewards::key("kick", "r1")));
+            assert!(engine.kick_reward_ours("r1").is_ok());
+            assert!(engine.kick_reward_ours("r2").is_err());
+            // Several rewards: the foreign one is said, the own one is not.
+            let err = engine
+                .update_rewards("kick", vec![("r2".into(), json!({"is_enabled": true}))])
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("r2: Kick: Streamerz did not create"), "{err}");
         });
     }
 

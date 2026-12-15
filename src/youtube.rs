@@ -1222,6 +1222,7 @@ impl YouTubeRunner {
     }
 
     async fn send_chat_api(&self, broadcast: &str, text: &str, use_bot: bool, fallback: bool) -> Result<(), String> {
+        validate_chat_message(text)?;
         let token = token(&self.engine, &self.cfg, use_bot, fallback).await?;
 
         let live_chat_id = self.live_chat_id(broadcast, &token).await?;
@@ -1411,6 +1412,7 @@ impl YouTubeRunner {
     }
 
     async fn timeout_user_api(&self, broadcast: &str, user_id: &str, duration: u64) -> Result<String, String> {
+        let duration = duration.clamp(1, MAX_TIMEOUT);
         let token = token(&self.engine, &self.cfg, false, false).await?;
 
         let live_chat_id = &self.live_chat_id(broadcast, &token).await?;
@@ -1537,13 +1539,10 @@ impl YouTubeRunner {
 
     /// Post a poll in the live chat (liveChatMessages.insert, a pollEvent); kept to end it later.
     async fn create_poll_api(&self, broadcast: &str, question: &str, options: &[String]) -> Result<String, String> {
+        let (question, cleaned) = validate_poll(question, options)?;
         let token = token(&self.engine, &self.cfg, false, false).await?;
         let chat = self.live_chat_id(broadcast, &token).await?;
-        let opts: Vec<Value> = options
-            .iter()
-            .filter(|o| !o.trim().is_empty())
-            .map(|o| json!({"optionText": o}))
-            .collect();
+        let opts: Vec<Value> = cleaned.into_iter().map(|o| json!({"optionText": o})).collect();
         let body = json!({"snippet": {"liveChatId": chat, "type": "pollEvent",
             "pollDetails": {"metadata": {"questionText": question, "options": opts}}}});
         let r = call(
@@ -1592,8 +1591,8 @@ impl YouTubeRunner {
         let bytes = tokio::fs::read(file_path)
             .await
             .map_err(|e| format!("Failed to read thumbnail file: {e}"))?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err("Thumbnail file exceeds 2MB limit".into());
+        if bytes.len() > MAX_THUMBNAIL_BYTES {
+            return Err("Thumbnail file exceeds 50MB limit".into());
         }
         let mime = if file_path.ends_with(".png") {
             "image/png"
@@ -3321,6 +3320,51 @@ fn ban_id(body: &[u8]) -> Result<String, String> {
 
 /// The longest timeout YouTube takes, in seconds: anything longer is cut to it rather than refused.
 pub const MAX_TIMEOUT: u64 = 86_400;
+/// Maximum thumbnail upload size accepted by YouTube's thumbnails.set API (50 MB).
+pub const MAX_THUMBNAIL_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum YouTube live chat poll question length (characters).
+pub const MAX_POLL_QUESTION_CHARS: usize = 100;
+/// Maximum YouTube live chat poll option length (characters).
+pub const MAX_POLL_OPTION_CHARS: usize = 35;
+
+/// Pre-validate a YouTube chat message before spending 20 quota units.
+pub(crate) fn validate_chat_message(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("YouTube: message is empty".into());
+    }
+    if text.chars().count() > MAX_CHAT_CHARS {
+        return Err(format!("YouTube: message exceeds {MAX_CHAT_CHARS} characters"));
+    }
+    Ok(())
+}
+
+/// Pre-validate a YouTube live chat poll before spending 20 quota units.
+pub(crate) fn validate_poll(question: &str, options: &[String]) -> Result<(String, Vec<String>), String> {
+    let q = question.trim();
+    if q.is_empty() {
+        return Err("YouTube: poll question is required".into());
+    }
+    if q.chars().count() > MAX_POLL_QUESTION_CHARS {
+        return Err(format!(
+            "YouTube: poll question exceeds {MAX_POLL_QUESTION_CHARS} characters"
+        ));
+    }
+    let opts: Vec<String> = options
+        .iter()
+        .map(|o| o.trim())
+        .filter(|o| !o.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !(2..=4).contains(&opts.len()) {
+        return Err("YouTube: poll requires between 2 and 4 answers".into());
+    }
+    if opts.iter().any(|o| o.chars().count() > MAX_POLL_OPTION_CHARS) {
+        return Err(format!(
+            "YouTube: each poll answer can have at most {MAX_POLL_OPTION_CHARS} characters"
+        ));
+    }
+    Ok((q.to_owned(), opts))
+}
 
 fn live_chat_ban_payload(live_chat_id: &str, user_id: &str, duration: Option<u64>) -> Value {
     let mut snippet = json!({
@@ -4469,5 +4513,21 @@ mod tests {
         });
         assert_eq!(payload["snippet"]["cueType"], "cueTypeAd");
         assert_eq!(payload["snippet"]["durationSecs"], 30);
+    }
+
+    #[test]
+    fn poll_chat_and_thumbnail_limits_validate_before_quota() {
+        assert_eq!(MAX_THUMBNAIL_BYTES, 50 * 1024 * 1024);
+        assert!(validate_chat_message("hi").is_ok());
+        assert!(validate_chat_message("   ").is_err());
+        assert!(validate_chat_message(&"a".repeat(201)).is_err());
+        assert!(validate_poll("Best game?", &["A".into(), "B".into()]).is_ok());
+        assert!(validate_poll("", &["A".into(), "B".into()]).is_err());
+        assert!(validate_poll(&"q".repeat(101), &["A".into(), "B".into()]).is_err());
+        assert!(validate_poll("Q", &["Only one".into()]).is_err());
+        assert!(validate_poll("Q", &["1".into(), "2".into(), "3".into(), "4".into(), "5".into()]).is_err());
+        assert!(validate_poll("Q", &["ok".into(), "x".repeat(36)]).is_err());
+        let p = live_chat_ban_payload("chat1", "UC1", Some(200_000));
+        assert_eq!(p["snippet"]["banDurationSeconds"], MAX_TIMEOUT);
     }
 }

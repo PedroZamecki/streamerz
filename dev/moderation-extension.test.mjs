@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
-const page = readFileSync(new URL("../assets/moderation-extension/page.js", import.meta.url), "utf8");
+const page = readFileSync(new URL("../assets/moderation-extension/moderation/page.js", import.meta.url), "utf8");
 
 function browser(hostname, extra = {}) {
   const listeners = new Set(), sent = [];

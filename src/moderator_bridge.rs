@@ -16,9 +16,35 @@ const FILES: &[(&str, &[u8])] = &[
         "manifest.json",
         include_bytes!("../assets/moderation-extension/manifest.json"),
     ),
-    ("bridge.js", include_bytes!("../assets/moderation-extension/bridge.js")),
-    ("tab.js", include_bytes!("../assets/moderation-extension/tab.js")),
-    ("page.js", include_bytes!("../assets/moderation-extension/page.js")),
+    ("icon.png", include_bytes!("../assets/moderation-extension/icon.png")),
+    (
+        "_locales/en/messages.json",
+        include_bytes!("../assets/moderation-extension/_locales/en/messages.json"),
+    ),
+    (
+        "_locales/pt_BR/messages.json",
+        include_bytes!("../assets/moderation-extension/_locales/pt_BR/messages.json"),
+    ),
+    (
+        "moderation/background.js",
+        include_bytes!("../assets/moderation-extension/moderation/background.js"),
+    ),
+    (
+        "moderation/controller.js",
+        include_bytes!("../assets/moderation-extension/moderation/controller.js"),
+    ),
+    (
+        "moderation/page.js",
+        include_bytes!("../assets/moderation-extension/moderation/page.js"),
+    ),
+    (
+        "moderation/standalone.js",
+        include_bytes!("../assets/moderation-extension/moderation/standalone.js"),
+    ),
+    (
+        "moderation/tab.js",
+        include_bytes!("../assets/moderation-extension/moderation/tab.js"),
+    ),
 ];
 
 #[derive(Default)]
@@ -220,7 +246,9 @@ pub fn setup(engine: &Rc<Engine>) -> Result<Value, String> {
     };
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     for (name, bytes) in FILES {
-        crate::tiktok_bridge::write_private(&folder.join(name), bytes).map_err(|e| e.to_string())?;
+        let path = folder.join(name);
+        crate::fileio::make_parent(&path).map_err(|e| e.to_string())?;
+        crate::tiktok_bridge::write_private(&path, bytes).map_err(|e| e.to_string())?;
     }
     let settings = json!({"url": format!("ws://127.0.0.1:{port}{PATH}"), "token": token});
     crate::tiktok_bridge::write_private(&folder.join("config.json"), settings.to_string().as_bytes())

@@ -945,6 +945,8 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         "StreamerzCoreAction" => {
             let result = if crate::core::setup::supports(get("domain")) {
                 crate::core::setup::act(e, get("action"), get("itemId"), &req["value"])
+            } else if matches!(get("domain"), "integrations" | "donations") {
+                crate::core::integrations::act_req(e, req)
             } else if crate::core::sections::supports(get("domain")) {
                 crate::core::sections::act(e, get("domain"), get("action"))
             } else if crate::core::actions::supports(get("domain")) {
@@ -2562,6 +2564,15 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
                 Err(message) => error(&id, &message),
             }
         }
+        "StreamerzKickFollows" if req["op"].as_str() == Some("test_relay") => {
+            match crate::kick::follows::test_relay(e).await {
+                Ok(report) => ok(
+                    &id,
+                    json!({"report": report, "status": crate::kick::follows::status_snapshot(e)}),
+                ),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzConnectors" | "StreamerzObsRequest" => {
             if kind == "StreamerzConnectors" {
                 ok(&id, connectors(e))
@@ -3342,6 +3353,7 @@ mod tests {
                 c.donations.kofi_token = format!("{secret}kofi");
                 c.donations.patreon_webhook_secret = format!("{secret}patreon");
                 c.kick.client_secret = format!("{secret}kick");
+                c.kick.relay_secret = format!("{secret}relay");
                 c.youtube.client_secret = format!("{secret}youtube");
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3387,6 +3399,7 @@ mod tests {
                 ("donations_streamlabs", "", "streamlabsToken"),
                 ("donations_donordrive", "", "streamelementsToken"),
                 ("account_kick", "", "clientSecret"),
+                ("account_kick", "", "relaySecret"),
                 ("account_youtube", "", "clientSecret"),
             ] {
                 let req = json!({"request":"StreamerzEntityForm","kind":kind,"itemId":item_id});

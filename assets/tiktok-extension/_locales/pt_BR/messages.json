@@ -1,0 +1,441 @@
+{
+  "appName": {
+    "message": "Streamerz Bridge"
+  },
+  "status_checking": {
+    "message": "Verificando estado"
+  },
+  "status_connected": {
+    "message": "Conectado"
+  },
+  "status_connecting": {
+    "message": "Conectando"
+  },
+  "status_disconnected": {
+    "message": "Desconectado"
+  },
+  "status_mismatch": {
+    "message": "Versões incompatíveis"
+  },
+  "desktop_heading": {
+    "message": "Computador"
+  },
+  "desktop_endpoint": {
+    "message": "Endereço"
+  },
+  "desktop_fullAddress": {
+    "message": "Endereço completo"
+  },
+  "desktop_pairing": {
+    "message": "Pareamento"
+  },
+  "desktop_heartbeat": {
+    "message": "Última resposta"
+  },
+  "desktop_reconnect": {
+    "message": "Reconectar"
+  },
+  "desktop_repair": {
+    "message": "Parear novamente"
+  },
+  "port_edit": {
+    "message": "Editar porta"
+  },
+  "port_label": {
+    "message": "Porta"
+  },
+  "port_apply": {
+    "message": "Aplicar"
+  },
+  "port_cancel": {
+    "message": "Cancelar"
+  },
+  "port_invalid": {
+    "message": "Informe uma porta de 1 a 65535."
+  },
+  "pairing_paired": {
+    "message": "Pareado"
+  },
+  "pairing_notPaired": {
+    "message": "Sem pareamento"
+  },
+  "pairing_saved": {
+    "message": "Pareamento salvo"
+  },
+  "pairing_refused": {
+    "message": "Pareamento recusado"
+  },
+  "pairing_unavailable": {
+    "message": "Estado indisponível"
+  },
+  "pairing_instructions": {
+    "message": "No Streamerz, abra Contas > TikTok > Conta do navegador > Configurar. Escolha este navegador."
+  },
+  "pairing_check": {
+    "message": "Confira o pareamento no Streamerz"
+  },
+  "pairing_pending": {
+    "message": "Para usar a porta $P1$, no Streamerz abra Contas > TikTok > Conta do navegador > Configurar e escolha este navegador. A conexão atual continua até lá.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "heartbeat_unavailable": {
+    "message": "Indisponível"
+  },
+  "heartbeat_value": {
+    "message": "$P1$ ms",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "heartbeat_stale": {
+    "message": "$P1$ ms, desatualizado",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "mismatch_updateStreamerz": {
+    "message": "Atualize o Streamerz"
+  },
+  "mismatch_updateExtension": {
+    "message": "Atualize a extensão"
+  },
+  "mismatch_checkVersions": {
+    "message": "Confira as versões do Streamerz e da extensão"
+  },
+  "mismatch_range": {
+    "message": "A extensão usa o protocolo $P1$. O Streamerz aceita de $P2$ a $P3$.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      },
+      "p3": {
+        "content": "$3"
+      }
+    }
+  },
+  "mismatch_running": {
+    "message": "A extensão usa o protocolo $P1$.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "tiktok_heading": {
+    "message": "TikTok LIVE"
+  },
+  "tiktok_open": {
+    "message": "Abrir TikTok LIVE"
+  },
+  "account_ready": {
+    "message": "Pronto"
+  },
+  "account_loginRequired": {
+    "message": "Login necessário"
+  },
+  "account_loading": {
+    "message": "Carregando em segundo plano"
+  },
+  "account_notActive": {
+    "message": "Inativo"
+  },
+  "account_reasonIdle": {
+    "message": "O TikTok só é carregado quando o Streamerz pede."
+  },
+  "account_reasonDisconnected": {
+    "message": "O Streamerz não está conectado."
+  },
+  "account_reasonLoadFailed": {
+    "message": "O TikTok não carregou."
+  },
+  "account_reasonSessionChanged": {
+    "message": "A sessão do TikTok mudou."
+  },
+  "account_handle": {
+    "message": "Conta @$P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "account_login": {
+    "message": "Entrar"
+  },
+  "account_retry": {
+    "message": "Tentar novamente"
+  },
+  "room_active": {
+    "message": "Sala @$P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "room_none": {
+    "message": "Nenhuma sala ativa"
+  },
+  "room_unknown": {
+    "message": "Sala não informada"
+  },
+  "queue_ofLimit": {
+    "message": "Fila $P1$ de $P2$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "queue_depth": {
+    "message": "Fila $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "queue_ready": {
+    "message": "Pronto"
+  },
+  "queue_paced": {
+    "message": "Aguardando"
+  },
+  "queue_limited": {
+    "message": "Limite atingido"
+  },
+  "queue_full": {
+    "message": "Fila cheia"
+  },
+  "queue_unavailable": {
+    "message": "Indisponível"
+  },
+  "queue_next": {
+    "message": "Próximo envio às $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "moderation_heading": {
+    "message": "Ponte de moderação"
+  },
+  "moderation_count": {
+    "message": "$P1$ $P2$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "moderation_countUnavailable": {
+    "message": "$P1$ indisponível",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "moderation_connecting": {
+    "message": "Conectando $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "moderation_manage": {
+    "message": "Gerenciar no Streamerz"
+  },
+  "moderation_explain": {
+    "message": "Ao ativar, o Streamerz lê destaques de raid e mensagens retidas nos chats de moderação da Twitch e do YouTube que você conectar."
+  },
+  "moderation_failed": {
+    "message": "Indisponível. Execute a configuração de moderação no navegador no Streamerz."
+  },
+  "moderation_unsupported": {
+    "message": "Abra a visão de moderador ou o gerenciador de transmissão da Twitch, ou a janela do chat ao vivo do YouTube."
+  },
+  "moderation_attachHint": {
+    "message": "Somente as abas que você conectar são lidas."
+  },
+  "moderation_attach": {
+    "message": "Conectar esta aba"
+  },
+  "moderation_detach": {
+    "message": "Desconectar esta aba"
+  },
+  "moderation_actionConnect": {
+    "message": "Conectar este chat de moderação ao Streamerz"
+  },
+  "moderation_actionDisconnect": {
+    "message": "Desconectar este chat de moderação do Streamerz"
+  },
+  "moderation_actionWaiting": {
+    "message": "Aguardando o feed de moderação desta aba"
+  },
+  "moderation_actionUnsupported": {
+    "message": "Abra antes o chat da Twitch ou a janela do chat ao vivo do YouTube."
+  },
+  "moderation_actionSetup": {
+    "message": "Não foi possível conectar. Execute a configuração de moderação no navegador no Streamerz."
+  },
+  "diagnostics_heading": {
+    "message": "Diagnóstico"
+  },
+  "diagnostics_empty": {
+    "message": "Nenhum evento recente"
+  },
+  "diagnostics_copy": {
+    "message": "Copiar diagnóstico"
+  },
+  "diagnostics_copied": {
+    "message": "Diagnóstico copiado"
+  },
+  "diagnostics_copyBlocked": {
+    "message": "O navegador bloqueou a cópia. Selecione o relatório abaixo e copie."
+  },
+  "diagnostics_report": {
+    "message": "Relatório de diagnóstico"
+  },
+  "diagnostics_repeated": {
+    "message": "$P1$ ($P2$ vezes)",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "component_desktop": {
+    "message": "Computador"
+  },
+  "component_pairing": {
+    "message": "Pareamento"
+  },
+  "component_protocol": {
+    "message": "Protocolo"
+  },
+  "component_heartbeat": {
+    "message": "Resposta"
+  },
+  "component_account": {
+    "message": "Conta"
+  },
+  "component_queue": {
+    "message": "Fila"
+  },
+  "component_moderation": {
+    "message": "Moderação"
+  },
+  "component_unknown": {
+    "message": "Outro"
+  },
+  "event_desktop_connected": {
+    "message": "Conectado ao Streamerz"
+  },
+  "event_desktop_disconnected": {
+    "message": "Conexão perdida"
+  },
+  "event_desktop_reconnect": {
+    "message": "Reconexão solicitada"
+  },
+  "event_pairing_saved": {
+    "message": "Novo pareamento salvo"
+  },
+  "event_pairing_refused": {
+    "message": "Pareamento recusado"
+  },
+  "event_protocol_updateDesktop": {
+    "message": "O Streamerz precisa de atualização"
+  },
+  "event_protocol_updateExtension": {
+    "message": "A extensão precisa de atualização"
+  },
+  "event_heartbeat_missed": {
+    "message": "Uma resposta não chegou"
+  },
+  "event_account_ready": {
+    "message": "Conta do TikTok pronta"
+  },
+  "event_account_loginRequired": {
+    "message": "É preciso entrar no TikTok"
+  },
+  "event_account_loadFailed": {
+    "message": "O TikTok não carregou"
+  },
+  "event_account_sessionChanged": {
+    "message": "A sessão do TikTok mudou"
+  },
+  "event_queue_limited": {
+    "message": "O envio atingiu o limite"
+  },
+  "event_queue_full": {
+    "message": "A fila de envio está cheia"
+  },
+  "event_moderation_enabled": {
+    "message": "Ponte de moderação ativada"
+  },
+  "event_moderation_disabled": {
+    "message": "Ponte de moderação desativada"
+  },
+  "event_moderation_attached": {
+    "message": "Aba de moderação conectada"
+  },
+  "event_moderation_detached": {
+    "message": "Aba de moderação desconectada"
+  },
+  "event_moderation_failed": {
+    "message": "A aba de moderação não conectou"
+  },
+  "event_unknown": {
+    "message": "Evento desconhecido"
+  },
+  "result_started": {
+    "message": "Pedido enviado"
+  },
+  "result_failed": {
+    "message": "Não funcionou. Tente novamente."
+  },
+  "result_refused": {
+    "message": "O acesso não foi concedido"
+  },
+  "result_unsupportedTab": {
+    "message": "Esta aba não é um chat de moderação compatível"
+  },
+  "result_notConfigured": {
+    "message": "Execute a configuração de moderação no navegador no Streamerz"
+  },
+  "result_notPaired": {
+    "message": "Pareie com o Streamerz primeiro"
+  },
+  "result_notConnected": {
+    "message": "Conecte ao Streamerz primeiro"
+  },
+  "result_invalidPort": {
+    "message": "Informe uma porta de 1 a 65535."
+  },
+  "result_unavailable": {
+    "message": "Indisponível"
+  }
+}

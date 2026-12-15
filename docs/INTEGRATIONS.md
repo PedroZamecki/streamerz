@@ -63,6 +63,31 @@ StreamElements needs a registered client for OAuth. A personal JWT works without
 - [StreamElements personal access](https://github.com/StreamElements/api-docs/blob/main/docs/Personal%20Access.md)
 - [StreamElements OAuth](https://github.com/StreamElements/api-docs/blob/main/docs/OAuth2.md)
 
+### Test alerts, activity and loyalty
+
+- **Send Test Alert** runs a sample Streamlabs donation or StreamElements tip through the same code as a real
+  one, then the real triggers and amount filters, then your actions. It reports each stage and says "Local
+  test passed" only when every matching action finished. Test events are marked and never counted as tips.
+  It proves the local pipeline, not that the provider's socket delivers: use the provider's own test button
+  for that (it may run actions too). No payment is made.
+- **Recent Activity** (Streamlabs) lists the newest 20 events of this session for the connected account.
+  **Loyalty Lookup** (StreamElements) reads one viewer's points and rank for the verified channel. Neither
+  writes anything.
+- StreamElements store redemptions fire the **Redemption** trigger (1206).
+- The same operations are in MCP as `core_action` (domain `integrations`): `streamlabs.test_alert`,
+  `streamlabs.test_result`, `streamlabs.recent_activity`, `streamelements.loyalty_lookup`.
+
+### Kick events through your own server
+
+In Accounts > Kick, choose **Custom VPS relay** as the follows source to receive signed Kick webhooks from a
+server you run (see `streamerz-web/vps-relay`). Enter its HTTPS address and the shared secret, pick the event
+groups you want (Follows, Live status, Subscriptions and gifts, Bans, KICKs, Chat) and use **Test Relay &
+Subscriptions**. The secret is sealed in the credential store and is never logged, exported or shown by MCP.
+Streamerz connects to `/api/v1/desktop/kick/events/<broadcaster id>?events=...` (an older follows-only server
+answers on `/follows/<id>`), checks Kick's RSA-SHA256 signature of every delivery itself and reads the event
+type from the signed body, so the server can't invent or change an event. Chat events pass through your
+server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
+
 ## Webhooks and remote integrations
 
 - **Discord Webhook**: post basic messages, embeds, custom username/avatar and TTS directly to Discord webhooks.

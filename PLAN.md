@@ -451,7 +451,7 @@ Overlay editor:
 - [ ] Media: video thumbnails, drop to add, font samples, a grid view and a playback device.
 
 TikTok extension:
-- [ ] Resolve the newest published `tiktok-extension-v*` signed Firefox `.xpi` release dynamically (instead of failing with 404 when `EXTENSION_VERSION` is ahead of AMO signing).
+- [x] Resolve the newest published `tiktok-extension-v*` signed Firefox `.xpi` release dynamically (instead of failing with 404 when `EXTENSION_VERSION` is ahead of AMO signing).
 
 ## Moderation workspace
 

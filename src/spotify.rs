@@ -745,15 +745,6 @@ fn failure(status: u16, body: &[u8]) -> String {
     }
 }
 
-/// Parse a numeric `Retry-After` header in seconds.
-fn retry_after(headers: &[(String, String)]) -> Option<std::time::Duration> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-        .map(std::time::Duration::from_secs)
-}
-
 /// Longest 429 `Retry-After` wait we sleep through automatically; longer waits fail fast.
 const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -786,7 +777,7 @@ pub(crate) async fn call_body(
             return Ok(response);
         }
         if response.status == 429 && attempt == 0 {
-            if let Some(wait) = retry_after(&response.headers).filter(|w| *w <= MAX_RETRY_AFTER) {
+            if let Some(wait) = crate::http::retry_after(&response.headers).filter(|w| *w <= MAX_RETRY_AFTER) {
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -1662,10 +1653,13 @@ mod tests {
     #[test]
     fn rate_limit_retries_short_retry_after_and_fails_fast_on_long() {
         assert_eq!(
-            retry_after(&[("Retry-After".into(), " 3 ".into())]),
+            crate::http::retry_after(&[("Retry-After".into(), " 3 ".into())]),
             Some(std::time::Duration::from_secs(3))
         );
-        assert_eq!(retry_after(&[("retry-after".into(), "not-a-number".into())]), None);
+        assert_eq!(
+            crate::http::retry_after(&[("retry-after".into(), "not-a-number".into())]),
+            None
+        );
         rt().block_on(async {
             // Short Retry-After (0s): retries once and succeeds.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

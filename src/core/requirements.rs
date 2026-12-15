@@ -283,23 +283,37 @@ impl Readiness {
             ready.others.push((service, Simple { set_up, up, login: up }));
         }
         if engine.kick_connected() && engine.uses_trigger(crate::kick::T_KICK_FOLLOW) {
-            let (_, health, key) = crate::kick::follows::status(engine);
-            let disabled = key == "accounts.kick_follows.state_off";
-            if disabled || matches!(health, "unset" | "attention") {
-                let fix = if matches!(
-                    key,
-                    "accounts.kick_follows.state_sl_missing" | "accounts.kick_follows.state_se_missing"
-                ) {
-                    page_fix("nav.page.integrations", "Integrations")
-                } else {
-                    page_fix("nav.page.accounts", "Accounts")
-                };
-                let text = if disabled {
-                    "accounts.kick_follows.disabled"
-                } else {
-                    key
-                };
-                ready.kick_follow = Some(warning("blocker", Service::Kick, "follow_source", tr(text).into(), fix));
+            let cfg = engine.config();
+            let custom_follows_off = cfg.kick.follow_source() == crate::kick::follows::FollowSource::CustomVps
+                && !cfg.kick.relay_wants_follows();
+            drop(cfg);
+            if custom_follows_off {
+                ready.kick_follow = Some(warning(
+                    "blocker",
+                    Service::Kick,
+                    "follow_source",
+                    tr("accounts.kick_follows.state_vps_follows_off").into(),
+                    page_fix("nav.page.accounts", "Accounts"),
+                ));
+            } else {
+                let (_, health, key) = crate::kick::follows::status(engine);
+                let disabled = key == "accounts.kick_follows.state_off";
+                if disabled || matches!(health, "unset" | "attention") {
+                    let fix = if matches!(
+                        key,
+                        "accounts.kick_follows.state_sl_missing" | "accounts.kick_follows.state_se_missing"
+                    ) {
+                        page_fix("nav.page.integrations", "Integrations")
+                    } else {
+                        page_fix("nav.page.accounts", "Accounts")
+                    };
+                    let text = if disabled {
+                        "accounts.kick_follows.disabled"
+                    } else {
+                        key
+                    };
+                    ready.kick_follow = Some(warning("blocker", Service::Kick, "follow_source", tr(text).into(), fix));
+                }
             }
         }
         ready

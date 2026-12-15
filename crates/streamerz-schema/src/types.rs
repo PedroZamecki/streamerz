@@ -816,6 +816,7 @@ pub const TRIGGERS: &[(u32, &str)] = &[
     (1203, "StreamElementsConnected"),
     (1204, "StreamElementsDisconnected"),
     (1205, "StreamElementsAuthenticated"),
+    (1206, "StreamElementsRedemption"),
     (2001, "WebsocketCustomServerOpen"),
     (2002, "WebsocketCustomServerClose"),
     (2003, "WebsocketCustomServerMessage"),

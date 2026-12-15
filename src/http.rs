@@ -397,6 +397,15 @@ pub async fn download_resumable(
     Err(format!("{}: too many redirects", site(&url)))
 }
 
+/// A numeric `Retry-After` header, in seconds.
+pub fn retry_after(headers: &[(String, String)]) -> Option<std::time::Duration> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+}
+
 /// Where a `206 Partial Content` part starts ("Content-Range: bytes 100-199/200" is 100).
 fn range_start(headers: &[(String, String)]) -> Option<u64> {
     let (_, v) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-range"))?;

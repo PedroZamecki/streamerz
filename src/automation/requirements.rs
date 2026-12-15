@@ -353,7 +353,12 @@ pub fn needs_json(needs: &[Need]) -> Vec<Value> {
                 json!({"service": service.id(), "name": service.title(), "level": level.id()})
             }
             Need::TwitchPlan(feature) => {
-                json!({"service": "twitch", "name": "Twitch", "level": "affiliate_or_partner", "feature": feature.id()})
+                let level = if feature.partner_only() {
+                    "partner"
+                } else {
+                    "affiliate_or_partner"
+                };
+                json!({"service": "twitch", "name": "Twitch", "level": level, "feature": feature.id()})
             }
         })
         .collect()

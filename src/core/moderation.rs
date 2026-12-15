@@ -982,7 +982,11 @@ fn apply_link(engine: &Rc<Engine>, id: &str, item: &Obj) -> Result<Value, String
                     }
                 } else {
                     youtube
-                        .ban_user_tracked("", &link.youtube, (duration != 0).then_some(duration))
+                        .ban_user_tracked(
+                            "",
+                            &link.youtube,
+                            (duration != 0).then_some(duration.min(crate::youtube::MAX_TIMEOUT)),
+                        )
                         .await
                         .map(drop)
                 }
@@ -1093,7 +1097,11 @@ fn youtube_ban(engine: &Rc<Engine>, item: &Obj) -> Result<Value, String> {
             Err(tr("moderation.account_changed").into())
         } else {
             youtube
-                .ban_user_tracked("", &user, (duration != 0).then_some(duration))
+                .ban_user_tracked(
+                    "",
+                    &user,
+                    (duration != 0).then_some(duration.min(crate::youtube::MAX_TIMEOUT)),
+                )
                 .await
         };
         finish_youtube(&account, generation, result.map(drop));

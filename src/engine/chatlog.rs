@@ -2760,11 +2760,13 @@ impl Engine {
                 }
                 let n = TIKTOK_WAITING.to_string();
                 self.chat_note("tiktok", crate::i18n::trf("chat.tiktok_queue_full", &[("count", &n)]));
+                crate::tiktok_bridge::push_desktop_state(self);
                 return;
             }
             st.tiktok_out.push_back((text, local));
             !std::mem::replace(&mut st.tiktok_sending, true)
         };
+        crate::tiktok_bridge::push_desktop_state(self);
         if !start {
             return;
         }
@@ -2779,6 +2781,7 @@ impl Engine {
                     }
                     next.map(|item| (item, st.tiktok_sent_at))
                 };
+                crate::tiktok_bridge::push_desktop_state(&e);
                 let Some(((text, local), last)) = next else { return };
                 let gap = e.cfg.borrow().tiktok.send_gap();
                 if let Some(wait) = last.and_then(|at| (at + gap).checked_duration_since(std::time::Instant::now())) {
@@ -2787,6 +2790,7 @@ impl Engine {
                 let started = std::time::Instant::now();
                 let r = crate::tiktok_bridge::send_message(&e, &text).await;
                 e.st.borrow_mut().tiktok_sent_at = Some(std::time::Instant::now());
+                crate::tiktok_bridge::push_desktop_state(&e);
                 e.chat_sent("tiktok", local, started, r);
             }
         });
@@ -2795,6 +2799,32 @@ impl Engine {
     /// How many TikTok messages wait to be sent.
     pub fn tiktok_waiting(&self) -> usize {
         self.st.borrow().tiktok_out.len()
+    }
+
+    /// Snapshot of the TikTok send queue for bridge `desktop_state` telemetry:
+    /// `(depth, limit, state, next_send_at_unix_ms)`.
+    pub fn tiktok_queue_telemetry(&self) -> (usize, usize, &'static str, Option<u64>) {
+        let (depth, last_sent) = {
+            let st = self.st.borrow();
+            (st.tiktok_out.len(), st.tiktok_sent_at)
+        };
+        let gap = self.cfg.borrow().tiktok.send_gap();
+        let next_send_at = last_sent
+            .and_then(|at| (at + gap).checked_duration_since(std::time::Instant::now()))
+            .filter(|rem| !rem.is_zero())
+            .map(|rem| crate::templates::clock::now_ms().saturating_add(rem.as_millis() as u64));
+        let state =
+            if !self.tiktok_bridge.is_connected() || self.tiktok_bridge.login_required() || !self.tiktok_bridge.ready()
+            {
+                "unavailable"
+            } else if depth >= TIKTOK_WAITING {
+                "full"
+            } else if depth > 0 || next_send_at.is_some() {
+                "paced"
+            } else {
+                "ready"
+            };
+        (depth, TIKTOK_WAITING, state, next_send_at)
     }
 }
 

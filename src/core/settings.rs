@@ -205,7 +205,32 @@ pub fn decorate(kind: &str, mut form: Value) -> Value {
                 tr("integrations.auth.save_login"),
                 tr("integrations.auth.save_connect")]});
             let redirect = provider.redirect();
+            let app_page_label = if provider == crate::donations::auth::Provider::Streamlabs {
+                tr("integrations.auth.open_app_page")
+            } else {
+                tr("integrations.auth.oauth_instructions")
+            };
+            let saved_token = form["fields"][4]["set"] == true;
+            let token_status = if saved_token {
+                match super::status::failure(provider.slug()) {
+                    Some(f) if f["kind"] == "handshake" => "refused",
+                    _ => "saved",
+                }
+            } else {
+                "empty"
+            };
+            form["fields"][4]["status"] = token_status.into();
             if let Some(fields) = form["fields"].as_array_mut() {
+                fields.push(json!({"key": "openTokenPage", "label": tr("integrations.auth.open_token_page"),
+                    "buttonLabel": tr("integrations.auth.open_token_page"), "widget": {"kind": "button", "icon": "external-link"},
+                    "showIf": {"field": 0, "equals": 2},
+                    "press": {"request": {"request": "StreamerzCoreAction", "domain": "integrations",
+                        "action": format!("{}.open_token_page", provider.slug()), "id": "open-token-page"}}}));
+                fields.push(json!({"key": "openAppPage", "label": app_page_label,
+                    "buttonLabel": app_page_label, "widget": {"kind": "button", "icon": "external-link"},
+                    "showIf": {"field": 0, "equals": 1},
+                    "press": {"request": {"request": "StreamerzCoreAction", "domain": "integrations",
+                        "action": format!("{}.open_app_page", provider.slug()), "id": "open-app-page"}}}));
                 fields.push(json!({"key": "copyRedirect", "label": tr("integrations.auth.copy"),
                     "buttonLabel": tr("integrations.auth.copy"), "widget": {"kind": "button", "icon": "copy"},
                     "showIf": {"field": 0, "equals": 1},
@@ -259,6 +284,11 @@ fn save_donations(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -> R
         match method {
             Some(AuthMethod::Token) => {
                 if let Some(token) = token {
+                    if crate::donations::auth::validate_token_structure(provider, &token)
+                        == crate::donations::auth::TokenCheck::InvalidFormat
+                    {
+                        return Err(tr("integrations.auth.token_invalid").into());
+                    }
                     *donations.legacy_token_mut(provider) = token;
                 }
                 if super::integrations::pending(provider) {

@@ -23,7 +23,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.5.0";
+pub const EXTENSION_VERSION: &str = "1.6.0";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -51,25 +51,72 @@ const PING_GRACE: Duration = Duration::from_secs(30);
 /// TikTok's chat box takes this many characters.
 const MAX_CHARS: usize = 150;
 
-/// Firefox's manifest: a persistent background page (an event page's socket dies when it idles).
+/// Firefox's manifest and persistent background page (an event page's socket dies when it idles).
 const FIREFOX_MANIFEST: &[u8] = include_bytes!("../assets/tiktok-extension/manifest.firefox.json");
+const FIREFOX_BG_HTML: &[u8] = include_bytes!("../assets/tiktok-extension/tiktok/background.html");
 
-const FILES: [(&str, &[u8]); 6] = [
+const FILES: [(&str, &[u8]); 16] = [
     (
         "manifest.json",
         include_bytes!("../assets/tiktok-extension/manifest.json"),
     ),
-    ("bridge.js", include_bytes!("../assets/tiktok-extension/bridge.js")),
     ("icon.png", include_bytes!("../assets/tiktok-extension/icon.png")),
     (
-        "offscreen.html",
-        include_bytes!("../assets/tiktok-extension/offscreen.html"),
+        "_locales/en/messages.json",
+        include_bytes!("../assets/tiktok-extension/_locales/en/messages.json"),
     ),
     (
-        "offscreen.js",
-        include_bytes!("../assets/tiktok-extension/offscreen.js"),
+        "_locales/pt_BR/messages.json",
+        include_bytes!("../assets/tiktok-extension/_locales/pt_BR/messages.json"),
     ),
-    ("frame.js", include_bytes!("../assets/tiktok-extension/frame.js")),
+    (
+        "popup/logo.svg",
+        include_bytes!("../assets/tiktok-extension/popup/logo.svg"),
+    ),
+    (
+        "popup/model.js",
+        include_bytes!("../assets/tiktok-extension/popup/model.js"),
+    ),
+    (
+        "popup/popup.css",
+        include_bytes!("../assets/tiktok-extension/popup/popup.css"),
+    ),
+    (
+        "popup/popup.html",
+        include_bytes!("../assets/tiktok-extension/popup/popup.html"),
+    ),
+    (
+        "popup/popup.js",
+        include_bytes!("../assets/tiktok-extension/popup/popup.js"),
+    ),
+    (
+        "tiktok/background.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/background.js"),
+    ),
+    (
+        "tiktok/bridge.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/bridge.js"),
+    ),
+    (
+        "tiktok/frame.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/frame.js"),
+    ),
+    (
+        "tiktok/offscreen.html",
+        include_bytes!("../assets/tiktok-extension/tiktok/offscreen.html"),
+    ),
+    (
+        "tiktok/offscreen.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/offscreen.js"),
+    ),
+    (
+        "tiktok/protocol.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/protocol.js"),
+    ),
+    (
+        "tiktok/state.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/state.js"),
+    ),
 ];
 
 /// The query keys TikTok's page sends with every webcast request (browser, device, region...), as seen
@@ -144,9 +191,115 @@ pub fn older(a: &str, b: &str) -> bool {
     }
 }
 
-/// The signed Firefox add-on of exactly [`EXTENSION_VERSION`]. Firefox installs only signed add-ons,
-/// and AMO keeps an unlisted one's file private, so dev/publish-extensions.py puts each version on a
-/// release of its own.
+/// Repository that publishes standalone Streamerz Bridge extension releases.
+pub const EXTENSION_REPO: &str = "PedroZamecki/streamerz-extension";
+
+/// A dynamically resolved signed Firefox `.xpi` asset from GitHub Releases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirefoxXpiAsset {
+    pub version: String,
+    pub name: String,
+    pub download_url: String,
+}
+
+fn valid_semver(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn release_tag_version(tag: &str) -> Option<&str> {
+    let ver = tag
+        .trim()
+        .strip_prefix("tiktok-extension-v")
+        .or_else(|| tag.trim().strip_prefix('v'))?;
+    valid_semver(ver).then_some(ver)
+}
+
+fn safe_github_xpi_url(url: &str) -> bool {
+    let u = url.trim();
+    (u.starts_with("https://github.com/") || u.starts_with("https://objects.githubusercontent.com/"))
+        && u.to_ascii_lowercase().ends_with(".xpi")
+        && !u.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+/// Resolve the newest compatible signed Firefox `.xpi` asset (`version >= min_version`) from a
+/// GitHub Releases API payload (either a single release object or an array of releases).
+pub fn resolve_firefox_xpi_asset(releases_json: &Value, min_version: &str) -> Option<FirefoxXpiAsset> {
+    let items: Vec<&Value> = match releases_json {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![releases_json],
+        _ => return None,
+    };
+    let mut best: Option<FirefoxXpiAsset> = None;
+    for release in items {
+        if release["draft"].as_bool().unwrap_or(false) || release["prerelease"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(version) = release["tag_name"].as_str().and_then(release_tag_version) else {
+            continue;
+        };
+        if older(version, min_version) {
+            continue;
+        }
+        let Some(assets) = release["assets"].as_array() else {
+            continue;
+        };
+        let mut candidates: Vec<(&str, &str)> = assets
+            .iter()
+            .filter_map(|a| {
+                let name = a["name"].as_str()?.trim();
+                let url = a["browser_download_url"].as_str()?.trim();
+                (name.to_ascii_lowercase().ends_with(".xpi") && safe_github_xpi_url(url)).then_some((name, url))
+            })
+            .collect();
+        // Prefer assets explicitly naming tiktok/firefox if a release ships multiple XPIs.
+        candidates.sort_by_key(|(name, _)| {
+            let low = name.to_ascii_lowercase();
+            let score = usize::from(!low.contains("tiktok")) + usize::from(!low.contains("firefox"));
+            (score, low)
+        });
+        let Some((name, url)) = candidates.first().copied() else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|cur| older(&cur.version, version)) {
+            best = Some(FirefoxXpiAsset {
+                version: version.to_owned(),
+                name: name.to_owned(),
+                download_url: url.to_owned(),
+            });
+        }
+    }
+    best
+}
+
+/// Query GitHub Releases API endpoints in order to locate the latest signed Firefox `.xpi` asset.
+async fn resolve_firefox_xpi_from_api(api_urls: &[String], min_version: &str) -> Option<FirefoxXpiAsset> {
+    let headers = [
+        ("Accept".to_owned(), "application/vnd.github+json".to_owned()),
+        ("User-Agent".to_owned(), "Streamerz".to_owned()),
+    ];
+    for url in api_urls {
+        let Some(Ok(resp)) = crate::http::request_within("GET", url, &headers, b"", Duration::from_secs(10)).await
+        else {
+            continue;
+        };
+        if resp.status != 200 {
+            continue;
+        }
+        let Ok(json) = serde_json::from_slice::<Value>(&resp.body) else {
+            continue;
+        };
+        if let Some(asset) = resolve_firefox_xpi_asset(&json, min_version) {
+            return Some(asset);
+        }
+    }
+    None
+}
+
+/// Fallback URL for the signed Firefox add-on of [`EXTENSION_VERSION`] when dynamic GitHub release
+/// resolution is unavailable.
 pub fn firefox_xpi_url() -> String {
     format!(
         "https://github.com/{}/releases/download/tiktok-extension-v{EXTENSION_VERSION}/streamerz-tiktok-{EXTENSION_VERSION}.xpi",
@@ -155,11 +308,15 @@ pub fn firefox_xpi_url() -> String {
 }
 
 fn firefox_xpi_path() -> PathBuf {
-    folder().with_file_name(format!("streamerz-tiktok-{EXTENSION_VERSION}.xpi"))
+    firefox_xpi_path_for(EXTENSION_VERSION)
 }
 
-/// Whether `bytes` is the signed add-on of this version (Firefox checks the signature itself).
-fn firefox_xpi_ok(bytes: &[u8]) -> bool {
+fn firefox_xpi_path_for(version: &str) -> PathBuf {
+    folder().with_file_name(format!("streamerz-tiktok-{version}.xpi"))
+}
+
+/// Whether `bytes` is a signed add-on with `gecko.id == FIREFOX_GECKO_ID` and version >= `min_version`.
+fn firefox_xpi_ok_min(bytes: &[u8], min_version: &str) -> bool {
     let Ok(files) = crate::zip::read(bytes, 16 << 20) else {
         return false;
     };
@@ -171,36 +328,59 @@ fn firefox_xpi_ok(bytes: &[u8]) -> bool {
         .find(|(name, _)| name == "manifest.json")
         .and_then(|(_, bytes)| serde_json::from_slice::<Value>(bytes).ok())
         .unwrap_or(Value::Null);
-    signed
-        && manifest["version"] == EXTENSION_VERSION
-        && manifest["browser_specific_settings"]["gecko"]["id"] == FIREFOX_GECKO_ID
+    let version_ok = manifest["version"]
+        .as_str()
+        .is_some_and(|v| valid_semver(v) && !older(v, min_version));
+    signed && version_ok && manifest["browser_specific_settings"]["gecko"]["id"] == FIREFOX_GECKO_ID
 }
 
-/// Downloads the signed Firefox add-on (once per version) and checks it is that add-on.
+/// Whether `bytes` is the signed add-on of this version (Firefox checks the signature itself).
+fn firefox_xpi_ok(bytes: &[u8]) -> bool {
+    firefox_xpi_ok_min(bytes, EXTENSION_VERSION)
+}
+
+/// Downloads the signed Firefox add-on (resolving the newest compatible `.xpi` asset dynamically
+/// from GitHub releases, with fallback to the bundled version URL) and checks its signature metadata.
 pub async fn firefox_xpi() -> Result<PathBuf, String> {
     use crate::i18n::trf;
-    let path = firefox_xpi_path();
-    if std::fs::read(&path).is_ok_and(|bytes| firefox_xpi_ok(&bytes)) {
+    let default_path = firefox_xpi_path();
+    if std::fs::read(&default_path).is_ok_and(|bytes| firefox_xpi_ok(&bytes)) {
+        return Ok(default_path);
+    }
+    let api_urls = vec![
+        format!("https://api.github.com/repos/{EXTENSION_REPO}/releases?per_page=10"),
+        format!(
+            "https://api.github.com/repos/{}/releases?per_page=10",
+            crate::brand::REPO
+        ),
+    ];
+    let resolved = resolve_firefox_xpi_from_api(&api_urls, EXTENSION_VERSION).await;
+    let (target_version, download_url) = match resolved {
+        Some(asset) => (asset.version, asset.download_url),
+        None => (EXTENSION_VERSION.to_owned(), firefox_xpi_url()),
+    };
+    let path = firefox_xpi_path_for(&target_version);
+    if std::fs::read(&path).is_ok_and(|bytes| firefox_xpi_ok_min(&bytes, EXTENSION_VERSION)) {
         return Ok(path);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
     }
     let part = path.with_extension("part");
-    let got = crate::http::download(&firefox_xpi_url(), &[], &part, 16 << 20).await;
+    let got = crate::http::download(&download_url, &[], &part, 16 << 20).await;
     let bytes = std::fs::read(&part).unwrap_or_default();
     let _ = std::fs::remove_file(&part);
     let got = got?;
     if got.status == 404 {
         return Err(trf(
             "accounts.tiktok_sending.firefox_missing",
-            &[("version", EXTENSION_VERSION)],
+            &[("version", &target_version)],
         ));
     }
-    if got.status != 200 || !got.complete || !firefox_xpi_ok(&bytes) {
+    if got.status != 200 || !got.complete || !firefox_xpi_ok_min(&bytes, EXTENSION_VERSION) {
         return Err(trf(
             "accounts.tiktok_sending.firefox_bad",
-            &[("version", EXTENSION_VERSION)],
+            &[("version", &target_version)],
         ));
     }
     crate::fileio::write_atomic(&path, &bytes).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -495,8 +675,10 @@ fn write_dir(dir: &std::path::Path, c: &crate::Config, manifest: Option<&[u8]>) 
     std::fs::create_dir_all(dir).map_err(|err| format!("can't create {}: {err}", dir.display()))?;
     let settings = json!({"url": server_url(c), "token": c.tiktok.bridge_token, "build": build()});
     let config_json = settings.to_string();
+    let is_firefox = manifest.is_some();
     let files = FILES
         .iter()
+        .filter(|(n, _)| !(is_firefox && n.starts_with("tiktok/offscreen.")))
         .map(|(n, b)| {
             (
                 *n,
@@ -507,6 +689,7 @@ fn write_dir(dir: &std::path::Path, c: &crate::Config, manifest: Option<&[u8]>) 
                 },
             )
         })
+        .chain(is_firefox.then_some(("tiktok/background.html", FIREFOX_BG_HTML)))
         .chain([("config.json", config_json.as_bytes())]);
     for (name, bytes) in files {
         let path = dir.join(name);
@@ -514,6 +697,8 @@ fn write_dir(dir: &std::path::Path, c: &crate::Config, manifest: Option<&[u8]>) 
         if std::fs::read(&path).is_ok_and(|old| old == bytes) {
             continue;
         }
+        crate::fileio::make_parent(&path)
+            .map_err(|err| format!("can't create parent for {}: {err}", path.display()))?;
         write_private(&path, bytes).map_err(|err| format!("can't write {}: {err}", path.display()))?;
     }
     let _ = std::fs::remove_file(dir.join("config.js"));
@@ -530,6 +715,7 @@ fn build() -> String {
         hash.update(bytes);
     }
     hash.update(FIREFOX_MANIFEST);
+    hash.update(FIREFOX_BG_HTML);
     crate::fmt::hex(&hash.finalize()[..6])
 }
 
@@ -589,6 +775,7 @@ pub fn status(e: &Engine) -> Value {
         "outdated": b.is_outdated(),
         "relays": b.relays(),
         "moderationHandoff": b.supports_moderation_handoff(),
+        "telemetry": b.supports_telemetry(),
         // The ways the live is read, while it is: native, extension, browser.
         "feeds": e.tiktok().map(|t| t.feeds().iter().map(|(feed, state)| json!({
             "feed": feed.id(), "state": state.id()
@@ -655,6 +842,8 @@ pub struct Bridge {
     relays: std::cell::Cell<bool>,
     /// The extension can explicitly hand off moderation to a signed-in TikTok tab.
     moderation_handoff: std::cell::Cell<bool>,
+    /// The extension announced `"telemetry"` in `hello.features` (protocol v2 telemetry).
+    telemetry: std::cell::Cell<bool>,
     /// Bumped whenever the connection, browser session cookie, or signed-in account changes.
     session_epoch: std::cell::Cell<u64>,
     /// Where the relayed socket's frames go, while one is open.
@@ -859,6 +1048,11 @@ impl Bridge {
         self.is_connected() && self.moderation_handoff.get()
     }
 
+    /// Whether the connected extension negotiated protocol v2 telemetry (`hello_ack`/`pong`/`desktop_state`).
+    pub fn supports_telemetry(&self) -> bool {
+        self.is_connected() && self.telemetry.get()
+    }
+
     pub fn serial(&self) -> u64 {
         self.serial.get()
     }
@@ -1055,6 +1249,7 @@ impl Bridge {
         self.refresh_pending.set(false);
         self.relays.set(false);
         self.moderation_handoff.set(false);
+        self.telemetry.set(false);
         self.session_epoch.set(self.session_epoch.get().wrapping_add(1));
         if let Some(relay) = self.relay.borrow_mut().take() {
             let _ = relay.try_send(Relayed::Closed("the extension disconnected".into()));
@@ -1556,6 +1751,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
             }
         }
         crate::host::changed();
+        push_desktop_state(&e);
         b.warming.set(false);
         if b.refresh_pending.replace(false) {
             warm(&e, serial);
@@ -1588,6 +1784,43 @@ fn refusal(hello: &Value) -> Option<String> {
     }
 }
 
+/// Build the protocol v2 `desktop_state` telemetry message matching `protocol/v2.schema.json`.
+pub fn desktop_state_message(e: &Engine) -> Value {
+    let room = if e.tiktok_connected() {
+        validate_tiktok_handle(&e.config().tiktok.channel).map(|handle| json!({"handle": handle}))
+    } else {
+        None
+    };
+    let (depth, limit, state, next_send_at) = e.tiktok_queue_telemetry();
+    let twitch = usize::from(e.moderator_bridge.feed("twitch") == Some(true));
+    let youtube = usize::from(e.moderator_bridge.feed("youtube") == Some(true));
+    json!({
+        "op": "desktop_state",
+        "room": room,
+        "queue": {
+            "depth": depth,
+            "limit": limit,
+            "state": state,
+            "nextSendAt": next_send_at,
+        },
+        "moderation": {
+            "twitch": twitch,
+            "youtube": youtube,
+        },
+    })
+}
+
+/// Push `desktop_state` to the connected extension if it negotiated `"telemetry"` in `hello.features`.
+pub fn push_desktop_state(e: &Engine) {
+    let b = &e.tiktok_bridge;
+    if !b.supports_telemetry() {
+        return;
+    }
+    if let Some(link) = b.link.borrow().as_ref() {
+        let _ = link.tx.send(desktop_state_message(e).to_string());
+    }
+}
+
 /// One connection from the extension, until it closes. The first message must be its hello, with
 /// this install's token.
 pub async fn serve<S>(e: Rc<Engine>, ws: tokio_tungstenite::WebSocketStream<S>)
@@ -1614,12 +1847,22 @@ where
         crate::warn(
             "TikTok extension: refused a connection with a wrong token (set it up again in Accounts > TikTok)".into(),
         );
+        let refused = json!({"op": "hello_refused", "reason": "pairing"}).to_string();
+        let _ = sink.send(Message::Text(refused.into())).await;
         let _ = sink.close().await;
         return;
     }
     if let Some(why) = refusal(&hello) {
         crate::warn(format!("TikTok extension: {why}"));
         e.tiktok_bridge.note_refusal("protocol", why);
+        let refused = json!({
+            "op": "hello_refused",
+            "reason": "protocol",
+            "minimum": MIN_PROTOCOL,
+            "maximum": PROTOCOL,
+        })
+        .to_string();
+        let _ = sink.send(Message::Text(refused.into())).await;
         let _ = sink.close().await;
         return;
     }
@@ -1632,22 +1875,35 @@ where
     b.disconnect();
     let ver = hello["version"].as_str().unwrap_or("").to_string();
     *b.version.borrow_mut() = ver;
-    b.relays.set(
+    let has_feature = |name: &str| {
         hello["features"]
             .as_array()
-            .is_some_and(|f| f.iter().any(|f| f == "relay")),
-    );
-    b.moderation_handoff.set(
-        hello["features"]
-            .as_array()
-            .is_some_and(|f| f.iter().any(|f| f == "moderation_handoff")),
-    );
+            .is_some_and(|f| f.iter().any(|f| f == name))
+    };
+    let wants_telemetry = has_feature("telemetry");
+    b.relays.set(has_feature("relay"));
+    b.moderation_handoff.set(has_feature("moderation_handoff"));
+    b.telemetry.set(wants_telemetry);
+    if wants_telemetry {
+        let ack = json!({
+            "op": "hello_ack",
+            "protocol": PROTOCOL,
+            "minimum": MIN_PROTOCOL,
+            "maximum": PROTOCOL,
+            "features": ["telemetry", "relay", "moderation_handoff"],
+        })
+        .to_string();
+        let _ = tx.send(ack);
+    }
     *b.link.borrow_mut() = Some(Link {
         tx,
         pending: HashMap::new(),
         next: 0,
         serial,
     });
+    if wants_telemetry {
+        push_desktop_state(&e);
+    }
     crate::say("TikTok: the browser extension connected".into());
     crate::host::changed();
     warm(&e, serial);
@@ -1678,6 +1934,15 @@ where
                         continue;
                     }
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                    if v["op"] == "ping" {
+                        if let Some(seq) = v["seq"].as_u64() {
+                            let pong = json!({"op": "pong", "seq": seq}).to_string();
+                            if sink.send(Message::Text(pong.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     if v["op"] == "session_changed" {
                         b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
                         warm(&e, serial);
@@ -2339,5 +2604,209 @@ mod tests {
                 assert_eq!(res, Err(HandoffError::StaleSession));
                 assert!(!bridge.supports_moderation_handoff());
             });
+    }
+
+    #[test]
+    fn protocol_v2_negotiates_hello_ack_pong_refused_and_desktop_state() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let token = "cd".repeat(32);
+            e.change(|c| {
+                c.tiktok.bridge_token = token.clone();
+                c.tiktok.channel = "creator_live".into();
+            });
+
+            let ws_pair = || async {
+                let (client_io, server_io) = tokio::io::duplex(64 << 10);
+                let client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    client_io,
+                    tokio_tungstenite::tungstenite::protocol::Role::Client,
+                    None,
+                )
+                .await;
+                let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    server_io,
+                    tokio_tungstenite::tungstenite::protocol::Role::Server,
+                    None,
+                )
+                .await;
+                (client_ws, server_ws)
+            };
+
+            // 1. Pairing refusal sends hello_refused with reason "pairing" and never echoes token.
+            let (mut c, s) = ws_pair().await;
+            let srv = tokio::task::spawn_local(serve(e.clone(), s));
+            c.send(Message::Text(
+                json!({"op": "hello", "token": "bad-token-secret", "protocol": PROTOCOL, "version": "1.6.0", "features": ["telemetry"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let refused_msg = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let refused_json: Value = serde_json::from_str(refused_msg.to_text().unwrap()).unwrap();
+            assert_eq!(refused_json, json!({"op": "hello_refused", "reason": "pairing"}));
+            assert!(!refused_msg.to_text().unwrap().contains("bad-token-secret"));
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap();
+
+            // 2. Protocol refusal sends hello_refused with reason "protocol" and supported range.
+            let (mut c, s) = ws_pair().await;
+            let srv = tokio::task::spawn_local(serve(e.clone(), s));
+            c.send(Message::Text(
+                json!({"op": "hello", "token": token, "protocol": PROTOCOL + 1, "version": "2.0.0", "features": ["telemetry"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let proto_msg = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let proto_json: Value = serde_json::from_str(proto_msg.to_text().unwrap()).unwrap();
+            assert_eq!(
+                proto_json,
+                json!({"op": "hello_refused", "reason": "protocol", "minimum": MIN_PROTOCOL, "maximum": PROTOCOL})
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap();
+
+            // 3. Valid v2 telemetry client receives hello_ack, desktop_state, and pong for ping seq.
+            let (mut c, s) = ws_pair().await;
+            let srv = tokio::task::spawn_local(serve(e.clone(), s));
+            c.send(Message::Text(
+                json!({"op": "hello", "token": token, "protocol": PROTOCOL, "version": "1.6.0", "features": ["relay", "moderation_handoff", "telemetry"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let f1 = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ack: Value = serde_json::from_str(f1.to_text().unwrap()).unwrap();
+            assert_eq!(ack["op"], "hello_ack");
+            assert_eq!(ack["protocol"], PROTOCOL);
+            assert_eq!(ack["minimum"], MIN_PROTOCOL);
+            assert_eq!(ack["maximum"], PROTOCOL);
+            assert!(ack["features"].as_array().unwrap().iter().any(|v| v == "telemetry"));
+
+            let f2 = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let state: Value = serde_json::from_str(f2.to_text().unwrap()).unwrap();
+            assert_eq!(state["op"], "desktop_state");
+            assert_eq!(state["room"], Value::Null);
+            assert_eq!(state["queue"]["limit"], 10);
+            assert_eq!(state["moderation"], json!({"twitch": 0, "youtube": 0}));
+
+            // Send ping with seq=7 and verify matching pong arrives.
+            c.send(Message::Text(json!({"op": "ping", "seq": 7}).to_string().into()))
+                .await
+                .unwrap();
+            let mut got_pong = false;
+            for _ in 0..4 {
+                let frame = tokio::time::timeout(Duration::from_secs(2), c.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if v["op"] == "pong" {
+                    assert_eq!(v, json!({"op": "pong", "seq": 7}));
+                    got_pong = true;
+                    break;
+                }
+            }
+            assert!(got_pong, "desktop must answer ping seq with pong seq");
+            assert!(e.tiktok_bridge.supports_telemetry());
+
+            let _ = c.close(None).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap();
+            assert!(!e.tiktok_bridge.supports_telemetry());
+        });
+    }
+
+    #[test]
+    fn dynamic_firefox_xpi_resolver_picks_newest_valid_signed_release_asset() {
+        let releases = json!([
+            {
+                "tag_name": "tiktok-extension-v1.4.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "streamerz-tiktok-1.4.0.xpi",
+                    "browser_download_url": "https://github.com/PedroZamecki/streamerz/releases/download/tiktok-extension-v1.4.0/streamerz-tiktok-1.4.0.xpi"
+                }]
+            },
+            {
+                "tag_name": "tiktok-extension-v1.7.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": [{
+                    "name": "streamerz-tiktok-1.7.0.xpi",
+                    "browser_download_url": "https://github.com/PedroZamecki/streamerz-extension/releases/download/tiktok-extension-v1.7.0/streamerz-tiktok-1.7.0.xpi"
+                }]
+            },
+            {
+                "tag_name": "tiktok-extension-v1.6.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{
+                    "name": "streamerz-tiktok-1.6.1.xpi",
+                    "browser_download_url": "https://github.com/PedroZamecki/streamerz-extension/releases/download/tiktok-extension-v1.6.1/streamerz-tiktok-1.6.1.xpi"
+                }]
+            },
+            {
+                "tag_name": "tiktok-extension-v1.6.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "streamerz-tiktok-chrome.zip",
+                        "browser_download_url": "https://github.com/PedroZamecki/streamerz-extension/releases/download/tiktok-extension-v1.6.0/streamerz-tiktok-chrome.zip"
+                    },
+                    {
+                        "name": "streamerz-tiktok-firefox-signed.xpi",
+                        "browser_download_url": "https://github.com/PedroZamecki/streamerz-extension/releases/download/tiktok-extension-v1.6.0/streamerz-tiktok-firefox-signed.xpi"
+                    }
+                ]
+            },
+            {
+                "tag_name": "tiktok-extension-v1.5.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": "streamerz-tiktok-1.5.0.xpi",
+                    "browser_download_url": "https://github.com/PedroZamecki/streamerz/releases/download/tiktok-extension-v1.5.0/streamerz-tiktok-1.5.0.xpi"
+                }]
+            }
+        ]);
+        let found = resolve_firefox_xpi_asset(&releases, "1.5.0").unwrap();
+        assert_eq!(found.version, "1.6.0");
+        assert_eq!(found.name, "streamerz-tiktok-firefox-signed.xpi");
+        assert!(found.download_url.ends_with("/streamerz-tiktok-firefox-signed.xpi"));
+
+        // Reject off-domain or non-HTTPS download URLs and older versions.
+        let unsafe_rel = json!([{
+            "tag_name": "tiktok-extension-v2.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "evil.xpi",
+                "browser_download_url": "https://evil.example/evil.xpi"
+            }]
+        }]);
+        assert_eq!(resolve_firefox_xpi_asset(&unsafe_rel, "1.5.0"), None);
+        assert_eq!(resolve_firefox_xpi_asset(&releases, "2.0.0"), None);
     }
 }

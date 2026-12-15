@@ -57,6 +57,7 @@
   },
   {
     "name": "kick: channel rewards",
+    "config": {"rewards": {"made": ["kick:kr1"]}},
     "fakes": {"kick": {"GET /channels/rewards": {"data": [{"id": "kr1", "title": "Hydrate", "description": "drink", "cost": 100, "is_enabled": true, "is_paused": false, "background_color": "#00FF00"}]}}},
     "actions": [
       {"name": "rewards", "subActions": [{"type": 35101, "rewardId": "kr1", "state": 1}, {"type": 35102, "rewardId": "kr1", "state": 0}, {"type": 35103, "rewardId": "kr1", "cost": 50, "operator": 1}, {"type": 35105, "rewardId": "kr1", "title": "Drink"}, {"type": 35106, "rewardId": "kr1", "description": "glug"}, {"type": 35107, "rewardId": "kr1", "cost": 7, "title": "T"}, {"type": 35113, "rewardId": "kr1", "backgroundColor": "#FF112233"}, {"type": 35108, "rewardId": "kr1"}]}

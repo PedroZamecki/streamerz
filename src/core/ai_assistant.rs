@@ -1709,6 +1709,7 @@ mod tests {
 
     #[test]
     fn edits_are_reviewed_external_calls_always_asked_and_refusals_never_run() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             shut_down();
             super::super::prompts::clear_for_tests();
@@ -1771,6 +1772,7 @@ mod tests {
 
     #[test]
     fn apply_directly_lets_reversible_edits_through_but_still_asks_for_external_ones() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             shut_down();
             super::super::prompts::clear_for_tests();
@@ -1813,6 +1815,7 @@ mod tests {
 
     #[test]
     fn stop_and_disable_cancel_the_turn_close_questions_and_let_everything_go() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             shut_down();
             super::super::prompts::clear_for_tests();

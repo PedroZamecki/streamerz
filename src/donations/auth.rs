@@ -48,6 +48,20 @@ impl Provider {
     pub fn redirect(self) -> String {
         format!("http://127.0.0.1:{}/callback", self.port())
     }
+    /// Exact allowlisted dashboard destination for copying a legacy token.
+    pub fn token_page_url(self) -> &'static str {
+        match self {
+            Provider::Streamlabs => "https://streamlabs.com/dashboard#/settings/api-settings",
+            Provider::StreamElements => "https://streamelements.com/dashboard/account/channels",
+        }
+    }
+    /// Exact allowlisted app registration / OAuth documentation page.
+    pub fn app_page_url(self) -> &'static str {
+        match self {
+            Provider::Streamlabs => "https://streamlabs.com/dashboard#/oauth-clients/register",
+            Provider::StreamElements => "https://github.com/StreamElements/api-docs/blob/main/docs/OAuth2.md",
+        }
+    }
     fn authorize_base(self) -> &'static str {
         match self {
             Provider::Streamlabs => "https://streamlabs.com/api/v2.0/authorize",
@@ -382,6 +396,255 @@ async fn identity(provider: Provider, access: &str) -> (String, String) {
             parse_identity(provider, &serde_json::from_slice(&reply.body).unwrap_or_default())
         }
         _ => (String::new(), String::new()),
+    }
+}
+
+/// Local structural token check (never performs network calls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenCheck {
+    Empty,
+    InvalidFormat,
+    ReadyToCheck,
+}
+
+impl TokenCheck {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::InvalidFormat => "invalid_format",
+            Self::ReadyToCheck => "ready_to_check",
+        }
+    }
+}
+
+/// Pure structural validation for a pasted provider token.
+/// Streamlabs socket tokens are opaque (do not impose JWT format); StreamElements tokens are JWTs.
+pub fn validate_token_structure(provider: Provider, raw: &str) -> TokenCheck {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return TokenCheck::Empty;
+    }
+    if trimmed.chars().any(char::is_whitespace) || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return TokenCheck::InvalidFormat;
+    }
+    match provider {
+        Provider::Streamlabs => {
+            if trimmed.len() >= 8 && trimmed.is_ascii() {
+                TokenCheck::ReadyToCheck
+            } else {
+                TokenCheck::InvalidFormat
+            }
+        }
+        Provider::StreamElements => {
+            let mut parts = trimmed.split('.');
+            let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+                return TokenCheck::InvalidFormat;
+            };
+            let b64url = |seg: &str| {
+                !seg.is_empty()
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+            };
+            if b64url(h) && b64url(p) && b64url(s) {
+                TokenCheck::ReadyToCheck
+            } else {
+                TokenCheck::InvalidFormat
+            }
+        }
+    }
+}
+
+/// Verified StreamElements channel metadata returned by `GET /kappa/v2/channels/me`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelProfile {
+    pub id: String,
+    pub name: String,
+    pub loyalty_enabled: Option<bool>,
+}
+
+/// Parse StreamElements `channels/me` JSON into verified channel id, display name and loyalty flag.
+pub fn parse_se_channel(v: &Value) -> ChannelProfile {
+    let (id, name) = parse_identity(Provider::StreamElements, v);
+    let loyalty_enabled = v
+        .pointer("/loyalty/enabled")
+        .and_then(Value::as_bool)
+        .or_else(|| v.pointer("/settings/loyalty/enabled").and_then(Value::as_bool));
+    ChannelProfile {
+        id,
+        name,
+        loyalty_enabled,
+    }
+}
+
+pub const SE_API_BASE: &str = "https://api.streamelements.com";
+
+/// Fetch verified StreamElements channel identity using either JWT (`Bearer`) or OAuth (`oAuth`).
+pub async fn fetch_se_channel(base_url: &str, token: &str, oauth: bool) -> Result<ChannelProfile, u16> {
+    let auth = if oauth {
+        format!("oAuth {token}")
+    } else {
+        format!("Bearer {token}")
+    };
+    let headers = [
+        ("Authorization".to_string(), auth),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    let url = format!("{}/kappa/v2/channels/me", base_url.trim_end_matches('/'));
+    let reply = crate::http::request("GET", &url, &headers, b"")
+        .await
+        .map_err(|_| 0u16)?;
+    if !(200..300).contains(&reply.status) {
+        return Err(reply.status);
+    }
+    let v: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
+    let profile = parse_se_channel(&v);
+    if profile.id.is_empty() && profile.name.is_empty() {
+        return Err(0);
+    }
+    Ok(profile)
+}
+
+/// Independent status of StreamElements Loyalty for the active channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoyaltyStatus {
+    #[default]
+    Unknown,
+    Enabled,
+    Disabled,
+    PermissionNeeded,
+    Unavailable,
+}
+
+impl LoyaltyStatus {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::PermissionNeeded => "permission_needed",
+            Self::Unavailable => "unavailable",
+        }
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Unknown => "integrations.loyalty.unknown",
+            Self::Enabled => "integrations.loyalty.enabled",
+            Self::Disabled => "integrations.loyalty.disabled",
+            Self::PermissionNeeded => "integrations.loyalty.permission_needed",
+            Self::Unavailable => "integrations.loyalty.unavailable",
+        }
+    }
+}
+
+/// Outcome of one read-only StreamElements loyalty points lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoyaltyLookup {
+    Found {
+        viewer: String,
+        points: i64,
+        points_alltime: Option<i64>,
+        rank: Option<u64>,
+    },
+    ViewerAbsent {
+        viewer: String,
+    },
+    LoyaltyDisabled,
+    AccessDenied,
+    RateLimited,
+    Unavailable(String),
+}
+
+/// Validate a viewer name for read-only loyalty lookup: trim spaces, strip at most one leading `@`,
+/// reject empty input, whitespace, or URLs.
+pub fn validate_loyalty_viewer(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err(crate::i18n::tr("integrations.loyalty.viewer_required").into());
+    }
+    if stripped.len() > 100
+        || stripped.chars().any(char::is_whitespace)
+        || stripped.contains("://")
+        || stripped.contains('/')
+        || stripped.contains('?')
+        || stripped.contains('#')
+        || stripped.starts_with('@')
+    {
+        return Err(crate::i18n::tr("integrations.loyalty.viewer_invalid").into());
+    }
+    Ok(stripped.to_owned())
+}
+
+/// Parse HTTP response of `GET /kappa/v2/points/{channelId}/{viewer}`.
+pub fn parse_loyalty_response(viewer: &str, status: u16, body: &[u8]) -> LoyaltyLookup {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let msg = v["message"]
+        .as_str()
+        .or_else(|| v["error"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match status {
+        200..=299 => {
+            if v.get("points").and_then(Value::as_i64).is_none() && v.get("username").is_none() {
+                return LoyaltyLookup::Unavailable(crate::i18n::tr("integrations.loyalty.unavailable").into());
+            }
+            let name = v["username"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(viewer)
+                .to_owned();
+            let points = v["points"].as_i64().unwrap_or(0);
+            let points_alltime = v["pointsAlltime"].as_i64();
+            let rank = v["rank"].as_u64();
+            LoyaltyLookup::Found {
+                viewer: name,
+                points,
+                points_alltime,
+                rank,
+            }
+        }
+        404 => {
+            if msg.contains("loyalty") && (msg.contains("disabled") || msg.contains("not enabled")) {
+                LoyaltyLookup::LoyaltyDisabled
+            } else {
+                LoyaltyLookup::ViewerAbsent {
+                    viewer: viewer.to_owned(),
+                }
+            }
+        }
+        401 | 403 => LoyaltyLookup::AccessDenied,
+        429 => LoyaltyLookup::RateLimited,
+        _ => LoyaltyLookup::Unavailable(format!("HTTP {status}")),
+    }
+}
+
+/// Execute one read-only loyalty points lookup against `base_url`.
+pub async fn lookup_loyalty_at(
+    base_url: &str,
+    token: &str,
+    oauth: bool,
+    channel_id: &str,
+    viewer: &str,
+) -> LoyaltyLookup {
+    let auth = if oauth {
+        format!("oAuth {token}")
+    } else {
+        format!("Bearer {token}")
+    };
+    let headers = [
+        ("Authorization".to_string(), auth),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    let url = format!(
+        "{}/kappa/v2/points/{}/{}",
+        base_url.trim_end_matches('/'),
+        percent_encode(channel_id),
+        percent_encode(viewer)
+    );
+    match crate::http::request("GET", &url, &headers, b"").await {
+        Ok(reply) => parse_loyalty_response(viewer, reply.status, &reply.body),
+        Err(_) => LoyaltyLookup::Unavailable(crate::i18n::tr("integrations.loyalty.unavailable").into()),
     }
 }
 
@@ -766,5 +1029,66 @@ mod tests {
                 None => assert!(matches!(result, Err(Fail::Stop(_)))),
             }
         });
+    }
+
+    #[test]
+    fn provider_destinations_token_validation_and_loyalty_parsing_match_spec() {
+        assert_eq!(
+            Provider::Streamlabs.token_page_url(),
+            "https://streamlabs.com/dashboard#/settings/api-settings"
+        );
+        assert_eq!(
+            Provider::Streamlabs.app_page_url(),
+            "https://streamlabs.com/dashboard#/oauth-clients/register"
+        );
+        assert_eq!(
+            Provider::StreamElements.token_page_url(),
+            "https://streamelements.com/dashboard/account/channels"
+        );
+        assert_eq!(
+            Provider::StreamElements.app_page_url(),
+            "https://github.com/StreamElements/api-docs/blob/main/docs/OAuth2.md"
+        );
+        // Opaque socket tokens do not require JWT dot structure.
+        assert_eq!(
+            validate_token_structure(Provider::Streamlabs, "eyOpaqueSocketToken12345"),
+            TokenCheck::ReadyToCheck
+        );
+        assert_eq!(
+            validate_token_structure(Provider::Streamlabs, "https://evil.example/tok"),
+            TokenCheck::InvalidFormat
+        );
+        assert_eq!(
+            validate_token_structure(Provider::StreamElements, "not-a-jwt"),
+            TokenCheck::InvalidFormat
+        );
+        assert_eq!(
+            validate_token_structure(Provider::StreamElements, "eyJhbGciOi.eyJzdWIiOiIxIn0.sig_123"),
+            TokenCheck::ReadyToCheck
+        );
+        // Loyalty viewer validation and response parsing.
+        assert_eq!(validate_loyalty_viewer("  @Alice  ").unwrap(), "Alice");
+        assert!(validate_loyalty_viewer("   ").is_err());
+        assert!(validate_loyalty_viewer("@@double").is_err());
+        assert!(validate_loyalty_viewer("https://example.com/u").is_err());
+        assert_eq!(
+            parse_loyalty_response("alice", 200, br#"{"username":"alice","points":0,"rank":12}"#),
+            LoyaltyLookup::Found {
+                viewer: "alice".into(),
+                points: 0,
+                points_alltime: None,
+                rank: Some(12),
+            }
+        );
+        assert_eq!(
+            parse_loyalty_response("bob", 404, br#"{"message":"User not found"}"#),
+            LoyaltyLookup::ViewerAbsent { viewer: "bob".into() }
+        );
+        assert_eq!(
+            parse_loyalty_response("bob", 404, br#"{"message":"Loyalty is disabled"}"#),
+            LoyaltyLookup::LoyaltyDisabled
+        );
+        assert_eq!(parse_loyalty_response("bob", 403, b"{}"), LoyaltyLookup::AccessDenied);
+        assert_eq!(parse_loyalty_response("bob", 429, b"{}"), LoyaltyLookup::RateLimited);
     }
 }
