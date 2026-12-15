@@ -257,6 +257,8 @@ thread_local! {
     /// The groups whose folder is watched, so their open pages load again when a file is saved.
     static WATCHED: std::cell::RefCell<std::collections::HashMap<String, tokio::task::AbortHandle>> = Default::default();
     static TRAILS: std::cell::RefCell<std::collections::HashMap<String, Trail>> = Default::default();
+    /// Wakes whoever waits for a page to open (a test sent once OBS has loaded the overlay).
+    static OPENED: std::rc::Rc<tokio::sync::Notify> = Default::default();
 }
 
 use crate::fmt::now_ms;
@@ -264,6 +266,22 @@ use crate::fmt::now_ms;
 /// How many pages of the group are open now (the ones that listen to something).
 pub fn open_pages(group: &str) -> usize {
     OPEN.with_borrow(|open| open.get(group).map_or(0, Vec::len))
+}
+
+/// Waits up to `limit` for a page of the group to open, woken by the page itself.
+pub async fn wait_open(group: &str, limit: std::time::Duration) -> bool {
+    let opened = OPENED.with(std::rc::Rc::clone);
+    tokio::time::timeout(limit, async {
+        loop {
+            let next = opened.notified();
+            if open_pages(group) > 0 {
+                return;
+            }
+            next.await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 /// A message went to a page of the group. Several pages get the same one: it is kept once.
@@ -424,6 +442,7 @@ impl Open {
             events,
         };
         OPEN.with_borrow_mut(|open| open.entry(group.clone()).or_default().push(page));
+        OPENED.with(|n| n.notify_waiters());
         crate::host::changed();
         Open(group, id)
     }
@@ -1617,6 +1636,19 @@ pub async fn events_ws(e: &Rc<Engine>, mut tcp: TcpStream, query: &str, key: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_for_an_overlay_page_ends_when_one_opens() {
+        crate::engine::tests::run(async {
+            assert!(!wait_open("Waited", std::time::Duration::from_millis(20)).await);
+            let waiting = tokio::task::spawn_local(wait_open("Waited", std::time::Duration::from_secs(5)));
+            tokio::task::yield_now().await;
+            let page = Open::new("Waited".into(), "index.html".into(), &Subs::default());
+            assert!(waiting.await.unwrap());
+            drop(page);
+            assert_eq!(open_pages("Waited"), 0);
+        });
+    }
 
     #[test]
     fn the_script_goes_into_the_head_with_the_settings() {

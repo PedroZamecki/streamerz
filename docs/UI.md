@@ -133,7 +133,8 @@ new that others could use, add it to the right module (or a new one) first, then
 | Picking one item by its picture | `gallery.rs` (`Gallery`) | a dropdown of names |
 | A dialog | `dialog.rs` (`shell`, `body`, `footer`: header, body, buttons in the footer) | a window of its own |
 | A message or a question from the core | `prompt.rs` (`Prompt`), asked through `src/core/prompts.rs` | a dialog the window owns |
-| Why something is empty or can't be done | `notice::info`; a validation error: `notice::error` | a coloured label |
+| Why something is empty or can't be done | `notice::info`; a validation error inside a form or dialog: `notice::error` | a coloured label |
+| A page action that failed | `notice::raise` (a red notification: title, what happened, what to try) | a card on the page |
 | A hint or a scope warning under a heading, a toolbar or a button row | `notice::note` (12/16, quiet); a page's own guide: `page::guide` | a text styled by hand |
 | A small tag in a row (a lock, a retry time, the default star) | `pill` in `list.rs` (11/14, quiet, 4px padding) | a box drawn by hand |
 | A page's "Show" selector | `tabs.rs` (`bar`) | buttons of its own |
@@ -543,9 +544,12 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   picture comes (or when OBS can't give one) the layers are drawn from the layout. Under the stage one
   context bar, as OBS has it: the selected layer's name, Transform, Refresh (browser sources), Play, Pause
   and Restart (media), Cutout, Filters, Edit overlay (Streamerz overlays) and More; zoom, fit, snapping and
-  refresh at its right. Below 1000 px it takes two rows (canvases and view first). Failed studio actions are
-  red notifications, never a card above the stage. The Audio Mixer subscribes to live stereo
-  `InputVolumeMeters` only while Stream Studio is visible, updating isolated per-fader VU entities at 20 Hz
+  refresh at its right, and Test on a Streamerz overlay layer (OBS reloads it first when no page of it is
+  open). Arrow keys move the selected layer by 1 px (Shift: 10); presses made while one move is on its way
+  are added up into the next. Below 1000 px it takes two rows (canvases and view first). Failed studio
+  actions are red notifications, never a card above the stage. With the window in the background nothing
+  from OBS is asked or drawn: the pictures go, the meters drop to zero and a quiet line says it's paused.
+  The Audio Mixer subscribes to live stereo `InputVolumeMeters` only while Stream Studio is visible and focused, updating isolated per-fader VU entities at 20 Hz
   without redrawing the canvas. Layout breakpoints measure `self.fit` cleanly down to 620 px with zero
   horizontal overflow.
 - **Overlay Generator and inline Code tab**: Overlays adds a 3-step generator (brand palette with 5-color
@@ -566,8 +570,10 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   sample is separate from the live integration budget. The smoke fails when anything on a page or in the
   TikTok setup dialog is cut off sideways (the dev `overflow` command: a painted button, field or box only
   partly inside its clip); run it in Portuguese too (`--locale pt_BR`), whose words are the longest.
-- Show failures with `controls::notice::error` and a `StreamerzError` (`docs/ERRORS.md`): a title, what
-  happened and what to try, never a bare string.
+- Show failures as a `StreamerzError` (`docs/ERRORS.md`): a title, what happened and what to try, never a
+  bare string. What a page's action failed with is a red notification (`controls::notice::raise`); it never
+  pushes the page down with a card. Only a form or dialog keeps its error inline (`notice::error`), next to
+  what was typed.
 - Exercise the main task, cancellation and validation by hand. Add a regression test for each bug fixed,
   or a smoke step when a unit test is not suitable. Run `dev/ui-smoke.py` before closing the version.
 - Test a draft sample with a separate open page. Verify the destination, snapshot refresh and page reload independently. Check group search, mixed states, menus, column dragging in both directions and restored layout after reopening in English and Portuguese.

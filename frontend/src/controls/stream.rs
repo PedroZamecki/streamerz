@@ -51,6 +51,11 @@ pub(super) struct Studio {
     frame_skips: u8,
     /// The layer under the pointer, outlined on the live picture.
     hover: String,
+    /// Arrow-key moves not sent yet, and whether one is on its way: one at a time, the rest added up.
+    nudge: (i32, i32),
+    nudging: bool,
+    /// Redraws the page when the window gains or loses focus: nothing from OBS moves while it's away.
+    activation: Option<Subscription>,
 }
 
 /// One canvas's live picture: its own entity, so a new picture redraws only itself.
@@ -281,6 +286,8 @@ impl Sections {
             self.studio.drag = None;
             self.studio.selected.clear();
             self.studio.frame_failed.clear();
+            self.studio.nudge = (0, 0);
+            self.studio.nudging = false;
             self.drop_pictures(window, cx);
         }
         // A studio action that failed: a short red notice, not a card on the page.
@@ -343,6 +350,8 @@ impl Sections {
         value["requestId"] = format!("{}-{}-{}", std::process::id(), self.route, self.studio.serial).into();
         let route = if id == "studio.ask_ai" {
             "studio-frame:ask"
+        } else if id == "layer.transform" && value["op"] == "move" {
+            "studio-frame:nudge"
         } else if value["intermediate"] == true {
             if self.studio.moving {
                 return;
@@ -930,6 +939,20 @@ impl Sections {
             .child(mixer)
     }
 
+    /// Sends the arrow-key moves added up since the last one, unless one is still on its way: held
+    /// keys repeat faster than OBS answers, and a second move while one runs would be refused.
+    fn send_nudge(&mut self) {
+        if self.studio.nudging || self.studio.nudge == (0, 0) {
+            return;
+        }
+        let (dx, dy) = std::mem::take(&mut self.studio.nudge);
+        let c = find(&self.model["studio"]["canvases"], &self.studio.canvas);
+        let value =
+            json!({"op":"move","dx":dx,"dy":dy,"canvasId":c["id"],"sceneId":c["inspectedId"],"intermediate":false});
+        self.studio.nudging = true;
+        self.studio_send("layer.transform", &self.studio.selected.clone(), value);
+    }
+
     fn request_meters(&mut self, on: bool) {
         if !on && self.studio.meter_ticket.is_none() {
             return;
@@ -989,6 +1012,10 @@ impl Sections {
             return;
         }
         self.studio.frame_skips = 0;
+        // Off the stage now (another page, or the window in the background): not kept.
+        if edge.is_none() {
+            return;
+        }
         let data = text(&v["image"]);
         let Some((_, data)) = data.split_once("base64,") else {
             return;
@@ -1052,6 +1079,14 @@ impl Sections {
             }
         } else if ticket == "motion" {
             self.studio.moving = false;
+        } else if ticket == "nudge" {
+            self.studio.nudging = false;
+            if let Some(err) = crate::error::StreamerzError::from_response(&v) {
+                self.studio.nudge = (0, 0);
+                crate::controls::notice::raise(&err, window, cx);
+            } else {
+                self.send_nudge();
+            }
         } else if ticket == self.studio.preview_ticket {
             self.studio.previews = v["previews"].clone();
             cx.notify();
@@ -2576,7 +2611,9 @@ impl Sections {
             let mut more = vec![];
             for cmd in commands {
                 match text(&cmd["id"]) {
-                    "local.properties" | "layer.refresh" => bar = bar.child(button(cmd, short, cx)),
+                    "local.properties" | "layer.refresh" | "layer.test_overlay" => {
+                        bar = bar.child(button(cmd, short, cx))
+                    }
                     "layer.media" | "cutout.begin" => bar = bar.child(button(cmd, true, cx)),
                     "filter.enabled" => {}
                     _ => more.push(cmd),
@@ -2651,10 +2688,28 @@ impl Sections {
         let width = self.fit.max(200.);
         let manager = self.studio.tab == "manager";
         let ew = &model["everywhere"];
-        let show_meters =
-            !manager && !st["cutout"].is_object() && !ew["reviewId"].is_string() && !list(&st["mixer"]).is_empty();
+        // With the window in the background nothing from OBS is asked or drawn: no meters, no pictures.
+        if self.studio.activation.is_none() {
+            self.studio.activation = Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        }
+        let away = !window.is_window_active();
+        let show_meters = !away
+            && !manager
+            && !st["cutout"].is_object()
+            && !ew["reviewId"].is_string()
+            && !list(&st["mixer"]).is_empty();
         if show_meters != self.studio.meter_ticket.is_some() {
             self.request_meters(show_meters);
+            if !show_meters {
+                for fader in self.studio.faders.values() {
+                    fader.meter.update(cx, |v, cx| {
+                        if v.0 != [0; 4] {
+                            v.0 = [0; 4];
+                            cx.notify();
+                        }
+                    });
+                }
+            }
         }
         let mut page = stack_col()
             .id("studio")
@@ -2662,7 +2717,7 @@ impl Sections {
             .text_size(px(FONT_BODY))
             .line_height(px(LINE_BODY));
         let staged = !manager && !st["cutout"].is_object() && !ew["reviewId"].is_string();
-        if !staged && !self.studio.pictures.is_empty() {
+        if (!staged || away) && !self.studio.pictures.is_empty() {
             self.drop_pictures(window, cx);
         }
         if st["cutout"].is_object() {
@@ -2741,8 +2796,9 @@ impl Sections {
                 };
                 let c = find(&p.model["studio"]["canvases"], &p.studio.canvas);
                 if layer(list(&scene_of(c)["items"]), &p.studio.selected).is_some_and(|i| i["locked"] != true) {
-                    let value = json!({"op":"move","dx":dx,"dy":dy,"canvasId":c["id"],"sceneId":c["inspectedId"]});
-                    p.studio_send("layer.transform", &p.studio.selected.clone(), value);
+                    p.studio.nudge.0 += dx;
+                    p.studio.nudge.1 += dy;
+                    p.send_nudge();
                 }
                 cx.stop_propagation();
             }));
@@ -2761,7 +2817,24 @@ impl Sections {
             mat = mat.child(self.surface(c, w, height, cx));
             let (sw, sh, _) = fitted(&c["size"], w * zoom, height * zoom);
             let edge = ((sw.max(sh) * density / 64.).ceil() * 64.).clamp(320., 1280.) as u64;
-            on_stage.push((text(&c["id"]).to_owned(), edge));
+            if !away {
+                on_stage.push((text(&c["id"]).to_owned(), edge));
+            }
+        }
+        if away {
+            mat = mat.child(
+                div()
+                    .absolute()
+                    .left(px(SPACE_MD))
+                    .bottom(px(SPACE_MD))
+                    .px(px(SPACE_SM))
+                    .rounded(px(4.))
+                    .bg(cx.theme().background.opacity(0.85))
+                    .text_size(px(FONT_CAPTION))
+                    .line_height(px(LINE_CAPTION))
+                    .text_color(theme::quiet(cx))
+                    .child(tr("studio.paused")),
+            );
         }
         self.studio
             .pictures

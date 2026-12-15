@@ -1191,10 +1191,8 @@ pub(crate) fn handle_obs_message(
                         .and_then(Value::as_str)
                         .unwrap_or("OBS request returned error");
                     let what = d.get("requestType").and_then(Value::as_str).unwrap_or("request");
-                    // An absent optional vendor is a capability result, returned to the caller.
-                    if !crate::core::obs_layout::is_screenshot(what)
-                        && (what != "CallVendorRequest" || comment != "No vendor was found by that name.")
-                    {
+                    let code = status.and_then(|s| s.get("code")).and_then(Value::as_u64).unwrap_or(0);
+                    if !is_capability_answer(what, code, comment) {
                         crate::error(format!("OBS {what}: {comment}"));
                     }
                     let _ = resp_tx.send(Err(comment.to_string()));
@@ -1212,9 +1210,50 @@ pub(crate) fn handle_obs_message(
     }
 }
 
+/// A failed request that only says what OBS can't do here, returned to the caller and never logged: a
+/// screenshot, an absent optional vendor, or a read of something this OBS doesn't have (604, invalid
+/// resource state: no virtual camera without v4l2loopback, a camera with no sound for GetInputVolume).
+fn is_capability_answer(what: &str, code: u64, comment: &str) -> bool {
+    const INVALID_RESOURCE_STATE: u64 = 604;
+    crate::core::obs_layout::is_screenshot(what)
+        || (what == "CallVendorRequest" && comment == "No vendor was found by that name.")
+        || (what.starts_with("Get") && code == INVALID_RESOURCE_STATE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_obs_cannot_do_here_is_not_logged_as_an_error() {
+        // OBS 33 without v4l2loopback, and a camera with no sound.
+        assert!(is_capability_answer(
+            "GetVirtualCamStatus",
+            604,
+            "VirtualCam is not available."
+        ));
+        assert!(is_capability_answer(
+            "GetInputVolume",
+            604,
+            "The specified input does not support audio."
+        ));
+        assert!(is_capability_answer(
+            "CallVendorRequest",
+            400,
+            "No vendor was found by that name."
+        ));
+        // A change that fails, or a read of something gone, is still an error.
+        assert!(!is_capability_answer(
+            "StartVirtualCam",
+            604,
+            "VirtualCam is not available."
+        ));
+        assert!(!is_capability_answer(
+            "GetInputVolume",
+            600,
+            "No source was found by the name of `x`."
+        ));
+    }
 
     #[test]
     fn obs_conn_info_defaults() {

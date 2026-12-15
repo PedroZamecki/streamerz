@@ -65,6 +65,9 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// `obs_source_info.output_flags` bit for a source that makes sound (libobs `OBS_SOURCE_AUDIO`).
+const OBS_SOURCE_AUDIO: u64 = 1 << 1;
+
 async fn ask(port: &dyn ObsPort, conn: &str, kind: &str, data: Value) -> Result<Value, String> {
     debug_assert!(!super::obs_layout::is_screenshot(kind));
     tokio::time::timeout(Duration::from_secs(5), port.send_request(Some(conn), kind, data))
@@ -1138,7 +1141,17 @@ async fn read_snap(port: &dyn ObsPort, conn: &str, inspected: Option<String>, ht
             .ok()
             .and_then(|v| v["studioModeEnabled"].as_bool());
     }
+    // OBS says which inputs carry sound (`inputKindCaps`, OBS_SOURCE_AUDIO): a camera without it is
+    // never asked for its volume.
+    let mut silent = std::collections::HashSet::new();
     if let Ok(v) = ask(port, conn, "GetInputList", json!({})).await {
+        for i in v["inputs"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(caps)) = (i["inputName"].as_str(), i["inputKindCaps"].as_u64()) {
+                if caps & OBS_SOURCE_AUDIO == 0 {
+                    silent.insert(name.to_owned());
+                }
+            }
+        }
         s.inputs = v["inputs"]
             .as_array()
             .into_iter()
@@ -1163,7 +1176,7 @@ async fn read_snap(port: &dyn ObsPort, conn: &str, inspected: Option<String>, ht
     for (name, kind) in s.inputs.clone().into_iter().take(MIXER_MAX) {
         let category = super::obs_layout::category(&kind, "", false);
         // Inputs that never carry sound are not asked.
-        if matches!(category, "image" | "text" | "color" | "scene" | "group") {
+        if matches!(category, "image" | "text" | "color" | "scene" | "group") || silent.contains(&name) {
             continue;
         }
         let Ok(volume) = ask(port, conn, "GetInputVolume", json!({"inputName": name})).await else {
@@ -1491,6 +1504,9 @@ fn layer_json(item: &Value, parent: &str, revision: u64, owned: &[(String, i64)]
     }
     if matches!(category, "browser" | "overlay") {
         actions.push(action("layer.refresh", copy("studio.refresh_page"), "refresh-cw", None));
+    }
+    if category == "overlay" {
+        actions.push(action("layer.test_overlay", copy("studio.test_overlay"), "play", None));
     }
     if category == "media" {
         for (op, label, icon) in [
@@ -2624,6 +2640,18 @@ async fn run_inner(
     }
     let conn = scope(engine, value)?;
     match action {
+        // A test of the Streamerz overlay this layer shows: OBS reloads it first when it isn't open.
+        "layer.test_overlay" => {
+            let group = SNAP.with_borrow(|all| {
+                let snap = all.get(&conn)?;
+                let target = target_canvas(snap, value["canvasId"].as_str().unwrap_or("main")).ok()?;
+                let scene = target.inspected.clone()?;
+                let (_, item) = find_layer(&target.layout["items"], &scene, item_id)?;
+                item["overlay"]["name"].as_str().map(str::to_owned)
+            });
+            let group = group.ok_or_else(|| tr("studio.changed").to_owned())?;
+            return super::overlays::test_opening(engine, &group).await;
+        }
         "studio.refresh" => {
             SNAP.with_borrow_mut(|s| {
                 if let Some(s) = s.get_mut(&conn) {
@@ -2669,12 +2697,14 @@ async fn run_inner(
         {
             return Err(tr("studio.changed").into());
         }
-        // Absolute gestures may run ahead of the window receiving their own
-        // volume/transform echoes. Never rebase across a structural change.
+        // Absolute gestures may run ahead of the window receiving their own volume/transform echoes,
+        // and so may arrow-key moves (added to where the layer is now). Never rebase across a
+        // structural change.
         let mut rebased;
         let value = if origin == "window"
             && value["intermediate"].is_boolean()
-            && (action == "mixer.volume" || action == "layer.transform" && value["op"] == "patch")
+            && (action == "mixer.volume"
+                || action == "layer.transform" && matches!(value["op"].as_str(), Some("patch" | "move")))
             && value["revision"]
                 .as_u64()
                 .is_some_and(|r| (snap.edit_floor..snap.revision).contains(&r))
@@ -4148,6 +4178,48 @@ mod tests {
     }
 
     #[test]
+    fn an_arrow_move_after_its_own_echo_lands_on_the_new_position() {
+        crate::engine::tests::run(async {
+            visible(true);
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer("SetSceneItemTransform", json!({}));
+            engine.set_obs(obs.clone());
+            let mut s = snap();
+            s.generation = generation("default");
+            s.canvas_id = "main".into();
+            let mut moved = s.layout["items"][2]["transform"].clone();
+            let x = moved["positionX"].as_f64().unwrap_or_default();
+            moved["positionX"] = (x + 1.).into();
+            obs.answer("GetSceneItemTransform", json!({"sceneItemTransform": moved}));
+            SNAP.with_borrow_mut(|all| all.insert("default".into(), s));
+            // The window still has revision 3 when it sends the next held-key move.
+            let value = json!({"revision":3,"connectionId":"default","generation":generation("default"),
+                "intermediate":false,"sceneId":oid("s",&["Game"]),"op":"move","dx":1,"dy":0});
+            run_inner(&engine, "layer.transform", &lid(3), &value, "window")
+                .await
+                .unwrap();
+            run_inner(&engine, "layer.transform", &lid(3), &value, "window")
+                .await
+                .unwrap();
+            let sent = obs.requests("SetSceneItemTransform");
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[1]["sceneItemTransform"]["positionX"].as_f64(), Some(x + 2.));
+            // Not across a change of layers.
+            observe(
+                "default",
+                "SceneItemRemoved",
+                &json!({"sceneName":"Game","sceneItemId":9}),
+            );
+            assert!(run_inner(&engine, "layer.transform", &lid(3), &value, "window")
+                .await
+                .is_err());
+            visible(false);
+        });
+    }
+
+    #[test]
     fn transform_shortcuts_respect_lock_and_crop_must_leave_pixels() {
         let s = snap();
         for op in ["reset", "stretch", "flipX", "flipY"] {
@@ -4210,6 +4282,15 @@ mod tests {
                     Ok(json!({"vendorName": "aitum-vertical-canvas",
                     "requestType": "current_scene", "responseData": {"scene": "Vertical Scene", "success": true}}))
                 }
+                // Real OBS 33 caps: the camera has no sound, the desktop and the browser do.
+                "GetInputList" => Ok(json!({"inputs": [
+                    {"inputKind": "pulse_output_capture", "inputKindCaps": 642, "inputName": "Desktop Audio"},
+                    {"inputKind": "v4l2_input", "inputKindCaps": 133, "inputName": "Cam"},
+                    {"inputKind": "browser_source", "inputKindCaps": 32939, "inputName": "Ad break"}]})),
+                "GetInputVolume" if data["inputName"] == "Cam" => {
+                    Err("The specified input does not support audio.".to_owned())
+                }
+                "GetInputVolume" => Ok(json!({"inputVolumeDb": 0.0, "inputVolumeMul": 1.0})),
                 "CallVendorRequest" if data["requestType"] == "status" => Ok(json!({"responseData":
                     {"backtrack": false, "recording": false, "streaming": false, "success": true, "virtual_camera": false}})),
                 _ => Err(format!("No source was found within the canvas for {kind}")),
@@ -4250,6 +4331,24 @@ mod tests {
                     assert!(data["canvasUuid"].is_null(), "{kind} {data}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn inputs_without_sound_are_never_asked_for_their_volume() {
+        crate::engine::tests::run(async {
+            let obs = Obs33::default();
+            let s = read_snap(&obs, "c1", None, 8080).await.unwrap();
+            let asked: Vec<_> = obs
+                .calls
+                .borrow()
+                .iter()
+                .filter(|(kind, _)| kind == "GetInputVolume")
+                .map(|(_, data)| data["inputName"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            assert_eq!(asked, ["Desktop Audio", "Ad break"]);
+            let mixer: Vec<_> = s.mixer.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(mixer, ["Desktop Audio", "Ad break"]);
         });
     }
 

@@ -2543,6 +2543,14 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             }
         }
         "StreamerzCoreAction"
+            if req["domain"] == "overlays" && matches!(req["action"].as_str(), Some("test" | "send_open")) =>
+        {
+            match crate::core::overlays::test_req(e, req).await {
+                Ok(fields) => ok(&id, fields),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzCoreAction"
             if req["domain"].as_str() == Some(crate::core::stream::DOMAIN)
                 && crate::core::stream::is_async_action(req["action"].as_str().unwrap_or_default()) =>
         {

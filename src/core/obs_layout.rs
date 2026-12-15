@@ -225,6 +225,13 @@ pub(super) fn geometry(t: &Value) -> Value {
 /// A browser source's address, cut to what is safe to show: a Streamerz overlay on this computer's
 /// overlay server (its name, file and path), or only the host of anything else (widget addresses of
 /// other services carry their token in the path).
+/// The Streamerz overlay a browser source's address shows, if it is one.
+pub(crate) fn overlay_of(url: &str, http_port: u16) -> Option<String> {
+    browser_target(url, false, http_port)["overlay"]["name"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn browser_target(url: &str, local_file: bool, http_port: u16) -> Value {
     if local_file {
         return json!({"host": "local file"});

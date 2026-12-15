@@ -53,6 +53,73 @@ fn row(engine: &Rc<Engine>, id: &str) -> Result<(String, String), String> {
     Ok((group, file))
 }
 
+/// Sends a test to the overlay's open pages. With none open, it opens them first: the overlay
+/// server is turned on if it was off (the pages had nothing to load), the OBS browser sources that
+/// show the overlay reload, and the test goes as soon as one page is back.
+pub async fn test_opening(engine: &Rc<Engine>, group: &str) -> Result<Value, String> {
+    if overlays::open_pages(group) == 0 {
+        if let Some(failure) = super::status::failure("http") {
+            return Err(failure["text"].as_str().unwrap_or_default().to_owned());
+        }
+        if !engine.config().http.auto_start {
+            engine.change(|config| config.http.auto_start = true);
+        }
+        let reloaded = reload_in_obs(engine, group).await;
+        if reloaded == 0 || !overlays::wait_open(group, std::time::Duration::from_secs(6)).await {
+            return Err(tr("overlays.test.closed").into());
+        }
+    }
+    engine.emit("Test", group, || sample(engine, group));
+    Ok(json!({"accepted": true, "message": tr("overlays.test.sent")}))
+}
+
+/// Reloads the browser sources of the chosen OBS that show the overlay; says how many.
+async fn reload_in_obs(engine: &Rc<Engine>, group: &str) -> usize {
+    let Some(conn) = super::obs_studio::selected_connection(engine) else {
+        return 0;
+    };
+    let Some(port) = engine.obs().filter(|p| p.is_connected(Some(&conn))) else {
+        return 0;
+    };
+    let http_port = engine.config().http.port;
+    let list = port
+        .send_request(Some(&conn), "GetInputList", json!({"inputKind": "browser_source"}))
+        .await
+        .unwrap_or_default();
+    let mut reloaded = 0;
+    for name in list["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["inputName"].as_str())
+    {
+        let Ok(settings) = port
+            .send_request(Some(&conn), "GetInputSettings", json!({"inputName": name}))
+            .await
+        else {
+            continue;
+        };
+        let url = settings["inputSettings"]["url"].as_str().unwrap_or_default();
+        if super::obs_layout::overlay_of(url, http_port).as_deref() == Some(group) {
+            let press = json!({"inputName": name, "propertyName": "refreshnocache"});
+            if port
+                .send_request(Some(&conn), "PressInputPropertiesButton", press)
+                .await
+                .is_ok()
+            {
+                reloaded += 1;
+            }
+        }
+    }
+    reloaded
+}
+
+/// Test on open pages, from the Overlays page: opened in OBS first when none is.
+pub async fn test_req(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let (group, _) = row(engine, req["itemId"].as_str().unwrap_or_default())?;
+    test_opening(engine, &group).await
+}
+
 fn gone() -> String {
     tr("overlays.gone").into()
 }
@@ -3032,6 +3099,30 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
 mod tests {
     use super::*;
     use crate::engine::tests::{engine, run};
+
+    #[test]
+    fn testing_a_closed_overlay_reloads_only_its_obs_sources() {
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            let port = e.config().http.port;
+            obs.answer("GetInputList", json!({"inputs": [{"inputName": "Alerts"}]}));
+            obs.answer(
+                "GetInputSettings",
+                json!({"inputSettings": {"url": format!("http://127.0.0.1:{port}/overlays/Alert%20Box/index.html")}}),
+            );
+            obs.answer("PressInputPropertiesButton", json!({}));
+            e.set_obs(obs.clone());
+            assert_eq!(reload_in_obs(&e, "Other").await, 0);
+            assert!(obs.requests("PressInputPropertiesButton").is_empty());
+            assert_eq!(reload_in_obs(&e, "Alert Box").await, 1);
+            let pressed = obs.requests("PressInputPropertiesButton");
+            assert_eq!(pressed[0]["inputName"], "Alerts");
+            assert_eq!(pressed[0]["propertyName"], "refreshnocache");
+            assert_eq!(obs.requests("GetInputList")[0]["inputKind"], "browser_source");
+        });
+    }
 
     #[test]
     fn every_permission_is_told_in_its_own_words() {
