@@ -14,8 +14,9 @@ serde_json = "1"
 streamerz-common = { path = "../crates/streamerz-common" }
 # Already used by GPUI: the renderer's warnings (a lost GPU device, a switch to software rendering) go to the log.
 log = "0.4"
-# Already compiled by GPUI; used without decoders to flip or recolour on-screen modified emotes.
-image = { version = "0.25", default-features = false }
+# Already compiled by GPUI, with these decoders: flips and recolours modified emotes, and decodes the
+# Stream page's picture files at the size they are drawn.
+image = { version = "0.25", default-features = false, features = ["gif", "webp", "png", "jpeg", "bmp", "tga", "tiff"] }
 
 # Already used by GPUI; direct access is needed only for app-window development captures.
 raw-window-handle = { version = "0.6", optional = true }

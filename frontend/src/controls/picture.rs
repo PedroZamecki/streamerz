@@ -751,10 +751,178 @@ impl Element for Picture {
     }
 }
 
+/// A decoded picture filling its parent, played on the shared clock when it moves (the Stream page's
+/// layers: files, and OBS's own pictures).
+pub fn played(image: Arc<RenderImage>) -> Played {
+    Played(image)
+}
+
+pub struct Played(Arc<RenderImage>);
+
+impl IntoElement for Played {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Played {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Default::default()
+        };
+        style.inset.top = px(0.).into();
+        style.inset.left = px(0.).into();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _: &mut (),
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let data = self.0.clone();
+        if data.frame_count() == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let epoch = EPOCH.get().unwrap_or_else(|| {
+            EPOCH.set(Some(now));
+            now
+        });
+        let (frame, next) = if cx.reduce_motion() {
+            (0, Duration::MAX)
+        } else {
+            frame_at(&data, now - epoch)
+        };
+        if next != Duration::MAX {
+            let view = window.current_view();
+            MOVING.with_borrow_mut(|views| {
+                if !views.contains(&view) {
+                    views.push(view);
+                }
+            });
+            wake_at(now + next, window, cx);
+        }
+        let _ = window.paint_image(bounds, bounds, Corners::default(), data, frame, false);
+    }
+}
+
+/// A picture file decoded for the Stream page: no side longer than `edge`, and every frame together
+/// within `budget` bytes (a long animation keeps every other frame, as often as needed, each kept
+/// frame lasting as long as the ones it stands for). None when it can't be read.
+pub fn decode_stage(bytes: &[u8], edge: u32, budget: usize) -> Option<RenderImage> {
+    use image::{codecs::gif::GifDecoder, codecs::webp::WebPDecoder, AnimationDecoder, ImageFormat};
+    use std::io::Cursor;
+    let format = image::guess_format(bytes).ok()?;
+    let fit = |w: u32, h: u32| {
+        let k = (f64::from(edge) / f64::from(w.max(h).max(1))).min(1.0);
+        (
+            ((f64::from(w) * k).round() as u32).max(1),
+            ((f64::from(h) * k).round() as u32).max(1),
+        )
+    };
+    let shrink = |img: image::RgbaImage| {
+        let (w, h) = fit(img.width(), img.height());
+        let mut img = if (w, h) == img.dimensions() {
+            img
+        } else {
+            image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+        };
+        // GPUI draws BGRA.
+        for pixel in img.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        img
+    };
+    let frames: Option<image::Frames> = match format {
+        ImageFormat::Gif => GifDecoder::new(Cursor::new(bytes)).ok().map(|d| d.into_frames()),
+        ImageFormat::WebP => WebPDecoder::new(Cursor::new(bytes))
+            .ok()
+            .filter(|d| d.has_animation())
+            .map(|d| d.into_frames()),
+        _ => None,
+    };
+    let Some(frames) = frames else {
+        let img = image::load_from_memory_with_format(bytes, format).ok()?.into_rgba8();
+        return Some(RenderImage::new(vec![image::Frame::new(shrink(img))]));
+    };
+    let mut kept: Vec<(image::RgbaImage, u32)> = vec![];
+    let (mut step, mut seen) = (1_usize, 0_usize);
+    for frame in frames.take(4000) {
+        let Ok(frame) = frame else { break };
+        let (n, d) = frame.delay().numer_denom_ms();
+        let ms = n / d.max(1);
+        if seen % step == 0 || kept.is_empty() {
+            kept.push((shrink(frame.into_buffer()), ms));
+        } else if let Some(last) = kept.last_mut() {
+            last.1 += ms;
+        }
+        seen += 1;
+        let bytes: usize = kept.iter().map(|(f, _)| f.len()).sum();
+        if bytes > budget && kept.len() > 1 {
+            let mut halved = Vec::with_capacity(kept.len() / 2 + 1);
+            let mut pairs = std::mem::take(&mut kept).into_iter();
+            while let Some((first, a)) = pairs.next() {
+                let b = pairs.next().map_or(0, |(_, b)| b);
+                halved.push((first, a + b));
+            }
+            kept = halved;
+            step *= 2;
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    Some(RenderImage::new(
+        kept.into_iter()
+            .map(|(buffer, ms)| image::Frame::from_parts(buffer, 0, 0, image::Delay::from_numer_denom_ms(ms, 1)))
+            .collect::<Vec<_>>(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        decoded_bytes, frame_at, off_screen, stale, transform_image, ModEntry, Mods, PictureCache, MOD_BUDGET,
+        decode_stage, decoded_bytes, frame_at, off_screen, stale, transform_image, ModEntry, Mods, PictureCache,
+        MOD_BUDGET,
     };
     use gpui_kit::RenderImage;
     use std::sync::Arc;
@@ -918,5 +1086,35 @@ mod tests {
         assert!(cache.make_room_for_modified(now, half).is_empty());
         assert!(!cache.mod_fits(half));
         assert_eq!(cache.modified.len(), 2);
+    }
+
+    fn animated(frames: usize, side: u32) -> Vec<u8> {
+        let mut out = vec![];
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            for i in 0..frames {
+                let buffer = image::RgbaImage::from_pixel(side, side, image::Rgba([i as u8, 0, 0, 255]));
+                let frame = image::Frame::from_parts(buffer, 0, 0, image::Delay::from_numer_denom_ms(100, 1));
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_stage_picture_is_decoded_at_the_size_it_is_drawn_within_its_budget() {
+        // 400 px frames drawn at 100 px: four frames of 100 x 100.
+        let small = decode_stage(&animated(4, 400), 100, 1 << 20).unwrap();
+        assert_eq!(small.frame_count(), 4);
+        assert_eq!((small.size(0).width.0, small.size(0).height.0), (100, 100));
+        // 40 frames of 40 KB in a 400 KB budget: every other frame, then every fourth, each lasting
+        // as long as the frames it stands for (the animation keeps its length).
+        let long = decode_stage(&animated(40, 100), 100, 400_000).unwrap();
+        assert!(long.frame_count() <= 10, "{}", long.frame_count());
+        let total: u128 = (0..long.frame_count())
+            .map(|f| Duration::from(long.delay(f)).as_millis())
+            .sum();
+        assert_eq!(total, 4000);
+        assert!(decode_stage(b"not a picture", 100, 1 << 20).is_none());
     }
 }

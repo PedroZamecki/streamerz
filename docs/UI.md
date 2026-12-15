@@ -537,11 +537,19 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   `Assistant` tab embeds the full workspace and hides the floating button so it never overlaps the composer.
 - **OBS Stream Studio**: lives on the Stream page with a single compact 40 px top bar switching between
   `OBS Studio` and `Live Manager`. Each canvas on screen (main, and the Aitum Vertical canvas in `9:16` or
-  `Dual`) shows OBS's own live picture of its scene, asked one at a time per canvas (at most 10 a second, at
-  the drawn size up to 1280 px) only while the stage is on screen; each picture is its own entity, so a new
-  one redraws nothing else. The layers sit on it as outlines: the hovered one thin, the selected one with its
-  8 handles (drag, resize, Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until the first
-  picture comes (or when OBS can't give one) the layers are drawn from the layout. Under the stage one
+  `Dual`) is shown one of two ways, picked in the preview menu at the context bar's right (saved in
+  `window.studioView`). The drawn view (the default) draws each layer itself where OBS puts it (crop and
+  bounds included): picture files on this computer (PNG, JPEG, GIF and WebP, animated ones played on the
+  shared picture clock) decoded at the size they are drawn within 16 MB each, texts with their font, size,
+  colours and alignment, colour sources as fills. Only the layers it can't draw (cameras, captures, videos,
+  websites, overlays, nested scenes) ask OBS for a picture of themselves, at 2 a second by default; the
+  rate is set for all of them in the menu, or per layer from its More and right-click menus (Off leaves
+  its card). The raw feed shows OBS's picture of the whole scene instead, at 1 to 30 a second and low,
+  normal or high quality (640, 1280 or 1920 px). Each picture is its own entity, so a new one redraws
+  nothing else, and one is asked per canvas or layer at a time, only while the stage is on screen. The
+  layers sit on it as outlines: the hovered one thin, the selected one with its 8 handles (drag, resize,
+  Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until a picture comes (or when OBS can't
+  give one, or a layer is rotated) a layer is drawn from the layout. Under the stage one
   context bar, as OBS has it: the selected layer's name, Transform, Refresh (browser sources), Play, Pause
   and Restart (media), Cutout, Filters, Edit overlay (Streamerz overlays) and More; zoom, fit, snapping and
   refresh at its right, and Test on a Streamerz overlay layer (OBS reloads it first when no page of it is

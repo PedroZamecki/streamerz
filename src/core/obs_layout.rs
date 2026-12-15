@@ -260,7 +260,7 @@ fn browser_target(url: &str, local_file: bool, http_port: u16) -> Value {
 }
 
 /// An OBS colour (`0xAABBGGRR`) as CSS.
-fn css_colour(abgr: u64) -> String {
+pub(super) fn css_colour(abgr: u64) -> String {
     let byte = |shift: u32| (abgr >> shift) & 0xff;
     format!("#{:02x}{:02x}{:02x}{:02x}", byte(0), byte(8), byte(16), byte(24))
 }

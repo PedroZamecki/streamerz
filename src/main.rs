@@ -472,6 +472,45 @@ pub struct WindowState {
     /// The command palette's latest picks, newest first (ids of its entries).
     #[serde(default, rename = "recentCommands", skip_serializing_if = "Vec::is_empty")]
     pub recent_commands: Vec<String>,
+    /// How the Stream page shows OBS's canvases.
+    #[serde(default, rename = "studioView", skip_serializing_if = "StudioView::is_default")]
+    pub studio_view: StudioView,
+}
+
+/// The Stream page's preview: drawn by Streamerz from the layout and the sources' own files (the
+/// default), or OBS's raw picture of the whole canvas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StudioView {
+    /// OBS's picture of the whole canvas instead of the drawn view.
+    pub raw: bool,
+    /// Raw feed: pictures a second.
+    pub fps: u8,
+    /// Raw feed: 0 low, 1 normal, 2 high (size and JPEG quality).
+    pub quality: u8,
+    /// Drawn view: pictures a second of a layer Streamerz can't draw itself (0: none).
+    pub layer_fps: u8,
+    /// The same, for one source by its name.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub layers: std::collections::BTreeMap<String, u8>,
+}
+
+impl Default for StudioView {
+    fn default() -> Self {
+        Self {
+            raw: false,
+            fps: 10,
+            quality: 1,
+            layer_fps: 2,
+            layers: Default::default(),
+        }
+    }
+}
+
+impl StudioView {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A table's layout as the user left it.
@@ -534,6 +573,7 @@ impl Default for WindowState {
             chat: ChatLimits::default(),
             table_layouts: Default::default(),
             recent_commands: Vec::new(),
+            studio_view: StudioView::default(),
         }
     }
 }

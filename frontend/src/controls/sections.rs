@@ -2039,6 +2039,7 @@ mod tests {
             let model = json!({"domain": "stream", "sections": [], "studio": {
                 "connectionId": "c1", "generation": 4, "revision": 1, "state": "ready",
                 "canvases": [canvas("main", 1920, 1080, true), canvas("cv", 1080, 1920, false)],
+                "preview": {"mode": "raw", "quality": 1},
                 "secondaryCanvasId": "cv", "connections": [], "mixer": [], "transport": {}}});
             let host_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SectionsHost>>>> = Default::default();
             let s = host_slot.clone();
@@ -2101,6 +2102,80 @@ mod tests {
             assert_eq!(asked[0]["sceneId"], "s-main");
             assert_eq!(asked[0]["generation"], 4);
             assert!(asked[0]["maxEdge"].as_u64().is_some_and(|e| (320..=1280).contains(&e)));
+        }
+
+        #[gpui_kit::test]
+        fn the_drawn_view_asks_obs_only_for_the_layers_it_cannot_draw(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let item = |id: u64, name: &str, category: &str| {
+                json!({"id": format!("l{id}"), "sourceId": format!("i-{name}"), "name": name, "category": category,
+                    "visible": true, "sourceSize": {"width": 640, "height": 360}, "settingsRev": 0,
+                    "geometry": {"frame": {"x": 100 * id, "y": 0, "width": 640, "height": 360, "rotation": 0},
+                        "content": {"x": 0, "y": 0, "width": 640, "height": 360},
+                        "crop": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+                        "corners": [[100 * id, 0], [100 * id + 640, 0], [100 * id + 640, 360], [100 * id, 360]]}})
+            };
+            let model = json!({"domain": "stream", "sections": [], "studio": {
+                "connectionId": "c1", "generation": 4, "revision": 1, "state": "ready",
+                "canvases": [{"id": "main", "name": "main", "size": {"width": 1920, "height": 1080},
+                    "inspectedId": "s-main", "canSample": true, "scenes": [{"id": "s-main", "name": "Scene",
+                    "items": [item(1, "Cam", "camera"), item(2, "Logo", "image"), item(3, "Fill", "color")]}]}],
+                "preview": {"mode": "drawn", "layerFps": 2}, "connections": [], "mixer": [], "transport": {}}});
+            let host_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SectionsHost>>>> = Default::default();
+            let s = host_slot.clone();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(1280.), px(820.)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        let host = cx.new(|_| SectionsHost(None));
+                        *s.borrow_mut() = Some(host.clone());
+                        host
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            let host = host_slot.borrow().clone().expect("host created");
+            crate::SENT.with_borrow_mut(Vec::clear);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.activate_window();
+                let sections = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                host.update(cx, |host, cx| {
+                    host.0 = Some(sections);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            let sent = crate::SENT.with_borrow(Clone::clone);
+            let pictures: Vec<_> = sent
+                .iter()
+                .filter(|r| r["request"] == "StreamerzStudioFrame" && r["canvasId"].is_string())
+                .collect();
+            // The camera alone: no picture of the whole canvas, the colour is drawn, the image waits for its file.
+            assert_eq!(pictures.len(), 1, "{pictures:?}");
+            assert_eq!(pictures[0]["source"], "Cam");
+            assert!(pictures[0]["maxEdge"].as_u64().is_some_and(|e| (64..=960).contains(&e)));
+            // The picture file's settings are read once, for the drawn view to draw it itself.
+            let reads: Vec<_> = sent.iter().filter(|r| r["textPreview"] == true).collect();
+            assert_eq!(reads.len(), 1, "{reads:?}");
+            assert_eq!(reads[0]["names"], json!(["Logo"]));
         }
 
         #[gpui_kit::test]

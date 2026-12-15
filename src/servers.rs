@@ -3591,6 +3591,82 @@ mod tests {
         });
     }
 
+    /// The drawn view asks for one layer's picture at its own pace, and none for a layer set to off;
+    /// the raw feed's size follows the quality picked.
+    #[test]
+    fn a_layer_picture_follows_its_own_rate_and_the_feed_its_quality() {
+        crate::engine::tests::run(async {
+            let config: crate::Config = serde_json::from_value(
+                json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),
+            )
+            .unwrap();
+            let engine = crate::engine::Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer(
+                "GetSourceScreenshot",
+                json!({"imageData": "data:image/jpeg;base64,AA=="}),
+            );
+            engine.set_obs(obs.clone());
+            crate::core::obs_studio::visible(true);
+            crate::core::obs_studio::test_snapshot(
+                "c1",
+                json!({"items": [{"id": 1, "name": "Cam", "category": "camera", "visible": true,
+                    "sourceWidth": 1280, "sourceHeight": 720}]}),
+            );
+            let mut cam = crate::core::obs_studio::test_frame_request("c1");
+            cam["source"] = "Cam".into();
+            let reply = dispatch(&engine, &cam, false, true, true).await;
+            assert_eq!(reply["source"], "Cam");
+            let asked = obs.requests("GetSourceScreenshot");
+            assert_eq!(asked[0]["sourceName"], "Cam");
+            assert_eq!(
+                (asked[0]["imageWidth"].clone(), asked[0]["imageHeight"].clone()),
+                (json!(320), json!(180))
+            );
+            // A layer that isn't on the scene shown gets nothing from OBS.
+            let mut gone = cam.clone();
+            gone["source"] = "Elsewhere".into();
+            assert_eq!(dispatch(&engine, &gone, false, true, true).await["skipped"], true);
+            let set = |value: Value| {
+                json!({"request": "StreamerzCoreAction", "domain": "stream", "action": "studio.preview",
+                    "itemId": "", "value": value, "id": "p"})
+            };
+            assert_eq!(
+                dispatch(
+                    &engine,
+                    &set(json!({"layer": "Cam", "fps": 0, "connectionId": "c1", "requestId": "a"})),
+                    false,
+                    true,
+                    true
+                )
+                .await["preview"]["layers"]["Cam"],
+                0
+            );
+            assert_eq!(dispatch(&engine, &cam, false, true, true).await["off"], true);
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            // The raw feed at low quality is never larger than 640 px.
+            dispatch(
+                &engine,
+                &set(json!({"quality": 0, "connectionId": "c1", "requestId": "b"})),
+                false,
+                true,
+                true,
+            )
+            .await;
+            let mut feed = crate::core::obs_studio::test_frame_request("c1");
+            feed["maxEdge"] = 4000.into();
+            dispatch(&engine, &feed, false, true, true).await;
+            let asked = obs.requests("GetSourceScreenshot");
+            assert_eq!(asked[1]["sourceName"], "Game");
+            assert_eq!(asked[1]["imageWidth"], 640);
+            assert_eq!(asked[1]["imageCompressionQuality"], 50);
+            let view = &engine.config().window.studio_view;
+            assert_eq!((view.quality, view.layers.get("Cam").copied()), (0, Some(0)));
+            crate::core::obs_studio::visible(false);
+        });
+    }
+
     #[test]
     fn broadcaster_lists_reader_state_independently_of_saved_identity() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

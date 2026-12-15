@@ -363,6 +363,14 @@ class FakeObsState:
             {"url": "http://127.0.0.1:7474/overlays/Clock/index.html", "width": 460, "height": 180},
         )
         self._add_input("Backdrop", "color_source_v3", {"color": 4279901220, "width": 1920, "height": 1080})
+        # A picture file and a text, which the Stream page's drawn view draws by itself.
+        logo = Path(__file__).resolve().parent.parent / "assets" / "brand" / "streamerz.png"
+        self._add_input("Logo", "image_source", {"file": str(logo)})
+        self._add_input(
+            "Title",
+            "text_ft2_source_v2",
+            {"text": "Starting soon", "color1": 4294967295, "font": {"face": "Sans Serif", "size": 96, "flags": 1}},
+        )
 
         # Default audio filters on Mic
         self.filters["Mic"] = [
@@ -403,6 +411,8 @@ class FakeObsState:
 
         self._add_scene_item("Starting Soon", "Backdrop", _default_transform(1920, 1080, 0, 0), locked=True)
         self._add_scene_item("Starting Soon", "Overlay Clock", _default_transform(460, 180, 730, 450))
+        self._add_scene_item("Starting Soon", "Logo", _default_transform(256, 256, 832, 160))
+        self._add_scene_item("Starting Soon", "Title", _default_transform(640, 112, 640, 700))
         self._add_scene_item("BRB", "Backdrop", _default_transform(1920, 1080, 0, 0), locked=True)
         self._add_scene_item("Just Chatting", "Camera", _default_transform(1920, 1080, 0, 0))
         self._add_scene_item("Just Chatting", "Alerts", _default_transform(640, 180, 640, 40))

@@ -35,8 +35,27 @@ pub(super) struct Studio {
     faders: HashMap<String, Fader>,
     meter_ticket: Option<String>,
     moving: bool,
-    preview_ticket: String,
     previews: Value,
+    /// What the drawn view draws itself, by source id: texts and picture files on this computer.
+    sources: Rc<Value>,
+    /// The layers it reads that way, by source name, with how often their settings changed.
+    source_sig: Vec<(String, u64)>,
+    /// Counts connection changes: answers read for an older one are dropped.
+    source_epoch: u64,
+    /// Picture files decoded for the drawn view, by path, with the longest side they were decoded at.
+    files: HashMap<String, (u32, Entity<StagePicture>)>,
+    file_busy: HashSet<String>,
+    file_failed: HashSet<String>,
+    /// OBS's pictures of the layers the drawn view can't draw itself, by canvas and source name.
+    layer_pics: HashMap<String, Entity<StagePicture>>,
+    layer_pending: HashSet<String>,
+    layer_failed: HashMap<String, String>,
+    /// Layers set to no pictures: drawn as their card until the preview settings change.
+    layer_off: HashSet<String>,
+    /// The layers on the stage that want a picture, with the size each is drawn at.
+    layers_on_stage: Vec<(String, u64)>,
+    /// The window is in the background: the stage shows only the layout.
+    away: bool,
     drag: Option<Gesture>,
     focus: Option<FocusHandle>,
     /// What OBS shows on each canvas, live while the stage is on screen.
@@ -58,7 +77,36 @@ pub(super) struct Studio {
     activation: Option<Subscription>,
 }
 
-/// One canvas's live picture: its own entity, so a new picture redraws only itself.
+/// Picture files larger than this aren't read for the drawn view (shown as OBS draws them).
+const FILE_MOST: u64 = 64 << 20;
+/// Decoded bytes one picture file may take, every frame of an animation together.
+const FILE_BUDGET: usize = 16 << 20;
+
+/// OBS's JPEG in a picture answer, decoded.
+fn jpeg(v: &Value, cx: &App) -> Option<Arc<RenderImage>> {
+    let (_, data) = text(&v["image"]).split_once("base64,")?;
+    Image::from_bytes(ImageFormat::Jpeg, crate::controls::overlay::base64(data))
+        .to_image_data(cx.svg_renderer())
+        .ok()
+}
+
+/// A picture of the stage in its own entity, its memory freed with it.
+fn stage_picture(image: Arc<RenderImage>, scene: String, cx: &mut App) -> Entity<StagePicture> {
+    cx.new(|cx: &mut Context<StagePicture>| {
+        cx.on_release(|p, cx| {
+            if let Some(image) = p.image.take() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
+        StagePicture {
+            image: Some(image),
+            scene,
+        }
+    })
+}
+
+/// One canvas's (or layer's, or file's) picture: its own entity, so a new picture redraws only itself.
 struct StagePicture {
     image: Option<Arc<RenderImage>>,
     scene: String,
@@ -69,11 +117,7 @@ impl Render for StagePicture {
         let Some(image) = &self.image else {
             return div().into_any_element();
         };
-        img(ImageSource::Render(image.clone()))
-            .absolute()
-            .size_full()
-            .object_fit(ObjectFit::Fill)
-            .into_any_element()
+        crate::controls::picture::played(image.clone()).into_any_element()
     }
 }
 
@@ -121,20 +165,122 @@ impl Render for Vu {
     }
 }
 
-fn popup(mut menu: PopupMenu, commands: &[Value], owner: &WeakEntity<Sections>) -> PopupMenu {
+/// A menu of commands: `separator` entries split it, `submenu` ones (with `items`) open another,
+/// and `checked` ones show the choice in force.
+fn popup(
+    mut menu: PopupMenu,
+    commands: &[Value],
+    owner: &WeakEntity<Sections>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
     for a in commands {
+        if a["separator"] == true {
+            menu = menu.separator();
+            continue;
+        }
+        if let Some(items) = a["items"].as_array() {
+            let (items, page) = (items.clone(), owner.clone());
+            menu = menu.submenu_with_icon(
+                Some(Icon::empty().path(format!("icons/{}.svg", text(&a["icon"])))),
+                text(&a["label"]).to_owned(),
+                window,
+                cx,
+                move |m, window, cx| popup(m, &items, &page, window, cx),
+            );
+            continue;
+        }
         let page = owner.clone();
         let b = a.clone();
-        menu = menu.item(
-            PopupMenuItem::new(text(&a["label"]).to_owned())
-                .icon(Icon::empty().path(format!("icons/{}.svg", text(&a["icon"]))))
-                .disabled(a["enabled"] == false)
-                .on_click(move |_, window, cx| {
-                    let _ = page.update(cx, |p, cx| p.press(b.clone(), window, cx));
-                }),
-        );
+        let mut item = PopupMenuItem::new(text(&a["label"]).to_owned())
+            .disabled(a["enabled"] == false)
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |p, cx| p.press(b.clone(), window, cx));
+            });
+        item = if a["checked"].is_boolean() {
+            item.checked(a["checked"] == true)
+        } else {
+            item.icon(Icon::empty().path(format!("icons/{}.svg", text(&a["icon"]))))
+        };
+        menu = menu.item(item);
     }
     menu
+}
+
+fn rate_label(n: u64) -> String {
+    if n == 0 {
+        tr("studio.rate_off").to_owned()
+    } else {
+        trf("studio.rate", &[("count", &n.to_string())])
+    }
+}
+
+/// The preview's own menu: drawn view or raw feed, the raw feed's speed and quality, and how often
+/// the layers Streamerz can't draw are shown.
+fn preview_commands(p: &Value) -> Vec<Value> {
+    let choice = |label: String, value: Value, on: bool| {
+        let mut c = command("studio.preview", &label, "", "", value);
+        c["checked"] = on.into();
+        c
+    };
+    let raw = p["mode"] == "raw";
+    let feed: Vec<Value> = list(&p["feedRates"])
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|n| choice(rate_label(n), json!({"fps": n}), p["fps"] == n))
+        .collect();
+    let quality: Vec<Value> = ["studio.quality_low", "studio.quality_normal", "studio.quality_high"]
+        .iter()
+        .enumerate()
+        .map(|(q, key)| choice(tr(key).to_owned(), json!({"quality": q}), p["quality"] == q))
+        .collect();
+    let layers: Vec<Value> = list(&p["layerRates"])
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|n| choice(rate_label(n), json!({"layerFps": n}), p["layerFps"] == n))
+        .collect();
+    vec![
+        choice(tr("studio.view_drawn").to_owned(), json!({"mode": "drawn"}), !raw),
+        choice(tr("studio.view_raw").to_owned(), json!({"mode": "raw"}), raw),
+        json!({"separator": true}),
+        json!({"label": tr("studio.layer_rates"), "icon": "layers", "items": layers}),
+        json!({"label": tr("studio.feed_rate"), "icon": "gauge", "items": feed}),
+        json!({"label": tr("studio.feed_quality"), "icon": "image", "items": quality}),
+    ]
+}
+
+/// How often one layer the drawn view can't draw shows OBS's picture of it: its own rate, or back to
+/// the default. None for a layer drawn some other way, or in the raw feed.
+fn layer_rate(item: &Value, p: &Value, sources: &Value) -> Option<Value> {
+    if p["mode"] == "raw" || drawn_kind(item, sources).0 != "live" {
+        return None;
+    }
+    let name = text(&item["name"]);
+    let own = p["layers"][name].as_u64();
+    let base = p["layerFps"].as_u64().unwrap_or(2);
+    let mut items = vec![{
+        let mut c = command(
+            "studio.preview",
+            &trf("studio.rate_default", &[("rate", &rate_label(base))]),
+            "",
+            "",
+            json!({"layer": name, "fps": null}),
+        );
+        c["checked"] = own.is_none().into();
+        c
+    }];
+    for n in list(&p["layerRates"]).iter().filter_map(Value::as_u64) {
+        let mut c = command(
+            "studio.preview",
+            &rate_label(n),
+            "",
+            "",
+            json!({"layer": name, "fps": n}),
+        );
+        c["checked"] = (own == Some(n)).into();
+        items.push(c);
+    }
+    Some(json!({"label": tr("studio.layer_rate"), "icon": "gauge", "items": items}))
 }
 
 fn menu_button(
@@ -156,7 +302,7 @@ fn menu_button(
         None,
         cx,
     )
-    .dropdown_menu(move |menu, _, _| popup(menu, &commands, &owner))
+    .dropdown_menu(move |menu, window, cx| popup(menu, &commands, &owner, window, cx))
 }
 
 fn text(v: &Value) -> &str {
@@ -318,24 +464,46 @@ impl Sections {
             self.studio.drag = None;
             self.studio.selected.clear();
         }
+        // Texts and picture files the drawn view draws itself: read again when their settings change.
         let signature = |st: &Value| {
-            list(&st["canvases"])
+            let mut sig: Vec<(String, u64)> = list(&st["canvases"])
                 .iter()
                 .flat_map(|c| list(&scene_of(c)["items"]))
-                .filter(|i| i["category"] == "text" && i["visible"] == true)
-                .map(|i| i["sourceId"].clone())
-                .collect::<Vec<_>>()
+                .filter(|i| matches!(text(&i["category"]), "text" | "image" | "media") && i["visible"] == true)
+                .map(|i| (text(&i["name"]).to_owned(), i["settingsRev"].as_u64().unwrap_or(0)))
+                .collect();
+            sig.sort();
+            sig.dedup();
+            sig
         };
-        let ids = signature(st);
-        if ids != signature(old) || st["generation"] != old["generation"] || st["connectionId"] != old["connectionId"] {
+        if st["generation"] != old["generation"] || st["connectionId"] != old["connectionId"] {
             self.studio.previews = Value::Null;
-            self.studio.serial += 1;
-            self.studio.preview_ticket = format!("text-{}", self.studio.serial);
-            if !ids.is_empty() {
+            self.studio.sources = Rc::new(Value::Null);
+            self.studio.source_sig.clear();
+            self.studio.source_epoch += 1;
+            self.drop_files(window, cx);
+        }
+        if st["preview"] != old["preview"] {
+            self.studio.layer_off.clear();
+            self.studio.frame_failed.clear();
+            self.studio.layer_failed.clear();
+        }
+        let sig = signature(st);
+        if sig != self.studio.source_sig {
+            let changed: Vec<&str> = sig
+                .iter()
+                .filter(|e| !self.studio.source_sig.contains(e))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !changed.is_empty() {
+                self.studio.serial += 1;
                 send(
-                    json!({"request":"StreamerzStudioFrame","textPreview":true,"connectionId":st["connectionId"],"generation":st["generation"],"id":format!("{}:studio-frame:{}",self.route,self.studio.preview_ticket)}),
+                    json!({"request":"StreamerzStudioFrame","textPreview":true,"names":changed,
+                    "connectionId":st["connectionId"],"generation":st["generation"],
+                    "id":format!("{}:studio-frame:src-{}-{}",self.route,self.studio.source_epoch,self.studio.serial)}),
                 );
             }
+            self.studio.source_sig = sig;
         }
     }
 
@@ -1016,15 +1184,7 @@ impl Sections {
         if edge.is_none() {
             return;
         }
-        let data = text(&v["image"]);
-        let Some((_, data)) = data.split_once("base64,") else {
-            return;
-        };
-        let Ok(image) = Image::from_bytes(ImageFormat::Jpeg, crate::controls::overlay::base64(data))
-            .to_image_data(cx.svg_renderer())
-        else {
-            return;
-        };
+        let Some(image) = jpeg(&v, cx) else { return };
         let scene = text(&v["sceneId"]).to_owned();
         let old = match self.studio.pictures.get(cid) {
             Some(picture) => picture.update(cx, |p, cx| {
@@ -1033,18 +1193,7 @@ impl Sections {
                 p.image.replace(image)
             }),
             None => {
-                let picture = cx.new(|cx: &mut Context<StagePicture>| {
-                    cx.on_release(|p, cx| {
-                        if let Some(image) = p.image.take() {
-                            cx.drop_image(image, None);
-                        }
-                    })
-                    .detach();
-                    StagePicture {
-                        image: Some(image),
-                        scene,
-                    }
-                });
+                let picture = stage_picture(image, scene, cx);
                 self.studio.pictures.insert(cid.to_owned(), picture);
                 // The stage switches from the layout drawing to the picture.
                 cx.notify();
@@ -1061,12 +1210,167 @@ impl Sections {
 
     /// Leaves the stage: pictures go, and their memory with them.
     fn drop_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (_, picture) in self.studio.pictures.drain() {
+        for (_, picture) in self.studio.pictures.drain().chain(self.studio.layer_pics.drain()) {
             if let Some(old) = picture.update(cx, |p, _| p.image.take()) {
                 let _ = window.drop_image(old);
             }
         }
         self.studio.on_stage.clear();
+        self.studio.layers_on_stage.clear();
+    }
+
+    /// Forgets the decoded picture files (another connection, or the page left).
+    fn drop_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (_, (_, picture)) in self.studio.files.drain() {
+            if let Some(old) = picture.update(cx, |p, _| p.image.take()) {
+                let _ = window.drop_image(old);
+            }
+        }
+        self.studio.file_failed.clear();
+    }
+
+    /// Decodes a layer's picture file at the size it is drawn, off the window's thread. A file
+    /// decoded smaller than it is now drawn is decoded again.
+    fn load_file(&mut self, path: &str, edge: u32, cx: &mut Context<Self>) {
+        if self.studio.file_busy.contains(path) || self.studio.file_failed.contains(path) {
+            return;
+        }
+        if self
+            .studio
+            .files
+            .get(path)
+            .is_some_and(|(done, _)| edge <= done + done / 4)
+        {
+            return;
+        }
+        self.studio.file_busy.insert(path.to_owned());
+        let file = path.to_owned();
+        cx.spawn(async move |this, cx| {
+            let read = file.clone();
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let meta = std::fs::metadata(&read).ok()?;
+                    if meta.len() > FILE_MOST {
+                        return None;
+                    }
+                    crate::controls::picture::decode_stage(&std::fs::read(&read).ok()?, edge, FILE_BUDGET)
+                })
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                p.studio.file_busy.remove(&file);
+                let Some(image) = decoded else {
+                    p.studio.file_failed.insert(file);
+                    cx.notify();
+                    return;
+                };
+                let image = Arc::new(image);
+                match p.studio.files.get_mut(&file) {
+                    Some((done, picture)) => {
+                        *done = edge;
+                        let old = picture.update(cx, |pic, cx| {
+                            cx.notify();
+                            pic.image.replace(image)
+                        });
+                        if let Some(old) = old {
+                            cx.drop_image(old, None);
+                        }
+                    }
+                    None => {
+                        let picture = stage_picture(image, file.clone(), cx);
+                        p.studio.files.insert(file, (edge, picture));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for the next picture of one layer the drawn view can't draw itself (the core keeps the pace).
+    fn request_layer(&mut self, key: &str, edge: u64) {
+        if self.studio.layer_pending.contains(key) || self.studio.layer_off.contains(key) {
+            return;
+        }
+        let Some((cid, source)) = key.split_once('\u{1f}') else {
+            return;
+        };
+        let st = &self.model["studio"];
+        let c = find(&st["canvases"], cid);
+        if c["canSample"] != true || !c["inspectedId"].is_string() {
+            return;
+        }
+        let sig = format!("{}/{}", st["generation"], text(&c["inspectedId"]));
+        if self.studio.layer_failed.get(key) == Some(&sig) {
+            return;
+        }
+        self.studio.layer_pending.insert(key.to_owned());
+        send(
+            json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:lay-{key}",self.route),
+            "connectionId":st["connectionId"],"generation":st["generation"],"canvasId":cid,
+            "sceneId":c["inspectedId"],"source":source,"maxEdge":edge}),
+        );
+    }
+
+    fn take_layer(&mut self, key: &str, v: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.studio.layer_pending.remove(key);
+        let edge = self
+            .studio
+            .layers_on_stage
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, e)| *e);
+        if crate::error::StreamerzError::from_response(&v).is_some() {
+            let st = &self.model["studio"];
+            let cid = key.split('\u{1f}').next().unwrap_or_default();
+            let c = find(&st["canvases"], cid);
+            self.studio.layer_failed.insert(
+                key.to_owned(),
+                format!("{}/{}", st["generation"], text(&c["inspectedId"])),
+            );
+            cx.notify();
+            return;
+        }
+        if v["off"] == true {
+            self.studio.layer_off.insert(key.to_owned());
+            if let Some(old) = self.studio.layer_pics.remove(key) {
+                if let Some(image) = old.update(cx, |p, _| p.image.take()) {
+                    let _ = window.drop_image(image);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if v["skipped"] == true {
+            if edge.is_some() && self.studio.frame_skips < 20 {
+                self.studio.frame_skips += 1;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            return;
+        }
+        let Some(edge) = edge else { return };
+        let Some(image) = jpeg(&v, cx) else { return };
+        match self.studio.layer_pics.get(key) {
+            Some(picture) => {
+                let old = picture.update(cx, |p, cx| {
+                    cx.notify();
+                    p.image.replace(image)
+                });
+                if let Some(old) = old {
+                    let _ = window.drop_image(old);
+                }
+            }
+            None => {
+                let picture = stage_picture(image, key.to_owned(), cx);
+                self.studio.layer_pics.insert(key.to_owned(), picture);
+                cx.notify();
+            }
+        }
+        self.request_layer(key, edge);
     }
 
     pub(super) fn studio_frame(&mut self, ticket: &str, v: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -1087,8 +1391,26 @@ impl Sections {
             } else {
                 self.send_nudge();
             }
-        } else if ticket == self.studio.preview_ticket {
-            self.studio.previews = v["previews"].clone();
+        } else if let Some(key) = ticket.strip_prefix("lay-") {
+            self.take_layer(key, v, window, cx);
+        } else if let Some(rest) = ticket.strip_prefix("src-") {
+            if rest.split('-').next() != Some(self.studio.source_epoch.to_string().as_str()) {
+                return;
+            }
+            if !self.studio.previews.is_object() {
+                self.studio.previews = json!({});
+            }
+            for (id, preview) in v["previews"].as_object().into_iter().flatten() {
+                self.studio.previews[id] = preview.clone();
+            }
+            let mut sources = (*self.studio.sources).clone();
+            if !sources.is_object() {
+                sources = json!({});
+            }
+            for (id, drawn) in v["sources"].as_object().into_iter().flatten() {
+                sources[id] = drawn.clone();
+            }
+            self.studio.sources = Rc::new(sources);
             cx.notify();
         } else if self.studio.meter_ticket.as_deref() == Some(ticket) {
             self.studio.meter_ticket = None;
@@ -1682,6 +2004,109 @@ fn card(item: &Value, rect: Rect, cx: &App) -> Div {
     panel
 }
 
+/// How the drawn view shows a layer: `card` (its layout drawing), `text`, `file` (with its path) or
+/// `live` (OBS's picture of it). A text or picture whose settings aren't read yet waits as a card.
+fn drawn_kind<'a>(item: &Value, sources: &'a Value) -> (&'static str, &'a str) {
+    let rotated = (num(&item["geometry"]["frame"]["rotation"]) % 360.).abs() > 0.01;
+    if rotated || !item["geometry"].is_object() {
+        return ("card", "");
+    }
+    let drawn = &sources[text(&item["sourceId"])];
+    match text(&item["category"]) {
+        "color" | "audio" => ("card", ""),
+        "text" | "image" | "media" if drawn.is_null() => ("card", ""),
+        "text" if drawn["text"].is_string() => ("text", ""),
+        "image" | "media" if drawn["kind"] == "file" => ("file", text(&drawn["path"])),
+        _ => ("live", ""),
+    }
+}
+
+/// What the drawn view needs for a canvas: picture files by path and layers' own pictures by key, each
+/// with the longest side it is drawn at.
+type Needs = (Vec<(String, u32)>, Vec<(String, u64)>);
+
+/// The key of a layer's own picture: its canvas and source name.
+fn layer_key(cid: &str, item: &Value) -> String {
+    format!("{cid}\u{1f}{}", text(&item["name"]))
+}
+
+/// Where a layer's source goes inside its box on the stage, `rect` (in screen pixels): the part its
+/// crop keeps fills the content box (bounds can fit it inside a bigger one), the rest is cut off.
+/// Returns the box, the source's full size on screen and screen pixels per source pixel.
+fn placement(item: &Value, rect: Rect) -> Option<(Rect, Rect, f32)> {
+    let g = &item["geometry"];
+    let f = &g["frame"];
+    let (fw, fh) = (num(&f["width"]), num(&f["height"]));
+    if fw <= 0. || fh <= 0. {
+        return None;
+    }
+    let (kx, ky) = (rect.2 / fw, rect.3 / fh);
+    let ct = &g["content"];
+    let content = (
+        num(&ct["x"]) * kx,
+        num(&ct["y"]) * ky,
+        num(&ct["width"]) * kx,
+        num(&ct["height"]) * ky,
+    );
+    let size = &item["sourceSize"];
+    let (sw, sh) = (num(&size["width"]), num(&size["height"]));
+    let crop = &g["crop"];
+    let (l, t, r, b) = (
+        num(&crop["left"]),
+        num(&crop["top"]),
+        num(&crop["right"]),
+        num(&crop["bottom"]),
+    );
+    let (vw, vh) = ((sw - l - r).max(1.), (sh - t - b).max(1.));
+    let (px_x, px_y) = (content.2 / vw, content.3 / vh);
+    Some((content, (-l * px_x, -t * px_y, sw * px_x, sh * px_y), px_y))
+}
+
+fn css(color: &Value) -> Option<Hsla> {
+    let hex = text(color).strip_prefix('#')?;
+    let n = u32::from_str_radix(hex, 16).ok()?;
+    Some(match hex.len() {
+        8 => rgba(n).into(),
+        6 => rgb(n).into(),
+        _ => return None,
+    })
+}
+
+/// A text layer as OBS draws it: its font, size, colours and alignment, at the stage's scale.
+fn text_layer(style: &Value, k: f32) -> Div {
+    let mut d = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .font_family(SharedString::from(text(&style["face"]).to_owned()))
+        .text_size(px((num(&style["size"]) * k).max(1.)))
+        .line_height(relative(1.15))
+        .child(text(&style["text"]).to_owned());
+    if let Some(color) = css(&style["color"]) {
+        d = d.text_color(color);
+    }
+    if let Some(bg) = css(&style["background"]) {
+        d = d.bg(bg);
+    }
+    if style["bold"] == true {
+        d = d.font_weight(FontWeight::BOLD);
+    }
+    if style["italic"] == true {
+        d = d.italic();
+    }
+    d = match text(&style["align"]) {
+        "center" => d.text_center(),
+        "right" => d.text_right(),
+        _ => d,
+    };
+    match text(&style["valign"]) {
+        "center" => d.justify_center(),
+        "bottom" => d.justify_end(),
+        _ => d,
+    }
+}
+
 fn scene_of(c: &Value) -> &Value {
     find(&c["scenes"], text(&c["inspectedId"]))
 }
@@ -1818,6 +2243,94 @@ impl Sections {
         }
     }
 
+    /// One layer of the drawn view: a text or picture file drawn here, OBS's picture of a layer
+    /// Streamerz can't draw, else its layout drawing.
+    fn drawn_layer(&self, cid: &str, item: &Value, rect: Rect, cx: &App) -> AnyElement {
+        let (kind, path) = drawn_kind(item, &self.studio.sources);
+        let body = match kind {
+            "text" => placement(item, rect).map(|p| {
+                (
+                    p,
+                    text_layer(&self.studio.sources[text(&item["sourceId"])], p.2).into_any_element(),
+                )
+            }),
+            "file" => self
+                .studio
+                .files
+                .get(path)
+                .and_then(|(_, pic)| Some((placement(item, rect)?, pic.clone().into_any_element()))),
+            "live" => self
+                .studio
+                .layer_pics
+                .get(&layer_key(cid, item))
+                .and_then(|pic| Some((placement(item, rect)?, pic.clone().into_any_element()))),
+            _ => None,
+        };
+        let Some(((content, full, _), body)) = body else {
+            return card(item, rect, cx).into_any_element();
+        };
+        // Text fills the box the crop keeps; a picture is the whole source, cut by the crop.
+        let inner = if kind == "text" {
+            div().absolute().size_full().child(body)
+        } else {
+            stage_box(full).child(body)
+        };
+        stage_box(rect)
+            .when(item["geometry"]["frame"]["cropToBounds"] == true, |d| {
+                d.overflow_hidden()
+            })
+            .child(stage_box(content).overflow_hidden().child(inner))
+            .into_any_element()
+    }
+
+    /// What the drawn view needs for one canvas on screen: picture files and layers' own pictures,
+    /// each with the longest side (in device pixels) it is drawn at.
+    fn stage_needs(&self, c: &Value, width: f32, height: f32, density: f32) -> Needs {
+        let zoom = 1.25_f32.powi(self.studio.zoom.into());
+        let (w, h, scale) = fitted(&c["size"], width * zoom, height * zoom);
+        let (mut files, mut layers) = (vec![], vec![]);
+        if scale <= 0. {
+            return (files, layers);
+        }
+        let cid = text(&c["id"]);
+        for item in list(&scene_of(c)["items"]).iter().filter(|i| i["visible"] == true) {
+            let Some(b) = bounds_of(item) else { continue };
+            let rect = (b.0 * scale, b.1 * scale, b.2 * scale, b.3 * scale);
+            if rect.2 <= 0.
+                || rect.3 <= 0.
+                || rect.0 >= w
+                || rect.1 >= h
+                || rect.0 + rect.2 <= 0.
+                || rect.1 + rect.3 <= 0.
+            {
+                continue;
+            }
+            let Some((_, full, _)) = placement(item, rect) else {
+                continue;
+            };
+            let side = full.2.max(full.3) * density;
+            match drawn_kind(item, &self.studio.sources) {
+                ("file", path) => {
+                    let edge = ((side / 128.).ceil() * 128.).clamp(128., 1920.) as u32;
+                    match files.iter_mut().find(|(p, _): &&mut (String, u32)| p == path) {
+                        Some((_, e)) => *e = (*e).max(edge),
+                        None => files.push((path.to_owned(), edge)),
+                    }
+                }
+                ("live", _) => {
+                    let edge = ((side / 64.).ceil() * 64.).clamp(64., 960.) as u64;
+                    let key = layer_key(cid, item);
+                    match layers.iter_mut().find(|(k, _): &&mut (String, u64)| *k == key) {
+                        Some((_, e)) => *e = (*e).max(edge),
+                        None => layers.push((key, edge)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        (files, layers)
+    }
+
     fn surface(&self, c: &Value, width: f32, height: f32, cx: &Context<Self>) -> AnyElement {
         let zoom = 1.25_f32.powi(self.studio.zoom.into());
         let (w, h, scale) = fitted(&c["size"], width * zoom, height * zoom);
@@ -1828,14 +2341,17 @@ impl Sections {
         let scene = scene_of(c);
         let origin = Rc::new(Cell::new(Point::<Pixels>::default()));
         let measured = origin.clone();
-        // OBS's own picture of this scene, once it came: the layers are then only outlined on it.
+        // OBS's own picture of this scene (the raw feed), once it came: the layers are then only outlined
+        // on it. The drawn view draws each layer itself; in the background only the layout is drawn.
+        let raw = self.model["studio"]["preview"]["mode"] == "raw";
         let picture = self
             .studio
             .pictures
             .get(&id)
-            .filter(|p| p.read(cx).scene == text(&c["inspectedId"]))
+            .filter(|p| raw && p.read(cx).scene == text(&c["inspectedId"]))
             .cloned();
-        let live = picture.is_some();
+        let drawn = !raw && !self.studio.away;
+        let live = picture.is_some() || drawn;
         let mut stage = div()
             .id(SharedString::from(format!("stage-{id}")))
             .relative()
@@ -1866,7 +2382,9 @@ impl Sections {
             if iw <= 0. || ih <= 0. || x >= w || y >= h || x + iw <= 0. || y + ih <= 0. {
                 continue;
             }
-            if !live {
+            if drawn {
+                stage = stage.child(self.drawn_layer(&id, item, (x, y, iw, ih), cx));
+            } else if !live {
                 stage = stage.child(card(item, (x, y, iw, ih), cx));
             }
             if chosen {
@@ -1981,6 +2499,7 @@ impl Sections {
         let cid = id.clone();
         let owner = cx.entity().downgrade();
         let menu_model = self.model.clone();
+        let menu_sources = self.studio.sources.clone();
         let stage = stage
             .on_mouse_move(cx.listener(move |p, ev: &MouseMoveEvent, _, cx| {
                 if p.studio.drag.is_some() {
@@ -2013,7 +2532,7 @@ impl Sections {
                     );
                 }),
             )
-            .context_menu(move |menu, win, _| {
+            .context_menu(move |menu, win, mcx| {
                 let st = &menu_model["studio"];
                 let c = find(&st["canvases"], &id);
                 let Some(layer_id) = hit(c, at(win.mouse_position()), "") else {
@@ -2023,7 +2542,11 @@ impl Sections {
                     return menu;
                 };
                 let scope = json!({"canvasId":id,"sceneId":c["inspectedId"],"revision":st["revision"]});
-                popup(menu, &layer_commands(item, &scope), &owner)
+                let mut commands = layer_commands(item, &scope);
+                if let Some(rate) = layer_rate(item, &st["preview"], &menu_sources) {
+                    commands.push(rate);
+                }
+                popup(menu, &commands, &owner, win, mcx)
             });
         div()
             .id(SharedString::from(format!("viewport-{}", text(&c["id"]))))
@@ -2639,6 +3162,10 @@ impl Sections {
                     cx,
                 ));
             }
+            if let Some(rate) = layer_rate(item, &st["preview"], &self.studio.sources) {
+                more.push(json!({"separator": true}));
+                more.push(rate);
+            }
             bar = bar.child(menu_button("layer-more", "studio.more", "ellipsis", more, cx));
         } else {
             bar = bar.child(
@@ -2656,9 +3183,17 @@ impl Sections {
         }
         let mut snap = local("local.snap", "studio.snap", "magnet");
         snap["primary"] = (!self.studio.snap_off).into();
+        let raw = st["preview"]["mode"] == "raw";
         let view = row()
             .flex_nowrap()
             .gap(px(SPACE_XS))
+            .child(menu_button(
+                "studio-preview",
+                if raw { "studio.view_raw" } else { "studio.view_drawn" },
+                if raw { "video" } else { "layers" },
+                preview_commands(&st["preview"]),
+                cx,
+            ))
             .child(button(local("local.zoom_out", "studio.zoom_out", "zoom-out"), true, cx))
             .child(button(local("local.fit", "studio.zoom_fit", "maximize"), true, cx))
             .child(button(local("local.zoom_in", "studio.zoom_in", "zoom-in"), true, cx))
@@ -2812,14 +3347,40 @@ impl Sections {
         // Each canvas on screen asks for its live picture at the size it is drawn.
         let zoom = 1.25_f32.powi(self.studio.zoom.into());
         let density = window.scale_factor();
+        let raw = st["preview"]["mode"] == "raw";
+        let most = [640., 1280., 1920.][(st["preview"]["quality"].as_u64().unwrap_or(1) as usize).min(2)];
+        self.studio.away = away;
         let mut on_stage = Vec::with_capacity(shown.len());
+        let (mut files, mut layers) = (vec![], vec![]);
         for (c, w) in shown {
             mat = mat.child(self.surface(c, w, height, cx));
             let (sw, sh, _) = fitted(&c["size"], w * zoom, height * zoom);
-            let edge = ((sw.max(sh) * density / 64.).ceil() * 64.).clamp(320., 1280.) as u64;
-            if !away {
+            let edge = ((sw.max(sh) * density / 64.).ceil() * 64.).clamp(320., most) as u64;
+            if raw && !away {
                 on_stage.push((text(&c["id"]).to_owned(), edge));
             }
+            if !raw {
+                let (f, l) = self.stage_needs(c, w, height, density);
+                files.extend(f);
+                layers.extend(l);
+            }
+        }
+        // The drawn view: picture files are decoded here (kept while the window is away), and the
+        // layers it can't draw ask OBS for their own pictures (none while it's away).
+        if away {
+            layers.clear();
+        } else {
+            self.studio.files.retain(|path, _| files.iter().any(|(f, _)| f == path));
+            for (path, edge) in files {
+                self.load_file(&path, edge, cx);
+            }
+        }
+        self.studio
+            .layer_pics
+            .retain(|key, _| layers.iter().any(|(k, _)| k == key));
+        self.studio.layers_on_stage.clone_from(&layers);
+        for (key, edge) in layers {
+            self.request_layer(&key, edge);
         }
         if away {
             mat = mat.child(
@@ -2855,9 +3416,50 @@ impl Sections {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted, hit, place_schematic_labels, Gesture, HANDLES};
+    use super::{drawn_kind, fitted, hit, place_schematic_labels, placement, Gesture, HANDLES};
     use gpui_kit::{point, px, Point};
     use serde_json::json;
+
+    fn layer(category: &str, rotation: f64) -> serde_json::Value {
+        json!({"sourceId": "i1", "name": "L", "category": category, "sourceSize": {"width": 200, "height": 100},
+            "geometry": {"frame": {"x": 0, "y": 0, "width": 100, "height": 100, "rotation": rotation},
+                "content": {"x": 0, "y": 25, "width": 100, "height": 50},
+                "crop": {"left": 20, "top": 0, "right": 80, "bottom": 50}}})
+    }
+
+    #[test]
+    fn the_drawn_view_draws_what_it_can_read_and_asks_obs_for_the_rest() {
+        let sources = json!({"i1": {"kind": "file", "path": "/a.gif"}});
+        assert_eq!(drawn_kind(&layer("image", 0.), &sources), ("file", "/a.gif"));
+        // Not read yet: its card, never a picture from OBS that the file would replace.
+        assert_eq!(drawn_kind(&layer("image", 0.), &json!({})).0, "card");
+        assert_eq!(
+            drawn_kind(&layer("media", 0.), &json!({"i1": {"kind": "live"}})).0,
+            "live"
+        );
+        assert_eq!(
+            drawn_kind(&layer("text", 0.), &json!({"i1": {"kind": "text", "text": "Hi"}})).0,
+            "text"
+        );
+        assert_eq!(
+            drawn_kind(&layer("text", 0.), &json!({"i1": {"kind": "text", "text": null}})).0,
+            "live"
+        );
+        for category in ["camera", "game", "overlay", "browser", "scene"] {
+            assert_eq!(drawn_kind(&layer(category, 0.), &json!({})).0, "live", "{category}");
+        }
+        assert_eq!(drawn_kind(&layer("color", 0.), &json!({})).0, "card");
+        assert_eq!(drawn_kind(&layer("camera", 90.), &json!({})).0, "card");
+    }
+
+    #[test]
+    fn a_cropped_source_fills_its_content_box_and_the_rest_is_cut() {
+        // 200 x 100 source, crop keeps 100 x 50 from x 20: drawn twice as big into a 200 x 100 box.
+        let (content, full, k) = placement(&layer("image", 0.), (10., 10., 200., 200.)).unwrap();
+        assert_eq!(content, (0., 50., 200., 100.));
+        assert_eq!(k, 2.);
+        assert_eq!(full, (-40., -0., 400., 200.));
+    }
 
     #[test]
     fn stage_contains_the_canvas_in_both_orientations() {
