@@ -505,7 +505,14 @@ async fn check_plugins(engine: &Rc<Engine>, conn: &str) -> Result<(), String> {
         return Ok(());
     }
     crate::host::changed();
-    let probes = probe(port.as_ref(), conn).await;
+    let Some(probes) = window_read(probe(port.as_ref(), conn)).await else {
+        DOCTOR.with_borrow_mut(|d| {
+            if d.get(conn).is_some_and(|s| s.generation == generation) {
+                d.remove(conn);
+            }
+        });
+        return Ok(());
+    };
     let findings = evaluate(&probes);
     DOCTOR.with_borrow_mut(|d| {
         let s = d.entry(conn.into()).or_default();
@@ -545,6 +552,7 @@ thread_local! {
     static PICK: RefCell<Pick> = RefCell::default();
     static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
     static FAILED: RefCell<Option<String>> = const { RefCell::new(None) };
+    static HIDDEN: Rc<tokio::sync::Notify> = Rc::default();
     static READING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -697,6 +705,7 @@ pub(crate) fn meter_event(conn: &str, inputs: &serde_json::value::RawValue) {
 pub fn visible(on: bool) {
     ACTIVE.set(on.then(crate::host::windows_closed));
     if !on {
+        HIDDEN.with(|hidden| hidden.notify_waiters());
         stop_meters();
         SNAP.with_borrow_mut(|s| {
             s.clear();
@@ -711,6 +720,21 @@ pub fn visible(on: bool) {
             d.shrink_to_fit();
         });
         FAILED.with_borrow_mut(|s| *s = None);
+    }
+}
+
+// Cancel a window read as soon as the page closes, including any remaining
+// OBS requests in a multi-step read. Explicit reads from other clients work
+// while the window is closed.
+async fn window_read<T>(read: impl std::future::Future<Output = T>) -> Option<T> {
+    if !active() {
+        return Some(read.await);
+    }
+    let hidden = HIDDEN.with(Rc::clone);
+    tokio::select! {
+        biased;
+        _ = hidden.notified() => None,
+        result = read => Some(result),
     }
 }
 
@@ -836,13 +860,18 @@ pub fn observe(conn: &str, event: &str, data: &Value) {
                 patch_filter(&mut s.layout["items"], &source, &filter, &on);
             }
             "SceneItemTransformChanged" if data["sceneItemTransform"]["sourceWidth"].is_number() => {
-                patch_item(
-                    &mut s.layout["items"],
-                    &text("sceneName"),
-                    s.inspected.as_deref(),
-                    data["sceneItemId"].as_i64(),
-                    ("transform", data["sceneItemTransform"].clone()),
-                );
+                let scene = text("sceneName");
+                for target in std::iter::once((&mut s.layout, &s.inspected))
+                    .chain(s.portrait.as_mut().map(|v| (&mut v.layout, &v.inspected)))
+                {
+                    patch_item(
+                        &mut target.0["items"],
+                        &scene,
+                        target.1.as_deref(),
+                        data["sceneItemId"].as_i64(),
+                        ("transform", data["sceneItemTransform"].clone()),
+                    );
+                }
             }
             "SceneItemCreated"
             | "SceneItemRemoved"
@@ -1296,12 +1325,9 @@ pub async fn refresh(engine: &Rc<Engine>) {
     let inspected = PICK.with_borrow(|p| p.scene.clone());
     let before = generation(&conn.id);
     let http_port = engine.config().http.port;
-    let window_read = active();
-    let read = read_snap(port.as_ref(), &conn.id, inspected, http_port).await;
+    let read = window_read(read_snap(port.as_ref(), &conn.id, inspected, http_port)).await;
     READING.set(false);
-    if window_read && !active() {
-        return;
-    }
+    let Some(read) = read else { return };
     FAILED.with_borrow_mut(|f| *f = read.is_err().then(|| conn.id.clone()));
     if let Ok(mut snap) = read {
         if generation(&conn.id) != before {
@@ -2644,6 +2670,15 @@ async fn run_inner(
         });
         crate::host::changed();
     }
+    // On release read only the edited layer. OBS does not include high-volume
+    // transform events in its ordinary subscriptions.
+    let edited = (action == "layer.transform" && origin == "window" && value["intermediate"] != true)
+        .then(|| {
+            requests
+                .first()
+                .map(|(_, data)| json!({"sceneName":data["sceneName"],"sceneItemId":data["sceneItemId"]}))
+        })
+        .flatten();
     let mut sent = Vec::new();
     for (kind, data) in requests {
         if let Err(e) = ask(port.as_ref(), &conn, kind, data).await {
@@ -2661,6 +2696,19 @@ async fn run_inner(
     }
     if origin == "window" && value["intermediate"] == true && matches!(action, "layer.transform" | "mixer.volume") {
         return Ok(json!({"accepted":true}));
+    }
+    if let Some(mut event) = edited {
+        if active() {
+            if let Ok(mut result) = ask(port.as_ref(), &conn, "GetSceneItemTransform", event.clone()).await {
+                if result["sceneItemTransform"]["sourceWidth"].is_number() && value["generation"] == generation(&conn) {
+                    event["sceneItemTransform"] = result["sceneItemTransform"].take();
+                    observe(&conn, "SceneItemTransformChanged", &event);
+                    return Ok(json!({"accepted":true,"sent":sent,"pending":false}));
+                }
+            }
+        } else {
+            return Ok(json!({"accepted":true,"sent":sent,"pending":false}));
+        }
     }
     // Structural edits are read back; small ones arrive as OBS events.
     if action == "scene.activate" {
@@ -3326,7 +3374,9 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             if !active() || req["generation"] != generation(&conn) {
                 return Err(tr("studio.changed").into());
             }
-            if let Ok(data) = ask(port.as_ref(), &conn, "GetInputSettings", json!({"inputName":name})).await {
+            if let Some(Ok(data)) =
+                window_read(ask(port.as_ref(), &conn, "GetInputSettings", json!({"inputName":name}))).await
+            {
                 let settings = &data["inputSettings"];
                 if settings["read_from_file"] != true && settings["from_file"] != true {
                     if let Some(text) = settings["text"].as_str() {
@@ -3892,5 +3942,119 @@ mod tests {
         edit_draft(&mut d, &s, &json!({"step": 3})).unwrap();
         assert_eq!(d.step, 3);
         assert!(edit_draft(&mut d, &s, &json!({"step": 4})).is_err());
+    }
+
+    #[test]
+    fn meter_reads_are_bounded_stereo_and_cancelled_on_hide() {
+        crate::engine::tests::run(async {
+            visible(true);
+            SNAP.with_borrow_mut(|all| all.insert("meters".into(), snap()));
+            let pending = tokio::task::spawn_local(window_read(std::future::pending::<()>()));
+            let subscription = meter_subscription();
+            let read = tokio::task::spawn_local(next_meter("meters".into()));
+            tokio::task::yield_now().await;
+            assert_eq!(subscription.borrow().as_deref(), Some("meters"));
+            let raw = serde_json::value::RawValue::from_string(
+                r#"[{"inputName":"Mic","inputLevelsMul":[[0.001,0.01,0.01],[0.1,1,1]]}]"#.into(),
+            )
+            .unwrap();
+            meter_event("other", &raw);
+            assert!(!read.is_finished());
+            meter_event("meters", &raw);
+            assert_eq!(read.await.unwrap().unwrap()["levels"], "0055aaff");
+            let read = tokio::task::spawn_local(next_meter("meters".into()));
+            tokio::task::yield_now().await;
+            meter_event("meters", &raw);
+            assert!(!read.is_finished());
+            visible(false);
+            assert!(subscription.borrow().is_none());
+            assert!(pending.await.unwrap().is_none());
+            assert!(read.await.unwrap().unwrap()["levels"].is_null());
+            assert!(METERS.with_borrow(|m| m.levels.is_empty()));
+        });
+    }
+
+    #[test]
+    fn studio_brief_omits_arbitrary_names_settings_and_plugin_details() {
+        let mut s = snap();
+        s.layout["items"][0]["name"] = "/sensitive/capture".into();
+        s.layout["items"][0]["transform"]["sourceWidth"] = "sensitive".into();
+        s.layout["items"][1]["overlay"] = json!({"page":"?key=sensitive"});
+        let p = json!({"id":"clone","state":"ready","version":"sensitive"});
+        let brief = studio_brief(Some(&s), &lid(1), &[p]);
+        assert_eq!(brief["layers"][0]["selected"], true);
+        assert_eq!(brief["doctor"][0]["state"], "ready");
+        assert!(!brief.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn absolute_volume_release_survives_its_echo_but_rejects_a_changed_source() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer("SetInputVolume", json!({}));
+            engine.set_obs(obs.clone());
+            let mut s = snap();
+            s.generation = generation("default");
+            s.canvas_id = "main".into();
+            let value = json!({"revision":3,"connectionId":"default","generation":s.generation,"intermediate":false,"volumeDb":-6});
+            SNAP.with_borrow_mut(|all| all.insert("default".into(), s));
+            let id = oid("a", &["Mic"]);
+            observe(
+                "default",
+                "InputVolumeChanged",
+                &json!({"inputName":"Mic","inputVolumeDb":-3}),
+            );
+            assert!(run_inner(&engine, "mixer.volume", &id, &value, "mcp").await.is_err());
+            run_inner(&engine, "mixer.volume", &id, &value, "window").await.unwrap();
+            observe("default", "InputRemoved", &json!({"inputName":"Mic"}));
+            assert!(run_inner(&engine, "mixer.volume", &id, &value, "window").await.is_err());
+            assert_eq!(obs.requests("SetInputVolume").len(), 1);
+            visible(false);
+        });
+    }
+
+    #[test]
+    fn final_drag_reads_back_one_layer_and_rebuilds_the_frame() {
+        crate::engine::tests::run(async {
+            visible(true);
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer("SetSceneItemTransform", json!({}));
+            engine.set_obs(obs.clone());
+            let mut s = snap();
+            s.generation = generation("default");
+            s.canvas_id = "main".into();
+            let mut transform = s.layout["items"][2]["transform"].clone();
+            transform["positionX"] = 80.into();
+            obs.answer("GetSceneItemTransform", json!({"sceneItemTransform":transform}));
+            let value = json!({"revision":3,"connectionId":"default","generation":s.generation,"intermediate":false,
+                "sceneId":oid("s",&["Game"]),"op":"patch","patch":{"positionX":80}});
+            SNAP.with_borrow_mut(|all| all.insert("default".into(), s));
+            run_inner(&engine, "layer.transform", &lid(3), &value, "window")
+                .await
+                .unwrap();
+            assert_eq!(obs.requests("GetSceneItemTransform").len(), 1);
+            assert!(obs.requests("GetSceneList").is_empty());
+            SNAP.with_borrow(|all| assert_eq!(all["default"].layout["items"][2]["frame"]["x"].as_f64(), Some(80.)));
+            visible(false);
+        });
+    }
+
+    #[test]
+    fn transform_shortcuts_respect_lock_and_crop_must_leave_pixels() {
+        let s = snap();
+        for op in ["reset", "stretch", "flipX", "flipY"] {
+            let cmd = json!({"op":op});
+            assert!(plan_command(&s, "layer.transform", &lid(2), &cmd).is_err());
+            assert_eq!(
+                plan_command(&s, "layer.transform", &lid(3), &cmd).unwrap()[0].0,
+                "SetSceneItemTransform"
+            );
+        }
+        let crop = json!({"op":"patch","patch":{"cropLeft":150,"cropRight":50}});
+        assert!(plan_command(&s, "layer.transform", &lid(3), &crop).is_err());
     }
 }

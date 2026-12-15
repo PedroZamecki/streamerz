@@ -1241,11 +1241,11 @@ edit loops repeat within a few seconds. An edit is a comment added to `src/core/
 
 ### Version 1.16.0 local verification (2026-12-15)
 
-- Formatting, lint and unit tests (verified through commit `b213e9db`):
+- Formatting, lint and unit tests (verified on `release/1.16.0`):
   - `cargo fmt --all --check`: passed.
   - `cargo clippy --profile ci-test --workspace --all-targets --locked -- -D warnings`: passed.
-  - `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`: 1,662 core tests passed (17 ignored), 45 `streamerz-common` passed, 10 `streamerz-schema` passed (0 failed).
-  - `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked`: 209 passed, 0 failed.
+  - `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`: 1,667 core tests passed (17 ignored), 45 `streamerz-common` passed, 10 `streamerz-schema` passed (0 failed).
+  - `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked`: 212 passed, 0 failed.
   - `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin`: passed.
 - Scripts, contracts, locales and secrets:
   - `python3 -P dev/locale.py check`: passed (4,584 keys).
