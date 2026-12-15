@@ -11,7 +11,8 @@ Three repositories move together: `release/1.16.0` here, `feat/release-1.16` in 
 
 ### OBS Stream Studio, HUD cutouts and Plugin Doctor
 
-- [x] OBS-style Stream Studio on the Stream page: single compact top bar (`OBS Studio` and `Live Manager` modes), direct-manipulation 16:9 main and 9:16 Aitum Vertical canvas with per-source privacy censoring and zero screenshot polling, Scenes & Layers dock, live stereo VU Audio Mixer subscribed only while Stream Studio is visible, Multi-RTMP / Aitum Multistream / Aitum Stream Suite destinations, and strictly local layout rendering that never exposes OBS captures to MCP or external assistants.
+- [x] OBS-style Stream Studio on the Stream page: single compact top bar (`OBS Studio` and `Live Manager` modes), direct-manipulation 16:9 main and 9:16 Aitum Vertical canvas, Scenes & Layers dock, live stereo VU Audio Mixer subscribed only while Stream Studio is visible, Multi-RTMP / Aitum Multistream / Aitum Stream Suite destinations. OBS pictures go to the window alone, never to MCP or external assistants.
+- [x] Live preview (decided 2026-12-15: the streamer's own window shows the real picture; censoring is gone): each canvas on screen shows OBS's picture of its scene (`GetSourceScreenshot` through the private renderer pipe, one at a time per canvas, at most 10 a second, at the drawn size up to 1280 px, nothing while the page is hidden), with layers outlined on it, hover and selection as in OBS. The vertical canvas of OBS 31+ and Aitum Vertical 1.6 is read on its own canvas (`canvasUuid` on scene requests only, size from `canvasVideoSettings`, the scene shown from Aitum's `current_scene`), and its scenes switch through Aitum's `switch_scene`. One OBS-style context bar under the stage (Transform, Refresh for browser sources, Play, Pause and Restart for media, Cutout, Filters, Edit overlay, More; zoom, fit and snapping), and failed studio actions as red notifications instead of a card. Tested on OBS 33.0.3, obs-websocket 5.7.6 and Aitum Vertical 1.6.7.
 - [x] Guided vertical HUD cutout and source-clone/masking wizard: prefers Exeldro `source-clone` plus `advanced_masks_filter`, falls back cleanly to a helper scene with `crop_filter` and `mask_filter_v2` plus generated RGBA PNG masks, and leaves master source filters untouched.
 - [x] OBS Plugin Doctor (3-column table of 8 plugin checks with status, install guidance and fallback explanation) plus `stream_studio` and `stream_action` MCP tools.
 
@@ -196,7 +197,8 @@ Everything below runs only while a tool is called and reuses the Chromium `overl
   only their host.
 - [x] `obs_stage_shot`: the scene drawn from that layout alone, with a camera silhouette and test patterns
   for game, screen and window captures, and the real Streamerz overlays in place. Tests prove no
-  screenshot request reaches OBS; the dev `obs_request` and `ui shot` paths can't leak one either.
+  screenshot request reaches OBS from MCP; the dev `obs_request` path can't send one either. The dev
+  `ui shot` shows the window as the streamer sees it, live preview included.
 - [ ] Animation: timed scenarios stored in the overlay and `overlay_frames` (one contact sheet of frames at
   set times with movement numbers), checks for broken text (`[object Object]`), long names (`set:edge`),
   and the page's CPU, frame rate and memory.

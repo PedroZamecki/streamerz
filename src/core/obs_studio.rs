@@ -760,7 +760,7 @@ pub fn disconnected(conn: &str) {
         d.remove(conn);
     });
     FRAMES.with_borrow_mut(|f| {
-        f.remove(conn);
+        f.retain(|key, _| key.split_once('/').is_none_or(|(c, _)| c != conn));
     });
     DRAFTS.with_borrow_mut(|all| {
         all.retain(|_, d| d.connection != conn);
@@ -1044,7 +1044,30 @@ struct Snap {
     collection: Option<String>,
     pending: Vec<String>,
     canvas_id: String,
+    /// OBS's id of this canvas, sent with every request naming one of its scenes; None for Main.
+    canvas_uuid: Option<String>,
     portrait: Option<Box<Snap>>,
+}
+
+/// A canvas's base size as `GetCanvasList` gives it (`canvasVideoSettings`), or older shapes.
+fn canvas_size(c: &Value) -> (u64, u64) {
+    let video = &c["canvasVideoSettings"];
+    let pick = |base: &str, keys: [&str; 3]| {
+        video[base]
+            .as_u64()
+            .or_else(|| keys.iter().find_map(|k| c[*k].as_u64()))
+            .unwrap_or(0)
+    };
+    (
+        pick("baseWidth", ["canvasWidth", "width", "baseWidth"]),
+        pick("baseHeight", ["canvasHeight", "height", "baseHeight"]),
+    )
+}
+
+fn is_main_canvas(c: &Value) -> bool {
+    c["isMain"] == true
+        || c["canvasFlags"]["MAIN"] == true
+        || c["canvasName"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("main"))
 }
 
 fn monitor_of(wire: Option<&str>) -> Option<&'static str> {
@@ -1247,61 +1270,65 @@ async fn read_snap(port: &dyn ObsPort, conn: &str, inspected: Option<String>, ht
         s.collection = v["currentSceneCollectionName"].as_str().map(str::to_owned);
     }
     s.canvas_id = "main".into();
-    // A named vertical scene must resolve uniquely in OBS, and its canvas must have a known size.
-    // A plugin status or a portrait-shaped output alone does not identify a scene.
-    if has(&s, "CallVendorRequest") && has(&s, "GetCanvasList") {
+    // The vertical canvas (OBS 31+ canvases, Aitum Vertical): its scenes are read on that canvas. OBS
+    // leaves its program scene empty there; Aitum says which one it shows.
+    if has(&s, "GetCanvasList") {
         let canvases = ask(port, conn, "GetCanvasList", json!({})).await.unwrap_or_default();
         let vertical = canvases["canvases"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|c| {
-                let w = c["width"].as_u64().or_else(|| c["canvasWidth"].as_u64()).unwrap_or(0);
-                let h = c["height"].as_u64().or_else(|| c["canvasHeight"].as_u64()).unwrap_or(0);
-                w > 0 && h > w && c["canvasUuid"].is_string() && c["isMain"] != true
+                let (w, h) = canvas_size(c);
+                w > 0 && h > w && c["canvasUuid"].is_string() && !is_main_canvas(c)
             })
             .collect::<Vec<_>>();
         if let [canvas] = vertical.as_slice() {
-            let status = ask(
-                port,
-                conn,
-                "CallVendorRequest",
-                json!({"vendorName":"aitum-vertical-canvas","requestType":"status","requestData":{}}),
-            )
-            .await
-            .unwrap_or_default();
-            let data = &status["responseData"];
-            if let Some(scene) = data["currentScene"].as_str().filter(|name| {
-                data["streaming"].is_boolean()
-                    && data["success"] != false
-                    && s.scenes.iter().filter(|n| n.as_str() == *name).count() == 1
-                    && s.program.as_deref() != Some(*name)
-                    && s.preview.as_deref() != Some(*name)
-                    && (data["canvasUuid"].is_null() || data["canvasUuid"] == canvas["canvasUuid"])
-            }) {
-                if let Ok(layout) =
-                    super::obs_layout::read(port, Some(conn), &json!({"scene":scene,"filters":true}), http_port).await
-                {
+            let uuid = canvas["canvasUuid"].as_str().unwrap_or_default();
+            let list = ask(port, conn, "GetSceneList", json!({"canvasUuid": uuid}))
+                .await
+                .unwrap_or_default();
+            let names: Vec<String> = list["scenes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x["sceneName"].as_str().map(str::to_owned))
+                .collect();
+            let mut current = list["currentProgramSceneName"].as_str().map(str::to_owned);
+            if current.is_none() && has(&s, "CallVendorRequest") {
+                let got = ask(
+                    port,
+                    conn,
+                    "CallVendorRequest",
+                    json!({"vendorName":"aitum-vertical-canvas","requestType":"current_scene","requestData":{}}),
+                )
+                .await
+                .unwrap_or_default();
+                current = got["responseData"]["scene"].as_str().map(str::to_owned);
+            }
+            if current.is_none() && names.len() == 1 {
+                current = names.first().cloned();
+            }
+            if let Some(scene) = current.filter(|n| names.contains(n)) {
+                let (w, h) = canvas_size(canvas);
+                let ask_layout = json!({"scene": scene, "filters": true, "canvasUuid": uuid,
+                    "canvasVideoSettings": {"baseWidth": w, "baseHeight": h}});
+                if let Ok(layout) = super::obs_layout::read(port, Some(conn), &ask_layout, http_port).await {
+                    s.scenes.retain(|n| !names.contains(n));
                     s.portrait = Some(Box::new(Snap {
-                        canvas_id: oid("c", &[canvas["canvasUuid"].as_str().unwrap_or_default()]),
+                        canvas_id: oid("c", &[uuid]),
+                        canvas_uuid: Some(uuid.to_owned()),
                         base: Some(masks::Size {
-                            width: canvas["width"]
-                                .as_u64()
-                                .or_else(|| canvas["canvasWidth"].as_u64())
-                                .unwrap_or(0) as u32,
-                            height: canvas["height"]
-                                .as_u64()
-                                .or_else(|| canvas["canvasHeight"].as_u64())
-                                .unwrap_or(0) as u32,
+                            width: w as u32,
+                            height: h as u32,
                         }),
-                        inspected: Some(scene.into()),
-                        program: Some(scene.into()),
-                        scenes: vec![scene.into()],
+                        inspected: Some(scene.clone()),
+                        program: Some(scene),
+                        scenes: names,
                         layout,
                         generation: s.generation,
                         ..Snap::default()
                     }));
-                    s.scenes.retain(|n| n != scene);
                 }
             }
         }
@@ -1461,6 +1488,20 @@ fn layer_json(item: &Value, parent: &str, revision: u64, owned: &[(String, i64)]
         );
         a["value"] = json!({"op":op});
         actions.push(a);
+    }
+    if matches!(category, "browser" | "overlay") {
+        actions.push(action("layer.refresh", copy("studio.refresh_page"), "refresh-cw", None));
+    }
+    if category == "media" {
+        for (op, label, icon) in [
+            ("play", "studio.media_play", "play"),
+            ("pause", "studio.media_pause", "pause"),
+            ("restart", "studio.media_restart", "rotate-ccw"),
+        ] {
+            let mut a = action("layer.media", copy(label), icon, None);
+            a["value"] = json!({"op": op});
+            actions.push(a);
+        }
     }
     actions.push(action("studio.ask_ai", copy("studio.ask_layer"), "sparkles", None));
     let visual = !matches!(category, "audio" | "group" | "scene") && has_size;
@@ -1717,7 +1758,7 @@ fn transport_json(snap: &Snap, conn: &Conn) -> Value {
     })
 }
 
-fn canvases_json(snap: &Snap, conn: &Conn, owned: &[(String, i64)], extra: &[Value]) -> Vec<Value> {
+fn canvases_json(snap: &Snap, owned: &[(String, i64)], extra: &[Value]) -> Vec<Value> {
     let studio = snap.studio_mode == Some(true);
     let mut list = vec![json!({
         "id": "main", "name": tr("studio.main"), "providers": ["obs"],
@@ -1727,7 +1768,7 @@ fn canvases_json(snap: &Snap, conn: &Conn, owned: &[(String, i64)], extra: &[Val
         "previewId": if studio { snap.preview.as_deref().map(|p| oid("s", &[p])) } else { None },
         "inspectedId": snap.inspected.as_deref().map(|p| oid("s", &[p])),
         "sceneAccess": if studio { "preview" } else { "program" }, "canPlace": snap.base.is_some(),
-        "canSample": conn.local && snap.requests.as_ref().is_none_or(|r| r.iter().any(|x| x == "GetSourceScreenshot")),
+        "canSample": snap.requests.as_ref().is_none_or(|r| r.iter().any(|x| x == "GetSourceScreenshot")),
         "status": status("up", "studio.main", None),
         "scenes": scenes_json(snap, owned), "actions": [],
     })];
@@ -1740,18 +1781,14 @@ fn canvases_json(snap: &Snap, conn: &Conn, owned: &[(String, i64)], extra: &[Val
             .as_str()
             .or_else(|| c["name"].as_str())
             .unwrap_or_default();
-        if c["isMain"] == true || name.eq_ignore_ascii_case("main") {
+        if is_main_canvas(c) {
             continue;
         }
         if id.is_empty() || name.is_empty() || list.iter().any(|l| l["id"] == oid("c", &[id])) {
             continue;
         }
-        let w = ["canvasWidth", "width", "baseWidth"]
-            .iter()
-            .find_map(|k| c[*k].as_u64());
-        let h = ["canvasHeight", "height", "baseHeight"]
-            .iter()
-            .find_map(|k| c[*k].as_u64());
+        let (w, h) = canvas_size(c);
+        let (w, h) = ((w > 0).then_some(w), (h > 0).then_some(h));
         let size = match (w, h) {
             (Some(w), Some(h)) if w > 0 && h > 0 => json!({"width": w, "height": h}),
             _ => Value::Null,
@@ -1762,10 +1799,7 @@ fn canvases_json(snap: &Snap, conn: &Conn, owned: &[(String, i64)], extra: &[Val
             json!(["aitum-stream-suite"])
         };
         if let Some(p) = snap.portrait.as_deref().filter(|p| p.canvas_id == oid("c", &[id])) {
-            let mut scenes = scenes_json(p, owned);
-            for scene in &mut scenes {
-                scene["actions"] = json!([action("studio.refresh", copy("btn.refresh"), "refresh-cw", None)]);
-            }
+            let scenes = scenes_json(p, owned);
             list.push(
                 json!({"id":p.canvas_id,"name":name,"providers":providers,"size":p.base,"vertical":true,
                 "programId":p.program.as_deref().map(|n|oid("s",&[n])),"previewId":null,
@@ -1866,7 +1900,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         (Some(c), Some(s)) => (
             telemetry_json(s),
             transport_json(s, c),
-            canvases_json(s, c, &owned, extra_canvases),
+            canvases_json(s, &owned, extra_canvases),
             inputs_json(s),
             mixer_json(s),
         ),
@@ -1950,6 +1984,15 @@ fn find_layer<'a>(items: &'a Value, parent: &str, id: &str) -> Option<(String, &
     None
 }
 
+/// Requests naming a scene of another canvas say which canvas; inputs are shared, so the rest don't.
+fn on_canvas(requests: &mut [(&'static str, Value)], uuid: &str) {
+    for (_, data) in requests {
+        if data.get("sceneName").is_some() {
+            data["canvasUuid"] = uuid.into();
+        }
+    }
+}
+
 fn scene_name(snap: &Snap, id: &str) -> Option<String> {
     snap.scenes.iter().find(|n| oid("s", &[n]) == id).cloned()
 }
@@ -2008,6 +2051,13 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
     match action {
         "scene.activate" => {
             let name = scene_name(snap, item_id).ok_or_else(|| tr("studio.changed").to_owned())?;
+            if snap.canvas_uuid.is_some() {
+                // Aitum Vertical owns which vertical scene is shown.
+                return one(
+                    "CallVendorRequest",
+                    json!({"vendorName":"aitum-vertical-canvas","requestType":"switch_scene","requestData":{"scene":name}}),
+                );
+            }
             match value["target"].as_str().unwrap_or("program") {
                 "program" => one("SetCurrentProgramScene", json!({"sceneName": name})),
                 "preview" if snap.studio_mode == Some(true) => {
@@ -2084,6 +2134,33 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
                 (_, None) => Err(tr("studio.unknown_state").into()),
                 _ => Err(tr("studio.already").into()),
             }
+        }
+        "layer.refresh" => {
+            let (_, item) = layer()?;
+            if !matches!(item["category"].as_str(), Some("browser" | "overlay")) {
+                return Err(tr("studio.changed").into());
+            }
+            one(
+                "PressInputPropertiesButton",
+                json!({"inputName": item["name"], "propertyName": "refreshnocache"}),
+            )
+        }
+        "layer.media" => {
+            let (_, item) = layer()?;
+            if item["category"] != "media" {
+                return Err(tr("studio.changed").into());
+            }
+            let wire = match value["op"].as_str() {
+                Some("play") => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY",
+                Some("pause") => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE",
+                Some("restart") => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART",
+                Some("stop") => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP",
+                _ => return Err(crate::i18n::trf("studio.bad_value", &[("name", "op")])),
+            };
+            one(
+                "TriggerMediaInputAction",
+                json!({"inputName": item["name"], "mediaAction": wire}),
+            )
         }
         "layer.visible" | "layer.lock" => {
             let (scene, item) = layer()?;
@@ -2637,10 +2714,16 @@ async fn run_inner(
         {
             return Err(tr("studio.changed").into());
         }
-        if target.canvas_id != "main" && !action.starts_with("layer.") && action != "filter.enabled" {
+        if target.canvas_id != "main"
+            && !action.starts_with("layer.")
+            && !matches!(action, "filter.enabled" | "scene.activate")
+        {
             return Err(tr("studio.canvas_limited").into());
         }
-        let requests = plan_command(target, action, item_id, value)?;
+        let mut requests = plan_command(target, action, item_id, value)?;
+        if let Some(uuid) = &target.canvas_uuid {
+            on_canvas(&mut requests, uuid);
+        }
         if snap
             .requests
             .as_ref()
@@ -2674,9 +2757,13 @@ async fn run_inner(
     // transform events in its ordinary subscriptions.
     let edited = (action == "layer.transform" && origin == "window" && value["intermediate"] != true)
         .then(|| {
-            requests
-                .first()
-                .map(|(_, data)| json!({"sceneName":data["sceneName"],"sceneItemId":data["sceneItemId"]}))
+            requests.first().map(|(_, data)| {
+                let mut ask = json!({"sceneName":data["sceneName"],"sceneItemId":data["sceneItemId"]});
+                if data["canvasUuid"].is_string() {
+                    ask["canvasUuid"] = data["canvasUuid"].clone();
+                }
+                ask
+            })
         })
         .flatten();
     let mut sent = Vec::new();
@@ -2711,13 +2798,15 @@ async fn run_inner(
         }
     }
     // Structural edits are read back; small ones arrive as OBS events.
-    if action == "scene.activate" {
+    // A vertical scene leaves the main canvas's pick alone.
+    if action == "scene.activate" && activated.is_some() {
         PICK.with_borrow_mut(|p| {
             p.scene = activated;
             p.layer = None;
         });
     }
-    if action.starts_with("layer.")
+    // Refreshing a page or playing a video changes no layout: nothing to read back.
+    if action.starts_with("layer.") && !matches!(action, "layer.refresh" | "layer.media")
         || matches!(
             action,
             "scene.activate" | "studio.mode" | "filter.enabled" | "studio.chooseTransition"
@@ -3325,19 +3414,21 @@ pub fn draft_for(engine: &Rc<Engine>, origin: &str) -> Value {
 
 // The private preview
 
-/// At most one picture per connection in flight, and at most four a second.
-const FRAME_EVERY: Duration = Duration::from_millis(250);
+/// At most one picture per canvas in flight, and at most ten a second, only while the Stream page is
+/// on screen (the window asks for the next one when it has drawn the last).
+const FRAME_EVERY: Duration = Duration::from_millis(100);
 /// The longest side of a preview picture.
-const FRAME_MAX: u64 = 640;
+const FRAME_MAX: u64 = 1280;
 
 thread_local! {
     static FRAMES: RefCell<HashMap<String, (Instant, bool)>> = RefCell::default();
 }
 
-/// A small picture of one scene, for the window's live preview only. Reached through the private
-/// renderer pipe alone (the WebSocket server and MCP refuse it before it gets here); the bytes go
-/// straight back to the window and are never kept, logged or put on the event bus. Too soon after the
-/// last one, or with one still on its way, nothing is asked (`skipped`).
+/// A picture of the scene one canvas shows, for the window's live preview only. Reached through the
+/// private renderer pipe alone (the WebSocket server and MCP refuse it before it gets here); the bytes
+/// go straight back to the window and are never kept, logged or put on the event bus. Too soon after
+/// the last one it waits; with one still on its way, or a snapshot being read, nothing is asked
+/// (`skipped`) and the window asks again with its next model.
 pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     if req["meters"].is_boolean() {
         if !active() || req["meters"] == false {
@@ -3394,74 +3485,88 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         }
         return Ok(json!({"previews":previews}));
     }
-    if !active() || cfg!(feature = "dev-ui") {
-        return Err(tr("studio.local_only").into());
+    let skipped = || Ok(json!({"skipped": true}));
+    if !active() {
+        return skipped();
     }
     let conn = scope(engine, req)?;
-    if !connections(engine).iter().any(|c| c.id == conn && c.local) {
-        return Err(tr("studio.local_only").into());
-    }
-    let (scene, base, before) = SNAP
-        .with_borrow(|s| {
-            let root = s.get(&conn).filter(|snap| !snap.stale)?;
-            let snap = target_canvas(root, req["canvasId"].as_str()?).ok()?;
-            let scene = snap
-                .inspected
-                .as_ref()
-                .filter(|n| req["sceneId"] == oid("s", &[n]) && req["generation"] == snap.generation)?;
-            Some((scene.clone(), snap.base?, snap.generation))
-        })
-        .ok_or_else(|| tr("studio.changed").to_owned())?;
+    let canvas = req["canvasId"].as_str().unwrap_or("main").to_owned();
+    // A snapshot being read again, or another scene shown: the window asks again with the new model.
+    let Some((scene, base, before, uuid)) = SNAP.with_borrow(|s| {
+        let root = s.get(&conn).filter(|snap| !snap.stale)?;
+        let snap = target_canvas(root, &canvas).ok()?;
+        let scene = snap
+            .inspected
+            .as_ref()
+            .filter(|n| req["sceneId"] == oid("s", &[n]) && req["generation"] == snap.generation)?;
+        Some((scene.clone(), snap.base?, snap.generation, snap.canvas_uuid.clone()))
+    }) else {
+        return skipped();
+    };
     if base.width == 0 || base.height == 0 {
-        return Err(tr("studio.changed").to_owned());
+        return skipped();
     }
     let port = connected(engine, &conn)?;
-    let go = FRAMES.with_borrow_mut(|f| {
-        let entry = f.entry(conn.clone()).or_insert((Instant::now() - FRAME_EVERY, false));
-        if entry.1 || entry.0.elapsed() < FRAME_EVERY {
-            return false;
+    let key = format!("{conn}/{canvas}");
+    let Some(wait) = FRAMES.with_borrow_mut(|f| {
+        let entry = f.entry(key.clone()).or_insert((Instant::now() - FRAME_EVERY, false));
+        if entry.1 {
+            return None;
         }
-        *entry = (Instant::now(), true);
-        true
-    });
-    if !go {
-        return Ok(json!({"skipped": true}));
+        entry.1 = true;
+        Some(FRAME_EVERY.saturating_sub(entry.0.elapsed()))
+    }) else {
+        return skipped();
+    };
+    // Frees the slot however this ends, a dropped request included.
+    struct Slot(String);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            FRAMES.with_borrow_mut(|f| {
+                if let Some(entry) = f.get_mut(&self.0) {
+                    *entry = (Instant::now(), false);
+                }
+            });
+        }
+    }
+    let _slot = Slot(key);
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+        if !active() || generation(&conn) != before {
+            return skipped();
+        }
     }
     let want = req["maxEdge"].as_u64().unwrap_or(FRAME_MAX).clamp(64, FRAME_MAX);
     let long = u64::from(base.width.max(base.height));
-    let k = want as f64 / long as f64;
+    let k = (want as f64 / long as f64).min(1.0);
     let (w, h) = (
         ((f64::from(base.width) * k).round() as u64).max(8),
         ((f64::from(base.height) * k).round() as u64).max(8),
     );
+    let mut ask = json!({"sourceName": scene, "imageFormat": "jpg", "imageWidth": w, "imageHeight": h,
+        "imageCompressionQuality": 70});
+    if let Some(uuid) = uuid {
+        ask["canvasUuid"] = uuid.into();
+    }
     let got = tokio::time::timeout(
         Duration::from_secs(3),
-        port.send_request(
-            Some(&conn),
-            "GetSourceScreenshot",
-            json!({"sourceName": scene, "imageFormat": "jpg", "imageWidth": w, "imageHeight": h, "imageCompressionQuality": 70}),
-        ),
+        port.send_request(Some(&conn), "GetSourceScreenshot", ask),
     )
     .await;
-    FRAMES.with_borrow_mut(|f| {
-        if let Some(entry) = f.get_mut(&conn) {
-            entry.1 = false;
-        }
-    });
     // A connection that changed while it was on its way: the late picture is dropped.
     if !active() || generation(&conn) != before {
-        return Ok(json!({"skipped": true}));
+        return skipped();
     }
     match got {
         Ok(Ok(v)) => {
             let data = v["imageData"].as_str().unwrap_or_default();
-            // Limits before the window decodes it: a 640 px JPEG is far below this.
-            if data.len() > 1_500_000
+            // Limits before the window decodes it: a 1280 px JPEG is far below this.
+            if data.len() > 3_000_000
                 || !(data.starts_with("data:image/jpeg;base64,") || data.starts_with("data:image/jpg;base64,"))
             {
                 return Err(tr("studio.sample_failed").into());
             }
-            Ok(json!({"image": data, "width": w, "height": h, "sceneId": req["sceneId"]}))
+            Ok(json!({"image": data, "width": w, "height": h, "sceneId": req["sceneId"], "canvasId": canvas}))
         }
         _ => Err(tr("studio.sample_failed").into()),
     }
@@ -3875,7 +3980,7 @@ mod tests {
             local: true,
         };
         let all = json!({
-            "canvases": canvases_json(&s, &c, &[], &[json!({"canvasUuid": "u1", "canvasName": "Portrait", "canvasWidth": 1080, "canvasHeight": 1920})]),
+            "canvases": canvases_json(&s, &[], &[json!({"canvasUuid": "u1", "canvasName": "Portrait", "canvasWidth": 1080, "canvasHeight": 1920})]),
             "mixer": mixer_json(&s), "telemetry": telemetry_json(&s), "transport": transport_json(&s, &c),
             "inputs": inputs_json(&s),
         })
@@ -3891,7 +3996,6 @@ mod tests {
         }
         let canvases = canvases_json(
             &s,
-            &c,
             &[],
             &[json!({"canvasUuid": "u1", "canvasName": "Portrait", "canvasWidth": 1080, "canvasHeight": 1920})],
         );
@@ -4056,5 +4160,159 @@ mod tests {
         }
         let crop = json!({"op":"patch","patch":{"cropLeft":150,"cropRight":50}});
         assert!(plan_command(&s, "layer.transform", &lid(3), &crop).is_err());
+    }
+
+    /// Answers as OBS 33.0.3 with obs-websocket 5.7.6 and Aitum Vertical 1.6.7 did when probed: the
+    /// vertical canvas's size sits in `canvasVideoSettings`, its scenes are found only with its
+    /// `canvasUuid`, inputs only without it, and Aitum alone knows the scene it shows.
+    #[derive(Default)]
+    struct Obs33 {
+        calls: RefCell<Vec<(String, Value)>>,
+    }
+
+    const VERTICAL: &str = "5bfa2676-97fb-4a9a-9b86-7845fdf041c0";
+
+    impl ObsPort for Obs33 {
+        fn send_request<'a>(
+            &'a self,
+            _: Option<&'a str>,
+            kind: &'a str,
+            data: Value,
+        ) -> crate::ports::Fut<'a, Result<Value, String>> {
+            self.calls.borrow_mut().push((kind.into(), data.clone()));
+            let on_vertical = data["canvasUuid"] == VERTICAL;
+            let camera = json!({"sceneItemId": 1, "sceneItemIndex": 0, "sourceName": "Cam", "inputKind": "v4l2_input",
+                "sourceType": "OBS_SOURCE_TYPE_INPUT", "sceneItemEnabled": true, "sceneItemLocked": false,
+                "sceneItemTransform": {"positionX": 0.0, "positionY": 0.0, "scaleX": 1.0, "scaleY": 1.0, "rotation": 0.0,
+                    "sourceWidth": 1090.0, "sourceHeight": 613.0, "width": 1090.0, "height": 613.0, "alignment": 5,
+                    "boundsType": "OBS_BOUNDS_NONE", "cropLeft": 0, "cropRight": 0, "cropTop": 0, "cropBottom": 0}});
+            let answer = match kind {
+                "GetVideoSettings" => Ok(json!({"baseWidth": 1920, "baseHeight": 1080, "outputWidth": 1280,
+                    "outputHeight": 720, "fpsNumerator": 30, "fpsDenominator": 1})),
+                "GetCanvasList" => Ok(json!({"canvases": [
+                    {"canvasName": "Main", "canvasUuid": "6c69626f-6273-4c00-9d88-c5136d61696e",
+                     "canvasFlags": {"MAIN": true}, "canvasVideoSettings": {"baseWidth": 1920, "baseHeight": 1080}},
+                    {"canvasName": "Aitum Vertical", "canvasUuid": VERTICAL,
+                     "canvasFlags": {"MAIN": false}, "canvasVideoSettings": {"baseWidth": 1080, "baseHeight": 1920}}]})),
+                "GetSceneList" if on_vertical => Ok(json!({"currentProgramSceneName": null,
+                    "scenes": [{"sceneIndex": null, "sceneName": "Vertical Scene"}]})),
+                "GetSceneList" => Ok(
+                    json!({"currentProgramSceneName": "Scene", "currentPreviewSceneName": null,
+                    "scenes": [{"sceneIndex": 0, "sceneName": "Scene"}]}),
+                ),
+                "GetSceneItemList" if (data["sceneName"] == "Vertical Scene") == on_vertical => {
+                    Ok(json!({"sceneItems": [camera]}))
+                }
+                "GetSourceFilterList" | "GetInputSettings" if !on_vertical => {
+                    Ok(json!({"filters": [], "inputSettings": {}}))
+                }
+                "CallVendorRequest" if data["requestType"] == "current_scene" => {
+                    Ok(json!({"vendorName": "aitum-vertical-canvas",
+                    "requestType": "current_scene", "responseData": {"scene": "Vertical Scene", "success": true}}))
+                }
+                "CallVendorRequest" if data["requestType"] == "status" => Ok(json!({"responseData":
+                    {"backtrack": false, "recording": false, "streaming": false, "success": true, "virtual_camera": false}})),
+                _ => Err(format!("No source was found within the canvas for {kind}")),
+            };
+            Box::pin(async move { answer })
+        }
+        fn send_batch<'a>(
+            &'a self,
+            _: Option<&'a str>,
+            _: bool,
+            _: Vec<Value>,
+        ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
+            Box::pin(async { Err("no batch".to_owned()) })
+        }
+        fn is_connected(&self, _: Option<&str>) -> bool {
+            true
+        }
+        fn connect(&self, _: Option<&str>) {}
+        fn disconnect(&self, _: Option<&str>) {}
+        fn reload(&self) {}
+    }
+
+    #[test]
+    fn the_aitum_vertical_canvas_of_obs_33_is_read_with_its_scene_and_layers() {
+        crate::engine::tests::run(async {
+            let obs = Obs33::default();
+            let s = read_snap(&obs, "c1", None, 8080).await.unwrap();
+            let p = s.portrait.as_deref().expect("the vertical canvas");
+            assert_eq!(p.canvas_uuid.as_deref(), Some(VERTICAL));
+            assert_eq!(p.inspected.as_deref(), Some("Vertical Scene"));
+            assert_eq!(p.scenes, ["Vertical Scene"]);
+            assert_eq!(p.base.map(|b| (b.width, b.height)), Some((1080, 1920)));
+            assert_eq!(p.layout["items"].as_array().map(Vec::len), Some(1));
+            assert_eq!(s.scenes, ["Scene"]);
+            // Inputs live on every canvas: asking with the vertical canvas would not find them.
+            for (kind, data) in obs.calls.borrow().iter() {
+                if matches!(kind.as_str(), "GetInputSettings" | "GetSourceFilterList") && data["sourceName"] == "Cam" {
+                    assert!(data["canvasUuid"].is_null(), "{kind} {data}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn canvas_sizes_and_the_main_canvas_are_read_in_every_shape() {
+        let new = json!({"canvasName": "Aitum Vertical", "canvasFlags": {"MAIN": false},
+            "canvasVideoSettings": {"baseWidth": 1080, "baseHeight": 1920}});
+        assert_eq!(canvas_size(&new), (1080, 1920));
+        assert!(!is_main_canvas(&new));
+        assert_eq!(
+            canvas_size(&json!({"canvasWidth": 720, "canvasHeight": 1280})),
+            (720, 1280)
+        );
+        assert_eq!(canvas_size(&json!({"width": 720, "height": 1280})), (720, 1280));
+        assert!(is_main_canvas(
+            &json!({"canvasName": "Other", "canvasFlags": {"MAIN": true}})
+        ));
+        assert!(is_main_canvas(&json!({"canvasName": "Main"})));
+    }
+
+    #[test]
+    fn vertical_commands_name_their_canvas_only_on_scene_requests() {
+        let mut requests = vec![
+            ("SetSceneItemTransform", json!({"sceneName": "V", "sceneItemId": 1})),
+            ("TriggerMediaInputAction", json!({"inputName": "Clip"})),
+        ];
+        on_canvas(&mut requests, VERTICAL);
+        assert_eq!(requests[0].1["canvasUuid"], VERTICAL);
+        assert!(requests[1].1["canvasUuid"].is_null());
+        let mut v = snap();
+        v.canvas_uuid = Some(VERTICAL.into());
+        let switch = plan_command(&v, "scene.activate", &oid("s", &["Vertical"]), &json!({})).unwrap();
+        assert_eq!(switch[0].0, "CallVendorRequest");
+        assert_eq!(switch[0].1["requestType"], "switch_scene");
+        assert_eq!(switch[0].1["requestData"]["scene"], "Vertical");
+    }
+
+    #[test]
+    fn browser_layers_refresh_and_media_layers_play() {
+        let mut s = snap();
+        s.layout["items"][0]["category"] = "browser".into();
+        s.layout["items"][1]["category"] = "media".into();
+        let refresh = plan_command(&s, "layer.refresh", &lid(1), &json!({})).unwrap();
+        assert_eq!(refresh[0].0, "PressInputPropertiesButton");
+        assert_eq!(refresh[0].1["propertyName"], "refreshnocache");
+        assert!(plan_command(&s, "layer.refresh", &lid(2), &json!({})).is_err());
+        let play = plan_command(&s, "layer.media", &lid(2), &json!({"op": "pause"})).unwrap();
+        assert_eq!(play[0].0, "TriggerMediaInputAction");
+        assert_eq!(play[0].1["mediaAction"], "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE");
+        assert!(plan_command(&s, "layer.media", &lid(2), &json!({"op": "jump"})).is_err());
+        assert!(plan_command(&s, "layer.media", &lid(1), &json!({"op": "play"})).is_err());
+        let item = layer_json(&s.layout["items"][1], "Game", 3, &[]);
+        let ops: Vec<_> = list_actions(&item, "layer.media");
+        assert_eq!(ops, ["play", "pause", "restart"]);
+    }
+
+    fn list_actions(item: &Value, id: &str) -> Vec<String> {
+        item["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["id"] == id)
+            .filter_map(|a| a["value"]["op"].as_str().map(str::to_owned))
+            .collect()
     }
 }

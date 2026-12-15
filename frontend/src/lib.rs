@@ -42,11 +42,19 @@ pub fn asset(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
 }
 
 fn send(value: Value) {
+    #[cfg(test)]
+    SENT.with_borrow_mut(|sent| sent.push(value.clone()));
     let mut output = std::io::stdout().lock();
     if serde_json::to_writer(&mut output, &value).is_ok() {
         let _ = output.write_all(b"\n");
         let _ = output.flush();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the window sent to the core, for tests to read.
+    pub(crate) static SENT: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Enter only in the renderer child. Stdout is reserved for the private core protocol.

@@ -8,30 +8,36 @@ pub fn icon_tone(cx: &App) -> Hsla {
     crate::theme::icon_tone(cx)
 }
 
-/// Put it in a button with `.child(...)`, not `.label(...)`, so the label keeps the page's 13px size.
-pub fn button_body(icon: Option<&str>, label: Option<String>, cx: &App) -> Div {
+/// A button's inside: an icon in the quiet icon tone, or in the button's own text colour (`tone` None:
+/// a primary button's grey icon would vanish on its filled background). Put in a button with
+/// `.child(...)`, not `.label(...)`, so the label keeps the page's 13px size.
+fn body_in(icon: Option<&str>, label: Option<String>, tone: Option<Hsla>) -> Div {
     div()
         .flex()
         .items_center()
         .gap_2()
         .text_size(px(crate::theme::FONT_BODY))
         .when_some(icon, |body, icon| {
-            body.child(
-                Icon::empty()
-                    .path(format!("icons/{icon}.svg"))
-                    .size(px(14.))
-                    .text_color(icon_tone(cx)),
-            )
+            let icon = Icon::empty().path(format!("icons/{icon}.svg")).size(px(14.));
+            body.child(match tone {
+                Some(tone) => icon.text_color(tone),
+                None => icon,
+            })
         })
         .when_some(label, |body, label| body.child(label))
 }
 
-/// Gives a button its inside from `button_body`. Without a label it is a `CONTROL_HEIGHT` square with
+/// Gives a button its inside (icon and label). Without a label it is a `CONTROL_HEIGHT` square with
 /// no side padding: the toolkit keeps a label's padding inside a button with children and clips what
 /// does not fit, so a fixed-width icon button showed only a sliver of its icon.
 pub fn with_body(button: Button, icon: Option<&str>, label: Option<String>, cx: &App) -> Button {
+    filled(button, icon, label, false, cx)
+}
+
+/// `with_body` for a button that may be primary: then its icon takes the button's text colour.
+pub fn filled(button: Button, icon: Option<&str>, label: Option<String>, primary: bool, cx: &App) -> Button {
     let icon_only = label.is_none();
-    let body = button_body(icon, label, cx);
+    let body = body_in(icon, label, (!primary).then(|| icon_tone(cx)));
     // Unit tests see every inside its button cuts off (`clipped_bodies`); other builds have no probe.
     #[cfg(all(test, feature = "test-support"))]
     let body = body.relative().child(

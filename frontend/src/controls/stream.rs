@@ -2,15 +2,21 @@
 use super::*;
 use crate::controls::{body, dialog, health, notice, rows::Action, tabs};
 use crate::i18n::{tr, trf};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     menu::DropdownMenu,
     slider::{Slider, SliderEvent, SliderState},
 };
 use std::{
     cell::Cell,
+    collections::HashSet,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Below this width the canvas picker leaves the top bar for the context bar's first row.
+const NARROW_BAR: f32 = 1000.;
 
 #[derive(Default)]
 pub(super) struct Studio {
@@ -20,7 +26,6 @@ pub(super) struct Studio {
     dual: bool,
     selected: String,
     doctor: String,
-    uncensored: bool,
     snap_off: bool,
     zoom: i8,
     serial: u64,
@@ -34,6 +39,37 @@ pub(super) struct Studio {
     previews: Value,
     drag: Option<Gesture>,
     focus: Option<FocusHandle>,
+    /// What OBS shows on each canvas, live while the stage is on screen.
+    pictures: HashMap<String, Entity<StagePicture>>,
+    /// Canvases with a picture on its way.
+    frame_pending: HashSet<String>,
+    /// Canvases whose picture failed, by connection generation and scene: not asked again until those change.
+    frame_failed: HashMap<String, String>,
+    /// Canvases drawn by the last render, with the picture size each wants.
+    on_stage: Vec<(String, u64)>,
+    /// Pictures skipped in a row (a snapshot being read): retried a few times, then left to the next model.
+    frame_skips: u8,
+    /// The layer under the pointer, outlined on the live picture.
+    hover: String,
+}
+
+/// One canvas's live picture: its own entity, so a new picture redraws only itself.
+struct StagePicture {
+    image: Option<Arc<RenderImage>>,
+    scene: String,
+}
+
+impl Render for StagePicture {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let Some(image) = &self.image else {
+            return div().into_any_element();
+        };
+        img(ImageSource::Render(image.clone()))
+            .absolute()
+            .size_full()
+            .object_fit(ObjectFit::Fill)
+            .into_any_element()
+    }
 }
 
 struct Fader {
@@ -193,6 +229,7 @@ fn button(b: Value, short: bool, cx: &Context<Sections>) -> Button {
     }
     .to_owned();
     let id = button_id(&b, &label, short);
+    let primary = b["primary"] == true;
     let button = Button::new(id)
         .small()
         .h(px(CONTROL_HEIGHT))
@@ -201,10 +238,11 @@ fn button(b: Value, short: bool, cx: &Context<Sections>) -> Button {
         .tooltip(tip)
         .disabled(b["enabled"] == false)
         .on_click(cx.listener(move |page, _, window, cx| page.press(b.clone(), window, cx)));
-    body::with_body(
+    body::filled(
         button,
         (!icon.is_empty()).then_some(icon.as_str()),
         (!short).then_some(label),
+        primary,
         cx,
     )
 }
@@ -242,6 +280,15 @@ impl Sections {
             self.studio.faders.clear();
             self.studio.drag = None;
             self.studio.selected.clear();
+            self.studio.frame_failed.clear();
+            self.drop_pictures(window, cx);
+        }
+        // A studio action that failed: a short red notice, not a card on the page.
+        if let Some(note) = st["note"]
+            .as_str()
+            .filter(|n| st["note"] != old["note"] && !n.is_empty())
+        {
+            window.push_notification(Notification::error(note.to_owned()), cx);
         }
         self.studio.faders.retain(|id, f| {
             let input = find(&st["mixer"], id);
@@ -376,7 +423,6 @@ impl Sections {
             }
             "local.dual" => self.studio.dual = !self.studio.dual,
             "local.snap" => self.studio.snap_off = !self.studio.snap_off,
-            "local.censor" => self.studio.uncensored = !self.studio.uncensored,
             "local.zoom_out" => self.studio.zoom = (self.studio.zoom - 1).max(-4),
             "local.zoom_in" => self.studio.zoom = (self.studio.zoom + 1).min(6),
             "local.fit" => self.studio.zoom = 0,
@@ -898,8 +944,108 @@ impl Sections {
         self.studio.meter_ticket = on.then_some(ticket);
     }
 
+    /// Asks for the next picture of a canvas on screen, one at a time (the core keeps the pace).
+    fn request_frame(&mut self, cid: &str, edge: u64) {
+        let st = &self.model["studio"];
+        let c = find(&st["canvases"], cid);
+        if c["canSample"] != true || !c["inspectedId"].is_string() || self.studio.frame_pending.contains(cid) {
+            return;
+        }
+        let key = format!("{}/{}", st["generation"], text(&c["inspectedId"]));
+        if self.studio.frame_failed.get(cid) == Some(&key) {
+            return;
+        }
+        self.studio.frame_pending.insert(cid.to_owned());
+        send(
+            json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:pic-{cid}",self.route),
+            "connectionId":st["connectionId"],"generation":st["generation"],"canvasId":cid,
+            "sceneId":c["inspectedId"],"maxEdge":edge}),
+        );
+    }
+
+    fn take_picture(&mut self, cid: &str, v: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.studio.frame_pending.remove(cid);
+        let edge = self.studio.on_stage.iter().find(|(c, _)| c == cid).map(|(_, e)| *e);
+        if crate::error::StreamerzError::from_response(&v).is_some() {
+            let st = &self.model["studio"];
+            let c = find(&st["canvases"], cid);
+            self.studio.frame_failed.insert(
+                cid.to_owned(),
+                format!("{}/{}", st["generation"], text(&c["inspectedId"])),
+            );
+            cx.notify();
+            return;
+        }
+        if v["skipped"] == true {
+            // A snapshot was being read: try again shortly, a few times, while the stage shows.
+            if edge.is_some() && self.studio.frame_skips < 20 {
+                self.studio.frame_skips += 1;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            return;
+        }
+        self.studio.frame_skips = 0;
+        let data = text(&v["image"]);
+        let Some((_, data)) = data.split_once("base64,") else {
+            return;
+        };
+        let Ok(image) = Image::from_bytes(ImageFormat::Jpeg, crate::controls::overlay::base64(data))
+            .to_image_data(cx.svg_renderer())
+        else {
+            return;
+        };
+        let scene = text(&v["sceneId"]).to_owned();
+        let old = match self.studio.pictures.get(cid) {
+            Some(picture) => picture.update(cx, |p, cx| {
+                p.scene = scene;
+                cx.notify();
+                p.image.replace(image)
+            }),
+            None => {
+                let picture = cx.new(|cx: &mut Context<StagePicture>| {
+                    cx.on_release(|p, cx| {
+                        if let Some(image) = p.image.take() {
+                            cx.drop_image(image, None);
+                        }
+                    })
+                    .detach();
+                    StagePicture {
+                        image: Some(image),
+                        scene,
+                    }
+                });
+                self.studio.pictures.insert(cid.to_owned(), picture);
+                // The stage switches from the layout drawing to the picture.
+                cx.notify();
+                None
+            }
+        };
+        if let Some(old) = old {
+            let _ = window.drop_image(old);
+        }
+        if let Some(edge) = edge {
+            self.request_frame(cid, edge);
+        }
+    }
+
+    /// Leaves the stage: pictures go, and their memory with them.
+    fn drop_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (_, picture) in self.studio.pictures.drain() {
+            if let Some(old) = picture.update(cx, |p, _| p.image.take()) {
+                let _ = window.drop_image(old);
+            }
+        }
+        self.studio.on_stage.clear();
+    }
+
     pub(super) fn studio_frame(&mut self, ticket: &str, v: Value, window: &mut Window, cx: &mut Context<Self>) {
-        if ticket == "ask" {
+        if let Some(cid) = ticket.strip_prefix("pic-") {
+            self.take_picture(cid, v, window, cx);
+        } else if ticket == "ask" {
             if let Some(err) = crate::error::StreamerzError::from_response(&v) {
                 // Opting out of the assistant is normal. Keep the mixer visible.
                 window.push_notification(err.description, cx);
@@ -1467,7 +1613,8 @@ fn layer_label(item: &Value, previews: &Value, live: bool) -> String {
     label
 }
 
-fn card(item: &Value, rect: Rect, shield: bool, cx: &App) -> Div {
+/// A layer drawn from the layout alone, until OBS's picture of the canvas arrives (or when it can't).
+fn card(item: &Value, rect: Rect, cx: &App) -> Div {
     let mut panel = stage_box(rect).overflow_hidden();
     let accent = theme::link_color(cx);
     let masked = list(&item["badges"]).iter().any(|b| b == "masked");
@@ -1483,51 +1630,16 @@ fn card(item: &Value, rect: Rect, shield: bool, cx: &App) -> Div {
         "overlay" => panel = panel.bg(accent.opacity(0.14)).border_1().border_color(accent),
         "text" => panel = panel.bg(cx.theme().foreground.opacity(0.08)),
         _ => {
-            let private = shield && item["private"] == true;
-            let tone = if private { theme::quiet(cx) } else { accent };
             panel = panel
                 .bg(theme::row_surface(cx))
                 .border_1()
-                .border_color(tone.opacity(0.5))
-                .when(private, |d| {
-                    d.child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, win, _| {
-                                let mut stripes = PathBuilder::stroke(px(1.));
-                                let h = f32::from(bounds.size.height);
-                                let w = f32::from(bounds.size.width);
-                                let mut x = -h;
-                                for _ in 0..256 {
-                                    if x > w {
-                                        break;
-                                    }
-                                    stripes.move_to(bounds.origin + point(px(x), px(h)));
-                                    stripes.line_to(bounds.origin + point(px(x + h), px(0.)));
-                                    x += 20.;
-                                }
-                                if let Ok(path) = stripes.build() {
-                                    win.paint_path(path, tone.opacity(0.09));
-                                }
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                })
+                .border_color(accent.opacity(0.5))
                 .when(rect.2 > 50. && rect.3 > 60., |d| {
                     d.flex().justify_center().items_center().child(
                         Icon::empty()
-                            .path(format!(
-                                "icons/{}.svg",
-                                if private && item["category"] != "image" {
-                                    "shield"
-                                } else {
-                                    text(&item["icon"])
-                                }
-                            ))
+                            .path(format!("icons/{}.svg", text(&item["icon"])))
                             .size(px((rect.3 * 0.18).clamp(20., 56.)))
-                            .text_color(tone.opacity(0.48)),
+                            .text_color(accent.opacity(0.48)),
                     )
                 });
         }
@@ -1681,6 +1793,14 @@ impl Sections {
         let scene = scene_of(c);
         let origin = Rc::new(Cell::new(Point::<Pixels>::default()));
         let measured = origin.clone();
+        // OBS's own picture of this scene, once it came: the layers are then only outlined on it.
+        let picture = self
+            .studio
+            .pictures
+            .get(&id)
+            .filter(|p| p.read(cx).scene == text(&c["inspectedId"]))
+            .cloned();
+        let live = picture.is_some();
         let mut stage = div()
             .id(SharedString::from(format!("stage-{id}")))
             .relative()
@@ -1688,14 +1808,16 @@ impl Sections {
             .flex_shrink_0()
             .w(px(w))
             .h(px(h))
-            .bg(cx.theme().background)
+            .bg(if live { black() } else { cx.theme().background })
             .child(
                 canvas(move |b, _, _| measured.set(b.origin), |_, _, _, _| ())
                     .absolute()
                     .size_full(),
-            );
+            )
+            .when_some(picture, |d, picture| d.child(picture));
         let mut labels = vec![];
         let mut selected = None;
+        let mut hovered = None;
         let active = self.studio.canvas == id;
         for item in list(&scene["items"]).iter().rev().filter(|i| i["visible"] == true) {
             let Some(mut rect) = bounds_of(item) else { continue };
@@ -1709,11 +1831,16 @@ impl Sections {
             if iw <= 0. || ih <= 0. || x >= w || y >= h || x + iw <= 0. || y + ih <= 0. {
                 continue;
             }
-            stage = stage.child(card(item, (x, y, iw, ih), !self.studio.uncensored, cx));
+            if !live {
+                stage = stage.child(card(item, (x, y, iw, ih), cx));
+            }
             if chosen {
                 selected = Some((item, x, y, iw, ih));
+            } else if self.studio.hover == item["id"] && self.studio.drag.is_none() {
+                hovered = Some((x, y, iw, ih));
             }
-            if item["category"] != "color" || chosen {
+            // On the live picture only the hovered and selected layers are named.
+            if (item["category"] != "color" || chosen) && (!live || chosen || self.studio.hover == item["id"]) {
                 labels.push((
                     item,
                     x,
@@ -1757,6 +1884,13 @@ impl Sections {
                         d.child(Icon::empty().path("icons/lock.svg").size(px(12.)))
                     })
                     .child(div().min_w_0().truncate().child(label)),
+            );
+        }
+        if let Some(rect) = hovered {
+            stage = stage.child(
+                stage_box(rect)
+                    .border_1()
+                    .border_color(theme::link_color(cx).opacity(0.7)),
             );
         }
         if let Some((item, x, y, iw, ih)) = selected {
@@ -1807,10 +1941,29 @@ impl Sections {
             )
         };
         let down_at = at.clone();
+        let hover_at = at.clone();
+        let hover_canvas = id.clone();
         let cid = id.clone();
         let owner = cx.entity().downgrade();
         let menu_model = self.model.clone();
         let stage = stage
+            .on_mouse_move(cx.listener(move |p, ev: &MouseMoveEvent, _, cx| {
+                if p.studio.drag.is_some() {
+                    return;
+                }
+                let c = find(&p.model["studio"]["canvases"], &hover_canvas);
+                let over = hit(c, hover_at(ev.position), "").unwrap_or_default();
+                if over != p.studio.hover {
+                    p.studio.hover = over;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|p, over: &bool, _, cx| {
+                if !*over && !p.studio.hover.is_empty() {
+                    p.studio.hover.clear();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |p, ev: &MouseDownEvent, win, cx| {
@@ -2305,7 +2458,7 @@ impl Sections {
                 cx,
             ))
             .child(div().flex_1());
-        if !manager && width >= 1000. {
+        if !manager && width >= NARROW_BAR {
             let c = find(&st["canvases"], &self.studio.canvas);
             bar = bar.child(self.canvas_picker(st, c, width, cx)).child(div().flex_1());
         }
@@ -2334,13 +2487,6 @@ impl Sections {
                 b["primary"] = (b["value"]["enabled"] == false && b["enabled"] == true).into();
                 commands.push(b);
             }
-            let mut switch = local(
-                "local.censor",
-                "studio.censor",
-                if self.studio.uncensored { "shield-off" } else { "shield" },
-            );
-            switch["primary"] = (!self.studio.uncensored).into();
-            commands.push(switch);
         }
         commands.push(local("studio.ask_ai", "studio.ask", "sparkles"));
         commands.push(local("local.doctor", "doctor.title", "puzzle"));
@@ -2404,48 +2550,39 @@ impl Sections {
         tools
     }
 
-    fn stage_tools(&self, st: &Value, c: &Value, width: f32, cx: &Context<Self>) -> (Div, Div) {
-        let rail = width >= 1000.;
-        let mut tools = row()
+    /// The bar under the stage, as OBS has it: the selected layer and what it can do on the left, the
+    /// view (zoom, fit, snapping) on the right.
+    fn context_bar(&self, st: &Value, c: &Value, width: f32, cx: &Context<Self>) -> Div {
+        let mut bar = row()
+            .flex_nowrap()
             .gap(px(SPACE_XS))
-            .when(rail, |d| d.flex_col().items_start().w(px(60.)).flex_shrink_0());
-        let mut snap = local("local.snap", "studio.snap", "move");
-        snap["primary"] = (!self.studio.snap_off).into();
-        tools = tools
-            .child(button(snap, true, cx))
-            .child(button(
-                local("local.zoom_out", "studio.zoom_out", "chevron-left"),
-                true,
-                cx,
-            ))
-            .child(button(local("local.fit", "studio.zoom_fit", "maximize"), true, cx))
-            .child(button(
-                local("local.zoom_in", "studio.zoom_in", "chevron-right"),
-                true,
-                cx,
-            ))
-            .child(button(local("studio.refresh", "btn.refresh", "refresh-cw"), true, cx));
-        let mut actions = row()
-            .gap(px(SPACE_XS))
-            .when(rail, |d| d.w(px(60.)).flex_shrink_0().justify_end().content_start());
+            .h(px(CONTROL_HEIGHT))
+            .flex_shrink_0();
         let scene = scene_of(c);
         let scope = json!({"canvasId":c["id"],"sceneId":c["inspectedId"],"revision":st["revision"]});
+        let short = width < 820.;
         if let Some(item) = layer(list(&scene["items"]), &self.studio.selected) {
+            bar = bar.child(
+                row()
+                    .flex_nowrap()
+                    .gap(px(SPACE_XS))
+                    .px(px(SPACE_XS))
+                    .max_w(px((width * 0.22).max(90.)))
+                    .text_color(theme::strong(cx))
+                    .child(Icon::empty().path(format!("icons/{}.svg", text(&item["icon"]))).small())
+                    .child(div().min_w_0().truncate().child(text(&item["name"]).to_owned())),
+            );
             let commands = layer_commands(item, &scope);
-            let quick = width >= 940.;
+            let mut more = vec![];
             for cmd in commands {
-                let key = text(&cmd["id"]);
-                if matches!(key, "local.properties" | "cutout.begin")
-                    || quick
-                        && matches!(
-                            key,
-                            "layer.up" | "layer.down" | "layer.fit" | "layer.center" | "layer.transform"
-                        )
-                {
-                    actions = actions.child(button(cmd, true, cx));
+                match text(&cmd["id"]) {
+                    "local.properties" | "layer.refresh" => bar = bar.child(button(cmd, short, cx)),
+                    "layer.media" | "cutout.begin" => bar = bar.child(button(cmd, true, cx)),
+                    "filter.enabled" => {}
+                    _ => more.push(cmd),
                 }
             }
-            let filters = list(&item["filters"])
+            let filters: Vec<Value> = list(&item["filters"])
                 .iter()
                 .map(|f| {
                     bind(
@@ -2455,15 +2592,57 @@ impl Sections {
                     )
                 })
                 .collect();
-            actions = actions.child(menu_button("layer-filters", "studio.filters", "filter", filters, cx));
+            if !filters.is_empty() {
+                bar = bar.child(menu_button("layer-filters", "studio.filters", "filter", filters, cx));
+            }
+            if item["category"] == "overlay" {
+                bar = bar.child(button(
+                    json!({"id":"overlay_open","go":"Overlays","icon":"pencil","label":tr("studio.edit_overlay")}),
+                    short,
+                    cx,
+                ));
+            }
+            bar = bar.child(menu_button("layer-more", "studio.more", "ellipsis", more, cx));
         } else {
-            actions = actions.child(button(
-                command("cutout.begin", tr("cutout.open"), "plus", "", scope),
-                rail || width < 800.,
+            bar = bar.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::quiet(cx))
+                    .child(tr("studio.pick_layer")),
+            );
+            bar = bar.child(button(
+                command("cutout.begin", tr("cutout.open"), "scissors", "", scope),
+                short,
                 cx,
             ));
         }
-        (tools, actions)
+        let mut snap = local("local.snap", "studio.snap", "magnet");
+        snap["primary"] = (!self.studio.snap_off).into();
+        let view = row()
+            .flex_nowrap()
+            .gap(px(SPACE_XS))
+            .child(button(local("local.zoom_out", "studio.zoom_out", "zoom-out"), true, cx))
+            .child(button(local("local.fit", "studio.zoom_fit", "maximize"), true, cx))
+            .child(button(local("local.zoom_in", "studio.zoom_in", "zoom-in"), true, cx))
+            .child(button(snap, true, cx))
+            .child(button(local("studio.refresh", "btn.refresh", "refresh-cw"), true, cx));
+        if width < NARROW_BAR {
+            // Narrow: the canvases and the view on one row, the layer's actions under them.
+            return stack_col()
+                .gap(px(SPACE_XS))
+                .flex_shrink_0()
+                .child(
+                    row()
+                        .flex_nowrap()
+                        .h(px(CONTROL_HEIGHT))
+                        .child(self.canvas_picker(st, c, width, cx).flex_nowrap())
+                        .child(div().flex_1())
+                        .child(view),
+                )
+                .child(bar);
+        }
+        bar.child(div().flex_1()).child(view)
     }
 
     pub(super) fn render_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2482,8 +2661,9 @@ impl Sections {
             .w_full()
             .text_size(px(FONT_BODY))
             .line_height(px(LINE_BODY));
-        if let Some(err) = &self.error {
-            page = page.child(notice::error(err, cx));
+        let staged = !manager && !st["cutout"].is_object() && !ew["reviewId"].is_string();
+        if !staged && !self.studio.pictures.is_empty() {
+            self.drop_pictures(window, cx);
         }
         if st["cutout"].is_object() {
             return page.child(self.wizard(st, window, cx)).into_any_element();
@@ -2515,17 +2695,18 @@ impl Sections {
         let active = find(&st["canvases"], &self.studio.canvas);
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));
         let dual = self.studio.dual && vertical["inspectedId"].is_string();
-        // Page chrome, transport, stage insets and one complete mixer strip.
-        // At narrow widths the lists sit above the mixer. On wide windows
-        // stage controls use the letterbox margins and cost no canvas height.
-        let rail = width >= 1000.;
-        let (tools, actions) = self.stage_tools(st, active, width, cx);
+        // Page chrome, the context bar under the stage and one complete mixer strip.
+        // At narrow widths the lists sit above the mixer.
         let stacked = if width < 720. {
             theme::HEADER_ROW_HEIGHT + 3. * CONTROL_HEIGHT + SPACE_XS + SPACE_SM
         } else {
             0.
         };
-        let footer = if rail { 0. } else { CONTROL_HEIGHT + SPACE_SM };
+        let footer = if width < NARROW_BAR {
+            2. * CONTROL_HEIGHT + SPACE_XS + SPACE_SM
+        } else {
+            CONTROL_HEIGHT + SPACE_SM
+        };
         let height = (f32::from(window.viewport_size().height) - 372. - stacked - footer).max(125.);
         let focus = self.studio.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let mut mat = div()
@@ -2565,33 +2746,33 @@ impl Sections {
                 }
                 cx.stop_propagation();
             }));
-        let bar = if rail {
-            mat = mat.child(tools);
-            actions
-        } else {
-            row()
-                .gap(px(SPACE_XS))
-                .flex_nowrap()
-                .child(self.canvas_picker(st, active, width, cx))
-                .child(tools)
-                .child(div().flex_1())
-                .child(actions)
-        };
-        let available = width - SPACE_LG - if rail { 2. * (60. + SPACE_SM) } else { 0. };
-        if dual {
+        let available = width - SPACE_LG;
+        let shown = if dual {
             let left = ((available - SPACE_SM) * 0.72).floor();
-            mat = mat
-                .child(self.surface(&st["canvases"][0], left, height, cx))
-                .child(self.surface(vertical, available - left - SPACE_SM, height, cx));
+            vec![(&st["canvases"][0], left), (vertical, available - left - SPACE_SM)]
         } else {
-            mat = mat.child(self.surface(active, available, height, cx));
-        }
-        page = if rail {
-            page.child(mat.child(bar))
-        } else {
-            page.child(mat).child(bar)
+            vec![(active, available)]
         };
-        page.on_mouse_move(cx.listener(|p, e: &MouseMoveEvent, _, cx| p.drag_move(e, cx)))
+        // Each canvas on screen asks for its live picture at the size it is drawn.
+        let zoom = 1.25_f32.powi(self.studio.zoom.into());
+        let density = window.scale_factor();
+        let mut on_stage = Vec::with_capacity(shown.len());
+        for (c, w) in shown {
+            mat = mat.child(self.surface(c, w, height, cx));
+            let (sw, sh, _) = fitted(&c["size"], w * zoom, height * zoom);
+            let edge = ((sw.max(sh) * density / 64.).ceil() * 64.).clamp(320., 1280.) as u64;
+            on_stage.push((text(&c["id"]).to_owned(), edge));
+        }
+        self.studio
+            .pictures
+            .retain(|cid, _| on_stage.iter().any(|(c, _)| c == cid));
+        self.studio.on_stage.clone_from(&on_stage);
+        for (cid, edge) in on_stage {
+            self.request_frame(&cid, edge);
+        }
+        page.child(mat)
+            .child(self.context_bar(st, active, width, cx))
+            .on_mouse_move(cx.listener(|p, e: &MouseMoveEvent, _, cx| p.drag_move(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|p, _, _, cx| p.finish_drag(false, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|p, _, _, cx| p.finish_drag(false, cx)))
             .child(self.dock(st, active, width, window, cx))

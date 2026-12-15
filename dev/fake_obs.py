@@ -174,6 +174,35 @@ def build_sentinel_png(marker: bytes = PRIVACY_SENTINEL_MARKER) -> bytes:
 
 SENTINEL_PNG_BYTES = build_sentinel_png()
 SENTINEL_PNG_DATA_URI = "data:image/png;base64," + base64.b64encode(SENTINEL_PNG_BYTES).decode("ascii")
+# A 160x90 colour-bar JPEG: what the window's live preview gets for any scene asked as jpg.
+TEST_PATTERN_JPEG_DATA_URI = "data:image/jpeg;base64," + (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdB"
+    "RkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P"
+    "T09PT09PT09PT09PT0//wAARCABaAKADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAA"
+    "AgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6"
+    "Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXG"
+    "x8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREA"
+    "AgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5"
+    "OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPE"
+    "xcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDp6KKKAGTf6pqq1am/1TVVr53N/wCOvT9W"
+    "bU9gqve/6kf71WKr3v8AqR/vVhlv+9w9TmzD/dp+hRooor7s+LIbn+H8agqe5/h/GoK+WzL/AHmXy/JG8PhCqV7/AK4f7tXa"
+    "pXv+uH+7XTkn+9r0Z7/Dv++r0ZXooor7M+/Ks3+tao6km/1rVHXx+K/jz9X+Z0R2CsyX/XP/ALxrTrMl/wBc/wDvGvZ4f/iT"
+    "9DxM8/hw9RtFFFfUnzZ7RRRRXxB0jJv9U1VatTf6pqq187m/8den6s2p7BVe9/1I/wB6rFV73/Uj/erDLf8Ae4epzZh/u0/Q"
+    "o0UUV92fFkNz/D+NQVPc/wAP41BXy2Zf7zL5fkjeHwhVK9/1w/3au1Svf9cP92unJP8Ae16M9/h3/fV6Mr0UUV9mfflWb/Wt"
+    "UdSTf61qjr4/Ffx5+r/M6I7BWZL/AK5/941p1mS/65/9417PD/8AEn6HiZ5/Dh6jaKKK+pPmz2iiiiviDpGTf6pqq1am/wBU"
+    "1Va+dzf+OvT9WbU9gqve/wCpH+9Viq97/qR/vVhlv+9w9TmzD/dp+hRooor7s+LIbn+H8agqe5/h/GoK+WzL/eZfL8kbw+EK"
+    "pXv+uH+7V2qV7/rh/u105J/va9Ge/wAO/wC+r0ZXooor7M+/Ks3+tao6km/1rVHXx+K/jz9X+Z0R2CsyX/XP/vGtOsyX/XP/"
+    "ALxr2eH/AOJP0PEzz+HD1G0UUV9SfNntFFcV/wAJ/wD9Qv8A8mP/ALGj/hP/APqF/wDkx/8AY18RY6Tspv8AVNVWuVfx7vQr"
+    "/ZmM/wDTx/8AY1F/wm//AFDv/I//ANjXjZjg61aqpU1dW8vM0hJJanX1Xvf9SP8AermP+E3/AOod/wCR/wD7Go5/GXmoF/s/"
+    "GDn/AF3/ANjWWBwNeliITnGyT7oxxi9pQlCO7Ru0Vzn/AAlX/Tl/5F/+tR/wlX/Tl/5F/wDrV9Z7WHc+Y/s3E/y/iv8AM3bn"
+    "+H8agrFk8TeZj/Q8Y/6a/wD1qZ/wkX/Tp/5E/wDrV4GNw9SrXlOCunb8jWOAxCXw/iv8zdqle/64f7tZ/wDwkX/Tp/5E/wDr"
+    "VBNrXmuG+z4wMff/APrVvldKdDEKdRWVmevk1KeGxSqVVZWf9aF+isz+1v8Aph/4/wD/AFqP7W/6Yf8Aj/8A9avpvrdHv+Z9"
+    "f9fw/wDN+D/yLM3+tao6qvqG9y3lYz/tf/WpPt3/AEz/APHq+br05Tqyklo2zZZjhrfF+D/yLdZkv+uf/eNWPt3/AEz/APHq"
+    "qu+52bGMnNenk9SOHnJ1dLr+tjy81xNKvCKpu9mFFJmjNe//AGjhv5vwf+R4nJIpUUUV8qbluw/5afh/WrdVLD/lp+H9at0A"
+    "Fa9ZFa9ABVuw/wCWn4f1qpVuw/5afh/WgC3RRRQBrUUUUAXLD/lp+H9at1UsP+Wn4f1q3QAVrVk1rUAFXLD/AJafh/WqdXLD"
+    "/lp+H9aALdFFFAHzFRRRQBbsP+Wn4f1q3VSw/wCWn4f1q3QAVr1kVr0AFW7D/lp+H9aqVbsP+Wn4f1oAt0UUUAa1FFFAFyw/"
+    "5afh/WrdVLD/AJafh/WrdABWtWTWtQAVcsP+Wn4f1qnVyw/5afh/WgC3RRRQB//Z"
+)
 
 
 def parse_plugins(spec: str | Iterable[str] | None) -> set[str]:
@@ -291,6 +320,7 @@ class FakeObsState:
         self.scene_order: list[str] = []
 
         # Plugin-managed outputs
+        self.vertical_scene = "Vertical Live"
         self.vertical_state = {
             "streaming": False,
             "recording": False,
@@ -481,22 +511,56 @@ class FakeObsState:
         return sorted(kinds)
 
     def canvases(self) -> list[dict[str, Any]]:
-        result = [
-            {
-                "canvasUuid": _stable_uuid("canvas:main"),
-                "canvasName": "Main",
-                "width": self.video_settings["baseWidth"],
-                "height": self.video_settings["baseHeight"],
+        """GetCanvasList as obs-websocket 5.7 (OBS 31+) answers it; `width`/`height` kept for older readers."""
+        def canvas(name: str, width: int, height: int, main: bool) -> dict[str, Any]:
+            return {
+                "canvasUuid": _stable_uuid(f"canvas:{name.lower()}"),
+                "canvasName": name,
+                "canvasFlags": {"MAIN": main, "ACTIVATE": True, "MIX_AUDIO": True, "SCENE_REF": True, "EPHEMERAL": False},
+                "canvasVideoSettings": {
+                    "baseWidth": width,
+                    "baseHeight": height,
+                    "outputWidth": width,
+                    "outputHeight": height,
+                    "fpsNumerator": 30,
+                    "fpsDenominator": 1,
+                },
+                "width": width,
+                "height": height,
             }
-        ]
-        if "aitum-vertical" in self.plugins or "aitum-suite" in self.plugins:
-            result.append({
-                "canvasUuid": _stable_uuid("canvas:vertical"),
-                "canvasName": "Vertical",
-                "width": 1080,
-                "height": 1920,
-            })
+
+        result = [canvas("Main", self.video_settings["baseWidth"], self.video_settings["baseHeight"], True)]
+        if self.vertical_canvas():
+            result.append(canvas("Vertical", 1080, 1920, False))
         return result
+
+    def vertical_canvas(self) -> bool:
+        return "aitum-vertical" in self.plugins or "aitum-suite" in self.plugins
+
+    def _canvas_of(self, req_type: str, data: dict[str, Any]) -> str:
+        """The canvas a request names (Main without `canvasUuid`); like OBS 31+, a scene or input of
+        another canvas is not found there."""
+        uuid = data.get("canvasUuid")
+        target = "Main"
+        if uuid is not None:
+            names = {c["canvasUuid"]: c["canvasName"] for c in self.canvases()}
+            if uuid not in names:
+                raise ObsError(STATUS_RESOURCE_NOT_FOUND, f"No canvas was found by the UUID `{uuid}`.")
+            target = names[uuid]
+        if not self.vertical_canvas():
+            return target
+        for key in ("sceneName", "sourceName", "inputName"):
+            name = data.get(key)
+            if not isinstance(name, str):
+                continue
+            scene = self.scenes.get(name)
+            home = scene["canvas"] if scene else ("Main" if name in self.inputs else None)
+            if home is not None and home != target:
+                raise ObsError(
+                    STATUS_RESOURCE_NOT_FOUND,
+                    f"No source was found by the name of `{name}` within the canvas `{target}`.",
+                )
+        return target
 
     def _require_scene(self, scene_name: str | None) -> dict[str, Any]:
         if not scene_name:
@@ -593,6 +657,7 @@ class FakeObsState:
         (event_type, event_intent_bit, event_data).
         """
         events: list[tuple[str, int, dict[str, Any]]] = []
+        canvas = self._canvas_of(req_type, data)
 
         # --- General & introspection ---
         if req_type == "GetVersion":
@@ -643,14 +708,20 @@ class FakeObsState:
 
         # --- Scenes ---
         if req_type == "GetSceneList":
+            # With a vertical canvas its scenes are listed there alone, as OBS 31+ does; Aitum, not
+            # OBS, knows which one it shows.
+            split = self.vertical_canvas()
+            names = [n for n in self.scene_order if not split or self.scenes[n]["canvas"] == canvas]
             scenes = [
                 {
                     "sceneName": name,
                     "sceneUuid": self.scenes[name]["sceneUuid"],
-                    "sceneIndex": idx,
+                    "sceneIndex": None if canvas != "Main" else idx,
                 }
-                for idx, name in enumerate(self.scene_order)
+                for idx, name in enumerate(names)
             ]
+            if canvas != "Main":
+                return {"currentProgramSceneName": None, "currentProgramSceneUuid": None, "scenes": scenes}, events
             return {
                 "currentProgramSceneName": self.current_program_scene,
                 "currentProgramSceneUuid": self.scenes[self.current_program_scene]["sceneUuid"],
@@ -1318,7 +1389,27 @@ class FakeObsState:
         # --- Privacy Sentinel: Screenshot Requests ---
         if req_type == "GetSourceScreenshot":
             self._require_source(data.get("sourceName"))
+            if str(data.get("imageFormat", "")).lower() in ("jpg", "jpeg"):
+                return {"imageData": TEST_PATTERN_JPEG_DATA_URI}, events
             return {"imageData": SENTINEL_PNG_DATA_URI}, events
+
+        if req_type == "PressInputPropertiesButton":
+            name = data.get("inputName")
+            if name not in self.inputs:
+                raise ObsError(STATUS_RESOURCE_NOT_FOUND, f"No source was found by the name of `{name}`.")
+            if self.inputs[name]["inputKind"] != "browser_source" or data.get("propertyName") != "refreshnocache":
+                raise ObsError(STATUS_INVALID_RESOURCE_TYPE, "The property is not a button.")
+            return {}, events
+
+        if req_type == "TriggerMediaInputAction":
+            name = data.get("inputName")
+            if name not in self.inputs:
+                raise ObsError(STATUS_RESOURCE_NOT_FOUND, f"No source was found by the name of `{name}`.")
+            if self.inputs[name]["inputKind"] not in ("ffmpeg_source", "vlc_source"):
+                raise ObsError(STATUS_INVALID_RESOURCE_TYPE, "The input is not a media input.")
+            if not str(data.get("mediaAction", "")).startswith("OBS_WEBSOCKET_MEDIA_INPUT_ACTION_"):
+                raise ObsError(STATUS_INVALID_REQUEST_FIELD, "Unknown media action.")
+            return {}, events
 
         if req_type == "SaveSourceScreenshot":
             self._require_source(data.get("sourceName"))
@@ -1365,6 +1456,17 @@ class FakeObsState:
     def _vendor_aitum_vertical(self, req: str, data: dict[str, Any]) -> dict[str, Any]:
         if req == "status":
             return copy.deepcopy(self.vertical_state)
+        if req == "current_scene":
+            return {"success": True, "scene": self.vertical_scene}
+        if req == "get_scenes":
+            names = [n for n in self.scene_order if self.scenes[n]["canvas"] == "Vertical"]
+            return {"success": True, "scenes": [{"name": n} for n in names]}
+        if req == "switch_scene":
+            name = str(data.get("scene") or "")
+            if self.scenes.get(name, {}).get("canvas") != "Vertical":
+                return {"success": False, "error": f"Scene not found: {name}"}
+            self.vertical_scene = name
+            return {"success": True}
         if req == "start_streaming":
             self.vertical_state["streaming"] = True
             return {"success": True, "streaming": True}
@@ -1473,6 +1575,8 @@ _SUPPORTED_REQUESTS = [
     "CreateSceneItem",
     "CreateSourceFilter",
     "GetCanvasList",
+    "PressInputPropertiesButton",
+    "TriggerMediaInputAction",
     "GetCurrentPreviewScene",
     "GetCurrentProgramScene",
     "GetGroupSceneItemList",

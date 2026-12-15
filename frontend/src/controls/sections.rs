@@ -395,6 +395,12 @@ impl Sections {
                         cx.notify();
                     });
                 }
+            } else if self.domain == "stream" {
+                // The Stream page keeps its room for the stage: what failed is a short red notice.
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(err.summary_line()),
+                    cx,
+                );
             } else {
                 self.error = Some(err);
             }
@@ -2032,6 +2038,74 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
                 div().size_full().p_4().children(self.0.clone())
             }
+        }
+
+        #[gpui_kit::test]
+        fn the_stream_page_asks_one_live_picture_per_canvas_on_screen(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let canvas = |id: &str, w: u64, h: u64, sample: bool| {
+                json!({"id": id, "name": id, "size": {"width": w, "height": h}, "inspectedId": format!("s-{id}"),
+                    "canSample": sample, "scenes": [{"id": format!("s-{id}"), "name": "Scene", "items": []}]})
+            };
+            let model = json!({"domain": "stream", "sections": [], "studio": {
+                "connectionId": "c1", "generation": 4, "revision": 1, "state": "ready",
+                "canvases": [canvas("main", 1920, 1080, true), canvas("cv", 1080, 1920, false)],
+                "secondaryCanvasId": "cv", "connections": [], "mixer": [], "transport": {}}});
+            let host_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SectionsHost>>>> = Default::default();
+            let s = host_slot.clone();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(1280.), px(820.)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        let host = cx.new(|_| SectionsHost(None));
+                        *s.borrow_mut() = Some(host.clone());
+                        host
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            let host = host_slot.borrow().clone().expect("host created");
+            crate::SENT.with_borrow_mut(Vec::clear);
+            cx.update_window(window.into(), |_, window, cx| {
+                let sections = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                host.update(cx, |host, cx| {
+                    host.0 = Some(sections);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            let frames = || {
+                crate::SENT.with_borrow(|sent| {
+                    sent.iter()
+                        .filter(|r| r["request"] == "StreamerzStudioFrame" && r["canvasId"].is_string())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            };
+            for _ in 0..2 {
+                cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            // The main canvas asks once (a second frame waits for the first); a canvas OBS can't picture asks nothing.
+            let asked = frames();
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(asked[0]["canvasId"], "main");
+            assert_eq!(asked[0]["sceneId"], "s-main");
+            assert_eq!(asked[0]["generation"], 4);
+            assert!(asked[0]["maxEdge"].as_u64().is_some_and(|e| (320..=1280).contains(&e)));
         }
 
         #[gpui_kit::test]

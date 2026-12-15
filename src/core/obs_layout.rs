@@ -279,12 +279,29 @@ struct Reader<'a> {
     filters: bool,
     http_port: u16,
     settings: HashMap<String, Value>,
+    /// The canvas (OBS 31+) whose scenes are read; None for the main one. Inputs are shared by every
+    /// canvas, so only requests that name a scene carry it.
+    canvas: Option<String>,
 }
 
 impl<'a> Reader<'a> {
     async fn ask(&self, kind: &str, data: Value) -> Result<Value, String> {
         debug_assert!(!is_screenshot(kind));
         self.obs.send_request(self.connection, kind, data).await
+    }
+
+    /// A request that names a scene: on another canvas, tried there first, then on the main one (a
+    /// main scene nested in a vertical one).
+    async fn ask_scene(&self, kind: &str, mut data: Value) -> Result<Value, String> {
+        if let Some(canvas) = &self.canvas {
+            data["canvasUuid"] = canvas.clone().into();
+            let got = self.ask(kind, data.clone()).await;
+            if got.is_ok() {
+                return got;
+            }
+            data.as_object_mut().map(|d| d.remove("canvasUuid"));
+        }
+        self.ask(kind, data).await
     }
 
     /// The settings of a browser or colour source: never of any other kind.
@@ -313,7 +330,7 @@ impl<'a> Reader<'a> {
             } else {
                 "GetSceneItemList"
             };
-            let got = self.ask(kind, json!({"sceneName": scene})).await?;
+            let got = self.ask_scene(kind, json!({"sceneName": scene})).await?;
             let mut list: Vec<Value> = got["sceneItems"].as_array().cloned().unwrap_or_default();
             list.sort_by_key(|item| item["sceneItemIndex"].as_i64().unwrap_or(0));
             let mut items = Vec::with_capacity(list.len());
@@ -378,9 +395,13 @@ impl<'a> Reader<'a> {
         item.insert("category".into(), category.into());
         item.insert("private".into(), private(category).into());
         if self.filters && category != "audio" {
-            let list = self
-                .ask("GetSourceFilterList", json!({"sourceName": name}))
-                .await
+            let data = json!({"sourceName": name});
+            let list = if matches!(category, "scene" | "group") {
+                self.ask_scene("GetSourceFilterList", data).await
+            } else {
+                self.ask("GetSourceFilterList", data).await
+            };
+            let list = list
                 .map(|v| v["filters"].as_array().cloned().unwrap_or_default())
                 .unwrap_or_default();
             let filters: Vec<Value> = list
@@ -406,17 +427,28 @@ fn count(items: &[Value], counts: &mut Map<String, Value>) {
 }
 
 /// The layout of one scene (`scene`, default the program scene) on the connection given (None: the
-/// first connected). `filters` (default true) lists each item's filters.
+/// first connected). `filters` (default true) lists each item's filters. `canvasUuid` reads a scene of
+/// another canvas, whose size comes in `canvasVideoSettings` (as `GetCanvasList` gives it).
 pub async fn read(obs: &dyn ObsPort, connection: Option<&str>, ask: &Value, http_port: u16) -> Result<Value, String> {
+    let canvas = ask["canvasUuid"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
     let mut reader = Reader {
         obs,
         connection,
         filters: ask["filters"] != false,
         http_port,
         settings: HashMap::new(),
+        canvas: canvas.clone(),
     };
-    let video = reader.ask("GetVideoSettings", json!({})).await?;
-    let list = reader.ask("GetSceneList", json!({})).await?;
+    let (video, list) = match &canvas {
+        Some(uuid) => (
+            ask["canvasVideoSettings"].clone(),
+            reader.ask("GetSceneList", json!({"canvasUuid": uuid})).await?,
+        ),
+        None => (
+            reader.ask("GetVideoSettings", json!({})).await?,
+            reader.ask("GetSceneList", json!({})).await?,
+        ),
+    };
     let mut scenes: Vec<(i64, String)> = list["scenes"]
         .as_array()
         .into_iter()

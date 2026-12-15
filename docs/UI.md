@@ -137,7 +137,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A hint or a scope warning under a heading, a toolbar or a button row | `notice::note` (12/16, quiet); a page's own guide: `page::guide` | a text styled by hand |
 | A small tag in a row (a lock, a retry time, the default star) | `pill` in `list.rs` (11/14, quiet, 4px padding) | a box drawn by hand |
 | A page's "Show" selector | `tabs.rs` (`bar`) | buttons of its own |
-| The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square) | an icon and text placed by hand, or `button_body` in a fixed-width button that keeps its label padding (it cuts the icon off) |
+| The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square; `filled` for a button that may be primary, whose icon then takes the button's text colour) | an icon and text placed by hand, or a quiet grey icon on a primary button (it vanishes) |
 | Loading remote pictures in batches | `images.rs` (`Pictures`: bounded cache, queue or computed set, `"images"` requests) | a per-control image map and request loop |
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
@@ -535,11 +535,19 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   header tabs (`Assistant`, `Agents`, `MCP Server`) rendered once in the page header (`tabs_in_head`); the
   `Assistant` tab embeds the full workspace and hides the floating button so it never overlaps the composer.
 - **OBS Stream Studio**: lives on the Stream page with a single compact 40 px top bar switching between
-  `OBS Studio` and `Live Manager`. The canvas renders direct-manipulation layers (drag, 8-handle resize,
-  Alt-drag crop, magnetic snapping, zoom/fit, right-click Transform) with default privacy censoring for capture
-  and camera sources and zero screenshot polling. The Audio Mixer subscribes to live stereo `InputVolumeMeters`
-  only while Stream Studio is visible, updating isolated per-fader VU entities at 20 Hz without redrawing the
-  canvas. Layout breakpoints measure `self.fit` cleanly down to 620 px with zero horizontal overflow.
+  `OBS Studio` and `Live Manager`. Each canvas on screen (main, and the Aitum Vertical canvas in `9:16` or
+  `Dual`) shows OBS's own live picture of its scene, asked one at a time per canvas (at most 10 a second, at
+  the drawn size up to 1280 px) only while the stage is on screen; each picture is its own entity, so a new
+  one redraws nothing else. The layers sit on it as outlines: the hovered one thin, the selected one with its
+  8 handles (drag, resize, Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until the first
+  picture comes (or when OBS can't give one) the layers are drawn from the layout. Under the stage one
+  context bar, as OBS has it: the selected layer's name, Transform, Refresh (browser sources), Play, Pause
+  and Restart (media), Cutout, Filters, Edit overlay (Streamerz overlays) and More; zoom, fit, snapping and
+  refresh at its right. Below 1000 px it takes two rows (canvases and view first). Failed studio actions are
+  red notifications, never a card above the stage. The Audio Mixer subscribes to live stereo
+  `InputVolumeMeters` only while Stream Studio is visible, updating isolated per-fader VU entities at 20 Hz
+  without redrawing the canvas. Layout breakpoints measure `self.fit` cleanly down to 620 px with zero
+  horizontal overflow.
 - **Overlay Generator and inline Code tab**: Overlays adds a 3-step generator (brand palette with 5-color
   preset thumbnails and WCAG 2.2 contrast readout, template picker, name/aspect ratio), Duplicate overlay, and
   a Code tab with compare-and-swap save and bounded undo/redo history (shared 4 MiB cap).
