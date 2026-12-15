@@ -271,7 +271,8 @@ jobs:
           if-no-files-found: error
 
   # Every unit test on real Windows (the Windows-only ones too: DPAPI, the Run key, Toolhelp, the file
-  # watcher, Windows line endings), beside the release build instead of after it, and without its LTO.
+  # watcher, Windows line endings, the leaf crates' with `--lib`), beside the release build instead of
+  # after it, and without its LTO.
   windows-test:
     needs: [version]
     if: needs.version.outputs.reuse == '' && (github.event_name != 'push' || needs.version.outputs.tag != '') && !github.event.pull_request.draft
@@ -289,7 +290,7 @@ jobs:
           cache-all-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the unit tests on Windows
-        run: cargo test --profile ci-test --locked --bin Streamerz
+        run: cargo test --profile ci-test --locked --bin Streamerz --lib
       - name: Prune transient build artifacts before caching
         run: |
           rm -rf target/ci-test/incremental 2>/dev/null || true
@@ -339,7 +340,7 @@ jobs:
           - cache: windows-release
             build: cargo build --release --locked --bin Streamerz
           - cache: windows-test
-            build: cargo test --profile ci-test --locked --bin Streamerz --no-run
+            build: cargo test --profile ci-test --locked --bin Streamerz --lib --no-run
     steps:
       - uses: actions/checkout@v4
         with:

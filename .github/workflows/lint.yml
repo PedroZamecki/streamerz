@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo fmt --check && cargo fmt --check --manifest-path voice/Cargo.toml
+      - run: cargo fmt --all --check && cargo fmt --check --manifest-path voice/Cargo.toml
       - uses: ./.github/actions/linux-deps
         with:
           cache-key: apt-deps-lint-v1-${{ runner.os }}
@@ -44,7 +44,8 @@ jobs:
           shared-key: "linux-lint"
           cache-all-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --profile ci-test --locked
+      # The program and its leaf crates (crates/); the window's tests need test-support (clippy job).
+      - run: cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked
       - name: Prune transient build artifacts before caching
         run: |
           rm -rf target/ci-test/incremental target/debug/incremental 2>/dev/null || true
@@ -68,7 +69,7 @@ jobs:
           shared-key: "linux-clippy"
           cache-all-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --profile ci-test --all-targets --locked -- -D warnings
+      - run: cargo clippy --profile ci-test --workspace --all-targets --locked -- -D warnings
       - run: cargo test --profile ci-test -p streamerz-frontend --features test-support --locked
       - run: cargo test --manifest-path voice/Cargo.toml --locked
       - run: cargo clippy --manifest-path voice/Cargo.toml --all-targets --locked -- -D warnings
