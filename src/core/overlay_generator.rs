@@ -2807,6 +2807,8 @@ mod tests {
             assert!(!html.contains("w-camera") && !html.contains("start-clock"));
             // Each widget's script runs in its own block, then the page places and shows them.
             let js = file("overlay.js");
+            assert!(js.contains("sz.preview && list") && js.contains("streamerz.chat("));
+            assert!(crate::package::checks(&config, &group).is_empty());
             assert!(js.contains(r#"const widgets = ["goal", "chat"];"#));
             assert_eq!(js.matches("\n  {\n").count(), 2);
             // Every widget gets its own settings, box and switch, and the page asks only for what they need.

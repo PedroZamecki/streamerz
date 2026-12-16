@@ -1221,7 +1221,7 @@ html, body {{
   overflow: hidden;
   background: transparent;
   color: var(--sz-text);
-  font-family: var(--sz-font);
+  font-family: var(--sz-font), sans-serif;
   font-size: var(--sz-size);
   line-height: 1.35;
   -webkit-font-smoothing: antialiased;
@@ -1406,6 +1406,7 @@ body.preset-game .band {{
   flex-direction: column;
   justify-content: flex-end;
 }}
+.chat-shell:has(.chat-list:empty) {{ visibility: hidden; }}
 .chat-list {{
   display: flex;
   flex-direction: column;
@@ -1413,15 +1414,14 @@ body.preset-game .band {{
   overflow: hidden;
 }}
 .chat-item {{
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+  display: block;
   padding: 6px 10px;
   border-radius: 8px;
   background: color-mix(in srgb, var(--sz-bg) 52%, transparent);
   text-align: left;
   overflow-wrap: anywhere;
 }}
+.chat-tag, .chat-user {{ margin-right: 8px; }}
 .chat-tag {{
   font-size: 0.7em;
   font-weight: 700;
@@ -1700,7 +1700,7 @@ fn widget_js(kind: OverlayType) -> &'static str {
     applyBase(settings);
     enqueue({ user: "ana_plays", kind: "follow", event: "Followed the channel" });
   }
-  if (sz && typeof sz.alerts === "function") sz.alerts(enqueue);
+  if (sz && typeof sz.alerts === "function") window.streamerz.alerts(enqueue);
   if (sz && typeof sz.control === "function") {
     sz.control("paused", (v) => { paused = Boolean(v); if (!paused) showNext(); });
     sz.control("skip", () => { clearTimeout(timer); active = null; if (card) card.classList.add("hidden"); showNext(); });
@@ -1737,12 +1737,12 @@ fn widget_js(kind: OverlayType) -> &'static str {
     applyBase(settings);
   }
   if (sz && typeof sz.chat === "function") {
-    sz.chat(pushLine, { history: 6 });
+    window.streamerz.chat(pushLine, { history: 6 });
   }
   if (sz && typeof sz.control === "function") {
     sz.control("clear", () => { if (list) list.replaceChildren(); });
   }
-  if (list && list.children.length === 0) {
+  if (sz && sz.preview && list && list.children.length === 0) {
     pushLine({ platform: "twitch", user: "ana_plays", text: "Chat overlay connected." });
     pushLine({ platform: "youtube", user: "Leo Martins", text: "Multi-platform messages appear here." });
   }
@@ -1791,13 +1791,13 @@ fn widget_js(kind: OverlayType) -> &'static str {
   if (sz && typeof sz.onSettings === "function") sz.onSettings(applyGoal);
   else applyGoal(settings);
   if (sz && typeof sz.alerts === "function") {
-    sz.alerts((ev) => {
+    window.streamerz.alerts((ev) => {
       if (!ev) return;
       const wanted = String(settings.goalKind || "follow");
       if (ev.kind === wanted || wanted === "any") {
         current += 1;
         draw();
-        if (!sz.testing && typeof sz.set === "function") sz.set("goalCurrent", current);
+        if (!sz.testing && typeof sz.set === "function") window.streamerz.set("goalCurrent", current);
       }
     });
   }
@@ -1892,7 +1892,7 @@ fn widget_js(kind: OverlayType) -> &'static str {
   if (sz && typeof sz.onSettings === "function") sz.onSettings((s) => { applyBase(s); drawPoll(); });
   else { applyBase(settings); drawPoll(); }
   if (sz && typeof sz.chat === "function") {
-    sz.chat((line) => {
+    window.streamerz.chat((line) => {
       const m = String(line && line.text || "").trim();
       if (m === "1" || m === "2" || m === "3") {
         votes[Number(m) - 1] += 1;

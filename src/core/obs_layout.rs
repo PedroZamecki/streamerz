@@ -102,6 +102,7 @@ pub fn category(kind: &str, source_type: &str, is_group: bool) -> &'static str {
         | "av_capture_input"
         | "macos-avcapture"
         | "macos-avcapture-fast"
+        | "pipewire-camera-source"
         | "droidcam_obs" => "camera",
         "game_capture" | "vkcapture-source" | "spout_capture" | "syphon-input" => "game",
         "monitor_capture"
@@ -321,7 +322,10 @@ fn browser_target(url: &str, local_file: Option<&str>, ours: &Ours) -> Value {
                     .any(|mark| mark == crate::overlays::obs_mark(&ours.key, &group));
             let host_lower = host.to_ascii_lowercase();
             let here = matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
-            let known = !https && (port == ours.port || (here && ours.groups.contains(&group)));
+            let known = !https
+                && here
+                && !query.split('&').any(|kv| kv.split('=').next() == Some("streamerz"))
+                && (ours.groups.contains(&group) || (ours.key.is_empty() && port == ours.port));
             if !group.is_empty() && group != crate::overlays::BUILT_IN && file != "-/controls" && (marked || known) {
                 return json!({"overlay": {"name": group, "file": crate::commands::url_decode(file), "page": page}});
             }
@@ -1071,6 +1075,12 @@ mod tests {
         );
         assert_eq!(name("http://localhost:9000/overlays/Gone/index.html"), None);
         assert_eq!(name("http://192.168.0.9:9000/overlays/Box/index.html"), None);
+        assert_eq!(name("http://other.example:7474/overlays/Box/index.html"), None);
+        assert_eq!(
+            name("http://localhost:7474/overlays/Box/index.html?streamerz=wrong"),
+            None
+        );
+        assert_eq!(name("http://localhost:7474/overlays/Gone/index.html"), None);
         // A page saved to disk: its own token makes it, a copied one with another token doesn't.
         let dir = std::env::temp_dir().join(format!("streamerz-saved-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
