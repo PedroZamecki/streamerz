@@ -3662,7 +3662,10 @@ mod tests {
             assert_eq!(asked[1]["imageWidth"], 640);
             assert_eq!(asked[1]["imageCompressionQuality"], 50);
             let view = &engine.config().window.studio_view;
-            assert_eq!((view.quality, view.layers.get("Cam").copied()), (0, Some(0)));
+            assert_eq!(
+                (view.quality, view.layers.get("Cam").copied()),
+                (0, Some(crate::LayerRate::Fps(0)))
+            );
             crate::core::obs_studio::visible(false);
         });
     }

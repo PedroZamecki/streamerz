@@ -722,3 +722,14 @@ test("words applies emote modifiers, stacks zero-width overlays, and renders che
   assert.equal(cheer.children[1].textContent, "100");
   assert.equal(cheer.children[1].style.color, "#9c3ee8");
 });
+
+test("the Stream page can read a value without writing twice or sending chat", async () => {
+  const { streamerz, state } = loadClient({ search: "?stage=1" });
+  await streamerz.set("score", 1);
+  await streamerz.say("hello");
+  await streamerz.run("start");
+  await streamerz.control.set("visible", false);
+  assert.equal(state.calls.length, 0);
+  await streamerz.get("score");
+  assert.equal(state.calls.length, 1);
+});

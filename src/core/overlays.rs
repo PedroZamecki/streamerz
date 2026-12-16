@@ -52,7 +52,10 @@ pub fn layer_info(c: &crate::Config, group: &str, file: &str) -> Option<Value> {
     } else {
         overlays::list(c).into_iter().find(|(g, _)| g == group)?.1
     };
-    Some(json!({"id": row_id(group, &file), "controls": groups::controls(c, group).len()}))
+    let controls = groups::controls(c, group);
+    let quick:Vec<_>=controls.iter().filter(|(c,_)| matches!(c.kind.as_str(),"toggle"|"button")).take(24)
+        .map(|(c,v)|json!({"name":c.name,"label":c.shown_label(),"checked":if c.kind=="toggle"{v.as_bool()}else{None}})).collect();
+    Some(json!({"id": row_id(group, &file), "controls": controls.len(),"quick":quick}))
 }
 
 /// The group and file a row id names, when that page is still there.

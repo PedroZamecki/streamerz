@@ -12,7 +12,10 @@
 //! The Plugin Doctor checks OBS plugins and the WebSocket connection read-only (request and kind lists, vendor requests that
 //! only read) and says what each one enables here, with the publisher's page.
 
+mod create;
+mod render;
 use super::obs_masks as masks;
+use crate::LayerRate;
 use crate::{engine::Engine, i18n::tr, ports::ObsPort};
 use serde_json::{json, Map, Value};
 use std::{
@@ -708,6 +711,7 @@ pub(crate) fn meter_event(conn: &str, inputs: &serde_json::value::RawValue) {
 pub fn visible(on: bool) {
     ACTIVE.set(on.then(crate::host::windows_closed));
     if !on {
+        render::close();
         HIDDEN.with(|hidden| hidden.notify_waiters());
         stop_meters();
         SNAP.with_borrow_mut(|s| {
@@ -746,6 +750,7 @@ pub(super) fn active() -> bool {
 }
 
 fn bump(conn: &str) {
+    render::clear();
     if METERS.with_borrow(|m| m.conn == conn) {
         stop_meters();
     }
@@ -879,6 +884,11 @@ pub fn observe(conn: &str, event: &str, data: &Value) {
             // What a source shows changed (a text, an image file): the window reads it again.
             "InputSettingsChanged" => {
                 let name = text("inputName");
+                if s.inputs.iter().any(|(n, k)| {
+                    n == &name && matches!(super::obs_layout::category(k, "", false), "browser" | "color")
+                }) {
+                    s.stale = true;
+                }
                 bump_settings(&mut s.layout["items"], &name);
                 if let Some(p) = s.portrait.as_mut() {
                     bump_settings(&mut p.layout["items"], &name);
@@ -1595,6 +1605,24 @@ fn layer_json(item: &Value, parent: &str, revision: u64, owned: &[(String, i64)]
     })
 }
 
+/// Inactive media and unconfigured captures report 0 x 0 until OBS shows them.
+/// Keep the layout editable using their bounds, or the canvas when unbounded.
+fn preview_size(item: &Value, base: Option<masks::Size>) -> Option<(u32, u32)> {
+    let pair = |v: &Value, w: &str, h: &str| {
+        let side = |key: &str| v[key].as_f64().filter(|n| n.is_finite() && *n >= 1.).map(|n| n as u32);
+        Some((side(w)?, side(h)?))
+    };
+    pair(item, "sourceWidth", "sourceHeight").or_else(|| {
+        if !matches!(
+            item["category"].as_str(),
+            Some("game" | "window" | "screen" | "media" | "camera")
+        ) {
+            return None;
+        }
+        pair(&item["transform"], "boundsWidth", "boundsHeight").or_else(|| base.map(|s| (s.width, s.height)))
+    })
+}
+
 /// Items topmost first (as OBS's own list shows them), each with its index from the top.
 fn layers(snap: &Snap, owned: &[(String, i64)]) -> Vec<Value> {
     let scene = snap.inspected.clone().unwrap_or_default();
@@ -1604,7 +1632,22 @@ fn layers(snap: &Snap, owned: &[(String, i64)]) -> Vec<Value> {
             items
                 .iter()
                 .rev()
-                .map(|i| layer_json(i, &scene, snap.revision, owned))
+                .map(|i| {
+                    let mut layer = layer_json(i, &scene, snap.revision, owned);
+                    if layer["sourceSize"].is_null() {
+                        if let Some((w, h)) = preview_size(i, snap.base) {
+                            let mut t = i["transform"].clone();
+                            if t.is_object() {
+                                t["sourceWidth"] = w.into();
+                                t["sourceHeight"] = h.into();
+                                layer["geometry"] = super::obs_layout::geometry(&t);
+                                layer["sourceSize"] = json!({"width":w,"height":h});
+                                layer["estimated"] = true.into();
+                            }
+                        }
+                    }
+                    layer
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1985,6 +2028,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "layerId": layer, "telemetry": telemetry, "transport": transport, "canvases": canvases,
         "inputs": inputs, "mixer": mixer, "plugins": plugins, "doctor": doctor,
         "feed": "chat", "cutout": draft, "profiles": profiles, "receipts": receipts,
+        "create": chosen.as_ref().map(|c|create::choices(&engine.config(),c.local)),
         "preview": preview_json(&engine.config().window.studio_view),
         "actions": [
             action("studio.refresh", copy("btn.refresh"), "refresh-cw", chosen.is_none().then_some("doctor.offline")),
@@ -2002,7 +2046,8 @@ const LAYER_RATES: [u8; 7] = [0, 1, 2, 5, 10, 15, 30];
 /// How the Stream page shows the canvases, as the window and assistants read it.
 fn preview_json(v: &crate::StudioView) -> Value {
     json!({"mode": if v.raw { "raw" } else { "drawn" }, "fps": v.fps, "quality": v.quality,
-        "layerFps": v.layer_fps, "layers": v.layers, "feedRates": FEED_RATES, "layerRates": LAYER_RATES})
+        "placeholders":v.placeholders.keys().collect::<Vec<_>>(),
+        "webPages":v.web_pages, "localMedia":v.local_media, "layerFps": v.layer_fps, "layers": v.layers, "feedRates": FEED_RATES, "layerRates": LAYER_RATES})
 }
 
 /// Changes how the preview is shown: `mode` (drawn or raw), `fps` and `quality` of the raw feed,
@@ -2023,11 +2068,37 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
             .filter(|n| rates.contains(n))
             .ok_or_else(|| format!("pick one of {rates:?}"))
     };
+    let layer_rate = |v: &Value| {
+        if v == "still" {
+            Ok(LayerRate::Still)
+        } else {
+            rate(v, &LAYER_RATES).map(LayerRate::Fps)
+        }
+    };
+    if value.get("webPages").is_some() {
+        next.web_pages = flag(value, "webPages")?;
+    }
+    if value.get("localMedia").is_some() {
+        next.local_media = flag(value, "localMedia")?;
+    }
     if let Some(layer) = value["layer"].as_str() {
-        if value["fps"].is_null() {
+        if let Some(path) = value.get("placeholder") {
+            if path.is_null() {
+                next.placeholders.remove(layer);
+            } else {
+                let path = path.as_str().ok_or(tr("studio.invalid_source"))?;
+                if !std::path::Path::new(path).is_absolute()
+                    || picture_file("image_source", &json!({"file":path}))["kind"] != "file"
+                    || (next.placeholders.len() >= 64 && !next.placeholders.contains_key(layer))
+                {
+                    return Err(tr("studio.invalid_source").into());
+                }
+                next.placeholders.insert(layer.into(), path.into());
+            }
+        } else if value["fps"].is_null() {
             next.layers.remove(layer);
         } else {
-            next.layers.insert(layer.into(), rate(&value["fps"], &LAYER_RATES)?);
+            next.layers.insert(layer.into(), layer_rate(&value["fps"])?);
         }
         // Bounded: past 64 sources, the first by name goes.
         while next.layers.len() > 64 {
@@ -2035,10 +2106,13 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
             next.layers.remove(&first);
         }
     } else if !value["fps"].is_null() {
-        next.fps = rate(&value["fps"], &FEED_RATES)?;
+        next.fps = value["fps"]
+            .as_u64()
+            .filter(|n| (1..=30).contains(n))
+            .ok_or("fps must be between 1 and 30")? as u8;
     }
     if !value["layerFps"].is_null() {
-        next.layer_fps = rate(&value["layerFps"], &LAYER_RATES)?;
+        next.layer_fps = layer_rate(&value["layerFps"])?;
     }
     if !value["quality"].is_null() {
         next.quality = value["quality"]
@@ -2048,6 +2122,7 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
     }
     let shown = preview_json(&next);
     if engine.config().window.studio_view != next {
+        render::clear();
         engine.change(|c| c.window.studio_view = next);
     }
     Ok(json!({"preview": shown}))
@@ -2057,11 +2132,18 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
 fn with_overlays(mut canvases: Vec<Value>, config: &crate::Config) -> Vec<Value> {
     fn walk(items: &mut Value, config: &crate::Config) {
         for item in items.as_array_mut().into_iter().flatten() {
+            if item["name"]
+                .as_str()
+                .is_some_and(|n| config.window.studio_view.placeholders.contains_key(n))
+            {
+                item["placeholder"] = true.into();
+            }
             if let Some(group) = item["overlay"]["name"].as_str().map(str::to_owned) {
                 let file = item["overlay"]["file"].as_str().unwrap_or_default().to_owned();
                 if let Some(info) = super::overlays::layer_info(config, &group, &file) {
                     item["overlay"]["id"] = info["id"].clone();
                     item["overlay"]["controls"] = info["controls"].clone();
+                    item["overlay"]["quick"] = info["quick"].clone();
                 }
             }
             walk(&mut item["children"], config);
@@ -2175,6 +2257,17 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
     };
     let one = |kind: &'static str, data: Value| Ok(vec![(kind, data)]);
     match action {
+        "scene.create" => {
+            let name = create::name(value)?;
+            if snap.scenes.iter().any(|n| n == name) || snap.inputs.iter().any(|(n, _)| n == name) {
+                return Err(tr("studio.name_taken").into());
+            }
+            one("CreateScene", json!({"sceneName":name}))
+        }
+        "layer.create" => {
+            let (kind, data) = create::input(snap, value)?;
+            one(kind, data)
+        }
         "scene.activate" => {
             let name = scene_name(snap, item_id).ok_or_else(|| tr("studio.changed").to_owned())?;
             if snap.canvas_uuid.is_some() {
@@ -2753,6 +2846,27 @@ async fn run_inner(
     let conn = scope(engine, value)?;
     match action {
         // A test of the Streamerz overlay this layer shows: OBS reloads it first when it isn't open.
+        "layer.control" => {
+            let group = SNAP
+                .with_borrow(|all| {
+                    let snap = all.get(&conn)?;
+                    let target = target_canvas(snap, value["canvasId"].as_str().unwrap_or("main")).ok()?;
+                    let scene = target.inspected.as_ref()?;
+                    if snap.stale
+                        || value["revision"] != snap.revision
+                        || value["generation"] != snap.generation
+                        || value["sceneId"] != oid("s", &[scene])
+                    {
+                        return None;
+                    }
+                    let (_, item) = find_layer(&target.layout["items"], scene, item_id)?;
+                    item["overlay"]["name"].as_str().map(str::to_owned)
+                })
+                .ok_or(tr("studio.changed"))?;
+            let name = value["control"].as_str().ok_or(tr("studio.changed"))?;
+            engine.overlay_control_set(&group, name, &value["value"], origin, false)?;
+            return Ok(json!({"accepted":true}));
+        }
         "layer.test_overlay" => {
             let group = SNAP.with_borrow(|all| {
                 let snap = all.get(&conn)?;
@@ -2800,6 +2914,28 @@ async fn run_inner(
     if action.starts_with("cutout.") {
         return cutout(engine, &conn, action, item_id, value, origin).await;
     }
+    let mut prepared;
+    let value =
+        if action == "layer.create" && matches!(value["kind"].as_str(), Some("overlay" | "image" | "video" | "html")) {
+            if !connections(engine).iter().any(|c| c.id == conn && c.local) {
+                return Err(tr("studio.invalid_source").into());
+            }
+            prepared = value.clone();
+            if value["kind"] == "overlay" {
+                let c = engine.config();
+                let (g, f) = crate::overlays::list(&c)
+                    .into_iter()
+                    .find(|(g, f)| value["group"] == *g && value["file"] == *f)
+                    .ok_or(tr("studio.changed"))?;
+                if !c.http.auto_start {
+                    return Err(tr("overlays.test.closed").into());
+                }
+                prepared["obsOverlay"] = crate::overlays::obs_source(&c, &g, &f).1;
+            }
+            &prepared
+        } else {
+            value
+        };
     let (requests, activated) = SNAP.with_borrow(|all| -> Result<_, String> {
         let snap = all.get(&conn).ok_or_else(|| tr("studio.changed").to_owned())?;
         if value["generation"].as_u64() != Some(snap.generation)
@@ -2829,7 +2965,7 @@ async fn run_inner(
         };
         let target = target_canvas(snap, value["canvasId"].as_str().unwrap_or("main"))?;
         if (action.starts_with("layer.")
-            || action == "scene.activate"
+            || matches!(action, "scene.activate" | "scene.create")
             || action.starts_with("mixer.")
             || action == "filter.enabled")
             && value["revision"].as_u64() != Some(snap.revision)
@@ -2909,7 +3045,25 @@ async fn run_inner(
         })
         .flatten();
     let mut sent = Vec::new();
-    for (kind, data) in requests {
+    for (kind, mut data) in requests {
+        if kind == "CreateInput" && matches!(value["kind"].as_str(), Some("text" | "color")) {
+            let kinds = ask(port.as_ref(), &conn, "GetInputKindList", json!({"unversioned":false}))
+                .await
+                .map_err(|_| tr("studio.failed"))?;
+            let supported = kinds["inputKinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|k| {
+                    super::obs_layout::category(k, "", false) == value["kind"]
+                        && (value["kind"] == "color"
+                            || k.starts_with("text_ft2_source")
+                            || k.starts_with("text_gdiplus"))
+                })
+                .ok_or(tr("studio.invalid_source"))?;
+            data["inputKind"] = supported.into();
+        }
         if let Err(e) = ask(port.as_ref(), &conn, kind, data).await {
             SNAP.with_borrow_mut(|s| {
                 if let Some(s) = s.get_mut(&conn) {
@@ -2940,6 +3094,12 @@ async fn run_inner(
         }
     }
     // Structural edits are read back; small ones arrive as OBS events.
+    if action == "scene.create" {
+        PICK.with_borrow_mut(|p| {
+            p.scene = Some(create::name(value).unwrap_or_default().to_owned());
+            p.layer = None;
+        });
+    }
     // A vertical scene leaves the main canvas's pick alone.
     if action == "scene.activate" && activated.is_some() {
         PICK.with_borrow_mut(|p| {
@@ -2947,11 +3107,20 @@ async fn run_inner(
             p.layer = None;
         });
     }
+    if matches!(action, "layer.media" | "layer.refresh") {
+        SNAP.with_borrow(|all| {
+            let snap = all.get(&conn)?;
+            let target = target_canvas(snap, value["canvasId"].as_str().unwrap_or("main")).ok()?;
+            let (_, item) = find_layer(&target.layout["items"], target.inspected.as_ref()?, item_id)?;
+            render::command(item["name"].as_str()?, value["op"].as_str());
+            Some(())
+        });
+    }
     // Refreshing a page or playing a video changes no layout: nothing to read back.
     if action.starts_with("layer.") && !matches!(action, "layer.refresh" | "layer.media")
         || matches!(
             action,
-            "scene.activate" | "studio.mode" | "filter.enabled" | "studio.chooseTransition"
+            "scene.create" | "scene.activate" | "studio.mode" | "filter.enabled" | "studio.chooseTransition"
         )
     {
         SNAP.with_borrow_mut(|s| {
@@ -3584,6 +3753,10 @@ fn every(fps: u8) -> Duration {
 /// snapshot being read, nothing is asked (`skipped`) and the window asks again with its next model.
 /// A layer set to no pictures answers `off`.
 pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    if req["resetLayers"] == true {
+        render::clear();
+        return Ok(json!({}));
+    }
     if req["meters"].is_boolean() {
         if !active() || req["meters"] == false {
             stop_meters();
@@ -3612,7 +3785,7 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let canvas = req["canvasId"].as_str().unwrap_or("main").to_owned();
     let source = req["source"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     // A snapshot being read again, or another scene shown: the window asks again with the new model.
-    let Some((shot, size, before, uuid)) = SNAP.with_borrow(|s| {
+    let Some((shot, size, before, uuid, category)) = SNAP.with_borrow(|s| {
         let root = s.get(&conn).filter(|snap| !snap.stale)?;
         let snap = target_canvas(root, &canvas).ok()?;
         let scene = snap
@@ -3626,6 +3799,7 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                 (base.width, base.height),
                 snap.generation,
                 snap.canvas_uuid.clone(),
+                String::new(),
             ));
         };
         // A layer of the scene shown: inputs are the same on every canvas, scenes and groups are not.
@@ -3633,18 +3807,13 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             .as_array()?
             .iter()
             .find(|i| i["name"] == source.as_str() && i["visible"] != false)?;
-        let side = |k: &str| {
-            item[k]
-                .as_f64()
-                .filter(|n| n.is_finite() && *n >= 1.0)
-                .map(|n| n as u32)
-        };
         let nested = matches!(item["category"].as_str(), Some("scene" | "group"));
         Some((
             source.clone(),
-            (side("sourceWidth")?, side("sourceHeight")?),
+            preview_size(item, snap.base)?,
             snap.generation,
             snap.canvas_uuid.clone().filter(|_| nested),
+            item["category"].as_str().unwrap_or_default().to_owned(),
         ))
     }) else {
         return skipped();
@@ -3654,8 +3823,40 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     }
     let view = engine.config().window.studio_view.clone();
     let quality = usize::from(view.quality.min(2));
+    let rate = source.as_ref().and_then(|n| view.layers.get(n)).copied();
+    let fallback = rate.unwrap_or(if matches!(category.as_str(), "game" | "window" | "screen") {
+        LayerRate::Fps(0)
+    } else {
+        view.layer_fps
+    });
+    if source.as_ref().is_some_and(|name| view.placeholders.contains_key(name)) {
+        return Ok(json!({"off":true}));
+    }
+    let still = source.is_some() && fallback == LayerRate::Still;
+    if let Some(name) = &source {
+        if !view.raw
+            && view.local_media
+            && rate.is_none()
+            && matches!(category.as_str(), "browser" | "overlay" | "media")
+        {
+            let edge = req["maxEdge"].as_u64().unwrap_or(LAYER_EDGE).clamp(64, 1920) as u32;
+            if let Some(frame) = render::picture(engine, &conn, name, size, edge).await {
+                return Ok(frame);
+            }
+            if !active() || generation(&conn) != before {
+                return skipped();
+            }
+        }
+    }
     let (fps, most, jpeg) = match &source {
-        Some(name) => (view.layers.get(name).copied().unwrap_or(view.layer_fps), LAYER_EDGE, 70),
+        Some(_) => (
+            match fallback {
+                LayerRate::Still => 30,
+                LayerRate::Fps(n) => n,
+            },
+            LAYER_EDGE,
+            70,
+        ),
         None => (view.fps, FEED_EDGE[quality], FEED_JPEG[quality]),
     };
     if fps == 0 {
@@ -3708,6 +3909,10 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     );
     let mut ask = json!({"sourceName": shot, "imageFormat": "jpg", "imageWidth": w, "imageHeight": h,
         "imageCompressionQuality": jpeg});
+    if source.is_some() && !matches!(category.as_str(), "camera" | "game" | "window" | "screen") {
+        ask["imageFormat"] = "png".into();
+        ask.as_object_mut().unwrap().remove("imageCompressionQuality");
+    }
     if let Some(uuid) = uuid {
         ask["canvasUuid"] = uuid.into();
     }
@@ -3725,12 +3930,14 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             let data = v["imageData"].as_str().unwrap_or_default();
             // Limits before the window decodes it: a 1920 px JPEG is far below this.
             if data.len() > 4_000_000
-                || !(data.starts_with("data:image/jpeg;base64,") || data.starts_with("data:image/jpg;base64,"))
+                || !(data.starts_with("data:image/jpeg;base64,")
+                    || data.starts_with("data:image/jpg;base64,")
+                    || data.starts_with("data:image/png;base64,"))
             {
                 return Err(tr("studio.sample_failed").into());
             }
             Ok(
-                json!({"image": data, "width": w, "height": h, "sceneId": req["sceneId"], "canvasId": canvas,
+                json!({"image": data, "still":still,"width": w, "height": h, "sceneId": req["sceneId"], "canvasId": canvas,
                 "source": source}),
             )
         }
@@ -3753,7 +3960,13 @@ async fn read_sources(engine: &Rc<Engine>, req: &Value) -> Result<Value, String>
         for i in std::iter::once(s)
             .chain(s.portrait.as_deref())
             .flat_map(|s| s.layout["items"].as_array().into_iter().flatten())
-            .filter(|i| matches!(i["category"].as_str(), Some("text" | "image" | "media")) && i["visible"] == true)
+            .filter(|i| {
+                i["visible"] == true
+                    && (matches!(i["category"].as_str(), Some("text" | "image" | "media"))
+                        || i["name"]
+                            .as_str()
+                            .is_some_and(|n| engine.config().window.studio_view.placeholders.contains_key(n)))
+            })
         {
             let (Some(name), Some(kind), Some(category)) =
                 (i["name"].as_str(), i["kind"].as_str(), i["category"].as_str())
@@ -3775,6 +3988,10 @@ async fn read_sources(engine: &Rc<Engine>, req: &Value) -> Result<Value, String>
     for (name, kind, category) in wanted {
         if !active() || req["generation"] != generation(&conn) {
             return Err(tr("studio.changed").into());
+        }
+        if let Some(path) = engine.config().window.studio_view.placeholders.get(&name) {
+            sources.insert(oid("i", &[&name]), json!({"kind":"placeholder","path":path}));
+            continue;
         }
         let Some(Ok(data)) =
             window_read(ask(port.as_ref(), &conn, "GetInputSettings", json!({"inputName":name}))).await
@@ -4085,6 +4302,49 @@ mod tests {
         // Nothing private: no setting, no path.
         let text = serde_json::to_string(&list).unwrap();
         assert!(!text.contains("inputSettings") && !text.contains("image_path"));
+    }
+
+    #[test]
+    fn inactive_sources_use_their_bounds_then_canvas_size() {
+        let item = json!({"category":"media","sourceWidth":0,"sourceHeight":0,"transform":{"boundsWidth":304,"boundsHeight":64}});
+        assert_eq!(preview_size(&item, snap().base), Some((304, 64)));
+        assert_eq!(
+            preview_size(&json!({"category":"screen"}), snap().base),
+            Some((1920, 1080))
+        );
+        assert!(preview_size(&json!({"category":"audio"}), snap().base).is_none());
+    }
+
+    #[test]
+    fn creation_only_targets_the_inspected_scene() {
+        let mut s = snap();
+        s.inspected = Some("Vertical".into());
+        let scene = plan_command(&s, "scene.create", "", &json!({"name":" New "})).unwrap();
+        assert_eq!(scene, vec![("CreateScene", json!({"sceneName":"New"}))]);
+        for name in ["", "Game", "   "] {
+            assert!(plan_command(&s, "scene.create", "", &json!({"name":name})).is_err());
+        }
+        let make = |v| plan_command(&s, "layer.create", "", &v);
+        let color = make(json!({"kind":"color","name":"Sea","color":"#112233"})).unwrap();
+        assert_eq!(color[0].0, "CreateInput");
+        assert_eq!(color[0].1["sceneName"], "Vertical");
+        assert_eq!(color[0].1["inputSettings"]["color"], 0xff332211u32);
+        let text = make(json!({"kind":"text","name":"Score","text":"012"})).unwrap();
+        assert_eq!(text[0].1["inputSettings"]["text"], "012");
+        assert!(make(json!({"kind":"web","name":"bad","url":"file:///tmp/secret"})).is_err());
+        assert!(make(json!({"kind":"unknown","name":"anything"})).is_err());
+        assert!(make(json!({"kind":"image","name":"bad","path":"missing.png"})).is_err());
+        assert!(make(json!({"kind":"existing","sourceId":"no"})).is_err());
+        s.inputs.push(("Cam".into(), "v4l2_input".into()));
+        let reuse = plan_command(
+            &s,
+            "layer.create",
+            "",
+            &json!({"kind":"existing","sourceId":oid("i",&["Cam"])}),
+        )
+        .unwrap();
+        assert_eq!(reuse[0].0, "CreateSceneItem");
+        assert_eq!(reuse[0].1["sourceName"], "Cam");
     }
 
     #[test]
@@ -4603,22 +4863,31 @@ mod tests {
     }
 
     #[test]
-    fn preview_choices_take_only_the_listed_rates() {
+    fn preview_accepts_custom_rates_and_per_layer_stills() {
         crate::engine::tests::run(async {
             let e = crate::engine::tests::engine(json!({}));
-            assert!(set_preview(&e, &json!({"fps": 7})).is_err());
+            assert!(set_preview(&e, &json!({"fps": 7})).is_ok());
+            assert!(set_preview(&e, &json!({"fps": 31})).is_err());
+            assert_eq!(preview_json(&crate::StudioView::default())["layerFps"], "still");
+            let old: crate::StudioView = serde_json::from_value(json!({"layerFps":2,"layers":{"Cam":0}})).unwrap();
+            assert_eq!(old.layer_fps, LayerRate::Fps(2));
+            let still = set_preview(&e, &json!({"layer":"Cam","fps":"still"})).unwrap();
+            assert_eq!(still["preview"]["layers"]["Cam"], "still");
             assert!(set_preview(&e, &json!({"mode": "ndi"})).is_err());
             assert!(set_preview(&e, &json!({"quality": 3})).is_err());
             let shown = set_preview(&e, &json!({"mode": "raw", "fps": 30, "layerFps": 0})).unwrap();
             assert_eq!(shown["preview"]["mode"], "raw");
             assert_eq!(shown["preview"]["fps"], 30);
             set_preview(&e, &json!({"layer": "Cam", "fps": 5})).unwrap();
-            assert_eq!(e.config().window.studio_view.layers.get("Cam"), Some(&5));
+            assert_eq!(
+                e.config().window.studio_view.layers.get("Cam"),
+                Some(&LayerRate::Fps(5))
+            );
             // A layer back to the default is forgotten; the raw feed's rate is untouched.
             set_preview(&e, &json!({"layer": "Cam", "fps": null})).unwrap();
             let v = e.config().window.studio_view.clone();
             assert!(v.layers.is_empty());
-            assert_eq!((v.raw, v.fps, v.layer_fps), (true, 30, 0));
+            assert_eq!((v.raw, v.fps, v.layer_fps), (true, 30, LayerRate::Fps(0)));
         });
     }
 

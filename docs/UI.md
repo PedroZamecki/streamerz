@@ -541,11 +541,16 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   `window.studioView`). The drawn view (the default) draws each layer itself where OBS puts it (crop and
   bounds included): picture files on this computer (PNG, JPEG, GIF and WebP, animated ones played on the
   shared picture clock) decoded at the size they are drawn within 16 MB each, texts with their font, size,
-  colours and alignment, colour sources as fills. Only the layers it can't draw (cameras, captures, videos,
-  websites, overlays, nested scenes) ask OBS for a picture of themselves, at 2 a second by default; the
-  rate is set for all of them in the menu, or per layer from its More and right-click menus (Off leaves
-  its card). The raw feed shows OBS's picture of the whole scene instead, at 1 to 30 a second and low,
-  normal or high quality (640, 1280 or 1920 px). Each picture is its own entity, so a new one redraws
+  colours and alignment, colour sources as fills. Local videos, local HTML pages and Streamerz overlays are drawn by one
+  muted, hidden browser shared by the visible layers (other websites only when turned on in the menu).
+  The layers it still can't draw (cameras, nested scenes) show one OBS still by default, and game,
+  window and screen captures a placeholder card; the rate is set for all of them in the menu, or per
+  layer from its More and right-click menus (One still, a rate, or Placeholder), and any layer can show a
+  picture file chosen for the preview instead. The raw feed shows OBS's picture of the whole scene
+  instead, at 1 to 30 a second and low, normal or high quality (640, 1280 or 1920 px). The Add menu at
+  the context bar's right makes a scene or a source (or adds an existing one) in the scene being
+  inspected, never on air; a Streamerz overlay layer has Settings, Controls and a Quick controls menu
+  with its toggles and buttons. Each picture is its own entity, so a new one redraws
   nothing else, and one is asked per canvas or layer at a time, only while the stage is on screen. The
   layers sit on it as outlines: the hovered one thin, the selected one with its 8 handles (drag, resize,
   Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until a picture comes (or when OBS can't

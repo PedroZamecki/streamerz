@@ -477,6 +477,15 @@ pub struct WindowState {
     pub studio_view: StudioView,
 }
 
+/// One OBS still, a translucent placeholder (0), or a paced feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LayerRate {
+    Still,
+    #[serde(untagged)]
+    Fps(u8),
+}
+
 /// The Stream page's preview: drawn by Streamerz from the layout and the sources' own files (the
 /// default), or OBS's raw picture of the whole canvas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,10 +498,16 @@ pub struct StudioView {
     /// Raw feed: 0 low, 1 normal, 2 high (size and JPEG quality).
     pub quality: u8,
     /// Drawn view: pictures a second of a layer Streamerz can't draw itself (0: none).
-    pub layer_fps: u8,
+    pub layer_fps: LayerRate,
+    /// Allow a second copy of third-party websites in the muted preview browser.
+    pub web_pages: bool,
+    pub local_media: bool,
+    /// Private image paths, never sent in a public studio model.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub placeholders: std::collections::BTreeMap<String, String>,
     /// The same, for one source by its name.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub layers: std::collections::BTreeMap<String, u8>,
+    pub layers: std::collections::BTreeMap<String, LayerRate>,
 }
 
 impl Default for StudioView {
@@ -501,7 +516,10 @@ impl Default for StudioView {
             raw: false,
             fps: 10,
             quality: 1,
-            layer_fps: 2,
+            layer_fps: LayerRate::Still,
+            web_pages: false,
+            local_media: true,
+            placeholders: Default::default(),
             layers: Default::default(),
         }
     }

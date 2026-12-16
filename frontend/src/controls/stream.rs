@@ -52,6 +52,7 @@ pub(super) struct Studio {
     layer_failed: HashMap<String, String>,
     /// Layers set to no pictures: drawn as their card until the preview settings change.
     layer_off: HashSet<String>,
+    layer_epoch: u64,
     /// The layers on the stage that want a picture, with the size each is drawn at.
     layers_on_stage: Vec<(String, u64)>,
     /// The window is in the background: the stage shows only the layout.
@@ -82,10 +83,15 @@ const FILE_MOST: u64 = 64 << 20;
 /// Decoded bytes one picture file may take, every frame of an animation together.
 const FILE_BUDGET: usize = 16 << 20;
 
-/// OBS's JPEG in a picture answer, decoded.
-fn jpeg(v: &Value, cx: &App) -> Option<Arc<RenderImage>> {
+/// Transparent layers use PNG. Video and the raw feed use JPEG.
+fn frame_image(v: &Value, cx: &App) -> Option<Arc<RenderImage>> {
     let (_, data) = text(&v["image"]).split_once("base64,")?;
-    Image::from_bytes(ImageFormat::Jpeg, crate::controls::overlay::base64(data))
+    let format = if text(&v["image"]).starts_with("data:image/png;") {
+        ImageFormat::Png
+    } else {
+        ImageFormat::Jpeg
+    };
+    Image::from_bytes(format, crate::controls::overlay::base64(data))
         .to_image_data(cx.svg_renderer())
         .ok()
 }
@@ -224,25 +230,45 @@ fn preview_commands(p: &Value) -> Vec<Value> {
         c
     };
     let raw = p["mode"] == "raw";
-    let feed: Vec<Value> = list(&p["feedRates"])
+    let mut feed: Vec<Value> = list(&p["feedRates"])
         .iter()
         .filter_map(Value::as_u64)
         .map(|n| choice(rate_label(n), json!({"fps": n}), p["fps"] == n))
         .collect();
+    feed.push(command("local.create",tr("studio.custom_rate"),"gauge","",json!({"kind":"fps","fields":[
+        {"key":"fps","label":tr("studio.custom_rate"),"widget":{"kind":"slider","min":1,"max":30,"step":1},"value":p["fps"]}]})));
     let quality: Vec<Value> = ["studio.quality_low", "studio.quality_normal", "studio.quality_high"]
         .iter()
         .enumerate()
         .map(|(q, key)| choice(tr(key).to_owned(), json!({"quality": q}), p["quality"] == q))
         .collect();
-    let layers: Vec<Value> = list(&p["layerRates"])
+    let mut layers: Vec<Value> = list(&p["layerRates"])
         .iter()
         .filter_map(Value::as_u64)
         .map(|n| choice(rate_label(n), json!({"layerFps": n}), p["layerFps"] == n))
         .collect();
+    layers.insert(
+        0,
+        choice(
+            tr("studio.still").into(),
+            json!({"layerFps":"still"}),
+            p["layerFps"] == "still",
+        ),
+    );
     vec![
         choice(tr("studio.view_drawn").to_owned(), json!({"mode": "drawn"}), !raw),
         choice(tr("studio.view_raw").to_owned(), json!({"mode": "raw"}), raw),
         json!({"separator": true}),
+        choice(
+            tr("studio.local_media").into(),
+            json!({"localMedia":p["localMedia"]!=true}),
+            p["localMedia"] == true,
+        ),
+        choice(
+            tr("studio.web_pages").into(),
+            json!({"webPages":p["webPages"]!=true}),
+            p["webPages"] == true,
+        ),
         json!({"label": tr("studio.layer_rates"), "icon": "layers", "items": layers}),
         json!({"label": tr("studio.feed_rate"), "icon": "gauge", "items": feed}),
         json!({"label": tr("studio.feed_quality"), "icon": "image", "items": quality}),
@@ -257,18 +283,44 @@ fn layer_rate(item: &Value, p: &Value, sources: &Value) -> Option<Value> {
     }
     let name = text(&item["name"]);
     let own = p["layers"][name].as_u64();
-    let base = p["layerFps"].as_u64().unwrap_or(2);
+    let base = if matches!(text(&item["category"]), "game" | "screen" | "window") {
+        rate_label(0)
+    } else {
+        p["layerFps"]
+            .as_u64()
+            .map(rate_label)
+            .unwrap_or_else(|| tr("studio.still").into())
+    };
     let mut items = vec![{
         let mut c = command(
             "studio.preview",
-            &trf("studio.rate_default", &[("rate", &rate_label(base))]),
+            &trf(
+                "studio.rate_default",
+                &[(
+                    "rate",
+                    if matches!(text(&item["category"]), "browser" | "overlay" | "media") {
+                        tr("studio.auto")
+                    } else {
+                        &base
+                    },
+                )],
+            ),
             "",
             "",
             json!({"layer": name, "fps": null}),
         );
-        c["checked"] = own.is_none().into();
+        c["checked"] = p["layers"][name].is_null().into();
         c
     }];
+    let mut still = command(
+        "studio.preview",
+        tr("studio.still"),
+        "",
+        "",
+        json!({"layer":name,"fps":"still"}),
+    );
+    still["checked"] = (p["layers"][name] == "still").into();
+    items.push(still);
     for n in list(&p["layerRates"]).iter().filter_map(Value::as_u64) {
         let mut c = command(
             "studio.preview",
@@ -469,7 +521,11 @@ impl Sections {
             let mut sig: Vec<(String, u64)> = list(&st["canvases"])
                 .iter()
                 .flat_map(|c| list(&scene_of(c)["items"]))
-                .filter(|i| matches!(text(&i["category"]), "text" | "image" | "media") && i["visible"] == true)
+                .filter(|i| {
+                    (matches!(text(&i["category"]), "text" | "image" | "media" | "browser" | "overlay")
+                        || list(&st["preview"]["placeholders"]).contains(&i["name"]))
+                        && i["visible"] == true
+                })
                 .map(|i| (text(&i["name"]).to_owned(), i["settingsRev"].as_u64().unwrap_or(0)))
                 .collect();
             sig.sort();
@@ -483,13 +539,24 @@ impl Sections {
             self.studio.source_epoch += 1;
             self.drop_files(window, cx);
         }
-        if st["preview"] != old["preview"] {
-            self.studio.layer_off.clear();
+        if st["preview"] != old["preview"]
+            || c["inspectedId"] != find(&old["canvases"], &self.studio.canvas)["inspectedId"]
+        {
+            self.reset_layers();
+            if st["preview"]["placeholders"] != old["preview"]["placeholders"] {
+                self.studio.sources = Rc::new(Value::Null);
+                self.studio.source_sig.clear();
+                self.studio.source_epoch += 1;
+                self.drop_files(window, cx);
+            }
             self.studio.frame_failed.clear();
             self.studio.layer_failed.clear();
         }
         let sig = signature(st);
         if sig != self.studio.source_sig {
+            if !self.studio.source_sig.is_empty() {
+                self.reset_layers();
+            }
             let changed: Vec<&str> = sig
                 .iter()
                 .filter(|e| !self.studio.source_sig.contains(e))
@@ -593,6 +660,84 @@ impl Sections {
                     focus.focus(window, cx);
                 }
             }
+            "local.placeholder" => {
+                let source = item.to_owned();
+                let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                });
+                cx.spawn(async move |page, cx| {
+                    if let Ok(Ok(Some(files))) = picked.await {
+                        if let Some(file) = files.first() {
+                            let _ = page.update(cx, |page, _| {
+                                page.studio_send("studio.preview", "", json!({"layer":source,"placeholder":file}))
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            "local.create" => {
+                let label = text(&b["label"]).to_owned();
+                self.studio.forms.remove("create");
+                let form = self.fields("create", list(&v["fields"]).to_vec(), window, cx);
+                let owner = cx.entity().downgrade();
+                window.open_dialog(cx, move |shell, window, cx| {
+                    let owner = owner.clone();
+                    let v = v.clone();
+                    let ok = Button::new("studio-add")
+                        .small()
+                        .primary()
+                        .label(if v["kind"] == "fps" {
+                            tr("studio.apply")
+                        } else {
+                            tr("studio.add")
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |p, cx| {
+                                let mut data = v.clone();
+                                for (k, val) in p.studio.forms["create"].read(cx).by_key(cx) {
+                                    data[k] = val;
+                                }
+                                if data["kind"] == "fps" {
+                                    p.studio_send(
+                                        "studio.preview",
+                                        "",
+                                        json!({"fps":num(&data["fps"]).round() as u64}),
+                                    );
+                                } else {
+                                    if text(&data["name"]).trim().is_empty() {
+                                        window.push_notification(Notification::error(tr("studio.name_required")), cx);
+                                        return;
+                                    }
+                                    if let Some(idx) = data["page"].as_u64() {
+                                        data["group"] = data["pages"][idx as usize]["group"].clone();
+                                        data["file"] = data["pages"][idx as usize]["file"].clone();
+                                    }
+                                    if let Some(map) = data.as_object_mut() {
+                                        map.remove("pages");
+                                        map.remove("fields");
+                                    }
+                                    p.studio_send(
+                                        if data["kind"] == "scene" {
+                                            "scene.create"
+                                        } else {
+                                            "layer.create"
+                                        },
+                                        "",
+                                        data,
+                                    );
+                                }
+                                dialog::dismiss(window, cx);
+                            });
+                        });
+                    dialog::shell(shell, label.clone(), 480., window, cx)
+                        .child(dialog::body(form.clone()))
+                        .footer(dialog::footer(None, ok, cx))
+                });
+            }
             "local.properties" => {
                 self.studio.canvas = text(&v["canvasId"]).into();
                 self.studio.selected = item.into();
@@ -655,6 +800,11 @@ impl Sections {
                 }
             }
             _ => {
+                if id == "studio.refresh" {
+                    self.reset_layers();
+                    self.studio.layer_failed.clear();
+                    self.drop_files(window, cx);
+                }
                 if id == "everywhere.confirm" {
                     v["selected"] = list(&self.model["everywhere"]["targets"])
                         .iter()
@@ -918,6 +1068,30 @@ fn layer_commands(item: &Value, scope: &Value) -> Vec<Value> {
         let mut b = bind(a, id, v);
         b["inline"] = matches!(key, "layer.visible" | "layer.lock").into();
         commands.push(b);
+    }
+    if item["category"] != "audio" {
+        commands.push(command(
+            "local.placeholder",
+            tr("studio.placeholder"),
+            "image",
+            text(&item["name"]),
+            json!({}),
+        ));
+        if item["placeholder"] == true {
+            commands.push(command(
+                "studio.preview",
+                tr("studio.remove_placeholder"),
+                "rotate-ccw",
+                "",
+                json!({"layer":item["name"],"placeholder":null}),
+            ));
+        }
+    }
+    if let Some(row) = item["overlay"]["id"].as_str() {
+        commands.push(json!({"id":"overlay_settings","form":format!("overlay:settings:{row}"),"icon":"settings","label":tr("studio.overlay_settings")}));
+        if item["overlay"]["controls"].as_u64().unwrap_or(0) > 0 {
+            commands.push(json!({"id":"overlay_controls","form":format!("overlay:controls:{row}"),"icon":"zap","label":tr("studio.overlay_controls")}));
+        }
     }
     for f in list(&item["filters"]) {
         commands.push(bind(
@@ -1184,7 +1358,7 @@ impl Sections {
         if edge.is_none() {
             return;
         }
-        let Some(image) = jpeg(&v, cx) else { return };
+        let Some(image) = frame_image(&v, cx) else { return };
         let scene = text(&v["sceneId"]).to_owned();
         let old = match self.studio.pictures.get(cid) {
             Some(picture) => picture.update(cx, |p, cx| {
@@ -1209,6 +1383,16 @@ impl Sections {
     }
 
     /// Leaves the stage: pictures go, and their memory with them.
+    fn reset_layers(&mut self) {
+        self.studio.layer_epoch += 1;
+        self.studio.layer_pending.clear();
+        self.studio.layer_off.clear();
+        self.studio.layer_pics.clear();
+        send(
+            json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:reset",self.route),"resetLayers":true}),
+        );
+    }
+
     fn drop_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (_, picture) in self.studio.pictures.drain().chain(self.studio.layer_pics.drain()) {
             if let Some(old) = picture.update(cx, |p, _| p.image.take()) {
@@ -1216,6 +1400,9 @@ impl Sections {
             }
         }
         self.studio.on_stage.clear();
+        if !self.studio.layers_on_stage.is_empty() {
+            self.reset_layers();
+        }
         self.studio.layers_on_stage.clear();
     }
 
@@ -1306,7 +1493,7 @@ impl Sections {
         }
         self.studio.layer_pending.insert(key.to_owned());
         send(
-            json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:lay-{key}",self.route),
+            json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:lay-{}-{key}",self.route,self.studio.layer_epoch),
             "connectionId":st["connectionId"],"generation":st["generation"],"canvasId":cid,
             "sceneId":c["inspectedId"],"source":source,"maxEdge":edge}),
         );
@@ -1353,7 +1540,11 @@ impl Sections {
             return;
         }
         let Some(edge) = edge else { return };
-        let Some(image) = jpeg(&v, cx) else { return };
+        self.studio.frame_skips = 0;
+        if v["still"] == true {
+            self.studio.layer_off.insert(key.to_owned());
+        }
+        let Some(image) = frame_image(&v, cx) else { return };
         match self.studio.layer_pics.get(key) {
             Some(picture) => {
                 let old = picture.update(cx, |p, cx| {
@@ -1392,7 +1583,11 @@ impl Sections {
                 self.send_nudge();
             }
         } else if let Some(key) = ticket.strip_prefix("lay-") {
-            self.take_layer(key, v, window, cx);
+            if let Some((epoch, name)) = key.split_once('-') {
+                if epoch.parse() == Ok(self.studio.layer_epoch) {
+                    self.take_layer(name, v, window, cx);
+                }
+            }
         } else if let Some(rest) = ticket.strip_prefix("src-") {
             if rest.split('-').next() != Some(self.studio.source_epoch.to_string().as_str()) {
                 return;
@@ -1988,7 +2183,7 @@ fn card(item: &Value, rect: Rect, cx: &App) -> Div {
         "text" => panel = panel.bg(cx.theme().foreground.opacity(0.08)),
         _ => {
             panel = panel
-                .bg(theme::row_surface(cx))
+                .bg(theme::row_surface(cx).opacity(0.55))
                 .border_1()
                 .border_color(accent.opacity(0.5))
                 .when(rect.2 > 50. && rect.3 > 60., |d| {
@@ -2012,6 +2207,13 @@ fn drawn_kind<'a>(item: &Value, sources: &'a Value) -> (&'static str, &'a str) {
         return ("card", "");
     }
     let drawn = &sources[text(&item["sourceId"])];
+    if item["placeholder"] == true {
+        return if drawn["kind"] == "placeholder" {
+            ("file", text(&drawn["path"]))
+        } else {
+            ("card", "")
+        };
+    }
     match text(&item["category"]) {
         "color" | "audio" => ("card", ""),
         "text" | "image" | "media" if drawn.is_null() => ("card", ""),
@@ -2254,12 +2456,12 @@ impl Sections {
                     text_layer(&self.studio.sources[text(&item["sourceId"])], p.2).into_any_element(),
                 )
             }),
-            "file" => self
+            "file" if !self.studio.file_failed.contains(path) => self
                 .studio
                 .files
                 .get(path)
                 .and_then(|(_, pic)| Some((placement(item, rect)?, pic.clone().into_any_element()))),
-            "live" => self
+            "live" | "file" => self
                 .studio
                 .layer_pics
                 .get(&layer_key(cid, item))
@@ -2310,14 +2512,14 @@ impl Sections {
             };
             let side = full.2.max(full.3) * density;
             match drawn_kind(item, &self.studio.sources) {
-                ("file", path) => {
+                ("file", path) if !self.studio.file_failed.contains(path) => {
                     let edge = ((side / 128.).ceil() * 128.).clamp(128., 1920.) as u32;
                     match files.iter_mut().find(|(p, _): &&mut (String, u32)| p == path) {
                         Some((_, e)) => *e = (*e).max(edge),
                         None => files.push((path.to_owned(), edge)),
                     }
                 }
-                ("live", _) => {
+                ("live" | "file", _) => {
                     let edge = ((side / 64.).ceil() * 64.).clamp(64., 960.) as u64;
                     let key = layer_key(cid, item);
                     match layers.iter_mut().find(|(k, _): &&mut (String, u64)| *k == key) {
@@ -3118,7 +3320,7 @@ impl Sections {
             .flex_shrink_0();
         let scene = scene_of(c);
         let scope = json!({"canvasId":c["id"],"sceneId":c["inspectedId"],"revision":st["revision"]});
-        let short = width < 820.;
+        let short = width < 1200.;
         if let Some(item) = layer(list(&scene["items"]), &self.studio.selected) {
             bar = bar.child(
                 row()
@@ -3134,6 +3336,7 @@ impl Sections {
             let mut more = vec![];
             for cmd in commands {
                 match text(&cmd["id"]) {
+                    "overlay_settings" | "overlay_controls" => bar = bar.child(button(cmd, short, cx)),
                     "local.properties" | "layer.refresh" | "layer.test_overlay" => {
                         bar = bar.child(button(cmd, short, cx))
                     }
@@ -3156,22 +3359,25 @@ impl Sections {
                 bar = bar.child(menu_button("layer-filters", "studio.filters", "filter", filters, cx));
             }
             if item["category"] == "overlay" {
-                // A Streamerz overlay is set up right here: its settings and live controls in dialogs.
-                if let Some(id) = item["overlay"]["id"].as_str() {
-                    bar = bar.child(button(
-                        json!({"id":"overlay_settings","form":format!("overlay:settings:{id}"),"icon":"settings",
-                            "label":tr("studio.overlay_settings")}),
-                        short,
+                let quick: Vec<_> = list(&item["overlay"]["quick"])
+                    .iter()
+                    .map(|control| {
+                        let mut v = scope.clone();
+                        v["control"] = control["name"].clone();
+                        v["value"] = control["checked"].as_bool().map(|b| !b).into();
+                        let mut cmd = command("layer.control", text(&control["label"]), "zap", text(&item["id"]), v);
+                        cmd["checked"] = control["checked"].clone();
+                        cmd
+                    })
+                    .collect();
+                if !quick.is_empty() {
+                    bar = bar.child(menu_button(
+                        "overlay-quick",
+                        "studio.quick",
+                        "sliders-horizontal",
+                        quick,
                         cx,
                     ));
-                    if item["overlay"]["controls"].as_u64().unwrap_or(0) > 0 {
-                        bar = bar.child(button(
-                            json!({"id":"overlay_controls","form":format!("overlay:controls:{id}"),"icon":"zap",
-                                "label":tr("studio.overlay_controls")}),
-                            short,
-                            cx,
-                        ));
-                    }
                 }
                 bar = bar.child(button(
                     json!({"id":"overlay_open","go":"Overlays","icon":"pencil","label":tr("studio.edit_overlay")}),
@@ -3193,7 +3399,7 @@ impl Sections {
                     .child(tr("studio.pick_layer")),
             );
             bar = bar.child(button(
-                command("cutout.begin", tr("cutout.open"), "scissors", "", scope),
+                command("cutout.begin", tr("cutout.open"), "scissors", "", scope.clone()),
                 short,
                 cx,
             ));
@@ -3201,9 +3407,39 @@ impl Sections {
         let mut snap = local("local.snap", "studio.snap", "magnet");
         snap["primary"] = (!self.studio.snap_off).into();
         let raw = st["preview"]["mode"] == "raw";
+        let mut add = Vec::new();
+        for option in list(&st["create"]) {
+            if c["id"] != "main" && option["kind"] == "scene" {
+                continue;
+            }
+            let mut value = scope.clone();
+            for key in ["kind", "fields", "pages"] {
+                value[key] = option[key].clone();
+            }
+            add.push(command(
+                "local.create",
+                text(&option["label"]),
+                text(&option["icon"]),
+                "",
+                value,
+            ));
+        }
+        let existing: Vec<_> = list(&st["inputs"])
+            .iter()
+            .map(|input| {
+                let mut value = scope.clone();
+                value["kind"] = "existing".into();
+                value["sourceId"] = input["id"].clone();
+                command("layer.create", text(&input["name"]), "layers", "", value)
+            })
+            .collect();
+        if !existing.is_empty() {
+            add.push(json!({"label":tr("studio.existing"),"icon":"layers","items":existing}));
+        }
         let view = row()
             .flex_nowrap()
             .gap(px(SPACE_XS))
+            .child(menu_button("studio-add", "studio.add", "plus", add, cx))
             .child(menu_button(
                 "studio-preview",
                 if raw { "studio.view_raw" } else { "studio.view_drawn" },
@@ -3269,7 +3505,9 @@ impl Sections {
             .text_size(px(FONT_BODY))
             .line_height(px(LINE_BODY));
         let staged = !manager && !st["cutout"].is_object() && !ew["reviewId"].is_string();
-        if (!staged || away) && !self.studio.pictures.is_empty() {
+        if (!staged || away || list(&st["canvases"]).is_empty())
+            && (!self.studio.pictures.is_empty() || !self.studio.layers_on_stage.is_empty())
+        {
             self.drop_pictures(window, cx);
         }
         if st["cutout"].is_object() {
@@ -3395,6 +3633,9 @@ impl Sections {
         self.studio
             .layer_pics
             .retain(|key, _| layers.iter().any(|(k, _)| k == key));
+        if !self.studio.layers_on_stage.is_empty() && self.studio.layers_on_stage != layers {
+            self.reset_layers();
+        }
         self.studio.layers_on_stage.clone_from(&layers);
         for (key, edge) in layers {
             self.request_layer(&key, edge);
@@ -3465,6 +3706,13 @@ mod tests {
         for category in ["camera", "game", "overlay", "browser", "scene"] {
             assert_eq!(drawn_kind(&layer(category, 0.), &json!({})).0, "live", "{category}");
         }
+        let mut screen = layer("screen", 0.);
+        screen["placeholder"] = true.into();
+        assert_eq!(drawn_kind(&screen, &json!({})).0, "card");
+        assert_eq!(
+            drawn_kind(&screen, &json!({"i1":{"kind":"placeholder","path":"/test.gif"}})),
+            ("file", "/test.gif")
+        );
         assert_eq!(drawn_kind(&layer("color", 0.), &json!({})).0, "card");
         assert_eq!(drawn_kind(&layer("camera", 90.), &json!({})).0, "card");
     }
