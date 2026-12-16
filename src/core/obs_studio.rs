@@ -884,6 +884,8 @@ pub fn observe(conn: &str, event: &str, data: &Value) {
             // What a source shows changed (a text, an image file): the window reads it again.
             "InputSettingsChanged" => {
                 let name = text("inputName");
+                // Its own page or video opens again with the new settings; no other layer moves.
+                render::forget(&name);
                 if s.inputs.iter().any(|(n, k)| {
                     n == &name && matches!(super::obs_layout::category(k, "", false), "browser" | "color")
                 }) {
@@ -2121,8 +2123,15 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
             .ok_or("quality is 0, 1 or 2")? as u8;
     }
     let shown = preview_json(&next);
-    if engine.config().window.studio_view != next {
-        render::clear();
+    let old = engine.config().window.studio_view.clone();
+    if old != next {
+        // Only what the change touches closes: every page for a new kind of rendering, else the
+        // one layer whose own setting changed.
+        if (old.local_media, old.web_pages) != (next.local_media, next.web_pages) {
+            render::clear();
+        } else if let Some(layer) = value["layer"].as_str() {
+            render::forget(layer);
+        }
         engine.change(|c| c.window.studio_view = next);
     }
     Ok(json!({"preview": shown}))
@@ -3757,6 +3766,11 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         render::clear();
         return Ok(json!({}));
     }
+    // The layers the stage still shows: the others close, these keep running untouched.
+    if let Some(names) = req["keepLayers"].as_array() {
+        render::retain(&names.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+        return Ok(json!({}));
+    }
     if req["meters"].is_boolean() {
         if !active() || req["meters"] == false {
             stop_meters();
@@ -3840,7 +3854,7 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             && matches!(category.as_str(), "browser" | "overlay" | "media")
         {
             let edge = req["maxEdge"].as_u64().unwrap_or(LAYER_EDGE).clamp(64, 1920) as u32;
-            if let Some(frame) = render::picture(engine, &conn, name, size, edge).await {
+            if let Some(frame) = render::picture(engine, &conn, name, size, edge, req["have"] == true).await {
                 return Ok(frame);
             }
             if !active() || generation(&conn) != before {

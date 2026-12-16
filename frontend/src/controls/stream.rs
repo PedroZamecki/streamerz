@@ -83,6 +83,39 @@ const FILE_MOST: u64 = 64 << 20;
 /// Decoded bytes one picture file may take, every frame of an animation together.
 const FILE_BUDGET: usize = 16 << 20;
 
+/// What a change of the preview settings touches: None when it changes how every layer is shown,
+/// else the sources whose own rate or preview picture changed.
+fn preview_change(new: &Value, was: &Value) -> Option<Vec<String>> {
+    let global = ["mode", "fps", "quality", "layerFps", "localMedia", "webPages"];
+    if global.iter().any(|k| new[*k] != was[*k]) {
+        return None;
+    }
+    let (empty, none) = (serde_json::Map::new(), vec![]);
+    let (a, b) = (
+        new["layers"].as_object().unwrap_or(&empty),
+        was["layers"].as_object().unwrap_or(&empty),
+    );
+    let mut names: Vec<String> = a
+        .keys()
+        .chain(b.keys())
+        .filter(|n| a.get(*n) != b.get(*n))
+        .cloned()
+        .collect();
+    let (a, b) = (
+        new["placeholders"].as_array().unwrap_or(&none),
+        was["placeholders"].as_array().unwrap_or(&none),
+    );
+    names.extend(
+        a.iter()
+            .filter(|n| !b.contains(n))
+            .chain(b.iter().filter(|n| !a.contains(n)))
+            .map(|n| text(n).to_owned()),
+    );
+    names.sort();
+    names.dedup();
+    Some(names)
+}
+
 /// Transparent layers use PNG. Video and the raw feed use JPEG.
 fn frame_image(v: &Value, cx: &App) -> Option<Arc<RenderImage>> {
     let (_, data) = text(&v["image"]).split_once("base64,")?;
@@ -539,24 +572,33 @@ impl Sections {
             self.studio.source_epoch += 1;
             self.drop_files(window, cx);
         }
-        if st["preview"] != old["preview"]
-            || c["inspectedId"] != find(&old["canvases"], &self.studio.canvas)["inspectedId"]
-        {
-            self.reset_layers();
-            if st["preview"]["placeholders"] != old["preview"]["placeholders"] {
-                self.studio.sources = Rc::new(Value::Null);
-                self.studio.source_sig.clear();
-                self.studio.source_epoch += 1;
-                self.drop_files(window, cx);
-            }
+        if c["inspectedId"] != find(&old["canvases"], &self.studio.canvas)["inspectedId"] {
+            // Layers the new scene shares keep their pictures; the stage drops the others.
             self.studio.frame_failed.clear();
             self.studio.layer_failed.clear();
         }
+        let (new, was) = (&st["preview"], &old["preview"]);
+        if new != was && was.is_object() {
+            if let Some(names) = preview_change(new, was) {
+                // One layer's own rate or preview picture: only that layer starts over.
+                let keys: Vec<String> = self
+                    .studio
+                    .layers_on_stage
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .filter(|k| k.split('\u{1f}').nth(1).is_some_and(|n| names.iter().any(|x| x == n)))
+                    .collect();
+                self.forget_layers(&keys);
+                // Their sources are read again: a preview picture added or taken away.
+                self.studio.source_sig.retain(|(n, _)| !names.contains(n));
+            } else {
+                self.reset_layers();
+                self.studio.frame_failed.clear();
+                self.studio.layer_failed.clear();
+            }
+        }
         let sig = signature(st);
         if sig != self.studio.source_sig {
-            if !self.studio.source_sig.is_empty() {
-                self.reset_layers();
-            }
             let changed: Vec<&str> = sig
                 .iter()
                 .filter(|e| !self.studio.source_sig.contains(e))
@@ -1382,7 +1424,31 @@ impl Sections {
         }
     }
 
-    /// Leaves the stage: pictures go, and their memory with them.
+    /// Forgets the pictures of some layers here; their pages restart when next asked for.
+    fn forget_layers(&mut self, keys: &[String]) {
+        for key in keys {
+            self.studio.layer_pending.remove(key);
+            self.studio.layer_off.remove(key);
+            self.studio.layer_failed.remove(key);
+            self.studio.layer_pics.remove(key);
+        }
+    }
+
+    /// Tells the core which layers are still on the stage: the others close, these run on untouched.
+    fn keep_layers(&self) {
+        let names: Vec<&str> = self
+            .studio
+            .layers_on_stage
+            .iter()
+            .filter_map(|(k, _)| k.split('\u{1f}').nth(1))
+            .collect();
+        send(
+            json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:keep",self.route),
+            "keepLayers":names}),
+        );
+    }
+
+    /// Starts every layer over: another connection, or a change to how all of them are shown.
     fn reset_layers(&mut self) {
         self.studio.layer_epoch += 1;
         self.studio.layer_pending.clear();
@@ -1400,9 +1466,12 @@ impl Sections {
             }
         }
         self.studio.on_stage.clear();
-        if !self.studio.layers_on_stage.is_empty() {
-            self.reset_layers();
-        }
+        // The core keeps the layers' pages (paused, as nothing asks): back on the stage, each
+        // shows its last picture at once and keeps what it showed.
+        self.studio.layer_epoch += 1;
+        self.studio.layer_pending.clear();
+        // A still is asked for again: its picture just went.
+        self.studio.layer_off.clear();
         self.studio.layers_on_stage.clear();
     }
 
@@ -1495,7 +1564,8 @@ impl Sections {
         send(
             json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:lay-{}-{key}",self.route,self.studio.layer_epoch),
             "connectionId":st["connectionId"],"generation":st["generation"],"canvasId":cid,
-            "sceneId":c["inspectedId"],"source":source,"maxEdge":edge}),
+            "sceneId":c["inspectedId"],"source":source,"maxEdge":edge,
+            "have":self.studio.layer_pics.contains_key(key)}),
         );
     }
 
@@ -3633,10 +3703,19 @@ impl Sections {
         self.studio
             .layer_pics
             .retain(|key, _| layers.iter().any(|(k, _)| k == key));
-        if !self.studio.layers_on_stage.is_empty() && self.studio.layers_on_stage != layers {
-            self.reset_layers();
-        }
+        // Only the layers that left the stage close; the others keep their pages and pictures.
+        let gone: Vec<String> = self
+            .studio
+            .layers_on_stage
+            .iter()
+            .filter(|(k, _)| !layers.iter().any(|(n, _)| n == k))
+            .map(|(k, _)| k.clone())
+            .collect();
         self.studio.layers_on_stage.clone_from(&layers);
+        if !gone.is_empty() && !away {
+            self.forget_layers(&gone);
+            self.keep_layers();
+        }
         for (key, edge) in layers {
             self.request_layer(&key, edge);
         }
@@ -3674,7 +3753,7 @@ impl Sections {
 
 #[cfg(test)]
 mod tests {
-    use super::{drawn_kind, fitted, hit, place_schematic_labels, placement, Gesture, HANDLES};
+    use super::{drawn_kind, fitted, hit, place_schematic_labels, placement, preview_change, Gesture, HANDLES};
     use gpui_kit::{point, px, Point};
     use serde_json::json;
 
@@ -3706,6 +3785,14 @@ mod tests {
         for category in ["camera", "game", "overlay", "browser", "scene"] {
             assert_eq!(drawn_kind(&layer(category, 0.), &json!({})).0, "live", "{category}");
         }
+        let was = json!({"mode":"drawn","fps":10,"layerFps":"still","layers":{"Cam":2},"placeholders":["Game"]});
+        let mut new = was.clone();
+        new["layers"] = json!({"Cam":5});
+        new["placeholders"] = json!([]);
+        assert_eq!(preview_change(&new, &was), Some(vec!["Cam".into(), "Game".into()]));
+        assert_eq!(preview_change(&was, &was), Some(vec![]));
+        new["layerFps"] = json!(2);
+        assert_eq!(preview_change(&new, &was), None);
         let mut screen = layer("screen", 0.);
         screen["placeholder"] = true.into();
         assert_eq!(drawn_kind(&screen, &json!({})).0, "card");

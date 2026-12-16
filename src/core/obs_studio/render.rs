@@ -1,5 +1,9 @@
 //! Local video and HTML layers on the private preview pipe. One muted browser, one
-//! bounded screencast per visible source. Static pages wait for a repaint.
+//! bounded screencast per visible source. Static pages wait for a repaint; the last picture is
+//! kept, so a window that lost its copy gets it back at once.
+//!
+//! A layer lives while the Stream page shows it: a scene change, a resize or another layer's change
+//! leaves it alone, so a page keeps what it shows (a counter, a queue of alerts).
 use super::*;
 use crate::{overlay_preview as preview, overlay_shot as shot};
 use std::path::Path;
@@ -10,6 +14,10 @@ struct Layer {
     input: mpsc::UnboundedSender<preview::Command>,
     _stop: oneshot::Sender<()>,
     started: bool,
+    /// The source size the page was opened at, and the longest side its pictures may have.
+    size: (u32, u32),
+    edge: u32,
+    last: Rc<RefCell<Option<String>>>,
 }
 
 thread_local! {
@@ -22,6 +30,18 @@ thread_local! {
 pub(super) fn clear() {
     EPOCH.set(EPOCH.get().wrapping_add(1));
     LAYERS.with_borrow_mut(HashMap::clear);
+}
+
+/// Closes the layers whose sources are no longer on the stage; the rest keep running.
+pub(super) fn retain(names: &[&str]) {
+    LAYERS.with_borrow_mut(|m| m.retain(|name, _| names.contains(&name.as_str())));
+}
+
+/// Closes one layer, opened again with its new settings when next asked for.
+pub(super) fn forget(name: &str) {
+    LAYERS.with_borrow_mut(|m| {
+        m.remove(name);
+    });
 }
 
 /// The Stream page is gone: its layers and the browser drawing them close.
@@ -125,12 +145,36 @@ fn open(engine: &Engine, data: &Value, size: (u32, u32), edge: u32) -> Option<La
         input,
         _stop: stop,
         started: false,
+        size,
+        edge,
+        last: Rc::default(),
     })
 }
 
-pub(super) async fn picture(engine: &Engine, conn: &str, name: &str, size: (u32, u32), edge: u32) -> Option<Value> {
+/// Whether an open layer can't serve this request: another source size, or drawn much larger now.
+fn outgrown(layer: &Layer, size: (u32, u32), edge: u32) -> bool {
+    layer.size != size || edge > layer.edge + layer.edge / 4
+}
+
+/// The next picture of one layer. `have`: the window still shows one, so only a new picture is
+/// worth sending; without one it gets the last picture at once.
+pub(super) async fn picture(
+    engine: &Engine,
+    conn: &str,
+    name: &str,
+    size: (u32, u32),
+    edge: u32,
+    have: bool,
+) -> Option<Value> {
     let epoch = EPOCH.get();
     let skipped = || Some(json!({"skipped":true}));
+    LAYERS.with_borrow_mut(|m| {
+        if m.get(name)
+            .is_some_and(|l| l.as_ref().is_some_and(|l| outgrown(l, size, edge)))
+        {
+            m.remove(name);
+        }
+    });
     if !LAYERS.with_borrow(|m| m.contains_key(name)) {
         if LAYERS.with_borrow(|m| m.len() >= 12 || m.values().flatten().count() >= 6)
             || !connections(engine).iter().any(|c| c.local && c.id == conn)
@@ -147,10 +191,16 @@ pub(super) async fn picture(engine: &Engine, conn: &str, name: &str, size: (u32,
                 .or_insert_with(|| data.ok().and_then(|v| open(engine, &v, size, edge)));
         });
     }
-    let (frames, started) = LAYERS.with_borrow(|m| {
+    let (frames, started, last) = LAYERS.with_borrow(|m| {
         let layer = m.get(name)?.as_ref()?;
-        Some((layer.frames.clone(), layer.started))
+        Some((layer.frames.clone(), layer.started, layer.last.clone()))
     })?;
+    let answer = |data: String| Some(json!({"image":data,"source":name,"rendered":true}));
+    if !have {
+        if let Some(data) = last.borrow().clone() {
+            return answer(data);
+        }
+    }
     let mut rx = frames.lock().await;
     let image = if started {
         rx.recv().await
@@ -160,7 +210,13 @@ pub(super) async fn picture(engine: &Engine, conn: &str, name: &str, size: (u32,
             .ok()
             .flatten()
     };
-    if epoch != EPOCH.get() || !active() {
+    // Closed or opened again meanwhile: this answer belongs to no layer.
+    let same = LAYERS.with_borrow(|m| {
+        m.get(name)
+            .and_then(Option::as_ref)
+            .is_some_and(|l| Rc::ptr_eq(&l.frames, &frames))
+    });
+    if epoch != EPOCH.get() || !active() || !same {
         return skipped();
     }
     LAYERS.with_borrow_mut(|m| {
@@ -170,12 +226,34 @@ pub(super) async fn picture(engine: &Engine, conn: &str, name: &str, size: (u32,
             layer.started = true;
         }
     });
-    image.map(|data| json!({"image":data,"source":name,"rendered":true}))
+    let data = image?;
+    last.replace(Some(data.clone()));
+    answer(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_reopens_only_for_another_size_or_a_much_larger_drawing() {
+        let (input, _) = mpsc::unbounded_channel();
+        let (stop, _) = oneshot::channel();
+        let layer = Layer {
+            frames: Rc::new(Mutex::new(mpsc::channel(1).1)),
+            input,
+            _stop: stop,
+            started: true,
+            size: (1920, 1080),
+            edge: 640,
+            last: Rc::default(),
+        };
+        assert!(!outgrown(&layer, (1920, 1080), 640));
+        assert!(!outgrown(&layer, (1920, 1080), 320));
+        assert!(!outgrown(&layer, (1920, 1080), 800));
+        assert!(outgrown(&layer, (1920, 1080), 960));
+        assert!(outgrown(&layer, (1280, 720), 640));
+    }
 
     #[test]
     fn external_pages_are_opt_in_and_media_needs_a_local_file() {
