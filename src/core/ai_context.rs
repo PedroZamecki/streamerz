@@ -445,6 +445,15 @@ pub fn page_title(domain: &str) -> String {
 }
 
 /// The details of the one-line summary: facts the page's own data says, never guessed.
+/// "1 item", "3 items": one of two texts by the count.
+fn counted(one: &'static str, many: &'static str, count: usize) -> String {
+    if count == 1 {
+        tr(one).to_owned()
+    } else {
+        trf(many, &[("count", &count.to_string())])
+    }
+}
+
 fn details(engine: &Rc<Engine>, domain: &str, screen: &Value) -> String {
     let mut parts = Vec::new();
     match domain {
@@ -461,7 +470,7 @@ fn details(engine: &Rc<Engine>, domain: &str, screen: &Value) -> String {
                 .iter()
                 .filter(|platform| engine.chat_connected(platform))
                 .count();
-            parts.push(trf("ai.context.chats", &[("count", &live.to_string())]));
+            parts.push(counted("ai.context.chat", "ai.context.chats", live));
         }
         _ => {}
     }
@@ -472,7 +481,7 @@ fn details(engine: &Rc<Engine>, domain: &str, screen: &Value) -> String {
         .map(|block| block["rows"].as_array().map_or(0, Vec::len))
         .sum();
     if rows > 0 {
-        parts.push(trf("ai.context.items", &[("count", &rows.to_string())]));
+        parts.push(counted("ai.context.item", "ai.context.items", rows));
     }
     let fields: usize = screen["blocks"]
         .as_array()
@@ -481,7 +490,7 @@ fn details(engine: &Rc<Engine>, domain: &str, screen: &Value) -> String {
         .map(|block| block["fields"].as_array().map_or(0, Vec::len))
         .sum();
     if rows == 0 && fields > 0 {
-        parts.push(trf("ai.context.fields", &[("count", &fields.to_string())]));
+        parts.push(counted("ai.context.field", "ai.context.fields", fields));
     }
     parts.join(", ")
 }
@@ -558,6 +567,14 @@ pub(crate) mod tests {
         assert_eq!(value["enabled"], true);
         assert_eq!(value["count"], 3);
         assert_eq!(value["nested"]["list"][0], "ok");
+    }
+
+    #[test]
+    fn one_of_something_is_counted_in_the_singular() {
+        assert_eq!(counted("ai.context.item", "ai.context.items", 1), "1 item");
+        assert_eq!(counted("ai.context.item", "ai.context.items", 2), "2 items");
+        assert_eq!(counted("ai.context.field", "ai.context.fields", 1), "1 field");
+        assert_eq!(counted("ai.context.chat", "ai.context.chats", 0), "0 chats");
     }
 
     #[test]

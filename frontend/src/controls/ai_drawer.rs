@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 const BUTTON: f32 = 44.;
 const INSET: f32 = 12.;
 const BOTTOM: f32 = 52.;
-const GAP: f32 = 10.;
+const GAP: f32 = 8.;
 
 #[derive(Default)]
 pub struct AiLauncher {
