@@ -22,6 +22,13 @@ changed port, `localhost`), and a page saved to disk with **Save as page** by th
 address without the mark still counts on this computer, for an overlay you have. A known overlay layer
 gets **Settings**, **Controls** (its live controls), **Test** and **Edit** on the Stream page.
 
+**Generate overlay** makes one from your colours in three steps: a style, a kind, then the details.
+**Full page** is the whole canvas (16:9 or 9:16) in one style, as one browser source: pick its widgets
+(camera frame, chat, alerts, goal, now playing, poll). Each sits in its own box: its settings have
+Left, Top, Width and Height (canvas pixels) next to its own options, and a live control with its name
+turns it on or off. Both are one click away on the Stream page, so a widget is moved or
+hidden without leaving it.
+
 **Page and permissions** sets a page's name, the size Add to OBS gives it, whether it is made for a dock,
 and what the overlay's pages may ask Streamerz to do. For a dock page **Add to OBS** shows the steps in
 OBS (Docks, Custom browser docks) with the address already copied.

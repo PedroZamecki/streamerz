@@ -782,7 +782,9 @@ fn installed_types(config: &crate::Config) -> (HashSet<OverlayType>, bool) {
         }
         let meta = groups::meta(config, &group);
         let id = meta.template.id.to_ascii_lowercase();
-        let matched = if id.contains("gen-alerts") || id.ends_with("alert-box") || id.ends_with(":alerts") {
+        let matched = if id.contains("gen-page") {
+            Some(OverlayType::Page)
+        } else if id.contains("gen-alerts") || id.ends_with("alert-box") || id.ends_with(":alerts") {
             Some(OverlayType::Alerts)
         } else if id.contains("gen-chat") || id.ends_with("chat-overlay") || id.ends_with("flying-chat") {
             Some(OverlayType::Chat)
@@ -962,6 +964,21 @@ pub fn suggestions(engine: &Rc<Engine>) -> Vec<Value> {
                             ""
                         } else {
                             tr("overlays.generate.req.chat_hint")
+                        },
+                    )],
+                ),
+                OverlayType::Page => (
+                    any_events || obs_ready,
+                    false,
+                    tr("overlays.generate.reason.page").to_owned(),
+                    tr("overlays.generate.sample.page").to_owned(),
+                    vec![health(
+                        if any_events { "up" } else { "unset" },
+                        tr("overlays.generate.req.events"),
+                        if any_events {
+                            ""
+                        } else {
+                            tr("overlays.generate.req.events_hint")
                         },
                     )],
                 ),
@@ -1626,6 +1643,13 @@ fn fields_for_draft(draft: &Draft) -> Vec<Value> {
                 fields.push(json!({"key": "optionOne", "label": "Option 1", "value": extra("optionOne", json!("Ranked match")), "dirty": draft.extras.contains_key("optionOne")}));
                 fields.push(json!({"key": "optionTwo", "label": "Option 2", "value": extra("optionTwo", json!("Viewer games")), "dirty": draft.extras.contains_key("optionTwo")}));
             }
+            OverlayType::Page => {
+                let on: Vec<&str> = overlay_templates::page_widgets(&draft.extras)
+                    .into_iter()
+                    .map(OverlayType::id)
+                    .collect();
+                fields.push(json!({"key": "widgets", "label": tr("overlays.generate.widgets"), "value": on, "dirty": draft.extras.contains_key("widgets")}));
+            }
             OverlayType::Starting => {
                 fields.push(json!({"key": "heading", "label": "Title", "value": extra("heading", json!("Starting Soon")), "dirty": draft.extras.contains_key("heading")}));
                 fields.push(json!({"key": "countdownMinutes", "label": "Countdown minutes", "value": extra("countdownMinutes", json!(5)), "dirty": draft.extras.contains_key("countdownMinutes")}));
@@ -1662,6 +1686,19 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Result<Value, String> {
     let avatars = available_avatars(&config);
     let suggestions = suggestions(engine);
     let requires: Vec<&str> = draft.kind.map(|k| k.requires().to_vec()).unwrap_or_default();
+    // A full page lists every widget it can hold, which are on and where each sits.
+    let widgets: Vec<Value> = if draft.kind == Some(OverlayType::Page) {
+        let on = overlay_templates::page_widgets(&draft.extras);
+        OverlayType::WIDGETS
+            .iter()
+            .map(|&w| {
+                let (x, y, bw, bh) = overlay_templates::widget_place(w, draft.layout.width, draft.layout.height);
+                json!({"id": w.id(), "label": tr(w.label_key()), "on": on.contains(&w), "box": [x, y, bw, bh]})
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let can_create = draft.kind.is_some() && !draft.name.trim().is_empty();
     let mut actions = vec![
         json!({"id": "fix_contrast", "label": tr("overlays.generate.fix"), "icon": "sparkles", "enabled": has_fail, "reason": if has_fail { "" } else { tr("overlays.generate.contrast_ok") }}),
@@ -1712,6 +1749,7 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Result<Value, String> {
         "layout": draft.layout,
         "fields": fields_for_draft(&draft),
         "requires": requires,
+        "widgets": widgets,
         "preview": {
             "state": "ready",
             "scope": "preview",
@@ -2468,7 +2506,7 @@ pub async fn mcp_generate(engine: &Rc<Engine>, req: &Value) -> Result<Value, Str
     }
     let kind_raw = req["type"].as_str().unwrap_or_default();
     let kind = OverlayType::parse(kind_raw).ok_or_else(|| {
-        format!("unknown overlay type '{kind_raw}': use alerts, chat, camera, goal, music, poll or starting")
+        format!("unknown overlay type '{kind_raw}': use page, alerts, chat, camera, goal, music, poll or starting")
     })?;
     let preset = req["preset"]
         .as_str()
@@ -2705,7 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_overlay_types_and_six_presets_create_clean_atomic_overlays() {
+    fn all_overlay_types_and_six_presets_create_clean_atomic_overlays() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run(async {
             let e = engine(json!({"actions": []}));
@@ -2733,12 +2771,131 @@ mod tests {
                 let (copy_group, _, _) = create_overlay(&e, &spec, true).unwrap();
                 assert_ne!(copy_group, group);
             }
-            // Smart suggestions return all 7 types with no duplicates.
+            // Smart suggestions return every type with no duplicates.
             let ranked = suggestions(&e);
-            assert_eq!(ranked.len(), 7);
+            assert_eq!(ranked.len(), OverlayType::ALL.len());
             let unique: HashSet<&str> = ranked.iter().filter_map(|s| s["type"].as_str()).collect();
-            assert_eq!(unique.len(), 7);
+            assert_eq!(unique.len(), OverlayType::ALL.len());
         });
+    }
+
+    #[test]
+    fn a_full_page_holds_its_widgets_each_in_its_own_box_with_its_own_switch() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            let mut extras = BTreeMap::new();
+            // Unknown widgets, repeats and the full-canvas Starting Soon are left out.
+            extras.insert("widgets".into(), json!(["goal", "chat", "nope", "chat", "starting"]));
+            let spec = BuildSpec {
+                name: "Layout".into(),
+                kind: OverlayType::Page,
+                preset: Preset::Neon,
+                colors: theme_palette(&e.config()).colors,
+                layout: Layout::for_type(OverlayType::Page, None),
+                solid_background: false,
+                surface_opacity: 0.8,
+                extras,
+            };
+            let (group, _, _) = create_overlay(&e, &spec, true).unwrap();
+            let config = e.config();
+            let meta = groups::meta(&config, &group);
+            let file = |name: &str| String::from_utf8(groups::read_file(&config, &group, name).unwrap()).unwrap();
+            let html = file("index.html");
+            assert!(html.contains(r#"<div id="w-goal" class="widget" data-widget="goal" style="left:600px;top:940px;width:720px;height:110px">"#));
+            assert!(html.contains(r#"id="w-chat""#) && html.contains(r#"id="chat-list""#));
+            assert!(!html.contains("w-camera") && !html.contains("start-clock"));
+            // Each widget's script runs in its own block, then the page places and shows them.
+            let js = file("overlay.js");
+            assert!(js.contains(r#"const widgets = ["goal", "chat"];"#));
+            assert_eq!(js.matches("\n  {\n").count(), 2);
+            // Every widget gets its own settings, box and switch, and the page asks only for what they need.
+            let names: Vec<&str> = meta.variables.iter().map(|v| v.name.as_str()).collect();
+            for want in [
+                "goalTitle",
+                "goalX",
+                "goalY",
+                "goalW",
+                "goalH",
+                "maxMessages",
+                "chatX",
+                "chatH",
+            ] {
+                assert!(names.contains(&want), "{want} missing");
+            }
+            assert!(!names.contains(&"frameLabel"));
+            let controls: Vec<&str> = meta.template.controls.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(
+                controls,
+                ["visible", "showGoal", "addOne", "resetGoal", "showChat", "clear"]
+            );
+            assert_eq!(meta.permissions, ["alerts.read", "values.write", "chat.read"]);
+            assert_eq!(meta.template.requires, ["twitch"]);
+            assert_eq!(meta.template.pages[0].width, 1920);
+            assert_eq!(groups::values(&config, &group).get("chatW"), Some(&json!(460.0)));
+        });
+    }
+
+    #[test]
+    fn the_generator_turns_a_page_s_widgets_on_and_off() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            let begun = act(&e, &json!({"action": "begin", "value": {}})).unwrap();
+            let id = begun["entityId"].as_str().unwrap().to_owned();
+            let patch = |changes: Value| {
+                act(
+                    &e,
+                    &json!({"action": "patch", "value": {"draftId": id, "changes": changes}}),
+                )
+                .unwrap();
+            };
+            patch(json!({"type": "page"}));
+            let on = |view: &Value| -> Vec<String> {
+                view["widgets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|w| w["on"] == true)
+                    .map(|w| w["id"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            let view = read(&e, &json!({"draftId": id})).unwrap();
+            assert_eq!(view["name"], "Stream Layout");
+            assert_eq!(view["widgets"].as_array().unwrap().len(), 6);
+            assert_eq!(on(&view), ["camera", "chat", "alerts", "goal"]);
+            assert_eq!(view["widgets"][0]["box"], json!([1400, 40, 480, 270]));
+            patch(json!({"extras": {"widgets": ["chat", "poll"]}}));
+            let view = read(&e, &json!({"draftId": id})).unwrap();
+            assert_eq!(on(&view), ["chat", "poll"]);
+            // Another type lists no widgets.
+            patch(json!({"type": "chat"}));
+            assert!(read(&e, &json!({"draftId": id})).unwrap()["widgets"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+        });
+    }
+
+    #[test]
+    fn widgets_stay_inside_any_page_size() {
+        for (w, h) in [
+            (1920, 1080),
+            (1080, 1920),
+            (1280, 720),
+            (720, 1280),
+            (400, 300),
+            (64, 64),
+        ] {
+            for kind in OverlayType::WIDGETS {
+                let (x, y, bw, bh) = overlay_templates::widget_place(kind, w, h);
+                assert!(x + bw <= w && y + bh <= h && bw > 0 && bh > 0, "{kind:?} at {w}x{h}");
+            }
+        }
+        let mut extras = BTreeMap::new();
+        assert_eq!(overlay_templates::page_widgets(&extras).len(), 4);
+        extras.insert("widgets".into(), json!([]));
+        assert!(overlay_templates::page_widgets(&extras).is_empty());
     }
 
     #[test]
@@ -2752,7 +2909,7 @@ mod tests {
             assert_eq!(view["domain"], DOMAIN);
             assert_eq!(view["step"], "colors");
             assert_eq!(view["presets"].as_array().unwrap().len(), 6);
-            assert_eq!(view["suggestions"].as_array().unwrap().len(), 7);
+            assert_eq!(view["suggestions"].as_array().unwrap().len(), 8);
 
             // Cannot jump to customize before choosing a type.
             assert!(act(

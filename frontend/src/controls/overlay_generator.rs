@@ -392,6 +392,9 @@ impl OverlayGeneratorPage {
         let sample_id = self.model["preview"]["sampleId"].as_str().unwrap_or("default");
 
         let card_bg = surface.opacity(opacity);
+        if kind == "page" {
+            return self.page_preview(card_bg, primary, accent, if solid { Some(bg) } else { None }, cx);
+        }
         let radius = match preset {
             "broadcast" => 6.,
             "cozy" => 20.,
@@ -486,6 +489,109 @@ impl OverlayGeneratorPage {
                             ),
                     ),
             )
+    }
+
+    /// A full page drawn small: the canvas with each widget that is on in its own box.
+    fn page_preview(&self, card: Hsla, primary: Hsla, accent: Hsla, solid: Option<Hsla>, cx: &App) -> Div {
+        let layout = &self.model["layout"];
+        let width = layout["width"].as_f64().unwrap_or(1920.).max(1.);
+        let height = layout["height"].as_f64().unwrap_or(1080.).max(1.);
+        let tall = if height > width { 360. } else { 240. };
+        let k = (tall / height) as f32;
+        let mut canvas = div()
+            .relative()
+            .w(px(width as f32 * k))
+            .h(px(tall as f32))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme::row_border(cx))
+            .overflow_hidden()
+            .bg(solid.unwrap_or(theme::row_surface(cx)));
+        for widget in self.model["widgets"].as_array().into_iter().flatten() {
+            if widget["on"] != true {
+                continue;
+            }
+            let at = |i: usize| widget["box"][i].as_f64().unwrap_or(0.) as f32 * k;
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(px(at(0)))
+                    .top(px(at(1)))
+                    .w(px(at(2)))
+                    .h(px(at(3)))
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(primary)
+                    .bg(card)
+                    .overflow_hidden()
+                    .p(px(SPACE_XS))
+                    .text_size(px(FONT_MICRO))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(accent)
+                    .child(
+                        div()
+                            .truncate()
+                            .child(widget["label"].as_str().unwrap_or_default().to_owned()),
+                    ),
+            );
+        }
+        div()
+            .w_full()
+            .p(px(SPACE_LG))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::row_border(cx))
+            .bg(theme::row_surface(cx))
+            .flex()
+            .justify_center()
+            .child(canvas)
+    }
+
+    /// The switches that pick a full page's widgets (the last one stays on).
+    fn widget_switches(&self, cx: &mut Context<Self>) -> Div {
+        let widgets = self.model["widgets"].as_array().cloned().unwrap_or_default();
+        let on: Vec<String> = widgets
+            .iter()
+            .filter(|w| w["on"] == true)
+            .filter_map(|w| w["id"].as_str().map(str::to_owned))
+            .collect();
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_SM))
+            .pb(px(SPACE_SM))
+            .border_b_1()
+            .border_color(theme::row_border(cx))
+            .child(
+                div()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(theme::quiet(cx))
+                    .child(tr("overlays.generate.widgets")),
+            );
+        for (i, widget) in widgets.iter().enumerate() {
+            let id = widget["id"].as_str().unwrap_or_default().to_owned();
+            let checked = widget["on"] == true;
+            let all: Vec<String> = widgets
+                .iter()
+                .filter_map(|w| w["id"].as_str().map(str::to_owned))
+                .collect();
+            let current = on.clone();
+            list = list.child(
+                Switch::new(("gen-widget", i))
+                    .checked(checked)
+                    .disabled(checked && on.len() == 1)
+                    .label(widget["label"].as_str().unwrap_or_default().to_owned())
+                    .on_click(cx.listener(move |page, turned: &bool, _, _| {
+                        // Keep the offered order whatever order they were turned on in.
+                        let next: Vec<&String> = all
+                            .iter()
+                            .filter(|w| if **w == id { *turned } else { current.contains(w) })
+                            .collect();
+                        page.send_action("patch", json!({"changes": {"extras": {"widgets": next}}}), "patch");
+                    })),
+            );
+        }
+        list.child(super::page::guide(tr("overlays.generate.widgets_hint"), cx))
     }
 
     fn render_step_colors(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1161,6 +1267,8 @@ impl OverlayGeneratorPage {
                 })),
         );
 
+        // A page shows where its widgets sit; the made-up alert and chat samples are for one widget.
+        let page = self.model["type"] == "page";
         let stage = div()
             .flex_1()
             .min_w_0()
@@ -1168,7 +1276,7 @@ impl OverlayGeneratorPage {
             .flex_col()
             .gap(px(SPACE_MD))
             .child(self.sample_preview(cx))
-            .child(sample_bar)
+            .when(!page, |stage| stage.child(sample_bar))
             .child(super::page::guide(tr("overlays.generate.preview_note"), cx));
 
         let mut inspector = div()
@@ -1237,6 +1345,9 @@ impl OverlayGeneratorPage {
                             }),
                     ),
             )
+            .when(self.model["type"] == "page", |inspector| {
+                inspector.child(self.widget_switches(cx))
+            })
             .child(
                 Switch::new("gen-solid-bg")
                     .checked(solid)

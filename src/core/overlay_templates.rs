@@ -1,5 +1,5 @@
-//! Local HTML, CSS, JavaScript, settings, live controls and test data for the seven overlay
-//! generator types and six style presets. Every generated page is self-contained, works offline
+//! Local HTML, CSS, JavaScript, settings, live controls and test data for the eight overlay
+//! generator types (one of them a full page holding several of the others) and six style presets. Every generated page is self-contained, works offline
 //! with zero network fetches, and uses `textContent` for untrusted viewer text.
 
 use crate::groups::{self, Control, Def, Kind, Page, Template};
@@ -203,10 +203,12 @@ impl Preset {
     }
 }
 
-/// The seven generated overlay types.
+/// The generated overlay types. `Page` is one full-canvas page holding several of the others
+/// (its widgets), each placed, sized and shown or hidden on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OverlayType {
+    Page,
     Alerts,
     Chat,
     Camera,
@@ -217,7 +219,8 @@ pub enum OverlayType {
 }
 
 impl OverlayType {
-    pub const ALL: [OverlayType; 7] = [
+    pub const ALL: [OverlayType; 8] = [
+        OverlayType::Page,
         OverlayType::Alerts,
         OverlayType::Chat,
         OverlayType::Camera,
@@ -236,6 +239,7 @@ impl OverlayType {
             OverlayType::Music => "music",
             OverlayType::Poll => "poll",
             OverlayType::Starting => "starting",
+            OverlayType::Page => "page",
         }
     }
 
@@ -250,6 +254,7 @@ impl OverlayType {
             "music" | "now_playing" | "song" => Some(OverlayType::Music),
             "poll" | "chat_poll_game" | "interactive_chat_poll" => Some(OverlayType::Poll),
             "starting" | "starting_soon" => Some(OverlayType::Starting),
+            "page" | "full_page" | "scene" | "layout" | "stream_layout" | "multi" => Some(OverlayType::Page),
             _ => None,
         }
     }
@@ -263,6 +268,7 @@ impl OverlayType {
             OverlayType::Music => "overlays.generate.type.music",
             OverlayType::Poll => "overlays.generate.type.poll",
             OverlayType::Starting => "overlays.generate.type.starting",
+            OverlayType::Page => "overlays.generate.type.page",
         }
     }
 
@@ -275,6 +281,7 @@ impl OverlayType {
             OverlayType::Music => "Now Playing",
             OverlayType::Poll => "Chat Poll",
             OverlayType::Starting => "Starting Soon",
+            OverlayType::Page => "Stream Layout",
         }
     }
 
@@ -287,6 +294,7 @@ impl OverlayType {
             OverlayType::Music => "streamerz:gen-music",
             OverlayType::Poll => "streamerz:gen-poll",
             OverlayType::Starting => "streamerz:gen-starting",
+            OverlayType::Page => "streamerz:gen-page",
         }
     }
 
@@ -300,6 +308,7 @@ impl OverlayType {
             OverlayType::Music => &[],
             OverlayType::Poll => &["chat.read"],
             OverlayType::Starting => &[],
+            OverlayType::Page => &["chat.read", "alerts.read", "values.write"],
         }
     }
 
@@ -313,13 +322,14 @@ impl OverlayType {
             OverlayType::Music => &["spotify"],
             OverlayType::Poll => &["twitch"],
             OverlayType::Starting => &[],
+            OverlayType::Page => &["obs", "twitch"],
         }
     }
 
     pub fn default_dimensions(self) -> (u32, u32) {
         match self {
             OverlayType::Camera => (1080, 1920),
-            OverlayType::Starting => (1920, 1080),
+            OverlayType::Starting | OverlayType::Page => (1920, 1080),
             OverlayType::Chat => (520, 760),
             OverlayType::Alerts => (760, 320),
             OverlayType::Goal => (720, 160),
@@ -332,7 +342,7 @@ impl OverlayType {
     pub fn aspect_dimensions(self, vertical: bool) -> (u32, u32) {
         if vertical {
             match self {
-                OverlayType::Camera | OverlayType::Starting => (1080, 1920),
+                OverlayType::Camera | OverlayType::Starting | OverlayType::Page => (1080, 1920),
                 OverlayType::Chat => (540, 960),
                 OverlayType::Alerts => (960, 320),
                 OverlayType::Goal => (920, 180),
@@ -355,9 +365,57 @@ impl OverlayType {
             OverlayType::Goal => "bottom",
             OverlayType::Music => "bottomLeft",
             OverlayType::Poll => "right",
-            OverlayType::Starting => "center",
+            OverlayType::Starting | OverlayType::Page => "center",
         }
     }
+
+    /// The types a full page can hold, in the order they are offered.
+    pub const WIDGETS: [OverlayType; 6] = [
+        OverlayType::Camera,
+        OverlayType::Chat,
+        OverlayType::Alerts,
+        OverlayType::Goal,
+        OverlayType::Music,
+        OverlayType::Poll,
+    ];
+
+    /// Where a widget sits on a full page by default, `(x, y, width, height)` in canvas pixels.
+    pub fn widget_box(self, vertical: bool) -> (u32, u32, u32, u32) {
+        if vertical {
+            match self {
+                OverlayType::Camera => (40, 40, 1000, 562),
+                OverlayType::Alerts => (60, 640, 960, 240),
+                OverlayType::Poll => (80, 900, 920, 420),
+                OverlayType::Goal => (80, 1340, 920, 130),
+                OverlayType::Chat => (40, 1490, 600, 390),
+                _ => (660, 1740, 380, 140),
+            }
+        } else {
+            match self {
+                OverlayType::Camera => (1400, 40, 480, 270),
+                OverlayType::Alerts => (580, 40, 760, 200),
+                OverlayType::Poll => (1340, 340, 540, 380),
+                OverlayType::Goal => (600, 940, 720, 110),
+                OverlayType::Chat => (40, 440, 460, 600),
+                _ => (1340, 920, 540, 130),
+            }
+        }
+    }
+}
+
+/// The widgets a full page holds: `extras.widgets` (ids or names, unknown ones and repeats left
+/// out), else camera, chat, alerts and goal.
+pub fn page_widgets(extras: &BTreeMap<String, Value>) -> Vec<OverlayType> {
+    let Some(list) = extras.get("widgets").and_then(Value::as_array) else {
+        return OverlayType::WIDGETS[..4].to_vec();
+    };
+    let mut out = Vec::new();
+    for kind in list.iter().filter_map(Value::as_str).filter_map(OverlayType::parse) {
+        if OverlayType::WIDGETS.contains(&kind) && !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
 }
 
 /// Layout geometry for a generated overlay.
@@ -379,7 +437,7 @@ impl Layout {
     pub fn for_type(kind: OverlayType, canvas: Option<(u32, u32)>) -> Self {
         let (width, height) = match kind {
             OverlayType::Camera => (1080, 1920),
-            OverlayType::Starting => canvas.unwrap_or((1920, 1080)),
+            OverlayType::Starting | OverlayType::Page => canvas.unwrap_or((1920, 1080)),
             other => other.default_dimensions(),
         };
         Self {
@@ -545,6 +603,122 @@ pub fn build(spec: &BuildSpec) -> GeneratedOverlay {
         ),
     ];
 
+    let mut controls = vec![Control {
+        name: "visible".into(),
+        label: "Visible".into(),
+        kind: "toggle".into(),
+        default: json!(true),
+        ..Default::default()
+    }];
+
+    if spec.kind == OverlayType::Page {
+        let (cw, ch) = (spec.layout.width.max(1), spec.layout.height.max(1));
+        for kind in page_widgets(&spec.extras) {
+            let (x, y, w, h) = widget_place(kind, cw, ch);
+            let id = kind.id();
+            controls.push(Control {
+                name: show_control(kind),
+                label: kind.default_name().into(),
+                kind: "toggle".into(),
+                default: json!(true),
+                ..Default::default()
+            });
+            widget_defs(kind, spec, &mut variables, &mut controls);
+            let most = |v: u32| f64::from(v);
+            variables.push(slider_def(&format!("{id}X"), "Left", most(x), 0.0, most(cw), 1.0, ""));
+            variables.push(slider_def(&format!("{id}Y"), "Top", most(y), 0.0, most(ch), 1.0, ""));
+            variables.push(slider_def(&format!("{id}W"), "Width", most(w), 40.0, most(cw), 1.0, ""));
+            variables.push(slider_def(
+                &format!("{id}H"),
+                "Height",
+                most(h),
+                40.0,
+                most(ch),
+                1.0,
+                "",
+            ));
+        }
+    } else {
+        widget_defs(spec.kind, spec, &mut variables, &mut controls);
+    }
+
+    let mut values = BTreeMap::new();
+    for v in &variables {
+        values.insert(v.name.clone(), v.default.clone());
+    }
+
+    let html = render_html(spec);
+    let css = render_css(spec);
+    let widgets = if spec.kind == OverlayType::Page {
+        page_widgets(&spec.extras)
+    } else {
+        vec![spec.kind]
+    };
+    let js = render_js(spec.kind, &widgets);
+    let test = merged_test_data(&widgets);
+    // A page asks for what its widgets need, no more.
+    let mut permissions: Vec<String> = Vec::new();
+    let mut requires: Vec<String> = Vec::new();
+    for widget in &widgets {
+        for p in widget.permissions() {
+            if !permissions.iter().any(|have| have == p) {
+                permissions.push((*p).into());
+            }
+        }
+        for r in widget.requires() {
+            if !requires.iter().any(|have| have == r) {
+                requires.push((*r).into());
+            }
+        }
+    }
+
+    let meta = groups::Meta {
+        description: if spec.kind == OverlayType::Page {
+            let names: Vec<&str> = widgets.iter().map(|w| w.default_name()).collect();
+            format!(
+                "{}: {} ({})",
+                spec.kind.default_name(),
+                names.join(", "),
+                spec.preset.id()
+            )
+        } else {
+            format!("{} ({})", spec.kind.default_name(), spec.preset.id())
+        },
+        variables,
+        files: vec![
+            groups::text_file("index.html", &html),
+            groups::text_file("style.css", &css),
+            groups::text_file("overlay.js", &js),
+            groups::text_file(crate::overlays::TYPES_FILE, crate::overlays::TYPES),
+        ],
+        permissions,
+        template: Template {
+            id: spec.kind.template_id().into(),
+            version: "1.0.0".into(),
+            author: "Streamerz".into(),
+            pages: vec![Page {
+                file: "index.html".into(),
+                title: spec.name.clone(),
+                width: spec.layout.width,
+                height: spec.layout.height,
+                dock: false,
+            }],
+            requires,
+            test,
+            controls,
+            icon: "lucide:sparkles".into(),
+            category: "generated".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    GeneratedOverlay { meta, values }
+}
+
+/// The settings and live controls a type adds to the shared style ones, alone or as a widget of a
+/// full page (their names never clash, so a page holds them all side by side).
+fn widget_defs(kind: OverlayType, spec: &BuildSpec, variables: &mut Vec<Def>, controls: &mut Vec<Control>) {
     let extra_str = |key: &str, fallback: &str| -> String {
         spec.extras
             .get(key)
@@ -558,15 +732,7 @@ pub fn build(spec: &BuildSpec) -> GeneratedOverlay {
     let extra_bool =
         |key: &str, fallback: bool| -> bool { spec.extras.get(key).and_then(Value::as_bool).unwrap_or(fallback) };
 
-    let mut controls = vec![Control {
-        name: "visible".into(),
-        label: "Visible".into(),
-        kind: "toggle".into(),
-        default: json!(true),
-        ..Default::default()
-    }];
-
-    match spec.kind {
+    match kind {
         OverlayType::Alerts => {
             variables.push(def(
                 "headline",
@@ -808,50 +974,53 @@ pub fn build(spec: &BuildSpec) -> GeneratedOverlay {
                 ..Default::default()
             });
         }
+        OverlayType::Page => {}
     }
+}
 
-    let mut values = BTreeMap::new();
-    for v in &variables {
-        values.insert(v.name.clone(), v.default.clone());
+/// The live control that shows or hides a widget of a full page: `showChat`, `showCamera`...
+pub fn show_control(kind: OverlayType) -> String {
+    let id = kind.id();
+    format!("show{}{}", id[..1].to_ascii_uppercase(), &id[1..])
+}
+
+/// A widget's default box on a page of `width` x `height`, scaled from the 1920 x 1080 (or
+/// 1080 x 1920) layout and kept inside the page.
+pub fn widget_place(kind: OverlayType, width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let vertical = height > width;
+    let (bw, bh) = if vertical { (1080.0, 1920.0) } else { (1920.0, 1080.0) };
+    let (x, y, w, h) = kind.widget_box(vertical);
+    let (fx, fy) = (f64::from(width) / bw, f64::from(height) / bh);
+    let scale = |v: u32, f: f64| (f64::from(v) * f).round() as u32;
+    let w = scale(w, fx).clamp(40.min(width), width);
+    let h = scale(h, fy).clamp(40.min(height), height);
+    let x = scale(x, fx).min(width - w);
+    let y = scale(y, fy).min(height - h);
+    (x, y, w, h)
+}
+
+/// The test data of every widget of a page, events one after the other and topics side by side.
+fn merged_test_data(widgets: &[OverlayType]) -> Value {
+    if let [one] = widgets {
+        return sample_test_data(*one);
     }
-
-    let html = render_html(spec);
-    let css = render_css(spec);
-    let js = render_js(spec.kind);
-    let test = sample_test_data(spec.kind);
-
-    let meta = groups::Meta {
-        description: format!("{} ({})", spec.kind.default_name(), spec.preset.id()),
-        variables,
-        files: vec![
-            groups::text_file("index.html", &html),
-            groups::text_file("style.css", &css),
-            groups::text_file("overlay.js", &js),
-            groups::text_file(crate::overlays::TYPES_FILE, crate::overlays::TYPES),
-        ],
-        permissions: spec.kind.permissions().iter().map(|s| (*s).into()).collect(),
-        template: Template {
-            id: spec.kind.template_id().into(),
-            version: "1.0.0".into(),
-            author: "Streamerz".into(),
-            pages: vec![Page {
-                file: "index.html".into(),
-                title: spec.name.clone(),
-                width: spec.layout.width,
-                height: spec.layout.height,
-                dock: false,
-            }],
-            requires: spec.kind.requires().iter().map(|s| (*s).into()).collect(),
-            test,
-            controls,
-            icon: "lucide:sparkles".into(),
-            category: "generated".into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    GeneratedOverlay { meta, values }
+    let mut events = Vec::new();
+    let mut topics = serde_json::Map::new();
+    for widget in widgets {
+        let data = sample_test_data(*widget);
+        events.extend(data["events"].as_array().cloned().unwrap_or_default());
+        if let Some(t) = data["topics"].as_object() {
+            topics.extend(t.clone());
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if !events.is_empty() {
+        out.insert("events".into(), Value::Array(events));
+    }
+    if !topics.is_empty() {
+        out.insert("topics".into(), Value::Object(topics));
+    }
+    Value::Object(out)
 }
 
 fn sample_test_data(kind: OverlayType) -> Value {
@@ -886,7 +1055,7 @@ fn sample_test_data(kind: OverlayType) -> Value {
         OverlayType::Poll => json!({
             "topics": {"poll.sample": {"votes": [18, 27, 9]}}
         }),
-        OverlayType::Camera | OverlayType::Starting => json!({}),
+        OverlayType::Camera | OverlayType::Starting | OverlayType::Page => json!({}),
     }
 }
 
@@ -897,97 +1066,116 @@ fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// A type's own markup, the same alone and inside a full page.
+fn widget_html(kind: OverlayType) -> &'static str {
+    match kind {
+        OverlayType::Alerts => {
+            r#"  <section id="alert-card" class="panel alert-card hidden" role="status" aria-live="polite">
+    <div class="band"></div>
+    <div class="alert-row">
+      <img id="alert-avatar" class="avatar hidden" alt="">
+      <div class="alert-body">
+        <div id="alert-badge" class="kicker">ALERT</div>
+        <h1 id="alert-user" class="headline"></h1>
+        <p id="alert-text" class="subline"></p>
+      </div>
+    </div>
+  </section>"#
+        }
+        OverlayType::Chat => {
+            r#"  <section class="panel chat-shell">
+    <div class="band"></div>
+    <div id="chat-list" class="chat-list" role="log" aria-live="polite"></div>
+  </section>"#
+        }
+        OverlayType::Camera => {
+            r#"  <section id="cam-frame" class="cam-frame">
+    <div class="cam-inner"></div>
+    <div id="cam-badge" class="panel cam-badge">
+      <span class="dot"></span>
+      <span id="cam-label">LIVE CAM</span>
+    </div>
+  </section>"#
+        }
+        OverlayType::Goal => {
+            r#"  <section class="panel goal-card">
+    <div class="band"></div>
+    <div class="goal-head">
+      <span id="goal-title" class="headline">Follower Goal</span>
+      <span id="goal-count" class="goal-count">35 / 100</span>
+    </div>
+    <div class="goal-track">
+      <div id="goal-fill" class="goal-fill"></div>
+    </div>
+  </section>"#
+        }
+        OverlayType::Music => {
+            r#"  <section id="music-card" class="panel music-card">
+    <div class="band"></div>
+    <div class="music-row">
+      <img id="music-cover" class="cover hidden" alt="">
+      <div id="music-disc" class="disc"></div>
+      <div class="music-meta">
+        <div class="kicker">NOW PLAYING</div>
+        <div id="music-title" class="headline">Waiting for music</div>
+        <div id="music-artist" class="subline"></div>
+        <div id="music-track" class="goal-track"><div id="music-fill" class="goal-fill"></div></div>
+      </div>
+    </div>
+  </section>"#
+        }
+        OverlayType::Poll => {
+            r#"  <section class="panel poll-card">
+    <div class="band"></div>
+    <div class="kicker">CHAT POLL (TYPE 1, 2 OR 3)</div>
+    <h1 id="poll-question" class="headline">What should we play next?</h1>
+    <div id="poll-options" class="poll-options"></div>
+  </section>"#
+        }
+        OverlayType::Starting => {
+            r#"  <section class="panel starting-card">
+    <div class="band"></div>
+    <div class="kicker">STREAMERZ</div>
+    <h1 id="start-heading" class="headline">Starting Soon</h1>
+    <p id="start-subtitle" class="subline">Grab a drink, we are going live shortly.</p>
+    <div id="start-clock" class="clock">05:00</div>
+  </section>"#
+        }
+        OverlayType::Page => "",
+    }
+}
+
 fn render_html(spec: &BuildSpec) -> String {
     let title = escape_html(&spec.name);
     let kind_id = spec.kind.id();
     let preset_id = spec.preset.id();
-    let body = match spec.kind {
-        OverlayType::Alerts => {
-            r#"  <main id="root" class="stage" data-kind="alerts">
-    <section id="alert-card" class="panel alert-card hidden" role="status" aria-live="polite">
-      <div class="band"></div>
-      <div class="alert-row">
-        <img id="alert-avatar" class="avatar hidden" alt="">
-        <div class="alert-body">
-          <div id="alert-badge" class="kicker">ALERT</div>
-          <h1 id="alert-user" class="headline"></h1>
-          <p id="alert-text" class="subline"></p>
-        </div>
-      </div>
-    </section>
-  </main>"#
+    let body = if spec.kind == OverlayType::Page {
+        let (cw, ch) = (spec.layout.width.max(1), spec.layout.height.max(1));
+        let mut page = String::from("  <main id=\"root\" class=\"page\" data-kind=\"page\">\n");
+        for kind in page_widgets(&spec.extras) {
+            let (x, y, w, h) = widget_place(kind, cw, ch);
+            let id = kind.id();
+            page.push_str(&format!(
+                "    <div id=\"w-{id}\" class=\"widget\" data-widget=\"{id}\" style=\"left:{x}px;top:{y}px;width:{w}px;height:{h}px\">\n"
+            ));
+            for line in widget_html(kind).lines() {
+                page.push_str("    ");
+                page.push_str(line);
+                page.push('\n');
+            }
+            page.push_str("    </div>\n");
         }
-        OverlayType::Chat => {
-            r#"  <main id="root" class="stage" data-kind="chat">
-    <section class="panel chat-shell">
-      <div class="band"></div>
-      <div id="chat-list" class="chat-list" role="log" aria-live="polite"></div>
-    </section>
-  </main>"#
+        page.push_str("  </main>");
+        page
+    } else {
+        let mut stage = format!("  <main id=\"root\" class=\"stage\" data-kind=\"{kind_id}\">\n");
+        for line in widget_html(spec.kind).lines() {
+            stage.push_str("  ");
+            stage.push_str(line);
+            stage.push('\n');
         }
-        OverlayType::Camera => {
-            r#"  <main id="root" class="stage" data-kind="camera">
-    <section id="cam-frame" class="cam-frame">
-      <div class="cam-inner"></div>
-      <div id="cam-badge" class="panel cam-badge">
-        <span class="dot"></span>
-        <span id="cam-label">LIVE CAM</span>
-      </div>
-    </section>
-  </main>"#
-        }
-        OverlayType::Goal => {
-            r#"  <main id="root" class="stage" data-kind="goal">
-    <section class="panel goal-card">
-      <div class="band"></div>
-      <div class="goal-head">
-        <span id="goal-title" class="headline">Follower Goal</span>
-        <span id="goal-count" class="goal-count">35 / 100</span>
-      </div>
-      <div class="goal-track">
-        <div id="goal-fill" class="goal-fill"></div>
-      </div>
-    </section>
-  </main>"#
-        }
-        OverlayType::Music => {
-            r#"  <main id="root" class="stage" data-kind="music">
-    <section id="music-card" class="panel music-card">
-      <div class="band"></div>
-      <div class="music-row">
-        <img id="music-cover" class="cover hidden" alt="">
-        <div id="music-disc" class="disc"></div>
-        <div class="music-meta">
-          <div class="kicker">NOW PLAYING</div>
-          <div id="music-title" class="headline">Waiting for music</div>
-          <div id="music-artist" class="subline"></div>
-          <div id="music-track" class="goal-track"><div id="music-fill" class="goal-fill"></div></div>
-        </div>
-      </div>
-    </section>
-  </main>"#
-        }
-        OverlayType::Poll => {
-            r#"  <main id="root" class="stage" data-kind="poll">
-    <section class="panel poll-card">
-      <div class="band"></div>
-      <div class="kicker">CHAT POLL (TYPE 1, 2 OR 3)</div>
-      <h1 id="poll-question" class="headline">What should we play next?</h1>
-      <div id="poll-options" class="poll-options"></div>
-    </section>
-  </main>"#
-        }
-        OverlayType::Starting => {
-            r#"  <main id="root" class="stage" data-kind="starting">
-    <section class="panel starting-card">
-      <div class="band"></div>
-      <div class="kicker">STREAMERZ</div>
-      <h1 id="start-heading" class="headline">Starting Soon</h1>
-      <p id="start-subtitle" class="subline">Grab a drink, we are going live shortly.</p>
-      <div id="start-clock" class="clock">05:00</div>
-    </section>
-  </main>"#
-        }
+        stage.push_str("  </main>");
+        stage
     };
     format!(
         r#"<!doctype html>
@@ -1061,6 +1249,34 @@ body.solid-bg {{
 
 .hidden {{
   display: none !important;
+}}
+
+/* Full page: each widget sits in its own box, in canvas pixels */
+.page {{
+  position: relative;
+  width: 100%;
+  height: 100%;
+  text-align: var(--sz-align);
+  transition: opacity 220ms ease;
+}}
+.page.is-hidden {{
+  opacity: 0;
+}}
+.widget {{
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  transition: opacity 220ms ease;
+}}
+.widget.is-off {{
+  opacity: 0;
+  pointer-events: none;
+}}
+.widget > .chat-shell,
+.widget > .cam-frame {{
+  flex: 1;
+  min-height: 0;
 }}
 
 .panel {{
@@ -1350,7 +1566,7 @@ body.preset-game .band {{
     )
 }
 
-fn render_js(kind: OverlayType) -> String {
+fn render_js(kind: OverlayType, widgets: &[OverlayType]) -> String {
     let common = r#"(function () {
   "use strict";
   const sz = window.streamerz;
@@ -1385,7 +1601,53 @@ fn render_js(kind: OverlayType) -> String {
   }
 "#;
 
-    let specific = match kind {
+    if kind != OverlayType::Page {
+        let specific = widget_js(kind);
+        return format!("{common}{specific}}})();\n");
+    }
+    // A full page runs each widget's script in its own block (their names stay apart), then
+    // places the widgets from their settings and shows or hides each with its live control.
+    let mut page = String::from(common);
+    for widget in widgets {
+        page.push_str("\n  {");
+        page.push_str(widget_js(*widget));
+        page.push_str("  }\n");
+    }
+    let ids: Vec<String> = widgets.iter().map(|w| format!("\"{}\"", w.id())).collect();
+    page.push_str(&format!(
+        r#"
+  const widgets = [{ids}];
+  const sides = [["X", "left"], ["Y", "top"], ["W", "width"], ["H", "height"]];
+  function place(s) {{
+    for (const id of widgets) {{
+      const box = document.getElementById("w-" + id);
+      if (!box) continue;
+      for (const [key, side] of sides) {{
+        const v = s && s[id + key];
+        if (typeof v === "number") box.style[side] = Math.max(0, v) + "px";
+      }}
+    }}
+  }}
+  if (sz && typeof sz.onSettings === "function") sz.onSettings(place);
+  else place(settings);
+  if (sz && typeof sz.control === "function") {{
+    for (const id of widgets) {{
+      const box = document.getElementById("w-" + id);
+      sz.control("show" + id[0].toUpperCase() + id.slice(1), (v) => {{
+        if (box) box.classList.toggle("is-off", v === false);
+      }});
+    }}
+  }}
+}})();
+"#,
+        ids = ids.join(", ")
+    ));
+    page
+}
+
+/// A type's own script, run after the shared one (`sz`, `root`, `settings`, `applyBase`).
+fn widget_js(kind: OverlayType) -> &'static str {
+    match kind {
         OverlayType::Alerts => {
             r#"
   const card = document.getElementById("alert-card");
@@ -1693,7 +1955,6 @@ fn render_js(kind: OverlayType) -> String {
   }
 "#
         }
-    };
-
-    format!("{common}{specific}}})();\n")
+        OverlayType::Page => "",
+    }
 }

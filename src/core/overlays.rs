@@ -4178,7 +4178,7 @@ mod tests {
             let sugg = request(&e, &json!({"op": "generate", "suggestionsOnly": true}))
                 .await
                 .unwrap();
-            assert_eq!(sugg["suggestions"].as_array().unwrap().len(), 7);
+            assert_eq!(sugg["suggestions"].as_array().unwrap().len(), 8);
             let generated = request(
                 &e,
                 &json!({
