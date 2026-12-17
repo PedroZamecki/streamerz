@@ -1,0 +1,59 @@
+body { margin:0; overflow:hidden }
+main {
+  --ink:#071421; --edge:#efcc88; --light:#72f3ee; --cut:16px;
+  --shape:polygon(var(--cut) 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%,0 var(--cut));
+  position:absolute; width:1920px; height:1080px; transform-origin:0 0;
+  color:white; font:600 23px Arial,sans-serif;
+}
+.world { --ink:#101c21; --edge:#a1fa70; --light:#5ae7d1; --cut:0px; font-family:monospace }
+.frame, header, section, aside, footer { position:absolute }
+.frame {
+  right:0; bottom:0; width:480px; height:278px; box-sizing:border-box;
+  border:4px solid var(--edge); box-shadow:0 0 0 5px var(--ink), inset 0 0 0 3px var(--ink);
+}
+.world .frame { left:28px; bottom:32px; width:432px; height:248px }
+header, section {
+  display:flex; align-items:center; gap:20px; background:var(--ink);
+  border-block:3px solid var(--edge); clip-path:var(--shape); padding:0 24px;
+}
+header { right:0; bottom:274px; width:432px; height:58px }
+.world header { left:28px; width:384px; bottom:276px; box-shadow:inset 8px 0 var(--light) }
+strong,b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+strong { font-size:26px }
+@media (orientation:landscape) { .world strong { font-size:22px } .world header { gap:12px } .world span { letter-spacing:2px; font-size:14px } }
+span,small { color:var(--edge); font:bold 15px Arial,sans-serif; letter-spacing:3px; text-transform:uppercase }
+span { margin-left:auto }
+i {
+  display:block; flex:none; width:32px; height:32px; background:linear-gradient(135deg,white,var(--light) 52%,#198b9a 53%);
+  clip-path:polygon(50% 0,92% 40%,50% 100%,8% 40%,24% 40%,50% 71%,76% 40%,50% 14%,24% 40%,8% 40%);
+}
+.world i { background:linear-gradient(var(--edge) 28%,#599749 28% 42%,#bc8653 42% 76%,#82583d 76%); clip-path:polygon(0 0,100% 0,100% 85%,85% 85%,85% 100%,0 100%) }
+section { left:50%; top:16px; transform:translateX(-50%); padding:18px 44px 18px 30px; background:linear-gradient(110deg,#164452,var(--ink) 44%); animation:signal 5s both }
+section[hidden] { display:none }
+section i { width:64px; height:64px; animation:rise .65s both }
+section div { min-width:270px; max-width:530px }
+b { display:block; font-size:36px; margin-top:3px }
+section:after { content:""; position:absolute; bottom:0; left:0; height:4px; width:100%; background:var(--light); animation:drain 5s linear both; transform-origin:left }
+aside { left:36px; bottom:190px; width:490px }
+.world aside { bottom:364px }
+p { width:fit-content; max-width:100%; margin:8px 0; background:rgba(4,14,24,.89); border-left:4px solid var(--edge); padding:11px 18px; line-height:1.3; overflow-wrap:anywhere; animation:rise .3s both; clip-path:polygon(0 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%) }
+em { color:var(--light); font-style:normal; margin-right:12px }
+p:nth-child(even) em { color:var(--edge) }
+@keyframes rise { from { opacity:0; transform:translateY(14px) } }
+@keyframes signal { 0%,100% { opacity:0; transform:translate(-50%,-26px) } 9%,92% { opacity:1; transform:translate(-50%,0) } }
+@keyframes drain { to { transform:scaleX(0) } }
+@media (orientation:portrait) {
+  main { width:1080px; height:1920px }
+  main.world .frame, main .frame { inset:0; width:1080px; height:544px; border-width:6px }
+  main.world header, main header { inset:538px 0 auto; width:auto; height:78px; padding:0 46px; clip-path:none }
+  strong { font-size:38px }
+  small,span { font-size:20px }
+  main aside { bottom:328px; font-size:29px; width:780px }
+  .world aside { bottom:332px }
+  section { top:355px; width:max-content; max-width:900px }
+  b { font-size:44px }
+  footer { bottom:296px; width:100%; height:5px; background:var(--edge); box-shadow:0 -5px var(--ink) }
+  .world footer { bottom:300px }
+}
+.sample { animation:rise .3s both, dismiss .4s 12s forwards }
+@keyframes dismiss { to { opacity:0 } }

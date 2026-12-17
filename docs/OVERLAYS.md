@@ -420,3 +420,27 @@ feeds it with Test and made-up chat, tries its settings and commands, and checks
 pages open at once all stay live. With the Spotify app running it also checks the real song.
 
 Older event names such as `ObsStudio.SceneChanged`, `Inputs.KeyPress`, `Inputs.MouseClick`, `Twitch.FirstWords`, `StreamerbotRemote.*`, `Misc.ClipboardChanged` and `Webhook.CustomWebhook` still work, in subscriptions and in `streamerz.event`; the event arrives with its current name (`Obs.SceneChanged`).
+
+## Stream Studio scene examples
+
+The files in `assets/overlays/studio/` make two transparent overlays. Save the three
+files together with `overlay_save` as **Studio Rift** or **Studio Overworld**, with
+`chat.read` and `alerts.read` permissions. Add a text setting called `channel` for
+the camera nameplate. The browser source fills the canvas at 1920x1080 or 1080x1920.
+
+The coordinates below are left, top, width and height in canvas pixels.
+
+| Scene | Camera | HUD crop from 1920x1080 | HUD destination |
+| --- | --- | --- | --- |
+| Rift landscape | 1440, 802, 480, 278 | Camera covers the minimap | Original HUD |
+| Overworld landscape | 28, 800, 432, 248 | None | Original HUD |
+| Rift portrait | 0, 0, 1080, 540 | 531, 920, 584, 160 | 0, 1624, 1080, 296 |
+| Overworld portrait | 0, 0, 1080, 540 | 589, 874, 742, 206 | 0, 1620, 1080, 300 |
+
+In portrait, start the gameplay at y=620 and fill the space down to the HUD.
+Keep the browser source above the camera, gameplay and HUD copies.
+
+Use `overlay_test` with `{"overlay":"Studio Rift","topics":{"studio.sample":"raid"}}`
+to show three temporary chat lines and one alert. Substitute `follow`, `sub`, `gift`,
+`cheer` or `donation` to try the other alerts. All open pages of that overlay see
+the test, so run it off air. Live chat and alerts come from the regular event feeds.

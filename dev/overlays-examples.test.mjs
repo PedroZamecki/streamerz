@@ -86,7 +86,7 @@ function makeEl(tag, id = "") {
       list.push({ fn, once: !!opts?.once });
       listeners.set(type, list);
     },
-    dispatch(type) {
+    dispatch(type, detail = {}) {
       const list = [...(listeners.get(type) || [])];
       for (const item of list) {
         if (item.once) {
@@ -94,7 +94,7 @@ function makeEl(tag, id = "") {
           const i = cur.indexOf(item);
           if (i >= 0) cur.splice(i, 1);
         }
-        item.fn({ target: this });
+        item.fn({ target: this, ...detail });
       }
     },
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
@@ -1473,4 +1473,46 @@ test("goal, alerts and alert-box: a TikTok combo counts and shows once", () => {
   ho.emitAlert(tick(5, true));
   assert.equal(ho.window.alertBox.showing.length, 1);
   assert.equal(ho.window.alertBox.showing[0].el.querySelector(".count").textContent, "x5");
+});
+
+test("Studio frames keep samples out of live chat and play alerts in order", () => {
+  const script = readFileSync(new URL("../assets/overlays/studio/studio.js", import.meta.url), "utf8");
+  for (const group of ["Studio Rift", "Studio Overworld"]) {
+    const main = makeEl("main");
+    const card = makeEl("section");
+    card.hidden = true;
+    const chat = makeEl("aside");
+    Object.defineProperty(chat, "childElementCount", { get: () => chat.children.length });
+    main.append(chat, card, makeEl("small"), makeEl("b"), makeEl("strong"), makeEl("span"));
+    const api = {
+      group, settings: {},
+      chat(fn, options) { this.message = fn; this.remove = options.removed; },
+      alerts(fn) { this.alert = fn; },
+      on(topic, fn) { this[topic] = fn; },
+    };
+    vm.runInNewContext(script, {
+      window: { streamerz: api }, document: { querySelector: () => main, createElement: makeEl },
+      innerWidth: 1920, innerHeight: 1080, addEventListener() {}, requestAnimationFrame: fn => fn(),
+    });
+    api["studio.sample"]("raid");
+    assert.equal(chat.children.length, 0);
+    assert.equal(card.hidden, true);
+    api.message({ user: "Alex", platform: "kick", msgId: "1", text: "<b>safe</b>" });
+    assert.equal(chat.firstChild.children[1], "<b>safe</b>");
+    api.remove({ platform: "kick", msgId: "1" });
+    assert.equal(chat.children.length, 0);
+    api.testing = true;
+    api["studio.sample"]("raid");
+    api.testing = false;
+    assert.equal(chat.children.length, 3);
+    for (const row of [...chat.children]) row.dispatch("animationend", { animationName: "dismiss" });
+    assert.equal(chat.children.length, 0);
+    const kinds = ["follow", "sub", "gift", "cheer", "donation"];
+    for (const kind of kinds) api.alert({ kind, user: kind });
+    for (const name of ["UmaNanaAi", ...kinds]) {
+      assert.equal(main.querySelector("b").textContent, name);
+      card.dispatch("animationend", { animationName: "signal" });
+    }
+    assert.equal(card.hidden, true);
+  }
 });
