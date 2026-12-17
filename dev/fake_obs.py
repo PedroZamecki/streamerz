@@ -788,7 +788,7 @@ class FakeObsState:
                 raise ObsError(STATUS_MISSING_REQUEST_FIELD, "Missing required field: sceneName")
             if name in self.scenes or name in self.inputs:
                 raise ObsError(STATUS_RESOURCE_ALREADY_EXISTS, f"A source already exists by the name of `{name}`.")
-            scene = self._add_scene(name)
+            scene = self._add_scene(name, canvas)
             events.append(("SceneCreated", EVENT_SCENES, {"sceneName": name, "sceneUuid": scene["sceneUuid"], "isGroup": False}))
             return {"sceneUuid": scene["sceneUuid"]}, events
 
@@ -857,7 +857,13 @@ class FakeObsState:
 
         if req_type == "CreateSceneItem":
             scene = self._require_scene(data.get("sceneName"))
-            source_name = self._require_source(data.get("sourceName"))
+            source_name = data.get("sourceName")
+            if "sourceUuid" in data:
+                # OBS 33 resolves names within a canvas, but UUIDs across canvases.
+                source_name = next((n for n, i in self.inputs.items() if i["inputUuid"] == data["sourceUuid"]), None)
+                if source_name is None:
+                    raise ObsError(STATUS_RESOURCE_NOT_FOUND, "No input found for sourceUuid.")
+            source_name = self._require_source(source_name)
             enabled = bool(data.get("sceneItemEnabled", True))
             item = self._add_scene_item(scene["sceneName"], source_name, enabled=enabled)
             events.append((

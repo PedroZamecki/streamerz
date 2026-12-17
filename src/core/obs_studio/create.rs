@@ -62,6 +62,16 @@ pub(super) fn name(v: &Value) -> Result<&str, String> {
 pub(super) fn input(s: &Snap, v: &Value) -> Result<(&'static str, Value), String> {
     let scene = s.inspected.as_ref().ok_or(tr("studio.changed"))?;
     if v["kind"] == "existing" {
+        if s.canvas_uuid.is_some() {
+            let uuid = v["sourceId"]
+                .as_str()
+                .and_then(|id| s.shared_sources.get(id))
+                .ok_or(tr("studio.changed"))?;
+            return Ok((
+                "CreateSceneItem",
+                json!({"sceneName":scene,"sourceUuid":uuid,"sceneItemEnabled":true}),
+            ));
+        }
         let (source, _) = s
             .inputs
             .iter()
@@ -135,4 +145,41 @@ pub(super) fn input(s: &Snap, v: &Value) -> Result<(&'static str, Value), String
         "CreateInput",
         json!({"sceneName":scene,"inputName":name,"inputKind":kind,"inputSettings":settings,"sceneItemEnabled":true}),
     ))
+}
+
+// Only built-in visual effects. No paths or arbitrary plugin settings from a client.
+const PRESETS: [(&str, &str, &str, f64); 4] = [
+    ("mono", "studio.mono", "saturation", -1.0),
+    ("vivid", "studio.vivid", "saturation", 0.35),
+    ("contrast", "studio.contrast", "contrast", 0.15),
+    ("bright", "studio.bright", "brightness", 0.08),
+];
+
+pub(super) fn presets() -> Vec<Value> {
+    PRESETS
+        .iter()
+        .map(|(id, key, _, _)| json!({"id":id,"label":tr(key)}))
+        .collect()
+}
+
+pub(super) fn filter(item: &Value, value: &Value) -> Result<Value, String> {
+    let source = item["name"]
+        .as_str()
+        .filter(|_| item["category"] != "audio")
+        .ok_or(tr("studio.changed"))?;
+    let name = name(value)?;
+    if item["filters"]
+        .as_array()
+        .is_some_and(|fs| fs.iter().any(|f| f["name"] == name))
+    {
+        return Err(tr("studio.name_taken").into());
+    }
+    let (_, _, prop, amount) = PRESETS
+        .iter()
+        .find(|(id, ..)| value["preset"] == *id)
+        .ok_or_else(|| crate::i18n::trf("studio.bad_value", &[("name", "preset")]))?;
+    Ok(
+        json!({"sourceName":source,"filterName":name,"filterKind":"color_filter_v2",
+        "filterSettings":{(*prop):amount}}),
+    )
 }

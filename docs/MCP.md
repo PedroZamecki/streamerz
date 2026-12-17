@@ -249,9 +249,17 @@ form on the current sections page, allowing offline layout checks without connec
   state) without capturing OBS frames.
 - `stream_action`: executes validated Stream Studio mutations (scene switch, layer visibility/lock/order,
   audio mute/volume, output start/stop, cutout wizard steps) using idempotent `requestId` tokens.
+  Read `stream_studio` first. Use its connectionId, generation and revision. Inspect the target
+  canvasId and sceneId before writing. `scene.create` inspects a new scene on that canvas.
+  `scene.inspect` takes the scene itemId and canvasId, leaving the other canvas and both outputs alone.
+  Reuse an input with `layer.create` and kind `existing`, then crop the copy with `layer.transform`
+  using op `patch` and cropLeft, cropTop, cropRight and cropBottom in source pixels. `layer.create`
+  accepts the options under `studio.create`. For `filter.create`, pass the layer ID as itemId
+  and include name and a preset ID from `studio.filterPresets` in value. Refresh before toggling
+  `filter.enabled` with the new filter ID. A source filter affects all scenes sharing that source.
 - `overlay_palette`: extracts dominant brand colors from an image or returns WCAG 2.2 contrast ratios and
   built-in palette presets.
-- `overlay_generate`: creates a new overlay from one of the 7 built-in templates (16:9 or 9:16) with
+- `overlay_generate`: creates a new overlay from one of the 8 built-in templates (16:9 or 9:16) with
   chosen palette colors and settings.
 - `overlay_duplicate`: clones an existing overlay (including unsaved inline code drafts) under a new name.
 - `overlay_history`: lists, previews or restores bounded per-overlay checkpoints (up to 10 checkpoints per

@@ -2,11 +2,11 @@
 use super::*;
 use crate::controls::{body, dialog, health, notice, rows::Action, tabs};
 use crate::i18n::{tr, trf};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     menu::DropdownMenu,
     slider::{Slider, SliderEvent, SliderState},
 };
+use gpui_kit::component::{notification::Notification, scroll::ScrollableElement};
 use std::{
     cell::Cell,
     collections::HashSet,
@@ -23,7 +23,7 @@ pub(super) struct Studio {
     tab: String,
     right: String,
     canvas: String,
-    dual: bool,
+    single_canvas: bool,
     selected: String,
     doctor: String,
     snap_off: bool,
@@ -375,6 +375,17 @@ fn menu_button(
     commands: Vec<Value>,
     cx: &Context<Sections>,
 ) -> impl IntoElement {
+    menu_with_label(id, key, icon, commands, false, cx)
+}
+
+fn menu_with_label(
+    id: impl Into<ElementId>,
+    key: &'static str,
+    icon: &str,
+    commands: Vec<Value>,
+    label: bool,
+    cx: &Context<Sections>,
+) -> impl IntoElement {
     let owner = cx.entity().downgrade();
     body::with_body(
         Button::new(id)
@@ -384,7 +395,7 @@ fn menu_button(
             .accessibility_label(tr(key))
             .disabled(commands.is_empty()),
         Some(icon),
-        None,
+        label.then(|| tr(key).to_owned()),
         cx,
     )
     .dropdown_menu(move |menu, window, cx| popup(menu, &commands, &owner, window, cx))
@@ -694,7 +705,7 @@ impl Sections {
             "local.canvas" => {
                 self.studio.canvas = item.into();
                 self.studio.selected.clear();
-                self.studio.dual = false;
+                self.studio.single_canvas = true;
             }
             "local.select" => {
                 self.studio.selected = item.into();
@@ -721,7 +732,17 @@ impl Sections {
                 })
                 .detach();
             }
-            "local.create" => {
+            "local.create" | "local.filter" => {
+                let target = item.to_owned();
+                let filter = id == "local.filter";
+                if filter {
+                    let presets = &self.model["studio"]["filterPresets"];
+                    v["fields"] = json!([
+                        {"key":"effect","label":tr("studio.effect"),"value":0,
+                         "widget":{"kind":"pick","options":list(presets).iter().map(|p|&p["label"]).collect::<Vec<_>>()}},
+                        {"key":"name","label":tr("studio.new_name"),"value":"","widget":{"kind":"text"}}
+                    ]);
+                }
                 let label = text(&b["label"]).to_owned();
                 self.studio.forms.remove("create");
                 let form = self.fields("create", list(&v["fields"]).to_vec(), window, cx);
@@ -729,6 +750,7 @@ impl Sections {
                 window.open_dialog(cx, move |shell, window, cx| {
                     let owner = owner.clone();
                     let v = v.clone();
+                    let target = target.clone();
                     let ok = Button::new("studio-add")
                         .small()
                         .primary()
@@ -743,7 +765,19 @@ impl Sections {
                                 for (k, val) in p.studio.forms["create"].read(cx).by_key(cx) {
                                     data[k] = val;
                                 }
-                                if data["kind"] == "fps" {
+                                if filter {
+                                    let index = data["effect"].as_u64().unwrap_or(0) as usize;
+                                    let preset = &p.model["studio"]["filterPresets"][index];
+                                    data["preset"] = preset["id"].clone();
+                                    if text(&data["name"]).trim().is_empty() {
+                                        data["name"] = preset["label"].clone();
+                                    }
+                                    if let Some(map) = data.as_object_mut() {
+                                        map.remove("fields");
+                                        map.remove("effect");
+                                    }
+                                    p.studio_send("filter.create", &target, data);
+                                } else if data["kind"] == "fps" {
                                     p.studio_send(
                                         "studio.preview",
                                         "",
@@ -776,7 +810,11 @@ impl Sections {
                             });
                         });
                     dialog::shell(shell, label.clone(), 480., window, cx)
-                        .child(dialog::body(form.clone()))
+                        .child(dialog::body(
+                            stack_col()
+                                .when(filter, |d| d.child(notice::note(tr("studio.filter_scope"), cx)))
+                                .child(form.clone()),
+                        ))
                         .footer(dialog::footer(None, ok, cx))
                 });
             }
@@ -785,7 +823,7 @@ impl Sections {
                 self.studio.selected = item.into();
                 self.properties(item, window, cx);
             }
-            "local.dual" => self.studio.dual = !self.studio.dual,
+            "local.dual" => self.studio.single_canvas = false,
             "local.snap" => self.studio.snap_off = !self.studio.snap_off,
             "local.zoom_out" => self.studio.zoom = (self.studio.zoom - 1).max(-4),
             "local.zoom_in" => self.studio.zoom = (self.studio.zoom + 1).min(6),
@@ -1113,6 +1151,13 @@ fn layer_commands(item: &Value, scope: &Value) -> Vec<Value> {
     }
     if item["category"] != "audio" {
         commands.push(command(
+            "local.filter",
+            tr("studio.add_filter"),
+            "plus",
+            id,
+            scope.clone(),
+        ));
+        commands.push(command(
             "local.placeholder",
             tr("studio.placeholder"),
             "image",
@@ -1136,11 +1181,12 @@ fn layer_commands(item: &Value, scope: &Value) -> Vec<Value> {
         }
     }
     for f in list(&item["filters"]) {
-        commands.push(bind(
-            &f["actions"][0],
-            text(&f["id"]),
-            json!({"enabled":f["enabled"]!=true,"sourceId":item["sourceId"]}),
-        ));
+        commands.push(bind(&f["actions"][0], text(&f["id"]), {
+            let mut v = scope.clone();
+            v["enabled"] = (f["enabled"] != true).into();
+            v["sourceId"] = item["sourceId"].clone();
+            v
+        }));
     }
     commands
 }
@@ -1242,7 +1288,7 @@ impl Sections {
 
     fn dock(&mut self, st: &Value, canvas: &Value, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let narrow = width < 720.;
-        let limit = if narrow { 3 } else { 5 };
+        let limit = if narrow { 4 } else { 5 };
         let scene_w = if narrow {
             (width * 0.39).floor()
         } else {
@@ -1287,7 +1333,11 @@ impl Sections {
                         &s["status"],
                         list(&s["actions"])
                             .iter()
-                            .map(|a| bind(a, text(&s["id"]), scope.clone()))
+                            .map(|a| {
+                                let mut cmd = bind(a, text(&s["id"]), scope.clone());
+                                cmd["inline"] = (a["id"] == "scene.activate" && a["icon"] == "play").into();
+                                cmd
+                            })
                             .collect(),
                     )
                 })
@@ -1717,7 +1767,6 @@ impl Sections {
             .id("mixer-strips")
             .flex()
             .w_full()
-            .overflow_x_scroll()
             .gap(px(SPACE_SM))
             .pb(px(SPACE_SM));
         for (i, input) in inputs.iter().enumerate() {
@@ -1847,7 +1896,7 @@ impl Sections {
             let commands: Vec<_> = std::iter::once(mute).chain(options).chain(filters).collect();
             strips = strips.child(self.section_menu(strip, id, &json!({"buttons":commands}), cx));
         }
-        out = out.child(strips);
+        out = out.child(strips.overflow_x_scrollbar());
         out
     }
 
@@ -2013,6 +2062,17 @@ fn fitted(size: &Value, width: f32, height: f32) -> (f32, f32, f32) {
     }
     let scale = (width / w).min(height / h);
     (w * scale, h * scale, scale)
+}
+
+// Share space by the actual aspect ratios so both pictures get the same height.
+fn split_width(main: &Value, other: &Value, width: f32) -> f32 {
+    let ratio = |s: &Value| num(&s["width"]) / num(&s["height"]);
+    let (a, b) = (ratio(main), ratio(other));
+    if a > 0. && b > 0. && (a + b).is_finite() {
+        (width * a / (a + b)).round()
+    } else {
+        (width * 0.75).round()
+    }
 }
 
 type Rect = (f32, f32, f32, f32);
@@ -2827,8 +2887,8 @@ impl Sections {
             .flex()
             .when(w <= width, |d| d.justify_center())
             .when(h <= height, |d| d.items_center())
-            .overflow_scroll()
             .child(stage)
+            .overflow_scrollbar()
             .into_any_element()
     }
 }
@@ -3318,7 +3378,13 @@ impl Sections {
                 commands.push(b);
             }
         }
-        commands.push(local("studio.ask_ai", "studio.ask", "sparkles"));
+        commands.push(command(
+            "studio.ask_ai",
+            tr("studio.ask"),
+            "sparkles",
+            &self.studio.selected,
+            json!({"canvasId":self.studio.canvas}),
+        ));
         commands.push(local("local.doctor", "doctor.title", "puzzle"));
         if width < 800. {
             bar = bar.child(menu_button("studio-tools", "studio.controls", "ellipsis", commands, cx));
@@ -3361,12 +3427,21 @@ impl Sections {
                 (&st["canvases"][0], "studio.main_ratio"),
                 (vertical, "studio.vertical_ratio"),
             ] {
-                let mut b = command("local.canvas", tr(key), "", text(&canvas["id"]), json!({}));
-                b["primary"] = (!self.studio.dual && c["id"] == canvas["id"]).into();
+                let label = if width < 575. {
+                    if canvas["id"] == "main" {
+                        tr("studio.wide_short")
+                    } else {
+                        tr("studio.tall_short")
+                    }
+                } else {
+                    tr(key)
+                };
+                let mut b = command("local.canvas", label, "", text(&canvas["id"]), json!({}));
+                b["primary"] = (self.studio.single_canvas && c["id"] == canvas["id"]).into();
                 tools = tools.child(button(b, false, cx));
             }
             let mut both = local("local.dual", "studio.dual", "layout-template");
-            both["primary"] = self.studio.dual.into();
+            both["primary"] = (!self.studio.single_canvas).into();
             tools = tools.child(button(both, width < 1150., cx));
         } else {
             tools = tools.child(
@@ -3390,7 +3465,7 @@ impl Sections {
             .flex_shrink_0();
         let scene = scene_of(c);
         let scope = json!({"canvasId":c["id"],"sceneId":c["inspectedId"],"revision":st["revision"]});
-        let short = width < 1200.;
+        let short = width < 1380.;
         if let Some(item) = layer(list(&scene["items"]), &self.studio.selected) {
             bar = bar.child(
                 row()
@@ -3404,6 +3479,7 @@ impl Sections {
             );
             let commands = layer_commands(item, &scope);
             let mut more = vec![];
+            let mut filters = vec![];
             for cmd in commands {
                 match text(&cmd["id"]) {
                     "overlay_settings" | "overlay_controls" => bar = bar.child(button(cmd, short, cx)),
@@ -3411,22 +3487,19 @@ impl Sections {
                         bar = bar.child(button(cmd, short, cx))
                     }
                     "layer.media" | "cutout.begin" => bar = bar.child(button(cmd, true, cx)),
-                    "filter.enabled" => {}
+                    "local.filter" | "filter.enabled" => filters.push(cmd),
                     _ => more.push(cmd),
                 }
             }
-            let filters: Vec<Value> = list(&item["filters"])
-                .iter()
-                .map(|f| {
-                    bind(
-                        &f["actions"][0],
-                        text(&f["id"]),
-                        json!({"enabled":f["enabled"]!=true,"sourceId":item["sourceId"]}),
-                    )
-                })
-                .collect();
             if !filters.is_empty() {
-                bar = bar.child(menu_button("layer-filters", "studio.filters", "filter", filters, cx));
+                bar = bar.child(menu_with_label(
+                    "layer-filters",
+                    "studio.filters",
+                    "filter",
+                    filters,
+                    width >= 710.,
+                    cx,
+                ));
             }
             if item["category"] == "overlay" {
                 let quick: Vec<_> = list(&item["overlay"]["quick"])
@@ -3479,9 +3552,6 @@ impl Sections {
         let raw = st["preview"]["mode"] == "raw";
         let mut add = Vec::new();
         for option in list(&st["create"]) {
-            if c["id"] != "main" && option["kind"] == "scene" {
-                continue;
-            }
             let mut value = scope.clone();
             for key in ["kind", "fields", "pages"] {
                 value[key] = option[key].clone();
@@ -3509,7 +3579,14 @@ impl Sections {
         let view = row()
             .flex_nowrap()
             .gap(px(SPACE_XS))
-            .child(menu_button("studio-add", "studio.add", "plus", add, cx))
+            .child(menu_with_label(
+                "studio-add",
+                "studio.add",
+                "plus",
+                add,
+                width >= 490.,
+                cx,
+            ))
             .child(menu_button(
                 "studio-preview",
                 if raw { "studio.view_raw" } else { "studio.view_drawn" },
@@ -3609,11 +3686,11 @@ impl Sections {
         }
         let active = find(&st["canvases"], &self.studio.canvas);
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));
-        let dual = self.studio.dual && vertical["inspectedId"].is_string();
+        let dual = !self.studio.single_canvas && vertical["inspectedId"].is_string();
         // Page chrome, the context bar under the stage and one complete mixer strip.
         // At narrow widths the lists sit above the mixer.
         let stacked = if width < 720. {
-            theme::HEADER_ROW_HEIGHT + 3. * CONTROL_HEIGHT + SPACE_XS + SPACE_SM
+            theme::HEADER_ROW_HEIGHT + 4. * CONTROL_HEIGHT + SPACE_XS + SPACE_SM
         } else {
             0.
         };
@@ -3622,7 +3699,11 @@ impl Sections {
         } else {
             CONTROL_HEIGHT + SPACE_SM
         };
-        let height = (f32::from(window.viewport_size().height) - 372. - stacked - footer).max(125.);
+        let height = (f32::from(window.viewport_size().height) - 364. - stacked - footer).max(if width < 720. {
+            204.
+        } else {
+            164.
+        });
         let focus = self.studio.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let mut mat = div()
             .flex()
@@ -3664,7 +3745,7 @@ impl Sections {
             }));
         let available = width - SPACE_LG;
         let shown = if dual {
-            let left = ((available - SPACE_SM) * 0.72).floor();
+            let left = split_width(&st["canvases"][0]["size"], &vertical["size"], available - SPACE_SM);
             vec![(&st["canvases"][0], left), (vertical, available - left - SPACE_SM)]
         } else {
             vec![(active, available)]
@@ -3753,15 +3834,41 @@ impl Sections {
 
 #[cfg(test)]
 mod tests {
-    use super::{drawn_kind, fitted, hit, place_schematic_labels, placement, preview_change, Gesture, HANDLES};
+    use super::{
+        drawn_kind, fitted, hit, layer_commands, place_schematic_labels, placement, preview_change, split_width,
+        Gesture, Studio, HANDLES,
+    };
     use gpui_kit::{point, px, Point};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn layer(category: &str, rotation: f64) -> serde_json::Value {
         json!({"sourceId": "i1", "name": "L", "category": category, "sourceSize": {"width": 200, "height": 100},
             "geometry": {"frame": {"x": 0, "y": 0, "width": 100, "height": 100, "rotation": rotation},
                 "content": {"x": 0, "y": 25, "width": 100, "height": 50},
                 "crop": {"left": 20, "top": 0, "right": 80, "bottom": 50}}})
+    }
+
+    #[test]
+    fn both_canvases_start_together_at_matching_heights() {
+        assert!(!Studio::default().single_canvas);
+        let wide = json!({"width":1920,"height":1080});
+        let tall = json!({"width":1080,"height":1920});
+        assert_eq!(split_width(&wide, &tall, 337.), 256.);
+        assert_eq!(split_width(&wide, &Value::Null, 400.), 300.);
+    }
+
+    #[test]
+    fn filters_follow_the_selected_canvas_even_before_one_is_added() {
+        let scope = json!({"canvasId":"vertical","sceneId":"scene","revision":4});
+        let mut item = json!({"id":"cam","category":"camera","sourceId":"src"});
+        assert!(layer_commands(&item, &scope)
+            .iter()
+            .any(|b| b["id"] == "local.filter" && b["value"] == scope));
+        item["filters"] = json!([{"id":"f","enabled":true,"actions":[{"id":"filter.enabled"}]}]);
+        let cmds = layer_commands(&item, &scope);
+        let toggle = cmds.iter().find(|b| b["id"] == "filter.enabled").unwrap();
+        assert_eq!(toggle["value"]["canvasId"], "vertical");
+        assert_eq!(toggle["value"]["enabled"], false);
     }
 
     #[test]

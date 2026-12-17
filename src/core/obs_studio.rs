@@ -564,9 +564,21 @@ thread_local! {
 
 #[derive(Clone, Default)]
 struct Pick {
+    portrait: Option<(String, String)>,
     connection: Option<String>,
     scene: Option<String>,
     layer: Option<String>,
+}
+
+impl Pick {
+    fn inspect(&mut self, canvas: &str, name: String) {
+        if canvas == "main" {
+            self.scene = Some(name);
+        } else {
+            self.portrait = Some((canvas.to_owned(), name));
+        }
+        self.layer = None;
+    }
 }
 
 pub fn generation(conn: &str) -> u64 {
@@ -1085,6 +1097,8 @@ struct Snap {
     /// OBS's id of this canvas, sent with every request naming one of its scenes; None for Main.
     canvas_uuid: Option<String>,
     portrait: Option<Box<Snap>>,
+    // OBS resolves names on the requested canvas. A main input used on another canvas needs its UUID.
+    shared_sources: HashMap<String, String>,
 }
 
 /// A canvas's base size as `GetCanvasList` gives it (`canvasVideoSettings`), or older shapes.
@@ -1184,9 +1198,19 @@ async fn read_snap(
     }
     // OBS says which inputs carry sound (`inputKindCaps`, OBS_SOURCE_AUDIO): a camera without it is
     // never asked for its volume.
+    let mut shared_sources = HashMap::new();
     let mut silent = std::collections::HashSet::new();
     if let Ok(v) = ask(port, conn, "GetInputList", json!({})).await {
         for i in v["inputs"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(kind), Some(uuid)) = (
+                i["inputName"].as_str(),
+                i["inputKind"].as_str(),
+                i["inputUuid"].as_str(),
+            ) {
+                if !kind.is_empty() && !uuid.is_empty() && super::obs_layout::category(kind, "", false) != "audio" {
+                    shared_sources.insert(oid("i", &[name]), uuid.to_owned());
+                }
+            }
             if let (Some(name), Some(caps)) = (i["inputName"].as_str(), i["inputKindCaps"].as_u64()) {
                 if caps & OBS_SOURCE_AUDIO == 0 {
                     silent.insert(name.to_owned());
@@ -1363,21 +1387,30 @@ async fn read_snap(
             if current.is_none() && names.len() == 1 {
                 current = names.first().cloned();
             }
-            if let Some(scene) = current.filter(|n| names.contains(n)) {
+            let canvas_id = oid("c", &[uuid]);
+            let program = current.filter(|n| names.contains(n));
+            let picked = PICK.with_borrow(|p| {
+                p.portrait
+                    .as_ref()
+                    .filter(|(id, name)| *id == canvas_id && names.contains(name))
+                    .map(|(_, name)| name.clone())
+            });
+            if let Some(scene) = picked.or_else(|| program.clone()).or_else(|| names.first().cloned()) {
                 let (w, h) = canvas_size(canvas);
                 let ask_layout = json!({"scene": scene, "filters": true, "canvasUuid": uuid,
                     "canvasVideoSettings": {"baseWidth": w, "baseHeight": h}});
                 if let Ok(layout) = super::obs_layout::read(port, Some(conn), &ask_layout, ours.clone()).await {
                     s.scenes.retain(|n| !names.contains(n));
                     s.portrait = Some(Box::new(Snap {
-                        canvas_id: oid("c", &[uuid]),
+                        canvas_id,
+                        shared_sources,
                         canvas_uuid: Some(uuid.to_owned()),
                         base: Some(masks::Size {
                             width: w as u32,
                             height: h as u32,
                         }),
-                        inspected: Some(scene.clone()),
-                        program: Some(scene),
+                        inspected: Some(scene),
+                        program,
                         scenes: names,
                         layout,
                         generation: s.generation,
@@ -1681,7 +1714,11 @@ fn scenes_json(snap: &Snap, owned: &[(String, i64)]) -> Vec<Value> {
             };
             let mut go = action("scene.activate", label, "play", None);
             go["value"] = json!({"target": switch});
-            let mut actions = vec![primary(go)];
+            // A click inspects. Only an explicit transport button switches the output.
+            let mut actions = vec![
+                primary(action("scene.inspect", copy("studio.inspect"), "layers", None)),
+                go,
+            ];
             if studio {
                 let mut live = action(
                     "scene.activate",
@@ -1692,7 +1729,6 @@ fn scenes_json(snap: &Snap, owned: &[(String, i64)]) -> Vec<Value> {
                 live["value"] = json!({"target": "program"});
                 actions.push(live);
             }
-            actions.push(action("scene.inspect", copy("studio.inspect"), "layers", None));
             actions.push(action("studio.refresh", copy("btn.refresh"), "refresh-cw", None));
             json!({"id": oid("s", &[name]), "revision": snap.revision, "name": name, "loaded": loaded,
                 "status": st, "items": if loaded { layers(snap, owned) } else { Vec::new() },
@@ -1862,6 +1898,16 @@ fn canvases_json(snap: &Snap, owned: &[(String, i64)], extra: &[Value]) -> Vec<V
         "status": status("up", "studio.main", None),
         "scenes": scenes_json(snap, owned), "actions": [],
     })];
+    // The layout can arrive before output discovery or with that integration turned off.
+    if let Some(p) = snap.portrait.as_deref() {
+        list.push(
+            json!({"id":p.canvas_id,"name":tr("studio.vertical"),"providers":["obs"],"size":p.base,"vertical":true,
+            "programId":p.program.as_deref().map(|n|oid("s",&[n])),"previewId":null,
+            "inspectedId":p.inspected.as_deref().map(|n|oid("s",&[n])),"sceneAccess":"inspect",
+            "canPlace":true,"canSample":list[0]["canSample"],"scenes":scenes_json(p,owned),"actions":[],
+            "status":status("up","studio.vertical",None)}),
+        );
+    }
     for c in extra {
         let id = c["canvasUuid"]
             .as_str()
@@ -1888,17 +1934,6 @@ fn canvases_json(snap: &Snap, owned: &[(String, i64)], extra: &[Value]) -> Vec<V
         } else {
             json!(["aitum-stream-suite"])
         };
-        if let Some(p) = snap.portrait.as_deref().filter(|p| p.canvas_id == oid("c", &[id])) {
-            let scenes = scenes_json(p, owned);
-            list.push(
-                json!({"id":p.canvas_id,"name":name,"providers":providers,"size":p.base,"vertical":true,
-                "programId":p.program.as_deref().map(|n|oid("s",&[n])),"previewId":null,
-                "inspectedId":p.inspected.as_deref().map(|n|oid("s",&[n])),"sceneAccess":"inspect",
-                "canPlace":true,"canSample":list[0]["canSample"],"scenes":scenes,"actions":[],
-                "status":status("up","studio.vertical",None)}),
-            );
-            continue;
-        }
         list.push(json!({
             "id": oid("c", &[id]), "name": name, "providers": providers, "size": size,
             "vertical": match (w, h) { (Some(w), Some(h)) => json!(h > w), _ => Value::Null },
@@ -2030,6 +2065,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "layerId": layer, "telemetry": telemetry, "transport": transport, "canvases": canvases,
         "inputs": inputs, "mixer": mixer, "plugins": plugins, "doctor": doctor,
         "feed": "chat", "cutout": draft, "profiles": profiles, "receipts": receipts,
+        "filterPresets":create::presets(),
         "create": chosen.as_ref().map(|c|create::choices(&engine.config(),c.local)),
         "preview": preview_json(&engine.config().window.studio_view),
         "actions": [
@@ -2593,6 +2629,10 @@ fn plan_command(snap: &Snap, action: &str, item_id: &str, value: &Value) -> Resu
                 json!({"inputName": c.name, "monitorType": wire}),
             )
         }
+        "filter.create" => {
+            let (_, item) = layer()?;
+            one("CreateSourceFilter", create::filter(item, value)?)
+        }
         "filter.enabled" => {
             let on = flag(value, "enabled")?;
             // A filter of a mixer input, or of a layer's source: either way it changes that source
@@ -2774,7 +2814,9 @@ fn studio_brief(snap: Option<&Snap>, item_id: &str, plugins: &[Value]) -> Value 
                 }
             }
             brief.push(
-                json!({"selected":id==selected,"category":if item["category"]=="overlay" {"overlay"}else{category},
+                json!({"layerId":id, "selected":id==selected,
+                "enabledFilters":item["filters"].as_array().map_or(0, |fs|fs.iter().filter(|f|f["enabled"]!=false).count()),
+                "category":if item["category"]=="overlay" {"overlay"}else{category},
                 "visible":item["visible"]==true,"locked":item["locked"]==true,"transform":placement}),
             );
             walk(
@@ -2798,18 +2840,26 @@ fn studio_brief(snap: Option<&Snap>, item_id: &str, plugins: &[Value]) -> Value 
         .iter()
         .map(|p| json!({"id":p["id"],"state":p["state"]}))
         .collect();
-    json!({"canvas":snap.and_then(|s|s.base),"layers":layers,"doctor":doctor})
+    json!({"canvas":snap.and_then(|s|s.base),"layers":layers,"doctor":doctor,
+        "canvasId":snap.map(|s|&s.canvas_id),
+        "inspectingProgram":snap.is_some_and(|s|s.inspected.is_some() && s.inspected==s.program),
+        "sceneCount":snap.map_or(0,|s|s.scenes.len())})
 }
 
 fn ask_studio(engine: &Rc<Engine>, item: &str, value: &Value) -> Result<Value, String> {
     let conn = selected_connection(engine);
     let plugins = plugins_json(conn.as_deref(), conn.is_some());
     let brief = SNAP.with_borrow(|all| {
-        let snap = conn
-            .as_ref()
-            .and_then(|c| all.get(c))
-            .and_then(|s| target_canvas(s, value["canvasId"].as_str().unwrap_or("main")).ok());
-        studio_brief(snap, item, &plugins)
+        let root = conn.as_ref().and_then(|c| all.get(c));
+        let snap = root.and_then(|s| target_canvas(s, value["canvasId"].as_str().unwrap_or("main")).ok());
+        let mut brief = studio_brief(snap, item, &plugins);
+        brief["canvases"] = root
+            .into_iter()
+            .flat_map(|s| std::iter::once(s).chain(s.portrait.as_deref()))
+            .map(|s| json!({"id":s.canvas_id,"size":s.base}))
+            .collect::<Vec<_>>()
+            .into();
+        brief
     });
     super::ai_assistant::open_with_context(
         engine,
@@ -2837,6 +2887,7 @@ async fn run_inner(
                 if let Some(c) = value["connectionId"].as_str() {
                     if p.connection.as_deref() != Some(c) {
                         p.scene = None;
+                        p.portrait = None;
                         p.layer = None;
                     }
                     p.connection = Some(c.into());
@@ -2902,13 +2953,11 @@ async fn run_inner(
             return Ok(json!({"plugins": plugins_json(Some(&conn), true)}));
         }
         "scene.inspect" => {
+            let canvas = value["canvasId"].as_str().unwrap_or("main");
             let name = SNAP
-                .with_borrow(|s| s.get(&conn).and_then(|s| scene_name(s, item_id)))
+                .with_borrow(|all| scene_name(target_canvas(all.get(&conn)?, canvas).ok()?, item_id))
                 .ok_or_else(|| tr("studio.changed").to_owned())?;
-            PICK.with_borrow_mut(|p| {
-                p.scene = Some(name);
-                p.layer = None;
-            });
+            PICK.with_borrow_mut(|p| p.inspect(canvas, name));
             refresh(engine).await;
             crate::host::changed();
             return Ok(json!({"inspected": item_id}));
@@ -2976,12 +3025,12 @@ async fn run_inner(
         if (action.starts_with("layer.")
             || matches!(action, "scene.activate" | "scene.create")
             || action.starts_with("mixer.")
-            || action == "filter.enabled")
+            || action.starts_with("filter."))
             && value["revision"].as_u64() != Some(snap.revision)
         {
             return Err(tr("studio.changed").into());
         }
-        if action.starts_with("layer.")
+        if (action.starts_with("layer.") || action == "filter.create")
             && target
                 .inspected
                 .as_deref()
@@ -3003,7 +3052,10 @@ async fn run_inner(
         }
         if target.canvas_id != "main"
             && !action.starts_with("layer.")
-            && !matches!(action, "filter.enabled" | "scene.activate")
+            && !matches!(
+                action,
+                "filter.enabled" | "filter.create" | "scene.activate" | "scene.create"
+            )
         {
             return Err(tr("studio.canvas_limited").into());
         }
@@ -3021,7 +3073,7 @@ async fn run_inner(
         Ok((
             requests,
             if action == "scene.activate" {
-                scene_name(snap, item_id)
+                scene_name(target, item_id)
             } else {
                 None
             },
@@ -3103,18 +3155,12 @@ async fn run_inner(
         }
     }
     // Structural edits are read back; small ones arrive as OBS events.
-    if action == "scene.create" {
-        PICK.with_borrow_mut(|p| {
-            p.scene = Some(create::name(value).unwrap_or_default().to_owned());
-            p.layer = None;
-        });
-    }
-    // A vertical scene leaves the main canvas's pick alone.
-    if action == "scene.activate" && activated.is_some() {
-        PICK.with_borrow_mut(|p| {
-            p.scene = activated;
-            p.layer = None;
-        });
+    if let Some(name) = activated.or_else(|| {
+        (action == "scene.create")
+            .then(|| create::name(value).ok().map(str::to_owned))
+            .flatten()
+    }) {
+        PICK.with_borrow_mut(|p| p.inspect(value["canvasId"].as_str().unwrap_or("main"), name));
     }
     if matches!(action, "layer.media" | "layer.refresh") {
         SNAP.with_borrow(|all| {
@@ -3129,7 +3175,12 @@ async fn run_inner(
     if action.starts_with("layer.") && !matches!(action, "layer.refresh" | "layer.media")
         || matches!(
             action,
-            "scene.create" | "scene.activate" | "studio.mode" | "filter.enabled" | "studio.chooseTransition"
+            "scene.create"
+                | "scene.activate"
+                | "studio.mode"
+                | "filter.enabled"
+                | "filter.create"
+                | "studio.chooseTransition"
         )
     {
         SNAP.with_borrow_mut(|s| {
@@ -4485,6 +4536,21 @@ mod tests {
     }
 
     #[test]
+    fn filter_presets_target_only_the_resolved_source() {
+        let s = snap();
+        let make = |v: Value| plan_command(&s, "filter.create", &lid(1), &v);
+        for preset in create::presets() {
+            let req = make(json!({"name":"Look","preset":preset["id"],"sourceName":"Cam"})).unwrap();
+            assert_eq!(req[0].0, "CreateSourceFilter");
+            assert_eq!(req[0].1["sourceName"], "Game capture");
+            assert_eq!(req[0].1["filterKind"], "color_filter_v2");
+        }
+        assert!(make(json!({"name":"Sharpen","preset":"mono"})).is_err());
+        assert!(make(json!({"name":"Look","preset":"unknown"})).is_err());
+        assert!(make(json!({"name":"Look","preset":"mono","revision":2})).is_err());
+    }
+
+    #[test]
     fn mixer_and_filter_commands_validate_their_values() {
         let s = snap();
         let a = oid("a", &["Mic"]);
@@ -4659,6 +4725,9 @@ mod tests {
         let p = json!({"id":"clone","state":"ready","version":"sensitive"});
         let brief = studio_brief(Some(&s), &lid(1), &[p]);
         assert_eq!(brief["layers"][0]["selected"], true);
+        assert_eq!(brief["layers"][0]["layerId"], lid(1));
+        assert_eq!(brief["layers"][0]["enabledFilters"], 1);
+        assert_eq!(brief["inspectingProgram"], true);
         assert_eq!(brief["doctor"][0]["state"], "ready");
         assert!(!brief.to_string().contains("sensitive"));
     }
@@ -4827,7 +4896,7 @@ mod tests {
                 // Real OBS 33 caps: the camera has no sound, the desktop and the browser do.
                 "GetInputList" => Ok(json!({"inputs": [
                     {"inputKind": "pulse_output_capture", "inputKindCaps": 642, "inputName": "Desktop Audio"},
-                    {"inputKind": "v4l2_input", "inputKindCaps": 133, "inputName": "Cam"},
+                    {"inputKind": "v4l2_input", "inputKindCaps": 133, "inputName": "Cam", "inputUuid":"cam-uuid"},
                     {"inputKind": "browser_source", "inputKindCaps": 32939, "inputName": "Ad break"}]})),
                 "GetInputVolume" if data["inputName"] == "Cam" => {
                     Err("The specified input does not support audio.".to_owned())
@@ -4864,6 +4933,25 @@ mod tests {
             assert_eq!(p.canvas_uuid.as_deref(), Some(VERTICAL));
             assert_eq!(p.inspected.as_deref(), Some("Vertical Scene"));
             assert_eq!(p.scenes, ["Vertical Scene"]);
+            let canvases = canvases_json(&s, &[], &[]);
+            assert_eq!(canvases.len(), 2);
+            assert_eq!(canvases[1]["scenes"][0]["actions"][0]["id"], "scene.inspect");
+            let mut req = plan_command(
+                p,
+                "layer.create",
+                "",
+                &json!({"kind":"existing","sourceId":oid("i",&["Cam"])}),
+            )
+            .unwrap();
+            on_canvas(&mut req, VERTICAL);
+            assert_eq!(req[0].1["sourceUuid"], "cam-uuid");
+            assert_eq!(req[0].1["canvasUuid"], VERTICAL);
+            assert!(req[0].1["sourceName"].is_null());
+            let mut pick = Pick::default();
+            pick.inspect("main", "Game".to_owned());
+            pick.inspect(&p.canvas_id, "Vertical Scene".to_owned());
+            assert_eq!(pick.scene.as_deref(), Some("Game"));
+            assert_eq!(pick.portrait.as_ref().unwrap().1, "Vertical Scene");
             assert_eq!(p.base.map(|b| (b.width, b.height)), Some((1080, 1920)));
             assert_eq!(p.layout["items"].as_array().map(Vec::len), Some(1));
             assert_eq!(s.scenes, ["Scene"]);

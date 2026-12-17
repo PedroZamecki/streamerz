@@ -147,7 +147,7 @@ new that others could use, add it to the right module (or a new one) first, then
 A section with `"card": true` uses the shared bordered frame, 16px padding and 12px between cards. Use a logo or Lucide icon, a heading and optional Health with the reason on hover. Summary cards keep their headline, chips, lines and footer buttons. Identity and service cards show a name or purpose, a short detail and their own actions below a divider. At 752px of available content width they use two equal columns. Below that they stack. Keep an odd last card one column wide. Cards of labelled rows use the wider layout. A dialog always has one column. Use plain labelled rows for settings.
 
 Scrolling: the wheel scrolls what is under the pointer when it can scroll (a list, a text view), else the
-page. A list that has nothing to scroll passes the wheel on. A page never has blank room to scroll into.
+page. Keep the thumb visible whenever content overflows, including horizontal mixer strips and zoomed canvases. A list that has nothing to scroll passes the wheel on. A page never has blank room to scroll into.
 
 Dialogs: always inside the app's window, in its middle, over the window dimmed (no window of their own:
 those land anywhere on Wayland and tiling desktops, and could be opened twice). Only one can be in front:
@@ -538,7 +538,11 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 - **OBS Stream Studio**: lives on the Stream page with a single compact 40 px top bar switching between
   `OBS Studio` and `Live Manager`. Each canvas on screen (main, and the Aitum Vertical canvas in `9:16` or
   `Dual`) is shown one of two ways, picked in the preview menu at the context bar's right (saved in
-  `window.studioView`). The drawn view (the default) draws each layer itself where OBS puts it (crop and
+  `window.studioView`). Start with both available canvases side by side, sharing width in proportion
+  to their aspect ratios. A scene name inspects that scene on its own canvas. The play button switches the output. Keep the active canvas for edits. At narrow widths shorten ratio labels
+  and stack the mixer below the lists. Keep Add visible. Filters offers a preset even on a layer
+  without filters, and warns that the change applies to the source in every scene.
+  The drawn view (the default) draws each layer itself where OBS puts it (crop and
   bounds included): picture files on this computer (PNG, JPEG, GIF and WebP, animated ones played on the
   shared picture clock) decoded at the size they are drawn within 16 MB each, texts with their font, size,
   colours and alignment, colour sources as fills. Local videos, local HTML pages and Streamerz overlays are drawn by one

@@ -73,6 +73,23 @@ class FakeObsServerTests(unittest.TestCase):
                 self.assertIn("fade_transition", transitions)
 
     @_async_test
+    async def test_vertical_scene_reuses_main_input_by_uuid(self):
+        async with fake_obs.FakeObsServer(port=0, plugins="all") as server:
+            async with fake_obs.ObsWsClient("127.0.0.1", server.port) as client:
+                canvases = (await client.request("GetCanvasList"))["responseData"]["canvases"]
+                vertical = next(c["canvasUuid"] for c in canvases if c["canvasName"] == "Vertical")
+                target = {"canvasUuid": vertical, "sceneName": "Portrait test"}
+                self.assertTrue((await client.request("CreateScene", target))["requestStatus"]["result"])
+                inputs = (await client.request("GetInputList"))["responseData"]["inputs"]
+                camera = next(i for i in inputs if i["inputName"] == "Camera")
+                by_name = await client.request("CreateSceneItem", {**target, "sourceName": "Camera"})
+                self.assertFalse(by_name["requestStatus"]["result"])
+                by_uuid = await client.request("CreateSceneItem", {**target, "sourceUuid": camera["inputUuid"]})
+                self.assertTrue(by_uuid["requestStatus"]["result"])
+                items = (await client.request("GetSceneItemList", target))["responseData"]["sceneItems"]
+                self.assertEqual([i["sourceName"] for i in items], ["Camera"])
+
+    @_async_test
     async def test_all_four_vendor_queries_and_events(self):
         async with fake_obs.FakeObsServer(port=0, plugins="all") as server:
             async with fake_obs.ObsWsClient("127.0.0.1", server.port) as client:

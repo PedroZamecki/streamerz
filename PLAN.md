@@ -2,6 +2,9 @@
 
 ## Version 1.16.0
 
+- [x] Inspect scenes independently on Main and Aitum Vertical. Add existing sources across canvases by UUID. Compare the two OBS layouts in the README and website.
+- [x] Stream page audit. Start in Dual when available, fit by aspect ratio, expose scrollbars and Add, create OBS color filters from Stream and MCP, and give the assistant the selected canvas and filter context.
+
 Three repositories move together: `release/1.16.0` here, `feat/release-1.16` in `streamerz-web`, and `main` in the standalone `streamerz-extension` repository.
 
 ### Faster local builds and test harnesses

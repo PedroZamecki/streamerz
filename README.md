@@ -43,6 +43,17 @@
   <img src="assets/screenshots/settings.png" alt="The Settings page" width="49%">
 </p>
 
+## Two canvases in OBS
+
+<p align="center">
+  <img src="assets/screenshots/rift-16x9.webp" alt="Landscape gameplay with the camera in the lower left" width="74%">
+  <img src="assets/screenshots/rift-9x16.webp" alt="Portrait scene with the camera above the fight, the minimap on the right and the champion and health bar below" width="23.4%">
+</p>
+
+These OBS scenes use sample images. In **Stream**, click a scene name to inspect it.
+Use **Add** to place an existing source again. Crop each copy independently to keep the
+health bar and minimap readable in portrait. The play button switches scenes.
+
 ## Why
 
 - **Light.** Hidden in the tray with Twitch and OBS connected it stays under 25 MB of RAM and uses no CPU

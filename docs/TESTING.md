@@ -1278,3 +1278,12 @@ edit loops repeat within a few seconds. An edit is a comment added to `src/core/
 - Unavailable or not tested locally:
   - `actionlint` and `cargo-audit` were not installed on PATH.
   - Live OBS Studio with real third-party plugins, live Twitch/Kick/YouTube/TikTok/Streamlabs/StreamElements accounts, real Kick webhook deliveries, native Windows execution, Linux distro packaging for 1.16.0, release signing, and GitHub Actions CI or extension store publication.
+
+### Stream Studio local verification (2026-12-17)
+
+- Built on Linux with `cargo build --profile fast --features dev-ui`. Ran `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` for the root and frontend manifests. Both passed.
+- `cargo test --manifest-path frontend/Cargo.toml --features test-support` passed 220 tests. `python3 -P dev/locale.py check` passed. `python3 -P -m unittest discover -s dev -p test_fake_obs.py` passed eight tests, including cross-canvas reuse by UUID.
+- On the hidden display, `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py target/fast/Streamerz --page Stream --layout-only` passed in English and with `--locale pt_BR`. The filter dialog created a black and white filter against the simulator. `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz` passed 124 tools. Restore correctly stopped because OBS was running.
+- OBS 33.0.3 with Aitum Vertical, two pairs of new off-air scenes using still images. Inspected both canvases via the core API and compared the drawn view to OBS screenshots. The League pair at 1280x800 and Minecraft pair at 800x680 had no horizontal overflow. Both program scenes stayed unchanged. No streaming, recording or live game capture.
+- In the website repository, `STREAMERZ_DOCS_DIR=../streamerz npm run check` passed, including 30 browser tests, the Worker dry run and local Supabase and Mailpit suites. No production webhook, DNS, deployment, signing or release checks in this pass.
+- `cargo test --bin Streamerz` passed 1,692 tests, with 17 ignored. `python3 -P dev/scan_secrets.py` found no secrets in the staged changes.

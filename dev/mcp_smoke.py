@@ -221,7 +221,7 @@ def check_overlays(call, scratch, http_port):
     assert renamed['pages'][0]['url'] != page['url'], renamed
     call('overlay_read', expected_error=f'no overlay named {overlay}', overlay=overlay)
     assert call('overlay_read', overlay=new_name, file=file)['text'] == html
-    call('overlay_test', expected_error='Open this overlay first', overlay=new_name)
+    call('overlay_test', expected_error='No page of this overlay is open', overlay=new_name)
     preview = call('overlay_preview', op='status')
     assert preview['running'] is False, preview
 

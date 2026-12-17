@@ -52,6 +52,7 @@ pub fn apply_look(look: &Look, cx: &mut App) {
     let desktop = look.palette.is_some();
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     Theme::update(cx, |theme| {
+        theme.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
         theme.font_size = px(13.);
         theme.font_family = "Streamerz Sans".into();
         let colors = &mut theme.colors;
