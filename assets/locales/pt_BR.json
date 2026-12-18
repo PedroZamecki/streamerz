@@ -4697,6 +4697,8 @@
   "ai.composer.hint": "Enter para enviar, Shift+Enter para nova linha",
   "overlays.obs.offline": "Esse OBS não está conectado. Conecte em Stream Apps primeiro.",
   "overlays.obs.no_scene": "O OBS não tem uma cena chamada {scene} ali. Crie antes (stream_action scene.create com name e canvasId) e depois adicione o overlay. Cenas agora: {scenes}.",
+  "studio.build_link": "{name} ligada a {vertical}",
+  "studio.layer_needs_scene": "Diga em qual cena a camada entra: passe sceneId (e canvasId) de stream_studio.",
   "studio.build_no_camera": "O OBS não tem uma entrada chamada {name} para a câmera. Deixe camera de fora, ou use o nome da entrada da câmera que stream_studio mostra.",
   "studio.build_camera_size": "{name} entrou em {scene}, mas o OBS ainda não deu o tamanho dela, então ela não foi encaixada na moldura. Ligue a câmera e mova ela para lá.",
   "studio.build_no_overlay": "Não existe overlay chamado {name}. Adicione um antes (overlay_examples ou overlay_save).",

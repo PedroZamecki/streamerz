@@ -136,6 +136,18 @@ pub(super) fn cover(r: &Rect, design: (f64, f64), base: (f64, f64), sw: f64, sh:
     )
 }
 
+/// Where a layer just put on top of `items` (bottom first, without it) belongs: right above the
+/// highest layer the plan puts under it, else right under the lowest it puts over it. None: the top.
+pub(super) fn slot(items: &[String], plan: &[String], mine: usize) -> Option<usize> {
+    let under = |n: &String| plan[..mine].contains(n);
+    let over = |n: &String| plan[mine + 1..].contains(n);
+    let to = match items.iter().rposition(under) {
+        Some(p) => p + 1,
+        None => items.iter().position(over)?,
+    };
+    (to < items.len()).then_some(to)
+}
+
 struct Run<'a> {
     engine: &'a Rc<Engine>,
     conn: String,
@@ -190,7 +202,17 @@ impl Run<'_> {
             self.errors.push(format!("{scene}: {e}"));
             return;
         }
-        for file in layers {
+        let names: Vec<String> = layers
+            .iter()
+            .map(|f| {
+                if f == CAMERA {
+                    camera.unwrap_or_default().to_owned()
+                } else {
+                    input_name(overlay, f)
+                }
+            })
+            .collect();
+        for (at_plan, file) in layers.iter().enumerate() {
             refresh(self.engine).await;
             let (items, inputs) = self
                 .read(|s| {
@@ -229,6 +251,30 @@ impl Run<'_> {
                     self.fit(canvas, scene, &shown, r).await;
                 }
             }
+            self.order(canvas, scene, &names, at_plan).await;
+        }
+    }
+
+    /// A layer added to a scene that already has some of the plan goes back to its place in it.
+    async fn order(&mut self, canvas: &str, scene: &str, names: &[String], mine: usize) {
+        refresh(self.engine).await;
+        let found = self.read(|s| {
+            let items = target_canvas(s, canvas).ok()?.layout["items"].as_array()?.clone();
+            let (new, others) = items.split_last()?;
+            if new["name"] != names[mine].as_str() {
+                return None;
+            }
+            let others: Vec<String> = others
+                .iter()
+                .map(|i| i["name"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            let to = slot(&others, names, mine)?;
+            Some((oid("l", &[scene, &new["id"].as_i64()?.to_string()]), others.len() - to))
+        });
+        let Some((id, index)) = found else { return };
+        let value = json!({"canvasId":canvas,"sceneId":oid("s",&[scene]),"index":index});
+        if let Err(e) = self.step("layer.reorder", &id, value).await {
+            self.errors.push(format!("{scene} / {}: {e}", names[mine]));
         }
     }
 
@@ -298,6 +344,12 @@ pub(super) async fn build(engine: &Rc<Engine>, conn: &str, value: &Value, origin
         errors: Vec::new(),
     };
     refresh(engine).await;
+    // A camera OBS doesn't have is said once, before anything is made.
+    if let Some(camera) = camera {
+        if run.read(|s| Some(s.inputs.iter().any(|(n, _)| n == camera))) != Some(true) {
+            return Err(trf("studio.build_no_camera", &[("name", camera)]));
+        }
+    }
     let portrait = run.read(|s| s.portrait.as_ref().map(|p| p.canvas_id.clone()));
     for scene in &scenes {
         if !run.scene(&scene.name, "main").await {
@@ -309,10 +361,25 @@ pub(super) async fn build(engine: &Rc<Engine>, conn: &str, value: &Value, origin
             }
             _ => None,
         };
-        if let Some((canvas, _)) = &vertical {
+        let linked = |canvas: &str| {
+            SNAP.with_borrow(|all| {
+                all.get(conn).is_some_and(|s| {
+                    links::model(engine, conn, s).iter().any(|l| {
+                        l["main"] == oid("s", &[&scene.name])
+                            && l["vertical"] == oid("s", &[&scene.vertical_name])
+                            && l["canvasId"] == canvas
+                    })
+                })
+            })
+        };
+        if let Some((canvas, _)) = vertical.as_ref().filter(|(c, _)| !linked(c)) {
             let link = json!({"canvasId":canvas,"verticalId":oid("s",&[&scene.vertical_name])});
-            if let Err(e) = run.step("scene.link", &oid("s", &[&scene.name]), link).await {
-                run.errors.push(format!("{}: {e}", scene.name));
+            match run.step("scene.link", &oid("s", &[&scene.name]), link).await {
+                Ok(_) => run.done.push(trf(
+                    "studio.build_link",
+                    &[("name", &scene.name), ("vertical", &scene.vertical_name)],
+                )),
+                Err(e) => run.errors.push(format!("{}: {e}", scene.name)),
             }
         }
         run.place(
@@ -339,7 +406,7 @@ pub(super) async fn build(engine: &Rc<Engine>, conn: &str, value: &Value, origin
     crate::host::changed();
     Ok(
         json!({"overlay": overlay, "vertical": portrait.is_some(), "done": run.done, "errors": run.errors,
-        "status": if run.errors.is_empty() { "ok" } else { "partial" }}),
+        "complete": run.errors.is_empty()}),
     )
 }
 
@@ -401,6 +468,21 @@ mod tests {
         assert!(layer_value("Matrix", CAMERA, Some("Nope"), &[], &inputs)
             .unwrap_err()
             .contains("Nope"));
+    }
+
+    #[test]
+    fn a_layer_added_later_goes_back_to_its_place_in_the_plan() {
+        let plan: Vec<String> = ["bg", "Camera", "frame", "alerts"].map(String::from).to_vec();
+        let have = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The camera, added after the rest, goes right above the background.
+        assert_eq!(slot(&have(&["bg", "frame", "alerts"]), &plan, 1), Some(1));
+        // A user's own layer above everything stays above.
+        assert_eq!(slot(&have(&["bg", "frame", "alerts", "Mine"]), &plan, 1), Some(1));
+        // Nothing of the plan under it: under the lowest that goes over it.
+        assert_eq!(slot(&have(&["Game", "frame", "alerts"]), &plan, 1), Some(1));
+        // Already the top of the plan, or a fresh scene: stays.
+        assert_eq!(slot(&have(&["bg", "Camera", "frame"]), &plan, 3), None);
+        assert_eq!(slot(&have(&["Game"]), &plan, 1), None);
     }
 
     #[test]

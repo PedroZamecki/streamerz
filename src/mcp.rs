@@ -348,6 +348,8 @@ fn answer_within(req: &Value) -> Duration {
         ("StreamerzOverlay", "generate") => 35,
         // The layout first (a request per item), then the browser as for an overlay's picture.
         ("StreamerzObsStage", _) => 75 + req["waitMs"].as_u64().unwrap_or(2000).min(60_000).div_ceil(1000),
+        // A whole look: a dozen scenes and their layers, each on a fresh reading.
+        ("StreamerzCoreAction", _) if req["domain"] == "stream" && req["action"] == "studio.build" => 300,
         ("StreamerzCoreAction" | "StreamerzCoreView", _) if req["domain"] == "stream" => 90,
         ("StreamerzOutputs" | "StreamerzTikTokBridge" | "StreamerzTikTokGifts", _) => 50,
         (
@@ -2556,6 +2558,8 @@ mod tests {
                 >= 55
         );
         assert!(answer_within(&json!({"request": "StreamerzOverlay", "op": "palette"})).as_secs() >= 25);
+        let build = json!({"request": "StreamerzCoreAction", "domain": "stream", "action": "studio.build"});
+        assert!(answer_within(&build).as_secs() >= 300);
         assert!(answer_within(&json!({"request": "StreamerzOverlay", "op": "generate"})).as_secs() >= 35);
 
         let frames_reply = json!({

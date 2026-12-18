@@ -2984,6 +2984,19 @@ fn filled_in(engine: &Engine, value: &Value) -> Value {
 /// A layer change an assistant aims at a scene the studio isn't looking at: that scene is inspected
 /// first (as the window does when it is clicked), then the change goes on with the new reading.
 async fn inspecting(engine: &Rc<Engine>, action: &str, value: Value, origin: &str) -> Result<Value, String> {
+    if action == "layer.create" && value["sceneId"].as_str().is_none_or(str::is_empty) {
+        // With no scene said and none looked at, there is nowhere to put it: say so, not "it changed".
+        let conn = value["connectionId"].as_str().unwrap_or_default();
+        let canvas = value["canvasId"].as_str().unwrap_or("main");
+        let looking = SNAP.with_borrow(|all| {
+            all.get(conn)
+                .and_then(|s| target_canvas(s, canvas).ok())
+                .is_some_and(|t| t.inspected.is_some())
+        });
+        if !looking {
+            return Err(tr("studio.layer_needs_scene").into());
+        }
+    }
     let Some(scene) = value["sceneId"]
         .as_str()
         .filter(|_| action.starts_with("layer.") && action != "layer.select")
@@ -5270,6 +5283,20 @@ mod tests {
             let here = json!({"connectionId":"look","canvasId":"main","sceneId":oid("s", &["Scene"]),"revision":1});
             let same = inspecting(&engine, "layer.create", here.clone(), "mcp").await.unwrap();
             assert_eq!(same, here);
+            let nowhere = json!({"connectionId":"look","canvasId":"main"});
+            assert_eq!(
+                inspecting(&engine, "layer.create", nowhere.clone(), "mcp")
+                    .await
+                    .unwrap(),
+                nowhere,
+                "the scene looked at is where it goes"
+            );
+            SNAP.with_borrow_mut(|all| all.get_mut("look").unwrap().inspected = None);
+            assert_eq!(
+                inspecting(&engine, "layer.create", nowhere, "mcp").await.unwrap_err(),
+                tr("studio.layer_needs_scene")
+            );
+            SNAP.with_borrow_mut(|all| all.get_mut("look").unwrap().inspected = Some("Scene".into()));
             let other = json!({"connectionId":"look","canvasId":"main","sceneId":oid("s", &["Nowhere"])});
             assert!(inspecting(&engine, "layer.create", other.clone(), "mcp").await.is_err());
             assert_eq!(
