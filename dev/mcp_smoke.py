@@ -545,6 +545,9 @@ def main():
             assert isinstance(ctx, dict), ctx
             studio = call('stream_studio')
             assert isinstance(studio, dict) and 'image' not in str(studio).lower()[:100], studio
+            module = call('stream_action', action='doctor.module')
+            assert module['state'] == 'unavailable' and not module['canInstall'], module
+            assert 'target' not in module and 'path' not in module, module
             call('stream_action', expected_error='Connect OBS', action='doctor.check')
             follows = call('kick_follows')
             assert follows['source'] in ('auto', 'session', 'relay', 'streamlabs', 'streamelements', 'off'), follows

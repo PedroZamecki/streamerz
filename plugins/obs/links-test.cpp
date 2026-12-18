@@ -103,6 +103,12 @@ int main()
 
     snprintf(json, sizeof json, "{\"sceneUuid\":\"%s\",\"width\":180,\"height\":320,\"scene\":\"Vertical BRB\"}",
              uuid.c_str());
+    auto *adopt = obs_data_create_from_json(json);
+    out = obs_data_create();
+    streamerz::scene_link(adopt, out, adopt);
+    obs_data_release(adopt);
+    check(state(out, "conflict"), "adoption refused an existing link");
+    check(links_of(main) == "[720,1280,Old;180,320,Vertical Game]", "adoption preserved the OBS edit");
     check(state(ask(streamerz::scene_link, json), "ready"), "link changed");
     check(links_of(main) == "[720,1280,Old;180,320,Vertical BRB]", "one entry per canvas size");
 

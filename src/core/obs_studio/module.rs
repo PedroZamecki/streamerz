@@ -18,3 +18,171 @@ pub(super) async fn call(port: &dyn ObsPort, conn: &str, kind: &str, params: Val
     .map_err(|e| if vendor_missing(&e) { "missing" } else { "failed" })?;
     response.get_mut("responseData").map(Value::take).ok_or("failed")
 }
+
+use super::{chosen, generation, scope, tr, trf, Conn, Engine, DOCTOR};
+use crate::{
+    core::prompts,
+    obs_setup::module::{self as disk, Plan},
+};
+use std::{cell::RefCell, rc::Rc};
+
+// One inspection on first use. Re-read on connection checks and user actions,
+// never on frame updates, and keep local paths out of the public studio model.
+thread_local! {
+    static LOCAL: RefCell<Option<Result<Plan, &'static str>>> = const {RefCell::new(None)};
+}
+
+pub(super) fn invalidate() {
+    LOCAL.with_borrow_mut(|s| *s = None);
+}
+
+fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value, bool>>, connected: bool) -> Value {
+    let info = live.and_then(|r| r.as_ref().ok());
+    let version = info.and_then(|v| v["version"].as_u64()).filter(|n| *n > 0);
+    let ready = version.is_some_and(|n| n >= 2);
+    let same = info.is_some_and(|v| !disk::BUILD.is_empty() && v["build"] == disk::BUILD);
+    let plan = local.and_then(|p| p.as_ref().ok());
+    let can_install = plan.is_some_and(Plan::needed) && version.is_none_or(|v| v <= 2);
+    let (state, key) = match local {
+        _ if can_install && plan.is_some_and(Plan::update) => ("update", "module.update_hint"),
+        _ if can_install && !ready => ("missing", "module.missing"),
+        _ if ready && (same || plan.is_none_or(|p| !p.current) || version > Some(2)) => ("ready", "module.ready"),
+        Some(Ok(p)) if p.disabled => ("disabled", "module.disabled"),
+        Some(Ok(_)) if !connected => ("installed", "module.installed"),
+        Some(Ok(_)) if live.is_none() => ("checking", "module.checking"),
+        Some(Ok(_)) if matches!(live, Some(Err(false))) => ("failed", "module.failed_check"),
+        Some(Ok(_)) => ("restart", "module.restart"),
+        Some(Err(key)) => ("unavailable", *key),
+        None => ("remote", "module.remote"),
+    };
+    let message = if key == "module.incompatible" {
+        trf(key, &[("version", disk::MINIMUM)])
+    } else {
+        tr(key).into()
+    };
+    let indicator = match state {
+        "ready" => super::status("up", "doctor.ready", None),
+        "restart" => super::status("attention", "module.restart_label", None),
+        "installed" => super::status("off", "module.installed_label", None),
+        "checking" => super::status("busy", "doctor.checking", None),
+        "failed" => super::status("down", "doctor.error", None),
+        _ => Value::Null,
+    };
+    json!({"state":state,"status":indicator,"message":message,"local":local.is_some(),"loadedVersion":version,
+        "installed":plan.is_some_and(|p|p.current),"legacy":plan.is_some_and(Plan::legacy),
+        "minimumObs":disk::MINIMUM,"canInstall":can_install && state!="ready",
+        "update":state=="update","restartRequired":state=="restart",
+        "adopt":info.is_some_and(|v|v["adopt"]==true),
+        "links":info.is_some_and(|v|v["links"]==true),
+        "profiling":info.is_some_and(|v|v["profiling"]==true || v["version"]==2)})
+}
+
+pub(super) fn model(conn: Option<&Conn>) -> Value {
+    DOCTOR.with_borrow(|doctors| {
+        let live = conn
+            .and_then(|c| doctors.get(&c.id).filter(|d| d.generation == generation(&c.id)))
+            .and_then(|d| d.probes.as_ref()?.vendor.get("streamerz/version"));
+        if conn.is_some_and(|c| !c.local) {
+            return status(None, live, true);
+        }
+        LOCAL.with_borrow_mut(|s| status(Some(s.get_or_insert_with(disk::detect)), live, conn.is_some()))
+    })
+}
+
+pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, install: bool) -> Result<Value, String> {
+    let selected = chosen(engine);
+    if value["connectionId"].is_string() || selected.is_some() {
+        let conn = scope(engine, value)?;
+        if selected.as_ref().is_none_or(|c| c.id != conn) {
+            return Err(tr("studio.changed").into());
+        }
+    }
+    invalidate();
+    let state = model(selected.as_ref());
+    if !install {
+        crate::host::changed();
+        return Ok(state);
+    }
+    if state["canInstall"] != true {
+        return Ok(state);
+    }
+    let plan = disk::detect().map_err(|k| tr(k).to_owned())?;
+    let title = tr(if plan.update() {
+        "module.update"
+    } else {
+        "module.install"
+    });
+    let detail = if plan.legacy() {
+        tr("module.legacy")
+    } else if plan.update() {
+        tr("module.backup")
+    } else {
+        ""
+    };
+    let (_, answer) = prompts::report_private(prompts::Report {
+        title: title.into(),
+        text: format!("{} {detail}", tr("module.review")).trim_end().into(),
+        groups: vec![
+            json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
+        ],
+        yes: title.into(),
+        blocked: false,
+    });
+    if !answer.await.unwrap_or(false) {
+        return Ok(json!({"cancelled":true}));
+    }
+    if chosen(engine).as_ref().map(|c| &c.id) != selected.as_ref().map(|c| &c.id) {
+        return Err(tr("studio.changed").into());
+    }
+    if selected.is_some() {
+        scope(engine, value)?;
+    }
+    let result = plan.install();
+    invalidate();
+    crate::host::changed();
+    result?;
+    Ok(model(selected.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn installation_and_loaded_build_are_independent() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let mut plan = disk::fixture(&root);
+        assert_eq!(status(Some(&Ok(plan.clone())), None, false)["canInstall"], true);
+        std::fs::create_dir_all(plan.target.parent().unwrap()).unwrap();
+        std::fs::write(&plan.target, b"fixture").unwrap();
+        plan = disk::fixture(&root);
+        let offline = status(Some(&Ok(plan.clone())), None, false);
+        assert_eq!(offline["state"], "installed");
+        assert_eq!(offline["update"], false);
+        assert_eq!(offline["canInstall"], false);
+        let stale = Ok(json!({"version":2,"build":"other"}));
+        assert_eq!(
+            status(Some(&Ok(plan.clone())), Some(&stale), true)["restartRequired"],
+            true
+        );
+        if !disk::BUILD.is_empty() {
+            let loaded = Ok(json!({"version":2,"build":disk::BUILD,"adopt":true}));
+            let result = status(Some(&Ok(plan.clone())), Some(&loaded), true);
+            assert_eq!(result["state"], "ready");
+            assert_eq!(result["adopt"], true);
+        }
+        plan.disabled = true;
+        assert_eq!(status(Some(&Ok(plan)), Some(&Err(true)), true)["state"], "disabled");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_never_offers_install_and_only_reports_confirmed_features() {
+        let loaded = Ok(json!({"version":2,"links":true}));
+        let remote = status(None, Some(&loaded), true);
+        assert_eq!(remote["state"], "ready");
+        assert_eq!(remote["canInstall"], false);
+        assert_eq!(remote["links"], true);
+        assert_eq!(status(None, Some(&Err(true)), true)["state"], "remote");
+        assert_eq!(status(Some(&Err("module.no_obs")), None, false)["profiling"], false);
+    }
+}

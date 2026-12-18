@@ -8,6 +8,73 @@ fn root() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"))
 }
 
+// The optional OBS module travels inside the executable, including single-file
+// releases. Only packaging jobs explicitly opt into fetching pinned headers.
+fn obs_module(out: &std::path::Path) {
+    use std::{env, fs, process::Command};
+    println!("cargo:rerun-if-env-changed=STREAMERZ_OBS_SDK");
+    println!("cargo:rerun-if-changed=plugins/obs");
+    let pinned = env::var("STREAMERZ_OBS_SDK").as_deref() == Ok("1");
+    let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let dir = out.join(if pinned { "obs-release" } else { "obs-native" });
+    let build = || {
+        if env::var("TARGET") != env::var("HOST")
+            || !matches!(
+                env::var("TARGET").as_deref(),
+                Ok("x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc")
+            )
+        {
+            return None;
+        }
+        if !pinned
+            && !Command::new("pkg-config")
+                .args(["--atleast-version=32", "libobs"])
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return None;
+        }
+        for status in [
+            Command::new("cmake")
+                .arg("-S")
+                .arg(root().join("plugins/obs"))
+                .arg("-B")
+                .arg(&dir)
+                .arg("-DCMAKE_BUILD_TYPE=Release")
+                .arg(if pinned {
+                    "-DSTREAMERZ_OBS_SDK=ON"
+                } else {
+                    "-DSTREAMERZ_OBS_SDK=OFF"
+                }),
+            Command::new("cmake")
+                .arg("--build")
+                .arg(&dir)
+                .args(["--config", "Release", "--target", "streamerz-obs"]),
+        ] {
+            if !status.status().ok()?.success() {
+                return None;
+            }
+        }
+        let name = if windows {
+            "Release/streamerz-obs.dll"
+        } else {
+            "streamerz-obs.so"
+        };
+        let bytes = fs::read(dir.join(name)).ok()?;
+        let id = fs::read_to_string(dir.join("build-id")).ok()?;
+        let version = fs::read_to_string(dir.join("minimum-obs")).ok()?;
+        (!bytes.is_empty() && !id.is_empty() && !version.is_empty()).then_some((bytes, id, version))
+    };
+    let (bytes, id, version) = build().unwrap_or_else(|| {
+        assert!(!pinned, "Failed to build the bundled Streamerz OBS module");
+        println!("cargo:warning=Building without the optional OBS installer. See docs/OBS-MODULE.md.");
+        Default::default()
+    });
+    fs::write(out.join("obs-module.bin"), bytes).unwrap();
+    println!("cargo:rustc-env=STREAMERZ_OBS_BUILD={id}");
+    println!("cargo:rustc-env=STREAMERZ_OBS_MINIMUM={version}");
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=STREAMERZ_VOICE_SHA256");
     println!("cargo:rerun-if-env-changed=STREAMERZ_VOICE_SIZE");
@@ -26,6 +93,7 @@ fn main() {
     // Each language's texts as one string (every key, sorted, then every text) and an index of where each
     // starts: nothing to parse or copy at run time (i18n.rs).
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    obs_module(&out_dir);
     let mut out = String::from("const LOCALES: &[Catalog] = &[\n");
     for c in codes {
         let json = std::fs::read_to_string(dir.join(format!("{c}.json"))).unwrap();

@@ -139,9 +139,18 @@ fn check(conn: &str, id: &str, value: &Value) -> Result<Change, String> {
 pub(super) async fn set(engine: &Rc<Engine>, conn: &str, id: &str, value: &Value) -> Result<Value, String> {
     let change = check(conn, id, value)?;
     let linked = change.pair.is_some();
+    let adopt = value["adopt"] == true;
+    if adopt
+        && (!change.native
+            || !linked
+            || engine.config().window.studio_view.scene_links.get(&change.key) != change.pair.as_ref())
+    {
+        return Err(tr("studio.changed").into());
+    }
     if let (true, Some(size), Ok(port)) = (change.native, change.size, connected(engine, conn)) {
         let asked = json!({"sceneUuid":change.main,"width":size.width,"height":size.height,"scene":change.vertical});
-        let got = module::call(port.as_ref(), conn, "scene_link", asked).await;
+        let kind = if adopt { "scene_adopt" } else { "scene_link" };
+        let got = module::call(port.as_ref(), conn, kind, asked).await;
         if got
             .as_ref()
             .is_ok_and(|got| got["state"] == "ready" && got["scene"] == change.vertical.as_str())
@@ -172,6 +181,9 @@ pub(super) async fn set(engine: &Rc<Engine>, conn: &str, id: &str, value: &Value
         if !linked && kept {
             return Err(tr("studio.link_failed").into());
         }
+    }
+    if adopt {
+        return Err(tr("module.conflict").into());
     }
     let Change { key: k, pair, .. } = change;
     engine.change(move |c| {

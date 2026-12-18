@@ -35,7 +35,7 @@ impl Sections {
         let report = &st["profile"];
         let samples = list(&report["rows"]);
         let msg = match text(&report["state"]) {
-            "missing" => Some("studio.profile_missing"),
+            "missing" => return body.child(self.module_setup(cx)),
             "failed" => Some("studio.failed"),
             "ready" if samples.is_empty() => Some("studio.profile_empty"),
             "ready" => None,

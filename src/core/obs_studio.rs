@@ -280,6 +280,7 @@ pub async fn probe(port: &dyn ObsPort, conn: &str) -> Probes {
     }
     if has(&p, "CallVendorRequest") {
         for (vendor, request) in [
+            (module::VENDOR, "version"),
             ("aitum-vertical-canvas", "status"),
             ("aitum-multistream", "get_outputs"),
             ("aitum-stream-suite", "get_outputs"),
@@ -442,7 +443,7 @@ thread_local! {
     static DOCTOR: RefCell<HashMap<String, DoctorState>> = RefCell::default();
 }
 
-/// The seven rows for a connection: the last check, or not checked.
+/// Plugin rows for a connection: the last check, or not checked.
 pub fn plugins_json(conn: Option<&str>, connected: bool) -> Vec<Value> {
     let state = conn.and_then(|c| DOCTOR.with_borrow(|d| d.get(c).cloned()));
     let current = state.as_ref().filter(|s| Some(s.generation) == conn.map(generation));
@@ -483,7 +484,9 @@ pub fn plugins_json(conn: Option<&str>, connected: bool) -> Vec<Value> {
                 },
                 "version": found.and_then(|f| f.version.clone()),
                 "checkedAtMs": current.and_then(|s| s.checked_at_ms),
-                "guide": [copy("doctor.install"), copy("doctor.restart")],
+                "guide": if matches!(check, Check::Unavailable | Check::Limited) {
+                    vec![copy("doctor.install"), copy("doctor.restart")]
+                } else {Vec::new()},
                 "actions": actions,
             })
         })
@@ -499,14 +502,15 @@ fn doctor_summary(plugins: &[Value]) -> Value {
             .count()
     };
     let (ready, limited) = (count(&["ready"]), count(&["limited"]));
-    let unknown = plugins.len() - ready - limited;
+    let unavailable = count(&["unavailable", "error"]);
+    let unknown = plugins.len() - ready - limited - unavailable;
     let checked = plugins.iter().find_map(|p| p["checkedAtMs"].as_u64()).map(|ms| {
         let secs = i64::try_from(ms / 1000).unwrap_or_default();
         copy_f("doctor.last_checked", &[("when", &crate::fmt::shown_when(secs))])
     });
     json!({
         "summary": copy_f("doctor.summary", &[
-            ("ready", &ready.to_string()), ("limited", &limited.to_string()), ("unknown", &unknown.to_string()),
+            ("ready", &ready.to_string()), ("limited", &limited.to_string()), ("unavailable",&unavailable.to_string()), ("unknown", &unknown.to_string()),
         ]),
         "checked": checked,
     })
@@ -536,6 +540,7 @@ async fn check_plugins(engine: &Rc<Engine>, conn: &str) -> Result<(), String> {
         });
         return Ok(());
     };
+    module::invalidate();
     let findings = evaluate(&probes);
     DOCTOR.with_borrow_mut(|d| {
         let s = d.entry(conn.into()).or_default();
@@ -2197,6 +2202,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
     );
     json!({
         "sceneLinks":snap.zip(conn_id.as_deref()).map(|(s,c)|links::model(engine,c,s)).unwrap_or_default(),
+        "module":module::model(chosen.as_ref()),
         "nativeLinks":snap.is_some_and(|s| s.native_links.is_some()),
         "profile":profiler::latest(conn_id.as_deref()),
         "version": 1, "revision": snap.as_ref().map_or(0, |s| s.revision), "state": state,
@@ -2895,6 +2901,7 @@ fn side_effect(action: &str) -> bool {
             | "studio.profile"
             | "scene.inspect"
             | "layer.select"
+            | "doctor.module"
             | "doctor.check"
             | "studio.pick"
             | "studio.preview"
@@ -3170,6 +3177,7 @@ async fn run_inner(
             crate::host::changed();
             return Ok(json!({"picked": true}));
         }
+        "doctor.module" | "doctor.install" => return module::setup(engine, value, action == "doctor.install").await,
         "doctor.open" => return doctor_open(item_id, value["page"].as_str().unwrap_or("official")),
         "studio.preview" => return set_preview(engine, value),
         _ => {}
@@ -4556,6 +4564,20 @@ mod tests {
         let all = evaluate(&probes_all());
         assert_eq!(all.len(), PLUGINS.len());
         assert!(all.iter().all(|f| f.check == Check::Ready), "{all:?}");
+        let conn = "doctor-ready";
+        DOCTOR.with_borrow_mut(|d| {
+            d.insert(
+                conn.into(),
+                DoctorState {
+                    generation: generation(conn),
+                    findings: all.clone(),
+                    ..Default::default()
+                },
+            );
+        });
+        let rows = plugins_json(Some(conn), true);
+        assert!(rows.iter().all(|p| p["guide"] == json!([])));
+        DOCTOR.with_borrow_mut(|d| d.remove(conn));
         let masks = all.iter().find(|f| f.id == "masks").unwrap();
         assert_eq!(masks.version.as_deref(), Some("v2"));
         for p in PLUGINS {
@@ -4567,6 +4589,18 @@ mod tests {
 
     #[test]
     fn the_doctor_tells_missing_from_failed_and_unchecked() {
+        let summary = doctor_summary(&[
+            json!({"state":"ready"}),
+            json!({"state":"unavailable"}),
+            json!({"state":"error"}),
+        ]);
+        assert_eq!(
+            summary["summary"]["text"],
+            trf(
+                "doctor.summary",
+                &[("ready", "1"), ("limited", "0"), ("unavailable", "2"), ("unknown", "0")]
+            )
+        );
         let mut p = probes_all();
         p.inputs = Some(Ok(vec!["game_capture".into()]));
         p.filters = Some(Err(()));
@@ -4958,6 +4992,20 @@ mod tests {
             data["verticalId"] = json!(oid("s", &["Vertical"]));
             assert_eq!(links::set(&e, conn, &main, &data).await.unwrap()["native"], false);
             assert_eq!(e.config().window.studio_view.scene_links.len(), 1);
+            data["adopt"] = json!(true);
+            obs.answer(
+                "CallVendorRequest#streamerz/scene_adopt",
+                json!({"responseData":{"state":"conflict"}}),
+            );
+            assert!(links::set(&e, conn, &main, &data).await.is_err());
+            assert_eq!(e.config().window.studio_view.scene_links.len(), 1);
+            obs.answer(
+                "CallVendorRequest#streamerz/scene_adopt",
+                json!({"responseData":{"state":"ready","scene":"Vertical"}}),
+            );
+            assert_eq!(links::set(&e, conn, &main, &data).await.unwrap()["native"], true);
+            assert!(e.config().window.studio_view.scene_links.is_empty());
+            assert!(links::set(&e, conn, &main, &data).await.is_err());
             SNAP.with_borrow_mut(|m| m.remove(conn));
         });
     }

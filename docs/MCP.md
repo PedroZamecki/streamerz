@@ -263,8 +263,12 @@ form on the current sections page, allowing offline layout checks without connec
   Removing the last item can remove the input. Filters take a sourceId and a filter itemId.
   `scene.link` takes a main scene itemId, vertical canvasId and verticalId. Pass null for
   verticalId to unlink. Links follow program changes while connected, even with Stream closed.
-  Streamerz stores these by UUID. Aitum's own Linked Scenes settings remain separate.
-  Avoid conflicting rules in the two applications.
+  With the module and Aitum Vertical, OBS stores the link and switches independently.
+  Otherwise Streamerz stores it by UUID. To transfer a local pair, check `studio.module.adopt`
+  and use `scene.link` with that pair and `adopt: true`. A conflict keeps the local pair.
+- Inspect `studio.module` for setup and loaded capabilities. Use `doctor.module` to check disk
+  even offline. After consent, `doctor.install` opens a private review in the Streamerz window.
+  Leave restarting OBS to the user when outputs are idle. Verify with `doctor.check` on reconnect.
 - For a live HUD, inspect the scene containing the master to obtain its size. Call
   `cutout.begin` with sourceId, canvasId and sceneId. Use the draftId as itemId and its revision
   for `cutout.update` with changes.regionPreset set to `champion`, `abilities` or `hotbar`.

@@ -705,7 +705,7 @@ impl Sections {
                 self.studio.doctor = item.into();
 
                 let page = cx.entity().downgrade();
-                let can_check = self.model["studio"]["connectionId"].is_string();
+                self.studio_send("doctor.module", "", json!({}));
                 window.open_dialog(cx, move |shell, window, cx| {
                     let mut content = div();
                     let _ = page.update(cx, |p, cx| content = p.doctor(window, cx));
@@ -715,10 +715,14 @@ impl Sections {
                         .h(px(CONTROL_HEIGHT))
                         .icon(Icon::empty().path("icons/refresh-cw.svg"))
                         .label(tr("studio.check_again"))
-                        .disabled(!can_check)
                         .on_click(move |_, _, cx| {
                             let _ = refresh_page.update(cx, |p, cx| {
-                                p.studio_send("doctor.check", "", json!({}));
+                                let action = if p.model["studio"]["connectionId"].is_string() {
+                                    "doctor.check"
+                                } else {
+                                    "doctor.module"
+                                };
+                                p.studio_send(action, "", json!({}));
                                 cx.notify();
                             });
                         })
@@ -1072,6 +1076,26 @@ impl Sections {
         )
     }
 
+    fn module_setup(&self, cx: &Context<Self>) -> Div {
+        let module = &self.model["studio"]["module"];
+        let mut line = row().justify_between().child(heading(tr("module.title"), cx));
+        if module["canInstall"] == true {
+            let key = if module["update"] == true {
+                "module.update"
+            } else {
+                "module.install"
+            };
+            let mut install = local("doctor.install", key, "download");
+            install["primary"] = true.into();
+            line = line.child(button(install, false, cx));
+        } else if module["status"].is_object() {
+            line = line.child(state(&module["status"], cx));
+        }
+        stack_col()
+            .child(line)
+            .child(notice::note(text(&module["message"]), cx))
+    }
+
     fn doctor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let plugins = list(&self.model["studio"]["plugins"]);
         let selected = plugins
@@ -1123,15 +1147,17 @@ impl Sections {
             .find(|c| c["id"] == conn_id)
             .and_then(|c| c["name"].as_str())
             .unwrap_or_default();
-        let mut meta = row().gap(px(SPACE_MD));
+        let mut parts = Vec::new();
         if !conn_name.is_empty() {
-            meta = meta.child(notice::note(&trf("doctor.connection", &[("name", conn_name)]), cx));
+            parts.push(trf("doctor.connection", &[("name", conn_name)]));
         }
-        meta = meta.child(notice::note(text(&doctor["summary"]), cx));
+        parts.push(text(&doctor["summary"]).to_owned());
         if doctor["checked"].is_object() {
-            meta = meta.child(notice::note(text(&doctor["checked"]), cx));
+            parts.push(text(&doctor["checked"]).to_owned());
         }
+        let meta = notice::note(&parts.join(". "), cx);
         let mut view = stack_col()
+            .child(self.module_setup(cx))
             .child(meta)
             .child(notice::note(tr("doctor.recommended"), cx));
         if self.model["studio"]["connectionId"].is_null() {
@@ -3662,7 +3688,8 @@ impl Sections {
                 _ => "stream.obs_disconnected_notice",
             });
             return page.child(notice::info(msg,cx)).child(row().child(button(json!({"id":"stream_apps","go":"Stream Apps","icon":"settings","label":tr("studio.connect")}),false,cx))
-                .child(button(local("studio.refresh","btn.refresh","refresh-cw"),false,cx))).into_any_element();
+                .child(button(local("studio.refresh","btn.refresh","refresh-cw"),false,cx))
+                .child(button(command("local.doctor",tr("doctor.title"),"puzzle","setup",json!({})),false,cx))).into_any_element();
         }
         let active = find(&st["canvases"], &self.studio.canvas);
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));

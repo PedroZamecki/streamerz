@@ -12,7 +12,42 @@ nothing until Streamerz asks. It does two things:
 - **Finding expensive sources.** A one-second profile of what OBS spends on each
   source and filter.
 
-## Install on desktop Linux
+## Install from Streamerz
+
+Open **Stream > OBS Plugin Doctor**. Choose **Install module** or **Update module**.
+Review the plugin file, then confirm in the Streamerz window. This works with
+OBS closed. Only the bundled Streamerz module is installed. The installer never
+downloads code or changes your scenes, outputs or OBS settings.
+
+- Start OBS, or restart it when streams, recordings and other outputs are idle.
+  Streamerz never closes OBS. It checks the loaded build on your next connection.
+  Use **Check again** after manual changes. If OBS skips the module, check its
+  Plugin Manager and start outside Safe Mode.
+- On native Linux the file goes under
+  `$XDG_CONFIG_HOME/obs-studio/plugins/streamerz-obs/bin/64bit` (normally
+  `~/.config/obs-studio/plugins/streamerz-obs/bin/64bit`). On Windows the shared
+  folder is `%ProgramData%\obs-studio\plugins\streamerz-obs\bin\64bit`.
+  You need write access. Close OBS before replacing a loaded Windows DLL.
+- Before updating, Streamerz keeps the previous binary and any old
+  `streamerz-profiler` binary in `streamerz-backups` alongside `plugins`.
+  To roll back, close OBS, move the new binary out of the plugins folder and
+  put the saved binary back in the matching plugin folder under its original
+  filename, removing the backup's UUID prefix. Load only one module at a time.
+- The release installer supports a single native x86-64 OBS 32 or 33 installation.
+  Open OBS once so it can save its version. For a remote connection, use Streamerz
+  on the OBS computer. Multiple installations, portable mode and sandboxes need
+  manual setup. The doctor still checks live capabilities over WebSocket.
+
+## Build the module
+
+A native Linux build with the OBS development files available via pkg-config
+includes the module automatically. The minimum OBS version then matches the
+installed SDK. Set `STREAMERZ_OBS_SDK=1` for a release build on Windows or Linux
+to compile against pinned OBS 32.0.0 and obs-websocket 5.7.6 headers. This needs
+CMake, network access at build time and libsimde-dev on Linux. Packaging fails
+if the module cannot be bundled. Other development builds work without it.
+
+### Manual installation on desktop Linux
 
 Use the development files for the installed OBS version, including
 `obs-websocket-api.h`, CMake and a C++17 compiler. The module was tested with
@@ -52,7 +87,9 @@ Streamerz reads the links with the studio and shows them as OBS's own
 (`native: true` in `sceneLinks`). Linking from the Stream page, `scene.link` or a
 whole-look build writes them through the module when it is there; if OBS refuses,
 Streamerz keeps the link itself. Links Streamerz kept before the module was
-installed keep working; link them again to make them OBS's own.
+installed keep working. In Linked scenes, choose **Save in OBS** beside an
+existing local link to transfer it. The module checks for conflicts on the OBS
+UI thread. A conflicting OBS edit leaves both links intact.
 
 ## Interpret a sample
 
@@ -76,6 +113,12 @@ installed keep working; link them again to make them OBS's own.
   requests settings or screenshots to profile sources.
 
 ## Access from MCP
+
+Read `studio.module` from `stream_studio`. The `doctor.module` action refreshes
+local installation status. `doctor.install` requests a private review in the
+desktop window. The caller cannot specify a binary or destination or approve
+its own request. `doctor.check` refreshes the connected vendor capabilities.
+Check `loadedVersion`, `profiling`, `links` and `adopt` separately from `installed`.
 
 Call `stream_action` with `action: "studio.profile"` and the current
 `connectionId` and `generation` in `value`. A ready report includes

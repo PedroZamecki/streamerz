@@ -100,6 +100,7 @@ jobs:
         run: cargo build --release --locked --bin Streamerz
         env:
           STREAMERZ_VERSION: ${{ needs.version.outputs.tag || 'dev' }}
+          STREAMERZ_OBS_SDK: "1"
           STREAMERZ_VOICE_SHA256: ${{ steps.voice_win.outputs.sha256 }}
           STREAMERZ_VOICE_SIZE: ${{ steps.voice_win.outputs.size }}
       - if: needs.version.outputs.reuse == ''
@@ -212,7 +213,7 @@ jobs:
         uses: ./.github/actions/linux-deps
         with:
           cache-key: apt-deps-build-v1-${{ runner.os }}
-          packages: libfuse2 flatpak appstream appstream-compose rpm
+          packages: libfuse2 flatpak appstream appstream-compose rpm libsimde-dev
       - if: needs.version.outputs.reuse == ''
         name: Cache packaging tools
         uses: actions/cache@v4
@@ -235,6 +236,7 @@ jobs:
         run: cargo build --release --locked
         env:
           STREAMERZ_VERSION: ${{ needs.version.outputs.tag || 'dev' }}
+          STREAMERZ_OBS_SDK: "1"
           STREAMERZ_VOICE_SHA256: ${{ steps.voice_linux.outputs.sha256 }}
           STREAMERZ_VOICE_SIZE: ${{ steps.voice_linux.outputs.size }}
           RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold -C link-arg=-Wl,-z,pack-relative-relocs"
@@ -310,7 +312,7 @@ jobs:
       - uses: ./.github/actions/linux-deps
         with:
           cache-key: apt-deps-build-v1-${{ runner.os }}
-          packages: libfuse2 flatpak appstream appstream-compose rpm
+          packages: libfuse2 flatpak appstream appstream-compose rpm libsimde-dev
       - id: rust
         uses: Swatinem/rust-cache@v2
         with:

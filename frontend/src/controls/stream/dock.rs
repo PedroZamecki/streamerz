@@ -92,38 +92,57 @@ impl Sections {
             } else {
                 "studio.link_hint"
             };
-            let mut body = stack_col().child(notice::note(&trf(hint, &[("name", &name)]), cx));
-            if let Some(page) = owner.upgrade() {
-                let st = &page.read(cx).model["studio"];
-                let c = find(&st["canvases"], text(&canvas));
-                let scene = find(&c["scenes"], text(&target));
-                for s in list(&st["canvases"][0]["scenes"]) {
-                    let linked = list(&st["sceneLinks"]).iter().find(|l| l["main"] == s["id"]);
-                    let checked = linked.is_some_and(|l| l["vertical"] == target);
-                    let mut v = scope(st, c);
-                    v["verticalId"] = if checked { Value::Null } else { target.clone() };
-                    let id = text(&s["id"]).to_owned();
-                    let page = owner.clone();
-                    let mut label = text(&s["name"]).to_owned();
-                    if let Some(other) = linked.filter(|_| !checked) {
-                        label.push_str(&format!(
-                            " ({})",
-                            text(&find(&c["scenes"], text(&other["vertical"]))["name"])
-                        ));
+            let body = owner
+                .update(cx, |page, cx| {
+                    let mut body = stack_col().child(notice::note(&trf(hint, &[("name", &name)]), cx));
+                    let st = &page.model["studio"];
+                    if !native && st["module"]["links"] != true {
+                        body = body.child(page.module_setup(cx));
                     }
-                    body = body.child(
-                        gpui_kit::component::checkbox::Checkbox::new(SharedString::from(id.clone()))
-                            .small()
-                            .checked(checked)
-                            .label(label)
-                            .disabled(scene.is_null())
-                            .on_click(move |_, window, cx| {
-                                let _ = page.update(cx, |p, _| p.studio_send("scene.link", &id, v.clone()));
-                                window.refresh();
-                            }),
-                    );
-                }
-            }
+                    let c = find(&st["canvases"], text(&canvas));
+                    let scene = find(&c["scenes"], text(&target));
+                    for s in list(&st["canvases"][0]["scenes"]) {
+                        let linked = list(&st["sceneLinks"]).iter().find(|l| l["main"] == s["id"]);
+                        let checked = linked.is_some_and(|l| l["vertical"] == target);
+                        let mut v = scope(st, c);
+                        v["verticalId"] = if checked { Value::Null } else { target.clone() };
+                        let id = text(&s["id"]).to_owned();
+                        let page = owner.clone();
+                        let mut label = text(&s["name"]).to_owned();
+                        if let Some(other) = linked.filter(|_| !checked) {
+                            label.push_str(&format!(
+                                " ({})",
+                                text(&find(&c["scenes"], text(&other["vertical"]))["name"])
+                            ));
+                        }
+                        let mut line = row().justify_between();
+                        let import =
+                            checked && linked.is_some_and(|l| l["native"] == false) && st["module"]["adopt"] == true;
+                        let adopt = import.then(|| {
+                            let mut save = v.clone();
+                            save["adopt"] = true.into();
+                            save["verticalId"] = target.clone();
+                            command("scene.link", tr("module.adopt"), "save", &id, save)
+                        });
+                        line = line.child(
+                            gpui_kit::component::checkbox::Checkbox::new(SharedString::from(id.clone()))
+                                .small()
+                                .checked(checked)
+                                .label(label)
+                                .disabled(scene.is_null())
+                                .on_click(move |_, window, cx| {
+                                    let _ = page.update(cx, |p, _| p.studio_send("scene.link", &id, v.clone()));
+                                    window.refresh();
+                                }),
+                        );
+                        if let Some(adopt) = adopt {
+                            line = line.child(button(adopt, false, cx));
+                        }
+                        body = body.child(line);
+                    }
+                    body
+                })
+                .unwrap_or_else(|_| stack_col());
             let close = Button::new("links-done")
                 .small()
                 .primary()

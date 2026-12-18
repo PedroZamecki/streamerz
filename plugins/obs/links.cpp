@@ -88,6 +88,7 @@ struct Job {
     std::string scene;
     std::vector<std::string> rows; // read: uuid, name and linked scene, three per scene
     const char *state = "failed";
+    bool adopt = false;
 };
 
 void read_links(void *param)
@@ -130,6 +131,15 @@ void write_link(void *param)
     obs_data_t *settings = obs_source_get_settings(source);
     obs_data_array_t *links = obs_data_get_array(settings, "canvas");
     const long long at = find(links, job.width, job.height);
+    // Adoption may race an edit in OBS. Check on the UI thread, directly
+    // beside the write, so importing an old local link never overwrites it.
+    if (job.adopt && (at >= 0 || job.scene.empty())) {
+        obs_data_array_release(links);
+        obs_data_release(settings);
+        obs_source_release(source);
+        job.state = "conflict";
+        return;
+    }
     if (job.scene.empty()) {
         if (at >= 0)
             obs_data_array_erase(links, static_cast<size_t>(at));
@@ -186,9 +196,10 @@ void scene_links(obs_data_t *in, obs_data_t *out, void *)
     obs_data_array_release(rows);
 }
 
-void scene_link(obs_data_t *in, obs_data_t *out, void *)
+void scene_link(obs_data_t *in, obs_data_t *out, void *adopt)
 {
     Job job{};
+    job.adopt = adopt != nullptr;
     job.uuid = obs_data_get_string(in, "sceneUuid");
     job.scene = obs_data_get_string(in, "scene");
     if (!size_of(in, job) || job.uuid.empty() || job.uuid.size() > 64 || job.scene.size() > MAX_NAME) {

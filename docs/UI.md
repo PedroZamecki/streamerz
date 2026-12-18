@@ -568,7 +568,10 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   Reuse existing inputs by identity. Label shared source changes before applying them.
   Enter opens properties or inspects the selected scene. F2 renames. Delete asks for confirmation.
   Keep the program, preview and last scene protected. Linked scenes on a vertical scene lets several
-  main scenes select it when they go live. This setting belongs to Streamerz and requires a connection.
+  main scenes select it when they go live. Show Save in OBS for links still held by Streamerz
+  when the module can transfer them. Keep Plugin Doctor available offline. Offer the same
+  module setup in Linked scenes and Source performance when needed. Review the destination
+  and backups in the window. Distinguish installed files from a verified running module.
   Keep FPS and per-source measurements inside Source performance. Measure on demand.
   A Streamerz overlay layer has Settings, Controls and a Quick controls menu
   with its toggles and buttons. Each picture is its own entity, so a new one redraws

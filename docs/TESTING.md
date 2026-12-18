@@ -1328,3 +1328,38 @@ program IDs stay unchanged during inspection. Do not start an output.
   `python3 -P dev/scan_secrets.py` and `git diff --cached --check` passed.
 - The release stays open. This pass does not certify Windows, packaging, signing, stores,
   GitHub jobs, live broadcasting or release performance budgets.
+
+### OBS module setup, 2026-12-18
+
+- Built the native module with `cmake -S plugins/obs -B target/obs -DSTREAMERZ_OBS_TEST=ON -DCMAKE_BUILD_TYPE=Release`
+  and `cmake --build target/obs`. Both `profiler-test` and `links-test` passed under
+  `env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a`. The link test covers
+  a conflicting change to an existing Aitum link.
+- Built a second Linux module with `-DSTREAMERZ_OBS_SDK=ON` and the pinned headers.
+  Tested both builds in a separate OBS 33.0.3 profile with obs-websocket 5.7.6.
+  Verified cancellation, first install while OBS was running, a same-protocol upgrade,
+  backups, restart advice, build verification after reconnect and source measurements.
+  With Aitum Vertical 1.6.7, saved a Streamerz link in OBS, checked the saved canvas entry
+  and confirmed it was still native after restarting the test instance. No output started.
+  The OBS doctor reported zero blockers. Both fixture outputs lacked platform assignments.
+- Verified the older profiler migration offline. The backup matched its original SHA-256
+  and the new binary matched the embedded module. A second request made no changes.
+- `cargo fbuild --features dev-ui` passed. Inspected the Stream window with the dev UI
+  on display :99 at 1370x900 and 760x650. The loaded module reported Ready with no restart
+  instruction. `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py --layout-only --page Stream`
+  passed the English dark layout checks.
+- `cargo test --locked --bin Streamerz -- --test-threads=4` passed 1,727 tests with 17 ignored.
+  An earlier run used catalogs compiled before the last locale edits. Both affected tests
+  passed after the rebuild. `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
+  `python3 -P dev/scan_secrets.py` and `git diff --cached --check` passed.
+- `cargo test --locked -p streamerz-frontend --features test-support` passed 229 tests.
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz`
+  passed all 124 tools including offline module discovery. Backup restore was refused
+  while the test OBS was running.
+- `python3 -P dev/locale.py check` passed and reported 89 unchanged English strings in
+  Portuguese. `actionlint .github/workflows/build.yml` passed.
+- Cross-compiled and linked a Windows x64 DLL with clang-cl, llvm-lib and lld-link using
+  the pinned headers, cached Windows SDK and a test-only declaration of the MSVC
+  intrinsic `_udiv128` missing in Clang. Verified the OBS entry points. Native Windows
+  builds, loading, installation permissions, signing, distribution packages, GitHub jobs
+  and broadcasts were not tested. Version 1.16 stays open.

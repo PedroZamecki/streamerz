@@ -2,6 +2,10 @@
 
 ## Version 1.16.0
 
+- [x] Bundle the optional OBS module. Offer reviewed installation and updates in Plugin Doctor,
+  back up the previous profiler, recommend a restart and verify the running module on reconnect.
+  Transfer local Aitum scene links individually without replacing edits in OBS.
+
 - [x] Separate scene and source lists for both canvases. Add and edit simple inputs, reuse sources,
   confirm removals, and link vertical scenes to main program changes through Streamerz.
 - [x] Offer all connected scenes in Add to OBS. Split Studio layers into reusable pages and expose
