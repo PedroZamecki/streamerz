@@ -865,6 +865,34 @@ fn forget_speeches(now: std::time::Instant) -> usize {
     })
 }
 
+thread_local! {
+    /// Pages Streamerz draws for its own headless browser (a scene by `obs_stage_shot`), served once
+    /// at `/overlays/-/stage/<random id>` so they share an origin with the overlays they frame:
+    /// Chromium refuses a `data:` page framing the local network.
+    static STAGES: std::cell::RefCell<Vec<(String, std::time::Instant, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps a page for one load within two minutes; its path.
+pub fn keep_page(html: String) -> String {
+    let id = format!("{:016x}{:016x}", crate::math::secure_u64(), crate::math::secure_u64());
+    STAGES.with_borrow_mut(|all| {
+        all.retain(|(_, made, _)| made.elapsed() < SPEECH_KEPT);
+        all.push((id.clone(), std::time::Instant::now(), html));
+    });
+    format!("/overlays/{BUILT_IN}/stage/{id}")
+}
+
+fn stage_page(name: &str) -> Option<Served> {
+    let id = name.strip_prefix("stage/")?;
+    STAGES.with_borrow_mut(|all| {
+        let at = all
+            .iter()
+            .position(|(i, made, _)| i == id && made.elapsed() < SPEECH_KEPT)?;
+        let (_, _, html) = all.remove(at);
+        Some(Served::Bytes(200, "text/html; charset=utf-8", html.into_bytes()))
+    })
+}
+
 fn speech(name: &str) -> Option<Served> {
     let id: u64 = name.strip_prefix("speech/")?.trim_end_matches(".wav").parse().ok()?;
     SPEECHES.with_borrow(|all| {
@@ -1031,7 +1059,10 @@ pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>)
     let name = crate::commands::url_decode(parts.next().unwrap_or(""));
     let missing = || Served::Bytes(404, "text/plain; charset=utf-8", b"No such overlay file".to_vec());
     if group == BUILT_IN {
-        return speech(&name).or_else(|| built_in(&name)).unwrap_or_else(missing);
+        return speech(&name)
+            .or_else(|| stage_page(&name))
+            .or_else(|| built_in(&name))
+            .unwrap_or_else(missing);
     }
     // The overlay's live controls as a page for an OBS dock.
     if name == "-/controls" {
@@ -2875,6 +2906,13 @@ mod tests {
         });
         assert_eq!(forget_speeches(now), 1, "the old one goes, the new one stays");
         assert!(speech("speech/0").is_none());
+        // A drawn scene is served once, at an address no one can guess.
+        let path = keep_page("<p>scene</p>".into());
+        let name = path.trim_start_matches("/overlays/-/");
+        assert!(name.len() > 30);
+        assert!(matches!(stage_page(name), Some(Served::Bytes(200, _, ref b)) if b == b"<p>scene</p>"));
+        assert!(stage_page(name).is_none());
+        assert!(stage_page("stage/nope").is_none());
         let later = now + SPEECH_KEPT + std::time::Duration::from_secs(1);
         assert_eq!(forget_speeches(later), 0, "and goes in its turn");
     }

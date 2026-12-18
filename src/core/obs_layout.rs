@@ -838,11 +838,17 @@ pub async fn stage(engine: &Rc<crate::engine::Engine>, req: &Value) -> Result<(V
     let base = crate::overlays::base(&engine.config());
     let pattern = req["pattern"].as_str().unwrap_or("busy");
     let page = stage_page(&layout, &base, pattern, req["outline"] == true);
-    use base64::Engine as _;
-    let address = format!(
-        "data:text/html;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(page)
-    );
+    // Served by the overlay server, the page frames the overlays as one of their own: Chromium
+    // blocks a `data:` page from framing the local network. With the server off there are none.
+    let address = if engine.config().http.auto_start {
+        format!("{base}{}", crate::overlays::keep_page(page))
+    } else {
+        use base64::Engine as _;
+        format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(page)
+        )
+    };
     let mut overlays = Vec::new();
     overlays_in(layout["items"].as_array().map_or(&[][..], Vec::as_slice), &mut overlays);
     Ok((layout, address, overlays))
