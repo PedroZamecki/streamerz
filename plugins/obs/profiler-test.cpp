@@ -58,14 +58,14 @@ int main()
 
     auto *ticket = obs_data_create();
     auto *out = obs_data_create();
-    begin(nullptr, ticket, nullptr);
+    streamerz::profile_begin(nullptr, ticket, nullptr);
     check(obs_data_get_int(ticket, "token") > 0, "sample started");
-    begin(nullptr, out, nullptr);
+    streamerz::profile_begin(nullptr, out, nullptr);
     check(!strcmp(obs_data_get_string(out, "state"), "busy"), "reject concurrent start");
-    read_sample(out, out, nullptr);
+    streamerz::profile_read(out, out, nullptr);
     check(!strcmp(obs_data_get_string(out, "state"), "expired"), "reject wrong token");
     os_sleep_ms(1000);
-    read_sample(ticket, out, nullptr);
+    streamerz::profile_read(ticket, out, nullptr);
     printf("%s\n", obs_data_get_json(out));
     auto *rows = obs_data_get_array(out, "rows");
     check(rows && obs_data_array_count(rows) == 2, "one source and one enabled filter");
@@ -84,7 +84,7 @@ int main()
     source_profiler_enable(true);
     os_sleep_ms(600);
     obs_data_clear(out);
-    begin(nullptr, out, nullptr);
+    streamerz::profile_begin(nullptr, out, nullptr);
     check(!strcmp(obs_data_get_string(out, "state"), "ready"), "reuse existing profiler");
     os_sleep_ms(100);
     auto *timings = source_profiler_get_result(source);
@@ -92,7 +92,7 @@ int main()
     bfree(timings);
     source_profiler_enable(false);
     os_sleep_ms(200);
-    begin(nullptr, ticket, nullptr);
+    streamerz::profile_begin(nullptr, ticket, nullptr);
     os_sleep_ms(4350);
     check(!source_profiler_get_result(source), "stop after abandoned sample");
     obs_data_release(ticket);

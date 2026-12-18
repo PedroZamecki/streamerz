@@ -15,6 +15,7 @@
 mod build;
 mod create;
 mod links;
+mod module;
 mod profiler;
 pub(crate) use links::program_changed;
 mod render;
@@ -1153,6 +1154,9 @@ struct Snap {
     /// OBS's id of this canvas, sent with every request naming one of its scenes; None for Main.
     canvas_uuid: Option<String>,
     portrait: Option<Box<Snap>>,
+    /// Aitum Vertical's own links, as the Streamerz module in OBS reads them: main scene UUID to the
+    /// vertical scene's name. None when that module isn't in OBS.
+    native_links: Option<std::collections::BTreeMap<String, String>>,
     // OBS resolves names on the requested canvas. A main input used on another canvas needs its UUID.
     shared_sources: HashMap<String, String>,
 }
@@ -1500,6 +1504,11 @@ async fn read_snap(
                     }));
                 }
             }
+        }
+    }
+    if let Some(size) = s.portrait.as_deref().and_then(|v| v.base) {
+        if has(&s, "CallVendorRequest") {
+            s.native_links = links::native(port, conn, size).await;
         }
     }
     s.observed_at_ms = now_ms();
@@ -2188,6 +2197,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
     );
     json!({
         "sceneLinks":snap.zip(conn_id.as_deref()).map(|(s,c)|links::model(engine,c,s)).unwrap_or_default(),
+        "nativeLinks":snap.is_some_and(|s| s.native_links.is_some()),
         "profile":profiler::latest(conn_id.as_deref()),
         "version": 1, "revision": snap.as_ref().map_or(0, |s| s.revision), "state": state,
         "connections": conns, "connectionId": conn_id,
@@ -3214,7 +3224,7 @@ async fn run_inner(
             return Ok(json!({"plugins": plugins_json(Some(&conn), true)}));
         }
         "studio.profile" => return profiler::sample(engine, &conn).await,
-        "scene.link" => return links::set(engine, &conn, item_id, value),
+        "scene.link" => return links::set(engine, &conn, item_id, value).await,
         "studio.build" => return Box::pin(build::build(engine, &conn, value, origin)).await,
         "scene.inspect" => {
             let canvas = value["canvasId"].as_str().unwrap_or("main");
@@ -4805,55 +4815,177 @@ mod tests {
         assert_eq!(s.layout["items"][0]["filters"][0]["enabled"], false);
     }
 
+    fn linked_studio(conn: &str, native: Option<&[(&str, &str)]>) {
+        let mut s = snap();
+        s.generation = generation(conn);
+        s.layout["sceneUuids"] = json!({"Game":"wide-id"});
+        s.native_links = native.map(|n| n.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect());
+        let mut v = snap();
+        v.canvas_uuid = Some("portrait".into());
+        v.canvas_id = "v".into();
+        v.base = Some(masks::Size {
+            width: 1080,
+            height: 1920,
+        });
+        v.layout["sceneUuids"] = json!({"Vertical":"vertical-id"});
+        s.portrait = Some(Box::new(v));
+        SNAP.with_borrow_mut(|m| m.insert(conn.into(), s));
+    }
+
+    fn switches(obs: &crate::ports::fakes::FakeObs) -> Vec<Value> {
+        obs.requests("CallVendorRequest")
+            .into_iter()
+            .filter(|r| r["requestType"] == "switch_scene")
+            .map(|r| r["requestData"]["scene"].clone())
+            .collect()
+    }
+
     #[test]
-    fn scene_links_follow_program_by_uuid_and_never_switch_on_edit() {
+    fn scene_links_follow_program_by_uuid_in_one_request_and_never_switch_on_edit() {
         crate::engine::tests::run(async {
             let e = crate::engine::tests::engine(json!({"actions":[]}));
             let obs = Rc::new(crate::ports::fakes::FakeObs::default());
             obs.connected.set(true);
             e.set_obs(obs.clone());
             let conn = "test-linked";
-            let mut s = snap();
-            s.generation = generation(conn);
-            s.layout["sceneUuids"] = json!({"Game":"wide-id"});
-            let mut v = snap();
-            v.canvas_uuid = Some("portrait".into());
-            v.canvas_id = "v".into();
-            v.layout["sceneUuids"] = json!({"Vertical":"vertical-id"});
-            s.portrait = Some(Box::new(v));
-            SNAP.with_borrow_mut(|m| m.insert(conn.into(), s));
+            linked_studio(conn, None);
             let main = oid("s", &["Game"]);
             let mut data = json!({"connectionId":conn,"generation":generation(conn),"revision":3,"canvasId":"v","verticalId":oid("s",&["Vertical"])});
-            links::set(&e, conn, &main, &data).unwrap();
+            // No Streamerz module in this OBS: the link is kept here.
+            assert_eq!(links::set(&e, conn, &main, &data).await.unwrap()["native"], false);
             assert!(obs.requests("CallVendorRequest").is_empty());
-            obs.answer(
-                "GetSceneList",
-                json!({"scenes":[{"sceneName":"Renamed","sceneUuid":"vertical-id"}]}),
-            );
-            obs.answer("GetCurrentProgramScene", json!({"currentProgramSceneUuid":"wide-id"}));
             obs.answer("CallVendorRequest", json!({"responseData":{"success":true}}));
             for id in ["other", "wide-id"] {
                 program_changed(&e, conn, &json!({"sceneUuid":id}));
                 tokio::task::yield_now().await;
             }
-            let sent = obs.requests("CallVendorRequest");
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0]["requestData"]["scene"], "Renamed");
+            // The name the studio holds, straight away: no scene list, no second look at the program.
+            assert_eq!(switches(&obs), [json!("Vertical")]);
+            assert!(obs.requests("GetSceneList").is_empty() && obs.requests("GetCurrentProgramScene").is_empty());
+
+            // Renamed while the Stream page was closed: Aitum refuses the old name, the list has the new one.
+            obs.answer("CallVendorRequest", json!({"responseData":{"success":false}}));
+            obs.answer(
+                "GetSceneList",
+                json!({"scenes":[{"sceneName":"Renamed","sceneUuid":"vertical-id"}]}),
+            );
+            program_changed(&e, conn, &json!({"sceneUuid":"wide-id"}));
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(switches(&obs)[1..], [json!("Vertical"), json!("Renamed")]);
+            assert_eq!(
+                NOTE.with_borrow_mut(Option::take),
+                Some(tr("studio.link_failed").into())
+            );
+
+            // A quick second change wins: the first one's switch never lands after it.
+            obs.answer("CallVendorRequest", json!({"responseData":{"success":true}}));
+            let before = switches(&obs).len();
+            program_changed(&e, conn, &json!({"sceneUuid":"wide-id"}));
+            program_changed(&e, conn, &json!({"sceneUuid":"other"}));
+            tokio::task::yield_now().await;
+            assert_eq!(switches(&obs).len(), before);
+
             // An assistant's own spelling links too; a missing vertical scene is named as such.
             let spelled = json!({"connectionId":conn,"generation":generation(conn),"revision":3,
                 "verticalCanvasId":"v","verticalSceneId":oid("s",&["Vertical"]),"mainSceneId":main});
-            assert_eq!(links::set(&e, conn, "", &spelled).unwrap()["linked"], true);
+            assert_eq!(links::set(&e, conn, "", &spelled).await.unwrap()["linked"], true);
             let missing = json!({"connectionId":conn,"generation":generation(conn),"revision":3,"canvasId":"v"});
             assert_eq!(
-                links::set(&e, conn, &main, &missing).unwrap_err(),
+                links::set(&e, conn, &main, &missing).await.unwrap_err(),
                 tr("studio.link_needs_vertical")
             );
             data["verticalId"] = Value::Null;
-            links::set(&e, conn, &main, &data).unwrap();
+            links::set(&e, conn, &main, &data).await.unwrap();
             program_changed(&e, conn, &json!({"sceneUuid":"wide-id"}));
             tokio::task::yield_now().await;
-            assert_eq!(obs.requests("CallVendorRequest").len(), 1);
+            assert_eq!(switches(&obs).len(), before);
             SNAP.with_borrow_mut(|m| m.remove(conn));
+        });
+    }
+
+    #[test]
+    fn with_the_module_a_link_is_aitums_own_and_obs_switches_it() {
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            e.set_obs(obs.clone());
+            let conn = "test-native";
+            linked_studio(conn, Some(&[]));
+            let main = oid("s", &["Game"]);
+            let mut data = json!({"connectionId":conn,"generation":generation(conn),"revision":3,"canvasId":"v","verticalId":oid("s",&["Vertical"])});
+            obs.answer(
+                "CallVendorRequest#streamerz/scene_link",
+                json!({"responseData":{"state":"ready","scene":"Vertical"}}),
+            );
+            assert_eq!(
+                links::set(&e, conn, &main, &data).await.unwrap(),
+                json!({"linked":true,"native":true})
+            );
+            let asked = obs.requests("CallVendorRequest");
+            assert_eq!(
+                asked[0]["requestData"],
+                json!({"sceneUuid":"wide-id","width":1080,"height":1920,"scene":"Vertical"})
+            );
+            // Kept in OBS only, shown as OBS's own, and never switched a second time from here.
+            assert!(e.config().window.studio_view.scene_links.is_empty());
+            let shown = SNAP.with_borrow(|m| links::model(&e, conn, &m[conn]));
+            assert_eq!(
+                shown,
+                [json!({"main":main,"vertical":oid("s",&["Vertical"]),"canvasId":"v","native":true})]
+            );
+            program_changed(&e, conn, &json!({"sceneUuid":"wide-id"}));
+            tokio::task::yield_now().await;
+            assert!(switches(&obs).is_empty());
+
+            // Unlinking clears it in OBS.
+            obs.answer(
+                "CallVendorRequest#streamerz/scene_link",
+                json!({"responseData":{"state":"ready","scene":""}}),
+            );
+            data["verticalId"] = Value::Null;
+            assert_eq!(links::set(&e, conn, &main, &data).await.unwrap()["native"], true);
+            assert_eq!(obs.requests("CallVendorRequest")[1]["requestData"]["scene"], "");
+            assert!(SNAP.with_borrow(|m| links::model(&e, conn, &m[conn])).is_empty());
+
+            // OBS refusing the link (its vertical scene went away there) leaves Streamerz's own.
+            obs.answer(
+                "CallVendorRequest#streamerz/scene_link",
+                json!({"responseData":{"state":"no_vertical"}}),
+            );
+            data["verticalId"] = json!(oid("s", &["Vertical"]));
+            assert_eq!(links::set(&e, conn, &main, &data).await.unwrap()["native"], false);
+            assert_eq!(e.config().window.studio_view.scene_links.len(), 1);
+            SNAP.with_borrow_mut(|m| m.remove(conn));
+        });
+    }
+
+    #[test]
+    fn aitums_links_are_read_with_the_studio_only_when_the_module_answers() {
+        crate::engine::tests::run(async {
+            let obs = crate::ports::fakes::FakeObs::default();
+            let size = masks::Size {
+                width: 1080,
+                height: 1920,
+            };
+            assert_eq!(links::native(&obs, "c", size).await, None);
+            obs.answer(
+                "CallVendorRequest#streamerz/scene_links",
+                json!({"responseData":{"state":"ready","links":[{"sceneUuid":"wide-id","sceneName":"Game","scene":"Vertical"}]}}),
+            );
+            let read = links::native(&obs, "c", size).await.unwrap();
+            assert_eq!(read.get("wide-id").map(String::as_str), Some("Vertical"));
+            assert_eq!(
+                obs.requests("CallVendorRequest")[1]["requestData"],
+                json!({"width":1080,"height":1920})
+            );
+            obs.answer(
+                "CallVendorRequest#streamerz/scene_links",
+                json!({"responseData":{"state":"unsupported"}}),
+            );
+            assert_eq!(links::native(&obs, "c", size).await, None);
         });
     }
 

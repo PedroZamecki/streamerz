@@ -272,7 +272,7 @@ form on the current sections page, allowing offline layout checks without connec
   `cutout.plan`. Only after review, use the returned revision and planId for `cutout.apply`.
   Keep the receiptId for undo. Source Clone and Advanced Masks let the user adjust a live copy in OBS.
 - `studio.profile` in `stream_action` samples OBS sources and filters on request.
-  See [OBS profiling](OBS-PROFILER.md) for installation and timing limits.
+  See [the Streamerz module for OBS](OBS-MODULE.md) for installation and timing limits.
 - `overlay_add_to_obs` accepts connectionId, scene name and the vertical canvasUuid where applicable.
   A missing explicit destination fails. Omitting all destination fields targets the program scene.
   For independent chat, alerts and frame sources, install the `studio` example and select a page

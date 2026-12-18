@@ -1,12 +1,12 @@
 //! An explicit sample over the existing OBS connection. The optional OBS module
 //! owns the deadline, even if this client disconnects before the second call.
 
-use super::{ask, connected, generation, now_ms, vendor_missing, Engine, ObsPort};
+use super::module::call as request;
+use super::{connected, generation, now_ms, Engine, ObsPort};
 use crate::i18n::tr;
 use serde_json::{json, Value};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-const VENDOR: &str = "streamerz-profiler";
 const MAX_ROWS: usize = 128;
 
 struct Snapshot {
@@ -58,20 +58,8 @@ fn report(data: &Value) -> Option<Value> {
         "rows":rows,"truncated":raw.len()>MAX_ROWS || data["truncated"]==true}))
 }
 
-async fn request(port: &dyn ObsPort, conn: &str, kind: &str, params: Value) -> Result<Value, &'static str> {
-    let mut response = ask(
-        port,
-        conn,
-        "CallVendorRequest",
-        json!({"vendorName":VENDOR, "requestType":kind, "requestData":params}),
-    )
-    .await
-    .map_err(|e| if vendor_missing(&e) { "missing" } else { "failed" })?;
-    response.get_mut("responseData").map(Value::take).ok_or("failed")
-}
-
 async fn measure(port: &dyn ObsPort, conn: &str, epoch: u64) -> Result<Value, &'static str> {
-    let start = request(port, conn, "begin", json!({})).await?;
+    let start = request(port, conn, "profile_begin", json!({})).await?;
     // An existing profiling session can be read directly, without changing it.
     if start["state"] == "ready" {
         return report(&start).ok_or("failed");
@@ -82,7 +70,7 @@ async fn measure(port: &dyn ObsPort, conn: &str, epoch: u64) -> Result<Value, &'
     if epoch != generation(conn) {
         return Err("failed");
     }
-    let data = request(port, conn, "read", json!({"token":token})).await?;
+    let data = request(port, conn, "profile_read", json!({"token":token})).await?;
     if data["state"] != "ready" || data["token"] != token {
         return Err("failed");
     }
@@ -143,6 +131,7 @@ pub(super) async fn sample(engine: &Rc<Engine>, conn: &str) -> Result<Value, Str
 
 #[cfg(test)]
 mod tests {
+    use super::super::module::VENDOR;
     use super::*;
 
     #[test]
@@ -224,7 +213,7 @@ mod tests {
             assert_eq!(requests.len(), 3);
             assert_eq!(
                 requests[2],
-                json!({"vendorName":VENDOR,"requestType":"read","requestData":{"token":123}})
+                json!({"vendorName":VENDOR,"requestType":"profile_read","requestData":{"token":123}})
             );
         });
     }
@@ -240,7 +229,7 @@ mod tests {
         assert_eq!(result["state"], "ready");
         assert_eq!(
             port.requests("CallVendorRequest"),
-            [json!({"vendorName":VENDOR,"requestType":"begin","requestData":{}})]
+            [json!({"vendorName":VENDOR,"requestType":"profile_begin","requestData":{}})]
         );
     }
 }

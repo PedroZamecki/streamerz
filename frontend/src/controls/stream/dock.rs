@@ -84,7 +84,15 @@ impl Sections {
         let canvas = cmd["value"]["canvasId"].clone();
         let target = cmd["itemId"].clone();
         window.open_dialog(cx, move |shell, window, cx| {
-            let mut body = stack_col().child(notice::note(&trf("studio.link_hint", &[("name", &name)]), cx));
+            let native = owner
+                .upgrade()
+                .is_some_and(|page| page.read(cx).model["studio"]["nativeLinks"] == true);
+            let hint = if native {
+                "studio.link_hint_native"
+            } else {
+                "studio.link_hint"
+            };
+            let mut body = stack_col().child(notice::note(&trf(hint, &[("name", &name)]), cx));
             if let Some(page) = owner.upgrade() {
                 let st = &page.read(cx).model["studio"];
                 let c = find(&st["canvases"], text(&canvas));

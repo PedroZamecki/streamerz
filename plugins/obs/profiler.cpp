@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Streamerz source profiling through OBS's existing WebSocket server.
-#include <obs-module.h>
-#include <obs-websocket-api.h>
+#include "streamerz.h"
 #include <util/platform.h>
 #include <mutex>
-
-OBS_DECLARE_MODULE()
 
 #if __has_include(<util/source-profiler.h>)
 #include <util/source-profiler.h>
@@ -122,7 +119,10 @@ void expire(void *, float)
         stop();
 }
 
-void begin(obs_data_t *, obs_data_t *out, void *)
+}
+
+namespace streamerz {
+void profile_begin(obs_data_t *, obs_data_t *out, void *)
 {
     std::lock_guard lock(session);
     if (started) {
@@ -146,7 +146,7 @@ void begin(obs_data_t *, obs_data_t *out, void *)
     obs_data_set_int(out, "token", started);
 }
 
-void read_sample(obs_data_t *in, obs_data_t *out, void *)
+void profile_read(obs_data_t *in, obs_data_t *out, void *)
 {
     std::lock_guard lock(session);
     if (!started || started != static_cast<uint64_t>(obs_data_get_int(in, "token"))) {
@@ -158,28 +158,10 @@ void read_sample(obs_data_t *in, obs_data_t *out, void *)
         obs_data_set_string(out, "state", "empty");
     stop();
 }
-}
 
-const char *obs_module_name()
-{
-    return "Streamerz Profiler";
-}
-
-bool obs_module_load()
-{
-    return true;
-}
-
-void obs_module_post_load()
-{
-    auto vendor = obs_websocket_register_vendor("streamerz-profiler");
-    if (!vendor || !obs_websocket_vendor_register_request(vendor, "begin", begin, nullptr) ||
-        !obs_websocket_vendor_register_request(vendor, "read", read_sample, nullptr))
-        blog(LOG_WARNING, "Streamerz Profiler could not register with obs-websocket");
-}
-
-void obs_module_unload()
+void profile_stop()
 {
     std::lock_guard lock(session);
     stop();
 }
+} // namespace streamerz

@@ -1308,9 +1308,9 @@ program IDs stay unchanged during inspection. Do not start an output.
   against isolated OBS. A champion cutout used Source Clone, Crop and Advanced Masks v2.
   Undo preserved the unrelated source. Inspected the two separate off-air test scenes with
   the supplied stills. The original game inputs had no filters.
-- `cmake -S plugins/obs-profiler -B target/obs-profiler -DCMAKE_BUILD_TYPE=Release -DSTREAMERZ_PROFILER_TEST=ON`,
-  `cmake --build target/obs-profiler -j2` and
-  `env -u WAYLAND_DISPLAY DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 target/obs-profiler/profiler-test`
+- `cmake -S plugins/obs -B target/obs -DCMAKE_BUILD_TYPE=Release -DSTREAMERZ_OBS_TEST=ON`,
+  `cmake --build target/obs -j2` and, each with
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1`, `target/obs/profiler-test` and `target/obs/links-test`
   passed. The fixture reported 2.27 ms for the source and 1.13 ms for its filter.
   The desktop dialog also read a sample over OBS WebSocket. Linux OpenGL had no GPU timings.
 - `node --test dev/overlays-examples.test.mjs` passed 35 tests.
