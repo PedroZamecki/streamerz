@@ -3137,7 +3137,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             drop(config);
             let (what,name)=if !text("scene").is_empty() || !text("connectionId").is_empty() || !text("canvasUuid").is_empty(){
                 let conn=text("connectionId");
-                let dest=crate::obs::scenes_for(&conn).into_iter().find(|s|s.name==text("scene") && s.canvas==text("canvasUuid")).ok_or(tr("overlays.obs.none"))?;
+                let dest = destination(crate::obs::scenes_for(&conn), &text("scene"), &text("canvasUuid"))?;
                 overlays::add_to_obs_at(engine,&overlay,&file,&conn,&dest).await?
             }else{overlays::add_to_obs(engine,&overlay,&file).await?};
             Ok(json!({"source": name, "state": what, "url": url}))
@@ -3210,8 +3210,70 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
     }
 }
 
+/// The scene an overlay goes to. Without a canvas, a name only one canvas has is enough. A scene
+/// that isn't there says so, with the scenes that are and how to make it, rather than blaming OBS.
+fn destination(
+    scenes: Vec<crate::obs::SceneDestination>,
+    name: &str,
+    canvas: &str,
+) -> Result<crate::obs::SceneDestination, String> {
+    if scenes.is_empty() {
+        return Err(tr("overlays.obs.offline").into());
+    }
+    let named: Vec<_> = scenes.iter().filter(|scene| scene.name == name).collect();
+    if let Some(scene) = named.iter().find(|scene| scene.canvas == canvas) {
+        return Ok((*scene).clone());
+    }
+    if let [only] = named.as_slice() {
+        if canvas.is_empty() {
+            return Ok((*only).clone());
+        }
+    }
+    let have = scenes
+        .iter()
+        .map(|scene| match scene.canvas_name.as_str() {
+            "" => scene.name.clone(),
+            canvas => format!("{} ({canvas})", scene.name),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(trf("overlays.obs.no_scene", &[("scene", name), ("scenes", &have)]))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_scene_is_named_with_the_ones_there_and_a_lone_name_needs_no_canvas() {
+        let scene = |name: &str, canvas: &str, canvas_name: &str| crate::obs::SceneDestination {
+            name: name.into(),
+            uuid: format!("{name}-{canvas}"),
+            canvas: canvas.into(),
+            canvas_name: canvas_name.into(),
+        };
+        let scenes = vec![
+            scene("Scene", "", ""),
+            scene("Vertical BRB", "v1", "Vertical"),
+            scene("Both", "", ""),
+            scene("Both", "v1", "Vertical"),
+        ];
+        assert_eq!(
+            super::destination(scenes.clone(), "Vertical BRB", "").unwrap().canvas,
+            "v1"
+        );
+        assert_eq!(super::destination(scenes.clone(), "Both", "").unwrap().canvas, "");
+        assert_eq!(super::destination(scenes.clone(), "Both", "v1").unwrap().canvas, "v1");
+        let missing = super::destination(scenes.clone(), "Starting Soon", "").unwrap_err();
+        assert!(
+            missing.contains("Starting Soon") && missing.contains("Vertical BRB (Vertical)"),
+            "{missing}"
+        );
+        assert!(missing.contains("scene.create"), "{missing}");
+        assert_ne!(
+            super::destination(Vec::new(), "Scene", "").unwrap_err(),
+            tr("overlays.obs.none")
+        );
+    }
+
     use super::*;
     use crate::engine::tests::{engine, run};
 

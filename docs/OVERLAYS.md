@@ -408,6 +408,38 @@ is `core_view` and `core_action` with the domain `overlays`, and its forms are `
 `overlay:new`, `overlay:import`, `overlay:rename:<row>`, `overlay:settings:<row>`, `overlay:page:<row>`,
 `overlay:connect:<row>` and `overlay:export:<row>`.
 
+### Building a whole look (scenes, overlays and alerts)
+
+A request like "starting soon, just chatting, games, reacts, ending soon and BRB, horizontal and
+vertical, linked, with alerts and a camera frame" is one job, done in this order:
+
+1. `stream_studio` with `refresh: true`: note the main and vertical `canvasId`, the scenes that
+   already exist, the program scene, and the inputs (camera, game capture) to reuse.
+2. Write one overlay for the look with `overlay_save`, its own files as text. Split it by purpose,
+   one page per element, so each becomes its own browser source: `background.html` (full canvas),
+   `frame.html` (camera border, name, rotating socials), `chat.html`, `alerts.html`,
+   `labels.html` (latest follower, subscriber, cheer, donation) and `countdown.html`. Give it
+   `permissions` for what it reads (`chat.read`, `alerts.read`), `settings` for the name, handles,
+   colours and countdown minutes, and `pages` with each page's size. `overlay_generate` and
+   `overlay_examples` are good starting points to read, not the limit: a look the streamer
+   describes is written by hand. Read a page's API in "In the page" above.
+3. Sounds for alerts are files of the overlay (`filesBase64`, played by the page) or a short tone
+   made in the page with Web Audio. Keep them quiet and short.
+4. For each scene: `stream_action` `scene.create` with `name` and the main `canvasId`, the same on
+   the vertical `canvasId` (name it with `Vertical` so it is told apart), then `scene.link` the
+   pair. `scene.create` never switches program.
+5. Put the pages in with `stream_action` `layer.create` `kind: "overlay"` (`group`, `file`,
+   optional `style`). Add a page to the first scene, then reuse its input in the others with
+   `kind: "existing"` so they share one feed and queue; move or resize each use with
+   `layer.transform`. The vertical frame is smaller and quieter than the horizontal one.
+6. `overlay_shot` each page with test data, `obs_stage_shot` both canvases, `overlay_test` the
+   alerts. Fix what looks wrong before you finish.
+7. Finish with the scenes, sources and overlay pages created, by name, and how to check them.
+
+Random backgrounds that must never repeat: seed from `crypto.getRandomValues` at load and keep
+drawing new random values as it runs (no fixed loop, no recorded clip). Draw on a `<canvas>` at a
+modest frame rate (about 20 fps) so OBS stays light.
+
 ## Development checks
 
 `node dev/test-overlays.mjs` checks a scratch dev instance with WebSocket port 8095 and HTTP port 7495.

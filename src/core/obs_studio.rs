@@ -19,7 +19,11 @@ pub(crate) use links::program_changed;
 mod render;
 use super::obs_masks as masks;
 use crate::LayerRate;
-use crate::{engine::Engine, i18n::tr, ports::ObsPort};
+use crate::{
+    engine::Engine,
+    i18n::{tr, trf},
+    ports::ObsPort,
+};
 use serde_json::{json, Map, Value};
 use std::{
     cell::{Cell, RefCell},
@@ -3187,20 +3191,31 @@ async fn run_inner(
             || snap.stale
             || snap.pending.iter().any(|p| p == action)
         {
+            if origin != "window" {
+                return Err(trf(
+                    "studio.changed_now",
+                    &[
+                        ("generation", &snap.generation.to_string()),
+                        ("revision", &snap.revision.to_string()),
+                    ],
+                ));
+            }
             return Err(tr("studio.changed").into());
         }
         // Absolute gestures may run ahead of the window receiving their own volume/transform echoes,
         // and so may arrow-key moves (added to where the layer is now). Never rebase across a
         // structural change.
         let mut rebased;
-        let value = if origin == "window"
-            && (matches!(action, "layer.create" | "scene.create")
-                || value["intermediate"].is_boolean()
-                    && (action == "mixer.volume"
-                        || action == "layer.transform" && matches!(value["op"].as_str(), Some("patch" | "move"))))
-            && value["revision"]
-                .as_u64()
-                .is_some_and(|r| (snap.edit_floor..snap.revision).contains(&r))
+        // A new scene can't overwrite anything, whoever asks and however old their reading is.
+        let value = if action == "scene.create" && value["revision"].as_u64() != Some(snap.revision)
+            || origin == "window"
+                && (matches!(action, "layer.create" | "scene.create")
+                    || value["intermediate"].is_boolean()
+                        && (action == "mixer.volume"
+                            || action == "layer.transform" && matches!(value["op"].as_str(), Some("patch" | "move"))))
+                && value["revision"]
+                    .as_u64()
+                    .is_some_and(|r| (snap.edit_floor..snap.revision).contains(&r))
         {
             rebased = value.clone();
             rebased["revision"] = snap.revision.into();
@@ -3215,6 +3230,16 @@ async fn run_inner(
             || action.starts_with("filter."))
             && value["revision"].as_u64() != Some(snap.revision)
         {
+            // An assistant has no picture to review: it reads the studio again and retries.
+            if origin != "window" {
+                return Err(trf(
+                    "studio.changed_now",
+                    &[
+                        ("generation", &snap.generation.to_string()),
+                        ("revision", &snap.revision.to_string()),
+                    ],
+                ));
+            }
             return Err(tr("studio.changed").into());
         }
         if (action.starts_with("layer.") || matches!(action, "filter.create" | "filter.remove"))
@@ -5107,6 +5132,38 @@ mod tests {
         assert_eq!(brief["inspectingProgram"], true);
         assert_eq!(brief["doctor"][0]["state"], "ready");
         assert!(!brief.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn an_assistant_creates_scenes_from_an_old_reading_and_is_told_the_new_revision_otherwise() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer("CreateScene", json!({}));
+            engine.set_obs(obs.clone());
+            let mut s = snap();
+            s.generation = generation("default");
+            s.canvas_id = "main".into();
+            s.revision = 9;
+            let generation = s.generation;
+            SNAP.with_borrow_mut(|all| all.insert("default".into(), s));
+            let rename =
+                json!({"revision":3,"connectionId":"default","generation":generation,"canvasId":"main","name":"Other"});
+            let error = run_inner(&engine, "scene.rename", &oid("s", &["Scene"]), &rename, "mcp")
+                .await
+                .unwrap_err();
+            assert!(error.contains("stream_studio") && error.contains('9'), "{error}");
+            let error = run_inner(&engine, "scene.rename", &oid("s", &["Scene"]), &rename, "window")
+                .await
+                .unwrap_err();
+            assert_eq!(error, tr("studio.changed"));
+            let old =
+                json!({"revision":3,"connectionId":"default","generation":generation,"canvasId":"main","name":"BRB"});
+            let _ = run_inner(&engine, "scene.create", "", &old, "mcp").await;
+            assert_eq!(obs.requests("CreateScene").len(), 1);
+            visible(false);
+        });
     }
 
     #[test]

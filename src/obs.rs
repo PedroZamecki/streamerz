@@ -871,7 +871,7 @@ async fn run_conn_loop(
 /// A connection's (OBS Studio version, obs-websocket version), and its program scene.
 type Seen = ((String, String), String);
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SceneDestination {
     pub name: String,
     pub uuid: String,
