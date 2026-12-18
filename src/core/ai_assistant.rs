@@ -749,9 +749,12 @@ fn compose(history: &str, packet: Option<&Packet>, brief: Option<&Value>, text: 
          asks the streamer before changes run (or applies them with an undo), so never ask for permission \
          in your answer: call the tool, and if it is declined, say so and do not try another way. Start \
          with `setup_overview`; read the matching `guide` (OVERLAYS.md, STREAM-PAGE.md) before building scenes, overlays or \
-         automations. Scenes are made and linked with `stream_studio` and `stream_action` (scene.create, \
-         scene.link, layer.create); a look the streamer describes is written as overlay files with \
-         `overlay_save` (`overlay_generate` is only a quick start). Carry a request with many parts through to the end in one turn, checking what \
+         automations. For a whole stream look, start from the closest theme in `overlay_examples` (add it, \
+         set its settings: name, socials, colours), change its files with `overlay_save` to match what was \
+         asked, then build every scene at once with `stream_action` `studio.build` (value: overlay, and \
+         camera with the camera input's name), which creates and links the scenes on both canvases and \
+         places the pages, asked once. Single scenes and layers use scene.create, scene.link and \
+         layer.create. Check pages with `overlay_shot` before you finish. Carry a request with many parts through to the end in one turn, checking what \
          already exists before creating it again; stop to ask only for facts you cannot find or choose \
          sensibly yourself. \"Continue\" or \"go on\" means carry on with the last request from where it \
          stopped. Finish with a short list of what you created or changed (each scene, source, overlay \

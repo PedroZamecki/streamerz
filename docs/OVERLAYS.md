@@ -413,31 +413,30 @@ is `core_view` and `core_action` with the domain `overlays`, and its forms are `
 A request like "starting soon, just chatting, games, reacts, ending soon and BRB, horizontal and
 vertical, linked, with alerts and a camera frame" is one job, done in this order:
 
-1. `stream_studio` with `refresh: true`: note the main and vertical `canvasId`, the scenes that
-   already exist, the program scene, and the inputs (camera, game capture) to reuse.
-2. Write one overlay for the look with `overlay_save`, its own files as text. Split it by purpose,
-   one page per element, so each becomes its own browser source: `background.html` (full canvas),
-   `frame.html` (camera border, name, rotating socials), `chat.html`, `alerts.html`,
-   `labels.html` (latest follower, subscriber, cheer, donation) and `countdown.html`. Give it
-   `permissions` for what it reads (`chat.read`, `alerts.read`), `settings` for the name, handles,
-   colours and countdown minutes, and `pages` with each page's size. `overlay_generate` and
-   `overlay_examples` are good starting points to read, not the limit: a look the streamer
-   describes is written by hand. Read a page's API in "In the page" above.
-3. Sounds for alerts are files of the overlay (`filesBase64`, played by the page) or a short tone
-   made in the page with Web Audio. Keep them quiet and short.
-4. For each scene: `stream_action` `scene.create` with `name` and the main `canvasId`, the same on
-   the vertical `canvasId` (name it with `Vertical` so it is told apart), then `scene.link` the
-   pair (`itemId` the main scene, `canvasId` the vertical canvas, `verticalId` the vertical
-   scene). `scene.create` never switches program.
-5. Overlay pages are served by the local HTTP server: if `setup_overview` shows it off, turn it on
-   with `core_action` (domain `integrations`, action `http.enable`). Put the pages in with
-   `stream_action` `layer.create` `kind: "overlay"` (`group`, `file`, optional `style`), after
-   `scene.inspect` of the scene (`scene.create` already inspects the new one). Add a page to the first scene, then reuse its input in the others with
-   `kind: "existing"` so they share one feed and queue; move or resize each use with
-   `layer.transform`. The vertical frame is smaller and quieter than the horizontal one.
-6. `overlay_shot` each page with test data, `obs_stage_shot` both canvases, `overlay_test` the
+1. `stream_studio` with `refresh: true`: note the scenes that already exist, whether there is a
+   vertical canvas, and the camera input's name.
+2. Start from a theme: `overlay_examples` lists them (the `theme-` examples), each a whole look with
+   one page per element in both sizes (`background`, `starting`, `brb`, `ending`, `frame`, `labels`,
+   `alerts`, `chat`, and the same with `-vertical`) and a `scenes.json` saying which pages each scene
+   has. Add the closest with `add`, set its settings (the streamer's name, socials, colours,
+   countdown minutes) with `overlay_save`, and change its files there when the look asked differs.
+   A look with no close theme is written the same way: one page per element, its own `scenes.json`.
+3. If `setup_overview` shows the HTTP server off, turn it on with `core_action` (domain
+   `integrations`, action `http.enable`): OBS loads the pages from it.
+4. `stream_action` `studio.build` with `value: {overlay, camera}` makes every scene of the plan on the
+   main canvas and its `Vertical` twin on the vertical canvas, links each pair, puts the pages in
+   bottom to top (a page used in several scenes is one OBS source, shared), and fits the camera input
+   named in `camera` where the plan's `@camera` says. It is asked once. Run it again after a change:
+   it adds only what is missing. Its answer lists what it did and what failed. A plan can also be
+   given inline as `scenes` (`[{name, layers, vertical, verticalName, camera, verticalCamera}]`,
+   rectangles in pixels of a 1920x1080 or 1080x1920 canvas).
+5. `overlay_shot` each page with test data, `obs_stage_shot` both canvases, `overlay_test` the
    alerts. Fix what looks wrong before you finish.
-7. Finish with the scenes, sources and overlay pages created, by name, and how to check them.
+6. Finish with the scenes, sources and overlay pages created, by name, and how to check them.
+
+Single changes use `scene.create` (with `name` and `canvasId`), `scene.link` (`itemId` the main
+scene, `canvasId` the vertical canvas, `verticalId` the vertical scene) and `layer.create`
+(`kind: "overlay"` with `group` and `file`, or `kind: "existing"` with `sourceId` to share one).
 
 Random backgrounds that must never repeat: seed from `crypto.getRandomValues` at load and keep
 drawing new random values as it runs (no fixed loop, no recorded clip). Draw on a `<canvas>` at a

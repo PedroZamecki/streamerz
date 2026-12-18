@@ -12,6 +12,7 @@
 //! The Plugin Doctor checks OBS plugins and the WebSocket connection read-only (request and kind lists, vendor requests that
 //! only read) and says what each one enables here, with the publisher's page.
 
+mod build;
 mod create;
 mod links;
 mod profiler;
@@ -3201,6 +3202,7 @@ async fn run_inner(
         }
         "studio.profile" => return profiler::sample(engine, &conn).await,
         "scene.link" => return links::set(engine, &conn, item_id, value),
+        "studio.build" => return Box::pin(build::build(engine, &conn, value, origin)).await,
         "scene.inspect" => {
             let canvas = value["canvasId"].as_str().unwrap_or("main");
             let name = SNAP
