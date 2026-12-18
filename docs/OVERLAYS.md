@@ -111,6 +111,7 @@ page. Each one is short and commented, made to be read:
 | Countdown to | Counts down to a day and time, then says so with a sound; Try the end shows it now | `datetime`, `textStyle`, `position`, `animation`, `gradient`, `percent`, `sound` and `button` settings, `streamerz.css`, `streamerz.place`, `streamerz.animate` |
 | Matrix | Green code rain, a terminal countdown and a camera with rotating socials | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Afterglow | Shooting stars over a neon sunset, a striped sun and electric blue frames | Six scenes in both orientations, chat, sound alerts and saved supporter names |
+| Meadow | A hillside cottage, drifting petals and cream paper name plates | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 
 Their source is in `assets/examples/<name>`: a `template.json` and a `files` folder, exactly what a
 `.streamerz` file holds when unpacked. `dev/test-examples.mjs` opens each one in a browser.

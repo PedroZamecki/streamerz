@@ -103,6 +103,7 @@ pub const ALL: &[Example] = &[
     ),
     theme!("theme-matrix"),
     theme!("theme-afterglow"),
+    theme!("theme-meadow"),
 ];
 
 /// The last bundled Chat pages shipped before package imports recorded file digests.

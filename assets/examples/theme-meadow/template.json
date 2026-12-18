@@ -1,0 +1,75 @@
+{
+  "format": 1,
+  "name": "Meadow",
+  "meta": {
+    "description": "A hillside cottage, wildflowers and drifting petals. Six scenes for horizontal and vertical streams with a countdown, chat, camera frames, latest supporters and sound alerts.",
+    "variables": [
+      {"name": "channel", "label": "Streamer name", "kind": "text", "default": "Your name"},
+      {
+        "name": "socials", "label": "Socials", "kind": "list",
+        "columns": [
+          {"name": "platform", "label": "Platform", "kind": "choice", "options": ["Twitch", "Kick", "YouTube", "TikTok", "Instagram", "X"], "default": "Twitch"},
+          {"name": "handle", "label": "Handle", "kind": "text", "default": ""}
+        ],
+        "default": [{"platform": "Twitch", "handle": "@yourname"}]
+      },
+      {"name": "minutes", "label": "Countdown minutes", "kind": "slider", "min": 0, "max": 90, "step": 1, "default": 5},
+      {"name": "volume", "label": "Alert volume", "kind": "slider", "min": 0, "max": 100, "step": 1, "default": 35},
+      {"name": "accent", "label": "Accent color", "kind": "color", "default": "#a74629"},
+      {"name": "allPlatforms", "label": "Include other platforms in latest supporters", "kind": "boolean", "default": false,
+       "description": "By default only Twitch and Kick count. Turn this on for YouTube Super Chats and other donation services."}
+    ],
+    "files": [
+        {"name": "background.html"},
+        {"name": "starting.html"},
+        {"name": "brb.html"},
+        {"name": "ending.html"},
+        {"name": "frame.html"},
+        {"name": "corner.html"},
+        {"name": "labels.html"},
+        {"name": "alerts.html"},
+        {"name": "chat.html"},
+        {"name": "background-vertical.html"},
+        {"name": "starting-vertical.html"},
+        {"name": "brb-vertical.html"},
+        {"name": "ending-vertical.html"},
+        {"name": "frame-vertical.html"},
+        {"name": "corner-vertical.html"},
+        {"name": "labels-vertical.html"},
+        {"name": "alerts-vertical.html"},
+        {"name": "chat-vertical.html"},
+        {"name": "scenes.json"},
+        {"name": "theme.js"},
+        {"name": "theme.css"},
+        {"name": "sky.js"},
+        {"name": "instagram.svg"},
+        {"name": "x.svg"}
+    ],
+    "permissions": ["chat.read", "alerts.read", "values.write"],
+    "template": {
+      "id": "streamerz.example.theme-meadow",
+      "version": "1.0.0",
+      "author": "Streamerz",
+      "pages": [
+        {"file": "background.html", "title": "Background", "width": 1920, "height": 1080},
+        {"file": "starting.html", "title": "Starting soon", "width": 1920, "height": 1080},
+        {"file": "brb.html", "title": "Be right back", "width": 1920, "height": 1080},
+        {"file": "ending.html", "title": "Ending soon", "width": 1920, "height": 1080},
+        {"file": "frame.html", "title": "Camera frame", "width": 1920, "height": 1080},
+        {"file": "corner.html", "title": "Corner camera frame", "width": 1920, "height": 1080},
+        {"file": "labels.html", "title": "Latest supporters", "width": 1920, "height": 1080},
+        {"file": "alerts.html", "title": "Alerts", "width": 1920, "height": 1080},
+        {"file": "chat.html", "title": "Chat", "width": 1920, "height": 1080},
+        {"file": "background-vertical.html", "title": "Background (vertical)", "width": 1080, "height": 1920},
+        {"file": "starting-vertical.html", "title": "Starting soon (vertical)", "width": 1080, "height": 1920},
+        {"file": "brb-vertical.html", "title": "Be right back (vertical)", "width": 1080, "height": 1920},
+        {"file": "ending-vertical.html", "title": "Ending soon (vertical)", "width": 1080, "height": 1920},
+        {"file": "frame-vertical.html", "title": "Camera frame (vertical)", "width": 1080, "height": 1920},
+        {"file": "corner-vertical.html", "title": "Corner camera frame (vertical)", "width": 1080, "height": 1920},
+        {"file": "labels-vertical.html", "title": "Latest supporters (vertical)", "width": 1080, "height": 1920},
+        {"file": "alerts-vertical.html", "title": "Alerts (vertical)", "width": 1080, "height": 1920},
+        {"file": "chat-vertical.html", "title": "Chat (vertical)", "width": 1080, "height": 1920}
+      ]
+    }
+  }
+}
