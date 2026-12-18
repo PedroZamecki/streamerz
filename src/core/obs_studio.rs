@@ -2900,6 +2900,13 @@ pub async fn run(
     value: &Value,
     origin: &str,
 ) -> Result<Value, String> {
+    let filled;
+    let value = if origin == "window" {
+        value
+    } else {
+        filled = filled_in(engine, value);
+        &filled
+    };
     let request_id = value["requestId"].as_str().unwrap_or_default().to_owned();
     let is_write = side_effect(action);
     if is_write && (request_id.is_empty() || request_id.len() > 128) {
@@ -2946,6 +2953,31 @@ pub async fn run(
         }
     }
     result
+}
+
+/// An assistant's request with the window's bookkeeping it left out filled in from the studio as
+/// it is now: the connection, its generation and revision, and a request id of its own. What it
+/// did give is kept, so an old reading is still refused (and says the new numbers).
+fn filled_in(engine: &Engine, value: &Value) -> Value {
+    let mut value = if value.is_object() { value.clone() } else { json!({}) };
+    if value["connectionId"].as_str().is_none_or(str::is_empty) {
+        if let Some(conn) = chosen(engine) {
+            value["connectionId"] = conn.id.into();
+        }
+    }
+    let conn = value["connectionId"].as_str().unwrap_or_default().to_owned();
+    if !value["generation"].is_u64() && !conn.is_empty() {
+        value["generation"] = generation(&conn).into();
+    }
+    if !value["revision"].is_u64() {
+        if let Some(revision) = SNAP.with_borrow(|all| all.get(&conn).map(|snap| snap.revision)) {
+            value["revision"] = revision.into();
+        }
+    }
+    if value["requestId"].as_str().is_none_or(str::is_empty) {
+        value["requestId"] = format!("auto-{:016x}", crate::math::secure_u64()).into();
+    }
+    value
 }
 
 fn scope(engine: &Engine, value: &Value) -> Result<String, String> {
@@ -5162,6 +5194,12 @@ mod tests {
                 json!({"revision":3,"connectionId":"default","generation":generation,"canvasId":"main","name":"BRB"});
             let _ = run_inner(&engine, "scene.create", "", &old, "mcp").await;
             assert_eq!(obs.requests("CreateScene").len(), 1);
+            // Only what matters said: the rest comes from the studio as it is now.
+            let bare = super::filled_in(&engine, &json!({"canvasId":"main","name":"Ending"}));
+            assert_eq!(bare["generation"], generation);
+            assert!(bare["revision"].is_u64());
+            assert!(bare["requestId"].as_str().is_some_and(|id| id.starts_with("auto-")));
+            assert_eq!(super::filled_in(&engine, &old)["revision"], 3);
             visible(false);
         });
     }
