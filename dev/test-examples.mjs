@@ -92,7 +92,7 @@ try {
   // A dev instance starts with the HTTP server off: the pages are served by it.
   await ask({ request: "StreamerzSave", what: "server_http", item: { autoStart: true, address: "127.0.0.1", port: 7495 } });
   const examples = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
-  check(examples.length === 24, "examples listed: " + examples.map(r => r.id).join(", "));
+  check(examples.length === 25, "examples listed: " + examples.map(r => r.id).join(", "));
   for (const e of examples) check((await act("add_example", e.id, "overlay_examples")).status === "ok", `example ${e.id} added`);
   const again = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
   check(again.every(r => r.cells[2] === "Added" && r.can.add_example === false), "every example says it is here");
@@ -116,6 +116,24 @@ try {
   check(await t.until("/^\\d\\d:\\d\\d:\\d\\d$/.test(time.textContent) && label.textContent === 'Local time'"), "clock follows its settings without a reload");
   await test(t);
   await done(t, "clock");
+
+  // Each Studio page gets only the parts of a sample that it draws.
+  for (const [file, w, h] of [["chat", 520, 352], ["alerts", 720, 160], ["frame", 480, 336], ["index", 1080, 1920]]) {
+    t = await open("Studio layers", w, h, file + ".html");
+    check(t.used, file + " is listening");
+    await values("Studio layers", { style: "Minecraft", channel: "PedroZamecki" });
+    check(await t.until("document.querySelector('main.world') !== null"), file + " follows the style");
+    await ask({ request: "StreamerzOverlay", op: "test", overlay: "Studio layers", topics: { "studio.sample": "raid" } });
+    if (file === "chat" || file === "index")
+      check(await t.until("document.querySelectorAll('aside p').length === 3"), file + " draws three messages");
+    if (file === "alerts" || file === "index")
+      check(await t.until("document.querySelector('section:not([hidden]) b')?.textContent === 'UmaNanaAi'"), file + " draws an alert");
+    if (file === "frame" || file === "index")
+      check(await t.until("document.querySelector('strong')?.textContent === 'PedroZamecki'"), file + " follows the camera name");
+    if (file === "index")
+      check(await t.js("document.querySelector('section').getBoundingClientRect().top > document.querySelector('header').getBoundingClientRect().bottom"), "the portrait alert clears the camera and nameplate");
+    await done(t, "studio-" + file);
+  }
 
   // Now playing: the song of the Spotify app on this computer when it runs (cover, length, place),
   // then the made-up one, then the other layouts.

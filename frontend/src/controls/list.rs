@@ -1453,6 +1453,12 @@ impl List {
     }
 }
 impl List {
+    fn delete_action(shown: &Value, row: usize) -> Option<Action> {
+        Action::base_actions(shown)
+            .into_iter()
+            .find(|a| matches!(a, Action::Delete) && a.enabled(shown, Some(row)))
+    }
+
     /// What pressing `F2` triggers on the selected row: an explicit `rename` action first, or `Edit`.
     fn f2_action(shown: &Value, row: usize) -> Option<Action> {
         let actions = Action::base_actions(shown);
@@ -1492,7 +1498,8 @@ impl Render for List {
                     }
                     return;
                 }
-                if event.keystroke.key != "f2"
+                if !matches!(event.keystroke.key.as_str(), "f2" | "delete")
+                    || event.is_held
                     || event.keystroke.modifiers.control
                     || event.keystroke.modifiers.alt
                     || event.keystroke.modifiers.platform
@@ -1517,7 +1524,12 @@ impl Render for List {
                 else {
                     return;
                 };
-                if let Some(action) = Self::f2_action(&shown, row) {
+                let action = if event.keystroke.key == "delete" {
+                    Self::delete_action(&shown, row)
+                } else {
+                    Self::f2_action(&shown, row)
+                };
+                if let Some(action) = action {
                     list.action(action, Some(row), window, cx);
                     cx.stop_propagation();
                 }
@@ -3057,6 +3069,16 @@ mod tests {
         let prompt = List::confirm_prompt(&model["actions"][0], Some(&model["rows"][0]));
         assert_eq!(prompt, Some(("Remove item A?".to_owned(), "Remove".to_owned())));
         assert_eq!(List::confirm_prompt(&model["actions"][0], None), None);
+    }
+
+    #[test]
+    fn delete_only_runs_the_enabled_row_action() {
+        let mut model = json!({"actions":["delete"],"rows":[{"can":{"delete":false}},{"id":"free"}]});
+        assert!(List::delete_action(&model, 0).is_none());
+        assert!(matches!(List::delete_action(&model, 1), Some(Action::Delete)));
+        assert!(List::delete_action(&model, 2).is_none());
+        model["actions"] = json!(["clear"]);
+        assert!(List::delete_action(&model, 1).is_none());
     }
 
     #[test]

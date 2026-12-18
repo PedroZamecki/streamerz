@@ -1458,6 +1458,9 @@ pub(super) async fn refresh_inventory(engine: &Rc<Engine>) {
 
 pub(crate) async fn refresh_obs(engine: &Rc<Engine>) {
     tokio::join!(refresh_inventory(engine), super::obs_studio::refresh(engine));
+    if super::obs_studio::active() {
+        crate::host::changed();
+    }
 }
 
 /// Reads already-connected OBS Studio instances without opening new connections or background timers.

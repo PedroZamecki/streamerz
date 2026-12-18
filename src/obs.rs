@@ -871,8 +871,41 @@ async fn run_conn_loop(
 /// A connection's (OBS Studio version, obs-websocket version), and its program scene.
 type Seen = ((String, String), String);
 
+#[derive(Clone, Default)]
+pub struct SceneDestination {
+    pub name: String,
+    pub uuid: String,
+    pub canvas: String,
+    pub canvas_name: String,
+}
+impl From<&str> for SceneDestination {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+}
+
+fn destinations(list: &Value, canvas: &Value) -> Vec<SceneDestination> {
+    list["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            Some(SceneDestination {
+                name: s["sceneName"].as_str()?.to_owned(),
+                uuid: s["sceneUuid"].as_str().unwrap_or_default().into(),
+                canvas: canvas["canvasUuid"].as_str().unwrap_or_default().into(),
+                canvas_name: canvas["canvasName"].as_str().unwrap_or_default().into(),
+            })
+        })
+        .collect()
+}
+
 thread_local! {
     static SEEN: std::cell::RefCell<HashMap<String, Seen>> = Default::default();
+    static SCENE_LISTS: std::cell::RefCell<HashMap<String, Vec<SceneDestination>>> = Default::default();
 }
 
 /// Last program scene received from this explicit connection, without a request or a poll.
@@ -882,6 +915,21 @@ pub fn current_scene(connection: &str) -> Option<String> {
             .map(|(_, scene)| scene.clone())
             .filter(|scene| !scene.is_empty())
     })
+}
+
+/// All scenes known for a connection (populated on connect; empty until the catalog arrives).
+pub fn scenes_for(connection: &str) -> Vec<SceneDestination> {
+    SCENE_LISTS.with_borrow(|m| m.get(connection).cloned().unwrap_or_default())
+}
+
+#[cfg(test)]
+pub fn seed_scenes_for_test(connection: &str, scenes: Vec<SceneDestination>) {
+    SCENE_LISTS.with_borrow_mut(|m| m.insert(connection.to_owned(), scenes));
+}
+
+#[cfg(test)]
+pub fn seed_current_scene_for_test(connection: &str, scene: &str) {
+    SEEN.with_borrow_mut(|m| m.entry(connection.to_owned()).or_default().1 = scene.to_owned());
 }
 
 /// Streamer.bot's obs.* variables for a connection (and the old names Streamerz used).
@@ -918,7 +966,31 @@ async fn publish_catalog(engine: Rc<Engine>, connection: String) {
         if let Some(scene) = v["currentProgramSceneName"].as_str() {
             SEEN.with_borrow_mut(|seen| seen.entry(connection.clone()).or_default().1 = scene.to_owned());
         }
+        let mut scenes = destinations(&v, &Value::Null);
         crate::catalog::set("obs.scenes", names(&v, "scenes", "sceneName"));
+        // The main catalog remains compatible with action pickers. Browser
+        // sources can also be placed on an OBS 33 auxiliary canvas.
+        let version = crate::core::obs_studio::generation(&connection);
+        if let Ok(all) = obs.send_request(Some(&connection), "GetCanvasList", json!({})).await {
+            for canvas in all["canvases"].as_array().into_iter().flatten() {
+                if crate::core::obs_studio::is_main_canvas(canvas) || !canvas["canvasUuid"].is_string() {
+                    continue;
+                }
+                if let Ok(other) = obs
+                    .send_request(
+                        Some(&connection),
+                        "GetSceneList",
+                        json!({"canvasUuid":canvas["canvasUuid"]}),
+                    )
+                    .await
+                {
+                    scenes.extend(destinations(&other, canvas));
+                }
+            }
+        }
+        if crate::core::obs_studio::generation(&connection) == version && obs.is_connected(Some(&connection)) {
+            SCENE_LISTS.with_borrow_mut(|m| m.insert(connection.clone(), scenes));
+        }
     }
     if let Ok(v) = obs.send_request(Some(&connection), "GetInputList", json!({})).await {
         crate::catalog::set("obs.sources", names(&v, "inputs", "inputName"));
@@ -939,6 +1011,9 @@ fn fire_disconnected(engine: &Rc<Engine>, info: &ObsConnInfo) {
         if let Some(entry) = m.get_mut(&info.id) {
             entry.1.clear();
         }
+    });
+    SCENE_LISTS.with_borrow_mut(|m| {
+        m.remove(&info.id);
     });
     engine.fire(T_OBS_DISCONNECTED, "ObsDisconnected", "OBS Studio", "obs", &args, |t| {
         field_matches(t, "connectionId", &info.id)
@@ -1026,6 +1101,7 @@ pub(crate) fn handle_obs_message(
             // Specific triggers
             match event_type {
                 "CurrentProgramSceneChanged" => {
+                    crate::core::obs_studio::program_changed(engine, &info.id, &d["eventData"]);
                     let scene_name = d
                         .pointer("/eventData/sceneName")
                         .and_then(Value::as_str)
@@ -1053,8 +1129,14 @@ pub(crate) fn handle_obs_message(
                     engine.emit("Obs", "SceneChanged", || json!(scene_args));
                 }
                 // The scenes and sources the editors offer follow what OBS has.
-                "SceneListChanged" | "SceneCreated" | "SceneRemoved" | "SceneNameChanged" | "InputCreated"
-                | "InputRemoved" | "InputNameChanged" => {
+                "CurrentSceneCollectionChanged"
+                | "SceneListChanged"
+                | "SceneCreated"
+                | "SceneRemoved"
+                | "SceneNameChanged"
+                | "InputCreated"
+                | "InputRemoved"
+                | "InputNameChanged" => {
                     tokio::task::spawn_local(publish_catalog(engine.clone(), info.id.clone()));
                 }
                 "StreamStateChanged" => {

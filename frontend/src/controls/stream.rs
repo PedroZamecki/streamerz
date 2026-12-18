@@ -1,4 +1,8 @@
 //! The Stream page shares its forms, cards, replies and navigation with Sections.
+#[path = "stream/dock.rs"]
+mod dock;
+#[path = "stream/performance.rs"]
+mod performance;
 use super::*;
 use crate::controls::{body, dialog, health, notice, rows::Action, tabs};
 use crate::i18n::{tr, trf};
@@ -458,7 +462,9 @@ fn bind(a: &Value, item: &str, mut value: Value) -> Value {
 
 fn button_id(b: &Value, label: &str, short: bool) -> SharedString {
     SharedString::from(format!(
-        "studio-{}-{}-{}-{}",
+        "studio-{}-{}-{}-{}-{}-{}",
+        text(&b["location"]),
+        text(&b["value"]["canvasId"]),
         text(&b["id"]),
         text(&b["itemId"]),
         label,
@@ -659,6 +665,42 @@ impl Sections {
         let item = text(&b["itemId"]);
         let mut v = b["value"].clone();
         match id {
+            "local.performance" => self.performance_dialog(window, cx),
+            "local.links" => self.links_dialog(&b, window, cx),
+            "scene.remove" | "layer.remove" | "filter.remove" => {
+                let key = match id {
+                    "scene.remove" => "studio.remove_scene_confirm",
+                    "filter.remove" => "studio.remove_filter_confirm",
+                    _ => "studio.remove_confirm",
+                };
+                let question = trf(key, &[("name", text(&v["name"]))]);
+                let (id, item) = (id.to_owned(), item.to_owned());
+                v["confirm"] = true.into();
+                let owner = cx.entity().downgrade();
+                dialog::confirm(window, cx, tr("btn.delete").into(), question, true, move |_, cx| {
+                    let _ = owner.update(cx, |p, _| p.studio_send(&id, &item, v.clone()));
+                });
+            }
+            "scene.rename" | "layer.rename" => {
+                v["fields"] =
+                    json!([{"key":"name","label":tr("studio.new_name"),"value":v["name"],"widget":{"kind":"text"}}]);
+                v["operation"] = id.into();
+                self.studio_press(
+                    command("local.create", tr("studio.rename"), "pencil", item, v),
+                    window,
+                    cx,
+                );
+            }
+            "layer.edit" => {
+                self.studio.serial += 1;
+                v["request"] = "StreamerzStudioFrame".into();
+                v["properties"] = true.into();
+                v["itemId"] = item.into();
+                v["connectionId"] = self.model["studio"]["connectionId"].clone();
+                v["generation"] = self.model["studio"]["generation"].clone();
+                v["id"] = format!("{}:studio-frame:properties", self.route).into();
+                send(v);
+            }
             "local.doctor" => {
                 self.studio.doctor = item.into();
 
@@ -708,6 +750,9 @@ impl Sections {
                 self.studio.single_canvas = true;
             }
             "local.select" => {
+                if let Some(canvas) = v["canvasId"].as_str() {
+                    self.studio.canvas = canvas.to_owned();
+                }
                 self.studio.selected = item.into();
                 if let Some(focus) = &self.studio.focus {
                     focus.focus(window, cx);
@@ -744,74 +789,86 @@ impl Sections {
                     ]);
                 }
                 let label = text(&b["label"]).to_owned();
+                if let Some(fields) = v["fields"].as_array_mut() {
+                    for (i, f) in fields.iter_mut().enumerate() {
+                        f["line"] = i.into();
+                    }
+                }
                 self.studio.forms.remove("create");
                 let form = self.fields("create", list(&v["fields"]).to_vec(), window, cx);
                 let owner = cx.entity().downgrade();
+                let apply = v["kind"] == "fps" || v["operation"].is_string();
+                let shared = matches!(v["operation"].as_str(), Some("layer.rename" | "layer.edit"));
+                let submit = move |window: &mut Window, cx: &mut App| {
+                    let _ = owner.update(cx, |p, cx| {
+                        let mut data = v.clone();
+                        let Some(form) = p.studio.forms.get("create") else {
+                            window.push_notification(Notification::error(tr("studio.changed")), cx);
+                            dialog::dismiss(window, cx);
+                            return;
+                        };
+                        for (k, val) in form.read(cx).by_key(cx) {
+                            data[k] = val;
+                        }
+                        if filter {
+                            let index = data["effect"].as_u64().unwrap_or(0) as usize;
+                            let preset = &p.model["studio"]["filterPresets"][index];
+                            data["preset"] = preset["id"].clone();
+                            if text(&data["name"]).trim().is_empty() {
+                                data["name"] = preset["label"].clone();
+                            }
+                            if let Some(map) = data.as_object_mut() {
+                                map.remove("fields");
+                                map.remove("effect");
+                            }
+                            p.studio_send("filter.create", &target, data);
+                        } else if data["kind"] == "fps" {
+                            p.studio_send("studio.preview", "", json!({"fps":num(&data["fps"]).round() as u64}));
+                        } else {
+                            if data["operation"] != "layer.edit" && text(&data["name"]).trim().is_empty() {
+                                window.push_notification(Notification::error(tr("studio.name_required")), cx);
+                                return;
+                            }
+                            if let Some(idx) = data["page"].as_u64() {
+                                data["group"] = data["pages"][idx as usize]["group"].clone();
+                                data["file"] = data["pages"][idx as usize]["file"].clone();
+                                data["style"] = data["pages"][idx as usize]["style"].clone();
+                            }
+                            if let Some(map) = data.as_object_mut() {
+                                map.remove("pages");
+                                map.remove("fields");
+                            }
+                            let operation = match data["operation"].as_str() {
+                                Some("layer.edit") => "layer.edit",
+                                Some("scene.rename") => "scene.rename",
+                                Some("layer.rename") => "layer.rename",
+                                _ if data["kind"] == "scene" => "scene.create",
+                                _ => "layer.create",
+                            };
+                            p.studio_send(operation, &target, data);
+                        }
+                        dialog::dismiss(window, cx);
+                    });
+                };
+                let enter = submit.clone();
+                window
+                    .subscribe(
+                        &form,
+                        cx,
+                        move |_, _: &crate::controls::form::InlineConfirm, window, cx| enter(window, cx),
+                    )
+                    .detach();
                 window.open_dialog(cx, move |shell, window, cx| {
-                    let owner = owner.clone();
-                    let v = v.clone();
-                    let target = target.clone();
-                    let ok = Button::new("studio-add")
+                    let submit = submit.clone();
+                    let ok = Button::new("studio-commit")
                         .small()
                         .primary()
-                        .label(if v["kind"] == "fps" {
-                            tr("studio.apply")
-                        } else {
-                            tr("studio.add")
-                        })
-                        .on_click(move |_, window, cx| {
-                            let _ = owner.update(cx, |p, cx| {
-                                let mut data = v.clone();
-                                for (k, val) in p.studio.forms["create"].read(cx).by_key(cx) {
-                                    data[k] = val;
-                                }
-                                if filter {
-                                    let index = data["effect"].as_u64().unwrap_or(0) as usize;
-                                    let preset = &p.model["studio"]["filterPresets"][index];
-                                    data["preset"] = preset["id"].clone();
-                                    if text(&data["name"]).trim().is_empty() {
-                                        data["name"] = preset["label"].clone();
-                                    }
-                                    if let Some(map) = data.as_object_mut() {
-                                        map.remove("fields");
-                                        map.remove("effect");
-                                    }
-                                    p.studio_send("filter.create", &target, data);
-                                } else if data["kind"] == "fps" {
-                                    p.studio_send(
-                                        "studio.preview",
-                                        "",
-                                        json!({"fps":num(&data["fps"]).round() as u64}),
-                                    );
-                                } else {
-                                    if text(&data["name"]).trim().is_empty() {
-                                        window.push_notification(Notification::error(tr("studio.name_required")), cx);
-                                        return;
-                                    }
-                                    if let Some(idx) = data["page"].as_u64() {
-                                        data["group"] = data["pages"][idx as usize]["group"].clone();
-                                        data["file"] = data["pages"][idx as usize]["file"].clone();
-                                    }
-                                    if let Some(map) = data.as_object_mut() {
-                                        map.remove("pages");
-                                        map.remove("fields");
-                                    }
-                                    p.studio_send(
-                                        if data["kind"] == "scene" {
-                                            "scene.create"
-                                        } else {
-                                            "layer.create"
-                                        },
-                                        "",
-                                        data,
-                                    );
-                                }
-                                dialog::dismiss(window, cx);
-                            });
-                        });
+                        .label(tr(if apply { "studio.apply" } else { "studio.add" }))
+                        .on_click(move |_, window, cx| submit(window, cx));
                     dialog::shell(shell, label.clone(), 480., window, cx)
                         .child(dialog::body(
                             stack_col()
+                                .when(shared, |d| d.child(notice::note(tr("studio.shared"), cx)))
                                 .when(filter, |d| d.child(notice::note(tr("studio.filter_scope"), cx)))
                                 .child(form.clone()),
                         ))
@@ -880,6 +937,10 @@ impl Sections {
                 }
             }
             _ => {
+                if id == "scene.inspect" && v["canvasId"].is_string() {
+                    self.studio.canvas = text(&v["canvasId"]).into();
+                    self.studio.selected.clear();
+                }
                 if id == "studio.refresh" {
                     self.reset_layers();
                     self.studio.layer_failed.clear();
@@ -907,7 +968,11 @@ impl Sections {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let count = items.len().clamp(1, limit);
+        let count = if matches!(key, "scenes" | "layers" | "vertical-scenes" | "vertical-layers") {
+            limit
+        } else {
+            items.len().clamp(1, limit)
+        };
         let model = json!({"columns":columns,"rows":items,"actions":[]});
         let table = self
             .studio
@@ -934,13 +999,18 @@ impl Sections {
                 })
             })
             .clone();
-        if table.read(cx).delegate().model != model {
+        if table.read(cx).delegate().model != model || table.read(cx).delegate().fit != width {
             table.update(cx, |table, cx| {
                 let rows = table.delegate_mut();
                 rows.model = model;
                 rows.fit = width;
                 rows.layout();
+                let selected = list(&rows.model["rows"]).iter().position(|r| r["selected"] == true);
                 table.refresh(cx);
+                if let Some(row) = selected.filter(|row| table.selected_row() != Some(*row)) {
+                    table.set_selected_row(row, cx);
+                    table.scroll_to_row(row, cx);
+                }
             });
         }
         Self::table_view(key, table, count)
@@ -954,8 +1024,23 @@ impl Sections {
             .w_full()
             .h(px(theme::HEADER_ROW_HEIGHT + CONTROL_HEIGHT * count as f32 + SPACE_XS))
             .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                if window.has_active_dialog(cx)
+                    || ev.keystroke.modifiers.control
+                    || ev.keystroke.modifiers.alt
+                    || ev.keystroke.modifiers.platform
+                    || ev.is_held
+                {
+                    return;
+                }
                 if KeyMenu::wanted(&ev.keystroke) && Rows::open_key_menu(&keys, window, cx) {
                     cx.stop_propagation();
+                } else if let Some(row) = keys.read(cx).selected_row() {
+                    let rows = keys.read(cx).delegate();
+                    if let Some(i) = dock::shortcut(&rows.model["rows"][row], &ev.keystroke.key) {
+                        let action = rows.action.clone();
+                        action(Action::Custom(i), row, window, cx);
+                        cx.stop_propagation();
+                    }
                 }
             })
             .child(
@@ -1046,7 +1131,9 @@ impl Sections {
         if doctor["checked"].is_object() {
             meta = meta.child(notice::note(text(&doctor["checked"]), cx));
         }
-        let mut view = stack_col().child(meta);
+        let mut view = stack_col()
+            .child(meta)
+            .child(notice::note(tr("doctor.recommended"), cx));
         if self.model["studio"]["connectionId"].is_null() {
             view = view.child(notice::info(tr("doctor.offline"), cx));
         }
@@ -1090,7 +1177,7 @@ impl Sections {
             .or_insert_with(|| {
                 cx.new(|cx| {
                     Form::new(
-                        json!({"inline":true,"json":false,"fields":fields}),
+                        json!({"inline":true,"autofocus":key=="create","json":false,"fields":fields}),
                         String::new(),
                         window,
                         cx,
@@ -1145,6 +1232,9 @@ fn layer_commands(item: &Value, scope: &Value) -> Vec<Value> {
             "cutout.begin" => v["sourceId"] = item["sourceId"].clone(),
             _ => {}
         }
+        if matches!(key, "layer.rename" | "layer.remove") {
+            v["name"] = item["name"].clone();
+        }
         let mut b = bind(a, id, v);
         b["inline"] = matches!(key, "layer.visible" | "layer.lock").into();
         commands.push(b);
@@ -1181,6 +1271,16 @@ fn layer_commands(item: &Value, scope: &Value) -> Vec<Value> {
         }
     }
     for f in list(&item["filters"]) {
+        let mut remove = scope.clone();
+        remove["name"] = f["name"].clone();
+        remove["sourceId"] = item["sourceId"].clone();
+        commands.push(command(
+            "filter.remove",
+            &trf("studio.remove_filter", &[("name", text(&f["name"]))]),
+            "trash-2",
+            text(&f["id"]),
+            remove,
+        ));
         commands.push(bind(&f["actions"][0], text(&f["id"]), {
             let mut v = scope.clone();
             v["enabled"] = (f["enabled"] != true).into();
@@ -1194,7 +1294,13 @@ fn layer_commands(item: &Value, scope: &Value) -> Vec<Value> {
 fn add_layers(items: &[Value], scope: &Value, rows: &mut Vec<Value>) {
     for item in items {
         let id = text(&item["id"]);
-        let mut commands = vec![command("local.select", text(&item["name"]), "layers", id, json!({}))];
+        let mut commands = vec![command(
+            "local.select",
+            text(&item["name"]),
+            "layers",
+            id,
+            scope.clone(),
+        )];
         commands.extend(layer_commands(item, scope));
         let mut title = text(&item["name"]).to_owned();
         for badge in list(&item["badges"]) {
@@ -1284,93 +1390,6 @@ impl Sections {
                 ))
                 .footer(dialog::footer(None, ok, cx))
         });
-    }
-
-    fn dock(&mut self, st: &Value, canvas: &Value, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let narrow = width < 720.;
-        let limit = if narrow { 4 } else { 5 };
-        let scene_w = if narrow {
-            (width * 0.39).floor()
-        } else {
-            (width * 0.21).floor()
-        };
-        let layer_w = if narrow {
-            width - scene_w - SPACE_SM
-        } else {
-            (width * 0.31).floor()
-        };
-        // Pointer motion changes only the stage. Reuse both row models until
-        // the next snapshot, canvas switch or resize.
-        let id = text(&canvas["id"]);
-        let (scene_table, layer_table) = if self
-            .studio
-            .dock_layout
-            .as_ref()
-            .is_some_and(|(c, w)| c == id && *w == width)
-        {
-            let cached = |key: &'static str| {
-                let table = self.studio.tables[key].clone();
-                let count = list(&table.read(cx).delegate().model["rows"]).len().clamp(1, limit);
-                Self::table_view(key, table, count)
-            };
-            (cached("scenes"), cached("layers"))
-        } else {
-            self.studio.dock_layout = Some((id.to_owned(), width));
-            let scope = json!({"canvasId":canvas["id"],"sceneId":canvas["inspectedId"],"revision":st["revision"]});
-            let scenes = list(&canvas["scenes"])
-                .iter()
-                .map(|s| {
-                    let mut title = text(&s["name"]).to_owned();
-                    for (tag, key) in [("program", "studio.program"), ("preview", "studio.preview")] {
-                        if s[tag] == true {
-                            title.push_str(&format!(" ({})", tr(key)));
-                        }
-                    }
-                    table_row(
-                        text(&s["id"]),
-                        &title,
-                        if s["program"] == true { "radio" } else { "layers" },
-                        &s["status"],
-                        list(&s["actions"])
-                            .iter()
-                            .map(|a| {
-                                let mut cmd = bind(a, text(&s["id"]), scope.clone());
-                                cmd["inline"] = (a["id"] == "scene.activate" && a["icon"] == "play").into();
-                                cmd
-                            })
-                            .collect(),
-                    )
-                })
-                .collect();
-            let scene = find(&canvas["scenes"], text(&canvas["inspectedId"]));
-            let mut layers = vec![];
-            add_layers(list(&scene["items"]), &scope, &mut layers);
-            let scene_table = self.studio_table("scenes", tr("studio.scenes"), scenes, (scene_w, limit), window, cx);
-            let layer_table = self.studio_table("layers", tr("studio.layers"), layers, (layer_w, limit), window, cx);
-            (scene_table, layer_table)
-        };
-        let tables = div()
-            .flex()
-            .gap(px(SPACE_SM))
-            .items_start()
-            .child(div().w(px(scene_w)).child(scene_table))
-            .child(div().w(px(layer_w)).child(layer_table));
-        let mixer = self.mixer(
-            st,
-            if narrow {
-                width
-            } else {
-                width - scene_w - layer_w - 2. * SPACE_SM
-            },
-            cx,
-        );
-        div()
-            .flex()
-            .items_start()
-            .gap(px(SPACE_SM))
-            .when(narrow, |d| d.flex_col())
-            .child(tables)
-            .child(mixer)
     }
 
     /// Sends the arrow-key moves added up since the last one, unless one is still on its way: held
@@ -1687,6 +1706,12 @@ impl Sections {
     pub(super) fn studio_frame(&mut self, ticket: &str, v: Value, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cid) = ticket.strip_prefix("pic-") {
             self.take_picture(cid, v, window, cx);
+        } else if ticket == "properties" {
+            if v["properties"].is_object() && !window.has_active_dialog(cx) {
+                self.studio_press(v["properties"].clone(), window, cx);
+            } else if !v["properties"].is_object() {
+                window.push_notification(Notification::error(tr("studio.failed")), cx);
+            }
         } else if ticket == "ask" {
             if let Some(err) = crate::error::StreamerzError::from_response(&v) {
                 // Opting out of the assistant is normal. Keep the mixer visible.
@@ -2946,6 +2971,7 @@ impl Sections {
             let target = find(&st["canvases"], text(&d["canvasId"]));
             let inputs_with_size: Value = list(&st["inputs"])
                 .iter()
+                .filter(|inp| inp["canClone"] == true)
                 .map(|inp| {
                     let mut copy = inp.clone();
                     if inp["size"].is_object() {
@@ -3013,7 +3039,7 @@ impl Sections {
             let shape_kind = text(&r["shape"]["kind"]);
             let radius = match shape_kind {
                 "circle" | "ellipse" => rw.min(rh) / 2.,
-                "rounded_rect" => r["shape"]["radiusPx"].as_f64().unwrap_or_default() as f32 * k,
+                "rounded" => r["shape"]["radiusPx"].as_f64().unwrap_or_default() as f32 * k,
                 _ => 0.,
             };
             let handle = |hx: f32, hy: f32| {
@@ -3104,7 +3130,7 @@ impl Sections {
                         &r["backend"],
                         cx,
                     ));
-                if shape_kind == "rounded_rect" {
+                if shape_kind == "rounded" {
                     fields.push(field("radiusPx", "cutout.radius", &r["shape"]["radiusPx"], 2));
                 }
                 fields.push(field("featherPx", "cutout.feather", &r["shape"]["featherPx"], 2));
@@ -3385,6 +3411,9 @@ impl Sections {
             &self.studio.selected,
             json!({"canvasId":self.studio.canvas}),
         ));
+        if st["connectionId"].is_string() {
+            commands.push(local("local.performance", "studio.profile", "gauge"));
+        }
         commands.push(local("local.doctor", "doctor.title", "puzzle"));
         if width < 800. {
             bar = bar.child(menu_button("studio-tools", "studio.controls", "ellipsis", commands, cx));
@@ -3399,21 +3428,6 @@ impl Sections {
                         && text(&b["id"]) == "everywhere.review";
                 bar = bar.child(button(b, !show, cx));
             }
-        }
-        let telemetry = &st["telemetry"];
-        if width >= 910. && telemetry["fps"].is_number() {
-            bar = bar.child(chip(
-                "studio-stats".into(),
-                Some("gauge"),
-                trf(
-                    "studio.stats",
-                    &[
-                        ("fps", &format!("{:.0}", num(&telemetry["fps"]))),
-                        ("ms", &format!("{:.1}", num(&telemetry["renderMs"]))),
-                    ],
-                ),
-                cx,
-            ));
         }
         bar
     }
@@ -3483,11 +3497,11 @@ impl Sections {
             for cmd in commands {
                 match text(&cmd["id"]) {
                     "overlay_settings" | "overlay_controls" => bar = bar.child(button(cmd, short, cx)),
-                    "local.properties" | "layer.refresh" | "layer.test_overlay" => {
+                    "local.properties" | "layer.edit" | "layer.refresh" | "layer.test_overlay" => {
                         bar = bar.child(button(cmd, short, cx))
                     }
                     "layer.media" | "cutout.begin" => bar = bar.child(button(cmd, true, cx)),
-                    "local.filter" | "filter.enabled" => filters.push(cmd),
+                    "local.filter" | "filter.enabled" | "filter.remove" => filters.push(cmd),
                     _ => more.push(cmd),
                 }
             }
@@ -3550,43 +3564,9 @@ impl Sections {
         let mut snap = local("local.snap", "studio.snap", "magnet");
         snap["primary"] = (!self.studio.snap_off).into();
         let raw = st["preview"]["mode"] == "raw";
-        let mut add = Vec::new();
-        for option in list(&st["create"]) {
-            let mut value = scope.clone();
-            for key in ["kind", "fields", "pages"] {
-                value[key] = option[key].clone();
-            }
-            add.push(command(
-                "local.create",
-                text(&option["label"]),
-                text(&option["icon"]),
-                "",
-                value,
-            ));
-        }
-        let existing: Vec<_> = list(&st["inputs"])
-            .iter()
-            .map(|input| {
-                let mut value = scope.clone();
-                value["kind"] = "existing".into();
-                value["sourceId"] = input["id"].clone();
-                command("layer.create", text(&input["name"]), "layers", "", value)
-            })
-            .collect();
-        if !existing.is_empty() {
-            add.push(json!({"label":tr("studio.existing"),"icon":"layers","items":existing}));
-        }
         let view = row()
             .flex_nowrap()
             .gap(px(SPACE_XS))
-            .child(menu_with_label(
-                "studio-add",
-                "studio.add",
-                "plus",
-                add,
-                width >= 490.,
-                cx,
-            ))
             .child(menu_button(
                 "studio-preview",
                 if raw { "studio.view_raw" } else { "studio.view_drawn" },
@@ -3689,7 +3669,9 @@ impl Sections {
         let dual = !self.studio.single_canvas && vertical["inspectedId"].is_string();
         // Page chrome, the context bar under the stage and one complete mixer strip.
         // At narrow widths the lists sit above the mixer.
-        let stacked = if width < 720. {
+        let stacked = if dual && width < 824. {
+            132.
+        } else if width < 720. {
             theme::HEADER_ROW_HEIGHT + 4. * CONTROL_HEIGHT + SPACE_XS + SPACE_SM
         } else {
             0.
@@ -3699,11 +3681,14 @@ impl Sections {
         } else {
             CONTROL_HEIGHT + SPACE_SM
         };
-        let height = (f32::from(window.viewport_size().height) - 364. - stacked - footer).max(if width < 720. {
-            204.
-        } else {
-            164.
-        });
+        let height =
+            (f32::from(window.viewport_size().height) - 400. - stacked - footer).max(if dual && width < 824. {
+                140.
+            } else if width < 720. {
+                204.
+            } else {
+                164.
+            });
         let focus = self.studio.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let mut mat = div()
             .flex()
@@ -3716,7 +3701,10 @@ impl Sections {
             .bg(cx.theme().sidebar)
             .overflow_hidden()
             .track_focus(&focus)
-            .on_key_down(cx.listener(|p, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|p, ev: &KeyDownEvent, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     p.finish_drag(true, cx);
                     p.studio.selected.clear();
@@ -3725,6 +3713,25 @@ impl Sections {
                     return;
                 }
                 if p.studio.selected.is_empty() || p.studio.drag.is_some() {
+                    return;
+                }
+                if matches!(ev.keystroke.key.as_str(), "delete" | "f2" | "enter" | "space")
+                    && !ev.is_held
+                    && ev.keystroke.modifiers == Default::default()
+                {
+                    let st = &p.model["studio"];
+                    let c = find(&st["canvases"], &p.studio.canvas);
+                    if let Some(item) = layer(list(&scene_of(c)["items"]), &p.studio.selected) {
+                        let cmds = layer_commands(
+                            item,
+                            &json!({"canvasId":c["id"],"sceneId":c["inspectedId"],"revision":st["revision"]}),
+                        );
+                        let row = json!({"commands":cmds});
+                        if let Some(i) = dock::shortcut(&row, &ev.keystroke.key) {
+                            p.press(row["commands"][i].clone(), window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
                     return;
                 }
                 let n = if ev.keystroke.modifiers.shift { 10 } else { 1 };

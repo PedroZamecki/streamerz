@@ -11,7 +11,7 @@ An overlay needs no actions. When it does (a poll started by `!poll`, a wheel th
    one setting, and `streamerz.d.ts` (the types of `window.streamerz`, for an editor to offer names as
    you type). **Open folder** shows the files: edit them with any editor, and the open page loads again
    when you save.
-3. Select the page and press **Add to OBS** (it makes the browser source in the scene on air), or
+3. Select the page and press **Add to OBS** and pick the destination scene, or
    **Copy URL** and paste it in a browser source yourself:
    `http://127.0.0.1:7474/overlays/<overlay>/<file>`
 4. `http://127.0.0.1:7474/overlays` lists every overlay.
@@ -107,6 +107,7 @@ page. Each one is short and commented, made to be read:
 | Scene banner | A title for each OBS scene, shown as the scene changes | the event `Obs.SceneChanged`, a `list` of scenes, `textStyle`, `gradient`, `position` and two `animation` settings |
 | Sound board | A dock of buttons playing the overlay's sounds through a browser source, so OBS mixes them on their own | a dock page, a topic, a second page that only plays sounds |
 | Read chat aloud | The chat spoken in the browser source, one message after another, with a caption of who is read | `streamerz.chat`, `streamerz.speak` (`voice.speak`), live controls Reading and Skip |
+| Studio layers | Chat, event alerts and a camera frame as separate OBS sources, or one full layout | A shared Style setting, per-source URL options, clear chat and skip alert controls |
 | Countdown to | Counts down to a day and time, then says so with a sound; Try the end shows it now | `datetime`, `textStyle`, `position`, `animation`, `gradient`, `percent`, `sound` and `button` settings, `streamerz.css`, `streamerz.place`, `streamerz.animate` |
 
 Their source is in `assets/examples/<name>`: a `template.json` and a `files` folder, exactly what a
@@ -421,26 +422,80 @@ pages open at once all stay live. With the Spotify app running it also checks th
 
 Older event names such as `ObsStudio.SceneChanged`, `Inputs.KeyPress`, `Inputs.MouseClick`, `Twitch.FirstWords`, `StreamerbotRemote.*`, `Misc.ClipboardChanged` and `Webhook.CustomWebhook` still work, in subscriptions and in `streamerz.event`; the event arrives with its current name (`Obs.SceneChanged`).
 
-## Stream Studio scene examples
+## Reusable Studio layers
 
-The files in `assets/overlays/studio/` make two transparent overlays. Save the three
-files together with `overlay_save` as **Studio Rift** or **Studio Overworld**, with
-`chat.read` and `alerts.read` permissions. Add a text setting called `channel` for
-the camera nameplate. The browser source fills the canvas at 1920x1080 or 1080x1920.
+In **Overlays**, open **Examples**, add **Studio layers** and choose **Settings**.
+Set **Camera name** to your channel and **Style** to **League** or **Minecraft**.
+Use **Add to OBS** on the individual pages, then move and resize them independently.
+Each source listens for just the events it draws. **Clear chat overlay** removes messages
+from this overlay. **Skip alert** advances its queue. Neither control moderates a channel.
 
-The coordinates below are left, top, width and height in canvas pixels.
+| Page | Browser size | Placement |
+| --- | --- | --- |
+| `chat.html` | 520x352 | Align the bottom edge above the HUD. Three messages fit. |
+| `alerts.html` | 720x160 | Center it above the action. In portrait, put it below the camera plate. |
+| `frame.html` | 480x336 | Place it over a 480x278 camera with its name above. For portrait, set 1080x680 over a 1080x608 camera with the name below. |
+| `index.html` | 1920x1080 or 1080x1920 | Optional full layout for a single source. Leave it out when using the separate layers. |
 
-| Scene | Camera | HUD crop from 1920x1080 | HUD destination |
+Use **Existing source** in the second scene to share the same feed, queue and style.
+Each scene item has its own transform. If the same page needs two styles or different
+browser dimensions, make two browser sources and name them by purpose, such as
+`(Minecraft) Chat` and `(League) Chat`. Changing a shared URL changes every use of that input.
+
+A URL can pin one source's style while the rest follow Settings. Append
+`?style=Minecraft` or `?style=League`. If the address already includes a question mark,
+keep its mark and append `&style=Minecraft`. On the camera frame, use `plate=top`
+or `plate=bottom`. For example, use
+`http://127.0.0.1:7474/overlays/Studio%20layers/frame.html?style=League&plate=bottom`
+with the default local server. The older style names Rift and Overworld also work.
+An unrecognized style follows Settings. The example files live in `assets/examples/studio/files/`.
+
+### Checking a composition with MCP
+
+1. Read `stream_studio` and `obs_layout` first. Record the target canvas, scene, dimensions
+   and inputs already reused. Check what is on air, including linked scenes. Ask which
+   game information should stay visible, where the camera goes and whether to hide the map.
+2. Prefer one source per element that moves, changes style or hides independently.
+   Use `layer.create` with `kind: "existing"` for a shared input. Keep the camera and
+   gameplay separate. For an isolated HUD, use `cutout.begin`, review the crop, mask
+   and destination with `cutout.plan`, then apply the approved plan to a clone.
+   A clone follows the gameplay. A filter on the original changes all its uses.
+3. Start from the closest `overlay_examples` entry. Read the current settings with
+   `overlay_read` before changing them. When adding a style, extend the existing
+   `choice` options, keep the saved default and preserve unrelated settings.
+   Use `overlay_draft` for a preview. Keep a shared palette and text scale across
+   the pages, with a contrasting surface behind text. Reserve clear space around
+   the face, HUD, captions and focal action.
+4. Check `overlay_shot` with an empty state and with test data. Review the small
+   display size as well as full resolution. Try a long name, several chat lines,
+   a burst of alerts, a cleared message and a skipped alert. A clear or skip
+   affects all pages of the group, so use a separate test group for rehearsals.
+5. Compare both layouts with `obs_stage_shot` over bright, dark and busy backgrounds.
+   Check collisions and clipping with outlines on, then readability with them off.
+   The stage uses substitutes for private video. Confirm the real camera, masks and
+   filter edges in the local OBS preview before using the scene on air. Do not
+   switch program to inspect a scene.
+
+To rehearse off air, call `overlay_test` with
+`{"overlay":"Studio layers","topics":{"studio.sample":"raid"}}`.
+All open pages of this group receive the test. The chat page shows three temporary
+lines from UmaNanaAi, PedroZamecki and ZameckiCode. The alert page shows the raid.
+Try `follow`, `sub`, `gift`, `cheer` or `donation` for another alert. An ordinary
+topic publication cannot trigger the sample.
+
+### Full layout reference
+
+Coordinates are left, top, width and height in canvas pixels. HUD rectangles
+refer to a 1920x1080 gameplay input. Adjust them for the game's HUD scale.
+For example, creative mode can omit hearts and armor. Check the game before
+selecting an area. The camera covers the minimap in the landscape League layout.
+
+| Scene | Camera | HUD crop | HUD destination |
 | --- | --- | --- | --- |
-| Rift landscape | 1440, 802, 480, 278 | Camera covers the minimap | Original HUD |
-| Overworld landscape | 28, 800, 432, 248 | None | Original HUD |
-| Rift portrait | 0, 0, 1080, 540 | 531, 920, 584, 160 | 0, 1624, 1080, 296 |
-| Overworld portrait | 0, 0, 1080, 540 | 589, 874, 742, 206 | 0, 1620, 1080, 300 |
+| League landscape | 1440, 802, 480, 278 | None | Original HUD |
+| Minecraft landscape | 28, 800, 432, 248 | None | Original HUD |
+| League portrait | 0, 0, 1080, 540 | 531, 920, 584, 160 | 0, 1624, 1080, 296 |
+| Minecraft portrait | 0, 0, 1080, 540 | 589, 874, 742, 206 | 0, 1620, 1080, 300 |
 
-In portrait, start the gameplay at y=620 and fill the space down to the HUD.
-Keep the browser source above the camera, gameplay and HUD copies.
-
-Use `overlay_test` with `{"overlay":"Studio Rift","topics":{"studio.sample":"raid"}}`
-to show three temporary chat lines and one alert. Substitute `follow`, `sub`, `gift`,
-`cheer` or `donation` to try the other alerts. All open pages of that overlay see
-the test, so run it off air. Live chat and alerts come from the regular event feeds.
+In the full portrait layout, start gameplay at y=620 and fill the space down to
+the HUD. Keep the browser source above the camera, gameplay and HUD clones.

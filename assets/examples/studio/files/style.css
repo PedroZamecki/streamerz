@@ -18,11 +18,11 @@ header, section {
 }
 header { right:0; bottom:274px; width:432px; height:58px }
 .world header { left:28px; width:384px; bottom:276px; box-shadow:inset 8px 0 var(--light) }
-strong,b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+strong,b,small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 strong { font-size:26px }
 @media (orientation:landscape) { .world strong { font-size:22px } .world header { gap:12px } .world span { letter-spacing:2px; font-size:14px } }
 span,small { color:var(--edge); font:bold 15px Arial,sans-serif; letter-spacing:3px; text-transform:uppercase }
-span { margin-left:auto }
+span { margin-left:auto; white-space:nowrap }
 i {
   display:block; flex:none; width:32px; height:32px; background:linear-gradient(135deg,white,var(--light) 52%,#198b9a 53%);
   clip-path:polygon(50% 0,92% 40%,50% 100%,8% 40%,24% 40%,50% 71%,76% 40%,50% 14%,24% 40%,8% 40%);
@@ -32,28 +32,54 @@ section { left:50%; top:16px; transform:translateX(-50%); padding:18px 44px 18px
 section[hidden] { display:none }
 section i { width:64px; height:64px; animation:rise .65s both }
 section div { min-width:270px; max-width:530px }
+small { display:block }
 b { display:block; font-size:36px; margin-top:3px }
 section:after { content:""; position:absolute; bottom:0; left:0; height:4px; width:100%; background:var(--light); animation:drain 5s linear both; transform-origin:left }
 aside { left:36px; bottom:190px; width:490px }
 .world aside { bottom:364px }
-p { width:fit-content; max-width:100%; margin:8px 0; background:rgba(4,14,24,.89); border-left:4px solid var(--edge); padding:11px 18px; line-height:1.3; overflow-wrap:anywhere; animation:rise .3s both; clip-path:polygon(0 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%) }
+p { width:fit-content; max-width:100%; box-sizing:border-box; display:-webkit-box; -webkit-line-clamp:5; -webkit-box-orient:vertical; overflow:hidden; margin:8px 0; background:rgba(4,14,24,.89); border-left:4px solid var(--edge); padding:11px 18px; line-height:1.3; overflow-wrap:anywhere; animation:rise .3s both; clip-path:polygon(0 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%) }
 em { color:var(--light); font-style:normal; margin-right:12px }
 p:nth-child(even) em { color:var(--edge) }
 @keyframes rise { from { opacity:0; transform:translateY(14px) } }
 @keyframes signal { 0%,100% { opacity:0; transform:translate(-50%,-26px) } 9%,92% { opacity:1; transform:translate(-50%,0) } }
 @keyframes drain { to { transform:scaleX(0) } }
 @media (orientation:portrait) {
-  main { width:1080px; height:1920px }
-  main.world .frame, main .frame { inset:0; width:1080px; height:544px; border-width:6px }
-  main.world header, main header { inset:538px 0 auto; width:auto; height:78px; padding:0 46px; clip-path:none }
-  strong { font-size:38px }
-  small,span { font-size:20px }
-  main aside { bottom:328px; font-size:29px; width:780px }
-  .world aside { bottom:332px }
-  section { top:355px; width:max-content; max-width:900px }
-  b { font-size:44px }
+  .layout { width:1080px; height:1920px }
+  .layout .frame { inset:0; width:1080px; height:544px; border-width:6px }
+  .layout header { inset:538px 0 auto; width:auto; height:78px; padding:0 46px; clip-path:none }
+  .layout strong { font-size:38px }
+  .layout small, .layout span { font-size:20px }
+  .layout aside { bottom:328px; font-size:29px; width:780px }
+  .layout.world aside { bottom:332px }
+  .layout section { top:656px; width:max-content; max-width:900px }
+  .layout b { font-size:44px }
   footer { bottom:296px; width:100%; height:5px; background:var(--edge); box-shadow:0 -5px var(--ink) }
   .world footer { bottom:300px }
 }
 .sample { animation:rise .3s both, dismiss .4s 12s forwards }
 @keyframes dismiss { to { opacity:0 } }
+
+/* Small browser sources keep the empty parts of the canvas out of OBS's transform box. */
+.chat { width:520px; height:352px }
+.chat aside { bottom:0; left:0; width:100% }
+.alerts { width:720px; height:160px }
+.alerts section { top:22px; width:max-content }
+.world section { background:linear-gradient(110deg,#28482c,var(--ink) 44%) }
+
+/* Match the border to the actual browser source, including tall cameras. */
+.camera {
+  --plate:clamp(40px, 12vw, 72px);
+  width:100%; height:100%;
+}
+.camera .frame {
+  inset:var(--plate) 0 0; width:auto; height:auto;
+}
+.camera.bottom .frame { inset:0 0 var(--plate) }
+.camera header {
+  inset:0 0 auto; width:auto; height:var(--plate); box-sizing:border-box;
+  padding:0 4vw; gap:3vw; clip-path:none;
+}
+.camera.bottom header { inset:auto 0 0 }
+.camera strong { font-size:min(5vw,36px) }
+.camera span { font-size:min(3vw,18px); letter-spacing:min(.35vw,3px) }
+.camera i { width:min(6vw,40px); height:min(6vw,40px) }

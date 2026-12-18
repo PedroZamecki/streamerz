@@ -353,7 +353,7 @@ impl Form {
                     let current = value.as_str().unwrap_or_default();
                     let mut ids: Vec<String> = Vec::new();
                     let mut names: Vec<String> = Vec::new();
-                    if strict {
+                    if strict && field["allowEmpty"] != false {
                         ids.push(String::new());
                         names.push(tr("forms.none").to_owned());
                     }
@@ -693,6 +693,13 @@ impl Form {
                                         }
                                     }
                                 }
+                                InputEvent::PressEnter { .. }
+                                    if !form.pending
+                                        && form.model["inline"] == true
+                                        && form.model["autofocus"] == true =>
+                                {
+                                    cx.emit(InlineConfirm);
+                                }
                                 InputEvent::PressEnter { .. } if !form.pending && form.model["inline"] != true => {
                                     form.submit(false, cx)
                                 }
@@ -756,7 +763,7 @@ impl Form {
                 TextareaState::new(window, cx).default_value(model["jsonText"].as_str().unwrap_or_default().to_owned())
             })
         });
-        let inline = model["inline"] == true;
+        let inline = model["inline"] == true && model["autofocus"] != true;
         Self {
             model,
             fields,
@@ -1045,6 +1052,10 @@ fn wrapped(text: &str, line: f32, width: f32) -> f32 {
 }
 /// A form's fix button asks for another page.
 impl EventEmitter<super::sections::Navigate> for Form {}
+
+/// The focused input asks its enclosing dialog to submit.
+pub struct InlineConfirm;
+impl EventEmitter<InlineConfirm> for Form {}
 
 /// A value of the form was changed by the person (typed, picked, ticked, dragged), for a page that
 /// shows changes as they are made (an overlay's preview).
@@ -2530,6 +2541,22 @@ mod tests {
                     _ => unreachable!(),
                 };
                 assert_eq!(selected, None);
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn required_scene_choices_omit_the_empty_destination(cx: &mut TestAppContext) {
+            let model = json!({"fields":[{"key":"destination","label":"OBS scene","value":"a",
+                "strict":true,"allowEmpty":false,"choices":[{"id":"a","label":"Main"},{"id":"b","label":"Vertical"}]}]});
+            let (window, form) = open_form(model, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let Field::Choice { ids, .. } = &form.read(cx).fields[0] else {
+                    panic!()
+                };
+                assert_eq!(ids.as_slice(), ["a", "b"]);
+                assert_eq!(form.read(cx).value(0, cx), Some(json!("a")));
             })
             .unwrap();
         }

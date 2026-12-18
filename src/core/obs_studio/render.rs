@@ -74,6 +74,38 @@ fn local_file(value: &Value, extensions: &[&str]) -> Option<String> {
     .then(|| crate::browsers::file_url(path))
 }
 
+/// Keep appearance overrides on a local preview. Never forward the complete OBS query,
+/// which can include credentials, a preview flag, or parameters that trigger side effects.
+pub(super) fn safe_choice(value: &str) -> bool {
+    (1..=48).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn stage_url(mut local: String, source: &str) -> String {
+    local.push_str("?stage=1");
+    let Some((_, query)) = source.split('#').next().unwrap_or_default().split_once('?') else {
+        return local;
+    };
+    for key in ["style", "plate"] {
+        let Some(value) = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+        else {
+            continue;
+        };
+        if safe_choice(value) {
+            local.push('&');
+            local.push_str(key);
+            local.push('=');
+            local.push_str(value);
+        }
+    }
+    local
+}
+
 fn target(config: &crate::Config, kind: &str, s: &Value) -> Option<(String, Option<bool>)> {
     match kind {
         "ffmpeg_source" if s["is_local_file"] != false => {
@@ -85,7 +117,7 @@ fn target(config: &crate::Config, kind: &str, s: &Value) -> Option<(String, Opti
             let url = s["url"].as_str()?;
             if let Some(group) = super::super::obs_layout::overlay_of(url, &super::super::obs_layout::Ours::of(config))
             {
-                // Use our own server, never an address or query supplied by another site.
+                // Use our own server and the installed page, even for a marked remote address.
                 let path = url.split(['?', '#']).next()?.split_once("/overlays/")?.1;
                 let file = crate::commands::url_decode(path.split_once('/').map_or("", |(_, f)| f));
                 let (_, file) = crate::overlays::list(config)
@@ -94,7 +126,7 @@ fn target(config: &crate::Config, kind: &str, s: &Value) -> Option<(String, Opti
                 if !config.http.auto_start {
                     return None;
                 }
-                return Some((format!("{}?stage=1", crate::overlays::url(config, &group, &file)), None));
+                return Some((stage_url(crate::overlays::url(config, &group, &file), url), None));
             }
             (config.window.studio_view.web_pages && (url.starts_with("https://") || url.starts_with("http://")))
                 .then(|| (url.to_owned(), None))
@@ -253,6 +285,23 @@ mod tests {
         assert!(!outgrown(&layer, (1920, 1080), 800));
         assert!(outgrown(&layer, (1920, 1080), 960));
         assert!(outgrown(&layer, (1280, 720), 640));
+    }
+
+    #[test]
+    fn local_stage_keeps_style_and_plate_without_forwarding_other_query_values() {
+        let local = "http://127.0.0.1:7474/overlays/Studio/frame.html";
+        for (query, suffix) in [
+            (
+                "?streamerz=opaque&style=Minecraft&plate=bottom&preview=1&stage=0",
+                "&style=Minecraft&plate=bottom",
+            ),
+            ("?style=dark_blue-2&style=ignored#more", "&style=dark_blue-2"),
+            ("?style=a%26b&plate=one/two", ""),
+            ("#?style=Minecraft", ""),
+        ] {
+            let source = format!("https://example.test/overlays/Studio/frame.html{query}");
+            assert_eq!(stage_url(local.into(), &source), format!("{local}?stage=1{suffix}"));
+        }
     }
 
     #[test]

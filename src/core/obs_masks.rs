@@ -29,6 +29,14 @@ pub const ADVANCED_FAMILY: &str = "advanced_masks_filter";
 pub const CROP_KIND: &str = "crop_filter";
 pub const MASK_KIND: &str = "mask_filter_v2";
 
+/// OBS advertises both versions in registration order. Use the same adapter for probing and writing.
+pub fn advanced_kind(kinds: &[String]) -> Option<&String> {
+    kinds
+        .iter()
+        .find(|k| *k == "advanced_masks_filter_v2")
+        .or_else(|| kinds.iter().find(|k| *k == ADVANCED_FAMILY))
+}
+
 /// Largest mask made, either side: OBS sources bigger than 8K are not supported for a cutout.
 const MASK_MAX: u32 = 8192;
 
@@ -58,6 +66,9 @@ pub struct BoxF {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionPreset {
+    Champion,
+    Abilities,
+    Hotbar,
     MinimapBr,
     MinimapTl,
     HealthBl,
@@ -67,7 +78,10 @@ pub enum RegionPreset {
     Custom,
 }
 
-pub const REGION_PRESETS: [RegionPreset; 7] = [
+pub const REGION_PRESETS: [RegionPreset; 10] = [
+    RegionPreset::Champion,
+    RegionPreset::Abilities,
+    RegionPreset::Hotbar,
     RegionPreset::MinimapBr,
     RegionPreset::MinimapTl,
     RegionPreset::HealthBl,
@@ -81,6 +95,10 @@ impl RegionPreset {
     /// Where it starts, in fractions of the source's width and height.
     fn fractions(self) -> (f64, f64, f64, f64) {
         match self {
+            // Starting points at the default HUD scale. The user can adjust all four edges.
+            Self::Champion => (547.0 / 1920.0, 949.0 / 1080.0, 98.0 / 1920.0, 98.0 / 1080.0),
+            Self::Abilities => (675.0 / 1920.0, 932.0 / 1080.0, 440.0 / 1920.0, 146.0 / 1080.0),
+            Self::Hotbar => (687.0 / 1920.0, 1013.0 / 1080.0, 546.0 / 1920.0, 67.0 / 1080.0),
             Self::MinimapBr => (0.78, 0.62, 0.20, 0.36),
             Self::MinimapTl => (0.02, 0.02, 0.20, 0.36),
             Self::HealthBl => (0.02, 0.80, 0.36, 0.18),
@@ -92,6 +110,9 @@ impl RegionPreset {
     }
     pub fn key(self) -> &'static str {
         match self {
+            Self::Champion => "cutout.region.champion",
+            Self::Abilities => "cutout.region.abilities",
+            Self::Hotbar => "cutout.region.hotbar",
             Self::MinimapBr => "cutout.region.minimap_br",
             Self::MinimapTl => "cutout.region.minimap_tl",
             Self::HealthBl => "cutout.region.health_bl",
@@ -103,6 +124,9 @@ impl RegionPreset {
     }
     pub fn id(self) -> &'static str {
         match self {
+            Self::Champion => "champion",
+            Self::Abilities => "abilities",
+            Self::Hotbar => "hotbar",
             Self::MinimapBr => "minimap_br",
             Self::MinimapTl => "minimap_tl",
             Self::HealthBl => "health_bl",
@@ -283,22 +307,27 @@ pub fn preset_region(preset: RegionPreset, size: Size) -> Region {
         width: right.saturating_sub(left).max(1),
         height: bottom.saturating_sub(top).max(1),
     };
-    if preset == RegionPreset::FaceCircle {
-        let side = region.width.min(region.height);
-        region.x += (region.width - side) / 2;
-        region.y += (region.height - side) / 2;
-        region.width = side;
-        region.height = side;
+    if matches!(preset, RegionPreset::FaceCircle | RegionPreset::Champion) {
+        region.square();
     }
     region
 }
 
-/// The shape a preset starts with: a circle for the round facecam, a rounded rectangle (radius a tenth
-/// of the shorter side) for the other facecam, else a rectangle.
+impl Region {
+    pub fn square(&mut self) {
+        let side = self.width.min(self.height);
+        self.x = self.x.saturating_add((self.width - side) / 2);
+        self.y = self.y.saturating_add((self.height - side) / 2);
+        self.width = side;
+        self.height = side;
+    }
+}
+
+/// Start with a shape that fits the HUD element. The mask remains editable on the clone.
 pub fn preset_shape(preset: RegionPreset, region: Region) -> Shape {
     let kind = match preset {
-        RegionPreset::FaceCircle => ShapeKind::Circle,
-        RegionPreset::FaceRound => ShapeKind::Rounded,
+        RegionPreset::FaceCircle | RegionPreset::Champion => ShapeKind::Circle,
+        RegionPreset::FaceRound | RegionPreset::Hotbar | RegionPreset::Abilities => ShapeKind::Rounded,
         _ => ShapeKind::Rectangle,
     };
     shape_for(kind, region)
@@ -444,9 +473,7 @@ pub fn rescale(saved: &Recipe, source: Size, target: Size) -> (Recipe, Vec<&'sta
         height: bottom.saturating_sub(top).max(1),
     };
     if recipe.shape.kind == ShapeKind::Circle {
-        let side = recipe.region.width.min(recipe.region.height);
-        recipe.region.width = side;
-        recipe.region.height = side;
+        recipe.region.square();
     }
     let scale = f64::from(recipe.region.width.min(recipe.region.height)) / f64::from(r.width.min(r.height).max(1));
     recipe.shape.radius_px = (f64::from(recipe.shape.radius_px) * scale).round() as u32;
@@ -667,7 +694,7 @@ pub fn resolve(recipe: &Recipe, caps: &Caps) -> Plan {
         plan.filter_kinds.push(MASK_KIND.into());
     };
     if caps.clone {
-        if plain {
+        if plain && recipe.backend != Backend::Advanced {
             plan.creates.push("cutout.clone_crop");
         } else if recipe.backend != Backend::Builtin && advanced_ok {
             plan.mask = MaskWay::Advanced;
@@ -729,14 +756,14 @@ pub fn advanced_settings(shape: &Shape, w: u32, h: u32) -> Value {
         "shape_center_x": w / 2.0, "shape_center_y": h / 2.0, "position_x": w / 2.0, "position_y": h / 2.0,
         "shape_rotation": 0.0, "rectangle_width": w, "rectangle_height": h,
         "rectangle_corner_type": 1, "rectangle_corner_radius": f64::from(shape.radius_px),
-        "circle_radius": w.min(h) / 2.0, "shape_ellipse_a": w / 2.0, "shape_ellipse_b": h / 2.0,
+        "circle_radius": w.min(h) / 2.0, "shape_ellipse_a": w, "shape_ellipse_b": h,
         "shape_feather_type": if shape.feather_px > 0 { 2 } else { 1 },
         "shape_feather_amount": f64::from(shape.feather_px),
     })
 }
 
 /// The fields whose presence in the filter's defaults shows this adapter matches the installed one.
-pub const ADVANCED_FIELDS: [&str; 7] = [
+pub const ADVANCED_FIELDS: [&str; 8] = [
     "mask_effect",
     "mask_type",
     "shape_type",
@@ -744,6 +771,7 @@ pub const ADVANCED_FIELDS: [&str; 7] = [
     "rectangle_height",
     "circle_radius",
     "shape_ellipse_a",
+    "shape_ellipse_b",
 ];
 
 // Requests
@@ -772,6 +800,8 @@ pub struct Step {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Names {
     pub master: String,
+    /// Shared input on the main canvas. OBS cannot resolve its name from a different canvas.
+    pub master_uuid: Option<String>,
     pub target: String,
     pub owned: String,
     pub mask_path: Option<String>,
@@ -919,12 +949,15 @@ pub fn steps(plan: &Plan, recipe: &Recipe, names: &Names) -> Vec<Step> {
             ));
         }
         Carrier::Item => {
+            let mut source = json!({"sceneName": names.target, "sceneItemEnabled": false});
+            if let Some(uuid) = &names.master_uuid {
+                source["sourceUuid"] = uuid.clone().into();
+            } else {
+                source["sourceName"] = names.master.clone().into();
+            }
             out.push(Step {
                 capture: Some("$item"),
-                ..step(
-                    "CreateSceneItem",
-                    json!({"sceneName": names.target, "sourceName": names.master, "sceneItemEnabled": false}),
-                )
+                ..step("CreateSceneItem", source)
             });
             out.push(step(
                 "SetSceneItemTransform",
@@ -966,6 +999,8 @@ pub struct Receipt {
     pub revision: u64,
     pub connection_id: String,
     pub canvas_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_uuid: Option<String>,
     pub scene: String,
     pub master: String,
     pub plan_id: String,
@@ -979,33 +1014,52 @@ pub struct Receipt {
     pub failed: Option<String>,
 }
 
+impl Receipt {
+    /// Scope scene operations only. Inputs, helpers and filters live on the main canvas.
+    fn target(&self, mut data: Value) -> Value {
+        data["sceneName"] = self.scene.clone().into();
+        if let Some(uuid) = &self.canvas_uuid {
+            data["canvasUuid"] = uuid.clone().into();
+        }
+        data
+    }
+}
+
 /// Removes what a failed apply made, newest first; the master and anything not made here stay.
-async fn unwind(port: &dyn ObsPort, conn: &str, owned: &[Owned], item: Option<(String, i64)>) -> Vec<Owned> {
+async fn unwind(port: &dyn ObsPort, conn: &str, receipt: &Receipt) -> Vec<Owned> {
     let mut left = Vec::new();
     // The new scene item first (it may show something).
-    if let Some((scene, id)) = &item {
-        let _ = ask(
+    if let Some(id) = receipt.item {
+        if ask(
             port,
             conn,
             "RemoveSceneItem",
-            json!({"sceneName": scene, "sceneItemId": id}),
+            receipt.target(json!({"sceneItemId": id})),
         )
-        .await;
+        .await
+        .is_err()
+        {
+            left.push(Owned::Item {
+                scene: receipt.scene.clone(),
+                id,
+            });
+        }
     }
-    for o in owned.iter().rev() {
+    // OBS releases a clone and its filters after its last scene item disappears. Do not
+    // remove the input globally if someone has already reused the clone on another canvas.
+    if receipt.item.is_some() && receipt.owned.iter().any(|o| matches!(o, Owned::Input { .. })) {
+        return left;
+    }
+    for o in receipt.owned.iter().rev() {
         let done = match o {
             Owned::Item { scene, id } => {
-                if item.as_ref().is_some_and(|(s, i)| s == scene && i == id) {
-                    Ok(Value::Null)
-                } else {
-                    ask(
-                        port,
-                        conn,
-                        "RemoveSceneItem",
-                        json!({"sceneName": scene, "sceneItemId": id}),
-                    )
-                    .await
-                }
+                ask(
+                    port,
+                    conn,
+                    "RemoveSceneItem",
+                    json!({"sceneName": scene, "sceneItemId": id}),
+                )
+                .await
             }
             Owned::Filter { source, name } => {
                 ask(
@@ -1030,11 +1084,23 @@ async fn unwind(port: &dyn ObsPort, conn: &str, owned: &[Owned], item: Option<(S
 /// says which request failed and what could not be removed.
 pub async fn apply(port: &dyn ObsPort, conn: &str, steps: Vec<Step>, mut receipt: Receipt) -> Receipt {
     let mut vars: HashMap<&'static str, i64> = HashMap::new();
-    let target = receipt.scene.clone();
+    let mut helper_uuid = None;
     let mut enable = None;
     let mut expected_filters = Vec::new();
     for mut s in steps {
         substitute(&mut s.data, &vars);
+        if s.data["sceneName"] == receipt.scene {
+            if let Some(uuid) = &receipt.canvas_uuid {
+                s.data["canvasUuid"] = uuid.clone().into();
+                // Helper scenes are created on Main. Reuse the exact scene returned by OBS.
+                if s.request == "CreateSceneItem" {
+                    if let Some(uuid) = helper_uuid.take() {
+                        s.data = json!({"sceneName": receipt.scene, "canvasUuid": receipt.canvas_uuid,
+                            "sourceUuid": uuid, "sceneItemEnabled": false});
+                    }
+                }
+            }
+        }
         if s.request == "SetSceneItemEnabled" {
             enable = Some(s.data);
             continue;
@@ -1044,6 +1110,9 @@ pub async fn apply(port: &dyn ObsPort, conn: &str, steps: Vec<Step>, mut receipt
         }
         match ask(port, conn, s.request, s.data.clone()).await {
             Ok(reply) => {
+                if s.request == "CreateScene" {
+                    helper_uuid = reply.get("sceneUuid").filter(|id| id.is_string()).cloned();
+                }
                 receipt.done.push(s.request.into());
                 if let Some(owned) = s.owns.take() {
                     receipt.owned.push(owned);
@@ -1101,8 +1170,7 @@ pub async fn apply(port: &dyn ObsPort, conn: &str, steps: Vec<Step>, mut receipt
         }
     }
     if receipt.failed.is_some() {
-        let item = receipt.item.map(|id| (target.clone(), id));
-        let left = unwind(port, conn, &receipt.owned, item).await;
+        let left = unwind(port, conn, &receipt).await;
         receipt.state = if left.is_empty() { "failed" } else { "partial" }.into();
         receipt.owned = left;
         receipt.item = None;
@@ -1112,101 +1180,123 @@ pub async fn apply(port: &dyn ObsPort, conn: &str, steps: Vec<Step>, mut receipt
     receipt
 }
 
-/// Takes a cutout away: the item on the target first, then the owned carrier (its filters go with it).
-/// Something renamed or gone since is kept and named in the answer.
-pub async fn remove(port: &dyn ObsPort, conn: &str, receipt: &Receipt) -> Result<Vec<String>, String> {
-    let mut kept = Vec::new();
-    if let Some(id) = receipt.item {
-        let items = ask(port, conn, "GetSceneItemList", json!({"sceneName": receipt.scene})).await?;
-        let ours = items["sceneItems"]
+/// A helper is a regular scene, so removing it would also erase all of its other uses.
+/// Check every canvas before taking it away. A clone only needs to lose its scene item.
+async fn helper_is_private(
+    port: &dyn ObsPort,
+    conn: &str,
+    receipt: &Receipt,
+    helper: &str,
+    requests: &[String],
+) -> Result<bool, String> {
+    let changed = || tr("studio.changed").to_owned();
+    let mut canvases = vec![json!({})];
+    if receipt.canvas_uuid.is_some() || requests.iter().any(|k| k == "GetCanvasList") {
+        let all = ask(port, conn, "GetCanvasList", json!({})).await?;
+        for canvas in all["canvases"].as_array().ok_or_else(changed)? {
+            if canvas["canvasFlags"]["MAIN"] != true {
+                canvases.push(json!({"canvasUuid": canvas["canvasUuid"].as_str().ok_or_else(changed)?}));
+            }
+        }
+    }
+    let mut found = false;
+    for canvas in canvases {
+        let scenes = ask(port, conn, "GetSceneList", canvas.clone()).await?;
+        for scene in scenes["scenes"].as_array().ok_or_else(changed)? {
+            let name = scene["sceneName"].as_str().ok_or_else(changed)?;
+            let mut data = canvas.clone();
+            data["sceneName"] = name.into();
+            let list = ask(port, conn, "GetSceneItemList", data).await?;
+            let layers = list["sceneItems"].as_array().ok_or_else(changed)?;
+            let target = name == receipt.scene && canvas["canvasUuid"].as_str() == receipt.canvas_uuid.as_deref();
+            if layers
+                .iter()
+                .any(|i| i["sourceName"] == helper && (!target || i["sceneItemId"].as_i64() != receipt.item))
+            {
+                return Ok(false);
+            }
+            if name == helper && canvas["canvasUuid"].is_null() {
+                if layers.len() != 1 || layers[0]["sourceName"] != receipt.master {
+                    return Ok(false);
+                }
+                found = true;
+            }
+        }
+    }
+    if requests.iter().any(|k| k == "GetGroupList") {
+        let groups = ask(port, conn, "GetGroupList", json!({})).await?;
+        for group in groups["groups"].as_array().ok_or_else(changed)? {
+            let list = ask(port, conn, "GetGroupSceneItemList", json!({"sceneName": group})).await?;
+            if list["sceneItems"]
+                .as_array()
+                .ok_or_else(changed)?
+                .iter()
+                .any(|i| i["sourceName"] == helper)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Remove only the owned item. OBS releases an unreferenced input along with its filters.
+/// A changed helper, a renamed source or a reused item ID is left alone.
+pub async fn remove(
+    port: &dyn ObsPort,
+    conn: &str,
+    receipt: &Receipt,
+    requests: &[String],
+) -> Result<Vec<String>, String> {
+    let id = receipt.item.ok_or_else(|| tr("studio.changed").to_owned())?;
+    let items = ask(port, conn, "GetSceneItemList", receipt.target(json!({}))).await?;
+    let item = items["sceneItems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["sceneItemId"].as_i64() == Some(id));
+    let (expected, helper) = receipt
+        .owned
+        .iter()
+        .find_map(|o| match o {
+            Owned::Input { name } => Some((name.as_str(), false)),
+            Owned::Scene { name } => Some((name.as_str(), true)),
+            _ => None,
+        })
+        .unwrap_or((&receipt.master, false));
+    let actual = item.and_then(|i| i["sourceName"].as_str());
+    if actual != Some(expected) {
+        return Ok(vec![actual.unwrap_or(expected).to_owned()]);
+    }
+    if expected != receipt.master {
+        let filters = ask(port, conn, "GetSourceFilterList", json!({"sourceName":expected})).await?;
+        let ours = receipt.owned.iter().filter_map(|o| match o {
+            Owned::Filter { source, name } if source == expected => Some(name.as_str()),
+            _ => None,
+        });
+        if !filters["filters"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["sceneItemId"].as_i64() == Some(id));
-        let expected = receipt
-            .owned
-            .iter()
-            .find_map(|o| match o {
-                Owned::Input { name } | Owned::Scene { name } => Some(name.as_str()),
-                _ => None,
-            })
-            .unwrap_or(&receipt.master);
-        match ours {
-            Some(item) if item["sourceName"].as_str() == Some(expected) => {
-                if expected != receipt.master {
-                    let filters = ask(port, conn, "GetSourceFilterList", json!({"sourceName":expected})).await?;
-                    let ours = receipt.owned.iter().filter_map(|o| match o {
-                        Owned::Filter { source, name } if source == expected => Some(name.as_str()),
-                        _ => None,
-                    });
-                    if !filters["filters"]
-                        .as_array()
-                        .is_some_and(|fs| fs.iter().map(|f| f["filterName"].as_str().unwrap_or_default()).eq(ours))
-                    {
-                        return Ok(vec![expected.to_owned()]);
-                    }
-                    let scenes = ask(port, conn, "GetSceneList", json!({})).await?;
-                    let scenes = scenes["scenes"]
-                        .as_array()
-                        .ok_or_else(|| tr("studio.changed").to_owned())?;
-                    for scene in scenes {
-                        let name = &scene["sceneName"];
-                        let list = if *name == receipt.scene {
-                            items.clone()
-                        } else {
-                            ask(port, conn, "GetSceneItemList", json!({"sceneName":name})).await?
-                        };
-                        let layers = list["sceneItems"]
-                            .as_array()
-                            .ok_or_else(|| tr("studio.changed").to_owned())?;
-                        if layers
-                            .iter()
-                            .any(|i| i["sourceName"] == expected && (*name != receipt.scene || i["sceneItemId"] != id))
-                        {
-                            return Ok(vec![expected.to_owned()]);
-                        }
-                        if *name == expected && (layers.len() != 1 || layers[0]["sourceName"] != receipt.master) {
-                            return Ok(vec![expected.to_owned()]);
-                        }
-                    }
-                }
-                ask(
-                    port,
-                    conn,
-                    "RemoveSceneItem",
-                    json!({"sceneName": receipt.scene, "sceneItemId": id}),
-                )
-                .await?;
-            }
-            Some(item) => return Ok(vec![item["sourceName"].as_str().unwrap_or_default().to_owned()]),
-            None => return Ok(vec![expected.to_owned()]),
-        }
-    } else {
-        return Err(tr("studio.changed").to_owned());
-    }
-    for o in receipt.owned.iter().rev() {
-        match o {
-            Owned::Input { name } => {
-                if ask(port, conn, "RemoveInput", json!({"inputName": name}))
-                    .await
-                    .is_err()
-                {
-                    kept.push(name.clone());
-                }
-            }
-            Owned::Scene { name } => {
-                if ask(port, conn, "RemoveScene", json!({"sceneName": name}))
-                    .await
-                    .is_err()
-                {
-                    kept.push(name.clone());
-                }
-            }
-            // Filters and inner items go with their owner.
-            Owned::Filter { .. } | Owned::Item { .. } => {}
+            .is_some_and(|fs| fs.iter().map(|f| f["filterName"].as_str().unwrap_or_default()).eq(ours))
+            || (helper && !helper_is_private(port, conn, receipt, expected, requests).await?)
+        {
+            return Ok(vec![expected.to_owned()]);
         }
     }
-    Ok(kept)
+    ask(
+        port,
+        conn,
+        "RemoveSceneItem",
+        receipt.target(json!({"sceneItemId": id})),
+    )
+    .await?;
+    if helper
+        && ask(port, conn, "RemoveScene", json!({"sceneName": expected}))
+            .await
+            .is_err()
+    {
+        return Ok(vec![expected.to_owned()]);
+    }
+    Ok(Vec::new())
 }
 
 // Saved profiles and receipts
@@ -1721,6 +1811,7 @@ mod tests {
     fn names() -> Names {
         Names {
             master: "Game".into(),
+            master_uuid: None,
             target: "Vertical".into(),
             owned: "Game cutout 1".into(),
             mask_path: Some("/tmp/mask.png".into()),
@@ -1852,6 +1943,7 @@ mod tests {
             revision: 1,
             connection_id: "c1".into(),
             canvas_id: "main".into(),
+            canvas_uuid: None,
             scene: "Vertical".into(),
             master: "Game".into(),
             plan_id: "p1".into(),
@@ -1870,6 +1962,29 @@ mod tests {
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    #[test]
+    fn vertical_clone_and_mask_target_the_canvas_without_filtering_the_master() {
+        let obs = Obs::default();
+        let recipe = rounded();
+        let plan = resolve(&recipe, &caps());
+        let mut r = receipt();
+        r.canvas_uuid = Some("vertical".into());
+        let done = run(apply(&obs, "c1", steps(&plan, &recipe, &names()), r));
+        assert_eq!(done.state, "applied");
+        let seen = obs.seen.borrow();
+        for kind in ["CreateInput", "SetSceneItemTransform", "SetSceneItemEnabled"] {
+            assert_eq!(
+                seen.iter().find(|(k, _)| k == kind).unwrap().1["canvasUuid"],
+                "vertical"
+            );
+        }
+        assert!(seen.iter().all(|(_, d)| d["sourceName"] != "Game"));
+        assert_eq!(
+            advanced_kind(&[ADVANCED_FAMILY.into(), "advanced_masks_filter_v2".into()]).unwrap(),
+            "advanced_masks_filter_v2"
+        );
     }
 
     #[test]
@@ -1894,19 +2009,10 @@ mod tests {
             .borrow_mut()
             .push(json!({"sceneItemId": done.item, "sourceName": "Game cutout 1"}));
         obs.seen.borrow_mut().clear();
-        let kept = run(remove(&obs, "c1", &done)).unwrap();
+        let kept = run(remove(&obs, "c1", &done, &[])).unwrap();
         assert!(kept.is_empty());
         let kinds: Vec<String> = obs.seen.borrow().iter().map(|s| s.0.clone()).collect();
-        assert_eq!(
-            kinds,
-            [
-                "GetSceneItemList",
-                "GetSourceFilterList",
-                "GetSceneList",
-                "RemoveSceneItem",
-                "RemoveInput"
-            ]
-        );
+        assert_eq!(kinds, ["GetSceneItemList", "GetSourceFilterList", "RemoveSceneItem"]);
     }
 
     #[test]
@@ -1936,7 +2042,7 @@ mod tests {
                 .filter(|k| k.starts_with("Remove"))
                 .collect();
             assert_eq!(removes.first(), Some(&"RemoveSceneItem"), "{failing}");
-            assert_eq!(removes.last(), Some(&"RemoveInput"), "{failing}");
+            assert_eq!(removes, ["RemoveSceneItem"], "{failing}");
             // Nothing on the master.
             assert!(!seen
                 .iter()
@@ -1955,7 +2061,7 @@ mod tests {
         obs.items
             .borrow_mut()
             .push(json!({"sceneItemId": 7, "sourceName": "Something else"}));
-        let kept = run(remove(&obs, "c1", &done)).unwrap();
+        let kept = run(remove(&obs, "c1", &done, &[])).unwrap();
         assert_eq!(kept, ["Something else"]);
         assert!(!obs.seen.borrow().iter().any(|s| s.0.starts_with("Remove")));
     }

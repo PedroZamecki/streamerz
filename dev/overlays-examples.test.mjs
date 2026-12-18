@@ -1475,44 +1475,91 @@ test("goal, alerts and alert-box: a TikTok combo counts and shows once", () => {
   assert.equal(ho.window.alertBox.showing[0].el.querySelector(".count").textContent, "x5");
 });
 
+function studio(file, search = "", group = "Studio layers") {
+  const read = name => readFileSync(new URL("../assets/examples/studio/files/" + name, import.meta.url), "utf8");
+  const html = read(file);
+  const h = harness();
+  const main = makeEl("main");
+  main.classList.add(html.match(/<main class="(\w+)"/)[1]);
+  for (const tag of ["aside", "section", "strong", "span", "small", "b"]) {
+    if (!html.includes("<" + tag + ">") && !html.includes("<" + tag + " ")) continue;
+    const node = makeEl(tag);
+    if (tag === "section") node.hidden = true;
+    Object.defineProperty(node, "childElementCount", { get: () => node.children.length });
+    main.append(node);
+  }
+  h.streamerz.group = group;
+  h.document.querySelector = () => main;
+  h.ctx.location.search = search;
+  h.ctx.URLSearchParams = URLSearchParams;
+  h.ctx.requestAnimationFrame = fn => fn();
+  vm.runInContext(read("studio.js"), h.ctx);
+  return { ...h, main, chat: main.querySelector("aside"), card: main.querySelector("section") };
+}
+
 test("Studio frames keep samples out of live chat and play alerts in order", () => {
-  const script = readFileSync(new URL("../assets/overlays/studio/studio.js", import.meta.url), "utf8");
   for (const group of ["Studio Rift", "Studio Overworld"]) {
-    const main = makeEl("main");
-    const card = makeEl("section");
-    card.hidden = true;
-    const chat = makeEl("aside");
-    Object.defineProperty(chat, "childElementCount", { get: () => chat.children.length });
-    main.append(chat, card, makeEl("small"), makeEl("b"), makeEl("strong"), makeEl("span"));
-    const api = {
-      group, settings: {},
-      chat(fn, options) { this.message = fn; this.remove = options.removed; },
-      alerts(fn) { this.alert = fn; },
-      on(topic, fn) { this[topic] = fn; },
-    };
-    vm.runInNewContext(script, {
-      window: { streamerz: api }, document: { querySelector: () => main, createElement: makeEl },
-      innerWidth: 1920, innerHeight: 1080, addEventListener() {}, requestAnimationFrame: fn => fn(),
-    });
-    api["studio.sample"]("raid");
+    const h = studio("index.html", "", group);
+    const { chat, card, main } = h;
+    assert.equal(main.classList.contains("world"), group === "Studio Overworld");
+    h.emitTopic("studio.sample", "raid");
     assert.equal(chat.children.length, 0);
     assert.equal(card.hidden, true);
-    api.message({ user: "Alex", platform: "kick", msgId: "1", text: "<b>safe</b>" });
+    h.emitChat({ user: "Alex", platform: "kick", msgId: "1", text: "<b>safe</b>" });
     assert.equal(chat.firstChild.children[1], "<b>safe</b>");
-    api.remove({ platform: "kick", msgId: "1" });
+    h.emitRemoved({ platform: "kick", msgId: "1" });
     assert.equal(chat.children.length, 0);
-    api.testing = true;
-    api["studio.sample"]("raid");
-    api.testing = false;
-    assert.equal(chat.children.length, 3);
+    h.streamerz.testing = true;
+    h.emitTopic("studio.sample", "raid");
+    h.streamerz.testing = false;
+    assert.deepEqual(chat.children.map(row => row.firstChild.textContent), ["UmaNanaAi", "PedroZamecki", "ZameckiCode"]);
     for (const row of [...chat.children]) row.dispatch("animationend", { animationName: "dismiss" });
     assert.equal(chat.children.length, 0);
     const kinds = ["follow", "sub", "gift", "cheer", "donation"];
-    for (const kind of kinds) api.alert({ kind, user: kind });
+    for (const kind of kinds) h.emitAlert({ kind, user: kind });
     for (const name of ["UmaNanaAi", ...kinds]) {
       assert.equal(main.querySelector("b").textContent, name);
       card.dispatch("animationend", { animationName: "signal" });
     }
     assert.equal(card.hidden, true);
+  }
+});
+
+test("Studio sources subscribe independently and expose bounded queues and live controls", () => {
+  const chat = studio("chat.html");
+  const alerts = studio("alerts.html");
+  const frame = studio("frame.html");
+  assert.deepEqual([chat, alerts, frame].map(h => [h.listeners.chat.length, h.listeners.alerts.length]), [[1, 0], [0, 1], [0, 0]]);
+  assert.equal(frame.listeners.topics.size, 0);
+  for (let i = 0; i < 40; i++) {
+    chat.emitChat({ text: "Message " + i });
+    alerts.emitAlert({ kind: "raid", user: "User " + i });
+  }
+  assert.equal(chat.chat.children.length, 3);
+  assert.equal(chat.chat.firstChild.children[1], "Message 37");
+  chat.emitControl("clearChat", 1);
+  assert.equal(chat.chat.children.length, 0);
+  for (let i = 0; i <= 12; i++) {
+    assert.equal(alerts.main.querySelector("b").textContent, "User " + i);
+    alerts.emitControl("skipAlert", i);
+  }
+  assert.equal(alerts.card.hidden, true);
+});
+
+test("Studio style and camera placement follow Settings unless pinned by the source URL", () => {
+  const h = studio("frame.html", "?style=unrecognized");
+  h.emitSettings({ style: "Minecraft", channel: "<b>safe</b>", plate: "Bottom" });
+  assert.equal(h.main.querySelector("strong").textContent, "<b>safe</b>");
+  assert.equal(h.main.querySelector("span").textContent, "Overworld");
+  assert.ok(h.main.classList.contains("bottom"));
+  h.emitSettings({ style: "League", plate: "Top" });
+  assert.equal(h.main.querySelector("span").textContent, "The Rift");
+  assert.ok(!h.main.classList.contains("bottom"));
+  for (const style of ["Minecraft", "overworld", "League", "RIFT"]) {
+    const world = ["Minecraft", "overworld"].includes(style);
+    const frame = studio("frame.html", "?streamerz=mark&style=" + style + "&plate=bottom");
+    frame.emitSettings({ style: world ? "League" : "Minecraft", plate: "Top" });
+    assert.equal(frame.main.classList.contains("world"), world);
+    assert.ok(frame.main.classList.contains("bottom"));
   }
 });

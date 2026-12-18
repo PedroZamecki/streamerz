@@ -536,6 +536,12 @@ pub async fn read(
             reader.ask("GetSceneList", json!({})).await?,
         ),
     };
+    let uuids: Map<String, Value> = list["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s["sceneName"].as_str()?.to_owned(), s["sceneUuid"].as_str()?.into())))
+        .collect();
     let mut scenes: Vec<(i64, String)> = list["scenes"]
         .as_array()
         .into_iter()
@@ -570,7 +576,7 @@ pub async fn read(
         "fps": round(num(&video["fpsNumerator"]) / num(&video["fpsDenominator"]).max(1.0)),
         "programScene": program,
         "previewScene": list["currentPreviewSceneName"],
-        "scenes": scenes,
+        "scenes": scenes, "sceneUuids":uuids,
         "scene": scene,
         "items": items,
         "counts": counts,

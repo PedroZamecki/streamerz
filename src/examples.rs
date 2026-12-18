@@ -59,6 +59,15 @@ pub const ALL: &[Example] = &[
     example!("scene-banner", "index.html"),
     example!("sound-board", "dock.html", "player.html", "sounds/chime.wav"),
     example!("chat-aloud", "index.html"),
+    example!(
+        "studio",
+        "chat.html",
+        "alerts.html",
+        "frame.html",
+        "index.html",
+        "studio.js",
+        "style.css"
+    ),
 ];
 
 /// The last bundled Chat pages shipped before package imports recorded file digests.
@@ -139,7 +148,7 @@ mod tests {
             let html: String = example
                 .files
                 .iter()
-                .filter(|(name, _)| name.ends_with(".html") || *name == "actions.json")
+                .filter(|(name, _)| name.ends_with(".html") || name.ends_with(".js") || *name == "actions.json")
                 .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
                 .collect();
             for v in &p.meta.variables {

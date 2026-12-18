@@ -1781,30 +1781,65 @@ fn home() -> std::path::PathBuf {
 /// A stable destination value includes the scene disclosed before committing, rather than a list
 /// position that could change when OBS changes scenes or another connection arrives.
 fn obs_destinations(engine: &Rc<Engine>) -> Vec<(String, String)> {
-    engine
-        .config()
-        .obs
-        .connections
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?;
-            if !engine.obs_connected(Some(id)) {
-                return None;
+    let mut out = Vec::new();
+    for item in &engine.config().obs.connections {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !engine.obs_connected(Some(id)) {
+            continue;
+        }
+        let conn_name = item.get("name").and_then(Value::as_str).unwrap_or(id);
+        let on_air = crate::obs::current_scene(id);
+        let mut scenes = crate::obs::scenes_for(id);
+        if scenes.is_empty() {
+            if let Some(name) = on_air.as_deref() {
+                scenes.push(name.into());
             }
-            let scene = crate::obs::current_scene(id)?;
-            let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
-            Some((format!("{}:{}", enc(id), enc(&scene)), format!("{name}: {scene}")))
-        })
-        .collect()
+        }
+        scenes.sort_by_cached_key(|s| {
+            (
+                !s.canvas.is_empty(),
+                s.canvas_name.clone(),
+                Some(&s.name) != on_air.as_ref(),
+                s.name.to_lowercase(),
+            )
+        });
+        for scene in scenes {
+            let label = if scene.canvas.is_empty() {
+                format!("{conn_name}: {}", scene.name)
+            } else {
+                format!("{conn_name} / {}: {}", scene.canvas_name, scene.name)
+            };
+            out.push((
+                format!(
+                    "{}:{}:{}:{}",
+                    enc(id),
+                    enc(&scene.canvas),
+                    enc(&scene.uuid),
+                    enc(&scene.name)
+                ),
+                label,
+            ));
+        }
+    }
+    out
 }
 
 fn obs_setup_form(engine: &Rc<Engine>, name: &str, raw: &str) -> Result<Value, String> {
     let (id, snapshot) = raw.split_once('|').unwrap_or((raw, ""));
-    if name == "example_obs" {
-        crate::examples::package(id)?;
+    let pages = if name == "example_obs" {
+        crate::examples::package(id)?
+            .meta
+            .template
+            .pages
+            .into_iter()
+            .filter(|p| !p.dock)
+            .collect::<Vec<_>>()
     } else {
         row(engine, id)?;
-    }
+        Vec::new()
+    };
     let destinations = obs_destinations(engine);
     if destinations.is_empty() {
         return Err(tr("overlays.obs.none").into());
@@ -1822,9 +1857,22 @@ fn obs_setup_form(engine: &Rc<Engine>, name: &str, raw: &str) -> Result<Value, S
         .collect::<Vec<_>>()
         .into();
     destination["strict"] = true.into();
+    destination["allowEmpty"] = false.into();
     let address = overlays::base(&engine.config());
     let hint = trf("overlays.obs.setup_effects", &[("address", &address)]);
-    let mut out = form(kind, tr("overlays.btn.add_to_obs").into(), &hint, vec![destination]);
+    let mut fields = vec![destination];
+    if pages.len() > 1 {
+        let mut page = field("page", tr("overlays.header.page"), "text", pages[0].file.clone().into());
+        page["choices"] = pages
+            .iter()
+            .map(|p| json!({"id":p.file,"label":overlays::page_name(p)}))
+            .collect::<Vec<_>>()
+            .into();
+        page["strict"] = true.into();
+        page["allowEmpty"] = false.into();
+        fields.push(page);
+    }
+    let mut out = form(kind, tr("overlays.btn.add_to_obs").into(), &hint, fields);
     out["okLabel"] = tr("overlays.btn.add_to_obs").into();
     out["json"] = false.into();
     Ok(out)
@@ -2203,18 +2251,40 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
         "example_obs" | "obs_setup" => {
             let raw = id.split_once('|').map_or(id.as_str(), |(id, _)| id);
             let destination = text("destination");
-            let (connection, scene) = destination
-                .split_once(':')
-                .ok_or_else(|| tr("forms.invalid_field").to_owned())?;
-            let (connection, scene) = (dec(connection), dec(scene));
-            if !engine.obs_connected(Some(&connection)) || scene.is_empty() {
+            let parts = destination.split(':').map(dec).collect::<Vec<_>>();
+            let [connection, canvas, uuid, scene] = parts.as_slice() else {
+                return Err(tr("forms.invalid_field").into());
+            };
+            if !obs_destinations(engine).iter().any(|(id, _)| id == &destination) || scene.is_empty() {
                 return Err(tr("overlays.obs.none").into());
             }
+            let connection = connection.clone();
+            let target = crate::obs::SceneDestination {
+                name: scene.clone(),
+                canvas: canvas.clone(),
+                uuid: uuid.clone(),
+                ..Default::default()
+            };
             let (group, file) = if name == "example_obs" {
+                let selected = text("page");
+                if !selected.is_empty()
+                    && !crate::examples::package(raw)?
+                        .meta
+                        .template
+                        .pages
+                        .iter()
+                        .any(|p| !p.dock && p.file == selected)
+                {
+                    return Err(tr("forms.invalid_field").into());
+                }
                 let group = add_example(engine, raw)?;
                 let file = overlays::list(&engine.config())
                     .into_iter()
-                    .find(|(g, f)| g == &group && !overlays::page_of(&engine.config(), g, f).dock)
+                    .find(|(g, f)| {
+                        g == &group
+                            && (selected.is_empty() || *f == selected)
+                            && !overlays::page_of(&engine.config(), g, f).dock
+                    })
                     .map(|(_, f)| f)
                     .ok_or_else(gone)?;
                 (group, file)
@@ -2233,7 +2303,7 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
                 // the selected scene even if the scene on air changes while OBS answers.
                 let result = listening.await.unwrap_or_else(|_| Err(tr("conns.failure.bind").into()));
                 let result = match result {
-                    Ok(()) => overlays::add_to_obs_at(&engine, &group, &file, &connection, &scene).await,
+                    Ok(()) => overlays::add_to_obs_at(&engine, &group, &file, &connection, &target).await,
                     Err(error) => Err(error),
                 };
                 match result {
@@ -3065,7 +3135,11 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 return Err(tr("overlays.obs.none").into());
             }
             drop(config);
-            let (what, name) = overlays::add_to_obs(engine, &overlay, &file).await?;
+            let (what,name)=if !text("scene").is_empty() || !text("connectionId").is_empty() || !text("canvasUuid").is_empty(){
+                let conn=text("connectionId");
+                let dest=crate::obs::scenes_for(&conn).into_iter().find(|s|s.name==text("scene") && s.canvas==text("canvasUuid")).ok_or(tr("overlays.obs.none"))?;
+                overlays::add_to_obs_at(engine,&overlay,&file,&conn,&dest).await?
+            }else{overlays::add_to_obs(engine,&overlay,&file).await?};
             Ok(json!({"source": name, "state": what, "url": url}))
         }
         "connect" => {
@@ -3264,20 +3338,119 @@ mod tests {
                 .1;
             fake.answer("GetInputList", json!({"inputs":[]}));
             fake.answer("CreateInput", json!({}));
-            overlays::add_to_obs_at(&e, &group, &file, "chosen", "Disclosed scene")
+            overlays::add_to_obs_at(&e, &group, &file, "chosen", &"Disclosed scene".into())
                 .await
                 .unwrap();
             assert_eq!(fake.requests("CreateInput")[0]["sceneName"], "Disclosed scene");
             assert!(fake.requests("GetCurrentProgramScene").is_empty());
-            fake.connected.set(false);
-            assert!(overlays::add_to_obs_at(&e, &group, &file, "chosen", "Disclosed scene")
+            let portrait = crate::obs::SceneDestination {
+                name: "Tall".into(),
+                canvas: "canvas-uuid".into(),
+                uuid: "scene-uuid".into(),
+                ..Default::default()
+            };
+            let (name, settings) = overlays::obs_source(&e.config(), &group, &file);
+            fake.answer(
+                "GetInputList",
+                json!({"inputs":[{"inputName":name,"inputUuid":"input-uuid"}]}),
+            );
+            fake.answer(
+                "GetInputSettings",
+                json!({"inputSettings":{"url":"https://other.invalid/"}}),
+            );
+            assert!(overlays::add_to_obs_at(&e, &group, &file, "chosen", &portrait)
                 .await
                 .is_err());
+            assert!(fake.requests("CreateSceneItem").is_empty());
+            fake.answer("GetInputSettings", json!({"inputSettings":settings}));
+            fake.answer("GetSceneItemList", json!({"sceneItems":[]}));
+            fake.answer("CreateSceneItem", json!({}));
+            overlays::add_to_obs_at(&e, &group, &file, "chosen", &portrait)
+                .await
+                .unwrap();
+            let attached = &fake.requests("CreateSceneItem")[0];
+            assert_eq!(attached["sourceUuid"], "input-uuid");
+            assert_eq!(attached["canvasUuid"], "canvas-uuid");
+            assert_eq!(attached["sceneUuid"], "scene-uuid");
+            assert!(fake.requests("SetInputSettings").is_empty());
+            fake.answer("GetSceneItemList", json!({"sceneItems":[{"sourceName":name}]}));
+            overlays::add_to_obs_at(&e, &group, &file, "chosen", &portrait)
+                .await
+                .unwrap();
+            assert_eq!(fake.requests("CreateSceneItem").len(), 1);
+            fake.connected.set(false);
+            assert!(
+                overlays::add_to_obs_at(&e, &group, &file, "chosen", &"Disclosed scene".into())
+                    .await
+                    .is_err()
+            );
             assert_eq!(
                 fake.requests("CreateInput").len(),
                 1,
                 "never fall back after a disconnect"
             );
+        });
+    }
+
+    #[test]
+    fn obs_destinations_lists_all_scenes_with_on_air_first() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            e.change(|config| {
+                config.obs.connections = serde_json::from_value(json!([
+                    {"id": "conn1", "name": "Main OBS", "host": "127.0.0.1", "port": 4455}
+                ]))
+                .unwrap();
+            });
+            let fake = Rc::new(crate::ports::fakes::FakeObs::default());
+            fake.connected.set(true);
+            e.set_obs(fake);
+
+            // No scene list cached yet: falls back to current_scene only.
+            crate::obs::seed_current_scene_for_test("conn1", "Live");
+            let dests = obs_destinations(&e);
+            assert_eq!(dests.len(), 1);
+            assert!(dests[0].1.contains("Live"), "shows on-air when no list cached");
+
+            // Full scene list: on-air first, rest alphabetical.
+            crate::obs::seed_scenes_for_test(
+                "conn1",
+                vec!["Zebra".into(), "Live".into(), "Vertical".into(), "BRB".into()],
+            );
+            let dests = obs_destinations(&e);
+            assert_eq!(dests.len(), 4, "one entry per scene");
+            assert!(dests[0].1.ends_with("Live"), "on-air scene is first");
+            assert!(dests[1].1.ends_with("BRB"), "rest are alphabetical");
+            assert!(dests[2].1.ends_with("Vertical"));
+            assert!(dests[3].1.ends_with("Zebra"));
+
+            crate::obs::seed_scenes_for_test(
+                "conn1",
+                vec![
+                    "Live".into(),
+                    crate::obs::SceneDestination {
+                        name: "Live".into(),
+                        canvas: "v".into(),
+                        uuid: "portrait".into(),
+                        canvas_name: "Vertical".into(),
+                    },
+                ],
+            );
+            let dests = obs_destinations(&e);
+            assert_eq!(dests.len(), 2);
+            assert_ne!(dests[0].0, dests[1].0);
+            assert_eq!(dests[1].1, "Main OBS / Vertical: Live");
+            let form = obs_setup_form(&e, "example_obs", "studio").unwrap();
+            let fields = &form["fields"];
+            assert_eq!(fields[0]["choices"].as_array().unwrap().len(), 2);
+            assert_eq!(fields[1]["key"], "page");
+            assert_eq!(fields[1]["choices"][0]["id"], "chat.html");
+            assert_eq!(fields[1]["choices"][1]["id"], "alerts.html");
+            // Disconnected OBS: no destinations.
+            e.obs().unwrap().disconnect(None);
+            let dests = obs_destinations(&e);
+            assert!(dests.is_empty(), "nothing when OBS is disconnected");
         });
     }
 

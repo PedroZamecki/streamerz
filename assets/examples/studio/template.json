@@ -1,0 +1,55 @@
+{
+  "format": 1,
+  "name": "Studio layers",
+  "meta": {
+    "description": "Chat, event alerts and a camera frame as separate browser sources. Choose League or Minecraft, then move or reuse each source in OBS.",
+    "variables": [
+      {
+        "name": "style",
+        "label": "Style",
+        "kind": "choice",
+        "default": "League",
+        "options": ["League", "Minecraft"],
+        "description": "Set ?style=Minecraft or ?style=League in a source URL to keep its own style."
+      },
+      {
+        "name": "channel",
+        "label": "Camera name",
+        "kind": "text",
+        "default": "Your channel"
+      },
+      {
+        "name": "plate",
+        "label": "Camera name position",
+        "kind": "choice",
+        "default": "Top",
+        "options": ["Top", "Bottom"],
+        "description": "On the separate camera frame. Use ?plate=bottom for a vertical layout."
+      }
+    ],
+    "files": [
+      {"name": "chat.html"},
+      {"name": "alerts.html"},
+      {"name": "frame.html"},
+      {"name": "index.html"},
+      {"name": "studio.js"},
+      {"name": "style.css"}
+    ],
+    "permissions": ["chat.read", "alerts.read"],
+    "template": {
+      "id": "streamerz.example.studio",
+      "version": "1.0.0",
+      "author": "Streamerz",
+      "pages": [
+        {"file": "chat.html", "title": "Chat", "width": 520, "height": 352},
+        {"file": "alerts.html", "title": "Event alerts", "width": 720, "height": 160},
+        {"file": "frame.html", "title": "Camera frame", "width": 480, "height": 336},
+        {"file": "index.html", "title": "Full layout", "width": 1920, "height": 1080}
+      ],
+      "controls": [
+        {"name": "clearChat", "label": "Clear chat overlay", "kind": "button", "icon": "eraser"},
+        {"name": "skipAlert", "label": "Skip alert", "kind": "button", "icon": "skip-forward"}
+      ]
+    }
+  }
+}

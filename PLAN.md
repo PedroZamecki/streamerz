@@ -2,6 +2,13 @@
 
 ## Version 1.16.0
 
+- [x] Separate scene and source lists for both canvases. Add and edit simple inputs, reuse sources,
+  confirm removals, and link vertical scenes to main program changes through Streamerz.
+- [x] Offer all connected scenes in Add to OBS. Split Studio layers into reusable pages and expose
+  style choices, linked scenes and layout checks through MCP.
+- [x] Create live HUD copies with Source Clone, Crop and Advanced Masks. Scope apply and undo
+  to the chosen canvas. Move overall timing and optional source measurements into Source performance.
+
 - [x] Inspect scenes independently on Main and Aitum Vertical. Add existing sources across canvases by UUID. Compare the two OBS layouts in the README and website.
 - [x] Stream page audit. Start in Dual when available, fit by aspect ratio, expose scrollbars and Add, create OBS color filters from Stream and MCP, and give the assistant the selected canvas and filter context.
 

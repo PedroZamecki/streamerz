@@ -491,6 +491,9 @@ pub enum LayerRate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StudioView {
+    /// Connection and main scene UUID to Aitum canvas and scene UUIDs.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scene_links: std::collections::BTreeMap<String, (String, String)>,
     /// OBS's picture of the whole canvas instead of the drawn view.
     pub raw: bool,
     /// Raw feed: pictures a second.
@@ -513,6 +516,7 @@ pub struct StudioView {
 impl Default for StudioView {
     fn default() -> Self {
         Self {
+            scene_links: Default::default(),
             raw: false,
             fps: 10,
             quality: 1,

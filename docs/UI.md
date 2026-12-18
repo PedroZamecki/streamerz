@@ -551,9 +551,16 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   window and screen captures a placeholder card; the rate is set for all of them in the menu, or per
   layer from its More and right-click menus (One still, a rate, or Placeholder), and any layer can show a
   picture file chosen for the preview instead. The raw feed shows OBS's picture of the whole scene
-  instead, at 1 to 30 a second and low, normal or high quality (640, 1280 or 1920 px). The Add menu at
-  the context bar's right makes a scene or a source (or adds an existing one) in the scene being
-  inspected, never on air; a Streamerz overlay layer has Settings, Controls and a Quick controls menu
+  instead, at 1 to 30 a second and low, normal or high quality (640, 1280 or 1920 px).
+  Each visible canvas gets its own Scenes and Sources lists with New scene and Add source underneath.
+  Stack the pairs on smaller screens. Keep their selections independent. New scenes open for inspection.
+  Adding a source changes the inspected scene immediately, including when that scene is live.
+  Reuse existing inputs by identity. Label shared source changes before applying them.
+  Enter opens properties or inspects the selected scene. F2 renames. Delete asks for confirmation.
+  Keep the program, preview and last scene protected. Linked scenes on a vertical scene lets several
+  main scenes select it when they go live. This setting belongs to Streamerz and requires a connection.
+  Keep FPS and per-source measurements inside Source performance. Measure on demand.
+  A Streamerz overlay layer has Settings, Controls and a Quick controls menu
   with its toggles and buttons. Each picture is its own entity, so a new one redraws
   nothing else, and one is asked per canvas or layer at a time, only while the stage is on screen. The
   layers sit on it as outlines: the hovered one thin, the selected one with its 8 handles (drag, resize,

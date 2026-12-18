@@ -634,7 +634,7 @@ pub async fn add_to_obs(e: &Rc<Engine>, group: &str, file: &str) -> Result<(&'st
         obs_source(&c, group, file)
     };
     let obs = e.obs_start();
-    put_obs_source(obs.as_ref(), None, "", &name, settings).await
+    put_obs_source(obs.as_ref(), None, &Default::default(), &name, settings).await
 }
 
 /// Add to the exact connection and scene disclosed by the setup form. Do not fall back to a
@@ -644,9 +644,9 @@ pub async fn add_to_obs_at(
     group: &str,
     file: &str,
     connection: &str,
-    scene: &str,
+    scene: &crate::obs::SceneDestination,
 ) -> Result<(&'static str, String), String> {
-    if scene.trim().is_empty() || !e.obs_connected(Some(connection)) {
+    if scene.name.trim().is_empty() || !e.obs_connected(Some(connection)) {
         return Err("The selected OBS connection or scene is unavailable".into());
     }
     let (name, settings) = {
@@ -663,55 +663,81 @@ pub async fn add_to_obs_at(
 async fn put_obs_source(
     obs: &dyn crate::ports::ObsPort,
     connection: Option<&str>,
-    scene: &str,
+    scene: &crate::obs::SceneDestination,
     name: &str,
     settings: Value,
 ) -> Result<(&'static str, String), String> {
+    let mut target = json!({});
+    if scene.name.is_empty() {
+        let current = obs
+            .send_request(connection, "GetCurrentProgramScene", json!({}))
+            .await?;
+        target["sceneName"] = current["sceneName"]
+            .as_str()
+            .or(current["currentProgramSceneName"].as_str())
+            .ok_or("OBS did not say which scene is on")?
+            .into();
+    } else {
+        target["sceneName"] = scene.name.clone().into();
+        if !scene.canvas.is_empty() {
+            target["canvasUuid"] = scene.canvas.clone().into();
+        }
+        if !scene.uuid.is_empty() {
+            target["sceneUuid"] = scene.uuid.clone().into();
+        }
+    }
     let inputs = obs
-        .send_request(connection, "GetInputList", json!({"inputKind": "browser_source"}))
+        .send_request(connection, "GetInputList", json!({"inputKind":"browser_source"}))
         .await?;
-    let exists = inputs["inputs"]
+    if let Some(input) = inputs["inputs"]
         .as_array()
-        .is_some_and(|list| list.iter().any(|i| i["inputName"].as_str() == Some(name)));
-    if exists {
-        obs.send_request(
-            connection,
-            "SetInputSettings",
-            json!({"inputName": name, "inputSettings": settings, "overlay": true}),
-        )
-        .await?;
-        if !scene.is_empty()
-            && obs
-                .send_request(
-                    connection,
-                    "GetSceneItemId",
-                    json!({"sceneName": scene, "sourceName": name}),
-                )
-                .await
-                .is_err()
-        {
+        .into_iter()
+        .flatten()
+        .find(|i| i["inputName"] == name)
+    {
+        // A failed read is never evidence of absence. Reuse the input UUID
+        // across canvases. Leave its settings alone on explicit placements.
+        if !scene.name.is_empty() {
+            let current = obs
+                .send_request(connection, "GetInputSettings", json!({"inputName":name}))
+                .await?;
+            let page = |v: &Value| {
+                v["url"]
+                    .as_str()
+                    .map(|url| url.split(['?', '#']).next().unwrap_or_default().to_owned())
+            };
+            if current["inputSettings"]["is_local_file"] == true || page(&current["inputSettings"]) != page(&settings) {
+                return Err(crate::i18n::tr("studio.name_taken").into());
+            }
+        }
+        let items = obs.send_request(connection, "GetSceneItemList", target.clone()).await?;
+        let items = items["sceneItems"]
+            .as_array()
+            .ok_or("OBS did not return the selected scene")?;
+        if !items.iter().any(|i| i["sourceName"] == name) {
+            if input["inputUuid"].is_string() {
+                target["sourceUuid"] = input["inputUuid"].clone();
+            } else {
+                target["sourceName"] = name.into();
+            }
+            target["sceneItemEnabled"] = true.into();
+            obs.send_request(connection, "CreateSceneItem", target).await?;
+        }
+        if scene.name.is_empty() {
             obs.send_request(
                 connection,
-                "CreateSceneItem",
-                json!({"sceneName": scene, "sourceName": name, "sceneItemEnabled": true}),
+                "SetInputSettings",
+                json!({"inputName":name,"inputSettings":settings,"overlay":true}),
             )
             .await?;
         }
         return Ok(("updated", name.to_owned()));
     }
-    let current;
-    let scene = if scene.is_empty() {
-        current = obs
-            .send_request(connection, "GetCurrentProgramScene", json!({}))
-            .await?;
-        current["sceneName"]
-            .as_str()
-            .or(current["currentProgramSceneName"].as_str())
-            .ok_or("OBS did not say which scene is on")?
-    } else {
-        scene
-    };
-    obs.send_request(connection, "CreateInput", json!({"sceneName": scene, "inputName": name, "inputKind": "browser_source", "inputSettings": settings, "sceneItemEnabled": true})).await?;
+    target["inputName"] = name.into();
+    target["inputKind"] = "browser_source".into();
+    target["inputSettings"] = settings;
+    target["sceneItemEnabled"] = true.into();
+    obs.send_request(connection, "CreateInput", target).await?;
     Ok(("added", name.to_owned()))
 }
 

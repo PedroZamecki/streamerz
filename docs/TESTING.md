@@ -1287,3 +1287,44 @@ edit loops repeat within a few seconds. An edit is a comment added to `src/core/
 - OBS 33.0.3 with Aitum Vertical, two pairs of new off-air scenes using still images. Inspected both canvases via the core API and compared the drawn view to OBS screenshots. The League pair at 1280x800 and Minecraft pair at 800x680 had no horizontal overflow. Both program scenes stayed unchanged. No streaming, recording or live game capture.
 - In the website repository, `STREAMERZ_DOCS_DIR=../streamerz npm run check` passed, including 30 browser tests, the Worker dry run and local Supabase and Mailpit suites. No production webhook, DNS, deployment, signing or release checks in this pass.
 - `cargo test --bin Streamerz` passed 1,692 tests, with 17 ignored. `python3 -P dev/scan_secrets.py` found no secrets in the staged changes.
+
+## 1.16.0 local Stream Studio checks, 2026-12-17
+
+Test with a private OBS collection and private Streamerz settings on Xvfb. Only use the
+user's collection for the agreed off-air test scenes, reads and inspection. Check that both
+program IDs stay unchanged during inspection. Do not start an output.
+
+- `cargo fbuild --features dev-ui` built the Linux desktop app. The window's own
+  `StreamerzUi` screenshots at 800x680, 1280x800 and 1640x980 showed both scene lists,
+  both source lists and their creation buttons. The small layout stacks the pairs.
+- Connected to OBS 33.0.3 with Aitum Vertical, Source Clone and Advanced Masks.
+  The searchable Add to OBS picker showed the five main and five Aitum destinations.
+  Studio layers offered Chat, Event alerts, Camera frame and Full layout.
+- In isolated OBS, created and inspected main and portrait scenes. Edited a text source
+  using Enter and verified its content. Delete asked to remove the selected item.
+  Linking a main scene left both outputs alone until a program change, then Aitum followed.
+  Adding an existing source reused the input UUID across canvases.
+- Ran `cutout.begin`, `cutout.update`, `cutout.plan`, `cutout.apply` and `cutout.undo`
+  against isolated OBS. A champion cutout used Source Clone, Crop and Advanced Masks v2.
+  Undo preserved the unrelated source. Inspected the two separate off-air test scenes with
+  the supplied stills. The original game inputs had no filters.
+- `cmake -S plugins/obs-profiler -B target/obs-profiler -DCMAKE_BUILD_TYPE=Release -DSTREAMERZ_PROFILER_TEST=ON`,
+  `cmake --build target/obs-profiler -j2` and
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 target/obs-profiler/profiler-test`
+  passed. The fixture reported 2.27 ms for the source and 1.13 ms for its filter.
+  The desktop dialog also read a sample over OBS WebSocket. Linux OpenGL had no GPU timings.
+- `node --test dev/overlays-examples.test.mjs` passed 35 tests.
+- `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz`
+  passed all 124 tools. Backup restore was correctly refused with OBS running.
+- `cargo test --locked --bin Streamerz -- --test-threads=4` passed 1,708 tests with 17 ignored.
+  A previous run at default concurrency saw the parent executable in the Linux process-list
+  test immediately after spawning sleep. The rerun passed without changing that test.
+- `cargo test --locked -p streamerz-frontend --features test-support` passed 224 tests.
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py --layout-only --page Stream`
+  passed for the English dark layout.
+- Retested in the final desktop build. Text changes appeared in the drawn preview after saving.
+  The abilities cutout applied and rolled back using the planId and receiptId from command replies.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `python3 -P dev/scan_secrets.py` and `git diff --cached --check` passed.
+- The release stays open. This pass does not certify Windows, packaging, signing, stores,
+  GitHub jobs, live broadcasting or release performance budgets.

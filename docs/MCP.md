@@ -257,6 +257,28 @@ form on the current sections page, allowing offline layout checks without connec
   accepts the options under `studio.create`. For `filter.create`, pass the layer ID as itemId
   and include name and a preset ID from `studio.filterPresets` in value. Refresh before toggling
   `filter.enabled` with the new filter ID. A source filter affects all scenes sharing that source.
+  `layer.edit` updates source content by kind. `layer.rename` renames the shared input.
+  `layer.duplicate` adds an item referencing that input. `scene.rename` takes a new name.
+  Ask before using `confirm: true` for `layer.remove`, `scene.remove` or `filter.remove`.
+  Removing the last item can remove the input. Filters take a sourceId and a filter itemId.
+  `scene.link` takes a main scene itemId, vertical canvasId and verticalId. Pass null for
+  verticalId to unlink. Links follow program changes while connected, even with Stream closed.
+  Streamerz stores these by UUID. Aitum's own Linked Scenes settings remain separate.
+  Avoid conflicting rules in the two applications.
+- For a live HUD, inspect the scene containing the master to obtain its size. Call
+  `cutout.begin` with sourceId, canvasId and sceneId. Use the draftId as itemId and its revision
+  for `cutout.update` with changes.regionPreset set to `champion`, `abilities` or `hotbar`.
+  Adjust the region to the actual HUD scale. Check the carrier, mask, warnings and live state from
+  `cutout.plan`. Only after review, use the returned revision and planId for `cutout.apply`.
+  Keep the receiptId for undo. Source Clone and Advanced Masks let the user adjust a live copy in OBS.
+- `studio.profile` in `stream_action` samples OBS sources and filters on request.
+  See [OBS profiling](OBS-PROFILER.md) for installation and timing limits.
+- `overlay_add_to_obs` accepts connectionId, scene name and the vertical canvasUuid where applicable.
+  A missing explicit destination fails. Omitting all destination fields targets the program scene.
+  For independent chat, alerts and frame sources, install the `studio` example and select a page
+  and its declared style in `layer.create`. Reuse each input across layouts when the content matches.
+  Check long names, overlapping alerts, face clearance, contrast and HUD visibility at both sizes.
+  A schematic preview alone cannot tell whether a real game element is covered.
 - `overlay_palette`: extracts dominant brand colors from an image or returns WCAG 2.2 contrast ratios and
   built-in palette presets.
 - `overlay_generate`: creates a new overlay from one of the 8 built-in templates (16:9 or 9:16) with
