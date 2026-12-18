@@ -2904,7 +2904,7 @@ pub async fn run(
     let value = if origin == "window" {
         value
     } else {
-        filled = filled_in(engine, value);
+        filled = inspecting(engine, action, filled_in(engine, value), origin).await?;
         &filled
     };
     let request_id = value["requestId"].as_str().unwrap_or_default().to_owned();
@@ -2978,6 +2978,34 @@ fn filled_in(engine: &Engine, value: &Value) -> Value {
         value["requestId"] = format!("auto-{:016x}", crate::math::secure_u64()).into();
     }
     value
+}
+
+/// A layer change an assistant aims at a scene the studio isn't looking at: that scene is inspected
+/// first (as the window does when it is clicked), then the change goes on with the new reading.
+async fn inspecting(engine: &Rc<Engine>, action: &str, value: Value, origin: &str) -> Result<Value, String> {
+    let Some(scene) = value["sceneId"]
+        .as_str()
+        .filter(|_| action.starts_with("layer.") && action != "layer.select")
+        .map(str::to_owned)
+    else {
+        return Ok(value);
+    };
+    let canvas = value["canvasId"].as_str().unwrap_or("main").to_owned();
+    let conn = value["connectionId"].as_str().unwrap_or_default().to_owned();
+    let looking = SNAP.with_borrow(|all| {
+        let target = target_canvas(all.get(&conn)?, &canvas).ok()?;
+        target.inspected.as_ref().map(|name| oid("s", &[name]))
+    });
+    if looking.as_deref() == Some(&*scene) {
+        return Ok(value);
+    }
+    Box::pin(run_inner(engine, "scene.inspect", &scene, &value, origin)).await?;
+    let mut value = value;
+    if let Some((generation, revision)) = SNAP.with_borrow(|all| all.get(&conn).map(|s| (s.generation, s.revision))) {
+        value["generation"] = generation.into();
+        value["revision"] = revision.into();
+    }
+    Ok(value)
 }
 
 fn scope(engine: &Engine, value: &Value) -> Result<String, String> {
@@ -3203,12 +3231,25 @@ async fn run_inner(
         prepared = value.clone();
         if value["kind"] == "overlay" {
             let c = engine.config();
-            let (g, f) = crate::overlays::list(&c)
-                .into_iter()
+            let pages = crate::overlays::list(&c);
+            let (g, f) = pages
+                .iter()
                 .find(|(g, f)| value["group"] == *g && value["file"] == *f)
-                .ok_or(tr("studio.changed"))?;
+                .cloned()
+                .ok_or_else(|| {
+                    // Name the pages that group has, so a wrong file name is fixed in one go.
+                    let have: Vec<&str> = pages
+                        .iter()
+                        .filter(|(g, _)| value["group"] == *g)
+                        .map(|(_, f)| f.as_str())
+                        .collect();
+                    match have.is_empty() {
+                        true => tr("studio.changed").to_owned(),
+                        false => trf("studio.overlay_pages", &[("pages", &have.join(", "))]),
+                    }
+                })?;
             if !c.http.auto_start {
-                return Err(tr("overlays.test.closed").into());
+                return Err(tr("overlays.server_off").into());
             }
             prepared["obsOverlay"] = create::overlay(&c, &g, &f, value)?;
         }
@@ -4783,6 +4824,15 @@ mod tests {
             let sent = obs.requests("CallVendorRequest");
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0]["requestData"]["scene"], "Renamed");
+            // An assistant's own spelling links too; a missing vertical scene is named as such.
+            let spelled = json!({"connectionId":conn,"generation":generation(conn),"revision":3,
+                "verticalCanvasId":"v","verticalSceneId":oid("s",&["Vertical"]),"mainSceneId":main});
+            assert_eq!(links::set(&e, conn, "", &spelled).unwrap()["linked"], true);
+            let missing = json!({"connectionId":conn,"generation":generation(conn),"revision":3,"canvasId":"v"});
+            assert_eq!(
+                links::set(&e, conn, &main, &missing).unwrap_err(),
+                tr("studio.link_needs_vertical")
+            );
             data["verticalId"] = Value::Null;
             links::set(&e, conn, &main, &data).unwrap();
             program_changed(&e, conn, &json!({"sceneUuid":"wide-id"}));
@@ -5201,6 +5251,30 @@ mod tests {
             assert!(bare["requestId"].as_str().is_some_and(|id| id.starts_with("auto-")));
             assert_eq!(super::filled_in(&engine, &old)["revision"], 3);
             visible(false);
+        });
+    }
+
+    #[test]
+    fn an_assistant_layer_change_inspects_its_scene_only_when_the_studio_looks_elsewhere() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            engine.set_obs(obs.clone());
+            let mut s = snap();
+            s.generation = generation("look");
+            s.inspected = Some("Scene".into());
+            SNAP.with_borrow_mut(|all| all.insert("look".into(), s));
+            let here = json!({"connectionId":"look","canvasId":"main","sceneId":oid("s", &["Scene"]),"revision":1});
+            let same = inspecting(&engine, "layer.create", here.clone(), "mcp").await.unwrap();
+            assert_eq!(same, here);
+            let other = json!({"connectionId":"look","canvasId":"main","sceneId":oid("s", &["Nowhere"])});
+            assert!(inspecting(&engine, "layer.create", other.clone(), "mcp").await.is_err());
+            assert_eq!(
+                inspecting(&engine, "scene.create", other.clone(), "mcp").await.unwrap(),
+                other
+            );
+            SNAP.with_borrow_mut(|all| all.remove("look"));
         });
     }
 

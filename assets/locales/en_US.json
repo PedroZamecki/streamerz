@@ -4697,5 +4697,9 @@
   "ai.composer.hint": "Enter to send, Shift+Enter for a new line",
   "overlays.obs.offline": "That OBS isn't connected. Connect it in Stream Apps first.",
   "overlays.obs.no_scene": "OBS has no scene named {scene} there. Create it first (stream_action scene.create with name and canvasId), then add the overlay. Scenes now: {scenes}.",
-  "studio.changed_now": "OBS changed since that reading (now generation {generation}, revision {revision}). Read stream_studio again and retry with the new values."
+  "studio.changed_now": "OBS changed since that reading (now generation {generation}, revision {revision}). Read stream_studio again and retry with the new values.",
+  "studio.link_needs_vertical": "Say which vertical scene with verticalId (its id from stream_studio), or null to unlink.",
+  "studio.link_no_scene": "There is no such scene. Use the scene ids from stream_studio.",
+  "studio.link_no_canvas": "This OBS has no vertical canvas to link to (Aitum Vertical).",
+  "studio.overlay_pages": "That overlay has no such page. Its pages: {pages}."
 }

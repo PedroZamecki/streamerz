@@ -427,9 +427,12 @@ vertical, linked, with alerts and a camera frame" is one job, done in this order
    made in the page with Web Audio. Keep them quiet and short.
 4. For each scene: `stream_action` `scene.create` with `name` and the main `canvasId`, the same on
    the vertical `canvasId` (name it with `Vertical` so it is told apart), then `scene.link` the
-   pair. `scene.create` never switches program.
-5. Put the pages in with `stream_action` `layer.create` `kind: "overlay"` (`group`, `file`,
-   optional `style`). Add a page to the first scene, then reuse its input in the others with
+   pair (`itemId` the main scene, `canvasId` the vertical canvas, `verticalId` the vertical
+   scene). `scene.create` never switches program.
+5. Overlay pages are served by the local HTTP server: if `setup_overview` shows it off, turn it on
+   with `core_action` (domain `integrations`, action `http.enable`). Put the pages in with
+   `stream_action` `layer.create` `kind: "overlay"` (`group`, `file`, optional `style`), after
+   `scene.inspect` of the scene (`scene.create` already inspects the new one). Add a page to the first scene, then reuse its input in the others with
    `kind: "existing"` so they share one feed and queue; move or resize each use with
    `layer.transform`. The vertical frame is smaller and quieter than the horizontal one.
 6. `overlay_shot` each page with test data, `obs_stage_shot` both canvases, `overlay_test` the

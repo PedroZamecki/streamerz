@@ -31,32 +31,52 @@ pub(super) fn model(engine: &Engine, conn: &str, snap: &Snap) -> Vec<Value> {
 }
 
 pub(super) fn set(engine: &Rc<Engine>, conn: &str, id: &str, value: &Value) -> Result<Value, String> {
-    let (k, pair) = SNAP
-        .with_borrow(|all| {
-            let s = all.get(conn)?;
-            if s.stale
-                || value["revision"] != s.revision
-                || value["generation"] != s.generation
-                || value["connectionId"] != conn
-            {
-                return None;
+    // The names an assistant reaches for work too; anything missing says what, not "it changed".
+    let canvas = value.get("canvasId").or_else(|| value.get("verticalCanvasId"));
+    let vertical = value
+        .get("verticalId")
+        .or_else(|| value.get("verticalSceneId"))
+        .ok_or(tr("studio.link_needs_vertical"))?;
+    let id = match id {
+        "" => value["mainSceneId"].as_str().unwrap_or_default(),
+        id => id,
+    };
+    let (k, pair) = SNAP.with_borrow(|all| -> Result<_, String> {
+        let s = all.get(conn).ok_or(tr("studio.changed"))?;
+        if s.stale
+            || value["revision"] != s.revision
+            || value["generation"] != s.generation
+            || value["connectionId"] != conn
+        {
+            return Err(trf(
+                "studio.changed_now",
+                &[
+                    ("generation", &s.generation.to_string()),
+                    ("revision", &s.revision.to_string()),
+                ],
+            ));
+        }
+        let main = scene_name(s, id).ok_or(tr("studio.link_no_scene"))?;
+        let key = key(conn, uuid(s, &main).ok_or(tr("studio.changed"))?);
+        let v = s.portrait.as_deref().ok_or(tr("studio.link_no_canvas"))?;
+        if canvas.is_some_and(|canvas| *canvas != v.canvas_id) {
+            return Err(tr("studio.link_no_canvas").into());
+        }
+        let pair = match vertical {
+            Value::Null => None,
+            other => {
+                let name = other
+                    .as_str()
+                    .and_then(|id| scene_name(v, id))
+                    .ok_or(tr("studio.link_no_scene"))?;
+                Some((
+                    v.canvas_uuid.clone().ok_or(tr("studio.link_no_canvas"))?,
+                    uuid(v, &name).ok_or(tr("studio.changed"))?.to_owned(),
+                ))
             }
-            let main = scene_name(s, id)?;
-            let key = key(conn, uuid(s, &main)?);
-            let v = s.portrait.as_deref()?;
-            if value["canvasId"] != v.canvas_id {
-                return None;
-            }
-            let pair = match value.get("verticalId")? {
-                Value::Null => None,
-                other => {
-                    let name = scene_name(v, other.as_str()?)?;
-                    Some((v.canvas_uuid.clone()?, uuid(v, &name)?.to_owned()))
-                }
-            };
-            Some((key, pair))
-        })
-        .ok_or(tr("studio.changed"))?;
+        };
+        Ok((key, pair))
+    })?;
     let linked = pair.is_some();
     engine.change(move |c| {
         let links = &mut c.window.studio_view.scene_links;
