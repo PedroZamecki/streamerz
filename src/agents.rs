@@ -1020,6 +1020,35 @@ fn toml_header(line: &str) -> Option<Vec<String>> {
     (rest.is_empty() || rest.starts_with('#')).then_some(parts)
 }
 
+/// The MCP servers a Codex `config.toml` sets up (`[mcp_servers.NAME]`, also inline as
+/// `mcp_servers.NAME.command = ...`), each once, in order.
+pub fn codex_servers(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut table: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        let key = if t.starts_with('[') {
+            table = toml_header(t).unwrap_or_default();
+            table.clone()
+        } else if let Some((key, _)) = t.split_once('=').filter(|_| !t.starts_with('#')) {
+            let mut path = table.clone();
+            path.extend(toml_header(&format!("[{}]", key.trim())).unwrap_or_default());
+            path
+        } else {
+            continue;
+        };
+        if key.len() >= 2 && key[0] == "mcp_servers" && !names.contains(&key[1]) {
+            names.push(key[1].clone());
+        }
+    }
+    names
+}
+
+/// Codex's `config.toml` on this computer.
+pub fn codex_config(places: &Places) -> PathBuf {
+    (KINDS.iter().find(|k| k.id == "codex").expect("codex").file)(places)
+}
+
 /// Where `[mcp_servers.NAME]` (and its subtables) sits in a TOML text: start and end bytes.
 fn toml_block(text: &str, name: &str) -> Option<(usize, usize)> {
     let ours = |h: &[String]| h.len() >= 2 && h[0] == "mcp_servers" && h[1] == name;
@@ -1486,6 +1515,14 @@ mod tests {
             .contains("[mcp_servers.streamerz]"));
         assert_eq!(std::fs::read_dir(real.parent().unwrap()).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_servers_are_found_however_they_are_written() {
+        let text = "model = \"x\"\n[mcp_servers.serena]\ncommand = \"uvx\"\n[mcp_servers.\"ai-memory\"]\n\
+            [mcp_servers.serena.env]\nA = \"1\"\n[hooks.state]\nmcp_servers = 1\n[profiles.a]\n\
+            [mcp_servers]\nheadroom.command = \"h\"\n# mcp_servers.gone.command = 1\n";
+        assert_eq!(super::codex_servers(text), ["serena", "ai-memory", "headroom"]);
     }
 
     #[test]

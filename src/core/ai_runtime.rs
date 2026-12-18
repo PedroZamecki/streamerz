@@ -137,14 +137,25 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 .map(|(key, value)| format!("{key} = {}", toml_text(value)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let args = vec![
-                "exec".into(),
+            // A resumed turn keeps the conversation; `resume` takes no `--sandbox`, so the config key.
+            let mut args: Vec<String> = vec!["exec".into()];
+            if turn.resume.is_some() {
+                args.push("resume".into());
+            }
+            args.extend([
                 "--json".into(),
                 "--skip-git-repo-check".into(),
-                "--sandbox".into(),
-                "read-only".into(),
+                "-c".into(),
+                "sandbox_mode=\"read-only\"".into(),
                 "-c".into(),
                 "approval_policy=\"never\"".into(),
+                // Codex asks before an MCP call and `never` turns that into a refusal: Streamerz's
+                // own gate already lets reads through and asks the user before changes.
+                "-c".into(),
+                "mcp_servers.streamerz.default_tools_approval_mode=\"approve\"".into(),
+                // A call can wait for the streamer to allow it: Codex's own minute is too short.
+                "-c".into(),
+                "mcp_servers.streamerz.tool_timeout_sec=3600".into(),
                 "-c".into(),
                 format!("mcp_servers.streamerz.command={}", toml_text(&turn.mcp.command)),
                 "-c".into(),
@@ -159,12 +170,92 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 ),
                 "-c".into(),
                 format!("mcp_servers.streamerz.env={{ {env} }}"),
-                "-".into(),
-            ];
+            ]);
+            if let Some(resume) = &turn.resume {
+                args.push(resume.clone());
+            }
+            args.push("-".into());
             (args, None)
         }
         Adapter::Acp(args) => (args.clone(), None),
     }
+}
+
+/// Codex features that would give the agent more than Streamerz's tools (the user's apps, plugins,
+/// hooks, a shell, images, other agents, a browser, memories), or that start or share MCP servers
+/// in ways a resumed turn can miss them.
+const CODEX_OFF: &[&str] = &[
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "hooks",
+    "shell_tool",
+    "shell_snapshot",
+    "image_generation",
+    "multi_agent",
+    "multi_agent_v2",
+    "goals",
+    "browser_use",
+    "browser_use_external",
+    "in_app_browser",
+    "computer_use",
+    "memories",
+    "skill_mcp_dependency_install",
+    "mcp_lazy_stdio_startup",
+    "mcp_connection_sharing",
+];
+
+/// What keeps a Codex turn to Streamerz's tools while the user's own config (model, account) stays:
+/// the features above that this Codex has (`features list`: a name it doesn't know stops it), no web
+/// search, and every other MCP server of the user's `config.toml` turned off.
+pub fn codex_lockdown(features: &str, servers: &[String]) -> Vec<String> {
+    let known: Vec<&str> = features
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let mut args = vec!["-c".to_owned(), "web_search=\"disabled\"".to_owned()];
+    for feature in CODEX_OFF.iter().filter(|feature| known.contains(feature)) {
+        args.push("-c".into());
+        args.push(format!("features.{feature}=false"));
+    }
+    // `-c` takes bare keys only; a name that needs quotes can't be named there.
+    let bare = |name: &str| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    for server in servers.iter().filter(|server| *server != "streamerz" && bare(server)) {
+        args.push("-c".into());
+        args.push(format!("mcp_servers.{server}.enabled=false"));
+    }
+    args
+}
+
+/// The lockdown for this Codex program: its feature list is read once per run.
+async fn codex_args(program: &Path) -> Vec<String> {
+    thread_local! {
+        static FEATURES: std::cell::RefCell<std::collections::HashMap<PathBuf, String>> = Default::default();
+    }
+    let cached = FEATURES.with(|known| known.borrow().get(program).cloned());
+    let features = match cached {
+        Some(features) => features,
+        None => {
+            let mut child = command(program, &["features".into(), "list".into()], &std::env::temp_dir());
+            let listed = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                child.stdin(std::process::Stdio::null()).output(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+            FEATURES.with(|known| known.borrow_mut().insert(program.to_owned(), listed.clone()));
+            listed
+        }
+    };
+    let config = crate::agents::codex_config(&crate::agents::Places::here());
+    let servers = std::fs::read_to_string(config)
+        .map(|text| crate::agents::codex_servers(&text))
+        .unwrap_or_default();
+    codex_lockdown(&features, &servers)
 }
 
 /// The text of a tool result as agents give it: a string, or a list of text parts.
@@ -348,7 +439,11 @@ impl Backend for Agent {
     fn run(&self, turn: Turn, sink: Sink, stop: Rc<Notify>) -> LocalBoxFuture<'static, Result<(), String>> {
         let agent = self.clone();
         Box::pin(async move {
-            let (args, config) = arguments(&agent.adapter, &turn);
+            let (mut args, config) = arguments(&agent.adapter, &turn);
+            if agent.adapter == Adapter::Codex {
+                let at = if turn.resume.is_some() { 2 } else { 1 };
+                args.splice(at..at, codex_args(&agent.program).await);
+            }
             if let Some(config) = config {
                 std::fs::write(turn.cwd.join("mcp.json"), config.to_string()).map_err(|e| e.to_string())?;
             }
@@ -703,12 +798,52 @@ pub mod tests {
     fn codex_runs_read_only_with_the_scoped_server() {
         let (args, config) = arguments(&Adapter::Codex, &turn());
         assert!(config.is_none());
-        assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
         assert!(args
             .iter()
             .any(|a| a == "mcp_servers.streamerz.command=\"/opt/Streamerz\""));
         assert!(args.iter().any(|a| a.contains("STREAMERZ_ASSISTANT = \"t0k\"")));
         assert_eq!(args.last().unwrap(), "-");
+        assert_eq!(args[1], "--json");
+    }
+
+    #[test]
+    fn codex_is_kept_to_streamerz_tools_with_only_the_switches_it_knows() {
+        let features =
+            "apps                stable  true\nhooks  stable true\nshell_tool stable true\nfast_mode stable true\n";
+        let servers = ["serena".to_owned(), "streamerz".to_owned(), "ai-memory".to_owned()];
+        let args = codex_lockdown(features, &servers);
+        for wanted in [
+            "features.apps=false",
+            "features.hooks=false",
+            "features.shell_tool=false",
+            "web_search=\"disabled\"",
+            "mcp_servers.serena.enabled=false",
+            "mcp_servers.ai-memory.enabled=false",
+        ] {
+            assert!(args.iter().any(|a| a == wanted), "{wanted}");
+        }
+        // Unknown to this Codex, or Streamerz's own server: left alone.
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("browser_use") || a.contains("fast_mode")));
+        assert!(!args.iter().any(|a| a.contains("mcp_servers.streamerz")));
+        assert!(args.chunks(2).all(|pair| pair[0] == "-c"));
+    }
+
+    #[test]
+    fn codex_lets_streamerz_gate_its_tools_and_resumes_the_chat() {
+        let (args, _) = arguments(&Adapter::Codex, &turn());
+        assert!(args
+            .iter()
+            .any(|a| a == "mcp_servers.streamerz.default_tools_approval_mode=\"approve\""));
+        assert!(args.iter().any(|a| a == "mcp_servers.streamerz.tool_timeout_sec=3600"));
+        let mut resumed = turn();
+        resumed.resume = Some("01a2-thread".into());
+        let (args, _) = arguments(&Adapter::Codex, &resumed);
+        assert_eq!(&args[..2], ["exec", "resume"]);
+        assert_eq!(&args[args.len() - 2..], ["01a2-thread", "-"]);
+        assert!(!args.iter().any(|a| a == "--sandbox"));
     }
 
     #[test]
