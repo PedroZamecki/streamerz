@@ -8,6 +8,7 @@ use crate::theme::{
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{InputEvent, Textarea, TextareaState},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     switch::Switch,
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
 };
@@ -69,8 +70,8 @@ fn button_position(anchor: Option<Point<f32>>, viewport: Size<Pixels>) -> Point<
 fn bubble_bounds(button: Point<Pixels>, viewport: Size<Pixels>) -> Bounds<Pixels> {
     let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
     let (x, y) = (f32::from(button.x), f32::from(button.y));
-    let width = (w - 32.).clamp(300., 400.).min((w - INSET * 2.).max(0.));
-    let height = (h - 110.).clamp(340., 560.).min((h - BOTTOM - INSET).max(0.));
+    let width = (w - 32.).clamp(300., 480.).min((w - INSET * 2.).max(0.));
+    let height = (h - 180.).clamp(340., 680.).min((h - BOTTOM - INSET).max(0.));
     let right = x + BUTTON / 2. >= w / 2.;
     let aligned = if right { x + BUTTON - width } else { x };
     let left = aligned.clamp(INSET, (w - width - INSET).max(INSET));
@@ -236,6 +237,25 @@ impl Render for AiLauncher {
     }
 }
 
+/// The order a chat reads in: a turn's answer after what it did, since the core adds the answer
+/// (to stream into it) when the turn starts.
+fn reading_order(timeline: &[Value]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(timeline.len());
+    let mut held: Option<usize> = None;
+    for (index, entry) in timeline.iter().enumerate() {
+        if entry["kind"] == "assistant" {
+            order.extend(held.replace(index));
+            continue;
+        }
+        if held.is_some_and(|answer| timeline[answer]["turnId"] != entry["turnId"]) {
+            order.extend(held.take());
+        }
+        order.push(index);
+    }
+    order.extend(held);
+    order
+}
+
 pub struct AiDrawer {
     model: Value,
     composer: Entity<TextareaState>,
@@ -250,6 +270,10 @@ pub struct AiDrawer {
     sending: bool,
     notice: Option<String>,
     scroll: ScrollHandle,
+    /// The next answer moves the chat to its end: the user sent something, or was already there.
+    stick: bool,
+    /// Groups of finished tool calls the user opened (the id of each group's first call).
+    open_runs: std::collections::HashSet<String>,
     _subscription: Subscription,
 }
 
@@ -271,7 +295,7 @@ impl AiDrawer {
     ) -> Self {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(2, 6)
+                .auto_grow(2, 10)
                 .submit_on_enter(true)
                 .placeholder(tr("ai.composer.placeholder"))
         });
@@ -299,6 +323,8 @@ impl AiDrawer {
             sending: false,
             notice: None,
             scroll: ScrollHandle::new(),
+            stick: true,
+            open_runs: Default::default(),
             _subscription: subscription,
         };
         drawer.read();
@@ -367,11 +393,18 @@ impl AiDrawer {
                         self.act("take_draft", json!({}));
                     }
                 }
+                // Follow the answer only while the reader is at the end: reading back stays put.
+                let (offset, max) = (self.scroll.offset(), self.scroll.max_offset());
+                let at_end = f32::from(-offset.y) >= f32::from(max.y) - 48.;
+                let moved = value["sessionId"] != self.model["sessionId"];
                 if value["timeline"].as_array().is_some_and(|entries| !entries.is_empty()) {
-                    self.scroll.scroll_to_bottom();
+                    if self.stick || at_end || moved {
+                        self.scroll.scroll_to_bottom();
+                    }
                 } else {
                     self.scroll.set_offset(Point::default());
                 }
+                self.stick = false;
                 self.model = value;
                 cx.notify();
             }
@@ -406,6 +439,7 @@ impl AiDrawer {
             return;
         }
         self.sending = true;
+        self.stick = true;
         self.act(
             "send",
             json!({"text": text, "origin": self.origin, "sessionId": self.model["sessionId"],
@@ -416,6 +450,116 @@ impl AiDrawer {
 
     fn busy(&self) -> bool {
         matches!(self.model["state"].as_str(), Some("streaming" | "review" | "stopping"))
+    }
+
+    /// The chat's last request again, or a nudge to carry on with it, without retyping anything.
+    fn again(&mut self, carry_on: bool, cx: &mut Context<Self>) {
+        if self.sending || self.busy() {
+            return;
+        }
+        self.sending = true;
+        self.stick = true;
+        let chat =
+            json!({"origin": self.origin, "sessionId": self.model["sessionId"], "agentId": self.model["agentId"]});
+        if carry_on {
+            let mut value = chat;
+            value["text"] = tr("ai.continue.prompt").into();
+            self.act("send", value);
+        } else {
+            self.act("retry", chat);
+        }
+        cx.notify();
+    }
+
+    /// Puts a sent request back in the message box to change it and send it again.
+    fn edit(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    /// Small quiet buttons under a message, shown while the pointer is over it (the right click has them too).
+    fn message_bar(&self, index: usize, text: &str, user: bool, last: bool, cx: &mut Context<Self>) -> Div {
+        let group = SharedString::from(format!("ai-msg-{index}"));
+        let button = |n: usize, icon: &str, label: &'static str| {
+            Button::new(("ai-msg-act", index * 4 + n))
+                .ghost()
+                .xsmall()
+                .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                .tooltip(label)
+                .accessibility_label(label)
+        };
+        let copy = text.to_owned();
+        let mut bar = div()
+            .flex()
+            .gap(px(2.))
+            .when(user, |bar| bar.self_end())
+            .invisible()
+            .group_hover(group, |style| style.visible())
+            .child(button(0, "copy", tr("ai.copy")).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+            }));
+        if user {
+            let text = text.to_owned();
+            bar = bar.child(
+                button(1, "pencil", tr("ai.edit"))
+                    .on_click(cx.listener(move |drawer, _, window, cx| drawer.edit(&text, window, cx))),
+            );
+        } else if last && !self.busy() {
+            bar = bar.child(
+                button(2, "rotate-ccw", tr("ai.retry"))
+                    .on_click(cx.listener(|drawer, _, _, cx| drawer.again(false, cx))),
+            );
+        }
+        bar
+    }
+
+    /// A message with its buttons and the same actions on a right click.
+    fn with_actions(
+        &self,
+        index: usize,
+        text: String,
+        user: bool,
+        last: bool,
+        body: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bar = self.message_bar(index, &text, user, last, cx);
+        let view = cx.entity().downgrade();
+        let retry = last && !user && !self.busy();
+        div()
+            .id(("ai-msg", index))
+            .group(SharedString::from(format!("ai-msg-{index}")))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w_full()
+            .min_w_0()
+            .child(body)
+            .child(bar)
+            .context_menu(move |menu, _, _| {
+                let item = |label: &'static str, icon: &str| {
+                    PopupMenuItem::new(label).icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                };
+                let copy = text.clone();
+                let mut menu = menu.item(item(tr("ai.copy"), "copy").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                }));
+                if user {
+                    let (view, text) = (view.clone(), text.clone());
+                    menu = menu.item(item(tr("ai.edit"), "pencil").on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |drawer, cx| drawer.edit(&text, window, cx));
+                    }));
+                } else if retry {
+                    let view = view.clone();
+                    menu = menu.item(item(tr("ai.retry"), "rotate-ccw").on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |drawer, cx| drawer.again(false, cx));
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
     }
 
     /// The exact text that would go with the next message, and how much was held back.
@@ -601,23 +745,27 @@ impl AiDrawer {
             )
     }
 
-    fn entry(&self, index: usize, entry: &Value, cx: &mut Context<Self>) -> AnyElement {
+    fn entry(&self, index: usize, entry: &Value, last: bool, cx: &mut Context<Self>) -> AnyElement {
         let id = format!("ai-entry-{index}");
         match entry["kind"].as_str().unwrap_or_default() {
-            "user" => div()
-                .id(SharedString::from(id))
-                .self_end()
-                .max_w(relative(0.85))
-                .px(px(SPACE_MD))
-                .py(px(SPACE_SM))
-                .rounded(px(16.))
-                .bg(crate::theme::badge_bg(cx))
-                .child(entry["text"].as_str().unwrap_or_default().to_owned())
-                .into_any_element(),
+            "user" => {
+                let text = entry["text"].as_str().unwrap_or_default().to_owned();
+                let bubble = div()
+                    .id(SharedString::from(id.clone()))
+                    .self_end()
+                    .max_w(relative(0.85))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .rounded(px(16.))
+                    .bg(crate::theme::badge_bg(cx))
+                    .child(super::markdown::plain(&id, &text))
+                    .into_any_element();
+                self.with_actions(index, text, true, false, bubble, cx)
+            }
             "assistant" => {
                 let text = entry["markdown"].as_str().unwrap_or_default().to_owned();
                 let streaming = entry["state"] == "streaming";
-                div()
+                let answer = div()
                     .id(SharedString::from(id.clone()))
                     .w_full()
                     .min_w_0()
@@ -634,9 +782,14 @@ impl AiDrawer {
                             .child(tr("ai.thinking"))
                             .into_any_element()
                     } else {
-                        super::markdown::view(&id, text, cx).into_any_element()
+                        super::markdown::view(&id, text.clone(), cx).into_any_element()
                     })
-                    .into_any_element()
+                    .into_any_element();
+                if streaming || text.is_empty() {
+                    answer
+                } else {
+                    self.with_actions(index, text, false, last, answer, cx)
+                }
             }
             kind => {
                 // A tool call or a question about one: what, how it went, and what can be done.
@@ -652,8 +805,10 @@ impl AiDrawer {
                 } else {
                     entry["name"].as_str().unwrap_or_default().to_owned()
                 };
+                // A failure says what went wrong; the arguments are one click away in the prompt history.
+                let failed = entry["state"] == "error";
                 let detail = [
-                    entry["argsSummary"].as_str(),
+                    entry["argsSummary"].as_str().filter(|_| !failed),
                     entry["resultSummary"].as_str(),
                     entry["after"].as_str(),
                 ]
@@ -732,6 +887,52 @@ impl AiDrawer {
                     .into_any_element()
             }
         }
+    }
+
+    /// One quiet line for finished tool calls in a row; a click shows or hides them.
+    fn tools_line(&self, index: usize, count: usize, key: &str, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let key = key.to_owned();
+        let label = if count == 1 {
+            tr("ai.tools.used_one").to_owned()
+        } else {
+            trf("ai.tools.used", &[("count", &count.to_string())])
+        };
+        let (icon, color) = super::health::appearance("up", cx);
+        div()
+            .id(("ai-tools", index))
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .h(px(28.))
+            .px(px(SPACE_SM))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(FONT_CAPTION))
+            .text_color(crate::theme::quiet(cx))
+            .hover(|style| style.bg(crate::theme::row_surface(cx)))
+            .on_click(cx.listener(move |drawer, _, _, cx| {
+                if !drawer.open_runs.remove(&key) {
+                    drawer.open_runs.insert(key.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::empty()
+                    .path(if open {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    })
+                    .size(px(14.)),
+            )
+            .child(
+                Icon::empty()
+                    .path(format!("icons/{icon}.svg"))
+                    .size(px(12.))
+                    .text_color(color),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .into_any_element()
     }
 
     fn starters(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -976,23 +1177,62 @@ impl AiDrawer {
                     .flex()
                     .items_center()
                     .gap(px(SPACE_SM))
-                    .child(
+                    .child({
+                        // What happens to a change: a choice with its meaning, not a button that toggles.
+                        let view = cx.entity().downgrade();
                         Button::new("ai-mode")
-                            .outline()
-                            .rounded(px(16.))
+                            .ghost()
                             .small()
+                            .icon(Icon::empty().path(if direct { "icons/zap.svg" } else { "icons/shield.svg" }))
                             .label(if direct {
                                 tr("ai.mode.direct")
                             } else {
                                 tr("ai.mode.ask")
                             })
-                            .tooltip(tr("mcp.assistant.approval_about"))
-                            .on_click(cx.listener(move |drawer, _, _, cx| {
-                                drawer.act("set_mode", json!({"mode": if direct { "confirm" } else { "direct" }}));
-                                cx.notify();
-                            })),
+                            .dropdown_caret(true)
+                            .tooltip(if direct {
+                                tr("ai.mode.direct_about")
+                            } else {
+                                tr("ai.mode.confirm_about")
+                            })
+                            .dropdown_menu(move |menu, _, _| {
+                                let pick = |mode: &'static str, label: &'static str, about: &'static str, on: bool| {
+                                    let view = view.clone();
+                                    PopupMenuItem::element(move |_, cx| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .max_w(px(260.))
+                                            .child(div().font_weight(FontWeight::BOLD).child(label))
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_CAPTION))
+                                                    .line_height(px(LINE_CAPTION))
+                                                    .text_color(crate::theme::quiet(cx))
+                                                    .child(about),
+                                            )
+                                    })
+                                    .checked(on)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view.update(cx, |drawer, cx| {
+                                            drawer.act("set_mode", json!({"mode": mode}));
+                                            cx.notify();
+                                        });
+                                    })
+                                };
+                                menu.item(pick("confirm", tr("ai.mode.ask"), tr("ai.mode.confirm_about"), !direct))
+                                    .item(pick("direct", tr("ai.mode.direct"), tr("ai.mode.direct_about"), direct))
+                            })
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(FONT_CAPTION))
+                            .text_color(crate::theme::quiet(cx))
+                            .child(tr("ai.composer.hint")),
                     )
-                    .child(div().flex_1())
                     .child(if busy {
                         Button::new("ai-stop")
                             .h(px(CONTROL_HEIGHT))
@@ -1064,8 +1304,38 @@ impl Render for AiDrawer {
                 }
             }
         }
-        for (index, entry) in timeline.iter().enumerate() {
-            body = body.child(self.entry(index, entry, cx));
+        let last_answer = timeline.iter().rposition(|entry| entry["kind"] == "assistant");
+        let order = reading_order(timeline);
+        let routine = |entry: &Value| {
+            matches!(
+                (entry["kind"].as_str(), entry["state"].as_str()),
+                (Some("tool"), Some("done")) | (Some("confirmation"), Some("approved"))
+            )
+        };
+        let mut at = 0;
+        while at < order.len() {
+            // Finished calls in a row fold into one line; running, failed and waiting ones stay in view.
+            let run = order[at..].iter().take_while(|&&i| routine(&timeline[i])).count();
+            if run >= 2 {
+                let first = order[at];
+                let key = timeline[first]["id"].as_str().unwrap_or_default().to_owned();
+                let open = self.open_runs.contains(&key);
+                let calls = order[at..at + run]
+                    .iter()
+                    .filter(|&&i| timeline[i]["kind"] == "tool")
+                    .count();
+                body = body.child(self.tools_line(first, calls.max(1), &key, open, cx));
+                if open {
+                    for &i in &order[at..at + run] {
+                        body = body.child(self.entry(i, &timeline[i], false, cx));
+                    }
+                }
+                at += run;
+                continue;
+            }
+            let i = order[at];
+            body = body.child(self.entry(i, &timeline[i], Some(i) == last_answer, cx));
+            at += 1;
         }
         if let Some(error) = self.model["error"].as_object() {
             let detail = error
@@ -1073,7 +1343,37 @@ impl Render for AiDrawer {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            body = body.child(super::notice::warn("ai-error", &detail, cx));
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_SM))
+                    .child(super::notice::warn("ai-error", &detail, cx))
+                    .when(!self.busy(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    Button::new("ai-retry")
+                                        .small()
+                                        .primary()
+                                        .icon(Icon::empty().path("icons/rotate-ccw.svg"))
+                                        .label(tr("ai.retry"))
+                                        .disabled(self.sending)
+                                        .on_click(cx.listener(|drawer, _, _, cx| drawer.again(false, cx))),
+                                )
+                                .child(
+                                    Button::new("ai-continue")
+                                        .small()
+                                        .outline()
+                                        .label(tr("ai.continue"))
+                                        .disabled(self.sending)
+                                        .on_click(cx.listener(|drawer, _, _, cx| drawer.again(true, cx))),
+                                ),
+                        )
+                    }),
+            );
         }
         body = body
             .when_some(self.notice.clone(), |el, notice| {
@@ -1176,6 +1476,23 @@ mod tests {
     use gpui_kit::{point, px, size};
 
     #[test]
+    fn each_answer_reads_after_what_its_turn_did() {
+        let e = |kind: &str, turn: &str| serde_json::json!({"kind": kind, "turnId": turn});
+        let timeline = [
+            e("user", "t1"),
+            e("assistant", "t1"),
+            e("tool", "t1"),
+            e("confirmation", "t1"),
+            e("tool", "t1"),
+            e("user", "t2"),
+            e("assistant", "t2"),
+            e("tool", "t2"),
+        ];
+        assert_eq!(super::reading_order(&timeline), [0, 2, 3, 4, 1, 5, 7, 6]);
+        assert_eq!(super::reading_order(&timeline[..2]), [0, 1]);
+    }
+
+    #[test]
     fn a_five_pixel_move_commits_to_a_drag_even_if_the_pointer_returns() {
         let mut press = Press {
             pointer: point(px(30.), px(40.)),
@@ -1227,7 +1544,10 @@ mod tests {
                             || chat.top() >= at.y + px(BUTTON + GAP)
                     );
                     if ry != 0.5 {
-                        assert_eq!(chat.size, size(px(400.), px(560.)));
+                        // Up to 480 by 680, leaving the button and the bottom bar clear.
+                        let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
+                        let want = size(px((w - 32.).clamp(300., 480.)), px((h - 180.).clamp(340., 680.)));
+                        assert_eq!(chat.size, want);
                         if rx == 0. {
                             assert_eq!(chat.left(), at.x);
                         } else if rx == 1. {

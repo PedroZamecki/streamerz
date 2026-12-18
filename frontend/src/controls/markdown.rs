@@ -82,8 +82,37 @@ pub fn inline(id: &str, text: impl Into<SharedString>) -> TextView {
         .on_link_click(open_link)
 }
 
+/// Text as Markdown that shows exactly as typed: its symbols escaped and its line breaks kept.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push_str("  \n");
+        }
+        for c in line.chars() {
+            if "\\`*_{}[]()<>#+-.!|~&=".contains(c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// What someone typed, selectable and copyable like the rest of the text, shown as typed.
+pub fn plain(id: &str, text: &str) -> TextView {
+    inline(id, escape(text))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_text_keeps_its_symbols_and_lines() {
+        assert_eq!(super::escape("*hi* [a](b)"), "\\*hi\\* \\[a\\]\\(b\\)");
+        assert_eq!(super::escape("# 5min - done\nnext"), "\\# 5min \\- done  \nnext");
+        assert_eq!(super::escape("@ZameckiCode"), "@ZameckiCode");
+    }
+
     #[test]
     fn only_web_and_mail_links_open() {
         for url in [
