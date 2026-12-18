@@ -1,0 +1,128 @@
+{
+  "scenes": [
+    {
+      "name": "Starting Soon",
+      "layers": [
+        "background.html",
+        "starting.html",
+        "alerts.html"
+      ],
+      "vertical": [
+        "background-vertical.html",
+        "starting-vertical.html",
+        "alerts-vertical.html"
+      ]
+    },
+    {
+      "name": "Just Chatting",
+      "layers": [
+        "background.html",
+        "@camera",
+        "frame.html",
+        "chat.html",
+        "labels.html",
+        "alerts.html"
+      ],
+      "camera": {
+        "x": 76,
+        "y": 148,
+        "w": 1248,
+        "h": 702
+      },
+      "vertical": [
+        "background-vertical.html",
+        "@camera",
+        "frame-vertical.html",
+        "chat-vertical.html",
+        "labels-vertical.html",
+        "alerts-vertical.html"
+      ],
+      "verticalCamera": {
+        "x": 52,
+        "y": 204,
+        "w": 976,
+        "h": 549
+      }
+    },
+    {
+      "name": "Gaming",
+      "layers": [
+        "@camera",
+        "corner.html",
+        "labels.html",
+        "alerts.html"
+      ],
+      "camera": {
+        "x": 64,
+        "y": 616,
+        "w": 432,
+        "h": 243
+      },
+      "vertical": [
+        "@camera",
+        "corner-vertical.html",
+        "labels-vertical.html",
+        "alerts-vertical.html"
+      ],
+      "verticalCamera": {
+        "x": 56,
+        "y": 226,
+        "w": 400,
+        "h": 225
+      }
+    },
+    {
+      "name": "Reacts",
+      "layers": [
+        "@camera",
+        "corner.html",
+        "labels.html",
+        "alerts.html"
+      ],
+      "camera": {
+        "x": 64,
+        "y": 616,
+        "w": 432,
+        "h": 243
+      },
+      "vertical": [
+        "@camera",
+        "corner-vertical.html",
+        "labels-vertical.html",
+        "alerts-vertical.html"
+      ],
+      "verticalCamera": {
+        "x": 56,
+        "y": 226,
+        "w": 400,
+        "h": 225
+      }
+    },
+    {
+      "name": "Ending Soon",
+      "layers": [
+        "background.html",
+        "ending.html",
+        "alerts.html"
+      ],
+      "vertical": [
+        "background-vertical.html",
+        "ending-vertical.html",
+        "alerts-vertical.html"
+      ]
+    },
+    {
+      "name": "BRB",
+      "layers": [
+        "background.html",
+        "brb.html",
+        "alerts.html"
+      ],
+      "vertical": [
+        "background-vertical.html",
+        "brb-vertical.html",
+        "alerts-vertical.html"
+      ]
+    }
+  ]
+}

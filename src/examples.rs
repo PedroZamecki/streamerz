@@ -102,6 +102,7 @@ pub const ALL: &[Example] = &[
         "style.css"
     ),
     theme!("theme-matrix"),
+    theme!("theme-afterglow"),
 ];
 
 /// The last bundled Chat pages shipped before package imports recorded file digests.
