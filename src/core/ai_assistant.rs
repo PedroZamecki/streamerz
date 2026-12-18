@@ -643,7 +643,11 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
                     .entries
                     .iter()
                     .take(skip)
-                    .filter(|entry| pending.iter().any(|id| entry["id"] == *id))
+                    .filter(|entry| {
+                        // What was asked and answered always shows: a long build pushes only its steps out.
+                        matches!(entry["kind"].as_str(), Some("user" | "assistant"))
+                            || pending.iter().any(|id| entry["id"] == *id)
+                    })
                     .cloned()
                     .collect();
                 shown.extend(session.entries.iter().skip(skip).cloned());
@@ -1774,6 +1778,30 @@ mod tests {
             assert!(prompt.ends_with("What can I do here?"));
             // The chat keeps the frozen summary, not the packet.
             assert!(!model.to_string().contains("page-context"));
+            use_backend(None);
+            shut_down();
+        });
+    }
+
+    #[test]
+    fn a_long_build_keeps_its_question_and_answer_in_view() {
+        crate::engine::tests::run(async {
+            shut_down();
+            let engine = engine(true);
+            let calls = (0..PAGE + 8).map(|_| ("list_actions", json!({}))).collect();
+            fake(&engine, calls, false);
+            send(&engine, &json!({"agentId": "fake", "text": "Build it all"})).unwrap();
+            settle().await;
+            let model = read(&engine, &json!({}));
+            assert_eq!(model["older"], true);
+            let kinds: Vec<&str> = model["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds[..2], ["user", "assistant"], "{kinds:?}");
+            assert_eq!(model["timeline"][1]["markdown"], "Hello there");
             use_backend(None);
             shut_down();
         });
