@@ -92,7 +92,8 @@ try {
   // A dev instance starts with the HTTP server off: the pages are served by it.
   await ask({ request: "StreamerzSave", what: "server_http", item: { autoStart: true, address: "127.0.0.1", port: 7495 } });
   const examples = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
-  check(examples.length === 25, "examples listed: " + examples.map(r => r.id).join(", "));
+  const themes = ["Matrix"];
+  check(examples.length === 25 + themes.length, "examples listed: " + examples.map(r => r.id).join(", "));
   for (const e of examples) check((await act("add_example", e.id, "overlay_examples")).status === "ok", `example ${e.id} added`);
   const again = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
   check(again.every(r => r.cells[2] === "Added" && r.can.add_example === false), "every example says it is here");
@@ -133,6 +134,40 @@ try {
     if (file === "index")
       check(await t.js("document.querySelector('section').getBoundingClientRect().top > document.querySelector('header').getBoundingClientRect().bottom"), "the portrait alert clears the camera and nameplate");
     await done(t, "studio-" + file);
+  }
+
+  // Full-canvas themes. A burst must leave both messages visible, including during entrance animations.
+  for (const group of themes) {
+    for (const [suffix, w, h] of [["", 1920, 1080], ["-vertical", 1080, 1920]]) {
+      for (const page of ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat"]) {
+        const file = page + suffix;
+        t = await open(group, w, h, file + ".html");
+        check(t.used, group + " " + file + " is listening");
+        const sample = events => ask({ request: "StreamerzOverlay", op: "test", overlay: group, events });
+        if (page === "chat") {
+          await sample(["First", "Second"].map(user => ["Chat.Line", { platform: "kick", user, text: "Welcome!" }]));
+          check(await t.until("document.querySelectorAll('.sz-line').length >= 2"), group + " keeps both messages");
+        } else if (page === "alerts" || page === "labels") {
+          await sample([["Chat.Alert", { platform: "kick", kind: "follow", user: "River", icon: "heart" }]]);
+          check(await t.until("document.body.innerText.includes('River')"), group + " shows the test follower");
+          const stored = await ask({ request: "StreamerzGroupVariables", group });
+          check(!stored.values.latestFollower, group + " leaves the test out of the saved names");
+        } else if (page === "frame" || page === "corner") {
+          check(await t.until("document.querySelector('section')?.offsetWidth > 0"), group + " reads the camera rectangle");
+          check(await t.js(`(() => {
+            const text = document.querySelector("address span"), box = document.querySelector("section");
+            const original = text.textContent;
+            text.textContent = "W".repeat(70);
+            const fits = text.getBoundingClientRect().right <= box.getBoundingClientRect().right;
+            text.textContent = original;
+            return fits;
+          })()`), group + " keeps long handles inside the frame");
+        } else if (page === "starting") {
+          check(await t.until("document.querySelector('p')?.textContent.includes(':')"), group + " counts down");
+        }
+        await done(t, "theme-" + group.toLowerCase() + "-" + file);
+      }
+    }
   }
 
   // Now playing: the song of the Spotify app on this computer when it runs (cover, length, place),

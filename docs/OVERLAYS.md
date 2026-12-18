@@ -109,6 +109,7 @@ page. Each one is short and commented, made to be read:
 | Read chat aloud | The chat spoken in the browser source, one message after another, with a caption of who is read | `streamerz.chat`, `streamerz.speak` (`voice.speak`), live controls Reading and Skip |
 | Studio layers | Chat, event alerts and a camera frame as separate OBS sources, or one full layout | A shared Style setting, per-source URL options, clear chat and skip alert controls |
 | Countdown to | Counts down to a day and time, then says so with a sound; Try the end shows it now | `datetime`, `textStyle`, `position`, `animation`, `gradient`, `percent`, `sound` and `button` settings, `streamerz.css`, `streamerz.place`, `streamerz.animate` |
+| Matrix | Green code rain, a terminal countdown and a camera with rotating socials | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 
 Their source is in `assets/examples/<name>`: a `template.json` and a `files` folder, exactly what a
 `.streamerz` file holds when unpacked. `dev/test-examples.mjs` opens each one in a browser.

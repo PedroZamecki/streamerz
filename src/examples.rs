@@ -33,6 +33,39 @@ macro_rules! example {
     };
 }
 
+// Each theme installs as a self-contained set of browser sources.
+macro_rules! theme {
+    ($slug:literal) => {
+        example!(
+            $slug,
+            "background.html",
+            "starting.html",
+            "brb.html",
+            "ending.html",
+            "frame.html",
+            "corner.html",
+            "labels.html",
+            "alerts.html",
+            "chat.html",
+            "background-vertical.html",
+            "starting-vertical.html",
+            "brb-vertical.html",
+            "ending-vertical.html",
+            "frame-vertical.html",
+            "corner-vertical.html",
+            "labels-vertical.html",
+            "alerts-vertical.html",
+            "chat-vertical.html",
+            "scenes.json",
+            "theme.js",
+            "theme.css",
+            "sky.js",
+            "instagram.svg",
+            "x.svg"
+        )
+    };
+}
+
 /// In the order they are listed: the simplest to read first.
 pub const ALL: &[Example] = &[
     example!("clock", "index.html"),
@@ -68,6 +101,7 @@ pub const ALL: &[Example] = &[
         "studio.js",
         "style.css"
     ),
+    theme!("theme-matrix"),
 ];
 
 /// The last bundled Chat pages shipped before package imports recorded file digests.

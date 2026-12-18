@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 
 function readExample(rel) {
   const html = readFileSync(new URL("../assets/examples/" + rel, import.meta.url), "utf8");
@@ -1563,3 +1563,74 @@ test("Studio style and camera placement follow Settings unless pinned by the sou
     assert.ok(frame.main.classList.contains("bottom"));
   }
 });
+
+const examples = new URL("../assets/examples/", import.meta.url);
+for (const theme of readdirSync(examples).filter(name => name.startsWith("theme-"))) {
+  const read = file => readFileSync(new URL(theme + "/" + file, examples), "utf8");
+  const { meta } = JSON.parse(read("template.json"));
+  const settings = Object.fromEntries(meta.variables.map(v => [v.name, v.default]));
+  function open(page) {
+    const h = harness({ settings });
+    h.document.body.dataset = { page, canvas: "horizontal" };
+    h.document.addEventListener = () => {};
+    h.ctx.addEventListener = h.document.body.addEventListener;
+    vm.runInContext(read("files/theme.js"), h.ctx);
+    return h;
+  }
+
+  test(theme + ": each scene uses full-size pages and ends with alerts", () => {
+    const { scenes } = JSON.parse(read("files/scenes.json"));
+    assert.equal(scenes.length, 6);
+    for (const scene of scenes) {
+      for (const [layers, camera, suffix, width, height] of [
+        ["layers", "camera", "", 1920, 1080], ["vertical", "verticalCamera", "-vertical", 1080, 1920],
+      ]) {
+        assert.equal(scene[layers].at(-1), "alerts" + suffix + ".html");
+        for (const file of scene[layers]) {
+          if (file === "@camera") {
+            const { x, y, w, h } = scene[camera];
+            assert.ok(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= width && y + h <= height);
+          } else {
+            const page = meta.template.pages.find(p => p.file === file);
+            assert.deepEqual([page.width, page.height], [width, height]);
+          }
+        }
+      }
+    }
+  });
+
+  test(theme + ": the countdown finishes and restarts on activation", () => {
+    const h = open("starting");
+    const body = h.document.body;
+    assert.equal(body.querySelector("p").textContent, "05:00");
+    h.advance(300000);
+    h.runDueTimers();
+    assert.equal(body.querySelector("em").textContent, "now");
+    body.dispatch("obsSourceActiveChanged", { detail: { active: true } });
+    assert.equal(body.querySelector("p").textContent, "05:00");
+  });
+
+  test(theme + ": queue alerts, save Twitch and Kick names and leave tests out", () => {
+    const h = open("alerts");
+    h.streamerz.testing = true;
+    h.emitAlert({ platform: "kick", kind: "follow", user: "Test" });
+    h.streamerz.testing = false;
+    h.emitAlert({ platform: "youtube", kind: "superchat", user: "Extra" });
+    assert.deepEqual(h.sets, []);
+    const body = h.document.body;
+    assert.equal(body.querySelector("b").textContent, "Test");
+    body.querySelector("aside").dispatch("animationend");
+    assert.equal(body.querySelector("b").textContent, "Extra");
+    for (const [platform, kind, name] of [
+      ["twitch", "follow", "latestFollower"], ["kick", "giftbomb", "latestSubscriber"],
+      ["kick", "cheer", "latestCheerer"], ["twitch", "donation", "latestDonator"],
+    ]) {
+      h.emitAlert({ platform, kind, user: kind });
+      assert.deepEqual(h.sets.at(-1), { name, value: kind });
+    }
+    const labels = open("labels");
+    labels.emitSettings(Object.fromEntries(h.sets.map(({ name, value }) => [name, value])));
+    assert.deepEqual(labels.document.body.querySelectorAll("b").map(el => el.textContent),
+      ["follow", "giftbomb", "cheer", "donation"]);
+  });
+}
