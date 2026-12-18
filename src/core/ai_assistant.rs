@@ -951,6 +951,28 @@ fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
     Ok(json!({"state": "accepted", "sessionId": session, "turnId": turn_id}))
 }
 
+/// A tool call as the streamer reads it in a question: the operation it runs (`stream_action`'s
+/// `action`, `connection`'s too) and what it is about, so "Allow stream_action?" becomes
+/// "Allow scene.create: BRB?".
+fn what_it_does(name: &str, args: &Value) -> String {
+    let op = ["action", "op", "operation"]
+        .iter()
+        .find_map(|key| args[*key].as_str().filter(|text| !text.is_empty()));
+    let mut about: Vec<&str> = Vec::new();
+    for key in ["name", "overlay", "scene", "title", "kind"] {
+        let found = args[key].as_str().or_else(|| args["value"][key].as_str());
+        if let Some(found) = found.filter(|text| !text.is_empty() && !about.contains(text)) {
+            about.push(found);
+        }
+    }
+    let mut text = op.unwrap_or(name).to_owned();
+    if !about.is_empty() {
+        text.push_str(": ");
+        text.extend(about[..about.len().min(2)].join(", ").chars().take(80));
+    }
+    text
+}
+
 /// The redacted arguments of a tool call as labelled fields, and a one-line summary.
 fn args_of(args: &Value) -> (Vec<Value>, String) {
     let mut args = args.clone();
@@ -1189,7 +1211,7 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
     // Asked: a card in the chat and the core's own question, answered only from the window.
     let (fields, summary) = args_of(args);
     let effect = mcp_tools::effect(name);
-    let operation = trf("ai.confirm.operation", &[("tool", name)]);
+    let operation = trf("ai.confirm.operation", &[("tool", &what_it_does(name, args))]);
     let rows: Vec<Value> = fields
         .iter()
         .map(|field| json!({"icon": "braces", "label": field["label"], "detail": field["value"].as_str().map(str::to_owned).unwrap_or_else(|| field["value"].to_string())}))
@@ -1582,6 +1604,27 @@ pub fn test_agent(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_question_names_the_change_not_only_the_tool() {
+        use serde_json::json;
+        assert_eq!(
+            super::what_it_does(
+                "stream_action",
+                &json!({"action": "scene.create", "value": {"name": "BRB", "canvasId": "main"}})
+            ),
+            "scene.create: BRB"
+        );
+        assert_eq!(
+            super::what_it_does("overlay_add_to_obs", &json!({"overlay": "Matrix", "scene": "BRB"})),
+            "overlay_add_to_obs: Matrix, BRB"
+        );
+        assert_eq!(
+            super::what_it_does("connection", &json!({"action": "connect", "kind": "obs_connection"})),
+            "connect: obs_connection"
+        );
+        assert_eq!(super::what_it_does("doctor", &json!({})), "doctor");
+    }
+
     use super::*;
     use std::cell::Cell;
 
