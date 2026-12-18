@@ -1,5 +1,6 @@
 //! Virtualized rows with shared action definitions for buttons and context menus.
 
+use super::layer::OnTop;
 use crate::i18n::tr;
 use crate::i18n::trf;
 use gpui_kit::component::{
@@ -902,6 +903,8 @@ impl TableDelegate for Rows {
                         .cursor_pointer()
                         .tooltip(super::tip::tip(tip, on_page))
                         .child(label)
+                        // A link in the row: it opens, the row isn't also picked (or edited on a double click).
+                        .keeps_presses()
                         .on_click(move |_, window, cx| handler(Action::Custom(0), row, window, cx)),
                 );
                 for (index, cmd) in commands.iter().enumerate().filter(|(_, c)| c["inline"] == true) {
@@ -912,6 +915,7 @@ impl TableDelegate for Rows {
                         .ghost()
                         .disabled(cmd["enabled"] == false)
                         .tooltip(label)
+                        .keeps_presses()
                         .on_click(move |_, window, cx| handler(Action::Custom(index), row, window, cx));
                     cell = cell.child(super::body::with_body(button, cmd["icon"].as_str(), None, cx));
                 }
@@ -926,22 +930,29 @@ impl TableDelegate for Rows {
                     .icon(action.row_icon(&self.model, Some(row)))
                     .tooltip(value["tip"].as_str().unwrap_or_default().to_owned())
                     .disabled(!action.enabled(&self.model, Some(row)))
+                    .keeps_presses()
                     .on_click(move |_, window, cx| handler(action, row, window, cx))
                     .into_any_element();
             }
             if let Some(checked) = value.as_bool() {
                 let action = self.action.clone();
-                return Switch::new(("row-switch", row))
-                    .small()
-                    .accessibility_label(record["name"].as_str().unwrap_or_default().to_owned())
-                    .checked(checked)
-                    .disabled(
-                        self.model["switchToggle"] != true
-                            && !Action::base_actions(&self.model)
-                                .iter()
-                                .any(|action| matches!(action, Action::Toggle)),
+                // Turned in place: the row isn't also picked, nor edited by a quick second turn.
+                return div()
+                    .flex()
+                    .keeps_presses()
+                    .child(
+                        Switch::new(("row-switch", row))
+                            .small()
+                            .accessibility_label(record["name"].as_str().unwrap_or_default().to_owned())
+                            .checked(checked)
+                            .disabled(
+                                self.model["switchToggle"] != true
+                                    && !Action::base_actions(&self.model)
+                                        .iter()
+                                        .any(|action| matches!(action, Action::Toggle)),
+                            )
+                            .on_click(move |_, window, cx| action(Action::Toggle, row, window, cx)),
                     )
-                    .on_click(move |_, window, cx| action(Action::Toggle, row, window, cx))
                     .into_any_element();
             }
             if let Some(platforms) = value["platforms"].as_array() {
@@ -1170,6 +1181,7 @@ impl TableDelegate for Rows {
                     .ghost()
                     .icon(Icon::empty().path("icons/ellipsis.svg"))
                     .accessibility_label(tr("lists.groups_menu"))
+                    .keeps_presses()
                     .dropdown_menu(move |menu, _, _| ops.menu(&group, menu)),
             ),
         )

@@ -1,5 +1,6 @@
 //! A searchable tree with a button bar and a right-click menu, drawn from any model of nodes and
 //! buttons. The core decides what the rows and buttons mean; a page decides what a press does.
+use super::layer::OnTop;
 use super::rows::KeyMenu;
 use super::slot::Slot;
 use crate::i18n::tr;
@@ -942,6 +943,8 @@ impl Render for TreePane {
                                         .ghost()
                                         .icon(Icon::empty().path("icons/ellipsis.svg"))
                                         .accessibility_label(tr("lists.groups_menu"))
+                                        // Its menu opens; the row isn't also picked, nor opened on a double click.
+                                        .keeps_presses()
                                         .dropdown_menu(move |menu, _, cx| match menu_owner.upgrade() {
                                             Some(pane) => row_menu(pane.read(cx), &menu_owner, &menu_id, menu),
                                             None => menu,

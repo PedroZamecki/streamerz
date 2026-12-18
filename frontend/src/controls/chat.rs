@@ -6,6 +6,7 @@
 //! the page asks for the ones it shows and draws them when they land.
 use super::emotes::{EmotePicker, Picked};
 use super::images::{Pictures, MAX_PENDING};
+use super::layer::OnTop;
 use super::sections::Sections;
 use crate::send;
 use crate::theme::{
@@ -2751,7 +2752,9 @@ impl ChatView {
             .border_color(theme.border)
             .bg(theme.popover)
             .invisible()
-            .group_hover(group.clone(), |style| style.visible());
+            .group_hover(group.clone(), |style| style.visible())
+            // Over the sender's name: Reply replies, it never also opens their card.
+            .keeps_presses();
         for (index, act) in acts.iter().enumerate() {
             let tip = texts[act.as_str()].as_str().unwrap_or_default().to_owned();
             let icon = act_icon(act, line["platform"].as_str().unwrap_or_default());
@@ -3818,6 +3821,7 @@ impl ChatView {
                             .px(px(SPACE_MD))
                             .py(px(SPACE_XS))
                             .rounded_full()
+                            .occlude()
                             .bg(cx.theme().secondary)
                             .border_1()
                             .border_color(cx.theme().border)

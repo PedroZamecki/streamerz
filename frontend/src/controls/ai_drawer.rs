@@ -1,5 +1,6 @@
 //! Floating launcher and chat. The embedded workspace shares the conversation controls.
 //! The core owns the transcript and agent.
+use super::layer::OnTop;
 use crate::i18n::{tr, trf};
 use crate::send;
 use crate::theme::{
@@ -134,30 +135,31 @@ impl Render for AiLauncher {
         let viewport = window.viewport_size();
         let at = button_position(self.anchor, viewport);
         let open = self.drawer.is_some();
-        let button = Bounds::new(at, size(px(BUTTON), px(BUTTON)));
         let surface = cx.theme().background;
         let accent = cx.theme().primary;
         let (_, color) = super::health::appearance(self.health.unwrap_or("standby"), cx);
         let mut layer = div().absolute().inset_0();
         if let Some(drawer) = &self.drawer {
             let bounds = bubble_bounds(at, viewport);
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(bounds.origin.x)
-                    .top(bounds.origin.y)
-                    .w(bounds.size.width)
-                    .h(bounds.size.height)
-                    .occlude()
-                    .rounded(px(12.))
-                    .shadow_lg()
-                    .on_mouse_down_out(move |event, window, cx| {
-                        if !button.contains(&event.position) && !window.has_active_dialog(cx) {
-                            window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
-                        }
-                    })
-                    .child(drawer.clone()),
-            );
+            // A press outside closes it, but not one on its own menus where they hang past its edge.
+            layer = layer
+                .child(super::layer::dismiss_layer(|window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(bounds.origin.x)
+                        .top(bounds.origin.y)
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
+                        .occlude()
+                        .rounded(px(12.))
+                        .shadow_lg()
+                        .child(drawer.clone()),
+                );
         }
         let fab = div()
             .id("ask-ai")
@@ -497,6 +499,7 @@ impl AiDrawer {
             .when(user, |bar| bar.self_end())
             .invisible()
             .group_hover(group, |style| style.visible())
+            .keeps_presses()
             .child(button(0, "copy", tr("ai.copy")).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
             }));
@@ -1195,7 +1198,8 @@ impl AiDrawer {
                             } else {
                                 tr("ai.mode.confirm_about")
                             })
-                            .dropdown_menu(move |menu, _, _| {
+                            // It sits at the foot of the bubble: the menu opens upward, inside it.
+                            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                                 let pick = |mode: &'static str, label: &'static str, about: &'static str, on: bool| {
                                     let view = view.clone();
                                     PopupMenuItem::element(move |_, cx| {

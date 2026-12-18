@@ -143,11 +143,21 @@ new that others could use, add it to the right module (or a new one) first, then
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
 | A tooltip on a page's row, line or cell | `tip.rs` (`tip(text, on_page)`, with `on_page` read once per render): hidden when a dialog opened while it waited (a double-click that opens an editor) | `Tooltip::new(..).build` in a closure, which GPUI shows over the dialog |
+| Something over or inside another thing that takes clicks (a hover bar, a button in a row), or a floating panel that closes on a press outside | `layer.rs` (`keeps_presses`, `dismiss_layer`), or `occlude` for what is always shown | a press that reaches two things, or an outside check by rectangle |
 
 A section with `"card": true` uses the shared bordered frame, 16px padding and 12px between cards. Use a logo or Lucide icon, a heading and optional Health with the reason on hover. Summary cards keep their headline, chips, lines and footer buttons. Identity and service cards show a name or purpose, a short detail and their own actions below a divider. At 752px of available content width they use two equal columns. Below that they stack. Keep an odd last card one column wide. Cards of labelled rows use the wider layout. A dialog always has one column. Use plain labelled rows for settings.
 
 Scrolling: the wheel scrolls what is under the pointer when it can scroll (a list, a text view), else the
 page. Keep the thumb visible whenever content overflows, including horizontal mixer strips and zoomed canvases. A list that has nothing to scroll passes the wheel on. A page never has blank room to scroll into.
+
+Click order: a press goes to the topmost thing under the pointer, and only to it. A button in a row acts
+alone: the row isn't also picked, and a quick second press never also opens the row's editor. What floats
+over something else takes its own presses: always shown (a pill over a list, a popup, a panel) it uses
+`occlude`, so nothing under it is hovered or pressed; shown only on hover (a line's actions over the sender's
+name) it uses `keeps_presses`, since `occlude` would hide it. A floating panel closes on a press outside
+through `dismiss_layer`, never by its own rectangle: its menus can hang past its edge and still take their
+clicks. A dropdown at the foot of a panel opens upward, inside it. The right button still reaches the row,
+for its menu.
 
 Dialogs: always inside the app's window, in its middle, over the window dimmed (no window of their own:
 those land anywhere on Wayland and tiling desktops, and could be opened twice). Only one can be in front:
