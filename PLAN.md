@@ -16,6 +16,22 @@
 - [x] Inspect scenes independently on Main and Aitum Vertical. Add existing sources across canvases by UUID. Compare the two OBS layouts in the README and website.
 - [x] Stream page audit. Start in Dual when available, fit by aspect ratio, expose scrollbars and Add, create OBS color filters from Stream and MCP, and give the assistant the selected canvas and filter context.
 
+### Ask AI, simpler and faster
+
+Decided 2026-12-22 with the user.
+
+- [x] One small panel, resizable, with the agent, the model and how hard it thinks beside the message box.
+  Another agent goes on with the same chat.
+- [x] Three permissions: confirm changes, apply directly, full access. Full access never asks, and only the
+  window can give it. "Always allow in this chat" covers one operation.
+- [x] Status by colour on the button, and a sound when it finishes, needs an answer or fails (can be off).
+- [x] 14 recipes with their steps for the agent, the streamer's own beside them, and `recipes` for any MCP client.
+- [x] 16 sounds that come with Streamerz, for overlays, actions and the assistant, drawn by code.
+- [x] Faster: the agent loads tools when it needs them (109,000 to 20,000 tokens at the start), text shows as it
+  is written, pages are shortened to 32 KB and sent once.
+- [x] Builds: our own code isn't optimized in development builds (`docs/TESTING.md`, "Builds without optimization").
+- [ ] Later: split the main crate (1.17), undo for more than actions, tool names in Portuguese.
+
 ### Final run: recover by itself, parts kept up to date, only what you use
 
 Decided 2026-12-22. While a stream is live nobody troubleshoots, so the rule is: keep trying quietly, answer

@@ -1369,3 +1369,41 @@ program IDs stay unchanged during inspection. Do not start an output.
   intrinsic `_udiv128` missing in Clang. Verified the OBS entry points. Native Windows
   builds, loading, installation permissions, signing, distribution packages, GitHub jobs
   and broadcasts were not tested. Version 1.16 stays open.
+
+### Builds without optimization (2026-12-22)
+
+The main crate alone took about 1,700 s of processor time at `opt-level = 1`. The `fast` and `ci-test` profiles now
+leave our own crates at 0 and keep the dependencies at 2. Measured on 12 cores with other work running, so
+the numbers are rough.
+
+| Step | Before | After |
+| --- | --- | --- |
+| Our crates, test build from nothing | 395 s | 163 s |
+| Our crates, `fast` build from nothing | not measured alone | 107 s |
+| `fast` build after a one-line edit | not measured again | 28 s |
+| Test build after an edit | not measured again | 42 s |
+| Running the core tests | 53 s | 53 s |
+
+- Don't measure CPU or memory with these builds: only a release build counts.
+- A test program run by hand needs `RUST_MIN_STACK=8388608`. Cargo sets it from `.cargo/config.toml`.
+- `sccache` helps with the dependencies: a second folder, worktree or a clean takes them from the cache.
+  Our own crates are incremental, which it can't keep. Set `rustc-wrapper` in `~/.cargo/config.toml`, never in
+  the repository.
+- An editor or assistant that runs `cargo check` on save needs its own target folder, or it makes every build wait.
+
+### Ask AI (2026-12-22)
+
+- Core 1,793 tests, window 246, the other crates 56, clippy with warnings as errors, and the Windows type check.
+- `dev/ui-smoke.py` in English and Portuguese, and the light layout. It asks a pretend agent
+  (`dev/pretend-agent.py`, the real broker and tools, no provider) for a command: another client can't allow
+  it, Allow runs it, and with Full access a command is made and deleted with no question.
+- `dev/mcp_smoke.py`: 127 tools. `dev/test-examples.mjs`: every check passed, with the new sounds.
+- Real agents, one short question that uses a tool, then a second one in the same chat:
+
+| Agent | First text | Whole answer | Second answer |
+| --- | --- | --- | --- |
+| Claude Haiku | 5.0 s | 5.9 s | 2.4 s |
+| Codex, GPT-5.6-Luna, low | 9.9 s | 10.9 s | 3.1 s |
+
+- Tokens at the start of a Claude chat: 109,216 before, 20,352 after.
+- Not tested: OpenCode and Gemini answering for real, and the sounds on Windows and macOS.
