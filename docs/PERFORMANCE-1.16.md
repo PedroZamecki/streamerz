@@ -3,7 +3,59 @@
 December 22, 2026, Linux x86_64, 12 threads. Hot paths of a busy chat, the previews and the pipe to the window.
 Earlier work is in [Memory experiments](MEMORY-EXPERIMENTS.md) and [Memory Saver](MEMORY-SAVER.md).
 
-## Method
+## The real cost, release builds
+
+The first pass (below) measured test builds. This is 1.15.0 as published against 1.16.0 built here with the
+same profile (`dev/busy.py`, 5 rounds in turns on one fast core, medians; "Before" is 1.16.0 with the first pass only):
+
+| Chat | Build | Start | CPU to start | CPU a message | Slowest message | Written | Own memory |
+|---|---|---:|---:|---:|---:|---:|---:|
+| New, 4,000 messages | 1.15.0 | 21 ms | 15 ms | 44 us | 7.8 ms | 5.1 MB | 3.4 MB |
+| | Before | 20 ms | 14 ms | 41 us | 8.4 ms | 5.6 MB | 3.4 MB |
+| | 1.16.0 | 20 ms | 14 ms | 22 us | 1.2 ms | 0.4 MB | 3.4 MB |
+| 20,000 people saved, 1,500 messages | 1.15.0 | 113 ms | 101 ms | 80 us | 12.5 ms | 128.6 MB | 11.3 MB |
+| | Before | 111 ms | 103 ms | 73 us | 11.2 ms | 128.6 MB | 11.3 MB |
+| | 1.16.0 | 50 ms | 44 ms | 28 us | 0.9 ms | 0.4 MB | 9.3 MB |
+
+CPU a message includes the test's own request. The first pass gave 7 to 9% here, not the 24 to 33% of the
+test builds: the compiler already did part of it, and saving Community hid the rest. The second pass:
+
+| Change | File | What it does | Risk |
+|---|---|---|---|
+| Community saves add only what changed | `src/engine/community/journal.rs` | A due save appends the people who spoke to `community.changes`, and the file is written whole on quit, or once the changes outgrow it | Medium: the changes name the exact file they follow, so they never go on a restored or older one. They are not flushed one by one: a power cut can lose the last half minute, a crash loses nothing more than before |
+| Records are kept as read | `src/engine/community/users.rs` | A start checks each person instead of unpacking and packing them again | Low: a file written another way takes the long path |
+| People are indexed by hash | `src/engine/community/users.rs` | 2 MB less with 20,000 people, and one who gets a channel no longer indexes everybody again | Low |
+| JSON objects hash with foldhash | `patches/serde_json` | SipHash was a fifth of a busy chat's CPU | Low: random per process, the crate's own choice without std |
+| The first letter rules a command out | `src/commands.rs` | Half the lookups for each command a message isn't | Low: tested against the full rule |
+| ISO times are written directly | `crates/streamerz-common/src/fmt.rs` | No pattern to read for every message and event | Low: tested against the pattern |
+
+## Hidden, release builds
+
+`dev/hidden.py`, each run with its own copy of the program:
+
+| Version | With | Hidden RSS | Of it its own | Idle CPU |
+|---|---|---:|---:|---:|
+| 1.15.0 | alone | 6.7 MB | 0.7 MB | 0.00% |
+| 1.16.0 | alone | 6.4 MB | 0.6 MB | 0.00% |
+| 1.15.0 | OBS | 13.5 MB | 2.6 MB | 0.00% |
+| 1.16.0 | OBS | 13.8 MB | 2.6 MB | 0.00% |
+| 1.15.0 | only Kick on | 6.6 MB | 0.7 MB | 0.00% |
+| 1.16.0 | only Kick on | 6.6 MB | 0.7 MB | 0.00% |
+
+Earlier numbers of this pass (17 to 25 MB) were wrong: the script ran several copies of one file at once, and
+the system never takes back pages that two running programs share. The same happens when an assistant keeps
+`Streamerz --mcp` running beside it: those pages are counted for both.
+
+## Open window
+
+On the real GPU (headless sway), two runs each. Nothing changed by more than the runs differ:
+
+| Version | Window RSS | Window PSS | Idle CPU | 50 messages a second: window | program |
+|---|---:|---:|---:|---:|---:|
+| 1.15.0 | 53 MB | 38 MB | 0.00% | 13.5 to 13.9% | 5.6 to 5.9% |
+| 1.16.0 | 53 to 54 MB | 39 MB | 0.00% | 12.9 to 14.0% | 4.8 to 5.1% |
+
+## First pass: method
 
 - Bench: the same small test compiled into the code before (`d54d96d3`) and after, `ci-test` profile
   (opt-level 1). The two programs ran in turns, 16 rounds each, 5 trials a round. The tables show the median.
@@ -14,7 +66,7 @@ Earlier work is in [Memory experiments](MEMORY-EXPERIMENTS.md) and [Memory Saver
 - Measured before the branch moved onto the final `release/1.16.0`. The history-off shortcut got one more
   condition afterwards (see its risk). The numbers were not taken again.
 
-## Applied
+## First pass: applied
 
 | Change | File | Workload | Before | After | Risk |
 |---|---|---|---:|---:|---|
@@ -35,7 +87,7 @@ Earlier work is in [Memory experiments](MEMORY-EXPERIMENTS.md) and [Memory Saver
 | Studio pictures read their settings in place | `src/core/obs_studio.rs` | 50,000 reads, 16 layers set | 205 ms | 0.3 ms | Low: about 4 microseconds a picture |
 | Pipe reader gives a long message's memory back | `src/core/protocol.rs` | Kept after a 1 MB message | 1,024 KB | 64 KB | Low |
 
-## The whole program
+## First pass: the whole program, test builds
 
 Hidden, `ci-test` build, no accounts, own config folder, 5,000 messages through the development WebSocket,
 three runs each in turns (medians). It includes the WebSocket and Community work, and a few small edits that
@@ -47,30 +99,13 @@ were later dropped.
 | 5,000 Twitch users, history off | 0.49 s | 0.37 s | 37.2 MiB | 37.2 MiB |
 | 25 Kick users, history on | 0.52 s | 0.39 s | 34.7 MiB | 34.4 MiB |
 
-- CPU for a busy chat fell by about 24 to 33%. Memory did not change by more than the runs differ.
+- CPU for a busy chat fell by about 24 to 33% in these builds; see the release numbers above. Memory did not change by more than the runs differ.
 - Start to a listening server: about 22 ms before and after. Idle CPU over 2 seconds: 0 before and after.
-
-## Hidden, release builds
-
-`dev/hidden.py` with `STREAMERZ_VERSION` set. Three runs each:
-
-| Version | With | Hidden RSS | Of it its own | Idle CPU |
-|---|---|---:|---:|---:|
-| 1.15.0 | alone | 16.5 to 16.9 MB | 0.7 MB | 0.00% |
-| 1.16.0 | alone | 17.0 to 18.9 MB | 0.7 to 0.8 MB | 0.00% |
-| 1.15.0 | OBS | 22.1 to 22.4 MB | 2.6 MB | 0.00% |
-| 1.16.0 | OBS | 23.8 to 25.4 MB | 2.7 MB | 0.00% |
-| 1.15.0 | only Kick on | 16.0 to 16.9 MB | 0.7 MB | 0.00% |
-| 1.16.0 | only Kick on | 18.0 to 19.7 MB | 0.7 MB | 0.00% |
-
-The memory Streamerz holds itself did not grow. The rest is pages of the program file, which is 3 MB bigger
-(38.2 to 41.2 MB) and which the system drops when it needs the room. With OBS the highest run is 0.4 MB over
-the 25 MB budget. The own part was read in two of the three runs.
 
 ## Not measured
 
 - The budget with a real Twitch login and a real OBS (the table above uses `dev/fake_obs.py`).
-- Memory of the open window, Windows, and real chats.
+- Windows, and real chats.
 
 ## Tried and dropped
 
@@ -83,11 +118,11 @@ the 25 MB budget. The own part was read in two of the three runs.
 
 ## Trade-offs not taken
 
-The savings here are estimates or unknown, not measurements.
+The savings here are estimates, unless they say measured.
 
 | Idea | Would save | Would cost | Recommendation |
 |---|---|---|---|
 | Keep compiled patterns on each command, not in a shared list of 64 | Compiling again past 64 patterns | More code when commands change | No, unless someone has that many |
-| Build the release for speed instead of size (it uses `opt-level = "z"`), for all or some crates | CPU in a busy chat, not known | A bigger program, and memory with it | Measure with a release build first |
+| Build our own code for speed (`opt-level = "s"`), not size | 14% of a busy chat's CPU, measured | A program of 58.5 MB instead of 41.4, and 11.5 MB more memory in use | No |
+| Leave out the unwind tables | 4.7 MB of the file, no memory | Crash dumps of the system can't be read | No |
 | Send previews to the window as raw bytes, not as text in JSON | About a quarter of the preview traffic and its decoding | A second kind of message in the pipe, on both sides | Later, if the preview shows up in a profile |
-| Write Community less often in a busy chat (now at the 50th change, or a minute after the last save) | Disk writes and CPU | Up to that much more lost in a crash | Owner's decision |
