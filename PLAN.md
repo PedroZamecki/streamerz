@@ -45,8 +45,8 @@ late rather than never, and speak up only when a person has to do something.
   `streamerz-relay` and `streamerz-obs` (the module, moved out of `plugins/obs`). Same rules in each: protected
   `main`, pull request with a `ci-ok` gate, conventional commits, automatic signed releases. Each part's release has a
   `component.json` (version, protocol range, oldest desktop) so the desktop picks the newest one that fits.
-- [ ] **Performance pass** with measured before and after numbers, trade-offs written down.
-- [ ] **Outside reviews**: design and architecture, performance, and a last code review.
+- [x] **Performance pass** with measured before and after numbers, trade-offs written down (`docs/PERFORMANCE-1.16.md`).
+- [x] **Outside reviews**: design and architecture, performance, and a last code review.
 
 Each repository releases by itself. `release/1.16.0` here goes with `feat/release-1.16` in `streamerz-web`, TikTok extension 1.7.0 and OBS module 1.0.0; the desktop works with older ones too.
 
