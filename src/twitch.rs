@@ -1012,7 +1012,7 @@ impl Runner {
     async fn run(mut self) {
         let start = {
             let t = &self.cfg.borrow().twitch;
-            !t.manual_connect && (t.broadcaster.is_some() || !t.channel.trim().is_empty())
+            self.engine.uses("twitch") && !t.manual_connect && (t.broadcaster.is_some() || !t.channel.trim().is_empty())
         };
         if start {
             self.connect_eventsub().await;
@@ -1035,6 +1035,7 @@ impl Runner {
             self.refresh_if_needed().await;
         }
         match cmd {
+            TwitchCmd::Connect if !self.engine.uses("twitch") => {}
             TwitchCmd::Connect => {
                 self.connect_eventsub().await;
             }
@@ -1512,7 +1513,7 @@ async fn view_retry(
 ) -> Option<Duration> {
     use crate::core::status::{record_failure, Failure};
     if error.contains("No user found") {
-        record_failure("twitch", Failure::Connect);
+        record_failure("twitch", Failure::NotFound);
         return None;
     }
     if error.contains("HTTP 401") {

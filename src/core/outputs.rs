@@ -55,6 +55,11 @@ thread_local! {
     static STREAMING: RefCell<HashMap<String, Vec<(String, std::time::Instant)>>> = RefCell::default();
 }
 
+/// Whether OBS is streaming anywhere now, to a service Streamerz knows or not.
+pub fn streaming() -> bool {
+    STREAMING.with_borrow(|all| !all.is_empty())
+}
+
 /// Since when OBS has been streaming to this platform (the earliest connection that does), if it is.
 pub fn streaming_to(platform: &str) -> Option<std::time::Instant> {
     STREAMING.with_borrow(|all| {
@@ -73,7 +78,8 @@ fn set_streaming(connection: &str, inventory: &Inventory, now: std::time::Instan
         .outputs
         .iter()
         .filter(|o| o.active == Some(true))
-        .filter_map(|o| o.platform.clone())
+        // A service it doesn't know has no name, and still counts as streaming.
+        .map(|o| o.platform.clone().unwrap_or_default())
         .collect();
     live.sort();
     live.dedup();
@@ -718,6 +724,7 @@ mod tests {
             &inv(&[("TikTok", Some(true)), ("Main stream", Some(true))]),
             t0
         ));
+        assert!(streaming());
         assert_eq!(streaming_to("tiktok"), Some(t0));
         assert_eq!(streaming_to("youtube"), None);
         // Read again later: TikTok keeps its start, YouTube begins now.
@@ -739,6 +746,7 @@ mod tests {
         assert_eq!(streaming_to("tiktok"), None);
         set_streaming(conn, &inv(&[("YouTube", Some(true))]), t1);
         forget_streaming(conn);
+        assert!(!streaming());
         assert_eq!(streaming_to("youtube"), None);
     }
 

@@ -1,5 +1,6 @@
 //! The connections that are set up, and how many are up: the status line every frontend shows.
 
+use super::recover::Outlook;
 use crate::{
     engine::Engine,
     i18n::{tr, trf},
@@ -15,6 +16,8 @@ pub enum Failure {
     Handshake,
     Closed,
     Bind,
+    /// The channel doesn't exist: trying again won't find it.
+    NotFound,
 }
 
 thread_local! {
@@ -47,6 +50,18 @@ pub fn clear_failure(key: &str) {
     }
 }
 
+/// What a connection that isn't up needs, when it failed.
+fn outlook(config: &crate::Config, connection: &Connection) -> Option<Outlook> {
+    if connection.up || connection.standby {
+        return None;
+    }
+    let reason = FAILURES.with_borrow(|items| {
+        let found = items.iter().find(|(id, _, _)| *id == connection.key);
+        found.map(|(_, reason, _)| *reason)
+    })?;
+    Some(super::recover::outlook(config, &connection.key, reason))
+}
+
 pub fn failure(key: &str) -> Option<Value> {
     FAILURES.with_borrow(|items| {
         items.iter().find(|(id, _, _)| id == key).map(|(_, reason, when)| {
@@ -55,12 +70,14 @@ pub fn failure(key: &str) -> Option<Value> {
                 Failure::Handshake => "handshake",
                 Failure::Closed => "closed",
                 Failure::Bind => "bind",
+                Failure::NotFound => "not_found",
             };
             let reason = tr(match reason {
                 Failure::Connect => "conns.failure.connect",
                 Failure::Handshake => "conns.failure.handshake",
                 Failure::Closed => "conns.failure.closed",
                 Failure::Bind => "conns.failure.bind",
+                Failure::NotFound => "conns.failure.not_found",
             });
             let time = crate::fmt::shown_clock(*when);
             json!({"kind": kind, "reason": reason, "at": when, "text": trf("conns.failure.at", &[("reason", reason), ("time", &time)])})
@@ -182,6 +199,10 @@ fn list(engine: &Rc<Engine>) -> Vec<Connection> {
             });
         }
     }
+    out.retain(|connection| {
+        let id = connection.key.split(':').next().unwrap_or_default();
+        super::modules::on(&config, id)
+    });
     out
 }
 
@@ -198,8 +219,30 @@ pub fn summary(engine: &Rc<Engine>) -> Value {
         .filter(|connection| !connection.up && connection.standby)
         .count();
     let total = connections.len();
+    let config = engine.config();
+    let outlooks: Vec<Option<Outlook>> = connections.iter().map(|c| outlook(&config, c)).collect();
+    drop(config);
+    let with = |wanted: Outlook| {
+        let mut names = connections
+            .iter()
+            .zip(&outlooks)
+            .filter(|(_, found)| **found == Some(wanted));
+        (names.next().map(|(c, _)| c.name.as_str()), names.count() + 1)
+    };
+    // One that needs a person comes first, by name. Then the ones being tried again. Then the count.
+    let (needs, passing) = (with(Outlook::NeedsYou), with(Outlook::Passing));
+    let said = |one: &'static str, many: &'static str, (name, count): (Option<&str>, usize)| {
+        name.map(|name| match count {
+            1 => trf(one, &[("name", name)]),
+            _ => trf(many, &[("count", &count.to_string())]),
+        })
+    };
+    let needs = said("conns.needs_you", "conns.need_you", needs).map(|text| ("attention", text));
+    let passing = said("conns.reconnecting_one", "conns.reconnecting_many", passing).map(|text| ("busy", text));
     let (health, text) = if total == 0 {
         ("unset", tr("conns.nothing_set_up").to_owned())
+    } else if let Some(said) = needs.or(passing) {
+        said
     } else {
         let health = match (up, standby) {
             (0, 0) => "off",
@@ -226,7 +269,7 @@ pub fn summary(engine: &Rc<Engine>) -> Value {
         )
     };
     json!({"health": health, "text": text, "up": up, "total": total, "activeErrors": active_errors,
-        "connections": connections.iter().map(|connection| {
+        "connections": connections.iter().zip(&outlooks).map(|(connection, outlook)| {
             // What it is doing, its health (the icon and colour), what hovering it explains, and what
             // its button does: a standby is connected and only waiting, so it checks; off connects.
             let (health, state, tip, button) = if connection.up {
@@ -237,9 +280,19 @@ pub fn summary(engine: &Rc<Engine>) -> Value {
                 ("off", tr("conns.off"), tr("conns.off_tip"), tr("btn.connect"))
             };
             let failure = (!connection.up && !connection.standby).then(|| failure(&connection.key)).flatten();
-            let health = if failure.is_some() { "attention" } else { health };
+            let passing = *outlook == Some(Outlook::Passing);
+            let health = match (failure.is_some(), passing) {
+                (true, true) => "busy",
+                (true, false) => "attention",
+                _ => health,
+            };
             let reason = failure.as_ref().and_then(|f| f["text"].as_str()).unwrap_or(tip);
-            let state = failure.as_ref().and_then(|f| f["text"].as_str()).unwrap_or(state);
+            // What went wrong stays one hover away while it is being tried again.
+            let state = match failure.as_ref().and_then(|f| f["text"].as_str()) {
+                Some(_) if passing => tr("conns.reconnecting"),
+                Some(text) => text,
+                None => state,
+            };
             json!({"name": connection.name, "brand": connection.brand, "up": connection.up,
                 "standby": connection.standby, "page": connection.page, "key": connection.key,
                 "health": health, "state": state, "tip": reason, "failure": failure, "button": button})
@@ -307,6 +360,37 @@ mod tests {
             assert_eq!(status["total"], 1);
             assert_eq!(status["up"], 0);
             assert_eq!(status["connections"][0]["name"], "OBS: Main");
+        });
+    }
+
+    #[test]
+    fn a_passing_loss_is_reconnecting_and_only_a_lasting_one_needs_the_person() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            FAILURES.with_borrow_mut(|items| items.clear());
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|config| {
+                config.twitch.channel = "channel".into();
+                config.kick.channel = "channel".into();
+            });
+            record_failure("twitch", Failure::Closed);
+            let status = summary(&engine);
+            assert_eq!(status["health"], "busy");
+            assert_eq!(status["text"], trf("conns.reconnecting_one", &[("name", "Twitch")]));
+            assert_eq!(status["connections"][0]["state"], tr("conns.reconnecting"));
+            assert_eq!(status["connections"][0]["health"], "busy");
+            record_failure("kick", Failure::Connect);
+            assert_eq!(
+                summary(&engine)["text"],
+                trf("conns.reconnecting_many", &[("count", "2")])
+            );
+            // One that trying again can't fix is named first.
+            record_failure("kick", Failure::Handshake);
+            let status = summary(&engine);
+            assert_eq!(status["health"], "attention");
+            assert_eq!(status["text"], trf("conns.needs_you", &[("name", "Kick")]));
+            assert_eq!(status["connections"][1]["health"], "attention");
+            FAILURES.with_borrow_mut(|items| items.clear());
         });
     }
 

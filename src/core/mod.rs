@@ -26,6 +26,7 @@ pub mod moderation_rules;
 pub mod moderation_settings;
 pub mod moderation_suspicious;
 pub mod moderation_tiktok;
+pub mod modules;
 pub mod navigation;
 pub mod obs_layout;
 pub mod obs_masks;
@@ -47,6 +48,7 @@ pub mod prompts;
 pub mod protocol;
 pub mod quick;
 pub mod read;
+pub mod recover;
 #[cfg(windows)]
 pub(crate) mod renderer_job;
 pub mod requests;

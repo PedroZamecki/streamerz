@@ -926,6 +926,11 @@ fn background_download(mode: Updates, asked: bool, protected: bool) -> bool {
 /// The add-ons in use are looked at in the same turn.
 pub async fn watch(engine: std::rc::Rc<crate::engine::Engine>) {
     loop {
+        // Nobody wants to hear of an update in the middle of a stream.
+        if crate::core::recover::on_air() {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            continue;
+        }
         // Flatpak and the packages are updated by the system.
         if installed().is_some() {
             check(engine.config_sender(), false).await;
