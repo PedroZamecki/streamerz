@@ -143,6 +143,9 @@ gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 # The window asked for Vulkan and OpenGL at once, and opening OpenGL loads its whole driver (EGL, Mesa's
 # gallium and LLVM: about 25 MB) even when Vulkan draws: OpenGL is asked for only when Vulkan can't.
 gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }
+# A JSON object hashes its keys with foldhash (random per process), as the crate itself does without std:
+# SipHash was a fifth of a busy chat's CPU.
+serde_json = { path = "patches/serde_json" }
 
 
 [workspace]
