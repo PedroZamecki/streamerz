@@ -113,6 +113,13 @@ browser setup. `tiktok_gifts` reads
 the connected TikTok room's discovered gift catalog (and refreshes it through the
 browser account when `refresh: true` is passed).
 
+## Modules and add-ons
+
+`modules` lists the platforms, stream apps and services with whether each is on, connected and used by an action;
+with `module` and `on` it turns one on or off. Turning off one in use asks the user in the window first.
+`addons` lists the parts with a release of their own (the browser extension, the OBS module), checks for new
+versions and installs them. Placing files in OBS always asks the user.
+
 ## Development and failures
 
 Start the app with `STREAMERZ_DEV=1` for `status`, `log`, `fire_trigger`,

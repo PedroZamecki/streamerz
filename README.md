@@ -62,6 +62,11 @@ health bar and abilities readable in portrait. The play button switches scenes.
   streams further.
 - **Compatible.** The same WebSocket, HTTP, UDP and Stream Deck servers, requests, events and import strings as
   Streamer.bot: overlays, tools and your existing actions work without changes.
+- **Only what you use.** **Settings > Modules** turns platforms, OBS and services off. One that is off connects to
+  nothing, loads nothing and leaves the window, and its settings and actions stay for when it's back.
+- **Made for being live.** A lost connection is tried again by itself, and a TikTok message waits for the browser
+  instead of getting lost. Only what needs you (a login that ran out, a wrong password) asks for attention, and
+  updates wait until the stream ends.
 - **Everything in one place.** Multi-platform chat, stream info/ads/clips (**Stream**), polls & predictions
   (**Polls**), live-preview OBS overlays and alert boxes (**Overlays**), local sound playback, sound board
   and text to speech with system or optional local neural voices (**Sounds**), commands, timers, queues,
@@ -97,6 +102,10 @@ in a separate `.damaged` copy before saving new settings. **Settings > Updates**
 versions: ask first (the default), download them in the background and use them at the next start, or
 leave them alone. Streamerz looks every hour while it's open and tells you with a desktop notification.
 The Flatpak and the packages are updated by the system instead, so they don't look.
+
+**Settings > Add-ons** keeps the browser extension and the OBS module up to date too: it shows what you have and
+what's newest, checks each download against its signature and puts the files in place. OBS's files change only
+after you agree, with OBS closed.
 
 The window is drawn by the GPU. When the GPU can't draw it (no driver, an old card, a virtual machine, a
 remote desktop), Streamerz draws it on the processor instead, by itself: Direct3D's WARP on Windows,

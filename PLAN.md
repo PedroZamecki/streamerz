@@ -16,7 +16,38 @@
 - [x] Inspect scenes independently on Main and Aitum Vertical. Add existing sources across canvases by UUID. Compare the two OBS layouts in the README and website.
 - [x] Stream page audit. Start in Dual when available, fit by aspect ratio, expose scrollbars and Add, create OBS color filters from Stream and MCP, and give the assistant the selected canvas and filter context.
 
-Three repositories move together: `release/1.16.0` here, `feat/release-1.16` in `streamerz-web`, and `main` in the standalone `streamerz-extension` repository.
+### Final run: recover by itself, parts kept up to date, only what you use
+
+Decided 2026-12-22. While a stream is live nobody troubleshoots, so the rule is: keep trying quietly, answer
+late rather than never, and speak up only when a person has to do something.
+
+- [x] **TikTok link that recovers.** Found in the logs: TikTok renews its login cookie about once an hour, the
+  extension took that for a new login and threw its hidden TikTok page away, with any reply in flight.
+  - The extension resets only when the cookie's value really changes, keeps the TikTok page through a dropped
+    connection to Streamerz (60 s), and replaces it only when the page itself is broken.
+  - Requests that change something carry a `key`. The extension runs each key once and keeps its answer, so asking
+    again after a lost answer never posts twice. Negotiated as the `once` feature of protocol 2.
+  - A connection that comes back with the same TikTok page (`resume`) keeps the account and page details.
+- [x] **Chat outbox.** A TikTok message that surely never left waits and goes out when the link is back, for up to
+  90 seconds. One whose answer was lost is checked (key, then the chat's own copy) before it is tried again. TikTok's
+  own refusals are not retried. Every message ends as sent or with a reason in the chat and the log.
+- [x] **Recovery policy** (`core/recover.rs`): one place that says whether a failure is passing or needs the person.
+  Passing ones show as "Reconnecting" with no notification; needs-a-person ones say what to do. While live, only the
+  second kind may interrupt.
+- [ ] **Add-ons** (download manager): the OBS module, the browser extension and the neural voice engine, each with its
+  installed and newest version, install, update and undo. Files come from the part's own GitHub releases, listed in a
+  `SHA256SUMS` signed by that part's key, and are checked before they are placed. OBS files are placed only after the
+  person agrees and never while mapped by a running OBS.
+- [x] **Modules** (`core/modules.rs`): switches for Twitch, YouTube, Kick, TikTok, OBS and the rest, and a first setup step to choose them. One that is off opens nothing, loads
+  nothing and leaves the menus, pickers and pages. Actions that use it stay, with a note.
+- [x] **Five repositories, one project**: `streamerz` (desktop), `streamerz-web`, `streamerz-extension`,
+  `streamerz-relay` and `streamerz-obs` (the module, moved out of `plugins/obs`). Same rules in each: protected
+  `main`, pull request with a `ci-ok` gate, conventional commits, automatic signed releases. Each part's release has a
+  `component.json` (version, protocol range, oldest desktop) so the desktop picks the newest one that fits.
+- [ ] **Performance pass** with measured before and after numbers, trade-offs written down.
+- [ ] **Outside reviews**: design and architecture, performance, and a last code review.
+
+Each repository releases by itself. `release/1.16.0` here goes with `feat/release-1.16` in `streamerz-web`, TikTok extension 1.7.0 and OBS module 1.0.0; the desktop works with older ones too.
 
 ### Faster local builds and test harnesses
 
