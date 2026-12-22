@@ -497,7 +497,12 @@ Quick Configure opens on the first interactive launch of a new profile. It stays
 Chat. Keep Guided setup and Set up with AI visible above the scrolling steps. Expand one task at a time. Let people
 skip steps and return without losing changes. Show what was found separately from what works. Review every external
 change by destination before applying it. Check selected services on demand and on relevant events. Finishing setup
-never requires a connection.
+never requires a connection. The first step asks what the person uses: one switch per line, all off in a new profile.
+What is off leaves every page and menu, and Settings > Modules turns it on again.
+
+A connection that is trying again by itself says "Reconnecting" with the busy Health, the same in the status line, its
+page and its heading. Only one that needs a person shows its reason. While another program blocks a change (OBS is open),
+say so first and offer only Check again and Cancel, then ask about the change.
 
 In the model, a step's heading and its lines are `"kind": "connection"` sections: the open step has `about` and its
 lines (`"indent": true`, the buttons of the page that owns them, with their `domain`), and a footer line

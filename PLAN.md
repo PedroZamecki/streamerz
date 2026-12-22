@@ -34,12 +34,13 @@ late rather than never, and speak up only when a person has to do something.
 - [x] **Recovery policy** (`core/recover.rs`): one place that says whether a failure is passing or needs the person.
   Passing ones show as "Reconnecting" with no notification; needs-a-person ones say what to do. While live, only the
   second kind may interrupt.
-- [ ] **Add-ons** (download manager): the OBS module, the browser extension and the neural voice engine, each with its
-  installed and newest version, install, update and undo. Files come from the part's own GitHub releases, listed in a
+- [x] **Add-ons** (download manager): the OBS module and the browser extension, each with its installed and newest
+  version, install and update, and undo for the OBS module. (Later: the neural voice engine.) Files come from the part's own GitHub releases, listed in a
   `SHA256SUMS` signed by that part's key, and are checked before they are placed. OBS files are placed only after the
   person agrees and never while mapped by a running OBS.
 - [x] **Modules** (`core/modules.rs`): switches for Twitch, YouTube, Kick, TikTok, OBS and the rest, and a first setup step to choose them. One that is off opens nothing, loads
-  nothing and leaves the menus, pickers and pages. Actions that use it stay, with a note.
+  nothing and leaves the menus, pickers and pages. Actions that use it stay: their other steps run, and the ones that
+  need it are skipped with a note. A new profile starts with the platforms and OBS off; older ones keep all of it on.
 - [x] **Five repositories, one project**: `streamerz` (desktop), `streamerz-web`, `streamerz-extension`,
   `streamerz-relay` and `streamerz-obs` (the module, moved out of `plugins/obs`). Same rules in each: protected
   `main`, pull request with a `ci-ok` gate, conventional commits, automatic signed releases. Each part's release has a
