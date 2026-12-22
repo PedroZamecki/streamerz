@@ -82,9 +82,11 @@ OBS (scenes, sources, filters, recording, screenshots), Twitch, Kick, YouTube an
 live (chat, events, user cards, emotes), Spotify. What changes a channel (ads, raids, bans, polls,
 predictions, title) runs only on the test account, by hand, from a checklist in the script's output.
 
-### 6. Budget (`dev/memory.py`, `dev/stress.py`)
+### 6. Budget (`dev/hidden.py`, `dev/memory.py`, `dev/stress.py`)
 
-Hidden RSS and idle CPU before and after, in the PR. Fakes and scenarios are never part of a normal start:
+Hidden RSS and idle CPU before and after, in the PR: `dev/hidden.py` measures the last release and this one
+side by side (alone, with OBS connected, with only Kick on) and prints the table. The build under test needs
+`STREAMERZ_VERSION` set: `STREAMERZ_VERSION=v1.16.0 cargo build --release`. Fakes and scenarios are never part of a normal start:
 they cost nothing when the app runs.
 
 `dev/torture.py BINARY` (a release build with `--features dev-ui`) runs everything at once in cycles of load and a quiet minute: chat on the four
