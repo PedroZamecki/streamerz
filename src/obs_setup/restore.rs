@@ -659,7 +659,8 @@ pub fn obs_processes() -> Vec<PathBuf> {
                     .to_ascii_lowercase()
                     .contains("obs64.exe")
             })
-            .unwrap_or(false);
+            // Not known: taken for open, so nothing it may hold is replaced.
+            .unwrap_or(true);
         if found {
             vec![PathBuf::from("obs64.exe")]
         } else {

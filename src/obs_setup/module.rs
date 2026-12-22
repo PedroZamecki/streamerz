@@ -4,6 +4,7 @@ use super::{ini_get, installs};
 use crate::{
     addons::{self, Package},
     agents::Places,
+    fileio::{unlinked, unlinked_dirs},
     i18n::tr,
 };
 use sha2::{Digest, Sha256};
@@ -29,29 +30,13 @@ pub struct Plan {
     pub package: Option<Package>,
     /// It is the one in place.
     pub current: bool,
+    /// The version in place when it is another one, if that is known.
+    installed: Option<String>,
     pub disabled: bool,
 }
 
-fn regular(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(io::ErrorKind::InvalidInput.into()),
-        Ok(m) => Ok(Some(m)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn check_dirs(root: &Path, path: &Path) -> io::Result<()> {
-    for part in path.ancestors().take_while(|p| p.starts_with(root)) {
-        if regular(part)?.is_some_and(|m| !m.is_dir()) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-    }
-    Ok(())
-}
-
 fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
-    let Some(meta) = regular(path)? else { return Ok(None) };
+    let Some(meta) = unlinked(path)? else { return Ok(None) };
     if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -69,7 +54,7 @@ fn inspect(root: &Path, package: Option<Package>, binary: Option<&[u8]>, disable
     let legacy = file("streamerz-profiler");
     let backup = root.join("streamerz-backups");
     for dir in [target.parent().unwrap(), legacy.parent().unwrap(), &backup] {
-        check_dirs(root, dir)?;
+        unlinked_dirs(root, dir)?;
     }
     let previous = digest(&target)?;
     let profiler = digest(&legacy)?;
@@ -82,6 +67,7 @@ fn inspect(root: &Path, package: Option<Package>, binary: Option<&[u8]>, disable
         profiler,
         package,
         current,
+        installed: None,
         disabled,
     })
 }
@@ -159,12 +145,16 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
     let modern = root.clone();
     for name in ["streamerz-obs", "streamerz-profiler"] {
         let path = modern.join("plugins").join(name).join(format!("{name}.{EXT}"));
-        if regular(&path).map_err(|_| "module.unsafe")?.is_some() {
+        if unlinked(&path).map_err(|_| "module.unsafe")?.is_some() {
             return Err("module.ambiguous");
         }
     }
     let binary = package.as_ref().and_then(|package| package.file(None));
-    inspect(&root, package, binary.as_deref(), disabled).map_err(|_| "module.unsafe")
+    let mut plan = inspect(&root, package, binary.as_deref(), disabled).map_err(|_| "module.unsafe")?;
+    if !plan.current {
+        plan.installed = plan.previous.and_then(|there| addons::version_of(&addons::OBS, &there));
+    }
+    Ok(plan)
 }
 
 impl Plan {
@@ -177,29 +167,37 @@ impl Plan {
     pub fn needed(&self) -> bool {
         self.previous.is_none() || (self.package.is_some() && !self.current) || self.legacy()
     }
-    /// The version in place, when it is one kept here.
-    pub fn version(&self) -> Option<String> {
-        let version = |package: &Package| package.manifest.version.clone();
-        if self.current {
-            return self.package.as_ref().map(version);
+    /// The version in place, when it is known.
+    pub fn version(&self) -> Option<&str> {
+        match &self.package {
+            Some(package) if self.current => Some(&package.manifest.version),
+            _ => self.installed.as_deref(),
         }
-        let there = self.previous?;
-        addons::previous(&addons::OBS)
-            .filter(|package| {
-                package
-                    .file(None)
-                    .is_some_and(|data| there == <[u8; 32]>::from(Sha256::digest(data)))
-            })
-            .as_ref()
-            .map(version)
     }
 
-    pub fn install(&self) -> Result<(), String> {
+    /// The module in place, or the one OBS is `running`, is newer than the release: only going back on
+    /// purpose may replace it.
+    pub fn older(&self, running: Option<&str>) -> bool {
+        self.package.as_ref().is_some_and(|package| {
+            let than = |there: &str| crate::tiktok_bridge::older(&package.manifest.version, there);
+            self.version().is_some_and(than) || running.is_some_and(than)
+        })
+    }
+
+    /// Puts the release in place, while OBS is closed (`open` says whether it is).
+    pub fn install(&self, open: impl FnOnce() -> bool) -> Result<(), String> {
+        if open() {
+            return Err(tr("module.open").into());
+        }
         let binary = self.package.as_ref().and_then(|package| package.file(None));
         let (Some(binary), true) = (binary, plan(self.package.clone()).as_ref() == Ok(self) && self.needed()) else {
             return Err(tr("module.changed").into());
         };
-        self.write(&binary).map_err(|_| tr("module.failed").to_owned())
+        self.write(&binary).map_err(|_| tr("module.failed").to_owned())?;
+        if let Some(package) = &self.package {
+            addons::placed(&addons::OBS, &package.manifest.version, &binary);
+        }
+        Ok(())
     }
 
     fn write(&self, binary: &[u8]) -> io::Result<()> {
@@ -291,6 +289,26 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(backups.contains(&b"profiler".to_vec()) && backups.contains(&b"external".to_vec()));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_replaced_while_obs_is_open() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let mut plan = inspect(&root, None, Some(b"module"), false).unwrap();
+        plan.package = Some(addons::fixture("1.1.0", "b"));
+        assert_eq!(plan.install(|| true), Err(tr("module.open").to_owned()));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_newer_module_in_place_is_left_alone() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let mut plan = inspect(&root, None, Some(b"module"), false).unwrap();
+        plan.package = Some(addons::fixture("1.9.0", "b"));
+        assert!(!plan.older(None));
+        assert!(plan.older(Some("1.10.0")) && !plan.older(Some("1.9.0")));
+        plan.installed = Some("2.0.0".into());
+        assert!(plan.older(None));
     }
 
     #[cfg(unix)]

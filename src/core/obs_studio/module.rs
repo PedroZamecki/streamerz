@@ -23,7 +23,10 @@ use super::{chosen, generation, scope, tr, trf, Conn, Engine, DOCTOR};
 use crate::{
     addons,
     core::prompts,
-    obs_setup::module::{self as disk, Plan},
+    obs_setup::{
+        module::{self as disk, Plan},
+        restore::obs_processes,
+    },
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -44,7 +47,8 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     let plan = local.and_then(|p| p.as_ref().ok());
     let package = plan.and_then(|p| p.package.as_ref());
     let same = info.is_some_and(|v| package.is_some_and(|p| v["build"] == p.manifest.build));
-    let can_install = plan.is_some_and(Plan::needed) && version.is_none_or(|v| v <= 2);
+    let release = info.and_then(|v| v["release"].as_str());
+    let can_install = plan.is_some_and(|p| p.needed() && !p.older(release)) && version.is_none_or(|v| v <= 2);
     let (state, key) = match local {
         _ if can_install && plan.is_some_and(Plan::update) => ("update", "module.update_hint"),
         _ if can_install && !ready => ("missing", "module.missing"),
@@ -73,7 +77,7 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     json!({"state":state,"status":indicator,"message":message,"local":local.is_some(),"loadedVersion":version,
         "installed":plan.is_some_and(|p|p.current),"legacy":plan.is_some_and(Plan::legacy),
         "minimumObs":disk::minimum(package),
-        "installedVersion":plan.and_then(Plan::version),"release":info.and_then(|v|v["release"].as_str()),"canInstall":can_install && state!="ready",
+        "installedVersion":plan.and_then(Plan::version),"release":release,"canInstall":can_install && state!="ready",
         "update":state=="update","restartRequired":state=="restart",
         "adopt":info.is_some_and(|v|v["adopt"]==true),
         "links":info.is_some_and(|v|v["links"]==true),
@@ -127,17 +131,18 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> R
     invalidate();
     let version = package.manifest.version.clone();
     let plan = disk::plan(Some(package)).map_err(|k| tr(k).to_owned())?;
-    if !plan.needed() {
+    if !plan.needed() || !restore && plan.older(state["release"].as_str()) {
         crate::host::changed();
         return Ok(model(selected.as_ref()));
     }
-    let title = tr(if restore {
-        "module.restore"
+    let (title, yes) = if restore {
+        ("module.restore_title", "module.restore")
     } else if plan.update() {
-        "module.update"
+        ("module.update_title", "module.update")
     } else {
-        "module.install"
-    });
+        ("module.install_title", "module.install")
+    };
+    let (title, yes) = (tr(title), tr(yes));
     let detail = if plan.legacy() {
         tr("module.legacy")
     } else if plan.update() {
@@ -145,31 +150,45 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> R
     } else {
         ""
     };
-    let (_, answer) = prompts::report_private(prompts::Report {
-        title: title.into(),
-        text: format!("{} {detail}", trf("module.review", &[("version", &version)]))
-            .trim_end()
-            .into(),
-        groups: vec![
-            json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
-        ],
-        yes: title.into(),
-        blocked: false,
-    });
-    if !answer.await.unwrap_or(false) {
-        return Ok(json!({"cancelled":true}));
+    // OBS keeps the file it runs, so it is closed first: nothing is offered until it is.
+    let open = || !obs_processes().is_empty();
+    let review = trf("module.review", &[("version", &version)]);
+    let ask = |text: String, groups: Vec<Value>, yes: &'static str| {
+        prompts::report_private(prompts::Report {
+            title: title.into(),
+            text,
+            groups,
+            yes: yes.into(),
+            blocked: false,
+        })
+        .1
+    };
+    loop {
+        let waiting = open();
+        let answer = if waiting {
+            ask(tr("module.close").into(), Vec::new(), tr("studio.check_again"))
+        } else {
+            ask(
+                [detail, review.as_str()].join(" ").trim_start().into(),
+                vec![
+                    json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
+                ],
+                yes,
+            )
+        };
+        if !answer.await.unwrap_or(false) {
+            return Ok(json!({"cancelled":true}));
+        }
+        if !waiting && !open() {
+            break;
+        }
     }
-    if chosen(engine).as_ref().map(|c| &c.id) != selected.as_ref().map(|c| &c.id) {
-        return Err(tr("studio.changed").into());
-    }
-    if selected.is_some() {
-        scope(engine, value)?;
-    }
-    let result = plan.install();
+    // Closing OBS ends its connection, so only the files have to be as they were.
+    let result = plan.install(open);
     invalidate();
     crate::host::changed();
     result?;
-    Ok(model(selected.as_ref()))
+    Ok(model(chosen(engine).as_ref()))
 }
 
 #[cfg(test)]
