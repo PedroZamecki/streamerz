@@ -43,6 +43,8 @@ const KEYS: &str = include_str!("../assets/component-keys.json");
 const MANIFEST: &str = "component.json";
 const SUMS: &str = "SHA256SUMS";
 const SIGNATURE: &str = "SHA256SUMS.sig";
+/// Which version was put in place last.
+const PLACED: &str = "placed.json";
 const API: &str = "https://api.github.com/repos";
 /// The largest manifest or checksum list, and the largest file, taken.
 const SMALL: usize = 16 * 1024;
@@ -171,6 +173,48 @@ pub struct Package {
 }
 
 impl Package {
+    /// Whether every file for this computer is still the one signed.
+    fn whole(&self) -> bool {
+        let mut here = self.manifest.files.iter().filter(|file| file.here());
+        here.all(|file| self.read(&file.name, &file.sha256).is_some())
+    }
+
+    fn read(&self, name: &str, sum: &str) -> Option<Vec<u8>> {
+        let data = fs::read(self.dir.join(name)).ok()?;
+        sha256(&data).eq_ignore_ascii_case(sum).then_some(data)
+    }
+
+    /// The digest the release's signed list has for `name`.
+    fn listed(&self, addon: &Addon, name: &str, keys: &str) -> Option<String> {
+        let keys: Value = serde_json::from_str(keys).ok()?;
+        let read = |name: &str| fs::read(self.dir.join(name)).ok();
+        crate::update::signed_digest(&read(SUMS)?, &read(SIGNATURE)?, name, &keys.get(addon.id)?.to_string())
+    }
+
+    /// Another file of the same release (Firefox's own add-on), from `from` unless it is here already,
+    /// and only as the signed list has it.
+    async fn extra(&self, addon: &Addon, name: &str, from: &str, keys: &str) -> Result<PathBuf, Failure> {
+        let sum = self.listed(addon, name, keys).ok_or(Failure::None)?;
+        let to = self.dir.join(name);
+        if self.read(name, &sum).is_some() {
+            return Ok(to);
+        }
+        let part = self.dir.join(format!(".{}", crate::engine::uuid()));
+        let got = crate::http::download(from, &headers(), &part, LARGE).await;
+        let result = match got {
+            Ok(got) if got.status == 200 && got.complete => {
+                if got.sha256.eq_ignore_ascii_case(&sum) {
+                    crate::fileio::commit(&part, &to).map_err(|_| Failure::Disk)
+                } else {
+                    Err(Failure::Mismatch)
+                }
+            }
+            _ => Err(Failure::Download),
+        };
+        let _ = fs::remove_file(&part);
+        result.map(|()| to)
+    }
+
     /// Its file for this computer (and `target`, a browser), if it is still what was signed.
     pub fn file(&self, target: Option<&str>) -> Option<Vec<u8>> {
         let file = self
@@ -178,9 +222,46 @@ impl Package {
             .files
             .iter()
             .find(|file| file.here() && file.target.as_deref() == target)?;
-        let data = fs::read(self.dir.join(&file.name)).ok()?;
-        sha256(&data).eq_ignore_ascii_case(&file.sha256).then_some(data)
+        self.read(&file.name, &file.sha256)
     }
+}
+
+/// Remembers which version `data`, just put in place, is: the kept releases may go before it does.
+pub fn placed(addon: &Addon, version: &str, data: &[u8]) {
+    let path = root().join(addon.id).join(PLACED);
+    let _ = crate::fileio::write_json(&path, &serde_json::json!({"version": version, "sha256": sha256(data)}));
+}
+
+/// The version of the file in place with this digest: one put there before, or one kept here.
+pub fn version_of(addon: &Addon, digest: &[u8; 32]) -> Option<String> {
+    let digest = crate::fmt::hex(digest);
+    let noted = fs::read(root().join(addon.id).join(PLACED)).ok();
+    let noted: Option<Value> = noted.and_then(|data| serde_json::from_slice(&data).ok());
+    if let Some(noted) = noted.filter(|noted| noted["sha256"] == digest.as_str()) {
+        return noted["version"].as_str().map(str::to_owned);
+    }
+    kept(&root(), addon, KEYS)
+        .into_iter()
+        .find(|package| {
+            let mut files = package.manifest.files.iter().filter(|file| file.here());
+            files.any(|file| file.sha256.eq_ignore_ascii_case(&digest))
+        })
+        .map(|package| package.manifest.version)
+}
+
+/// Firefox's own copy of the browser extension: signed by Mozilla, and in our signed list.
+pub async fn firefox() -> Result<PathBuf, Failure> {
+    let package = get(&BROWSER).await?;
+    let version = &package.manifest.version;
+    if crate::tiktok_bridge::older(version, crate::tiktok_bridge::EXTENSION_VERSION) {
+        return Err(Failure::None);
+    }
+    let name = format!("streamerz-tiktok-{version}.xpi");
+    let from = format!(
+        "https://github.com/{}/releases/download/{}{version}/{name}",
+        BROWSER.repo, BROWSER.tag
+    );
+    package.extra(&BROWSER, &name, &from, KEYS).await
 }
 
 /// Why an add-on could not be had, by what the person can do about it.
@@ -263,7 +344,8 @@ fn root() -> PathBuf {
     crate::default_config_path().with_file_name("addons")
 }
 
-/// The releases of `addon` kept on this computer that still verify and fit, newest first.
+/// The releases of `addon` kept on this computer that still verify, whole, and fit, newest first. One
+/// with a file missing or changed isn't kept any more: it is downloaded again.
 fn kept(root: &Path, addon: &Addon, keys: &str) -> Vec<Package> {
     let Ok(dirs) = fs::read_dir(root.join(addon.id)) else {
         return Vec::new();
@@ -275,8 +357,9 @@ fn kept(root: &Path, addon: &Addon, keys: &str) -> Vec<Package> {
             version(entry.file_name().to_str()?)?;
             let read = |name: &str| fs::read(dir.join(name)).ok().filter(|data| data.len() <= SMALL);
             let manifest = Manifest::signed(addon, &read(MANIFEST)?, &read(SUMS)?, &read(SIGNATURE)?, keys)?;
-            (manifest.fits(addon, crate::brand::VERSION) && entry.file_name().to_str() == Some(&manifest.version))
-                .then_some(Package { manifest, dir })
+            let named = entry.file_name().to_str() == Some(&manifest.version);
+            let package = Package { manifest, dir };
+            (named && package.manifest.fits(addon, crate::brand::VERSION) && package.whole()).then_some(package)
         })
         .collect();
     found.sort_by_key(|package| std::cmp::Reverse(version(&package.manifest.version)));
@@ -415,11 +498,30 @@ async fn keep(root: &Path, addon: &Addon, offer: &Offer, mut progress: impl FnMu
     result
 }
 
-/// Forgets all but the two newest: the one in use and the one to go back to.
+/// Forgets all but the two newest (the one in use and the one to go back to), and the older ones that
+/// can't be used any more with them.
 fn prune(root: &Path, addon: &Addon, keys: &str) {
-    for old in kept(root, addon, keys).into_iter().skip(2) {
-        let _ = fs::remove_dir_all(old.dir);
+    let kept = kept(root, addon, keys);
+    let Some(newest) = kept.first().and_then(|package| version(&package.manifest.version)) else {
+        return;
+    };
+    for entry in fs::read_dir(root.join(addon.id)).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        let old = entry
+            .file_name()
+            .to_str()
+            .and_then(version)
+            .is_some_and(|this| this < newest);
+        if old && !kept.iter().take(2).any(|package| package.dir == dir) {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
+}
+
+/// Whether `done` is worth telling the window after `shown`: a hundred times at most, and when a
+/// download starts over.
+fn worth_showing(shown: u64, done: u64, total: u64) -> bool {
+    done == 0 || done == total || done < shown || (done - shown).saturating_mul(100) >= total
 }
 
 /// Looks for a newer release. Nothing is downloaded.
@@ -459,8 +561,7 @@ pub async fn get(addon: &'static Addon) -> Result<Package, Failure> {
     };
     let mut shown = 0;
     let kept = keep(&root(), addon, &offer, |done, total| {
-        // The window hears of it a hundred times at most.
-        if done == 0 || done == total || (done - shown) * 100 >= total {
+        if worth_showing(shown, done, total) {
             shown = done;
             update(addon, |state| state.work = Work::Downloading { done, total });
         }
@@ -655,9 +756,12 @@ mod tests {
             let package = kept(&folder.0, &ADDON, &keys).remove(0);
             assert_eq!(package.file(None).unwrap(), b"module 1.10.0");
             assert!(!package.dir.join("other.bin").exists(), "only this computer's file");
-            // Changed on disk afterwards: it isn't used.
+            // Changed on disk afterwards: it isn't used, and the same version is downloaded again.
             fs::write(package.dir.join("part.bin"), b"something else").unwrap();
             assert!(package.file(None).is_none());
+            assert!(kept(&folder.0, &ADDON, &keys).is_empty());
+            keep(&folder.0, &ADDON, &offer, |_, _| {}).await.unwrap();
+            assert_eq!(kept(&folder.0, &ADDON, &keys)[0].file(None).unwrap(), b"module 1.10.0");
             fs::write(package.dir.join(SUMS), b"").unwrap();
             assert!(kept(&folder.0, &ADDON, &keys).is_empty());
         });
@@ -694,6 +798,47 @@ mod tests {
                 Some(Failure::Mismatch)
             );
             assert_eq!(fs::read_dir(folder.0.join(ADDON.id)).unwrap().count(), 0);
+        });
+    }
+
+    #[test]
+    fn a_download_that_starts_over_is_shown_and_never_panics() {
+        assert!(worth_showing(0, 0, 1000) && worth_showing(990, 1000, 1000));
+        assert!(!worth_showing(500, 505, 1000) && worth_showing(500, 510, 1000));
+        assert!(worth_showing(500, 3, 1000), "started over");
+    }
+
+    #[test]
+    fn another_file_of_a_release_is_taken_only_as_signed() {
+        run(async {
+            let key = key();
+            let keys = pinned(&key);
+            let mut files = release(&key, "1.1.0", |_| {});
+            // Listed and signed, though this computer's part of the manifest doesn't name it.
+            files.insert("other.bin".into(), b"other".to_vec());
+            files.insert("stray.bin".into(), b"stray".to_vec());
+            let api = serve(vec![("1.1.0", files)], "", 0).await;
+            let offer = newest(&api, &ADDON, &keys, "").await.unwrap().0.unwrap();
+            let folder = Folder::new();
+            keep(&folder.0, &ADDON, &offer, |_, _| {}).await.unwrap();
+            let package = kept(&folder.0, &ADDON, &keys).remove(0);
+            let at = |name: &str| format!("{api}/1.1.0/{name}");
+            let got = package
+                .extra(&ADDON, "other.bin", &at("other.bin"), &keys)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&got).unwrap(), b"other");
+            // Changed on disk: downloaded again. Another file in its place, or one not listed: refused.
+            fs::write(&got, b"swapped").unwrap();
+            let wrong = package.extra(&ADDON, "other.bin", &at("stray.bin"), &keys).await;
+            assert_eq!(wrong, Err(Failure::Mismatch));
+            assert!(package
+                .extra(&ADDON, "other.bin", &at("other.bin"), &keys)
+                .await
+                .is_ok());
+            assert_eq!(fs::read(&got).unwrap(), b"other");
+            let stray = package.extra(&ADDON, "stray.bin", &at("stray.bin"), &keys).await;
+            assert_eq!(stray, Err(Failure::None));
         });
     }
 

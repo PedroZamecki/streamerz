@@ -10,6 +10,25 @@ use crate::{
 use serde_json::{json, Value};
 use std::rc::Rc;
 
+/// Why an add-on was left as it was: each says what to do.
+pub const REASONS: &[&str] = &[
+    "addons.failed.offline",
+    "addons.failed.download",
+    "addons.failed.signature",
+    "addons.failed.mismatch",
+    "addons.failed.disk",
+    "addons.failed.none",
+    "addons.none.about",
+    "addons.browser.setup",
+    "module.open",
+    "module.changed",
+    "module.failed",
+    "module.unsupported",
+    "module.no_obs",
+    "module.ambiguous",
+    "module.unsafe",
+];
+
 /// What is in place and running of one add-on.
 #[derive(Default)]
 struct Place {
@@ -85,7 +104,7 @@ fn place(engine: &Rc<Engine>, addon: &Addon) -> Option<Place> {
 /// Whether `latest` is worth offering over what is in place.
 fn newer(place: &Place, latest: Option<&str>) -> bool {
     let Some(latest) = latest else { return false };
-    match &place.version {
+    match place.version.as_ref().or(place.running.as_ref()) {
         Some(version) => tiktok_bridge::older(version, latest),
         // In place, but from before releases said which they were.
         None => place.installed && !place.blocked,
@@ -257,13 +276,21 @@ pub async fn automatic(engine: &Rc<Engine>) {
         return;
     }
     for addon in addons::ALL {
+        // What a stream that just began leaves for later is looked at again when it ends.
+        if super::recover::on_air() {
+            return;
+        }
         if !place(engine, addon).is_some_and(|place| place.installed && !place.blocked) {
             continue;
         }
         // A failure waits for the next hour: it is in Settings, and nobody is told.
         if mode == Updates::Ask {
             let _ = addons::check(addon).await;
-        } else if addons::get(addon).await.is_ok() && addon.id == BROWSER.id && !engine.tiktok_connected() {
+        } else if addons::get(addon).await.is_ok()
+            && addon.id == BROWSER.id
+            && !engine.tiktok_connected()
+            && !super::recover::on_air()
+        {
             tiktok_bridge::place(engine);
         }
     }

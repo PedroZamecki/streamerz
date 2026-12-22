@@ -125,6 +125,31 @@ pub fn folder_exists(path: &Path) -> bool {
     path.is_dir()
 }
 
+/// What is at `path` itself (`None`: nothing). A link there is refused: writing would follow it elsewhere.
+pub fn unlinked(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "a link is in the way"))
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Fails unless every folder from `root` down to `path` that exists is a real folder, not a link.
+pub fn unlinked_dirs(root: &Path, path: &Path) -> io::Result<()> {
+    for part in path.ancestors().take_while(|part| part.starts_with(root)) {
+        if unlinked(part)?.is_some_and(|meta| !meta.is_dir()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a file is in a folder's place",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Makes the folder `path` goes in, when it has one.
 pub fn make_parent(path: &Path) -> io::Result<()> {
     match path.parent() {
