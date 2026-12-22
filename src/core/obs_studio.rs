@@ -1065,6 +1065,21 @@ struct Conn {
     local: bool,
 }
 
+/// The Streamerz module on this computer's OBS and in the connected one. `None` with no OBS set up.
+pub fn module_state(engine: &Engine) -> Option<Value> {
+    (!connections(engine).is_empty()).then(|| module::model(chosen(engine).as_ref()))
+}
+
+/// Installs or updates the module, or goes back to the one before, after asking in the window.
+pub async fn module_setup(engine: &Rc<Engine>, restore: bool) -> Result<Value, String> {
+    let setup = if restore {
+        module::Setup::Restore
+    } else {
+        module::Setup::Install
+    };
+    module::setup(engine, &json!({}), setup).await
+}
+
 fn connections(engine: &Engine) -> Vec<Conn> {
     let config = engine.config();
     let list: Vec<Conn> = config
@@ -3177,7 +3192,8 @@ async fn run_inner(
             crate::host::changed();
             return Ok(json!({"picked": true}));
         }
-        "doctor.module" | "doctor.install" => return module::setup(engine, value, action == "doctor.install").await,
+        "doctor.module" => return module::setup(engine, value, module::Setup::Check).await,
+        "doctor.install" => return module::setup(engine, value, module::Setup::Install).await,
         "doctor.open" => return doctor_open(item_id, value["page"].as_str().unwrap_or("official")),
         "studio.preview" => return set_preview(engine, value),
         _ => {}

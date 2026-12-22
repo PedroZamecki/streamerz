@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod actions;
+pub mod addons;
 pub mod ai_assistant;
 pub mod ai_context;
 pub mod ai_runtime;

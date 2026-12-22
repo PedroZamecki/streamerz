@@ -1,4 +1,4 @@
-//! The optional Streamerz module for OBS (`plugins/obs`, docs/OBS-MODULE.md): requests on the existing
+//! The optional Streamerz module for OBS (the streamerz-obs repository, docs/OBS-MODULE.md): requests on the existing
 //! OBS connection, under the vendor `streamerz`. Without it, OBS answers that the vendor is missing.
 
 use super::{ask, vendor_missing, ObsPort};
@@ -21,6 +21,7 @@ pub(super) async fn call(port: &dyn ObsPort, conn: &str, kind: &str, params: Val
 
 use super::{chosen, generation, scope, tr, trf, Conn, Engine, DOCTOR};
 use crate::{
+    addons,
     core::prompts,
     obs_setup::module::{self as disk, Plan},
 };
@@ -40,8 +41,9 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     let info = live.and_then(|r| r.as_ref().ok());
     let version = info.and_then(|v| v["version"].as_u64()).filter(|n| *n > 0);
     let ready = version.is_some_and(|n| n >= 2);
-    let same = info.is_some_and(|v| !disk::BUILD.is_empty() && v["build"] == disk::BUILD);
     let plan = local.and_then(|p| p.as_ref().ok());
+    let package = plan.and_then(|p| p.package.as_ref());
+    let same = info.is_some_and(|v| package.is_some_and(|p| v["build"] == p.manifest.build));
     let can_install = plan.is_some_and(Plan::needed) && version.is_none_or(|v| v <= 2);
     let (state, key) = match local {
         _ if can_install && plan.is_some_and(Plan::update) => ("update", "module.update_hint"),
@@ -56,7 +58,7 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
         None => ("remote", "module.remote"),
     };
     let message = if key == "module.incompatible" {
-        trf(key, &[("version", disk::MINIMUM)])
+        trf(key, &[("version", disk::minimum(package))])
     } else {
         tr(key).into()
     };
@@ -70,7 +72,8 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     };
     json!({"state":state,"status":indicator,"message":message,"local":local.is_some(),"loadedVersion":version,
         "installed":plan.is_some_and(|p|p.current),"legacy":plan.is_some_and(Plan::legacy),
-        "minimumObs":disk::MINIMUM,"canInstall":can_install && state!="ready",
+        "minimumObs":disk::minimum(package),
+        "installedVersion":plan.and_then(Plan::version),"release":info.and_then(|v|v["release"].as_str()),"canInstall":can_install && state!="ready",
         "update":state=="update","restartRequired":state=="restart",
         "adopt":info.is_some_and(|v|v["adopt"]==true),
         "links":info.is_some_and(|v|v["links"]==true),
@@ -89,7 +92,15 @@ pub(super) fn model(conn: Option<&Conn>) -> Value {
     })
 }
 
-pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, install: bool) -> Result<Value, String> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Setup {
+    Check,
+    Install,
+    /// Goes back to the release before.
+    Restore,
+}
+
+pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> Result<Value, String> {
     let selected = chosen(engine);
     if value["connectionId"].is_string() || selected.is_some() {
         let conn = scope(engine, value)?;
@@ -99,15 +110,30 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, install: bool) -> 
     }
     invalidate();
     let state = model(selected.as_ref());
-    if !install {
+    if setup == Setup::Check {
         crate::host::changed();
         return Ok(state);
     }
-    if state["canInstall"] != true {
-        return Ok(state);
+    let restore = setup == Setup::Restore;
+    let package = if restore {
+        addons::previous(&addons::OBS).ok_or(tr("module.changed"))?
+    } else {
+        // Nothing is downloaded for an OBS it couldn't go in.
+        disk::detect().map_err(|k| tr(k).to_owned())?;
+        addons::get(&addons::OBS)
+            .await
+            .map_err(|why| why.message().to_owned())?
+    };
+    invalidate();
+    let version = package.manifest.version.clone();
+    let plan = disk::plan(Some(package)).map_err(|k| tr(k).to_owned())?;
+    if !plan.needed() {
+        crate::host::changed();
+        return Ok(model(selected.as_ref()));
     }
-    let plan = disk::detect().map_err(|k| tr(k).to_owned())?;
-    let title = tr(if plan.update() {
+    let title = tr(if restore {
+        "module.restore"
+    } else if plan.update() {
         "module.update"
     } else {
         "module.install"
@@ -121,7 +147,9 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, install: bool) -> 
     };
     let (_, answer) = prompts::report_private(prompts::Report {
         title: title.into(),
-        text: format!("{} {detail}", tr("module.review")).trim_end().into(),
+        text: format!("{} {detail}", trf("module.review", &[("version", &version)]))
+            .trim_end()
+            .into(),
         groups: vec![
             json!({"title":tr("module.destination"),"rows":[{"label":plan.target.display().to_string(),"health":"off"}]}),
         ],
@@ -164,12 +192,12 @@ mod tests {
             status(Some(&Ok(plan.clone())), Some(&stale), true)["restartRequired"],
             true
         );
-        if !disk::BUILD.is_empty() {
-            let loaded = Ok(json!({"version":2,"build":disk::BUILD,"adopt":true}));
-            let result = status(Some(&Ok(plan.clone())), Some(&loaded), true);
-            assert_eq!(result["state"], "ready");
-            assert_eq!(result["adopt"], true);
-        }
+        plan.package = Some(addons::fixture("1.0.0", "this-build"));
+        let loaded = Ok(json!({"version":2,"build":"this-build","adopt":true,"release":"1.0.0"}));
+        let result = status(Some(&Ok(plan.clone())), Some(&loaded), true);
+        assert_eq!(result["state"], "ready");
+        assert_eq!(result["adopt"], true);
+        assert_eq!(result["installedVersion"], "1.0.0");
         plan.disabled = true;
         assert_eq!(status(Some(&Ok(plan)), Some(&Err(true)), true)["state"], "disabled");
         std::fs::remove_dir_all(root).unwrap();

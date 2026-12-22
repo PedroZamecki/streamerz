@@ -6,6 +6,7 @@
 // Leaf crates (crates/), named as before so `crate::fmt` and the rest keep working.
 pub use streamerz_common::{fileio, fmt, math, zip};
 pub use streamerz_schema::{model, types};
+mod addons;
 mod agents;
 mod automation;
 mod backup;
@@ -1844,7 +1845,7 @@ fn main() {
             tokio::task::spawn_local(crash::offer());
             e.watchers();
             if !brand::IS_DEV {
-                tokio::task::spawn_local(update::watch(engine_cfg.clone()));
+                tokio::task::spawn_local(update::watch(e.clone()));
                 e.timers();
             }
             #[cfg(unix)]

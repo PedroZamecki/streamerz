@@ -4,7 +4,8 @@
 Verifies compatibility across sibling repositories when present:
 1. Extension protocol schema and manifest CSP rules (streamerz-extension)
 2. Kick VPS relay routes, env vars, deployment files and copy rules (streamerz-web/vps-relay)
-3. Web Studio format-1 .streamerz overlay packages against desktop importer rules (streamerz-web)
+3. Add-ons: each repository's release key is pinned here and its releases speak this Streamerz's protocol
+4. Web Studio format-1 .streamerz overlay packages against desktop importer rules (streamerz-web)
 
 Missing sibling repositories are skipped gracefully (useful in isolated CI) unless
 --strict-missing is passed. Any contract mismatch fails strictly with a non-zero exit code.
@@ -756,6 +757,54 @@ def check_studio_format1_contract(web_dir: Path | None) -> CheckResult:
     return CheckResult("studio-format1", "PASS", f"{validated_count} Studio templates validated against format-1 rules")
 
 
+# --- 4. Add-ons Contract ---
+
+
+def validate_addons(repos: dict[str, Path], root: Path = ROOT) -> list[str]:
+    """The keys and versions each add-on's repository releases with are the ones Streamerz accepts."""
+    errors: list[str] = []
+    pinned = json.loads((root / "assets/component-keys.json").read_text(encoding="utf-8"))
+    source = (root / "src/addons.rs").read_text(encoding="utf-8")
+    for addon, repo in repos.items():
+        key = (repo / "release-key.pub").read_text(encoding="utf-8").strip()
+        if key not in pinned.get(addon, {}).values():
+            errors.append(f"{addon}: release-key.pub is not pinned in assets/component-keys.json")
+        block = re.search(rf'id: "{re.escape(addon)}",.*?protocol: (\d+)', source, re.S)
+        if block is None:
+            errors.append(f"{addon}: not in src/addons.rs")
+            continue
+        spoken = int(block[1])
+        if addon == "obs-module":
+            text = (repo / "scripts/component.py").read_text(encoding="utf-8")
+            limits = re.search(r'PROTOCOL = \{"min": (\d+), "max": (\d+)\}', text)
+            header = (repo / "src/streamerz.h").read_text(encoding="utf-8")
+            version = re.search(r"VERSION = (\d+);", header)
+            if limits and version and int(version[1]) != int(limits[2]):
+                errors.append(f"{addon}: the module answers version {version[1]} and its releases say {limits[2]}")
+        else:
+            text = (repo / "src/tiktok/protocol.js").read_text(encoding="utf-8")
+            one = re.search(r"PROTOCOL = (\d+)", text)
+            limits = one and re.match(r"(\d+)-(\d+)", f"{one[1]}-{one[1]}")
+        if not limits or not int(limits[1]) <= spoken <= int(limits[2]):
+            errors.append(f"{addon}: Streamerz speaks protocol {spoken}, its releases don't")
+    return errors
+
+
+def check_addons_contract(obs_dir: Path | None, extension_dir: Path | None) -> CheckResult:
+    found = {"obs-module": obs_dir, "browser-extension": extension_dir}
+    repos = {addon: path for addon, path in found.items() if path is not None}
+    if len(repos) < len(found):
+        missing = ", ".join(sorted(set(found) - set(repos)))
+        return CheckResult("add-ons", "SKIP", f"sibling repo not found for {missing}")
+    try:
+        errors = validate_addons(repos)
+    except OSError as exc:
+        errors = [str(exc)]
+    if errors:
+        return CheckResult("add-ons", "FAIL", f"{len(errors)} issue(s)", errors)
+    return CheckResult("add-ons", "PASS", "release keys pinned, protocols agree")
+
+
 def run_all_contracts(
     web_dir: Path | None = None,
     extension_dir: Path | None = None,
@@ -773,11 +822,17 @@ def run_all_contracts(
         env_var="STREAMERZ_WEB_DIR",
         override=web_dir,
     )
+    resolved_obs = find_sibling_repo(
+        "streamerz-obs",
+        preferred_subpaths=("scripts/component.py",),
+        env_var="STREAMERZ_OBS_DIR",
+    )
     # If preferred web_dir has vps-relay but not node_modules, keep them cleanly resolvable.
     results = [
         check_extension_contract(resolved_ext),
         check_vps_relay_contract(resolved_web),
         check_studio_format1_contract(resolved_web),
+        check_addons_contract(resolved_obs, resolved_ext),
     ]
     if strict_missing:
         for res in results:

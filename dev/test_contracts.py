@@ -199,5 +199,18 @@ class SiblingRepoLiveContractTests(unittest.TestCase):
         )
 
 
+class AddonsContractTests(unittest.TestCase):
+    def test_a_key_or_protocol_streamerz_does_not_know_is_reported(self) -> None:
+        with TemporaryDirectory() as folder:
+            repo = Path(folder)
+            (repo / "scripts").mkdir()
+            (repo / "src").mkdir()
+            (repo / "release-key.pub").write_text("another-key\n", encoding="utf-8")
+            (repo / "scripts/component.py").write_text('PROTOCOL = {"min": 3, "max": 4}\n', encoding="utf-8")
+            (repo / "src/streamerz.h").write_text("constexpr int VERSION = 3;\n", encoding="utf-8")
+            errors = CONTRACTS.validate_addons({"obs-module": repo})
+            self.assertEqual(len(errors), 3, errors)
+
+
 if __name__ == "__main__":
     unittest.main()

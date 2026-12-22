@@ -2319,6 +2319,16 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
     Ok(json!({"responseData": response}))
 }
 
+/// The parts of Streamerz in OBS and the browser: `op` list, check, install (also updates) or restore.
+async fn addons_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let op = req["op"].as_str().unwrap_or("list");
+    if op == "list" {
+        return Ok(json!({"addons": crate::core::addons::model(e)}));
+    }
+    let id = req["addon"].as_str().unwrap_or_default();
+    Ok(json!({"addon": crate::core::addons::run(e, id, op).await?}))
+}
+
 pub(crate) async fn pear_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     use crate::pear;
     let op = req["op"].as_str().unwrap_or_default();
@@ -2509,6 +2519,10 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             }
             answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
         }
+        "StreamerzAddons" => match addons_request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzSetupBackup" => match crate::core::obs_setup::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),

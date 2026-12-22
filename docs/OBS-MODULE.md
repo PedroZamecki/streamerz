@@ -16,8 +16,9 @@ nothing until Streamerz asks. It does two things:
 
 Open **Stream > OBS Plugin Doctor**. Choose **Install module** or **Update module**.
 Review the plugin file, then confirm in the Streamerz window. This works with
-OBS closed. Only the bundled Streamerz module is installed. The installer never
-downloads code or changes your scenes, outputs or OBS settings.
+OBS closed. Only a signed release of the Streamerz module is installed, and your
+scenes, outputs and OBS settings stay the same. **Settings > Add-ons** shows the
+installed, running and latest versions, and can undo an update.
 
 - Start OBS, or restart it when streams, recordings and other outputs are idle.
   Streamerz never closes OBS. It checks the loaded build on your next connection.
@@ -38,31 +39,14 @@ downloads code or changes your scenes, outputs or OBS settings.
   on the OBS computer. Multiple installations, portable mode and sandboxes need
   manual setup. The doctor still checks live capabilities over WebSocket.
 
-## Build the module
+## Its own repository
 
-A native Linux build with the OBS development files available via pkg-config
-includes the module automatically. The minimum OBS version then matches the
-installed SDK. Set `STREAMERZ_OBS_SDK=1` for a release build on Windows or Linux
-to compile against pinned OBS 32.0.0 and obs-websocket 5.7.6 headers. This needs
-CMake, network access at build time and libsimde-dev on Linux. Packaging fails
-if the module cannot be bundled. Other development builds work without it.
+The module lives in [streamerz-obs](https://github.com/PedroZamecki/streamerz-obs), with its build, its tests in
+an isolated libobs, its requests (`docs/PROTOCOL.md` there) and manual installation steps. Each release carries a
+`component.json` and a `SHA256SUMS` signed with that repository's key, pinned here in
+`assets/component-keys.json`. Streamerz downloads the newest one that fits (`src/addons.rs`), checks it, keeps the
+two newest in the `addons` folder beside its settings and puts one in place after you confirm.
 
-### Manual installation on desktop Linux
-
-Use the development files for the installed OBS version, including
-`obs-websocket-api.h`, CMake and a C++17 compiler. The module was tested with
-OBS 33.0.3, obs-websocket 5.7.6 and Aitum Vertical 1.6.7. Scene links need OBS 31
-or newer (canvases). From the repository root, build the module and install it
-for your account with OBS closed.
-
-```sh
-cmake -S plugins/obs -B target/obs -DCMAKE_BUILD_TYPE=Release
-cmake --build target/obs
-install -Dm755 target/obs/streamerz-obs.so \
-  "${XDG_CONFIG_HOME:-$HOME/.config}/obs-studio/plugins/streamerz-obs/bin/64bit/streamerz-obs.so"
-```
-
-Start OBS and connect Streamerz to it. Keep WebSocket authentication enabled.
 To uninstall, close OBS and remove the `streamerz-obs` folder. Links already
 written stay in OBS as Aitum's own (unlink them first to remove them). This path
 applies to native 64-bit Linux packages. Sandboxed builds use their own plugin paths.
@@ -134,20 +118,3 @@ returned token after one second. An existing session with results is read
 directly. OBS shares one set of profiler switches. Avoid opening or closing
 another profiler during the one-second sample. A dropped request automatically
 stops sampling on the first OBS video tick after four seconds.
-
-## Test the module
-
-Two standalone fixtures use an isolated libobs context. The profiler one has a
-render source and a filter of known cost, and checks overlapping requests, invalid
-tokens, an existing profiler and cleanup after disconnection. The links one has a
-main scene and a vertical canvas, and checks Aitum's format, one entry per canvas
-size, refusals that write nothing, and unlinking. On Linux they need X11, Xvfb and
-Mesa software rendering.
-
-```sh
-cmake -S plugins/obs -B target/obs -DSTREAMERZ_OBS_TEST=ON
-cmake --build target/obs
-env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a target/obs/profiler-test
-env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a target/obs/links-test
-cargo test --bin Streamerz -- obs_studio
-```

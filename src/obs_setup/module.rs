@@ -1,7 +1,11 @@
-//! Install only the module carried by this executable. No caller can supply a
+//! Puts the OBS module in place, only from a signed release kept by `addons`. No caller can supply a
 //! path, URL or binary. Never edit OBS settings or replace a mapped file in place.
 use super::{ini_get, installs};
-use crate::{agents::Places, i18n::tr};
+use crate::{
+    addons::{self, Package},
+    agents::Places,
+    i18n::tr,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -9,9 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const BUILD: &str = env!("STREAMERZ_OBS_BUILD");
-pub const MINIMUM: &str = env!("STREAMERZ_OBS_MINIMUM");
-const BINARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/obs-module.bin"));
+/// The OBS versions the module works with, until a release says otherwise.
+const MINIMUM: &str = "32.0.0";
+const MAX_MAJOR: u64 = 33;
 const EXT: &str = if cfg!(windows) { "dll" } else { "so" };
 
 #[derive(Clone, PartialEq, Debug)]
@@ -21,6 +25,9 @@ pub struct Plan {
     backup: PathBuf,
     previous: Option<[u8; 32]>,
     profiler: Option<[u8; 32]>,
+    /// The release to put there, when one was downloaded.
+    pub package: Option<Package>,
+    /// It is the one in place.
     pub current: bool,
     pub disabled: bool,
 }
@@ -51,7 +58,7 @@ fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     Ok(Some(Sha256::digest(fs::read(path)?).into()))
 }
 
-fn inspect(root: &Path, binary: &[u8], disabled: bool) -> io::Result<Plan> {
+fn inspect(root: &Path, package: Option<Package>, binary: Option<&[u8]>, disabled: bool) -> io::Result<Plan> {
     let file = |name: &str| {
         root.join("plugins")
             .join(name)
@@ -66,29 +73,44 @@ fn inspect(root: &Path, binary: &[u8], disabled: bool) -> io::Result<Plan> {
     }
     let previous = digest(&target)?;
     let profiler = digest(&legacy)?;
-    let current = previous == Some(Sha256::digest(binary).into());
+    let current = previous.is_some() && previous == binary.map(|binary| Sha256::digest(binary).into());
     Ok(Plan {
         target,
         legacy,
         backup,
         previous,
         profiler,
+        package,
         current,
         disabled,
     })
 }
 
-fn compatible(version: u64, minimum: &str) -> bool {
+fn compatible(version: u64, minimum: &str, max_major: u64) -> bool {
     let mut parts = minimum.split('.').filter_map(|s| s.parse::<u64>().ok());
     let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    version >= (major << 24 | minor << 16 | patch) && version >> 24 <= 33
+    version >= (major << 24 | minor << 16 | patch) && version >> 24 <= max_major
 }
 
-/// The setting root and, on Windows, the shared plugin root are distinct.
+/// The oldest OBS a release works with.
+pub fn minimum(package: Option<&Package>) -> &str {
+    package
+        .and_then(|package| package.manifest.obs.as_ref())
+        .map_or(MINIMUM, |obs| obs.min.as_str())
+}
+
+/// What putting the newest downloaded release in place would do.
 pub fn detect() -> Result<Plan, &'static str> {
-    if BINARY.is_empty() || crate::sandbox::flatpak() {
+    plan(addons::stored(&addons::OBS))
+}
+
+/// What putting `package` in place would do. The setting root and, on Windows, the shared plugin root
+/// are distinct.
+pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
+    let native = cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows)));
+    if !native || crate::sandbox::flatpak() {
         return Err("module.unsupported");
     }
     let places = Places::here();
@@ -103,7 +125,11 @@ pub fn detect() -> Result<Plan, &'static str> {
     let version = ini_get(&global, "General", "LastVersion")
         .and_then(|n| n.parse().ok())
         .unwrap_or_default();
-    if !compatible(version, MINIMUM) {
+    let max_major = package
+        .as_ref()
+        .and_then(|package| package.manifest.obs.as_ref())
+        .map_or(MAX_MAJOR, |obs| obs.max_major);
+    if !compatible(version, minimum(package.as_ref()), max_major) {
         return Err("module.incompatible");
     }
     let disabled = fs::read(obs.root.join("plugin_manager/modules.json"))
@@ -137,7 +163,8 @@ pub fn detect() -> Result<Plan, &'static str> {
             return Err("module.ambiguous");
         }
     }
-    inspect(&root, BINARY, disabled).map_err(|_| "module.unsafe")
+    let binary = package.as_ref().and_then(|package| package.file(None));
+    inspect(&root, package, binary.as_deref(), disabled).map_err(|_| "module.unsafe")
 }
 
 impl Plan {
@@ -148,14 +175,31 @@ impl Plan {
         self.previous.is_some() || self.legacy()
     }
     pub fn needed(&self) -> bool {
-        !self.current || self.legacy()
+        self.previous.is_none() || (self.package.is_some() && !self.current) || self.legacy()
+    }
+    /// The version in place, when it is one kept here.
+    pub fn version(&self) -> Option<String> {
+        let version = |package: &Package| package.manifest.version.clone();
+        if self.current {
+            return self.package.as_ref().map(version);
+        }
+        let there = self.previous?;
+        addons::previous(&addons::OBS)
+            .filter(|package| {
+                package
+                    .file(None)
+                    .is_some_and(|data| there == <[u8; 32]>::from(Sha256::digest(data)))
+            })
+            .as_ref()
+            .map(version)
     }
 
     pub fn install(&self) -> Result<(), String> {
-        if detect().as_ref() != Ok(self) || !self.needed() {
+        let binary = self.package.as_ref().and_then(|package| package.file(None));
+        let (Some(binary), true) = (binary, plan(self.package.clone()).as_ref() == Ok(self) && self.needed()) else {
             return Err(tr("module.changed").into());
-        }
-        self.write(BINARY).map_err(|_| tr("module.failed").to_owned())
+        };
+        self.write(&binary).map_err(|_| tr("module.failed").to_owned())
     }
 
     fn write(&self, binary: &[u8]) -> io::Result<()> {
@@ -208,7 +252,7 @@ impl Plan {
 
 #[cfg(test)]
 pub(crate) fn fixture(path: &Path) -> Plan {
-    inspect(path, b"fixture", false).unwrap()
+    inspect(path, None, Some(b"fixture"), false).unwrap()
 }
 
 #[cfg(test)]
@@ -216,26 +260,29 @@ mod tests {
     use super::*;
     #[test]
     fn module_version_includes_patch() {
-        assert!(compatible(33 << 24, "32.0.0"));
-        assert!(!compatible(33 << 24 | 2, "33.0.3"));
-        assert!(!compatible(0, "32.0.0"));
-        assert!(!compatible(34 << 24, "32.0.0"));
+        assert!(compatible(33 << 24, "32.0.0", 33));
+        assert!(!compatible(33 << 24 | 2, "33.0.3", 33));
+        assert!(!compatible(0, "32.0.0", 33));
+        assert!(!compatible(34 << 24, "32.0.0", 33));
     }
 
     #[test]
     fn migration_preserves_old_binaries_and_refuses_changed_targets() {
         let root = std::env::temp_dir().join(crate::engine::uuid());
-        let plan = inspect(&root, b"first", false).unwrap();
+        let plan = inspect(&root, None, Some(b"first"), false).unwrap();
         assert!(!root.exists());
         plan.write(b"first").unwrap();
-        assert!(!inspect(&root, b"first", false).unwrap().needed());
+        assert!(!inspect(&root, None, Some(b"first"), false).unwrap().needed());
         fs::create_dir_all(plan.legacy.parent().unwrap()).unwrap();
         fs::write(&plan.legacy, b"profiler").unwrap();
-        let change = inspect(&root, b"next", false).unwrap();
+        let change = inspect(&root, None, Some(b"next"), false).unwrap();
         fs::write(&plan.target, b"external").unwrap();
         assert!(change.write(b"next").is_err());
         assert_eq!(fs::read(&plan.legacy).unwrap(), b"profiler");
-        inspect(&root, b"next", false).unwrap().write(b"next").unwrap();
+        inspect(&root, None, Some(b"next"), false)
+            .unwrap()
+            .write(b"next")
+            .unwrap();
         assert!(!plan.legacy.exists());
         assert_eq!(fs::read(&plan.target).unwrap(), b"next");
         let backups = fs::read_dir(&plan.backup)
@@ -252,7 +299,7 @@ mod tests {
         let root = std::env::temp_dir().join(crate::engine::uuid());
         fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(&root, root.join("plugins")).unwrap();
-        assert!(inspect(&root, b"module", false).is_err());
+        assert!(inspect(&root, None, Some(b"module"), false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

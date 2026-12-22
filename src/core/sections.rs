@@ -339,6 +339,7 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
                     {"id": "open_folder", "label": tr("btn.open_folder"), "icon": "folder-open"}]}),
             )],
         ),
+        super::addons::section(engine),
         section(
             tr("settings.tools"),
             "plug",
@@ -977,6 +978,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             crate::host::restart();
             accepted
         }
+        ("settings", addon) if addon.starts_with("addon:") => super::addons::act(engine, addon),
         ("settings", "check_now") => {
             let cfg = engine.config_sender();
             tokio::task::spawn_local(crate::update::check(cfg, true));

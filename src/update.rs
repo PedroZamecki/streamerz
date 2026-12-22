@@ -203,7 +203,7 @@ async fn signed_checksum(sums: Option<&Value>, signature: Option<&Value>, name: 
 
 /// `name`'s SHA-256 from a `sha256sum` list, when `signature` (base64 Ed25519 over the whole list)
 /// verifies with one of `keys` (JSON: key name to base64url public key).
-fn signed_digest(sums: &[u8], signature: &[u8], name: &str, keys: &str) -> Option<String> {
+pub(crate) fn signed_digest(sums: &[u8], signature: &[u8], name: &str, keys: &str) -> Option<String> {
     use base64::Engine as _;
     use ring::signature::{UnparsedPublicKey, ED25519};
     if sums.len() > SUMS_LIMIT {
@@ -923,13 +923,16 @@ fn background_download(mode: Updates, asked: bool, protected: bool) -> bool {
 }
 
 /// Checks now and then once an hour while Streamerz is open.
-pub async fn watch(cfg: std::sync::Arc<tokio::sync::watch::Sender<crate::Config>>) {
-    // Flatpak and the packages are updated by the system: no timer.
-    if installed().is_none() {
-        return;
-    }
+/// The add-ons in use are looked at in the same turn.
+pub async fn watch(engine: std::rc::Rc<crate::engine::Engine>) {
     loop {
-        check(cfg.clone(), false).await;
+        // Flatpak and the packages are updated by the system.
+        if installed().is_some() {
+            check(engine.config_sender(), false).await;
+        } else if crate::core::addons::model(&engine).is_empty() {
+            return;
+        }
+        crate::core::addons::automatic(&engine).await;
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
 }
