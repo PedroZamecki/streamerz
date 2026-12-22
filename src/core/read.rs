@@ -90,7 +90,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             json!({"generation": generation, "reset": reset, "lines": lines})
         }
         "polls" => json!(engine.chat_polls().iter().map(|poll| json!({"platform": poll.platform, "id": poll.id, "title": poll.title, "prediction": poll.prediction, "choices": poll.choices, "ends": poll.ends, "over": poll.over})).collect::<Vec<_>>()),
-        "accounts" => json!(crate::engine::chatlog::PLATFORMS.iter().map(|platform| json!({
+        "accounts" => json!(super::modules::platforms(&config).iter().map(|platform| json!({
             "platform": platform, "channel": engine.broadcaster(platform), "connected": engine.chat_connected(platform),
         })).collect::<Vec<_>>()),
         "servers" => json!({

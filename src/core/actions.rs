@@ -742,6 +742,7 @@ fn picker_model(engine: &Rc<Engine>, which: &str) -> Result<Value, String> {
         "trigger" => {
             let mut entries: Vec<Entry> = picker::trigger_pick_items()
                 .into_iter()
+                .filter(|item| super::modules::missing(&engine.config(), Kind::Trigger, item.id as u32).is_none())
                 .map(|item| Entry {
                     icon: labels::trigger_icon(item.id as u32),
                     values: trigger_values(item.id as u32),
@@ -758,6 +759,7 @@ fn picker_model(engine: &Rc<Engine>, which: &str) -> Result<Value, String> {
         "sub" => {
             let mut entries: Vec<Entry> = picker::sub_action_pick_items()
                 .into_iter()
+                .filter(|item| super::modules::missing(&engine.config(), Kind::SubAction, item.id as u32).is_none())
                 .map(|item| Entry {
                     icon: labels::sub_icon(item.id as u32),
                     values: sub_values(item.id as u32),

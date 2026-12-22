@@ -1004,14 +1004,18 @@ fn lock_banner(reason: &str) -> Value {
 pub fn read_view(engine: &Rc<Engine>, view: &Value, peek: bool) -> Value {
     let selected = match view["tab"].as_str() {
         Some("cloud") => "cloud",
-        tab => tab.and_then(P::from_slug).unwrap_or(P::Twitch).slug(),
+        tab => tab
+            .and_then(P::from_slug)
+            .filter(|p| engine.uses(p.slug()))
+            .or_else(|| ALL.into_iter().find(|p| engine.uses(p.slug())))
+            .map_or("cloud", P::slug),
     };
     let (on, standby, tiktok) = states(engine);
     let locked = crate::secrets::locked_reason();
     let config = engine.config();
     let mut tabs = Vec::with_capacity(5);
     let mut sections = Vec::new();
-    for (i, p) in ALL.into_iter().enumerate() {
+    for (i, p) in ALL.into_iter().enumerate().filter(|(_, p)| engine.uses(p.slug())) {
         let slug = p.slug();
         let active = on[i] || standby[i];
         let ready = active || can_connect(engine, p, &config);
@@ -1212,7 +1216,7 @@ fn accounts(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
         ));
     }
     sections.push(super::cloud::section(engine, peek));
-    for (i, p) in ALL.into_iter().enumerate() {
+    for (i, p) in ALL.into_iter().enumerate().filter(|(_, p)| engine.uses(p.slug())) {
         let slug = p.slug();
         let active = on[i] || standby[i];
         let ready = can_connect(engine, p, &config);
@@ -2174,6 +2178,9 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
 /// Connect a platform using the same checks for Accounts Connect and Connections Retry:
 /// an expired login starts relogin instead, and an unconfigured platform returns an error.
 fn connect_platform(engine: &Rc<Engine>, p: P) -> Result<Value, String> {
+    if !engine.uses(p.slug()) {
+        return Err(trf("modules.is_off", &[("name", p.name())]));
+    }
     let config = engine.config();
     if p.expired(&config, false) {
         drop(config);
@@ -2186,6 +2193,13 @@ fn connect_platform(engine: &Rc<Engine>, p: P) -> Result<Value, String> {
     drop(config);
     p.connect(engine, true);
     Ok(json!({"accepted": true}))
+}
+
+/// Disconnects `platform` (its slug) until something connects it again.
+pub fn disconnect(engine: &Rc<Engine>, platform: &str) {
+    if let Some(p) = P::from_slug(platform) {
+        p.connect(engine, false);
+    }
 }
 
 /// Run one button of the Accounts page or the TikTok sending dialog.
@@ -2368,6 +2382,9 @@ pub fn check_logins(engine: &Rc<Engine>, remote: bool) {
     let config = engine.config();
     let mut present = Vec::new();
     for p in [P::Twitch, P::YouTube, P::Kick] {
+        if !engine.uses(p.slug()) {
+            continue;
+        }
         for bot in [false, true] {
             if p.raw_account_name(&config, bot).is_none() {
                 continue;

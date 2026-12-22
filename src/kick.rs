@@ -593,12 +593,16 @@ struct Runner {
 
 impl Runner {
     async fn run(mut self) {
-        if !self.cfg.borrow().kick.manual_connect && !self.cfg.borrow().kick.channel.trim().is_empty() {
+        if self.engine.uses("kick")
+            && !self.cfg.borrow().kick.manual_connect
+            && !self.cfg.borrow().kick.channel.trim().is_empty()
+        {
             self.connect_pusher();
         }
 
         while let Some(cmd) = self.rx.recv().await {
             match cmd {
+                KickCmd::Connect if !self.engine.uses("kick") => {}
                 KickCmd::Connect => {
                     self.connect_pusher();
                 }

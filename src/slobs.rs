@@ -174,7 +174,11 @@ impl Engine {
     /// Match the running connections to the settings: drop removed ones, restart changed ones, and
     /// (`start`) start those set to connect at start.
     pub fn slobs_sync(self: &Rc<Self>, start: bool) {
-        let list = self.config().slobs.connections.clone();
+        let list = if self.uses("slobs") {
+            self.config().slobs.connections.clone()
+        } else {
+            Vec::new()
+        };
         let mut restart = Vec::new();
         let mut dropped_up = Vec::new();
         self.slobs.conns.borrow_mut().retain(|id, c| {

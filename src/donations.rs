@@ -1210,6 +1210,10 @@ pub fn handle_webhook(engine: &Rc<Engine>, platform: &str, body: &[u8], signatur
     })?;
     let platform = platform.to_lowercase();
     authentic(&engine.config().donations, &platform, body, &data, signature)?;
+    // Turned off in Settings: taken, so its sender doesn't try again, and nothing runs.
+    if !engine.uses(if platform == "ko-fi" { "kofi" } else { &platform }) {
+        return Ok(());
+    }
 
     match platform.as_str() {
         "kofi" | "ko-fi" => handle_kofi(engine, &data),
@@ -1988,7 +1992,7 @@ impl Engine {
         provider: auth::Provider,
         force: bool,
     ) -> bool {
-        let plan = plan(cfg, provider);
+        let plan = plan(cfg, provider).filter(|_| self.uses(provider.slug()));
         let key = plan.as_ref().map(|(key, _)| key.clone()).unwrap_or_default();
         // Reset identity, session counters and activity ring only when the credential itself changes
         // (preserving history while temporarily disconnected with the same credential).
@@ -2043,7 +2047,8 @@ impl Engine {
     }
 
     fn sync_donordrive(self: &Rc<Self>, live: &mut Live, base: &str, id: &str, force: bool) {
-        let key = (base.trim().to_owned(), id.trim().to_owned());
+        let id = if self.uses("donordrive") { id.trim() } else { "" };
+        let key = (base.trim().to_owned(), id.to_owned());
         if !force && live.dd_cfg.as_ref() == Some(&key) {
             return;
         }

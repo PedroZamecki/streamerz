@@ -422,13 +422,15 @@ thread_local! {
 static CMDS: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<UiCmd>> = std::sync::OnceLock::new();
 
 impl Engine {
-    pub fn spotify_local_start(self: &Rc<Self>) {
-        if self
-            .local_spotify
+    pub fn spotify_local_running(&self) -> bool {
+        self.local_spotify
             .borrow()
             .as_ref()
             .is_some_and(|task| !task.is_finished())
-        {
+    }
+
+    pub fn spotify_local_start(self: &Rc<Self>) {
+        if self.spotify_local_running() || !self.uses("spotify") {
             return;
         }
         let engine = self.clone();
@@ -784,24 +786,34 @@ impl Engine {
             .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
     }
 
+    /// Whether the service `id` is one this person uses (`core::modules`).
+    pub fn uses(&self, id: &str) -> bool {
+        crate::core::modules::on(&self.cfg.borrow(), id)
+    }
+
     /// Start or reconnect every opt-in service configured to auto-connect.
     pub fn auto_connect(self: &Rc<Self>) {
-        if self.cfg.borrow().spotify.local_monitor {
+        if self.cfg.borrow().spotify.local_monitor && self.uses("spotify") {
             self.spotify_local_start();
         }
         let (tw, obs_on, yt, kick, tt) = {
             let c = self.cfg.borrow();
+            let on = |id: &str| crate::core::modules::on(&c, id);
             (
                 // A channel with no login is read only (irc.rs).
-                !c.twitch.manual_connect && (c.twitch.broadcaster.is_some() || !c.twitch.channel.trim().is_empty()),
-                c.obs
-                    .connections
-                    .iter()
-                    .any(|o| o.get("autoConnect").and_then(Value::as_bool).unwrap_or(false)),
-                !c.youtube.manual_connect
+                on("twitch")
+                    && !c.twitch.manual_connect
+                    && (c.twitch.broadcaster.is_some() || !c.twitch.channel.trim().is_empty()),
+                on("obs")
+                    && c.obs
+                        .connections
+                        .iter()
+                        .any(|o| o.get("autoConnect").and_then(Value::as_bool).unwrap_or(false)),
+                on("youtube")
+                    && !c.youtube.manual_connect
                     && (!c.youtube.video_id.trim().is_empty() || !c.youtube.channel_id.trim().is_empty()),
-                !c.kick.manual_connect && !c.kick.channel.trim().is_empty(),
-                !c.tiktok.manual_connect && !c.tiktok.channel.trim().is_empty(),
+                on("kick") && !c.kick.manual_connect && !c.kick.channel.trim().is_empty(),
+                on("tiktok") && !c.tiktok.manual_connect && !c.tiktok.channel.trim().is_empty(),
             )
         };
         if tw {
@@ -1714,6 +1726,14 @@ impl Engine {
                 let data = json!({"parentId": a.get("actionId"), "parentName": a.get("actionName"), "type": kind,
                     "id": a.get("runningActionId"), "actionId": o.get("id"), "name": what, "arguments": a});
                 self.emit("Raw", "SubAction", || data);
+            }
+            let step = crate::automation::requirements::Kind::SubAction;
+            let off = crate::core::modules::missing(&self.cfg.borrow(), step, kind as u32);
+            if let Some(service) = off {
+                let why = crate::core::modules::why(service, step);
+                record_error(&why);
+                crate::warn(why);
+                return Flow::Continue;
             }
             match kind {
                 // Run Action

@@ -367,7 +367,10 @@ enum LiveEnd {
 
 impl Runner {
     async fn run(mut self) {
-        if !self.cfg.borrow().tiktok.manual_connect && !self.cfg.borrow().tiktok.channel.trim().is_empty() {
+        if self.engine.uses("tiktok")
+            && !self.cfg.borrow().tiktok.manual_connect
+            && !self.cfg.borrow().tiktok.channel.trim().is_empty()
+        {
             self.connect();
         }
         let mut queued = None;
@@ -382,6 +385,7 @@ impl Runner {
                         gifts::invalidate();
                     }
                 }
+                TikTokCmd::Connect if !self.engine.uses("tiktok") => {}
                 TikTokCmd::Connect => self.connect(),
                 TikTokCmd::Disconnect => {
                     if let Some(task) = self.read_task.take() {

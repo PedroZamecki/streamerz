@@ -1187,6 +1187,8 @@ struct LoadParams {
     cache_key: String,
     file_name: String,
     x: u8,
+    /// Twitch is set up and on, so the emotes only it shows are loaded.
+    twitch: bool,
     tw_chan_id: String,
     tw_broadcaster: Option<(String, String)>,
     tw_bot: Option<(String, String)>,
@@ -1232,37 +1234,55 @@ impl LoadParams {
     }
 
     fn with_scale(cfg: &Config, x: u8) -> Self {
+        // Nothing is loaded for a platform that is off.
+        let used = |id: &str| crate::core::modules::on(cfg, id);
+        let (twitch, kick, youtube) = (used("twitch"), used("kick"), used("youtube"));
         let tw_broadcaster = cfg
             .twitch
             .broadcaster
             .as_ref()
+            .filter(|_| twitch)
             .map(|a| (a.user_id.clone(), a.token.access_token.clone()));
         let tw_bot = cfg
             .twitch
             .bot
             .as_ref()
+            .filter(|_| twitch)
             .map(|a| (a.user_id.clone(), a.token.access_token.clone()));
         // The channel read (someone else's when one is set), not the logged-in account's: its 7TV, BTTV
         // and FFZ sets are the ones chat uses.
-        let tw_chan_id = crate::twitch::channel_id(cfg);
-        let kick_slug = kick_slug(cfg);
+        let tw_chan_id = if twitch {
+            crate::twitch::channel_id(cfg)
+        } else {
+            String::new()
+        };
+        let kick_slug = if kick { kick_slug(cfg) } else { String::new() };
         let kick_user_slug = cfg
             .kick
             .broadcaster
             .as_ref()
+            .filter(|_| kick)
             .map(|b| b.username.to_lowercase())
             .filter(|s| !s.is_empty());
         let kick_token = cfg
             .kick
             .broadcaster
             .as_ref()
+            .filter(|_| kick)
             .map(|b| b.token.access_token.clone())
-            .or_else(|| cfg.kick.bot.as_ref().map(|b| b.token.access_token.clone()))
+            .or_else(|| {
+                cfg.kick
+                    .bot
+                    .as_ref()
+                    .filter(|_| kick)
+                    .map(|b| b.token.access_token.clone())
+            })
             .filter(|t| !t.is_empty());
         let kick_acct_uid = cfg
             .kick
             .broadcaster
             .as_ref()
+            .filter(|_| kick)
             .filter(|a| a.user_id != 0)
             .map(|a| a.user_id.to_string())
             .unwrap_or_default();
@@ -1271,7 +1291,7 @@ impl LoadParams {
         let kick_chan_uid = cfg
             .kick
             .channel_user_id
-            .filter(|id| *id != 0)
+            .filter(|id| kick && *id != 0)
             .map(|id| id.to_string())
             .or_else(|| {
                 let own = kick_user_slug
@@ -1280,7 +1300,12 @@ impl LoadParams {
                 own.then(|| kick_acct_uid.clone()).filter(|s| !s.is_empty())
             })
             .unwrap_or_default();
-        let yt_chan_id = crate::youtube::clean_youtube_channel(&cfg.youtube.channel_id);
+        let yt_chan_id = if youtube {
+            crate::youtube::clean_youtube_channel(&cfg.youtube.channel_id)
+        } else {
+            String::new()
+        };
+        let twitch = twitch && (tw_broadcaster.is_some() || tw_bot.is_some() || !cfg.twitch.channel.trim().is_empty());
         let b_id = tw_broadcaster.as_ref().map_or("", |(id, _)| id.as_str());
         // The tokens themselves (this key stays in memory): a new login loads again.
         let b_tok = tw_broadcaster.as_ref().map_or("", |(_, t)| t.as_str());
@@ -1305,6 +1330,7 @@ impl LoadParams {
             cache_key,
             file_name: format!("emote-catalog-v3-{file_id}"),
             x,
+            twitch,
             tw_chan_id,
             tw_broadcaster,
             tw_bot,
@@ -1977,6 +2003,14 @@ async fn fetch_7tv_user_set(
     (name, out, kinds, !gql_failed)
 }
 
+/// The emotes a provider has on every channel, asked for only when a platform in use shows them.
+async fn global(url: &str, wanted: bool) -> (u16, Value) {
+    if !wanted {
+        return (0, Value::Null);
+    }
+    get_json(url, &[]).await
+}
+
 async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
     let x = p.x;
     let tw_third_fut = async {
@@ -2104,8 +2138,11 @@ async fn fetch_all(p: &LoadParams) -> (Catalog, bool) {
         (kick_7tv_personal, kick_chan_7tv, kick_7tv_kinds, kick_7tv_ok),
         (yt_chan_7tv, yt_bttv_room, yt_7tv_kinds, yt_7tv_ok),
     ) = tokio::join!(
-        get_json("https://api.frankerfacez.com/v1/set/global", &[]),
-        get_json("https://api.betterttv.net/3/cached/emotes/global", &[]),
+        global("https://api.frankerfacez.com/v1/set/global", p.twitch),
+        global(
+            "https://api.betterttv.net/3/cached/emotes/global",
+            p.twitch || !p.yt_chan_id.is_empty()
+        ),
         get_json("https://7tv.io/v3/emote-sets/global", &[]),
         fetch_twitch_account_emotes(&p.tw_chan_id, p.tw_broadcaster.as_ref(), false, x),
         fetch_twitch_account_emotes(&p.tw_chan_id, p.tw_bot.as_ref(), true, x),
@@ -2789,6 +2826,24 @@ mod tests {
                 ("specialOne".into(), "https://cdn.7tv.app/emote/C3/2x.webp".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_platform_that_is_off_loads_no_emotes() {
+        let mut cfg = Config::default();
+        cfg.twitch.channel = "alanzoka".into();
+        cfg.twitch.channel_id = "123".into();
+        cfg.kick.channel = "yoda".into();
+        cfg.kick.channel_user_id = Some(65_393_138);
+        let both = LoadParams::with_scale(&cfg, 2);
+        assert!(both.twitch && !both.tw_chan_id.is_empty() && !both.kick_slug.is_empty());
+        cfg.modules_off = vec!["twitch".into()];
+        let kick = LoadParams::with_scale(&cfg, 2);
+        assert!(!kick.twitch && kick.tw_chan_id.is_empty());
+        assert_eq!(kick.kick_slug, "yoda");
+        assert_ne!(kick.cache_key, both.cache_key, "turning one off loads the rest again");
+        cfg.modules_off.push("kick".into());
+        assert!(!LoadParams::with_scale(&cfg, 2).wanted());
     }
 
     #[test]

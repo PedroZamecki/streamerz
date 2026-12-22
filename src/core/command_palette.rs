@@ -137,7 +137,7 @@ pub fn records(engine: &Rc<Engine>, query: &str) -> Vec<Record> {
         }
     }
     let config = engine.config();
-    for platform in crate::engine::chatlog::PLATFORMS {
+    for platform in super::modules::platforms(&config) {
         let name = platform_name(platform);
         let [broadcaster, _] = super::accounts::account_names(&config, platform);
         let mut record = Record::new(

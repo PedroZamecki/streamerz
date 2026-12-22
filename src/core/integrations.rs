@@ -888,7 +888,7 @@ fn pear_card(engine: &Rc<Engine>) -> Value {
 
 /// Every service's card, in the page's order. Adding a service is one more push here.
 pub(crate) fn cards(engine: &Rc<Engine>) -> Vec<Value> {
-    vec![
+    let mut cards = vec![
         spotify_card(engine),
         pear_card(engine),
         alerts_card(engine, Provider::Streamlabs),
@@ -896,7 +896,9 @@ pub(crate) fn cards(engine: &Rc<Engine>) -> Vec<Value> {
         donordrive_card(engine),
         signed_webhook_card(engine, "kofi"),
         signed_webhook_card(engine, "patreon"),
-    ]
+    ];
+    cards.retain(|card| engine.uses(card["id"].as_str().unwrap_or_default()));
+    cards
 }
 
 /// Whether a card matches a search: its name, aliases, purpose, group, and what it shows (an

@@ -28,6 +28,9 @@ struct Place {
 }
 
 fn obs(engine: &Rc<Engine>) -> Option<Place> {
+    if !engine.uses("obs") {
+        return None;
+    }
     let module = super::obs_studio::module_state(engine)?;
     let state = module["state"].as_str().unwrap_or_default();
     let text = |key: &str| module[key].as_str().map(str::to_owned);
@@ -47,7 +50,7 @@ fn obs(engine: &Rc<Engine>) -> Option<Place> {
 }
 
 fn browser(engine: &Rc<Engine>) -> Option<Place> {
-    if !tiktok_bridge::set_up(&engine.config()) {
+    if !engine.uses("tiktok") || !tiktok_bridge::set_up(&engine.config()) {
         return None;
     }
     let bridge = &engine.tiktok_bridge;

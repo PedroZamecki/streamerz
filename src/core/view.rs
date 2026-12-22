@@ -294,6 +294,11 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     };
     let tables = kinds
         .iter()
+        .filter(|kind| match **kind {
+            "obs_connection" => engine.uses("obs"),
+            "slobs_connection" => engine.uses("slobs"),
+            _ => true,
+        })
         .map(|kind| table(engine, kind))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"domain": domain, "tables": tables}))

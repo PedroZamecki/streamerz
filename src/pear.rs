@@ -391,7 +391,7 @@ pub fn connect(engine: &Rc<Engine>) -> Result<Value, String> {
 /// for access, so Pear Desktop's dialog never opens by itself.
 pub fn auto_connect(engine: &Rc<Engine>) {
     let config = engine.config().pear.clone();
-    if !config.auto_connect || !config.enabled || !config.approved() || engine.pear.active() {
+    if !engine.uses("pear") || !config.auto_connect || !config.enabled || !config.approved() || engine.pear.active() {
         return;
     }
     let Ok(endpoint) = config.endpoint() else { return };

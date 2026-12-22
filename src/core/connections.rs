@@ -144,6 +144,14 @@ pub fn apply(engine: &Rc<Engine>, kind: &str, id: &str, action: &str) -> Result<
     };
     drop(config);
     let prefix = if kind == "obs_connection" { "obs" } else { "slobs" };
+    if action == "connect" && !engine.uses(prefix) {
+        let name = if prefix == "obs" {
+            "OBS Studio"
+        } else {
+            "Streamlabs Desktop"
+        };
+        return Err(crate::i18n::trf("modules.is_off", &[("name", name)]));
+    }
     for clear_id in &clear_ids {
         super::status::clear_failure(&format!("{prefix}:{clear_id}"));
     }

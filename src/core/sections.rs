@@ -339,6 +339,7 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
                     {"id": "open_folder", "label": tr("btn.open_folder"), "icon": "folder-open"}]}),
             )],
         ),
+        super::modules::section(engine),
         super::addons::section(engine),
         section(
             tr("settings.tools"),
@@ -700,7 +701,7 @@ pub fn assistant(engine: &Rc<Engine>) -> Value {
 /// Change one setting by its row key. Choices arrive as their index.
 pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Result<Value, String> {
     if super::setup::supports(domain) {
-        return super::setup::set(key, value);
+        return super::setup::set(engine, key, value);
     }
     if domain == "settings" {
         if let Some(key) = key.strip_prefix("notification.") {
@@ -778,6 +779,9 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             };
             engine.change(|config| config.locale = code.into());
             i18n::set(code);
+        }
+        ("settings", module) if module.starts_with("module.") => {
+            super::modules::switch(engine, module, need_bool()?)?;
         }
         ("settings", "workspace") => {
             use super::navigation::{shows, Workspace};

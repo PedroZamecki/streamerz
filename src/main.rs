@@ -318,6 +318,9 @@ pub struct Config {
     /// The window as it was left.
     #[serde(default)]
     pub window: WindowState,
+    /// The platforms, stream apps and services turned off (`core::modules`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules_off: Vec<String>,
     /// The pages the window shows: all of them, or only the ones for moderating.
     #[serde(default, skip_serializing_if = "core::navigation::Workspace::is_automation")]
     pub workspace: core::navigation::Workspace,
@@ -397,6 +400,7 @@ impl Default for Config {
             youtube_moderation_bans: Vec::new(),
             moderation_links: Vec::new(),
             moderation_rules: Default::default(),
+            modules_off: Vec::new(),
             workspace: Default::default(),
             ai_assistant: Default::default(),
             spotify: spotify::SpotifyConfig::default(),

@@ -156,6 +156,7 @@ const EXTERNAL: &[&str] = &[
     "plugin_enable",
     "setup_backup",
     "addons",
+    "modules",
     "tiktok_bridge",
     "connection",
     "template_export",
@@ -263,7 +264,15 @@ pub fn category(name: &str) -> &'static str {
     }
     if matches!(
         name,
-        "setup_overview" | "doctor" | "guide" | "docs" | "docs_search" | "connectors" | "setup_backup" | "addons"
+        "setup_overview"
+            | "doctor"
+            | "guide"
+            | "docs"
+            | "docs_search"
+            | "connectors"
+            | "setup_backup"
+            | "addons"
+            | "modules"
     ) {
         return "setup";
     }

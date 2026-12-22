@@ -831,7 +831,7 @@ pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> YouTubeHan
                     let _ = resp.send(api_get(&runner.engine, &runner.cfg, &path).await);
                 }
                 YouTubeCmd::Connect => {
-                    if !runner.cfg.borrow().youtube.has_target() {
+                    if !runner.cfg.borrow().youtube.has_target() || !runner.engine.uses("youtube") {
                         continue;
                     }
                     if poll_task.as_ref().is_none_or(|t| t.0.is_finished()) {

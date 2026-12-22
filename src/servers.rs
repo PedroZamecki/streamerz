@@ -2519,6 +2519,17 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             }
             answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
         }
+        "StreamerzModules" => {
+            let done = match (req["module"].as_str(), req["on"].as_bool()) {
+                (Some(module), Some(on)) => crate::core::modules::switch(e, module, on),
+                (None, None) => Ok(()),
+                _ => Err("module and on go together".into()),
+            };
+            match done {
+                Ok(()) => ok(&id, json!({"modules": crate::core::modules::model(e)})),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzAddons" => match addons_request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
