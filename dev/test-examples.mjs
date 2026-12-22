@@ -546,9 +546,9 @@ try {
   await board.cmd("Emulation.setDeviceMetricsOverride", { width: 320, height: 300, deviceScaleFactor: 1, mobile: false });
   const boardRow = (await view()).find(r => r.cells[1] === "Sound board" && r.cells[5].includes("dock.html"));
   await board.cmd("Page.navigate", { url: boardRow.cells[5] });
-  check(await board.until("pads.querySelectorAll('button').length === 1"), "a pad for each sound");
+  check(await board.until("pads.querySelectorAll('button').length === 5"), "a pad for each sound");
   await board.js("pads.querySelector('button').click(); 1");
-  check(await t.until("window.lastPlayed === 'sounds/chime.wav'"), "a press plays its sound on the player");
+  check(await t.until("window.lastPlayed === 'sounds/win.wav'"), "a press plays its sound on the player");
   await board.shot("/tmp/szoverlay/example-sound-board-dock.png");
   check(board.errors.length === 0, "the dock has no page errors " + board.errors.join(" | "));
   await board.close();

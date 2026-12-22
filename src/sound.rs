@@ -9,6 +9,7 @@ mod decode;
 #[cfg(target_os = "linux")]
 mod helper;
 mod mixer;
+pub mod pack;
 #[cfg(target_os = "linux")]
 mod pulse;
 #[cfg(windows)]
@@ -240,6 +241,7 @@ pub struct Started {
 
 /// Start a sound. It plays on its own; `ended` says when and how it ended.
 pub fn play(file: &Path, name: &str, device: &str, volume: f32) -> Result<Started, String> {
+    pack::ensure(file);
     let source = decode::Source::open(file)?;
     let duration_ms = source.info.duration_ms;
     let (done, ended) = oneshot::channel();
@@ -657,6 +659,10 @@ pub fn request(req: &serde_json::Value) -> Result<serde_json::Value, String> {
                 "maxAtOnce": settings().max_at_once,
                 "openOutputs": open_devices(),
                 "formats": EXTENSIONS,
+                // Ready to use: `file` in an action or a pad, `overlay` as a path in an overlay's page.
+                "builtIn": pack::PACK.iter().map(|sound| json!({"name": sound.id,
+                    "file": pack::folder().join(format!("{}.wav", sound.id)),
+                    "overlay": format!("sounds/{}.wav", sound.id)})).collect::<Vec<_>>(),
             }))
         }
         "play" => {

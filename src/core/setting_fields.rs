@@ -400,6 +400,7 @@ pub(super) fn field(
                 .iter()
                 .filter(|f| crate::groups::accepts_file("sound", &f.name))
                 .map(|f| json!({"id": f.name, "label": f.name}))
+                .chain(crate::sound::pack::choices())
                 .collect();
             let mut file = part(
                 "file",

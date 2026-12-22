@@ -2210,14 +2210,17 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
                     && !current.starts_with("http://")
                     && !current.starts_with("https://")
                     && !meta.files.iter().any(|f| f.name == current)
+                    && crate::sound::pack::in_overlay(current).is_none()
                 {
                     warnings.push(trf("group.warn_missing_file", &[("name", &label), ("file", current)]));
                 }
+                let made = crate::sound::pack::choices().filter(|_| def.accept == "sound");
                 let choices: Vec<Value> = meta
                     .files
                     .iter()
                     .filter(|f| !crate::groups::is_page(&f.name) && crate::groups::accepts_file(&def.accept, &f.name))
                     .map(|f| json!({"id": f.name, "label": f.name}))
+                    .chain(made)
                     .collect();
                 // A picture of each of its pictures, shown under the list for the one picked, and Play
                 // for its sounds.

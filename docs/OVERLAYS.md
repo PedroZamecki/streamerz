@@ -121,7 +121,8 @@ event), From (a platform or Any), At least and At most (the bits of a cheer, the
 the subs of a gift bomb, the months of a resub, the money of a Super Chat, the coins of a TikTok gift;
 0 at most has no end), the Text (with `%user%`, `%amount%`, `%event%`, `%message%`, `%gift%`,
 `%months%`, `%tier%`, `%coins%` and `%platform%`), a Picture and a Sound (files of the overlay, such
-as `img/star.svg` and `sounds/chime.wav`, or web addresses; a video plays muted), the Volume, the
+as `img/star.svg`, a sound that comes with Streamerz such as
+`sounds/follow.wav` ([the list](SOUNDS.md#sounds-that-come-with-streamerz)), or web addresses; a video plays muted), the Volume, the
 Seconds it stays and a Weight. The first rule that matches plays, or one of the matching rules by
 weight. Put your files in its folder (**Open folder**) and name them in a rule. The queue shows one
 alert at a time, several together, or only the newest; a gift bomb is one alert and a TikTok combo

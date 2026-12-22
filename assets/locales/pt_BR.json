@@ -4814,5 +4814,22 @@
   "studio.link_needs_vertical": "Diga qual cena vertical com verticalId (o id dela em stream_studio), ou null para desvincular.",
   "studio.link_no_scene": "Essa cena não existe. Use os ids de cena de stream_studio.",
   "studio.link_no_canvas": "Este OBS não tem um canvas vertical para vincular (Aitum Vertical).",
-  "studio.overlay_pages": "Esse overlay não tem essa página. As páginas dele: {pages}."
+  "studio.overlay_pages": "Esse overlay não tem essa página. As páginas dele: {pages}.",
+  "sounds.from_streamerz": "Streamerz",
+  "sounds.pack.follow": "Novo seguidor",
+  "sounds.pack.subscription": "Inscrição",
+  "sounds.pack.gifted": "Inscrições de presente",
+  "sounds.pack.tip": "Gorjeta",
+  "sounds.pack.cheer": "Bits",
+  "sounds.pack.raid": "Raid",
+  "sounds.pack.goal": "Meta alcançada",
+  "sounds.pack.gift": "Presente",
+  "sounds.pack.win": "Vitória",
+  "sounds.pack.message": "Mensagem",
+  "sounds.pack.command": "Comando",
+  "sounds.pack.countdown": "Contagem regressiva",
+  "sounds.pack.oops": "Ops",
+  "sounds.pack.ai-done": "Assistente terminou",
+  "sounds.pack.ai-asks": "Assistente precisa de você",
+  "sounds.pack.ai-stopped": "Assistente parou"
 }

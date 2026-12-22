@@ -4814,5 +4814,22 @@
   "studio.link_needs_vertical": "Say which vertical scene with verticalId (its id from stream_studio), or null to unlink.",
   "studio.link_no_scene": "There is no such scene. Use the scene ids from stream_studio.",
   "studio.link_no_canvas": "This OBS has no vertical canvas to link to (Aitum Vertical).",
-  "studio.overlay_pages": "That overlay has no such page. Its pages: {pages}."
+  "studio.overlay_pages": "That overlay has no such page. Its pages: {pages}.",
+  "sounds.from_streamerz": "Streamerz",
+  "sounds.pack.follow": "New follower",
+  "sounds.pack.subscription": "Subscription",
+  "sounds.pack.gifted": "Gifted subs",
+  "sounds.pack.tip": "Tip",
+  "sounds.pack.cheer": "Cheer",
+  "sounds.pack.raid": "Raid",
+  "sounds.pack.goal": "Goal reached",
+  "sounds.pack.gift": "Gift",
+  "sounds.pack.win": "Win",
+  "sounds.pack.message": "Message",
+  "sounds.pack.command": "Command",
+  "sounds.pack.countdown": "Countdown",
+  "sounds.pack.oops": "Oops",
+  "sounds.pack.ai-done": "Assistant finished",
+  "sounds.pack.ai-asks": "Assistant needs you",
+  "sounds.pack.ai-stopped": "Assistant stopped"
 }

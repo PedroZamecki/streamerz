@@ -91,6 +91,11 @@ pub fn library(config: &crate::Config) -> Vec<Known> {
             );
         }
     }
+    // The ones that come with Streamerz: made when first played, so there or not they are listed.
+    for made in sound::pack::PACK {
+        let path = sound::pack::folder().join(format!("{}.wav", made.id));
+        add(path, tr("sounds.from_streamerz").into(), None);
+    }
     if let Ok(dir) = std::fs::read_dir(folder()) {
         let mut files: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| is_sound(p)).collect();
         files.sort();
@@ -199,7 +204,11 @@ pub fn read_with(engine: &Rc<Engine>, view: &Value) -> Result<Value, String> {
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let there = k.path.is_file();
+            let made = sound::pack::PACK
+                .iter()
+                .find(|made| k.path == sound::pack::folder().join(format!("{}.wav", made.id)));
+            let there = made.is_some() || k.path.is_file();
+            let name = made.map_or(name, |made| made.name().to_owned());
             let mut row = json!({"id": k.path.display().to_string(), "name": name, "enabled": there,
                 "cells": [note("music", name.clone()), k.from, k.used_by.join(", "),
                     if there { Value::from("") } else { note("triangle-alert", tr("sounds.missing")) }]});
@@ -325,16 +334,6 @@ fn pad_volume(pad: &sound::Pad) -> f64 {
     } else {
         pad.volume.min(100.0)
     }
-}
-
-/// A short sound for Play a test sound, written once to the cache.
-fn test_sound() -> Result<PathBuf, String> {
-    const CHIME: &[u8] = include_bytes!("../../assets/examples/alert-box/files/sounds/chime.wav");
-    let path = std::env::temp_dir().join("streamerz-test-sound.wav");
-    if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(CHIME.len() as u64) {
-        std::fs::write(&path, CHIME).map_err(|e| e.to_string())?;
-    }
-    Ok(path)
 }
 
 fn pad<'a>(config: &'a crate::Config, id: &str) -> Result<&'a sound::Pad, String> {
@@ -485,7 +484,7 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
         }
         "test_default" | "test_monitor" => {
             let device = if action == "test_monitor" { "Monitor" } else { "" };
-            sound::play(&test_sound()?, "test", device, 1.0)?;
+            sound::play(&sound::pack::file("follow")?, "test", device, 1.0)?;
             accepted
         }
         other => Err(format!("no sounds operation {other}")),
@@ -794,7 +793,12 @@ mod tests {
                 ]
             );
             let library = &page["tables"][1]["rows"];
-            assert_eq!(library.as_array().unwrap().len(), 1, "a variable is no file: {library}");
+            let built_in = crate::sound::pack::PACK.len();
+            assert_eq!(
+                library.as_array().unwrap().len(),
+                1 + built_in,
+                "a variable is no file: {library}"
+            );
             assert_eq!(library[0]["cells"][2], "Ding");
             assert_eq!(library[0]["enabled"], false, "a file that isn't there says so");
             // Add to Board, its form, play it, make an action from it, move and remove it.

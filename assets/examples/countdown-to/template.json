@@ -97,7 +97,7 @@
         "kind": "sound",
         "section": "End",
         "default": {
-          "file": "sounds/chime.wav",
+          "file": "sounds/goal.wav",
           "volume": 70
         }
       },
@@ -112,9 +112,6 @@
     "files": [
       {
         "name": "index.html"
-      },
-      {
-        "name": "sounds/chime.wav"
       }
     ],
     "permissions": [

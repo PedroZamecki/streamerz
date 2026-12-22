@@ -1078,7 +1078,14 @@ pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>)
         }
     }
     let Some(bytes) = groups::read_file(c, &group, &name) else {
-        return missing();
+        // Streamerz's own sounds are there for every overlay as `sounds/<name>.wav`, unless it has its own.
+        return match crate::sound::pack::in_overlay(&name)
+            .filter(|_| groups::exists(c, &group))
+            .and_then(|made| crate::sound::pack::wav(made.id))
+        {
+            Some(wav) => Served::Bytes(200, kind, wav),
+            None => missing(),
+        };
     };
     if kind.starts_with("text/html") {
         let html = String::from_utf8_lossy(&bytes);
