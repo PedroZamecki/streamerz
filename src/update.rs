@@ -838,6 +838,9 @@ pub async fn check(cfg: std::sync::Arc<tokio::sync::watch::Sender<crate::Config>
         }
         return;
     };
+    if !asked && crate::core::recover::on_air() {
+        return;
+    }
     let tag = release.tag.clone();
     *FOUND.lock().unwrap() = Some(tag.clone());
     // Told once per release, however many times it's looked for.
@@ -849,6 +852,8 @@ pub async fn check(cfg: std::sync::Arc<tokio::sync::watch::Sender<crate::Config>
     if background_download(mode, asked, protected) {
         crate::say(format!("Downloading {tag}..."));
         match stage(&release, protected).await {
+            // Told when the stream that began meanwhile ends.
+            Ok(_) if fresh && crate::core::recover::on_air() => ANNOUNCED.lock().unwrap().clear(),
             Ok(_) if fresh => crate::notify::send(
                 crate::notify::Kind::Updates,
                 &trf("update.ready.title", &[("version", &tag)]),
@@ -927,10 +932,7 @@ fn background_download(mode: Updates, asked: bool, protected: bool) -> bool {
 pub async fn watch(engine: std::rc::Rc<crate::engine::Engine>) {
     loop {
         // Nobody wants to hear of an update in the middle of a stream.
-        if crate::core::recover::on_air() {
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-            continue;
-        }
+        crate::core::recover::off_air().await;
         // Flatpak and the packages are updated by the system.
         if installed().is_some() {
             check(engine.config_sender(), false).await;
@@ -938,6 +940,10 @@ pub async fn watch(engine: std::rc::Rc<crate::engine::Engine>) {
             return;
         }
         crate::core::addons::automatic(&engine).await;
+        // A stream began meanwhile: what it held back is looked at again when it ends.
+        if crate::core::recover::on_air() {
+            continue;
+        }
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }
 }

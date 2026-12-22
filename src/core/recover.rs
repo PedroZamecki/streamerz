@@ -17,8 +17,8 @@ pub enum Outlook {
 /// What the connection `key` (as in the status list) needs after `reason`.
 pub fn outlook(config: &Config, key: &str, reason: Failure) -> Outlook {
     let retries = match key.split_once(':') {
-        Some(("obs", id)) => reconnects(&config.obs.connections, id),
-        Some(("slobs", id)) => reconnects(&config.slobs.connections, id),
+        Some(("obs", id)) => reconnects("obs_connection", &config.obs.connections, id),
+        Some(("slobs", id)) => reconnects("slobs_connection", &config.slobs.connections, id),
         _ => true,
     };
     match reason {
@@ -27,21 +27,22 @@ pub fn outlook(config: &Config, key: &str, reason: Failure) -> Outlook {
     }
 }
 
-/// Whether a stream app's connection is set to connect again by itself.
-fn reconnects(connections: &[crate::model::Obj], id: &str) -> bool {
+/// Whether a stream app's connection connects again by itself, read as its runner reads it.
+fn reconnects(kind: &str, connections: &[crate::model::Obj], id: &str) -> bool {
     connections
         .iter()
         .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
-        .is_some_and(|item| {
-            item.get("reconnectOnDisconnect")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
+        .is_some_and(|item| super::connections::normalize(kind, item).reconnect)
 }
 
 /// Whether the person is streaming now, as OBS says: updates and advice wait until they are done.
 pub fn on_air() -> bool {
     super::outputs::streaming()
+}
+
+/// Waits for the stream to end, when one is on.
+pub async fn off_air() {
+    super::outputs::streaming_over().await;
 }
 
 #[cfg(test)]
@@ -52,10 +53,18 @@ mod tests {
     #[test]
     fn only_what_trying_again_cannot_fix_needs_a_person() {
         let mut config = Config::default();
-        for (id, again) in [("a", true), ("b", false)] {
-            let item = json!({"id": id, "reconnectOnDisconnect": again});
+        for item in [
+            json!({"id": "a", "reconnect": true, "reconnectOnDisconnect": false}),
+            json!({"id": "b", "reconnect": false}),
+            // From before there was a choice: the runner tries again.
+            json!({"id": "old"}),
+        ] {
             config.obs.connections.push(item.as_object().unwrap().clone());
         }
+        config
+            .slobs
+            .connections
+            .push(json!({"id": "s"}).as_object().unwrap().clone());
         for (key, reason, needs) in [
             ("twitch", Failure::Closed, Outlook::Passing),
             ("kick", Failure::Connect, Outlook::Passing),
@@ -64,6 +73,8 @@ mod tests {
             ("http", Failure::Bind, Outlook::NeedsYou),
             ("obs:a", Failure::Closed, Outlook::Passing),
             ("obs:a", Failure::Handshake, Outlook::NeedsYou),
+            ("obs:old", Failure::Closed, Outlook::Passing),
+            ("slobs:s", Failure::Closed, Outlook::NeedsYou),
             // Set not to connect again, so nobody else will.
             ("obs:b", Failure::Closed, Outlook::NeedsYou),
         ] {
