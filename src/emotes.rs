@@ -10,8 +10,10 @@ use crate::i18n::{tr, trf};
 use crate::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Every fully-qualified emoji (Unicode's emoji-test.txt), one group per line: name, tab, emoji.
@@ -209,9 +211,12 @@ struct Store {
     cat: Catalog,
 }
 
+static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+static HAS_CATALOG: AtomicBool = AtomicBool::new(false);
+static HAS_SEEN_KICK: AtomicBool = AtomicBool::new(false);
+
 fn store() -> &'static Mutex<Store> {
-    static S: OnceLock<Mutex<Store>> = OnceLock::new();
-    S.get_or_init(|| {
+    STORE.get_or_init(|| {
         Mutex::new(Store {
             want_key: String::new(),
             loaded_key: String::new(),
@@ -224,6 +229,15 @@ fn store() -> &'static Mutex<Store> {
             cat: Catalog::default(),
         })
     })
+}
+
+fn platform_index(platform: &str) -> Option<usize> {
+    match platform {
+        "twitch" => Some(0),
+        "kick" => Some(1),
+        "youtube" => Some(2),
+        _ => None,
+    }
 }
 
 fn skin_tone(e: &str) -> bool {
@@ -239,14 +253,21 @@ pub fn groups() -> impl Iterator<Item = (&'static str, Vec<&'static str>)> {
 }
 
 /// Emoji by their text without U+FE0F (chat often leaves it out), to the fully-qualified one.
-fn known() -> &'static HashMap<String, &'static str> {
-    static K: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+fn known() -> &'static HashMap<Cow<'static, str>, &'static str> {
+    static K: OnceLock<HashMap<Cow<'static, str>, &'static str>> = OnceLock::new();
     K.get_or_init(|| {
         TABLE
             .lines()
             .filter_map(|l| l.split_once('\t'))
             .flat_map(|(_, es)| es.split(' '))
-            .map(|e| (e.replace('\u{FE0F}', ""), e))
+            .map(|e| {
+                let key = if e.contains('\u{FE0F}') {
+                    Cow::Owned(e.replace('\u{FE0F}', ""))
+                } else {
+                    Cow::Borrowed(e)
+                };
+                (key, e)
+            })
             .collect()
     })
 }
@@ -256,8 +277,17 @@ pub fn split(text: &str) -> Vec<(&str, Option<String>)> {
     if crate::memory_saver() {
         return vec![(text, None)];
     }
+    // Every emoji in TABLE contains at least one non-ASCII byte (including keycaps, which end in U+20E3).
+    if text.is_ascii() {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(text, None)]
+        };
+    }
     let at: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
     let (mut out, mut plain, mut k) = (Vec::new(), 0, 0);
+    let table = known();
     while k + 1 < at.len() {
         // Emoji start past ASCII, but for the keycaps (#, * and digits): most text is skipped here.
         let first = text.as_bytes()[at[k]];
@@ -268,11 +298,11 @@ pub fn split(text: &str) -> Vec<(&str, Option<String>)> {
             .find_map(|n| {
                 let piece = &text[at[k]..at[k + n]];
                 let key = if piece.contains('\u{FE0F}') {
-                    std::borrow::Cow::Owned(piece.replace('\u{FE0F}', ""))
+                    Cow::Owned(piece.replace('\u{FE0F}', ""))
                 } else {
-                    std::borrow::Cow::Borrowed(piece)
+                    Cow::Borrowed(piece)
                 };
-                known().get(key.as_ref()).map(|e| (n, *e))
+                table.get(key.as_ref()).map(|e| (n, *e))
             });
         match hit {
             Some((n, e)) => {
@@ -294,31 +324,41 @@ pub fn split(text: &str) -> Vec<(&str, Option<String>)> {
 
 /// Twemoji's picture of an emoji: its code points in hex, U+FE0F left out unless it's a ZWJ sequence.
 pub fn twemoji(e: &str) -> String {
+    const PREFIX: &str = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@17.0.3/assets/72x72/";
     let zwj = e.contains('\u{200D}');
-    let name: Vec<String> = e
-        .chars()
-        .filter(|&c| zwj || c != '\u{FE0F}')
-        .map(|c| format!("{:x}", c as u32))
-        .collect();
-    format!(
-        "https://cdn.jsdelivr.net/gh/jdecked/twemoji@17.0.3/assets/72x72/{}.png",
-        name.join("-")
-    )
+    let mut url = String::with_capacity(PREFIX.len() + 32);
+    url.push_str(PREFIX);
+    let mut first = true;
+    for c in e.chars() {
+        if !zwj && c == '\u{FE0F}' {
+            continue;
+        }
+        if !first {
+            url.push('-');
+        }
+        first = false;
+        let _ = write!(&mut url, "{:x}", c as u32);
+    }
+    url.push_str(".png");
+    url
 }
 
 /// The third-party or catalog emote called `word` on `platform`, if loaded, or a Kick one seen in chat.
 pub fn third(platform: &str, word: &str) -> Option<String> {
+    let want_kick = matches!(platform, "kick" | "all");
+    if !HAS_CATALOG.load(Ordering::Relaxed) && (!want_kick || !HAS_SEEN_KICK.load(Ordering::Relaxed)) {
+        return None;
+    }
     let s = store().lock().ok()?;
-    catalog(&s, platform, word).or_else(|| {
-        matches!(platform, "kick" | "all")
-            .then(|| s.seen_kick.get(word).cloned())
-            .flatten()
-    })
+    catalog(&s, platform, word).or_else(|| want_kick.then(|| s.seen_kick.get(word).cloned()).flatten())
 }
 
 /// The emote called `word` that the user can send on `platform`: one of the catalogs loaded for the
 /// accounts (their own, their channel's and the third-party sets), never one only seen in chat.
 pub fn sendable(platform: &str, word: &str) -> Option<String> {
+    if !HAS_CATALOG.load(Ordering::Relaxed) {
+        return None;
+    }
     let s = store().lock().ok()?;
     catalog(&s, platform, word)
 }
@@ -331,12 +371,7 @@ fn catalog(s: &Store, platform: &str, word: &str) -> Option<String> {
             .or_else(|| s.lookup[2].get(word))
             .cloned();
     }
-    let i = match platform {
-        "twitch" => 0,
-        "kick" => 1,
-        "youtube" => 2,
-        _ => return None,
-    };
+    let i = platform_index(platform)?;
     s.lookup[i].get(word).cloned()
 }
 
@@ -413,11 +448,12 @@ const TWITCH_GLOBAL_CHEERS: [&str; 33] = [
     "charity",
 ];
 
+static EXTRA_KINDS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+
 /// Extra kinds registered by tests or dev `InjectChat`, kept separate from loaded catalogs and
 /// chatters' personal 7TV sets so neither can pollute or starve the other.
 fn extra_kinds() -> &'static Mutex<HashMap<String, u32>> {
-    static K: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-    K.get_or_init(Mutex::default)
+    EXTRA_KINDS.get_or_init(Mutex::default)
 }
 
 const EXTRA_KINDS_MAX: usize = 1024;
@@ -446,15 +482,23 @@ pub fn kind(url: &str) -> u32 {
     if is_cheermote(url) {
         return CHEER;
     }
-    if let Some(k) = store().lock().ok().and_then(|st| st.cat.kinds.get(url).copied()) {
+    if let Some(k) = STORE
+        .get()
+        .and_then(|s| s.lock().ok())
+        .and_then(|st| st.cat.kinds.get(url).copied())
+    {
         return k;
     }
-    if let Some(k) = personal_store().lock().ok().and_then(|ps| ps.kinds.get(url).copied()) {
+    if let Some(k) = PERSONAL_STORE
+        .get()
+        .and_then(|s| s.lock().ok())
+        .and_then(|ps| ps.kinds.get(url).copied())
+    {
         return k;
     }
-    extra_kinds()
-        .lock()
-        .ok()
+    EXTRA_KINDS
+        .get()
+        .and_then(|s| s.lock().ok())
         .and_then(|known| known.get(url).copied())
         .unwrap_or(0)
 }
@@ -659,7 +703,8 @@ enum Personal {
 
 #[derive(Default)]
 struct PersonalStore {
-    users: HashMap<String, Personal>,
+    /// Indexed by `[twitch, kick, youtube]` and keyed by user id to avoid `"platform:uid"` allocations.
+    users: [HashMap<String, Personal>; 3],
     kinds: HashMap<String, u32>,
 }
 
@@ -670,6 +715,8 @@ const PERSONAL_FAIL_RETRY: std::time::Duration = std::time::Duration::from_secs(
 static PERSONAL_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// Unix timestamp until which optional chatter 7TV lookups pause after an HTTP 429 response.
 static SEVENTV_BACKOFF_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PERSONAL_STORE: OnceLock<Mutex<PersonalStore>> = OnceLock::new();
+static HAS_PERSONAL: AtomicBool = AtomicBool::new(false);
 
 fn seventv_backed_off() -> bool {
     crate::fmt::now_secs() < SEVENTV_BACKOFF_UNTIL.load(Ordering::Relaxed)
@@ -680,13 +727,16 @@ fn note_seventv_rate_limit() {
 }
 
 fn personal_store() -> &'static Mutex<PersonalStore> {
-    static S: OnceLock<Mutex<PersonalStore>> = OnceLock::new();
-    S.get_or_init(Mutex::default)
+    PERSONAL_STORE.get_or_init(Mutex::default)
 }
 
 /// The emote called `word` in the personal 7TV set of chatter `uid` on `platform`, if it's known.
 pub fn personal(platform: &str, uid: &str, word: &str) -> Option<String> {
-    match personal_store().lock().ok()?.users.get(&format!("{platform}:{uid}"))? {
+    if !HAS_PERSONAL.load(Ordering::Relaxed) || uid.is_empty() {
+        return None;
+    }
+    let idx = platform_index(platform)?;
+    match personal_store().lock().ok()?.users[idx].get(uid)? {
         Personal::Ready(map) => map.get(word).cloned(),
         Personal::Loading | Personal::Failed(_) => None,
     }
@@ -695,10 +745,10 @@ pub fn personal(platform: &str, uid: &str, word: &str) -> Option<String> {
 /// Looks up the personal 7TV set of a chatter, once: their own emotes, which everyone with 7TV sees in
 /// their messages. Draws again when it arrives.
 pub fn want_personal(platform: &str, uid: &str) {
-    let plat = match platform {
-        "twitch" => "TWITCH",
-        "kick" => "KICK",
-        "youtube" => "YOUTUBE",
+    let (idx, plat) = match platform {
+        "twitch" => (0, "TWITCH"),
+        "kick" => (1, "KICK"),
+        "youtube" => (2, "YOUTUBE"),
         _ => return,
     };
     let Some(cmds) = crate::engine::commands() else { return };
@@ -706,25 +756,32 @@ pub fn want_personal(platform: &str, uid: &str) {
         return;
     }
     // Let the channel's own emote catalog finish loading before spending 7TV budget on individual chatters.
-    if store().lock().is_ok_and(|st| st.in_flight.is_some()) {
+    if STORE
+        .get()
+        .and_then(|s| s.lock().ok())
+        .is_some_and(|st| st.in_flight.is_some())
+    {
         return;
     }
     let Ok(permit) = PERSONAL_SEM.try_acquire() else {
         return;
     };
-    let key = format!("{platform}:{uid}");
     {
         let Ok(mut ps) = personal_store().lock() else { return };
-        match ps.users.get(&key) {
+        match ps.users[idx].get(uid) {
             Some(Personal::Loading | Personal::Ready(_)) => return,
             Some(Personal::Failed(at)) if at.elapsed() < PERSONAL_FAIL_RETRY => return,
             _ => {}
         }
-        if ps.users.len() >= PERSONAL_MAX {
-            ps.users.clear();
+        let total: usize = ps.users.iter().map(HashMap::len).sum();
+        if total >= PERSONAL_MAX {
+            for map in &mut ps.users {
+                map.clear();
+            }
             ps.kinds.clear();
+            HAS_PERSONAL.store(false, Ordering::Relaxed);
         }
-        ps.users.insert(key.clone(), Personal::Loading);
+        ps.users[idx].insert(uid.to_string(), Personal::Loading);
     }
     let x = crate::host::image_scale();
     let uid = uid.to_string();
@@ -736,7 +793,10 @@ pub fn want_personal(platform: &str, uid: &str) {
                     let had = !set.is_empty();
                     if let Ok(mut ps) = personal_store().lock() {
                         ps.kinds.extend(kinds);
-                        ps.users.insert(key, Personal::Ready(set.into_iter().collect()));
+                        ps.users[idx].insert(uid, Personal::Ready(set.into_iter().collect()));
+                        if had {
+                            HAS_PERSONAL.store(true, Ordering::Relaxed);
+                        }
                     }
                     if had {
                         REV.fetch_add(1, Ordering::Relaxed);
@@ -746,7 +806,7 @@ pub fn want_personal(platform: &str, uid: &str) {
                 }
                 None => {
                     if let Ok(mut ps) = personal_store().lock() {
-                        ps.users.insert(key, Personal::Failed(std::time::Instant::now()));
+                        ps.users[idx].insert(uid, Personal::Failed(std::time::Instant::now()));
                     }
                 }
             }
@@ -838,6 +898,7 @@ pub fn remember_kick_tag(name: &str, id: &str) {
         let url = format!("https://files.kick.com/emotes/{id}/fullsize");
         st.kick_tags.entry(name.to_string()).or_insert(tag);
         st.seen_kick.entry(name.to_string()).or_insert(url);
+        HAS_SEEN_KICK.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1172,10 +1233,12 @@ fn apply_catalog(mut cat: Catalog) {
     }
     warm(&cat);
     let lookup = rebuild_lookups(&cat);
+    let has_catalog = lookup.iter().any(|m| !m.is_empty());
     if let Ok(mut st) = store().lock() {
         st.lookup = lookup;
         st.kick_tags.clone_from(&cat.kick_tags);
         st.cat = cat;
+        HAS_CATALOG.store(has_catalog, Ordering::Relaxed);
     }
     REV.fetch_add(1, Ordering::Relaxed);
     crate::host::images_changed();
