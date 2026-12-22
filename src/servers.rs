@@ -1171,7 +1171,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             };
             if !crate::engine::chatlog::PLATFORMS.contains(&platform.as_str()) && platform != "all" {
                 error(&id, &format!("unknown platform '{platform}'"))
-            } else if platform != "all" && !e.chat_connected(&platform) && !e.dev() {
+            } else if platform != "all" && !e.chat_connected(&platform) && !e.chat_writable(&platform) && !e.dev() {
                 error(&id, &format!("{platform} is not connected"))
             } else {
                 e.send_chat(&platform, msg, bot);
@@ -2227,6 +2227,7 @@ async fn platform_api(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         .flatten()
         .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
         .collect();
+    crate::core::modules::require(e, req["platform"].as_str().unwrap_or_default())?;
     match req["platform"].as_str().unwrap_or_default() {
         "twitch" => {
             let twitch = e.twitch().ok_or("Twitch isn't connected")?;
@@ -2281,6 +2282,7 @@ async fn platform_api(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 pub(crate) async fn search_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let platform = req["platform"].as_str().unwrap_or_default();
     let query = req["query"].as_str().unwrap_or_default().trim();
+    crate::core::modules::require(e, platform)?;
     let found = if query.is_empty() {
         Vec::new()
     } else if platform == "tiktok" {
@@ -2306,6 +2308,7 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
             "{kind} is refused: a picture from OBS can hold a camera, a desktop or a private window. Use obs_stage_shot for a picture of the scene made from its layout."
         ));
     }
+    crate::core::modules::require(e, "obs")?;
     if e.obs().is_none() && e.config().obs.connections.is_empty() {
         return Err("No OBS connection is set up".into());
     }
@@ -2384,6 +2387,7 @@ pub(crate) async fn pear_request(e: &Rc<Engine>, req: &Value) -> Result<Value, S
 }
 
 pub(crate) async fn spotify_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    crate::core::modules::require(e, "spotify")?;
     let music = e.music();
     match req["request"].as_str().unwrap_or("") {
         "StreamerzSpotifyLocal" => Ok(json!({"track": crate::spotify::local::current().await?, "source": "local"})),

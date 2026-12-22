@@ -34,11 +34,22 @@ pub(crate) struct Waiting {
     user: String,
 }
 
+/// How a message ended when it wasn't seen to be sent.
+#[derive(Debug, PartialEq, Eq)]
+enum Failed {
+    NotSent(String),
+    /// It may be in the live: only the person can look.
+    Unsure,
+}
+
 impl Engine {
     /// Puts a TikTok message in line. One task sends them in order, waiting the time set in Accounts
     /// between two (TikTok hides or refuses comments that come too fast), and ends when none waits.
     pub(super) fn tiktok_queue(self: &Rc<Self>, text: String, local: Option<u64>) {
-        let (room, user) = (self.tiktok().and_then(|t| t.room_id()), self.tiktok_bridge.user());
+        let (room, user) = (
+            self.tiktok().and_then(|t| t.room_written_to()),
+            self.tiktok_bridge.writing_as(),
+        );
         let start = {
             let mut st = self.st.borrow_mut();
             if st.tiktok_out.len() >= WAITING {
@@ -81,20 +92,26 @@ impl Engine {
                 let Some((message, last)) = next else { return };
                 let gap = e.cfg.borrow().tiktok.send_gap();
                 if let Some(wait) = last.and_then(|at| (at + gap).checked_duration_since(Instant::now())) {
-                    tokio::time::sleep(wait).await;
+                    tokio::time::sleep(wait.min(KEEP.saturating_sub(message.at.elapsed()))).await;
                 }
                 let started = Instant::now();
                 let result = e.tiktok_deliver(&message, &mut told).await;
                 e.st.borrow_mut().tiktok_sent_at = Some(Instant::now());
                 crate::tiktok_bridge::push_desktop_state(&e);
-                e.chat_sent("tiktok", message.local, started, result);
+                match result {
+                    Ok(()) => e.chat_sent("tiktok", message.local, started, Ok(())),
+                    Err(Failed::NotSent(why)) => e.chat_sent("tiktok", message.local, started, Err(why)),
+                    Err(Failed::Unsure) => e.chat_unsure("tiktok", message.local),
+                }
             }
         });
     }
 
     /// Whether the browser and the live are both there to send through.
     fn tiktok_can_send(&self) -> bool {
-        self.tiktok_connected() && self.tiktok_bridge.is_connected() && !self.tiktok_bridge.login_required()
+        let b = &self.tiktok_bridge;
+        // Whose account it is comes first: a message is never sent as somebody else.
+        self.tiktok_connected() && b.is_connected() && !b.login_required() && !b.user().is_empty()
     }
 
     /// Whether what is missing comes back by itself. Not live, never set up or logged out don't.
@@ -104,18 +121,30 @@ impl Engine {
             && !self.tiktok_bridge.login_required()
     }
 
-    async fn tiktok_deliver(self: &Rc<Self>, message: &Waiting, told: &mut bool) -> Result<(), String> {
-        let (mut tries, mut asked_again) = (0usize, false);
+    async fn tiktok_deliver(self: &Rc<Self>, message: &Waiting, told: &mut bool) -> Result<(), Failed> {
+        let b = &self.tiktok_bridge;
+        let mut tries = 0usize;
+        // Where it went when its answer was lost, until that is settled.
+        let mut lost: Option<Option<String>> = None;
         let mut why = String::new();
         let waiting = Instant::now();
-        let key = self.tiktok_bridge.message_id();
+        let key = b.message_id();
         loop {
+            let late = message.at.elapsed() >= KEEP;
+            // Asked again with the same key, the browser says what became of it, or sends it now if it
+            // never did. Any other browser run, or none, doesn't know, and could post it twice.
+            if let Some(ledger) = &lost {
+                let another = b.is_connected() && b.ledger() != *ledger;
+                if ledger.is_none() || another || late || !self.tiktok_comes_back() {
+                    return Err(Failed::Unsure);
+                }
+            }
             if !self.tiktok_can_send() {
                 if !self.tiktok_comes_back() {
-                    return Err(self.tiktok_absent());
+                    return Err(Failed::NotSent(self.tiktok_absent()));
                 }
-                if message.at.elapsed() >= KEEP {
-                    return Err(self.tiktok_late(&why));
+                if late {
+                    return Err(Failed::NotSent(self.tiktok_late(&why)));
                 }
                 if !*told && waiting.elapsed() >= QUIET {
                     *told = true;
@@ -124,11 +153,18 @@ impl Engine {
                 tokio::time::sleep(LOOK).await;
                 continue;
             }
-            if tries > 0 && message.at.elapsed() >= KEEP {
-                return Err(self.tiktok_late(&why));
+            if late {
+                return Err(Failed::NotSent(self.tiktok_late(&why)));
             }
             if self.tiktok_elsewhere(message) {
-                return Err(tr("chat.tiktok_changed").to_string());
+                return Err(match lost {
+                    Some(_) => Failed::Unsure,
+                    None => Failed::NotSent(tr("chat.tiktok_changed").to_string()),
+                });
+            }
+            let ledger = b.ledger();
+            if let (Some(seq), 0) = (message.local, tries) {
+                self.chat_expect_echo(seq);
             }
             let failed = match crate::tiktok_bridge::send_message(self, &message.text, &key).await {
                 Ok(()) => {
@@ -140,46 +176,35 @@ impl Engine {
             why = failed.reason().to_owned();
             tries += 1;
             match failed {
-                SendError::Refused(why) | SendError::NeedsPerson(why) => return Err(why),
+                SendError::Refused(why) => return Err(Failed::NotSent(why)),
+                // It stopped before this try left. An earlier one may have.
+                SendError::NeedsPerson(_) if lost.is_some() => return Err(Failed::Unsure),
+                SendError::NeedsPerson(why) => return Err(Failed::NotSent(why)),
                 SendError::NotSent(_) => {
                     crate::debug(format!("tiktok: a message waits ({why})"));
                     let secs = RETRY[(tries - 1).min(RETRY.len() - 1)];
-                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                    let left = KEEP.saturating_sub(message.at.elapsed());
+                    tokio::time::sleep(Duration::from_secs(secs).min(left)).await;
                 }
                 SendError::Unknown(_) => {
                     if self.tiktok_arrived(message.local).await {
                         return Ok(());
                     }
-                    // Asked again with the same key, the extension says what became of it, or sends it
-                    // now if it never did. Without that nobody knows, and sending it again could post it
-                    // twice.
-                    if asked_again || !self.tiktok_asks_again().await {
-                        return Err(tr("chat.tiktok_unsure").to_string());
+                    if lost.is_some() {
+                        return Err(Failed::Unsure);
                     }
-                    asked_again = true;
+                    lost = Some(ledger);
                 }
             }
         }
     }
 
-    /// Whether the live or the account changed since the message was written.
+    /// Whether the live or the account isn't the one the message was written for.
     fn tiktok_elsewhere(&self, message: &Waiting) -> bool {
         let room = self.tiktok().and_then(|t| t.room_id());
-        let user = self.tiktok_bridge.user();
-        (message.room.is_some() && room.is_some() && message.room != room)
-            || (!message.user.is_empty() && !user.is_empty() && message.user != user)
-    }
-
-    /// Waits a moment for an extension that keeps answers to be back, if it is one of those.
-    async fn tiktok_asks_again(&self) -> bool {
-        let since = Instant::now();
-        while !self.tiktok_bridge.sends_once() {
-            if self.tiktok_bridge.is_connected() || !self.tiktok_comes_back() || since.elapsed() >= KEEP / 3 {
-                return false;
-            }
-            tokio::time::sleep(LOOK).await;
-        }
-        true
+        message.room.is_none()
+            || message.room != room
+            || (!message.user.is_empty() && message.user != self.tiktok_bridge.user())
     }
 
     /// Whether the live's own copy of a message came, which takes the place of the line shown for it.
@@ -187,7 +212,7 @@ impl Engine {
         let Some(seq) = local else { return false };
         let since = Instant::now();
         loop {
-            if !self.is_chat_local(seq) {
+            if self.chat_echoed(seq) {
                 return true;
             }
             if since.elapsed() >= ECHO {
@@ -210,6 +235,8 @@ impl Engine {
         let secs = KEEP.as_secs().to_string();
         let why = if !why.is_empty() {
             why
+        } else if self.tiktok_can_send() {
+            return tr("chat.tiktok_slow").to_string();
         } else if self.tiktok_connected() {
             tr("chat.tiktok_no_browser")
         } else {
@@ -318,7 +345,7 @@ mod tests {
             say(&e, "hello");
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(notes(&e).is_empty(), "a short wait is no news");
-            let mut wire = e.tiktok_bridge.test_sender(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
             let asked = sending(&e, &mut wire, 1000)
                 .await
                 .expect("it goes when the browser is back");
@@ -333,7 +360,7 @@ mod tests {
     fn a_message_that_never_left_is_tried_again() {
         run(async {
             let (e, _tiktok) = live("1");
-            let mut wire = e.tiktok_bridge.test_sender(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
             say(&e, "hello");
             let first = sending(&e, &mut wire, 1000).await.unwrap();
             reply(
@@ -353,12 +380,12 @@ mod tests {
     fn a_lost_answer_is_asked_for_with_the_same_key() {
         run(async {
             let (e, _tiktok) = live("1");
-            let mut wire = e.tiktok_bridge.test_sender(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
             say(&e, "hello");
             let first = sending(&e, &mut wire, 1000).await.unwrap();
             e.tiktok_bridge.test_disconnect();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut wire = e.tiktok_bridge.test_sender(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
             let again = sending(&e, &mut wire, 2000).await.expect("asked what became of it");
             assert_eq!(first["key"], again["key"], "the extension knows it is the same message");
             reply(&e, &again, accepted()).await;
@@ -371,17 +398,107 @@ mod tests {
     fn an_uncertain_message_is_never_posted_twice() {
         run(async {
             let (e, _tiktok) = live("1");
-            let mut wire = e.tiktok_bridge.test_sender(false);
+            let mut wire = e.tiktok_bridge.test_sender("");
             say(&e, "hello");
             let first = sending(&e, &mut wire, 1000).await.unwrap();
             assert!(first["key"].is_null());
             e.tiktok_bridge.test_disconnect();
-            let mut wire = e.tiktok_bridge.test_sender(false);
+            let mut wire = e.tiktok_bridge.test_sender("");
             assert!(sending(&e, &mut wire, 1500).await.is_none());
             let said = notes(&e);
             assert!(
                 said.len() == 1 && said[0].contains(tr("chat.tiktok_unsure")),
                 "{said:?}"
+            );
+        });
+    }
+
+    /// A browser that restarted remembers nothing: asked about the message, it would post it again.
+    #[test]
+    fn a_restarted_browser_is_never_asked_to_send_it_again() {
+        run(async {
+            let (e, _tiktok) = live("1");
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            say(&e, "hello");
+            sending(&e, &mut wire, 1000).await.unwrap();
+            e.tiktok_bridge.test_disconnect();
+            let mut wire = e.tiktok_bridge.test_sender("run-2");
+            assert!(sending(&e, &mut wire, 1500).await.is_none());
+            let said = notes(&e);
+            assert_eq!(said, [tr("chat.tiktok_unsure")]);
+        });
+    }
+
+    /// While the account is read again nothing goes: it may be another one by now.
+    #[test]
+    fn a_message_waits_for_the_account_to_be_known() {
+        run(async {
+            let (e, _tiktok) = live("1");
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            e.tiktok_bridge.test_disconnect();
+            say(&e, "hello");
+            wire = {
+                drop(wire);
+                e.tiktok_bridge.test_sender("run-1")
+            };
+            e.tiktok_bridge.test_account("", "");
+            assert!(sending(&e, &mut wire, 700).await.is_none());
+            e.tiktok_bridge.test_account("another", "7");
+            assert!(sending(&e, &mut wire, 700).await.is_none());
+            assert!(notes(&e)[0].contains(tr("chat.tiktok_changed")));
+        });
+    }
+
+    /// What is written while a live is away is for that live, not for the next one.
+    #[test]
+    fn a_message_written_while_the_live_is_away_never_goes_to_the_next_one() {
+        run(async {
+            let (e, tiktok) = live("1");
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            tiktok.set_status(TikTokStatus::Error("lost, retrying in 5s".into()));
+            tiktok.lose_room();
+            say(&e, "hello");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tiktok.set_status(TikTokStatus::Connected("live".into()));
+            tiktok.set_room(Some("2"));
+            assert!(sending(&e, &mut wire, 800).await.is_none());
+            assert!(notes(&e)[0].contains(tr("chat.tiktok_changed")));
+        });
+    }
+
+    #[test]
+    fn a_message_too_old_is_not_sent_even_the_first_time() {
+        run(async {
+            let (e, _tiktok) = live("1");
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            let old = Waiting {
+                text: "hello".into(),
+                local: None,
+                at: Instant::now() - KEEP,
+                room: Some("1".into()),
+                user: String::new(),
+            };
+            let ended = e.tiktok_deliver(&old, &mut false).await;
+            assert_eq!(ended, Err(Failed::NotSent(tr("chat.tiktok_slow").to_string())));
+            assert!(sending(&e, &mut wire, 100).await.is_none());
+        });
+    }
+
+    /// A busy chat drops old lines: one that is gone says nothing about the message.
+    #[test]
+    fn a_line_pushed_out_of_the_chat_is_not_an_answer() {
+        run(async {
+            let (e, _tiktok) = live("1");
+            let mut wire = e.tiktok_bridge.test_sender("");
+            say(&e, "hello");
+            sending(&e, &mut wire, 1000).await.unwrap();
+            e.chat_clear("tiktok");
+            e.tiktok_bridge.test_disconnect();
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            assert!(
+                notes(&e).iter().any(|note| note == tr("chat.tiktok_unsure")),
+                "{:?}",
+                notes(&e)
             );
         });
     }
@@ -392,14 +509,14 @@ mod tests {
             let (e, tiktok) = live("1");
             say(&e, "hello");
             tiktok.set_room(Some("2"));
-            let mut wire = e.tiktok_bridge.test_sender(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
             assert!(sending(&e, &mut wire, 800).await.is_none());
             assert!(notes(&e)[0].contains(tr("chat.tiktok_changed")));
 
             let (e, _tiktok) = live("1");
             e.tiktok_bridge.test_account("another", "7");
             say(&e, "hello");
-            let mut wire = e.tiktok_bridge.test_sender(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
             assert!(sending(&e, &mut wire, 800).await.is_none());
             assert!(notes(&e)[0].contains(tr("chat.tiktok_changed")));
         });
@@ -424,7 +541,10 @@ mod tests {
                 user: String::new(),
             };
             let why = e.tiktok_deliver(&old, &mut false).await.unwrap_err();
-            assert!(why.contains(tr("chat.tiktok_no_browser")), "{why}");
+            assert!(
+                matches!(&why, Failed::NotSent(why) if why.contains(tr("chat.tiktok_no_browser"))),
+                "{why:?}"
+            );
         });
     }
 
@@ -435,9 +555,9 @@ mod tests {
             let (e, tiktok) = live("1");
             assert!(!e.tiktok_recovering());
             tiktok.set_status(TikTokStatus::Error("lost, retrying in 5s".into()));
-            tiktok.set_room(None);
+            tiktok.lose_room();
             assert!(e.tiktok_recovering());
-            let mut wire = e.tiktok_bridge.test_sender(true);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
             e.send_chat("all", "hello", false);
             assert!(sending(&e, &mut wire, 600).await.is_none(), "it waits for the live");
             tiktok.set_status(TikTokStatus::Connected("live".into()));

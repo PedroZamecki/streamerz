@@ -94,6 +94,8 @@ export function createBridge(env) {
   let retryTimer = null;
   // A protocol refusal stays until something new happens: retrying the same pair is futile.
   let refusedProtocol = false;
+  // TikTok is off in Streamerz: the page goes, and only the alarm looks again.
+  let turnedOff = false;
   // Whether this desktop answers pings (it said so in hello_ack).
   let telemetry = false;
   let sequence = 0;
@@ -108,7 +110,15 @@ export function createBridge(env) {
   }
   async function keep(name, value) {
     known.set(name, value);
-    try { await memory?.set({ [name]: value }); } catch {}
+    try { await memory?.set({ [name]: value }); return true; } catch { return false; }
+  }
+  // Names this browser run's memory of what was sent. Streamerz asks what became of a message only while
+  // the same one is here: with another, nobody knows, and asking could post it twice.
+  let ledger = "";
+  async function openLedger() {
+    if (ledger) return;
+    const id = (await recall("ledger")) || crypto.randomUUID();
+    if (await keep("ledger", id)) ledger = id;
   }
 
   function retrySoon() {
@@ -187,7 +197,7 @@ export function createBridge(env) {
     }
     lost();
     if (hasContext) touch(LINK_GRACE);
-    if (!refusedProtocol) retrySoon();
+    if (!refusedProtocol && !turnedOff) retrySoon();
   }
 
   // The context expires after 90 s without a request (60 s without Streamerz): never under a running one.
@@ -439,7 +449,7 @@ export function createBridge(env) {
     if (kept) return kept === "sent" ? { error: "TikTok's answer was lost.", code: "unknown" } : kept;
     const run = (async () => {
       let result;
-      try { result = await ask(request, epoch, () => record(key, "sent")); }
+      try { result = await ask(request, epoch, () => leave(key)); }
       catch (error) { result = { error: String(error.message || error), code: error.code || "unknown" }; }
       answers.delete(key);
       // One that never left can be asked for again. One whose answer can't be kept stays "sent".
@@ -449,6 +459,16 @@ export function createBridge(env) {
     })();
     answers.set(key, run);
     return run;
+  }
+
+  // The last thing before a message goes: still the login it was written with, and its key written down.
+  async function leave(key) {
+    if (await recall("account") === undefined) await rememberAccount();
+    if (await account() !== await recall("account")) {
+      accountChanged().catch(() => {});
+      throw failure("The TikTok login changed.", "not_sent");
+    }
+    if (!(await record(key, "sent"))) throw failure("The browser couldn't note this message.", "not_sent");
   }
 
   const askPage = (m, epoch = generation) => hasOffscreen ? askOffscreen(m, epoch) : askFrame(m);
@@ -591,6 +611,11 @@ export function createBridge(env) {
       state.update({ pairing: "refused", connection: "disconnected" });
       return;
     }
+    if (m.reason === "disabled") {
+      turnedOff = true;
+      closeContext().catch(() => {});
+      return;
+    }
     if (m.reason !== "protocol") return;
     refusedProtocol = true;
     const known = Number.isInteger(minimum) && Number.isInteger(maximum);
@@ -647,8 +672,10 @@ export function createBridge(env) {
     if (ws || connecting || refusedProtocol) return;
     connecting = true;
     let s;
-    try { s = await settings(); }
-    finally { connecting = false; }
+    try {
+      s = await settings();
+      if (s) await openLedger();
+    } finally { connecting = false; }
     if (ws) return;
     if (!s) {
       state.update({ connection: "disconnected", pairing: unreadable ? "unavailable" : "notPaired" });
@@ -662,6 +689,7 @@ export function createBridge(env) {
       return;
     }
     ws = socket;
+    turnedOff = false;
     let paired = false;
     state.update({ connection: "connecting", updateSide: null, protocolRange: null,
       pairing: state.raw.pairing === "refused" ? "refused" : "saved", ...at });
@@ -683,6 +711,7 @@ export function createBridge(env) {
       }, 20000);
       const hello = { op: "hello", token: s.token, protocol: PROTOCOL,
         version: ext.runtime.getManifest().version, features: FEATURES };
+      if (ledger) hello.ledger = ledger;
       if (hasContext && pageId && state.raw.accountState === "ready") hello.resume = pageId;
       if (hasContext) touch();
       socket.send(JSON.stringify(hello));

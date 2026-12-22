@@ -136,9 +136,12 @@ Sending goes through the browser extension, so a dropped connection used to lose
   account it was written for.
 - **Never twice.** Every change carries a `key`, and the extension (1.7.0, feature `once`) runs each key once and
   repeats its answer. A message whose answer was lost is asked about by key and looked for in the chat before
-  it is tried again. When neither can tell, the line says so instead of posting again.
+  it is tried again. When neither can tell, the line says so instead of posting again. The keys live as long as
+  the browser is open: its hello names them (`ledger`), and after a browser restart nothing is asked again.
 - **It always ends.** Each message is sent, refused by TikTok with its reason, or says it wasn't sent. Refusals
   aren't tried again, and moderation is never repeated by itself.
+- **Off is off.** With TikTok turned off in Settings, Streamerz refuses the extension (`disabled`). It closes its
+  page and only looks again with its slow timer.
 
 ## Extension installation and connection
 

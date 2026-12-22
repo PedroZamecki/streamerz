@@ -1946,11 +1946,9 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .into_iter()
         .filter(|platform| {
             if let Some(targets) = &filter_targets {
-                targets.iter().any(|t| t == *platform)
-                    && engine.chat_connected(platform)
-                    && crate::engine::can_send(&config, platform)
+                targets.iter().any(|t| t == *platform) && engine.chat_writable(platform)
             } else if target == "all" {
-                engine.chat_connected(platform) && crate::engine::can_send(&config, platform)
+                engine.chat_writable(platform)
             } else {
                 *platform == target
             }
@@ -1965,10 +1963,7 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             format!("unknown platform {target}")
         });
     }
-    if target != "all"
-        && filter_targets.is_none()
-        && !(engine.chat_connected(target) && crate::engine::can_send(&config, target))
-    {
+    if target != "all" && filter_targets.is_none() && !engine.chat_writable(target) {
         return Err(unavailable(engine, target));
     }
     if to.contains(&"twitch") && !crate::slash::is_command(&text) {

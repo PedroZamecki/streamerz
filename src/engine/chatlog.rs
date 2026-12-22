@@ -4,6 +4,7 @@
 
 use super::Engine;
 use crate::commands::Chat;
+use crate::i18n::tr;
 use crate::model::Obj;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -508,6 +509,8 @@ pub struct Log {
     /// The last lines trimmed off for the limits (seq, platform index or none), and how many ever were: a
     /// view in step drops just those instead of reading the whole log again.
     trimmed: VecDeque<(u64, Option<u8>)>,
+    /// The sent lines whose platform copy came, the last few: a line can leave the chat before that.
+    echoed: VecDeque<u64>,
     trimmed_total: u64,
 }
 
@@ -515,6 +518,8 @@ pub struct Log {
 pub type Trimmed = (u64, Option<&'static str>);
 /// Trimmed lines remembered for the views (one that missed more reads the whole log again).
 const TRIMMED: usize = 2048;
+/// Sent lines whose copy came that are remembered: more than can wait for one.
+const ECHOED: usize = 32;
 #[cfg(test)]
 pub const TRIMMED_FOR_TESTS: usize = TRIMMED;
 
@@ -1094,7 +1099,9 @@ impl Engine {
                 .or_else(|| c.args.get("authorExternalChannelId"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if let Some(mine) = log.lines.iter_mut().rev().take(200).find(|m| {
+            // Sent twice, the same text comes back in the order it was sent.
+            let recent = log.lines.len().saturating_sub(200);
+            if let Some(mine) = log.lines.iter_mut().skip(recent).find(|m| {
                 m.local
                     && m.platform == line.platform
                     && m.text == line.text
@@ -1107,6 +1114,7 @@ impl Engine {
                         || norm_user(&m.user) == norm_user(&line.user))
             }) {
                 mine.local = false;
+                let seq = mine.seq;
                 mine.user = line.user;
                 mine.user_id = line.user_id;
                 if line.handle.is_some() {
@@ -1131,6 +1139,10 @@ impl Engine {
                     (line.broadcaster, line.moderator, line.vip, line.subscriber);
                 // Ours, now as the platform has it: this is when the overlays get it.
                 let told = self.listening("Chat", "Line").then(|| mine.clone());
+                if log.echoed.len() >= ECHOED {
+                    log.echoed.pop_front();
+                }
+                log.echoed.push_back(seq);
                 log.reset_gen += 1;
                 drop(guard);
                 if let Some(line) = told {
@@ -1828,6 +1840,12 @@ impl Engine {
         }
     }
 
+    /// Whether a message to `platform` can be taken now. TikTok back in a moment counts: it waits for it.
+    pub fn chat_writable(&self, platform: &str) -> bool {
+        (self.chat_connected(platform) || (platform == "tiktok" && self.tiktok_recovering()))
+            && can_send(&self.cfg.borrow(), platform)
+    }
+
     /// Simulate a connection in dev mode; `None` restores the actual connection state.
     pub fn simulate_chat_connection(&self, platform: &str, connected: Option<bool>) {
         if self.dev() {
@@ -1845,9 +1863,7 @@ impl Engine {
             .into_iter()
             .filter(|p| {
                 if platform == "all" {
-                    // TikTok back in a moment: its messages wait in the outbox.
-                    let there = self.chat_connected(p) || (*p == "tiktok" && self.tiktok_recovering());
-                    there && can_send(&self.cfg.borrow(), p)
+                    self.chat_writable(p)
                 } else {
                     *p == platform
                 }
@@ -2420,7 +2436,6 @@ impl Engine {
 
     /// Confirms a line `chat_local` showed once the send succeeded, if the platform's echo hasn't
     /// arrived yet (e.g. high-velocity chat where the platform drops or delays the socket echo).
-    #[cfg(test)]
     fn chat_confirm_local(&self, seq: u64) {
         let mut st = self.st.borrow_mut();
         let log = &mut st.chat_log;
@@ -2433,6 +2448,16 @@ impl Engine {
     }
 
     /// Whether a local line is still unconfirmed by the platform's incoming message stream.
+    /// The message behind line `seq` goes now: only a copy that comes after this is its own.
+    pub(super) fn chat_expect_echo(&self, seq: u64) {
+        self.st.borrow_mut().chat_log.echoed.retain(|echoed| *echoed != seq);
+    }
+
+    /// Whether the platform's copy of line `seq` came.
+    pub(super) fn chat_echoed(&self, seq: u64) -> bool {
+        self.st.borrow().chat_log.echoed.contains(&seq)
+    }
+
     pub(super) fn is_chat_local(&self, seq: u64) -> bool {
         self.st.borrow().chat_log.lines.iter().any(|l| l.seq == seq && l.local)
     }
@@ -2715,6 +2740,15 @@ impl Engine {
         queued
     }
 
+    /// A message nobody can say was sent or not: its line goes, and the person is told to look.
+    pub(super) fn chat_unsure(&self, p: &'static str, local: Option<u64>) {
+        if let Some(seq) = local {
+            self.chat_unlocal(seq);
+        }
+        crate::warn(format!("{p}: a message was not confirmed"));
+        self.chat_note(p, tr("chat.tiktok_unsure").to_string());
+    }
+
     /// What became of a message sent from here: the line shown for it waits for the platform's copy
     /// (gone after 8 s: the platform dropped it), or goes with a note saying why it wasn't sent.
     pub(super) fn chat_sent(
@@ -2733,14 +2767,23 @@ impl Engine {
                         tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                         // The chat went away meanwhile: its copy may just not have been seen.
                         if p == "tiktok" && !e.tiktok_connected() {
+                            let since = std::time::Instant::now();
+                            while !e.tiktok_connected() && since.elapsed() < super::outbox::KEEP {
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            }
+                            // TikTok took it. A live that is back shows its last comments first.
+                            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                            e.chat_confirm_local(seq);
                             return;
                         }
                         if e.is_chat_local(seq) {
                             e.chat_unlocal(seq);
-                            e.chat_note(
-                                p,
-                                format!("not sent: {p} dropped this comment (filtered by spam defense)"),
-                            );
+                            let note = if p == "tiktok" {
+                                tr("chat.tiktok_hidden").to_string()
+                            } else {
+                                format!("not sent: {p} dropped this comment (filtered by spam defense)")
+                            };
+                            e.chat_note(p, note);
                         }
                     });
                 }
