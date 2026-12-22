@@ -265,6 +265,7 @@ impl Engine {
             let cfg = self.cfg.borrow();
             cfg.commands
                 .iter()
+                .filter(|c| commands::may_match(c, &chat.text))
                 .filter_map(|c| {
                     let enabled = c.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                     if !enabled

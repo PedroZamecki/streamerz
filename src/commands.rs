@@ -99,6 +99,20 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// False when `text` surely doesn't run command `c`, told by its first letter alone. Almost every message
+/// of a chat is no command, so this comes before anything else about `c` is read.
+pub fn may_match(c: &Obj, text: &str) -> bool {
+    let Some(first) = text.trim_start().bytes().next().filter(u8::is_ascii) else {
+        return true;
+    };
+    let starts = s(c, "command")
+        .lines()
+        .filter_map(|alias| alias.trim().bytes().next())
+        .any(|a| !a.is_ascii() || a.eq_ignore_ascii_case(&first));
+    // A pattern, or an alias anywhere in the message, doesn't need to be at the start.
+    starts || n(c, "mode") as i64 == 1 || !matches!(n(c, "location") as i64, 0 | 1)
+}
+
 /// Whether `text` runs command `c`: the alias that matched, rawInput, and the regex match
 /// arguments (Regex mode).
 pub fn matches(c: &Obj, text: &str) -> Option<(String, String, Obj)> {
@@ -444,6 +458,55 @@ mod tests {
 
     fn cmd(v: Value) -> Obj {
         v.as_object().unwrap().clone()
+    }
+
+    /// The first letter never turns away a message its command would take.
+    #[test]
+    fn the_first_letter_only_rules_out_what_cannot_match() {
+        let texts = [
+            "!hi",
+            " !HI there",
+            "hi",
+            "Hello !hi",
+            "\u{212a}elvin",
+            "kelvin",
+            "\u{e9}t\u{e9}",
+            "\u{c9}T\u{c9} x",
+            "",
+            "  ",
+            "42",
+            "\u{a0}!hi",
+        ];
+        let aliases = [
+            "!hi",
+            "hi\n!hi",
+            "\n  !hi  \n",
+            "kelvin",
+            "\u{212a}elvin",
+            "\u{e9}t\u{e9}",
+            "^h",
+            "\\d+",
+            "",
+        ];
+        let mut turned_away = 0;
+        for text in texts {
+            for alias in aliases {
+                for mode in [0, 1] {
+                    for location in [0, 1, 2] {
+                        for cs in [false, true] {
+                            let c = json!({"command": alias, "mode": mode, "location": location, "caseSensitive": cs});
+                            let c = c.as_object().unwrap();
+                            let may = super::may_match(c, text);
+                            assert!(may || super::matches(c, text).is_none(), "{c:?} {text:?}");
+                            turned_away += usize::from(!may);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(turned_away > 50, "{turned_away}");
+        let hi = json!({"command": "!hi"});
+        assert!(!super::may_match(hi.as_object().unwrap(), "good morning"));
     }
 
     #[test]

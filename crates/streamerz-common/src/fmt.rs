@@ -1076,6 +1076,9 @@ fn split_sections(fmt: &str) -> Vec<String> {
 
 /// A date/time with a .NET format string (standard like "d" or "T", or custom like "dddd, dd MMMM").
 pub fn date(t: &Time, fmt: &str) -> String {
+    if matches!(fmt, "O" | "o") {
+        return iso(t);
+    }
     let l = locale();
     let pattern = match fmt {
         "d" => l.short_date.clone(),
@@ -1085,7 +1088,6 @@ pub fn date(t: &Time, fmt: &str) -> String {
         "g" => format!("{} {}", l.short_date, l.short_time),
         "G" => format!("{} {}", l.short_date, l.long_time),
         "M" | "m" => l.month_day.clone(),
-        "O" | "o" => "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffzzz".into(),
         "R" | "r" => "ddd, dd MMM yyyy HH':'mm':'ss 'GMT'".into(),
         "s" => "yyyy'-'MM'-'dd'T'HH':'mm':'ss".into(),
         "t" => l.short_time.clone(),
@@ -1097,6 +1099,24 @@ pub fn date(t: &Time, fmt: &str) -> String {
     // R and r always use English names.
     let en = matches!(fmt, "R" | "r");
     custom_date(t, &pattern, l, en)
+}
+
+/// "2026-10-28T11:36:49.6161799-03:00", which every message and event is stamped with: written directly,
+/// not through a pattern.
+fn iso(t: &Time) -> String {
+    let (sign, offset) = (if t.offset < 0 { '-' } else { '+' }, t.offset.unsigned_abs() / 60);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:07}{sign}{:02}:{:02}",
+        t.year,
+        t.month,
+        t.day,
+        t.hour,
+        t.min,
+        t.sec,
+        t.nanos / 100,
+        offset / 60,
+        offset % 60
+    )
 }
 
 fn custom_date(t: &Time, f: &str, l: &Locale, english: bool) -> String {
@@ -1250,6 +1270,25 @@ mod tests {
     fn now_in_seconds_and_milliseconds_agree() {
         let (secs, ms) = (super::now_secs(), super::now_ms());
         assert!(secs > 1_700_000_000 && ms / 1000 >= secs && ms / 1000 - secs <= 1);
+    }
+
+    #[test]
+    fn an_iso_time_is_what_its_pattern_writes() {
+        let pattern = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffzzz";
+        for secs in [0, 951_825_599, 1_798_000_000, -62_135_596_800, 253_402_300_799] {
+            for offset in [0, -10_800, 20_700, -34_200, 50_400] {
+                for nanos in [0, 99, 100, 616_179_912, 999_999_999] {
+                    let t = super::Time {
+                        offset,
+                        nanos,
+                        ..super::civil(secs)
+                    };
+                    let written = super::custom_date(&t, pattern, super::locale(), false);
+                    assert_eq!(super::date(&t, "o"), written);
+                    assert_eq!(super::date(&t, "O"), written);
+                }
+            }
+        }
     }
 
     #[test]
