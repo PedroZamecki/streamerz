@@ -393,6 +393,69 @@ mod tests {
         });
     }
 
+    /// The platform's copy of what this account said.
+    fn copy(e: &Rc<Engine>, text: &str) -> crate::commands::Chat {
+        crate::commands::Chat {
+            platform: "tiktok".into(),
+            user: e.tiktok_bridge.user(),
+            user_id: e.tiktok_bridge.uid(),
+            msg_id: "m1".into(),
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_message_is_confirmed_and_goes_once_with_history_off() {
+        run(async {
+            let (e, _tiktok) = live("1");
+            e.change(|c| c.window.chat.save_history = false);
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            say(&e, "hello");
+            let first = sending(&e, &mut wire, 1000).await.unwrap();
+            // Its copy comes, but the browser's answer is lost: the same browser is asked again.
+            e.log_chat(&copy(&e, "hello"));
+            e.tiktok_bridge.test_disconnect();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut wire = e.tiktok_bridge.test_sender("run-1");
+            let again = sending(&e, &mut wire, 2000).await.expect("asked what became of it");
+            assert_eq!(first["key"], again["key"], "the same message, not a second one");
+            assert!(e.st.borrow().tiktok_sending);
+            reply(&e, &again, accepted()).await;
+            assert!(!e.st.borrow().tiktok_sending, "confirmed");
+            assert!(sending(&e, &mut wire, 700).await.is_none(), "only once");
+        });
+    }
+
+    /// The line of a message still waiting is there until the next clean-up: its copy confirms it.
+    #[test]
+    fn a_message_is_confirmed_when_history_goes_off_while_it_waits() {
+        run(async {
+            for overlay in [false, true] {
+                let (e, _tiktok) = live("1");
+                let (tx, _heard) = tokio::sync::mpsc::unbounded_channel();
+                if overlay {
+                    let mut subs = crate::engine::events::Subs::new();
+                    subs.entry("Chat".into()).or_default().insert("Line".to_string());
+                    e.listen(1, &subs, &tx);
+                }
+                let mut wire = e.tiktok_bridge.test_sender("");
+                say(&e, "hello");
+                let seq = e.chat_last_seq();
+                sending(&e, &mut wire, 1000).await.unwrap();
+                e.change(|c| c.window.chat.save_history = false);
+                e.log_chat(&copy(&e, "hello"));
+                assert!(e.chat_echoed(seq), "its copy confirms it (overlay: {overlay})");
+                // The answer is lost, and this extension can't be asked: the copy is what says it went.
+                e.tiktok_bridge.test_disconnect();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                assert!(!e.st.borrow().tiktok_sending);
+                let mut wire = e.tiktok_bridge.test_sender("");
+                assert!(sending(&e, &mut wire, 700).await.is_none(), "only once");
+            }
+        });
+    }
+
     /// An older extension can't say what became of a message: it is never sent again blindly.
     #[test]
     fn an_uncertain_message_is_never_posted_twice() {

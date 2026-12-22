@@ -1162,6 +1162,19 @@ impl Engine {
                 log.remember_emote(i, tok, e.1.clone());
             }
             let listening = self.listening("Chat", "Line");
+            // With no history and no line left there is nothing below to match, confirm or keep.
+            let only_seen = !log.limits.save_history && log.lines.is_empty();
+            if only_seen && !listening {
+                let handle = (c.platform == "tiktok")
+                    .then(|| c.args.get("uniqueId").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                    .flatten();
+                log.record_seen(i, &c.user_id, handle.unwrap_or(&c.user), &c.args, || {
+                    crate::fmt::shown_time(&crate::fmt::now())
+                });
+                drop(guard);
+                crate::host::chat();
+                return;
+            }
             let mut line = live_line(c);
             if c.platform == "twitch" {
                 line.raid_source = self.moderator_bridge.take_raider(&c.msg_id).map(String::into_boxed_str);
@@ -1173,6 +1186,12 @@ impl Engine {
                 &c.args,
                 || line.time.clone(),
             );
+            if only_seen {
+                drop(guard);
+                self.chat_to_overlays(&line, &avatar_of(&c.args));
+                crate::host::chat();
+                return;
+            }
             // The platform's copy of what we sent from here: it takes the place of the line shown at send.
             let norm_user = |s: &str| -> String {
                 s.chars()
