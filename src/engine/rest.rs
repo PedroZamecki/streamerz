@@ -248,7 +248,7 @@ impl Engine {
                     if st.kick_chatters.is_none() {
                         st.kick_chatters = Some(super::chatters::Chatters::new()?);
                     }
-                    st.kick_chatters.as_ref().unwrap().insert(&chat.user_id, &chat.user)
+                    st.kick_chatters.as_mut().unwrap().insert(&chat.user_id, &chat.user)
                 })();
                 if let Err(e) = result {
                     crate::error(format!("Kick: can't record session chatters: {e}"));
