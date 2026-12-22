@@ -366,6 +366,7 @@ fn stop(engine: &Rc<Engine>) -> bool {
 
 /// Start connecting with the saved settings: ask for access first when there is none for this address.
 pub fn connect(engine: &Rc<Engine>) -> Result<Value, String> {
+    crate::core::modules::require(engine, "pear")?;
     let config = engine.config().pear.clone();
     let endpoint = match config.endpoint() {
         Ok(e) => e,
@@ -413,14 +414,19 @@ pub fn cancel(engine: &Rc<Engine>) -> Result<Value, String> {
 /// End the session: no socket, timer or task is left, and actions stop using Pear Desktop until
 /// Connect. The access stays, so connecting again needs no new Allow.
 pub fn disconnect(engine: &Rc<Engine>) -> Result<Value, String> {
+    turn_off(engine);
+    engine.change(|c| c.pear.enabled = false);
+    Ok(json!({"accepted": true}))
+}
+
+/// End the session and leave the settings as they are: it connects again by itself once it is used again.
+pub fn turn_off(engine: &Rc<Engine>) {
     let was_up = stop(engine);
     set_state(engine, State::Off);
     crate::core::status::clear_failure("pear");
-    engine.change(|c| c.pear.enabled = false);
     if was_up {
         event(engine, T_DISCONNECTED, Obj::new());
     }
-    Ok(json!({"accepted": true}))
 }
 
 /// Save the connection settings. Another address drops the access given for the old one.
@@ -476,6 +482,7 @@ fn attention(engine: &Rc<Engine>, problem: Problem, text: &str) {
 
 /// A client for actions: only while the streamer has Pear Desktop connected (no socket otherwise).
 pub fn client(engine: &Rc<Engine>) -> Result<Client, String> {
+    crate::core::modules::require(engine, "pear")?;
     let config = engine.config().pear.clone();
     if !config.enabled {
         return Err("Connect Pear Desktop first (Integrations, Pear Desktop)".into());

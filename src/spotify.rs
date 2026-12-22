@@ -229,6 +229,7 @@ pub fn current_source(config: &SpotifyConfig, track: Option<&Track>) -> &'static
 
 /// Obtain a usable saved token, refreshing it only on demand.
 pub async fn saved_token(engine: &std::rc::Rc<crate::engine::Engine>) -> Result<String, String> {
+    crate::core::modules::require(engine, "spotify")?;
     saved_token_at(engine, TOKEN).await
 }
 

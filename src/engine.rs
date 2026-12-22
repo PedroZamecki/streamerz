@@ -893,12 +893,14 @@ impl Engine {
         *self.youtube.borrow_mut() = Some(handle);
     }
 
+    /// Its runner, once started. None while YouTube is off.
     pub fn youtube(&self) -> Option<crate::youtube::YouTubeHandle> {
-        self.youtube.borrow().clone()
+        self.youtube.borrow().clone().filter(|_| self.uses("youtube"))
     }
 
     pub fn youtube_start(self: &Rc<Self>) -> crate::youtube::YouTubeHandle {
-        if let Some(y) = self.youtube() {
+        let started = self.youtube.borrow().clone();
+        if let Some(y) = started {
             return y;
         }
         let y = crate::youtube::start(self.clone(), &self.cfg);
@@ -918,12 +920,14 @@ impl Engine {
         *self.kick.borrow_mut() = Some(handle);
     }
 
+    /// Its runner, once started. None while Kick is off.
     pub fn kick(&self) -> Option<crate::kick::KickHandle> {
-        self.kick.borrow().clone()
+        self.kick.borrow().clone().filter(|_| self.uses("kick"))
     }
 
     pub fn kick_start(self: &Rc<Self>) -> crate::kick::KickHandle {
-        if let Some(k) = self.kick() {
+        let started = self.kick.borrow().clone();
+        if let Some(k) = started {
             return k;
         }
         let k = crate::kick::start(self.clone(), &self.cfg);
@@ -970,12 +974,14 @@ impl Engine {
         *self.obs.borrow_mut() = Some(port);
     }
 
+    /// The OBS adapter, once started. None while OBS is off.
     pub fn obs(&self) -> Option<Rc<dyn crate::ports::ObsPort>> {
-        self.obs.borrow().clone()
+        self.obs.borrow().clone().filter(|_| self.uses("obs"))
     }
 
     pub fn obs_start(self: &Rc<Self>) -> Rc<dyn crate::ports::ObsPort> {
-        if let Some(o) = self.obs() {
+        let started = self.obs.borrow().clone();
+        if let Some(o) = started {
             return o;
         }
         let o: Rc<dyn crate::ports::ObsPort> = Rc::new(crate::obs::start(self.clone(), &self.cfg));
@@ -995,13 +1001,15 @@ impl Engine {
         *self.twitch.borrow_mut() = Some(handle);
     }
 
+    /// Its runner, once started. None while Twitch is off.
     pub fn twitch(&self) -> Option<crate::twitch::TwitchHandle> {
-        self.twitch.borrow().clone()
+        self.twitch.borrow().clone().filter(|_| self.uses("twitch"))
     }
 
     /// The Twitch runner, started on first use: nothing runs for Twitch until it's turned on.
     pub fn twitch_start(self: &Rc<Self>) -> crate::twitch::TwitchHandle {
-        if let Some(t) = self.twitch() {
+        let started = self.twitch.borrow().clone();
+        if let Some(t) = started {
             return t;
         }
         let t = crate::twitch::start(self.clone(), &self.cfg);

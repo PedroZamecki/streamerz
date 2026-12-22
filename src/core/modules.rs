@@ -34,6 +34,15 @@ const GROUPS: &[(&str, &[Service])] = &[
     ),
 ];
 
+/// The ones Quick Configure asks about first. They are off in a new profile until then.
+pub const ASKED: [Service; 5] = [
+    Service::Twitch,
+    Service::YouTube,
+    Service::Kick,
+    Service::TikTok,
+    Service::Obs,
+];
+
 pub fn all() -> impl Iterator<Item = Service> {
     GROUPS.iter().flat_map(|(_, services)| services.iter().copied())
 }
@@ -45,6 +54,15 @@ fn find(id: &str) -> Option<Service> {
 /// Whether the service `id` is on. An id that isn't one (a page of its own) always is.
 pub fn on(config: &Config, id: &str) -> bool {
     !config.modules_off.iter().any(|off| off == id)
+}
+
+/// Refuses, saying why, while the service `id` is off: asked before anything is sent for it.
+pub fn require(engine: &Engine, id: &str) -> Result<(), String> {
+    if engine.uses(id) {
+        return Ok(());
+    }
+    let name = find(id).map_or("This service", Service::title);
+    Err(trf("modules.is_off", &[("name", name)]))
 }
 
 /// The chat platforms that are on, in the usual order.
@@ -141,16 +159,23 @@ pub fn set(engine: &Rc<Engine>, id: &str, turn_on: bool) -> Result<(), String> {
     if on(&engine.config(), id) == turn_on {
         return Ok(());
     }
-    engine.change(|config| {
-        config.modules_off.retain(|off| off != id);
-        if !turn_on {
-            config.modules_off.push(id.to_owned());
-        }
-    });
+    let save = || {
+        engine.change(|config| {
+            config.modules_off.retain(|off| off != id);
+            if !turn_on {
+                config.modules_off.push(id.to_owned());
+            }
+        });
+    };
     if turn_on {
+        save();
         engine.auto_connect();
     } else {
+        // Its connection is told to end while it can still be reached. Off, nothing reaches it.
         stop(engine, service);
+        save();
+        engine.donations_sync();
+        engine.slobs_sync(false);
     }
     crate::host::changed();
     Ok(())
@@ -159,7 +184,7 @@ pub fn set(engine: &Rc<Engine>, id: &str, turn_on: bool) -> Result<(), String> {
 fn stop(engine: &Rc<Engine>, service: Service) {
     match service {
         Service::Twitch | Service::YouTube | Service::Kick | Service::TikTok => {
-            super::accounts::disconnect(engine, service.id());
+            super::accounts::leave(engine, service.id());
             if service == Service::TikTok {
                 engine.tiktok_bridge.restart();
             }
@@ -169,12 +194,11 @@ fn stop(engine: &Rc<Engine>, service: Service) {
                 obs.disconnect(None);
             }
         }
-        Service::Slobs => engine.slobs_sync(false),
         Service::Spotify => engine.spotify_local_stop(),
-        Service::Pear => {
-            let _ = crate::pear::disconnect(engine);
-        }
-        _ => engine.donations_sync(),
+        Service::Pear => crate::pear::turn_off(engine),
+        Service::Streamlabs | Service::StreamElements => super::integrations::leave(service.id()),
+        // Followed from the settings (`set`), or nothing is kept open for them.
+        Service::Slobs | Service::Kofi | Service::Patreon | Service::DonorDrive => {}
     }
 }
 
@@ -308,6 +332,66 @@ mod tests {
             assert_eq!(status["total"], 0, "{status}");
             assert!(super::super::integrations::cards(&engine).is_empty());
             assert!(set(&engine, "nowhere", true).is_err());
+        });
+    }
+
+    #[test]
+    fn nothing_asked_directly_reaches_a_service_that_is_off() {
+        run(async {
+            let engine = engine(json!({"actions": []}));
+            engine.change(|config| {
+                config.obs.connections.push(
+                    json!({"id": "o", "name": "Main", "host": "127.0.0.1", "port": 1})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                config.spotify.client_id = "app".into();
+            });
+            let (kick, _commands) = crate::kick::KickHandle::detached();
+            engine.set_kick(kick);
+            assert!(engine.kick().is_some());
+            for service in all() {
+                set(&engine, service.id(), false).unwrap();
+            }
+            assert!(engine.kick().is_none(), "one already running can't be reached");
+            let off = |service: Service| trf("modules.is_off", &[("name", service.title())]);
+            use crate::servers::{obs_request, search_request, spotify_request};
+            let request = json!({"requestType": "GetVersion"});
+            assert_eq!(obs_request(&engine, &request).await, Err(off(Service::Obs)));
+            assert!(engine.obs().is_none(), "asking starts nothing");
+            for platform in ["twitch", "kick", "youtube", "tiktok"] {
+                let service = find(platform).unwrap();
+                let found = search_request(&engine, &json!({"platform": platform, "query": "someone"})).await;
+                assert_eq!(found, Err(off(service)));
+                for what in ["login", "bot_login", "connect", "channel"] {
+                    let done = super::super::accounts::act(&engine, "accounts", &format!("{platform}.{what}"), "");
+                    assert_eq!(done, Err(off(service)), "{platform}.{what}");
+                }
+            }
+            let local = json!({"request": "StreamerzSpotifyLocal"});
+            assert_eq!(spotify_request(&engine, &local).await, Err(off(Service::Spotify)));
+            for (domain, action, service) in [
+                ("spotify", "connect", Service::Spotify),
+                ("spotify", "check_local", Service::Spotify),
+                ("integrations", "pear.connect", Service::Pear),
+                ("integrations", "streamlabs.sign_in", Service::Streamlabs),
+                ("integrations", "streamelements.sign_in", Service::StreamElements),
+            ] {
+                let done = super::super::sections::act(&engine, domain, action);
+                assert_eq!(done, Err(off(service)), "{action}");
+            }
+        });
+    }
+
+    #[test]
+    fn turning_pear_off_and_on_keeps_it_set_to_connect() {
+        run(async {
+            let engine = engine(json!({"actions": []}));
+            engine.change(|config| config.pear.enabled = true);
+            set(&engine, "pear", false).unwrap();
+            assert!(engine.config().pear.enabled, "only a Disconnect changes it");
+            assert!(crate::pear::client(&engine).is_err());
         });
     }
 

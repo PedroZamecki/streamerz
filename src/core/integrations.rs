@@ -326,6 +326,14 @@ fn clear_pending(provider: Provider, attempt: u64) {
     PENDING.with_borrow_mut(|list| list.retain(|(p, a, _)| !(*p == provider && *a == attempt)));
 }
 
+/// The provider is being turned off: nothing more is waited for.
+pub(super) fn leave(service: &str) {
+    if let Some(provider) = Provider::from_slug(service) {
+        cancel(provider);
+        crate::core::status::clear_failure(service);
+    }
+}
+
 /// Cancel a sign-in waiting for the browser: its late answer is dropped.
 pub fn cancel(provider: Provider) -> bool {
     let stopped = PENDING.with_borrow_mut(|list| {
@@ -357,6 +365,7 @@ pub(super) fn sign_in_with(
     method: AuthMethod,
     mut draft: crate::donations::DonationOAuth,
 ) -> Result<Value, String> {
+    super::modules::require(engine, provider.slug())?;
     if pending(provider) {
         return Err(tr("integrations.auth.wait").into());
     }
@@ -405,6 +414,9 @@ pub(super) fn sign_in_with(
 
 /// Turn a provider on (connect with what is saved) or off (stop retrying, keep the credentials).
 pub fn set_enabled(engine: &Rc<Engine>, provider: Provider, on: bool) -> Result<Value, String> {
+    if on {
+        super::modules::require(engine, provider.slug())?;
+    }
     if on && !engine.config().donations.has_credentials(provider) {
         return Err(trf("integrations.auth.nothing_saved", &[("service", provider.name())]));
     }

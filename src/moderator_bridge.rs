@@ -312,6 +312,7 @@ pub async fn decide(engine: &Rc<Engine>, message: &str, allow: bool, confirmed: 
         {
             return Err(tr("chat.browser_gone").into());
         }
+        crate::core::modules::require(engine, "youtube")?;
         let review = Review {
             pending: None,
             audit: crate::core::moderation_rules::browser_review(true),

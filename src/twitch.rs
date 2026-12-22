@@ -927,6 +927,9 @@ pub async fn renew_logins(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>)
 
 /// Refresh broadcaster and/or bot tokens when about to expire (or unconditionally if `force`).
 async fn refresh_accounts(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, force: bool) {
+    if !engine.uses("twitch") {
+        return;
+    }
     refresh_with(engine, cfg, force, &[false, true], |rt| async move {
         refresh_token(&client_id(), &rt).await
     })

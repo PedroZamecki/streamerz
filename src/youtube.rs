@@ -1004,6 +1004,7 @@ pub async fn token(
     bot: bool,
     fallback: bool,
 ) -> Result<String, String> {
+    crate::core::modules::require(engine, "youtube")?;
     token_with(
         engine,
         cfg,

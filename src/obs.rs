@@ -472,6 +472,9 @@ impl Runner {
     }
 
     fn start_connection(&mut self, id: &str) {
+        if !self.engine.uses("obs") {
+            return;
+        }
         if let Some(h) = self.conn_handles.get_mut(id) {
             if h.connected.load(Ordering::Relaxed) {
                 return;

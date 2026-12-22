@@ -553,6 +553,7 @@ pub fn parse_kick(text: &str) -> Result<KickCmd, String> {
 
 /// Runs a command typed in Kick's chat box: says what happened.
 pub async fn run_kick(e: &Rc<Engine>, text: &str) -> Result<String, String> {
+    crate::core::modules::require(e, "kick")?;
     let k = e.kick_start();
     match parse_kick(text)? {
         KickCmd::Ban { user, reason } => k.ban_user(&user, &reason).await.map(|()| format!("banned {user}")),
