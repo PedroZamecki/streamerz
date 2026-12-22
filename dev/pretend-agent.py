@@ -1,0 +1,129 @@
+#!/usr/bin/env -S python3 -P
+"""A pretend AI agent for testing Ask AI: speaks the Agent Client Protocol on stdin/stdout, has two
+models, and calls Streamerz's real MCP server. Nothing goes to any provider. (-P: dev/locale.py would
+stand in for Python's own module.)
+
+What it does depends on the words of the request:
+  command   writes, makes a chat command, writes again
+  delete    makes a chat command, then deletes it
+  slow      writes for a minute, until it is stopped
+  fail      ends with an error
+Anything else is answered with a line that names the model.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+lines = iter(sys.stdin.readline, "")
+picked = {"model": "small", "effort": "default"}
+cancelled = threading.Event()
+servers = []
+
+
+def send(message):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+    sys.stdout.flush()
+
+
+def update(kind, **fields):
+    send({"method": "session/update", "params": {"sessionId": "S", "update": {"sessionUpdate": kind, **fields}}})
+
+
+def say(text):
+    for word in text.split(" "):
+        if cancelled.is_set():
+            return
+        update("agent_message_chunk", content={"type": "text", "text": word + " "})
+        time.sleep(.02)
+
+
+def options():
+    def option(key, category, values):
+        return {"id": key, "category": category, "type": "select", "currentValue": picked[key], "options": values}
+    return [
+        option("model", "model", [{"value": "small", "name": "Small", "description": "Quick answers"}, {"value": "large", "name": "Large", "description": "Long jobs"}]),
+        option("effort", "thought_level", [{"value": value, "name": value} for value in ("default", "low", "high")]),
+    ]
+
+
+class Tools:
+    """Streamerz's own MCP server, started as a real agent starts it."""
+
+    def __init__(self, server):
+        env = dict(os.environ, **{entry["name"]: entry["value"] for entry in server["env"]})
+        self.child = subprocess.Popen([server["command"], *server["args"]], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.next = 0
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "pretend", "version": "1"}})
+
+    def ask(self, method, params):
+        self.next += 1
+        self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}) + "\n")
+        self.child.stdin.flush()
+        for line in self.child.stdout:
+            answer = json.loads(line)
+            if answer.get("id") == self.next:
+                return answer.get("result") or {"isError": True, "content": [{"type": "text", "text": json.dumps(answer.get("error"))}]}
+        return {"isError": True, "content": []}
+
+    def call(self, name, arguments):
+        call = f"c{time.monotonic_ns()}"
+        update("tool_call", toolCallId=call, title=f"streamerz/{name}", status="pending", rawInput=arguments)
+        answer = self.ask("tools/call", {"name": name, "arguments": arguments})
+        text = "".join(part.get("text", "") for part in answer.get("content", []))
+        update("tool_call_update", toolCallId=call, status="failed" if answer.get("isError") else "completed", rawOutput=text)
+        return text
+
+
+def answer(number, prompt):
+    try:
+        work(number, prompt)
+    except Exception as error:  # a thread that dies in silence would look like a request that never ends
+        send({"id": number, "error": {"code": -32000, "message": f"The pretend agent broke: {error!r}"}})
+
+
+def work(number, prompt):
+    request = prompt.rsplit("Request:\n", 1)[-1].lower()
+    reason = "end_turn"
+    if "fail" in request:
+        return send({"id": number, "error": {"code": -32000, "message": "The pretend agent failed on purpose"}})
+    if "slow" in request:
+        while not cancelled.is_set() and time.monotonic() < started + 60:
+            say("Still **writing** this answer.")
+    elif "command" in request or "delete" in request:
+        tools = Tools(servers[0])
+        say("I'll look at your setup first.")
+        tools.call("list_actions", {})
+        name = "Pretend gone" if "delete" in request else "Pretend"
+        made = tools.call("create_chat_command", {"name": name, "aliases": ["!" + name.replace(" ", "-").lower()], "reply": "Hello %user%"})
+        if "delete" in request:
+            tools.call("delete", {"what": "command", "id": json.loads(made)["id"]})
+        say("Done.\n\n- **Command** `!pretend` answers in chat\n- Try it in the Commands page")
+        tools.child.kill()
+    else:
+        say(f"Answered by {picked['model']} at {picked['effort']} effort.")
+    if cancelled.is_set():
+        reason = "cancelled"
+    send({"id": number, "result": {"stopReason": reason}})
+
+
+for line in lines:
+    message = json.loads(line)
+    number, params = message.get("id"), message.get("params", {})
+    method = message.get("method")
+    if method == "initialize":
+        send({"id": number, "result": {"protocolVersion": 1, "agentInfo": {"name": "pretend", "version": "1.0"}, "agentCapabilities": {}}})
+    elif method == "session/new":
+        servers = params["mcpServers"]
+        send({"id": number, "result": {"sessionId": "S", "configOptions": options()}})
+    elif method == "session/set_config_option":
+        picked[params["configId"]] = params["value"]
+        send({"id": number, "result": {"configOptions": options()}})
+    elif method == "session/cancel":
+        cancelled.set()
+    elif method == "session/prompt":
+        started = time.monotonic()
+        text = "".join(part.get("text", "") for part in params["prompt"])
+        threading.Thread(target=answer, args=(number, text), daemon=True).start()

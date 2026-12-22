@@ -498,6 +498,9 @@ def main():
                          'list_triggers', 'list_subactions', 'chat_out']:
                 call(name)
             call('guide', name='MCP')
+            recipes = call('recipes')['recipes']
+            assert recipes and all(r['id'] and r['label'] for r in recipes), recipes
+            assert 'overlay' in json.dumps(call('recipes', id='alerts'))
             call('docs_search', query='message', limit=2)
             call('describe', kind='subaction', code=10)
             call('docs', kind='subaction', code=10)

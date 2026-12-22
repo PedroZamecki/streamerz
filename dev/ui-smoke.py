@@ -55,6 +55,9 @@ def main():
             "updates": "ignore",
             "instance_name": name,
             "websockets": {"port": smoke.PORT},
+            # Ask AI talks to a pretend agent: the real app, broker and tools, and no provider.
+            "aiAssistant": {"defaultAgent": "custom:pretend", "sounds": False, "customAgents": [
+                {"id": "pretend", "name": "Pretend", "command": str(Path(__file__).resolve().with_name("pretend-agent.py"))}]},
             "action_groups": {
                 "BrokenOverlay": {
                     "store": "broken-overlay",
@@ -544,6 +547,55 @@ def main():
                 assert any(e["label"] == "Search commands" for e in json.loads(ui("bounds Search commands"))), "Command palette did not open on Ctrl+K"
                 subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
                 time.sleep(.2)
+                # Ask AI: a request streams, a change asks in the chat, Allow runs it, and nothing asks with full access.
+                if not args.wine:
+                    def assistant(action="", **value):
+                        if action:
+                            return ws.ask({"request": "StreamerzCoreAction", "domain": "ai_assistant", "action": action, "value": value, "id": "ai"})
+                        return ws.ask({"request": "StreamerzCoreView", "domain": "ai_assistant", "id": "ai"})
+                    def until(state):
+                        deadline = time.monotonic() + 20
+                        while (chat := assistant())["state"] != state:
+                            if time.monotonic() >= deadline:
+                                shot("ask-ai-failure")
+                                raise RuntimeError(f"Ask AI never got to {state}: {chat}")
+                            time.sleep(.05)
+                        return chat
+                    def commands():
+                        return [c for c in ws.ask({"request": "GetCommands", "id": "commands"})["commands"] if c["name"].startswith("Pretend")]
+                    assert assistant("set_enabled", enabled=True)["status"] == "ok"
+                    load_page("Commands")
+                    click("Ask AI", role="Button")
+                    click(strings["ai.composer.placeholder"], role="TextInput")
+                    subprocess.run(["xdotool", "type", "--clearmodifiers", "make a command"], env=env, check=True)
+                    subprocess.run(["xdotool", "key", "Return"], env=env, check=True)
+                    asked = [e for e in until("review")["timeline"] if e["kind"] == "confirmation"][-1]
+                    time.sleep(.3)
+                    shot("ask-ai-question")
+                    assert assistant("allow", promptId=asked["promptId"])["status"] == "error", "a client must not answer for the streamer"
+                    assert assistant("set_mode", mode="full")["status"] == "error", "a client must not give full access"
+                    assert not commands(), "it ran before it was allowed"
+                    click("Allow", role="Button")
+                    chat = until("ready")
+                    assert commands() and chat["activity"]["state"] in ("done", "idle"), chat
+                    time.sleep(.3)
+                    shot("ask-ai-answer")
+                    # Full access, given in the window: it makes a command and deletes it, and nothing asks.
+                    click(strings["ai.mode.ask"], role="Button")
+                    click(strings["ai.mode.full"])
+                    before, asked = len(commands()), len([e for e in chat["timeline"] if e["kind"] == "confirmation"])
+                    click(strings["ai.composer.placeholder"], role="TextInput")
+                    subprocess.run(["xdotool", "type", "--clearmodifiers", "delete it"], env=env, check=True)
+                    subprocess.run(["xdotool", "key", "Return"], env=env, check=True)
+                    deadline = time.monotonic() + 20
+                    while not ((chat := assistant())["state"] == "ready" and [e for e in chat["timeline"] if e.get("name") == "delete"]):
+                        assert time.monotonic() < deadline, f"full access never finished: {chat}"
+                        time.sleep(.05)
+                    assert chat["mode"] == "full" and chat["activity"]["state"] in ("done", "idle"), chat
+                    assert len([e for e in chat["timeline"] if e["kind"] == "confirmation"]) == asked, "full access still asked"
+                    assert len(commands()) == before, "the command it made wasn't deleted"
+                    shot("ask-ai-full")
+                    assert assistant("set_enabled", enabled=False)["status"] == "ok"
                 # Actions: the tree, the open action's editor, the pickers, the forms and the operations are the core's.
                 def actions_page(action=""):
                     return ws.ask({"request": "StreamerzCoreView", "domain": "actions", "actionId": action, "id": "actions"})["actions"]
