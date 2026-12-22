@@ -527,11 +527,8 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
     if line.note || line.welcome || line.deleted {
         return Vec::new();
     }
-    let (me, my_id) = crate::roles::get(&line.platform);
-    let may = crate::roles::allowed(
+    let may = crate::roles::allowed_for(
         &line.platform,
-        me,
-        &my_id,
         crate::roles::Target {
             user_id: &line.user_id,
             broadcaster: line.broadcaster,

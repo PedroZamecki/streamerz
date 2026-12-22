@@ -58,28 +58,34 @@ impl Role {
     }
 }
 
-/// Each platform's role and our user id there.
-static ROLES: Mutex<Vec<(&'static str, Role, String)>> = Mutex::new(Vec::new());
+/// Each platform's role and our user id there, indexed by `[twitch, kick, youtube, tiktok]`.
+static ROLES: Mutex<[Option<(Role, String)>; 4]> = Mutex::new([None, None, None, None]);
 
 /// The platforms roles are kept for.
-fn key(platform: &str) -> Option<&'static str> {
-    ["twitch", "kick", "youtube", "tiktok"]
-        .into_iter()
-        .find(|p| *p == platform)
+fn index(platform: &str) -> Option<usize> {
+    match platform {
+        "twitch" => Some(0),
+        "kick" => Some(1),
+        "youtube" => Some(2),
+        "tiktok" => Some(3),
+        _ => None,
+    }
 }
 
 /// Sets our role on `platform` (and our user id there). True when it changed.
 pub fn set(platform: &str, role: Role, me: &str) -> bool {
-    let Some(p) = key(platform) else { return false };
+    let Some(i) = index(platform) else { return false };
     let Ok(mut r) = ROLES.lock() else { return false };
-    match r.iter_mut().find(|x| x.0 == p) {
-        Some(x) if x.1 == role && x.2 == me => false,
-        Some(x) => {
-            (x.1, x.2) = (role, me.to_string());
+    match &mut r[i] {
+        Some((prev_role, prev_id)) if *prev_role == role && prev_id == me => false,
+        Some((prev_role, prev_id)) => {
+            *prev_role = role;
+            prev_id.clear();
+            prev_id.push_str(me);
             true
         }
-        None => {
-            r.push((p, role, me.to_string()));
+        slot => {
+            *slot = Some((role, me.to_string()));
             true
         }
     }
@@ -87,28 +93,52 @@ pub fn set(platform: &str, role: Role, me: &str) -> bool {
 
 /// Forgets `platform`'s role: logged out or disconnected.
 pub fn clear(platform: &str) {
+    let Some(i) = index(platform) else { return };
     if let Ok(mut r) = ROLES.lock() {
-        r.retain(|x| x.0 != platform);
+        r[i] = None;
     }
 }
 
 /// Our role on `platform`, and our user id there ("" when not logged in).
 pub fn get(platform: &str) -> (Role, String) {
+    let Some(i) = index(platform) else {
+        return (Role::Anonymous, String::new());
+    };
     ROLES
         .lock()
         .ok()
-        .and_then(|r| r.iter().find(|x| x.0 == platform).map(|x| (x.1, x.2.clone())))
+        .and_then(|r| r[i].as_ref().map(|(role, id)| (*role, id.clone())))
         .unwrap_or_default()
+}
+
+/// What we may do to a message by `t` on `platform` using our stored role, without cloning our user id.
+pub fn allowed_for(platform: &str, t: Target<'_>) -> Allowed {
+    let Some(i) = index(platform) else {
+        return Allowed::default();
+    };
+    let Ok(r) = ROLES.lock() else {
+        return Allowed::default();
+    };
+    match &r[i] {
+        Some((me, my_id)) => allowed(platform, *me, my_id, t),
+        None => Allowed::default(),
+    }
 }
 
 /// Our own message seen in chat: its badges say our role (someone modded us since we connected). Never
 /// lowers the broadcaster's. True when it changed.
 pub fn seen_self(platform: &str, me: &str, shown: Role) -> bool {
-    let (now, id) = get(platform);
-    if id != me || me.is_empty() || now == Role::Broadcaster || now == shown || now == Role::Anonymous {
+    if me.is_empty() {
         return false;
     }
-    set(platform, shown, me)
+    let Some(i) = index(platform) else { return false };
+    let Ok(mut r) = ROLES.lock() else { return false };
+    let Some((now, id)) = &mut r[i] else { return false };
+    if id != me || *now == Role::Broadcaster || *now == shown || *now == Role::Anonymous {
+        return false;
+    }
+    *now = shown;
+    true
 }
 
 /// The person a message action is aimed at.
@@ -303,5 +333,22 @@ mod tests {
         // A message with no known author can be deleted, but nobody is punished for it.
         let a = allowed("twitch", Role::Moderator, "2", t("", false, false));
         assert!(a.delete && !a.ban && !a.timeout);
+    }
+
+    #[test]
+    fn allowed_for_uses_the_stored_role() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear("twitch");
+        assert_eq!(allowed_for("twitch", t("3", false, false)), Allowed::default());
+        set("twitch", Role::Moderator, "2");
+        assert_eq!(
+            allowed_for("twitch", t("3", false, false)),
+            allowed("twitch", Role::Moderator, "2", t("3", false, false))
+        );
+        assert_eq!(
+            allowed_for("twitch", t("2", false, true)),
+            allowed("twitch", Role::Moderator, "2", t("2", false, true))
+        );
+        clear("twitch");
     }
 }
