@@ -822,7 +822,7 @@ impl Form {
         cx.notify();
     }
     /// What a field holds now, as the core takes it (none: a list with nothing picked).
-    fn value(&self, index: usize, cx: &App) -> Option<Value> {
+    pub(super) fn value(&self, index: usize, cx: &App) -> Option<Value> {
         Some(match self.fields.get(index)? {
             Field::Bool(value) => json!(value),
             Field::Text(input) => json!(input.read(cx).value().to_string()),

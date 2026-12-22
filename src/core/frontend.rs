@@ -488,6 +488,7 @@ impl Frontend {
             "navigation": crate::core::navigation::snapshot(engine.config().workspace),
             // The Ask AI button and its shortcuts exist only while the assistant is on.
             "assistant": engine.config().ai_assistant.enabled,
+            "assistantStatus": super::ai_assistant::status(&engine),
             "title": crate::version(),
             "appearance": crate::host::appearance(&engine.config()),
             // The window reads the texts from the same program file: only the language goes.
@@ -512,6 +513,7 @@ impl Frontend {
         // The navigation goes again only when the workspace changes.
         let mut workspace = engine.config().workspace;
         let mut assistant = engine.config().ai_assistant.enabled;
+        let mut status = super::ai_assistant::status(&engine);
         let result = async {
             send_frame(&mut self.input, &ready, "sending UI handshake").await?;
             let mut pending = std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<String>>::new();
@@ -570,6 +572,13 @@ impl Frontend {
                             if on != assistant {
                                 assistant = on;
                                 notification["assistant"] = on.into();
+                            }
+                            if topics & 512 != 0 || notification["assistant"].is_boolean() {
+                                let now = super::ai_assistant::status(&engine);
+                                if now != status {
+                                    notification["assistantStatus"] = now.clone();
+                                    status = now;
+                                }
                             }
                             send_frame(&mut self.input, &notification, "sending UI update").await?;
                         }

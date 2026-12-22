@@ -221,6 +221,7 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
         let assistant = ready["assistant"] == true;
         view.update(cx, |view, cx| {
             view.set_assistant(assistant, cx);
+            view.assistant_status(&ready["assistantStatus"], cx);
             view.request_read();
             view.request_status();
         });
@@ -265,8 +266,13 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "raise")) {
                             let _ = window_handle.update(cx, |_, window, _| window.activate_window());
                         }
-                        if let Some(on) = value["assistant"].as_bool() {
-                            view.update(cx, |view, cx| view.set_assistant(on, cx));
+                        if value["assistant"].is_boolean() || value["assistantStatus"].is_object() {
+                            view.update(cx, |view, cx| {
+                                if let Some(on) = value["assistant"].as_bool() {
+                                    view.set_assistant(on, cx);
+                                }
+                                view.assistant_status(&value["assistantStatus"], cx);
+                            });
                         }
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "assistant")) {
                             view.update(cx, |view, cx| view.assistant_changed(cx));

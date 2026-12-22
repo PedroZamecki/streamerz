@@ -400,7 +400,8 @@ The **MCP** page (under **App**) does the setup for you. It lists the AI agents 
 Claude Desktop, Qwen Code, Kiro, Crush, Amp, LM Studio) and adds Streamerz to one's own config with a click,
 keeping everything else in the file. **Open chat** opens a terminal agent in your terminal, already set up,
 in a folder with notes telling it what it's there for. The `agents` and `agent_setup` MCP tools do the same.
-See [docs/MCP.md](docs/MCP.md) for the full tool reference.
+See [docs/MCP.md](docs/MCP.md) for the full tool reference, and [docs/ASK-AI.md](docs/ASK-AI.md) for the chat
+inside Streamerz.
 
 - By hand, Claude Code: `claude mcp add Streamerz -- /path/to/Streamerz --mcp` (this repo's `.mcp.json`
   points at `target/release/Streamerz` and a dev instance on port 8090).

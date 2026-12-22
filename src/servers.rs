@@ -972,7 +972,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             } else if crate::core::accounts::supports(get("domain")) || get("domain") == "connections" {
                 crate::core::accounts::act(e, get("domain"), get("action"), get("itemId"))
             } else if get("domain") == "ai_assistant" {
-                crate::core::ai_assistant::act(e, get("action"), &req["value"])
+                crate::core::ai_assistant::act(e, get("action"), &req["value"], private_pipe)
             } else if get("domain") == "command_palette" {
                 crate::core::command_palette::act(e, get("action"), &req["value"])
             } else {
@@ -982,6 +982,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Ok(value) => ok(&id, value),
                 Err(message) => error(&id, &message),
             }
+        }
+        // Only the window can tell the assistant to stop asking.
+        "StreamerzCoreSetting" if !private_pipe && get("key") == "ai_approval" && req["value"] == 2 => {
+            error(&id, crate::i18n::tr("ai.gate.window"))
         }
         "StreamerzCoreSetting" => match crate::core::sections::set(e, get("domain"), get("key"), &req["value"]) {
             Ok(value) => ok(&id, value),
@@ -1431,10 +1435,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                     json!({"domain": packet.domain, "summary": packet.summary,
                     "withheld": packet.withheld, "bytes": packet.json.len(), "packet": serde_json::from_str::<Value>(&packet.json).unwrap_or_default()}),
                 ),
-                Err(crate::core::ai_context::Refused::Oversize(size, limit)) => {
-                    error(&id, &format!("the page is {size} bytes, over the {limit} limit"))
-                }
-                Err(crate::core::ai_context::Refused::Failed(message)) => error(&id, &message),
+                Err(crate::core::ai_context::Refused(message)) => error(&id, &message),
             }
         }
         // The assistant's MCP server says a call finished (see StreamerzAssistantGate).
@@ -1444,6 +1445,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(message) => error(&id, &message),
             }
         }
+        "StreamerzRecipes" => match crate::core::ai_assistant::recipes_for_agents(e, get("recipe")) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzCountdown" => {
             let clock_id = get("clockId");
             match crate::templates::clock::get(&e.config(), clock_id, crate::templates::clock::now_ms()) {
@@ -2425,6 +2430,15 @@ pub(crate) async fn request(e: &Rc<Engine>, req: &Value, auth_required: bool, au
 
 /// Share application rules while keeping credentials on the private pipe.
 async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool, private_pipe: bool) -> Value {
+    let run = dispatch_request(e, req, auth_required, authed, private_pipe);
+    // A call of the assistant the streamer already agreed to doesn't ask the same again.
+    match crate::core::ai_assistant::approved(req) {
+        Some(agreed) => crate::core::prompts::agreed_to(agreed, Box::pin(run)).await,
+        None => run.await,
+    }
+}
+
+async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool, private_pipe: bool) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let kind = req.get("request").and_then(Value::as_str).unwrap_or("");
     if auth_required && !authed && privileged(kind) {

@@ -3,7 +3,7 @@ use crate::sidebar::Sidebar;
 use crate::{
     controls::{
         actions::{ActionsPage, Opened},
-        ai_drawer::{AiDrawer, AiLauncher},
+        assistant::{AiDrawer, AiLauncher},
         chat::{ChatView, Go},
         list::{List, ViewChange},
         log::{Filter, LogView},
@@ -187,6 +187,12 @@ impl Frontend {
         cx.notify();
     }
 
+    pub fn assistant_status(&self, status: &Value, cx: &mut Context<Self>) {
+        if let Some(launcher) = &self.assistant {
+            launcher.update(cx, |launcher, cx| launcher.set_status(status, cx));
+        }
+    }
+
     fn drawer(&self, cx: &App) -> Option<Entity<AiDrawer>> {
         self.assistant.as_ref()?.read(cx).drawer.clone()
     }
@@ -198,7 +204,7 @@ impl Frontend {
     fn close_assistant(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(launcher) = &self.assistant {
             launcher.update(cx, |launcher, cx| {
-                launcher.drawer = None;
+                launcher.close();
                 cx.notify();
             });
         }
@@ -820,9 +826,10 @@ impl Frontend {
             };
             if let Some(drawer) = chat {
                 drawer.update(cx, |drawer, cx| drawer.apply(&id, value, window, cx));
-                if let Some(launcher) = &self.assistant {
-                    let health = drawer.read(cx).health();
-                    launcher.update(cx, |launcher, cx| launcher.set_health(health, cx));
+                if id.starts_with("assistant:") {
+                    if let Some(launcher) = &self.assistant {
+                        launcher.update(cx, |launcher, cx| launcher.sync_panel(&drawer, cx));
+                    }
                 }
             } else if let Some(err) = crate::error::StreamerzError::from_response(&value) {
                 window.push_notification(err.summary_line(), cx);
@@ -878,7 +885,12 @@ impl Frontend {
                 self.prompt_id = None;
                 window.close_dialog(cx);
             }
-            if let Some(model) = prompts.and_then(|prompts| prompts.first()) {
+            // An assistant review is answered on its card. Keep other private reviews in their dialogs.
+            if let Some(model) = prompts.and_then(|prompts| {
+                prompts
+                    .iter()
+                    .find(|prompt| self.assistant.is_none() || !AiDrawer::inline_review(prompt))
+            }) {
                 // A plain question (an update's) has no title of its own: it says whose it is.
                 let title = model["title"]
                     .as_str()
@@ -1574,7 +1586,7 @@ impl Render for Frontend {
             }
             if let (Some(launcher), Some(ws)) = (&self.assistant, &self.assistant_workspace) {
                 if let Some(text) = launcher.update(cx, |launcher, _| launcher.expand_draft.take()) {
-                    ws.update(cx, |chat, cx| chat.draft(&text, window, cx));
+                    ws.update(cx, |chat, cx| chat.restore(text, window, cx));
                 }
             }
         } else if self.assistant_workspace.is_some() {
@@ -1608,15 +1620,12 @@ impl Render for Frontend {
                     .into_any_element(),
             );
         } else if let Some(ws) = &self.assistant_workspace {
+            let host = size(px(self.content_width(window)), window.viewport_size().height);
             body_view = Some(
                 body()
                     .id("assistant-tab-layout")
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::SPACE_MD))
-                    .overflow_y_scroll()
-                    .child(div().flex_shrink_0().child(visible[0].clone()))
-                    .child(div().flex_1().min_h(px(340.)).child(ws.clone()))
+                    .test_support()
+                    .child(AiDrawer::surface(ws, host, cx))
                     .into_any_element(),
             );
         } else if visible.len() == 1 {
@@ -2019,7 +2028,7 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[gpui_kit::test]
     fn the_floating_launcher_hides_while_the_assistant_workspace_is_open(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{test::TestWindowExt, AppContext};
+        use gpui_kit::{px, size, test::TestWindowExt, AppContext};
         let (window, frontend) = open_wide(cx, 1280.);
         cx.update_window(window, |_, window, cx| {
             frontend.update(cx, |app, cx| {
@@ -2054,9 +2063,43 @@ mod tests {
                 frontend.read(cx).assistant_workspace.is_some(),
                 "AI & MCP Assistant tab should open the embedded workspace"
             );
+            let workspace = window.find("ai-workspace").bounds();
+            let body = window.find("assistant-tab-layout").bounds();
+            assert_eq!(workspace.origin.y, body.origin.y);
+            assert_eq!(workspace.size.height, body.size.height);
             assert!(
                 window.try_find("ask-ai").is_none(),
                 "floating Ask AI button must hide when the full Assistant workspace is on screen"
+            );
+            let ws = frontend.read(cx).assistant_workspace.clone().unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.apply(
+                    "assistant-ws:1",
+                    json!({"sessionId":"a","timeline":[
+                        {"kind":"assistant","turnId":"one","id":"answer","markdown":"A line of text. ".repeat(120)},
+                        {"kind":"user","turnId":"two","text":"The last question"}
+                    ]}),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_window_resize(window, size(px(620.), px(600.)));
+        cx.update_window(window, |_, window, cx| {
+            crate::theme::apply(false, cx);
+            window.render_frame(cx);
+            let workspace = window.find("ai-workspace").bounds();
+            assert_eq!(
+                workspace.size.height,
+                window.find("assistant-tab-layout").bounds().size.height
+            );
+            let last = window.find(("ai-msg", 1usize)).bounds();
+            let model = window.find("ai-model").bounds();
+            assert!(
+                last.bottom() < model.top() && last.top() >= workspace.top(),
+                "{workspace:?} {last:?} {model:?}"
             );
         })
         .unwrap();

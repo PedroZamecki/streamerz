@@ -8,13 +8,14 @@ use crate::i18n::{tr, trf};
 use serde_json::{json, Map, Value};
 use std::rc::Rc;
 
-/// The most a page packet may weigh.
-pub const LIMIT: usize = 256 * 1024;
+/// The most a page packet may weigh: about eight thousand tokens. A bigger page is shortened, since the
+/// agent reads the rest itself with its tools; sending it all made every message slow and costly.
+pub const LIMIT: usize = 32 * 1024;
 
 /// How deep a page's own values are followed before they are summarised.
 const DEPTH: usize = 6;
 
-/// Rows kept per table: past this the packet would be too big anyway, and it says so instead of sampling.
+/// Rows read per table: past this the packet would be cut anyway.
 const ROWS: usize = 2_000;
 
 /// One page packet.
@@ -27,6 +28,8 @@ pub struct Packet {
     pub summary: String,
     /// How many values were taken out.
     pub withheld: usize,
+    /// The page was too big: long lists were cut, each saying how many more there are.
+    pub trimmed: bool,
 }
 
 impl Packet {
@@ -37,12 +40,7 @@ impl Packet {
 
 /// Why a page can't go with a message.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Refused {
-    /// The page's packet is past the limit: its size and the limit.
-    Oversize(usize, usize),
-    /// The page could not be read.
-    Failed(String),
-}
+pub struct Refused(pub String);
 
 /// Key words of values that never leave the core, whatever page holds them.
 const SECRET_KEYS: &[&str] = &[
@@ -504,8 +502,83 @@ pub fn collect(engine: &Rc<Engine>, domain: &str, view: &Value, generation: u64)
     } else {
         super::read::read(engine, domain)
     }
-    .map_err(Refused::Failed)?;
+    .map_err(Refused)?;
     from_model(engine, domain, &model, generation)
+}
+
+/// The page as text, its lists cut until it fits `LIMIT`. Whether anything was cut.
+fn fit(screen: &Value) -> (String, bool) {
+    let whole = screen.to_string();
+    if whole.len() <= LIMIT {
+        return (whole, false);
+    }
+    let blocks = |screen: &Value| screen["blocks"].as_array().cloned().unwrap_or_default();
+    let count = |block: &Value, part: &str| block[part].as_array().map_or(0, Vec::len);
+    let longest = blocks(screen)
+        .iter()
+        .flat_map(|block| [count(block, "rows"), count(block, "fields")])
+        .max()
+        .unwrap_or(0);
+    // About as much as fits, then half of that until it does.
+    let mut keep = (longest * LIMIT / whole.len()).max(1);
+    loop {
+        let mut cut = screen.clone();
+        let list = cut["blocks"].as_array_mut();
+        for block in list.into_iter().flatten() {
+            let mut more = 0;
+            for part in ["rows", "fields"] {
+                if let Some(items) = block[part].as_array_mut() {
+                    more += items.len().saturating_sub(keep);
+                    items.truncate(keep);
+                }
+            }
+            if more > 0 {
+                block["more"] = more.into();
+            }
+        }
+        shorten(&mut cut);
+        let text = cut.to_string();
+        if text.len() <= LIMIT {
+            return (text, true);
+        }
+        if keep == 1 {
+            // One row of each is still too much: the first blocks that fit, and how many more there are.
+            let mut room = LIMIT.saturating_sub(1024);
+            if let Some(list) = cut["blocks"].as_array_mut() {
+                let all = list.len();
+                let fits = list
+                    .iter()
+                    .take_while(|block| {
+                        let size = block.to_string().len() + 1;
+                        let fits = size <= room;
+                        room = room.saturating_sub(size);
+                        fits
+                    })
+                    .count();
+                list.truncate(fits);
+                cut["moreBlocks"] = (all - fits).into();
+            }
+            return (cut.to_string(), true);
+        }
+        keep /= 2;
+    }
+}
+
+/// Long texts cut to their start.
+fn shorten(value: &mut Value) {
+    match value {
+        Value::String(text) if text.len() > 400 => {
+            let mut end = 397;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("...");
+        }
+        Value::Array(items) => items.iter_mut().for_each(shorten),
+        Value::Object(map) => map.values_mut().for_each(shorten),
+        _ => {}
+    }
 }
 
 /// A packet from a model already read (MCP's `ai_context`, the tests).
@@ -513,10 +586,7 @@ pub fn from_model(engine: &Rc<Engine>, domain: &str, model: &Value, generation: 
     let title = page_title(domain);
     let rev = revision(model);
     let (screen, withheld) = screen(domain, &title, model, generation, rev);
-    let json = serde_json::to_string_pretty(&screen).map_err(|error| Refused::Failed(error.to_string()))?;
-    if json.len() > LIMIT {
-        return Err(Refused::Oversize(json.len(), LIMIT));
-    }
+    let (json, trimmed) = fit(&screen);
     let details = details(engine, domain, &screen);
     let summary = if details.is_empty() {
         trf("ai.context.summary_plain", &[("page", &title)])
@@ -528,6 +598,7 @@ pub fn from_model(engine: &Rc<Engine>, domain: &str, model: &Value, generation: 
         json,
         summary,
         withheld,
+        trimmed,
     })
 }
 
@@ -656,8 +727,7 @@ pub(crate) mod tests {
                                 "{domain}"
                             );
                         }
-                        Err(Refused::Failed(reason)) => panic!("{domain} could not be read: {reason}"),
-                        Err(Refused::Oversize(..)) => panic!("{domain} is too big"),
+                        Err(Refused(reason)) => panic!("{domain} could not be read: {reason}"),
                     }
                 }
             }
@@ -670,17 +740,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_oversized_page_is_refused_whole() {
+    fn a_big_page_is_shortened_and_says_how_much_is_missing() {
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({}));
             let rows: Vec<Value> = (0..1500)
                 .map(|i| json!({"id": i.to_string(), "cells": ["x".repeat(200)]}))
                 .collect();
             let model = json!({"tables": [{"kind": "big", "columns": [{"label": "A"}], "rows": rows, "actions": []}]});
-            match from_model(&engine, "history", &model, 0) {
-                Err(Refused::Oversize(size, limit)) => assert!(size > limit && limit == LIMIT),
-                other => panic!("{other:?}"),
-            }
+            let packet = from_model(&engine, "history", &model, 0).unwrap();
+            assert!(packet.trimmed && packet.bytes() <= LIMIT);
+            let screen: Value = serde_json::from_str(&packet.json).unwrap();
+            let block = &screen["blocks"][0];
+            let kept = block["rows"].as_array().unwrap().len();
+            assert!(kept > 20, "it keeps what fits: {kept}");
+            assert_eq!(block["more"], 1500 - kept);
+            assert!(
+                packet.summary.contains("1500"),
+                "the summary still tells the whole: {}",
+                packet.summary
+            );
+            // Many blocks of long text still fit.
+            let sections: Vec<Value> = (0..900)
+                .map(|i| json!({"title": format!("s{i}"), "rows": [{"key": "k", "label": "K", "value": "y".repeat(900)}]}))
+                .collect();
+            let packet = from_model(&engine, "settings", &json!({"sections": sections}), 0).unwrap();
+            assert!(packet.trimmed && packet.bytes() <= LIMIT);
         });
     }
 }

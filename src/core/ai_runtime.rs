@@ -37,12 +37,28 @@ pub struct Scope {
 
 /// One turn for an agent.
 pub struct Turn {
+    /// What the assistant is for: an agent with a place for it gets it there, else before the first message.
+    pub system: String,
     pub prompt: String,
     /// An empty folder of its own: the agent starts there and finds nothing of the user's.
     pub cwd: PathBuf,
     pub mcp: Scope,
     /// The agent's own handle of the conversation, when it gave one.
     pub resume: Option<String>,
+    /// The model and effort picked, empty for the agent's own choice.
+    pub model: String,
+    pub effort: String,
+}
+
+impl Turn {
+    /// The message with what the assistant is for, for an agent that only takes messages. One that goes
+    /// on with its own conversation has it already.
+    fn message(&self) -> String {
+        match self.resume {
+            Some(_) => self.prompt.clone(),
+            None => format!("{}\n\n{}", self.system, self.prompt),
+        }
+    }
 }
 
 pub type Sink = Rc<dyn Fn(Event)>;
@@ -118,11 +134,24 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 "--strict-mcp-config",
                 "--allowedTools",
                 "mcp__streamerz",
-                "--disallowedTools",
-                "Bash Edit Write MultiEdit NotebookEdit WebFetch WebSearch Read Glob Grep Task TodoWrite BashOutput KillShell",
+                // None of its own tools, skills or hooks, and a prompt about this job alone: five times fewer
+                // tokens than Claude Code's own start, so it answers sooner. ToolSearch loads Streamerz's
+                // tools as they are needed. The user's settings stay (their account may be set up there).
+                "--tools",
+                "ToolSearch",
+                "--disable-slash-commands",
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+                "--include-partial-messages",
             ]
             .map(str::to_owned)
             .to_vec();
+            args.extend(["--system-prompt".into(), turn.system.clone()]);
+            for (flag, value) in [("--model", &turn.model), ("--effort", &turn.effort)] {
+                if !value.is_empty() {
+                    args.extend([flag.to_owned(), value.clone()]);
+                }
+            }
             if let Some(resume) = &turn.resume {
                 args.push("--resume".into());
                 args.push(resume.clone());
@@ -171,6 +200,11 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 "-c".into(),
                 format!("mcp_servers.streamerz.env={{ {env} }}"),
             ]);
+            for (key, value) in [("model", &turn.model), ("model_reasoning_effort", &turn.effort)] {
+                if !value.is_empty() {
+                    args.extend(["-c".into(), format!("{key}={}", toml_text(value))]);
+                }
+            }
             if let Some(resume) = &turn.resume {
                 args.push(resume.clone());
             }
@@ -291,6 +325,8 @@ pub fn tool_name(name: &str) -> String {
 #[derive(Default)]
 pub struct Parse {
     texts: usize,
+    /// Claude sends its text word by word, then the whole message: the whole one is skipped.
+    streamed: bool,
 }
 
 impl Parse {
@@ -316,10 +352,32 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
                 out.push(Event::Provider(id.to_owned()));
             }
         }
+        Some("stream_event") if value["parent_tool_use_id"].is_null() => {
+            let event = &value["event"];
+            match (event["type"].as_str(), event["delta"]["type"].as_str()) {
+                // A new block of text after another starts its own paragraph.
+                (Some("content_block_start"), _) if event["content_block"]["type"] == "text" => {
+                    if state.texts > 0 {
+                        out.push(Event::Text("\n\n".into()));
+                    }
+                    state.texts += 1;
+                    state.streamed = true;
+                }
+                (Some("content_block_delta"), Some("text_delta")) => {
+                    if let Some(text) = event["delta"]["text"].as_str().filter(|text| !text.is_empty()) {
+                        out.push(Event::Text(text.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
         Some("assistant") => {
             for part in value["message"]["content"].as_array().into_iter().flatten() {
                 match part["type"].as_str() {
+                    Some("text") if state.streamed => {}
                     Some("text") => state.text(part["text"].as_str().unwrap_or_default(), &mut out),
+                    // It looks its tools up by itself: nothing to show.
+                    Some("tool_use") if part["name"] == "ToolSearch" => {}
                     Some("tool_use") => out.push(Event::Tool {
                         call: part["id"].as_str().unwrap_or_default().to_owned(),
                         name: tool_name(part["name"].as_str().unwrap_or_default()),
@@ -455,14 +513,23 @@ impl Backend for Agent {
             let stderr = child.stderr.take();
             let errors = tokio::task::spawn_local(tail(stderr));
             let result = match &agent.adapter {
-                Adapter::Acp(_) => acp(tokio::io::BufReader::new(stdout), stdin, &turn, &sink, &stop).await,
+                Adapter::Acp(_) => {
+                    let program = agent.program.clone();
+                    let known = move |session: &Value| remember_models(&program, session);
+                    acp(tokio::io::BufReader::new(stdout), stdin, &turn, &sink, &stop, &known).await
+                }
                 adapter => {
                     let parse = if *adapter == Adapter::Claude {
                         parse_claude
                     } else {
                         parse_codex
                     };
-                    lines(stdout, stdin, &turn.prompt, parse, &sink, &stop).await
+                    let prompt = if *adapter == Adapter::Claude {
+                        turn.prompt.clone()
+                    } else {
+                        turn.message()
+                    };
+                    lines(stdout, stdin, &prompt, parse, &sink, &stop).await
                 }
             };
             match result {
@@ -611,6 +678,143 @@ async fn acp_answer<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
+thread_local! {
+    /// The models each ACP agent offers, as it said when a session started.
+    static ACP_MODELS: std::cell::RefCell<std::collections::HashMap<PathBuf, Vec<Value>>> = Default::default();
+}
+
+pub fn acp_models(program: &Path) -> Option<Vec<Value>> {
+    ACP_MODELS.with_borrow(|known| known.get(program).cloned())
+}
+
+/// The options a session offers for a category (`model`, `thought_level`).
+fn acp_option<'a>(session: &'a Value, category: &str) -> Option<&'a Value> {
+    session["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|option| option["category"] == category || option["id"] == category)
+}
+
+/// The models a new session says it can run: as a config option, or the older `models` list.
+pub fn models_in(session: &Value) -> Vec<Value> {
+    let efforts: Vec<&str> = acp_option(session, "thought_level")
+        .and_then(|option| option["options"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| choice["value"].as_str().filter(|value| *value != "default"))
+        .collect();
+    let model = |id: &Value, name: &Value, about: &Value| {
+        let id = id.as_str()?;
+        Some(
+            json!({"id": id, "name": name.as_str().unwrap_or(id), "about": about.as_str().unwrap_or_default(),
+            "efforts": efforts, "defaultEffort": ""}),
+        )
+    };
+    let choices = acp_option(session, "model").and_then(|option| option["options"].as_array());
+    match choices {
+        Some(choices) => choices
+            .iter()
+            .filter_map(|choice| model(&choice["value"], &choice["name"], &choice["description"]))
+            .collect(),
+        None => session["models"]["availableModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|choice| model(&choice["modelId"], &choice["name"], &choice["description"]))
+            .collect(),
+    }
+}
+
+fn remember_models(program: &Path, session: &Value) {
+    ACP_MODELS.with_borrow_mut(|known| known.insert(program.to_owned(), models_in(session)));
+}
+
+/// Starts an ACP agent only to hear which models it has: no message goes to a provider.
+pub async fn ask_models(agent: &Agent) -> Result<(), String> {
+    let Adapter::Acp(args) = &agent.adapter else {
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let mut child = command(&agent.program, args, &workspace.0)
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let stdout = child.stdout.take().ok_or("no output")?;
+    let mut stdin = child.stdin.take().ok_or("no input")?;
+    let mut reader = tokio::io::BufReader::new(stdout).lines();
+    let asked = async {
+        acp_hello(&mut reader, &mut stdin).await?;
+        acp_session(&mut reader, &mut stdin, &workspace.0, json!([])).await
+    };
+    let session = tokio::time::timeout(std::time::Duration::from_secs(45), asked).await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    // One that can't say is remembered too: it keeps its own choice, and isn't started again to ask.
+    let session = session
+        .map_err(|_| "the agent did not answer".to_owned())
+        .and_then(|session| session);
+    remember_models(&agent.program, session.as_ref().unwrap_or(&Value::Null));
+    session.map(|_| ())
+}
+
+/// A new ACP session in `cwd` with these MCP servers.
+async fn acp_session<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut tokio::io::Lines<R>,
+    writer: &mut W,
+    cwd: &Path,
+    servers: Value,
+) -> Result<Value, String> {
+    send(
+        writer,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": cwd, "mcpServers": servers}}),
+    )
+    .await?;
+    let quiet: Sink = Rc::new(|_| {});
+    acp_answer(reader, writer, 2, &quiet).await
+}
+
+/// Gives a session the model and effort picked. One it doesn't have leaves the agent's own choice.
+async fn acp_choose<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut tokio::io::Lines<R>,
+    writer: &mut W,
+    session: &Value,
+    turn: &Turn,
+) -> Result<(), String> {
+    let quiet: Sink = Rc::new(|_| {});
+    let id = &session["sessionId"];
+    let mut offered = session.clone();
+    for (number, category, wanted) in [(10, "model", &turn.model), (11, "thought_level", &turn.effort)] {
+        if wanted.is_empty() {
+            continue;
+        }
+        let option = acp_option(&offered, category).cloned();
+        let request = match option {
+            Some(option) => {
+                let has = option["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|choice| choice["value"] == wanted.as_str());
+                if !has || option["currentValue"] == wanted.as_str() {
+                    continue;
+                }
+                json!({"jsonrpc": "2.0", "id": number, "method": "session/set_config_option",
+                    "params": {"sessionId": id, "configId": option["id"], "value": wanted}})
+            }
+            None if category == "model" && offered["models"].is_object() => {
+                json!({"jsonrpc": "2.0", "id": number, "method": "session/set_model",
+                    "params": {"sessionId": id, "modelId": wanted}})
+            }
+            None => continue,
+        };
+        send(writer, request).await?;
+        let answer = acp_answer(reader, writer, number, &quiet).await?;
+        if answer["configOptions"].is_array() {
+            offered["configOptions"] = answer["configOptions"].clone();
+        }
+    }
+    Ok(())
+}
+
 /// `initialize`: the agent says which protocol and what it can do.
 pub async fn acp_hello<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut tokio::io::Lines<R>,
@@ -636,6 +840,7 @@ pub async fn acp<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     turn: &Turn,
     sink: &Sink,
     stop: &Notify,
+    known: &dyn Fn(&Value),
 ) -> Result<bool, String> {
     let mut reader = reader.lines();
     acp_hello(&mut reader, &mut writer).await?;
@@ -645,13 +850,10 @@ pub async fn acp<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         .iter()
         .map(|(name, value)| json!({"name": name, "value": value}))
         .collect();
-    send(
-        &mut writer,
-        json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": turn.cwd,
-            "mcpServers": [{"name": "streamerz", "command": turn.mcp.command, "args": turn.mcp.args, "env": env}]}}),
-    )
-    .await?;
-    let session = acp_answer(&mut reader, &mut writer, 2, sink).await?;
+    let servers = json!([{"name": "streamerz", "command": turn.mcp.command, "args": turn.mcp.args, "env": env}]);
+    let session = acp_session(&mut reader, &mut writer, &turn.cwd, servers).await?;
+    known(&session);
+    acp_choose(&mut reader, &mut writer, &session, turn).await?;
     let session = session["sessionId"]
         .as_str()
         .ok_or("the agent gave no session")?
@@ -659,7 +861,7 @@ pub async fn acp<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     send(
         &mut writer,
         json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": session,
-            "prompt": [{"type": "text", "text": turn.prompt}]}}),
+            "prompt": [{"type": "text", "text": turn.message()}]}}),
     )
     .await?;
     tokio::select! {
@@ -758,10 +960,13 @@ pub mod tests {
 
     fn turn() -> Turn {
         Turn {
+            system: "Be brief.".into(),
             prompt: "hello".into(),
             cwd: PathBuf::from("/tmp/x"),
             mcp: scope(),
             resume: None,
+            model: String::new(),
+            effort: String::new(),
         }
     }
 
@@ -780,10 +985,9 @@ pub mod tests {
     fn claude_gets_only_the_scoped_server_and_no_shell_or_file_tools() {
         let (args, config) = arguments(&Adapter::Claude, &turn());
         assert!(args.contains(&"--strict-mcp-config".to_owned()));
-        let denied = args.iter().position(|a| a == "--disallowedTools").unwrap();
-        for tool in ["Bash", "Edit", "Write", "Read", "WebFetch"] {
-            assert!(args[denied + 1].split(' ').any(|t| t == tool), "{tool}");
-        }
+        // The only tool of its own is the one that loads Streamerz's.
+        assert!(args.windows(2).any(|w| w == ["--tools", "ToolSearch"]));
+        assert!(args.windows(2).any(|w| w == ["--allowedTools", "mcp__streamerz"]));
         let config = config.unwrap();
         assert_eq!(config["mcpServers"]["streamerz"]["command"], "/opt/Streamerz");
         assert_eq!(config["mcpServers"]["streamerz"]["env"]["STREAMERZ_ASSISTANT"], "t0k");
@@ -1018,6 +1222,7 @@ pub mod tests {
                 &turn(),
                 &sink,
                 &Notify::new(),
+                &|_| {},
             )
             .await
             .unwrap();
@@ -1080,11 +1285,66 @@ pub mod tests {
                 &turn(),
                 &sink,
                 &stop,
+                &|_| {},
             )
             .await
             .unwrap();
             assert!(stopped);
             assert!(seen.borrow().iter().any(|m| m["method"] == "session/cancel"));
         });
+    }
+
+    #[test]
+    fn a_picked_model_and_effort_reach_the_agent_and_nothing_else_does() {
+        let has = |args: &[String], pair: [&str; 2]| args.windows(2).any(|w| w == pair);
+        let (plain, _) = arguments(&Adapter::Claude, &turn());
+        assert!(!plain.iter().any(|a| a == "--model" || a == "--effort"));
+        assert!(has(&plain, ["--system-prompt", "Be brief."]));
+        let mut picked = turn();
+        picked.model = "opus".into();
+        picked.effort = "high".into();
+        let (args, _) = arguments(&Adapter::Claude, &picked);
+        assert!(has(&args, ["--model", "opus"]) && has(&args, ["--effort", "high"]));
+        let (args, _) = arguments(&Adapter::Codex, &picked);
+        assert!(has(&args, ["-c", "model=\"opus\""]) && has(&args, ["-c", "model_reasoning_effort=\"high\""]));
+        // Told once what it is for: an agent that goes on with its chat knows.
+        assert_eq!(picked.message(), "Be brief.\n\nhello");
+        picked.resume = Some("x".into());
+        assert_eq!(picked.message(), "hello");
+    }
+
+    #[test]
+    fn claude_text_shows_as_it_is_written_and_only_once() {
+        let mut state = Parse::default();
+        let mut text = String::new();
+        for line in [
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Look"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ing."}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."}]}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}"#,
+        ] {
+            for event in parse_claude(line, &mut state) {
+                if let Event::Text(more) = event {
+                    text.push_str(&more);
+                }
+            }
+        }
+        assert_eq!(text, "Looking.\n\nDone.");
+    }
+
+    #[test]
+    fn an_acp_agent_tells_its_models_the_new_way_or_the_old() {
+        let new = json!({"sessionId": "s", "configOptions": [
+            {"id": "m", "category": "model", "options": [{"value": "a/b", "name": "B", "description": "Quick"}]},
+            {"id": "e", "category": "thought_level", "options": [{"value": "default"}, {"value": "high"}]}]});
+        let models = models_in(&new);
+        assert_eq!(models[0]["id"], "a/b");
+        assert_eq!(models[0]["efforts"], json!(["high"]));
+        let old = json!({"models": {"availableModels": [{"modelId": "x", "name": "X"}]}});
+        assert_eq!(models_in(&old)[0]["id"], "x");
+        assert!(models_in(&json!({})).is_empty());
     }
 }

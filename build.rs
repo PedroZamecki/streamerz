@@ -140,6 +140,7 @@ fn docs() {
         ("README.md", "README.md"),
         ("CHAT.md", "CHAT.md"),
         ("PLUGINS.md", "PLUGINS.md"),
+        ("ASK-AI.md", "docs/ASK-AI.md"),
         ("AUTOMATION.md", "docs/AUTOMATION.md"),
         ("docs/CHAT.md", "docs/CHAT.md"),
         ("COMMANDS.md", "docs/COMMANDS.md"),

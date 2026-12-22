@@ -1,0 +1,1040 @@
+//! Ask AI: a chat beside any page with an agent already installed on this computer. Off by default;
+//! while off nothing of it exists (no state, no child, no task). On, it keeps up to `CHATS` chats in
+//! memory for this run, sends the page the user is on (inspected and redacted by `ai_context`) with a
+//! message, and runs one turn at a time through `ai_runtime`. The agent's only tools are Streamerz's
+//! own MCP server, scoped to the turn by a secret token: every call it makes passes `gate` first,
+//! which lets reads through, asks the user before changes (as far as the chat's permission says), and
+//! refuses the rest. `turn` sends and follows a turn, `gate` decides on its calls, `models` knows what
+//! each agent can run, `recipes` holds ready-made jobs, `starters` the suggestions of each page and
+//! `notify` the status and its sounds.
+
+mod gate;
+mod models;
+mod notify;
+mod recipes;
+mod starters;
+mod turn;
+
+pub use gate::{approved, done, gate};
+pub use notify::status;
+use notify::Outcome;
+pub use recipes::{for_agents as recipes_for_agents, Custom as CustomRecipe};
+use starters::starters;
+use turn::send;
+
+use super::ai_context::{self, Packet, Refused};
+use super::ai_runtime::{self, Backend, Event};
+use crate::engine::Engine;
+use crate::i18n::{tr, trf};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// Chats kept in memory.
+pub const CHATS: usize = 8;
+/// Entries kept per chat.
+pub const RECORDS: usize = 128;
+/// Text kept over all chats.
+pub const BUDGET: usize = 2 * 1024 * 1024;
+/// Entries a read returns.
+const PAGE: usize = 32;
+/// Earlier messages replayed to an agent that keeps no conversation of its own.
+const HISTORY: usize = 32 * 1024;
+/// The longest message.
+const MESSAGE: usize = 16 * 1024;
+
+/// What is saved: whether the assistant is on, and its choices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub enabled: bool,
+    /// The agent a new chat starts with (its id), empty for the first one that can chat.
+    pub default_agent: String,
+    /// The model and effort a new chat starts with, empty for the agent's own choice.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_effort: String,
+    pub approval_mode: Mode,
+    pub include_context: bool,
+    /// A short sound when it finishes, stops or needs an answer.
+    pub sounds: bool,
+    /// The chat's size over a page (width, height), 0 for automatic.
+    pub panel: (u32, u32),
+    /// Recipes the streamer wrote.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recipes: Vec<CustomRecipe>,
+    /// Agents that speak the Agent Client Protocol, set up by hand.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_agents: Vec<CustomAgent>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            enabled: false,
+            default_agent: String::new(),
+            default_model: String::new(),
+            default_effort: String::new(),
+            approval_mode: Mode::Confirm,
+            include_context: true,
+            sounds: true,
+            panel: (0, 0),
+            recipes: Vec::new(),
+            custom_agents: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn is_default(&self) -> bool {
+        *self == Settings::default()
+    }
+}
+
+/// How far a chat goes without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    /// Asks before every change.
+    #[default]
+    Confirm,
+    /// Streamerz's own changes run, those to actions with an undo. Deleting and acting outside it are asked.
+    #[serde(alias = "applyDirect")]
+    Direct,
+    /// Never asks.
+    Full,
+}
+
+impl Mode {
+    fn id(self) -> &'static str {
+        match self {
+            Mode::Confirm => "confirm",
+            Mode::Direct => "direct",
+            Mode::Full => "full",
+        }
+    }
+    pub const ALL: [Mode; 3] = [Mode::Confirm, Mode::Direct, Mode::Full];
+}
+
+/// An ACP agent set up by hand: its program and arguments (no shell).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomAgent {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+pub fn enabled(engine: &Rc<Engine>) -> bool {
+    engine.config().ai_assistant.enabled
+}
+
+// Agents
+
+/// An agent the assistant can chat with, or one it can only name.
+#[derive(Clone)]
+pub struct Choice {
+    pub id: String,
+    pub name: String,
+    /// `cli`, `acp`, `terminal` or `config`.
+    pub transport: &'static str,
+    pub agent: Option<ai_runtime::Agent>,
+}
+
+/// The agents on this computer as the assistant sees them. Reads files only: nothing is started.
+pub fn choices(engine: &Rc<Engine>) -> Vec<Choice> {
+    let server = crate::agents::Server::this(mcp_url(engine));
+    let places = crate::agents::Places::here();
+    let mut list: Vec<Choice> = crate::agents::found(&places, &server)
+        .into_iter()
+        .map(|found| {
+            let adapter = ai_runtime::adapter_for(found.kind.id).filter(|_| found.cli.is_some());
+            let transport = match (&adapter, &found.cli) {
+                (Some(adapter), _) => adapter.transport(),
+                (None, Some(_)) => "terminal",
+                (None, None) => "config",
+            };
+            Choice {
+                id: found.kind.id.to_owned(),
+                name: found.kind.name.to_owned(),
+                transport,
+                agent: adapter
+                    .zip(found.cli)
+                    .map(|(adapter, program)| ai_runtime::Agent { program, adapter }),
+            }
+        })
+        .collect();
+    for custom in &engine.config().ai_assistant.custom_agents {
+        let program = std::path::PathBuf::from(&custom.command);
+        let found =
+            program.is_absolute() && crate::sandbox::host_has(&program) || places.find(&custom.command).is_some();
+        let program = if program.is_absolute() {
+            Some(program)
+        } else {
+            places.find(&custom.command)
+        };
+        list.push(Choice {
+            id: format!("custom:{}", custom.id),
+            name: custom.name.clone(),
+            transport: "acp",
+            agent: program.filter(|_| found).map(|program| ai_runtime::Agent {
+                program,
+                adapter: ai_runtime::Adapter::Acp(custom.args.clone()),
+            }),
+        });
+    }
+    list
+}
+
+type Factory = Rc<dyn Fn(&str) -> Option<(String, Rc<dyn Backend>)>>;
+
+thread_local! {
+    /// Tests put a pretend agent here.
+    static FACTORY: RefCell<Option<Factory>> = const { RefCell::new(None) };
+    static STATE: RefCell<Option<Assistant>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn use_backend(factory: Option<Factory>) {
+    FACTORY.set(factory);
+}
+
+/// The agent to chat with by id: its name and how it runs.
+fn backend(engine: &Rc<Engine>, id: &str) -> Option<(String, Rc<dyn Backend>)> {
+    if let Some(factory) = FACTORY.with_borrow(Clone::clone) {
+        return factory(id);
+    }
+    choices(engine)
+        .into_iter()
+        .find(|choice| choice.id == id)
+        .and_then(|choice| {
+            choice
+                .agent
+                .map(|agent| (choice.name, Rc::new(agent) as Rc<dyn Backend>))
+        })
+}
+
+fn mcp_url(engine: &Rc<Engine>) -> String {
+    let config = engine.config();
+    let websocket = &config.websockets;
+    super::read::mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
+}
+
+// State
+
+/// A context summary: its text and size, or why the page can't be sent.
+type Summary = Result<(String, usize, bool), Refused>;
+
+struct Session {
+    id: String,
+    title: String,
+    agent: String,
+    updated: String,
+    entries: VecDeque<Value>,
+    /// Earlier entries were let go for room.
+    dropped: bool,
+    /// The agent's own handle of this conversation.
+    provider: Option<String>,
+    mode: Mode,
+    /// The agent's model and effort, empty for its own choice.
+    model: String,
+    effort: String,
+    /// What the streamer always allows in this chat (`gate::grant`).
+    grants: Vec<String>,
+    /// The page the agent already has in its own conversation: the same one isn't sent twice.
+    page: Option<u64>,
+    seq: u64,
+}
+
+impl Session {
+    fn bytes(&self) -> usize {
+        self.entries.iter().map(|entry| entry.to_string().len()).sum()
+    }
+}
+
+struct Pending {
+    prompt: u64,
+    entry: String,
+    /// What "Always allow" would allow in this chat.
+    grant: String,
+}
+
+struct Turn {
+    id: String,
+    session: String,
+    token: String,
+    stop: Rc<tokio::sync::Notify>,
+    task: Option<tokio::task::AbortHandle>,
+    /// The entry the agent's text goes into.
+    answer: String,
+    stopping: bool,
+    /// The agent's call ids and broker call ids, by tool card.
+    calls: Vec<(String, String)>,
+    pending: Vec<Pending>,
+    /// Undo depth before each edit the broker let through, by call.
+    edits: Vec<(String, usize, String)>,
+    /// Calls let through and not finished yet, with who agreed (see `prompts::Agreed`).
+    open: Vec<(String, super::prompts::Agreed)>,
+    since: u64,
+    /// Text since the budget was last counted.
+    unchecked: usize,
+}
+
+struct Change {
+    id: String,
+    target: String,
+    /// The undo depth right after the change: an undo is ours only while it is still that.
+    after: usize,
+}
+
+struct Assistant {
+    rev: u64,
+    next: u64,
+    sessions: Vec<Session>,
+    active: Option<String>,
+    turn: Option<Turn>,
+    error: Option<String>,
+    /// Inspected packets: what was shown is what is sent.
+    pins: Vec<(String, Packet)>,
+    /// Test agent results: (agent, passed, detail).
+    tests: Vec<(String, bool, String)>,
+    change: Option<Change>,
+    /// A message another page prepared (the overlay generator): text and extra context.
+    draft: Option<(u64, String, Value)>,
+    /// The context strip's last summary, by origin.
+    summary: Option<(String, Summary)>,
+    /// How the last turn ended, until it was looked at.
+    outcome: Option<Outcome>,
+    /// The agents found, and when: finding them reads their config files, too much for every word.
+    agents: Option<(std::time::Instant, Vec<Choice>)>,
+    /// The window is told of new text soon (see `turn::streamed`).
+    telling: bool,
+}
+
+impl Assistant {
+    fn new() -> Self {
+        Assistant {
+            rev: 1,
+            next: 1,
+            sessions: Vec::new(),
+            active: None,
+            turn: None,
+            error: None,
+            pins: Vec::new(),
+            tests: Vec::new(),
+            change: None,
+            draft: None,
+            summary: None,
+            outcome: None,
+            agents: None,
+            telling: false,
+        }
+    }
+    fn id(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}{}", self.next)
+    }
+    fn session(&mut self, id: &str) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|session| session.id == id)
+    }
+    fn entry(&mut self, session: &str, id: &str) -> Option<&mut Value> {
+        self.session(session)?
+            .entries
+            .iter_mut()
+            .find(|entry| entry["id"] == id)
+    }
+    /// Adds an entry to a chat, letting the oldest finished ones go past the limits.
+    fn push(&mut self, session: &str, entry: Value) {
+        let protected: Vec<String> = self
+            .turn
+            .iter()
+            .flat_map(|turn| {
+                turn.pending
+                    .iter()
+                    .map(|p| p.entry.clone())
+                    .chain([turn.answer.clone()])
+            })
+            .collect();
+        if let Some(chat) = self.session(session) {
+            chat.seq += 1;
+            chat.updated = crate::engine::globals::iso_now();
+            chat.entries.push_back(entry);
+            while chat.entries.len() > RECORDS {
+                let Some(at) = chat
+                    .entries
+                    .iter()
+                    .position(|e| !protected.iter().any(|p| e["id"] == p.as_str()))
+                else {
+                    break;
+                };
+                chat.entries.remove(at);
+                chat.dropped = true;
+            }
+        }
+        self.trim();
+    }
+    /// Keeps all chats under `BUDGET`, oldest finished entries first.
+    fn trim(&mut self) {
+        let mut total: usize = self.sessions.iter().map(Session::bytes).sum();
+        let busy = self.turn.as_ref().map(|turn| turn.session.clone());
+        let mut order: Vec<usize> = (0..self.sessions.len()).collect();
+        order.sort_by(|a, b| self.sessions[*a].updated.cmp(&self.sessions[*b].updated));
+        for index in order {
+            while total > BUDGET {
+                let session = &mut self.sessions[index];
+                if busy.as_deref() == Some(session.id.as_str()) && session.entries.len() <= 2 {
+                    break;
+                }
+                let Some(entry) = session.entries.pop_front() else {
+                    break;
+                };
+                total -= entry.to_string().len();
+                session.dropped = true;
+            }
+        }
+    }
+    fn changed(&mut self) {
+        self.rev += 1;
+        crate::host::assistant();
+    }
+}
+
+/// Runs `f` on the assistant, made when first needed. None while it is off.
+fn with<T>(engine: &Rc<Engine>, f: impl FnOnce(&mut Assistant) -> T) -> Option<T> {
+    if !enabled(engine) {
+        return None;
+    }
+    STATE.with_borrow_mut(|state| Some(f(state.get_or_insert_with(Assistant::new))))
+}
+
+/// Runs `f` on the assistant if it exists (an event of a turn that outlived nothing).
+fn with_existing<T>(f: impl FnOnce(&mut Assistant) -> T) -> Option<T> {
+    STATE.with_borrow_mut(|state| state.as_mut().map(f))
+}
+
+/// Whether anything of the assistant is held in memory (the tests check it is nothing while off).
+pub fn allocated() -> bool {
+    STATE.with_borrow(Option::is_some)
+}
+
+/// Ends the turn: the agent is told to stop, the child goes, open questions are answered No.
+fn stop_turn(assistant: &mut Assistant) -> Vec<u64> {
+    let Some(turn) = assistant.turn.as_mut() else {
+        return Vec::new();
+    };
+    turn.stopping = true;
+    turn.stop.notify_one();
+    turn.pending.iter().map(|pending| pending.prompt).collect()
+}
+
+fn decline(prompts: Vec<u64>) {
+    for prompt in prompts {
+        let _ = super::prompts::answer(prompt, json!(false));
+    }
+}
+
+/// Turns the assistant off: the turn stops, its child goes, its questions close, and everything of it
+/// is let go.
+fn shut_down() {
+    let taken = STATE.with_borrow_mut(Option::take);
+    if let Some(mut assistant) = taken {
+        let prompts = stop_turn(&mut assistant);
+        if let Some(task) = assistant.turn.as_ref().and_then(|turn| turn.task.clone()) {
+            task.abort();
+        }
+        decline(prompts);
+    }
+    crate::host::assistant();
+}
+
+// The model
+
+fn health(state: &str, text: &str, reason: &str) -> Value {
+    json!({"state": state, "text": text, "reason": reason})
+}
+
+/// How long the agents found are good for.
+const AGENTS_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn agent_choices(engine: &Rc<Engine>, assistant: &mut Assistant) -> Vec<Value> {
+    if assistant
+        .agents
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > AGENTS_FOR)
+    {
+        assistant.agents = Some((std::time::Instant::now(), choices(engine)));
+    }
+    let known = assistant
+        .agents
+        .as_ref()
+        .map(|(_, list)| list.as_slice())
+        .unwrap_or_default();
+    known
+        .iter()
+        .map(|choice| {
+            let tested = assistant.tests.iter().find(|(id, _, _)| *id == choice.id);
+            let eligible = choice.agent.is_some();
+            let (state, text, reason) = match (eligible, tested) {
+                (false, _) if choice.transport == "terminal" => {
+                    ("off", tr("ai.agent.terminal"), tr("ai.agent.terminal_about"))
+                }
+                (false, _) => ("off", tr("ai.agent.setup_only"), tr("ai.agent.setup_only_about")),
+                (true, Some((_, true, _))) => ("up", tr("ai.agent.ready"), ""),
+                (true, Some((_, false, detail))) => ("down", tr("ai.agent.failed"), detail.as_str()),
+                (true, None) => ("standby", tr("ai.agent.untested"), tr("ai.agent.untested_about")),
+            };
+            let (models, models_state) = choice.agent.as_ref().map_or_else(Default::default, models::of);
+            json!({"id": choice.id, "name": choice.name, "transport": choice.transport, "eligible": eligible,
+                "brand": super::pages::agent_logo(&choice.id), "models": models, "modelsState": models_state,
+                "health": health(state, text, reason)})
+        })
+        .collect()
+}
+
+/// The agent a chat goes to: the one asked for, else the default, else the first that can chat.
+fn pick_agent(engine: &Rc<Engine>, agents: &[Value], wanted: &str) -> Option<String> {
+    let default = engine.config().ai_assistant.default_agent.clone();
+    [wanted, default.as_str()]
+        .iter()
+        .filter(|id| !id.is_empty())
+        .find(|id| {
+            agents
+                .iter()
+                .any(|agent| agent["id"] == **id && agent["eligible"] == true)
+                || FACTORY.with_borrow(Option::is_some) && backend(engine, id).is_some()
+        })
+        .map(|id| (*id).to_owned())
+        .or_else(|| {
+            agents
+                .iter()
+                .find(|agent| agent["eligible"] == true)
+                .and_then(|agent| agent["id"].as_str().map(str::to_owned))
+        })
+}
+
+fn state_name(assistant: &Assistant, has_agent: bool) -> &'static str {
+    match &assistant.turn {
+        Some(turn) if turn.stopping => "stopping",
+        Some(turn) if !turn.pending.is_empty() => "review",
+        Some(_) => "streaming",
+        None if !has_agent => "no_agent",
+        None if assistant.error.is_some() => "error",
+        None => "ready",
+    }
+}
+
+/// The context strip: what goes with the next message from the page `origin`.
+/// `collected` is computed outside `STATE`'s `RefCell` borrow so collecting context from pages like
+/// `mcp` (`agents` tab) can safely read `ai_assistant::tests()` without re-entering `STATE`.
+fn context(assistant: &mut Assistant, origin: &Value, include: bool, collected: Option<(String, Summary)>) -> Value {
+    if !include {
+        return json!({"state": "off", "summary": tr("ai.context.off"), "packet": null});
+    }
+    let domain = origin["domain"].as_str().unwrap_or_default();
+    if domain.is_empty() {
+        return json!({"state": "off", "summary": tr("ai.context.none"), "packet": null});
+    }
+    if let Some((key, made)) = collected {
+        assistant.summary = Some((key, made));
+    }
+    let pinned = assistant.pins.iter().find(|(_, packet)| packet.domain == domain);
+    match &assistant.summary.as_ref().map(|(_, made)| made) {
+        Some(Ok((summary, bytes, trimmed))) => {
+            json!({"state": if pinned.is_some() { "pinned" } else { "live" }, "summary": summary, "trimmed": trimmed,
+            "source": "page", "packet": null, "packetId": pinned.map(|(id, _)| id.clone()), "bytes": bytes, "limitBytes": ai_context::LIMIT})
+        }
+        Some(Err(Refused(reason))) => json!({"state": "failed", "summary": reason, "packet": null,
+            "limitBytes": ai_context::LIMIT, "neededBytes": null}),
+        None => {
+            json!({"state": "loading", "summary": tr("ai.context.pending"), "packet": null, "limitBytes": ai_context::LIMIT, "neededBytes": null})
+        }
+    }
+}
+
+/// The assistant's model: off, or the chat, its agents and what can be done (`view`: `sessionId`,
+/// `origin: {domain, view, generation}`).
+pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
+    let settings = engine.config().ai_assistant.clone();
+    let origin = &view["origin"];
+    let domain = origin["domain"].as_str().unwrap_or_default();
+    let need_summary = if settings.enabled && settings.include_context && !domain.is_empty() {
+        let key = format!("{domain}:{}", origin["view"]);
+        let stale = with(engine, |assistant| {
+            assistant.summary.as_ref().is_none_or(|(known, _)| *known != key)
+        })
+        .unwrap_or(false);
+        stale.then(|| {
+            let made = ai_context::collect(
+                engine,
+                domain,
+                &origin["view"],
+                origin["generation"].as_u64().unwrap_or(0),
+            )
+            .map(|packet| (packet.summary, packet.json.len(), packet.trimmed));
+            (key, made)
+        })
+    } else {
+        None
+    };
+    let model = with(engine, |assistant| {
+        if let Some(id) = view["sessionId"]
+            .as_str()
+            .filter(|id| assistant.sessions.iter().any(|s| s.id == *id))
+        {
+            assistant.active = Some(id.to_owned());
+        }
+        let agents = agent_choices(engine, assistant);
+        let active = assistant.active.clone();
+        let session = active
+            .as_deref()
+            .and_then(|id| assistant.sessions.iter().find(|s| s.id == id));
+        let agent = session
+            .map(|s| s.agent.clone())
+            .or_else(|| pick_agent(engine, &agents, view["agentId"].as_str().unwrap_or_default()));
+        let mode = session.map(|s| s.mode).unwrap_or(settings.approval_mode);
+        // The saved model is the default agent's: another agent starts with its own.
+        let (model, effort) = match session {
+            Some(s) => (s.model.clone(), s.effort.clone()),
+            None if agent.as_deref() == Some(settings.default_agent.as_str()) => {
+                (settings.default_model.clone(), settings.default_effort.clone())
+            }
+            None => Default::default(),
+        };
+        let (timeline, older, seq) = match session {
+            Some(session) => {
+                let pending: Vec<&str> = assistant
+                    .turn
+                    .iter()
+                    .flat_map(|turn| turn.pending.iter().map(|p| p.entry.as_str()))
+                    .collect();
+                let skip = session.entries.len().saturating_sub(PAGE);
+                let mut shown: Vec<Value> = session
+                    .entries
+                    .iter()
+                    .take(skip)
+                    .filter(|entry| {
+                        // What was asked and answered always shows: a long build pushes only its steps out.
+                        matches!(entry["kind"].as_str(), Some("user" | "assistant"))
+                            || pending.iter().any(|id| entry["id"] == *id)
+                    })
+                    .cloned()
+                    .collect();
+                shown.extend(session.entries.iter().skip(skip).cloned());
+                // A tool's full arguments and answer stay here: the window shows their summaries.
+                for entry in shown.iter_mut().filter(|entry| entry["kind"] == "tool") {
+                    if let Some(entry) = entry.as_object_mut() {
+                        entry.remove("args");
+                        entry.remove("result");
+                    }
+                }
+                (shown, skip > 0 || session.dropped, session.seq)
+            }
+            None => (Vec::new(), false, 0),
+        };
+        let sessions: Vec<Value> = assistant
+            .sessions
+            .iter()
+            .rev()
+            .map(|session| {
+                json!({"id": session.id, "title": session.title, "agentId": session.agent, "updatedAt": session.updated,
+                    "running": assistant.turn.as_ref().is_some_and(|turn| turn.session == session.id),
+                    "shownAt": crate::fmt::shown_iso(&session.updated, true)})
+            })
+            .collect();
+        let state = state_name(assistant, agent.is_some());
+        let activity = notify::of(assistant);
+        let domain = view["origin"]["domain"].as_str().unwrap_or_default();
+        let context = context(assistant, origin, settings.include_context, need_summary);
+        let change = assistant.change.as_ref().map(|change| {
+            let ours = super::undo::depth() == change.after;
+            json!({"id": change.id, "target": change.target, "undo": ours,
+                "reason": if ours { "" } else { tr("ai.tool.undo_stale") }})
+        });
+        json!({"domain": "ai_assistant", "version": 1, "rev": assistant.rev, "enabled": true, "state": state, "activity": activity,
+            "agentId": agent, "model": model, "effort": effort, "agents": agents, "sessionId": active, "sessions": sessions,
+            "turnId": assistant.turn.as_ref().map(|turn| turn.id.clone()), "seq": seq, "mode": mode.id(),
+            "includeContext": settings.include_context, "context": context,
+            "starters": starters(domain), "recipes": recipes::list(&settings), "timeline": timeline, "older": older,
+            "change": change, "draft": assistant.draft.as_ref().map(|(id, text, extra)| json!({"id": id, "text": text, "brief": !extra.is_null()})),
+            "panel": {"w": settings.panel.0, "h": settings.panel.1},
+            "limits": {"chats": CHATS, "records": RECORDS, "bytes": BUDGET},
+            "actions": [], "error": assistant.error.as_ref().map(|detail| json!({"code": "assistant", "title": tr("ai.error.title"), "detail": detail, "retry": ""}))})
+    });
+    model.unwrap_or_else(|| json!({"domain": "ai_assistant", "version": 1, "rev": 0, "enabled": false}))
+}
+
+// Actions
+
+fn string<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+
+fn new_session(assistant: &mut Assistant, agent: &str, settings: &Settings) -> String {
+    let id = assistant.id("chat");
+    while assistant.sessions.len() >= CHATS {
+        let busy = assistant.turn.as_ref().map(|turn| turn.session.clone());
+        let Some(oldest) = assistant
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| busy.as_deref() != Some(session.id.as_str()))
+            .min_by(|a, b| a.1.updated.cmp(&b.1.updated))
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        assistant.sessions.remove(oldest);
+    }
+    assistant.sessions.push(Session {
+        id: id.clone(),
+        title: tr("ai.chat.untitled").to_owned(),
+        agent: agent.to_owned(),
+        updated: crate::engine::globals::iso_now(),
+        entries: VecDeque::new(),
+        dropped: false,
+        provider: None,
+        mode: settings.approval_mode,
+        model: if agent == settings.default_agent {
+            settings.default_model.clone()
+        } else {
+            String::new()
+        },
+        effort: if agent == settings.default_agent {
+            settings.default_effort.clone()
+        } else {
+            String::new()
+        },
+        grants: Vec::new(),
+        page: None,
+        seq: 0,
+    });
+    assistant.active = Some(id.clone());
+    id
+}
+
+/// Another page hands the assistant a prepared request (the overlay generator's "Customize with AI"):
+/// the text goes into the composer, editable, and `extra` goes with the next message as its draft
+/// context when page context is on. Nothing is sent.
+pub fn open_with_context(engine: &Rc<Engine>, prompt: &str, extra: Value) -> Result<Value, String> {
+    let mut extra = extra;
+    let mut withheld = 0;
+    ai_context::redact(&mut extra, &mut withheld);
+    with(engine, |assistant| {
+        let id = assistant.next + 1;
+        assistant.next = id;
+        assistant.draft = Some((id, prompt.to_owned(), extra));
+        assistant.changed();
+        json!({"state": "done", "draftId": id, "intent": {"op": "ask"}})
+    })
+    .ok_or(tr("ai.off").into())
+}
+
+/// Turns the assistant on or off. Off stops what runs and lets go of every chat.
+pub fn set_enabled(engine: &Rc<Engine>, on: bool) -> Result<Value, String> {
+    if !on {
+        shut_down();
+    }
+    engine.change(|config| config.ai_assistant.enabled = on);
+    crate::host::assistant();
+    Ok(json!({"state": "done", "enabled": on}))
+}
+
+/// One of the assistant's operations (`value` holds its arguments).
+/// `window`: it comes from Streamerz's own window. Only there can a change be allowed, or asking be
+/// turned off: whoever else reaches the API may be the one asking.
+pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Result<Value, String> {
+    let loosens = match action {
+        "allow" => true,
+        "set_mode" => value["mode"] == "full",
+        _ => false,
+    };
+    if loosens && !window {
+        return Err(tr("ai.gate.window").into());
+    }
+    match action {
+        "set_enabled" => return set_enabled(engine, value["enabled"].as_bool().ok_or("enabled: true or false")?),
+        "context" => {
+            let include = value["include"].as_bool().ok_or("include: true or false")?;
+            engine.change(|config| config.ai_assistant.include_context = include);
+            with(engine, |assistant| {
+                assistant.pins.clear();
+                assistant.changed();
+            });
+            return Ok(json!({"state": "done"}));
+        }
+        "set_default" => {
+            let id = string(value, "agentId").to_owned();
+            engine.change(|config| {
+                config.ai_assistant.default_agent = id;
+                config.ai_assistant.default_model.clear();
+                config.ai_assistant.default_effort.clear();
+            });
+            crate::host::assistant();
+            return Ok(json!({"state": "done"}));
+        }
+        "panel" => {
+            let size = |key: &str| value[key].as_f64().map_or(0, |n| n.clamp(0., 8192.) as u32);
+            let panel = (size("w"), size("h"));
+            if engine.config().ai_assistant.panel != panel {
+                engine.change(|config| config.ai_assistant.panel = panel);
+            }
+            return Ok(json!({"state": "done"}));
+        }
+        "recipe_read" => return recipes::read(engine, string(value, "id")),
+        "recipe_save" => return recipes::save(engine, value),
+        "recipe_delete" => return recipes::delete(engine, string(value, "id")),
+        "load_models" => return models::load(engine, string(value, "agentId")),
+        "send" => return send(engine, value),
+        // The chat's last request again, as it was typed: after a failure, without retyping it.
+        "retry" => {
+            let session_id = string(value, "sessionId").to_owned();
+            let (text, recipe) = with(engine, |assistant| {
+                assistant.session(&session_id).and_then(|chat| {
+                    chat.entries
+                        .iter()
+                        .rev()
+                        .find(|entry| entry["kind"] == "user")
+                        .and_then(|entry| Some((entry["text"].as_str()?.to_owned(), entry["recipeId"].clone())))
+                })
+            })
+            .flatten()
+            .ok_or(tr("ai.retry.none"))?;
+            let mut again = value.clone();
+            again["text"] = text.into();
+            again["recipe"] = recipe;
+            return send(engine, &again);
+        }
+        _ => {}
+    }
+    if !enabled(engine) {
+        return Err(tr("ai.off").into());
+    }
+    if action == "inspect" {
+        let origin = &value["origin"];
+        let domain = string(origin, "domain");
+        let packet = ai_context::collect(
+            engine,
+            domain,
+            &origin["view"],
+            origin["generation"].as_u64().unwrap_or(0),
+        )
+        .map_err(|Refused(reason)| reason)?;
+        return with(engine, |assistant| {
+            let id = assistant.id("packet");
+            let answer = json!({"packetId": id, "json": packet.json, "bytes": packet.bytes(), "withheld": packet.withheld,
+                "summary": packet.summary, "limitBytes": ai_context::LIMIT, "domain": packet.domain});
+            assistant.pins.retain(|(_, pin)| pin.domain == packet.domain);
+            assistant.pins.truncate(1);
+            assistant.pins.push((id, packet));
+            assistant.changed();
+            answer
+        })
+        .ok_or_else(|| tr("ai.off").into());
+    }
+    let mut prompts = Vec::new();
+    let mut allowed = None;
+    let result = with(engine, |assistant| -> Result<Value, String> {
+        let done = json!({"state": "done"});
+        let result = match action {
+            "new_chat" => {
+                if assistant.turn.is_some() {
+                    return Err(tr("ai.send.busy").into());
+                }
+                let agents = agent_choices(engine, assistant);
+                let agent = pick_agent(engine, &agents, string(value, "agentId")).ok_or(tr("ai.empty.agent"))?;
+                let settings = engine.config().ai_assistant.clone();
+                json!({"state": "done", "sessionId": new_session(assistant, &agent, &settings)})
+            }
+            "pick" => {
+                if assistant.turn.is_some() {
+                    return Err(tr("ai.send.busy").into());
+                }
+                let agents = agent_choices(engine, assistant);
+                let wanted = string(value, "agentId");
+                let agent = pick_agent(engine, &agents, wanted)
+                    .filter(|id| id == wanted)
+                    .ok_or(tr("ai.agent.unavailable"))?;
+                let (model, effort) = (string(value, "model").to_owned(), string(value, "effort").to_owned());
+                let id = Some(string(value, "sessionId"))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| assistant.active.clone());
+                if let Some(chat) = id.and_then(|id| assistant.session(&id)) {
+                    // Another agent (or model) can't resume the conversation: it reads it instead.
+                    if chat.agent != agent {
+                        chat.provider = None;
+                        chat.page = None;
+                    }
+                    chat.agent = agent.clone();
+                    chat.model = model.clone();
+                    chat.effort = effort.clone();
+                }
+                engine.change(|config| {
+                    config.ai_assistant.default_agent = agent;
+                    config.ai_assistant.default_model = model;
+                    config.ai_assistant.default_effort = effort;
+                });
+                done
+            }
+            "seen" => {
+                if assistant.outcome.take().is_none() {
+                    return Ok(done);
+                }
+                done
+            }
+            "select_chat" => {
+                let id = string(value, "sessionId");
+                assistant.session(id).ok_or(tr("ai.chat.gone"))?;
+                assistant.active = Some(id.to_owned());
+                done
+            }
+            "rename_chat" => {
+                let title = string(value, "title").trim().chars().take(80).collect::<String>();
+                if title.is_empty() {
+                    return Err(tr("ai.chat.title_empty").into());
+                }
+                assistant
+                    .session(string(value, "sessionId"))
+                    .ok_or(tr("ai.chat.gone"))?
+                    .title = title;
+                done
+            }
+            "delete_chat" => {
+                let id = string(value, "sessionId");
+                if assistant.turn.as_ref().is_some_and(|turn| turn.session == id) {
+                    return Err(tr("ai.send.busy").into());
+                }
+                let before = assistant.sessions.len();
+                assistant.sessions.retain(|session| session.id != id);
+                if assistant.sessions.len() == before {
+                    return Err(tr("ai.chat.gone").into());
+                }
+                if assistant.active.as_deref() == Some(id) {
+                    assistant.active = assistant.sessions.last().map(|session| session.id.clone());
+                }
+                done
+            }
+            "set_mode" => {
+                let mode = match string(value, "mode") {
+                    "confirm" => Mode::Confirm,
+                    "direct" => Mode::Direct,
+                    "full" => Mode::Full,
+                    _ => return Err("mode: confirm, direct or full".into()),
+                };
+                // A pending question stays asked: changing the mode approves nothing.
+                match assistant.active.clone() {
+                    Some(id) => assistant.session(&id).ok_or(tr("ai.chat.gone"))?.mode = mode,
+                    None => engine.change(|config| config.ai_assistant.approval_mode = mode),
+                }
+                done
+            }
+            "stop" => {
+                prompts = stop_turn(assistant);
+                done
+            }
+            "allow" | "decline" => {
+                let prompt = value["promptId"].as_u64().ok_or("promptId: an integer")?;
+                let turn = assistant.turn.as_ref();
+                let (session, grant) = turn
+                    .and_then(|turn| {
+                        let pending = turn.pending.iter().find(|pending| pending.prompt == prompt)?;
+                        Some((turn.session.clone(), pending.grant.clone()))
+                    })
+                    .ok_or(tr("ai.gate.stale"))?;
+                if action == "decline" {
+                    prompts.push(prompt);
+                } else {
+                    allowed = Some(prompt);
+                    if value["always"] == true {
+                        if let Some(chat) = assistant.session(&session) {
+                            chat.grants.push(grant);
+                        }
+                    }
+                }
+                done
+            }
+            "unpin" => {
+                assistant.pins.clear();
+                done
+            }
+            "take_draft" => {
+                assistant.draft = assistant.draft.take().map(|(_, _, extra)| (0, String::new(), extra));
+                done
+            }
+            "undo" => {
+                let id = string(value, "changeId");
+                let change = assistant
+                    .change
+                    .as_ref()
+                    .filter(|change| change.id == id)
+                    .ok_or(tr("ai.tool.undo_stale"))?;
+                if super::undo::depth() != change.after {
+                    return Err(tr("ai.tool.undo_stale").into());
+                }
+                super::undo::undo(engine)?;
+                assistant.change = None;
+                done
+            }
+            "find_agents" => {
+                assistant.agents = None;
+                done
+            }
+            _ => return Err(format!("ai_assistant has no action {action}")),
+        };
+        assistant.changed();
+        Ok(result)
+    })
+    .ok_or(tr("ai.off"))?;
+    decline(prompts);
+    if let Some(prompt) = allowed {
+        super::prompts::answer(prompt, json!(true))?;
+    }
+    result
+}
+
+/// What Test agent found this run, by agent id: whether it answered, and what it said.
+pub fn tests() -> Vec<(String, bool, String)> {
+    STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|state| state.as_ref().map(|assistant| assistant.tests.clone()))
+            .unwrap_or_default()
+    })
+}
+
+/// Test agent: a capability check only, no message to a provider. Its result shows in the lists.
+pub fn test_agent(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
+    let choice = choices(engine)
+        .into_iter()
+        .find(|choice| choice.id == id)
+        .ok_or("that agent is gone")?;
+    let agent = choice.agent.ok_or(tr("ai.agent.setup_only_about"))?;
+    let id = id.to_owned();
+    let enabled = enabled(engine);
+    tokio::task::spawn_local(async move {
+        let result = ai_runtime::check(&agent).await;
+        crate::say(match &result {
+            Ok(version) => format!("Checked {id}: {version}. Sending has not been tested."),
+            Err(error) => format!("Checking {id} failed: {error}"),
+        });
+        if enabled {
+            with_existing(|assistant| {
+                assistant.tests.retain(|(known, _, _)| *known != id);
+                let (passed, detail) = match result {
+                    Ok(version) => (true, format!("{version}. {}", tr("ai.agent.checked"))),
+                    Err(error) => (false, error),
+                };
+                assistant.tests.push((id, passed, detail));
+                assistant.changed();
+            });
+        }
+    });
+    Ok(json!({"state": "accepted", "message": tr("ai.agent.checking")}))
+}
+
+#[cfg(test)]
+mod tests;

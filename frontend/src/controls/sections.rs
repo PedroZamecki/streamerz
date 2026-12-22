@@ -2202,7 +2202,7 @@ mod tests {
                 )
                 .expect("open test window")
             });
-            cx.update_window(window.into(), |_, window, cx| {
+            cx.update_window(window, |_, window, cx| {
                 let model = json!({"domain": "tiktok_sending", "sections": [{"card": true, "rows": [
                     {"about": "Extension setup"}, {"label": "Address", "value": "ws://127.0.0.1:8090"}
                 ]}, {"rows": [{"about": "Browser list"}]}]});

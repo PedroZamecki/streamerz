@@ -544,12 +544,19 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 - **Command Palette (`Ctrl+K`)**: global modal over the root window bound through a lazy root `FocusHandle`.
   Searches pages, actions, connections, overlays and quick tools from `core::command_palette` and restores
   root focus on close.
-- **Floating Ask AI launcher and `AI & MCP` page**: Ask AI is opt-in and off by default (zero background tasks
-  or allocated state when disabled). When enabled, a cached floating draggable button (`controls/ai_drawer.rs`,
-  5 px click-vs-drag threshold, viewport-clamped anchor) opens a hovering bubble chat popover anchored clear of
-  the button and bottom status bar without squeezing the page behind it. The `AI & MCP` page splits into three
-  header tabs (`Assistant`, `Agents`, `MCP Server`) rendered once in the page header (`tabs_in_head`); the
-  `Assistant` tab embeds the full workspace and hides the floating button so it never overlaps the composer.
+- **Ask AI** is off by default. When enabled, the cached launcher in `controls/assistant/` follows core
+  events even with the chat closed. Show a status dot while working, waiting for permission or reporting
+  a result. Clear the result when the chat is visible and active. Drag the button at least 5 px to move it.
+  Keep the floating chat clear of the button and status bar. Drag the free edges or far corner to resize,
+  save on release and double-click a handle to reset. The Assistant tab in AI & MCP hides the launcher
+  and fills the tab with the same chat. Show the switch there when off. Keep settings on Agents.
+  Start with a greeting, up to three page suggestions and Open recipes. Keep history in the header.
+  The composer holds a page chip with Inspect in its menu, an optional recipe chip, the draft and one
+  row for model, effort when available, permissions and Send or Stop. Group searchable models by agent
+  and recipes by category. A slash in an empty draft opens recipes. Keep edit and delete actions in
+  More and the right-click menu. Show the operation, effects, expandable fields and approval choices
+  in place of the composer. Size the question to its contents, with long details scrolling above the
+  buttons. Show each result once. Fold finished calls and follow a streaming answer only at the end.
 - **OBS Stream Studio**: lives on the Stream page with a single compact 40 px top bar switching between
   `OBS Studio` and `Live Manager`. Each canvas on screen (main, and the Aitum Vertical canvas in `9:16` or
   `Dual`) is shown one of two ways, picked in the preview menu at the context bar's right (saved in

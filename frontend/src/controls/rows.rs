@@ -268,7 +268,7 @@ impl KeyMenu {
 }
 
 /// A row's menu: every action, greyed where the row can't take it (right-click and keyboard alike).
-fn row_menu(model: &Value, handler: &Handler, row: usize, mut menu: PopupMenu) -> PopupMenu {
+pub(super) fn row_menu(model: &Value, handler: &Handler, row: usize, mut menu: PopupMenu) -> PopupMenu {
     if let Some(commands) = model["rows"][row]["commands"].as_array() {
         for (index, cmd) in commands.iter().enumerate() {
             let handler = handler.clone();

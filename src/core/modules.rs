@@ -271,7 +271,7 @@ pub fn switch(engine: &Rc<Engine>, key: &str, turn_on: bool) -> Result<(), Strin
         return set(engine, id, true);
     }
     let engine = engine.clone();
-    tokio::task::spawn_local(async move {
+    super::prompts::spawn(async move {
         if confirm_off(&engine, service).await {
             let _ = set(&engine, service.id(), false);
         } else {

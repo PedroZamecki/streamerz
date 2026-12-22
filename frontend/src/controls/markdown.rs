@@ -2,7 +2,7 @@
 use crate::theme::{badge_bg, FONT_BODY, FONT_PAGE_TITLE, FONT_SECTION_TITLE, LINE_BODY};
 use gpui_kit::component::{
     highlighter::HighlightTheme,
-    text::{TextView, TextViewStyle},
+    text::{TextView, TextViewState, TextViewStyle},
     ActiveTheme,
 };
 use gpui_kit::*;
@@ -61,8 +61,16 @@ fn open_link(url: &SharedString, event: &ClickEvent, _: &mut Window, cx: &mut Ap
 pub fn view(id: &str, text: impl Into<SharedString>, cx: &App) -> TextView {
     let text: SharedString = text.into();
     let element_id = keyed_id(id, text.as_ref());
-    TextView::markdown(element_id, text)
-        .w_full()
+    document(TextView::markdown(element_id, text), cx)
+}
+
+/// A long-lived document, such as an answer receiving text in chunks.
+pub(super) fn retained(state: &Entity<TextViewState>, cx: &App) -> TextView {
+    document(TextView::new(state), cx)
+}
+
+fn document(view: TextView, cx: &App) -> TextView {
+    view.w_full()
         .min_w_0()
         .text_size(px(FONT_BODY))
         .line_height(px(LINE_BODY))

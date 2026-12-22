@@ -52,6 +52,7 @@ const READ: &[&str] = &[
     "doctor",
     "agents",
     "guide",
+    "recipes",
     "docs",
     "docs_search",
     "connectors",
@@ -267,6 +268,7 @@ pub fn category(name: &str) -> &'static str {
         "setup_overview"
             | "doctor"
             | "guide"
+            | "recipes"
             | "docs"
             | "docs_search"
             | "connectors"
@@ -307,9 +309,9 @@ pub fn classify(name: &str, args: &Value) -> Class {
         "ui" => return Class::Refuse("the window's test tools are not available to the assistant"),
         "answer_prompt" => return Class::Refuse("only you can answer a question Streamerz asks"),
         "agent_setup" => return Class::Refuse("the assistant can't change another assistant's setup"),
-        "obs_stage_shot" | "overlay_shot" | "overlay_frames" => {
-            return Class::Refuse("pictures of the screen are never given to the assistant")
-        }
+        // Drawn by a browser with no window from the overlay's own files or the scene's layout: never the
+        // screen, a camera or what OBS shows.
+        "obs_stage_shot" | "overlay_shot" | "overlay_frames" => return Class::Allow,
         "overlay_palette"
             if args["source"] == "image" || args["path"].as_str().is_some_and(|path| !path.trim().is_empty()) =>
         {
@@ -504,17 +506,11 @@ mod tests {
         assert_eq!(classify("delete", &json!({})), Class::Always);
         assert_eq!(classify("run_action", &json!({})), Class::Always);
         assert_eq!(classify("core_action", &json!({"action": "delete"})), Class::Always);
-        for refused in [
-            "request",
-            "ui",
-            "answer_prompt",
-            "agent_setup",
-            "obs_stage_shot",
-            "overlay_shot",
-            "overlay_frames",
-            "nope",
-        ] {
+        for refused in ["request", "ui", "answer_prompt", "agent_setup", "nope"] {
             assert!(matches!(classify(refused, &json!({})), Class::Refuse(_)), "{refused}");
+        }
+        for picture in ["obs_stage_shot", "overlay_shot", "overlay_frames", "recipes"] {
+            assert_eq!(classify(picture, &json!({})), Class::Allow, "{picture}");
         }
         assert_eq!(classify("overlay_palette", &json!({"source": "preset"})), Class::Allow);
         assert!(matches!(

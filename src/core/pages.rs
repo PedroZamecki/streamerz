@@ -1185,7 +1185,8 @@ fn mcp(engine: &Rc<Engine>, view: &Value) -> (Vec<Value>, Value) {
         "options": MCP_TABS.iter().map(|(id, label)| json!({"id": id, "label": tr(label)})).collect::<Vec<_>>()});
     let mut tables = match selected {
         "assistant" => vec![mcp_assistant(engine)],
-        "agents" => vec![mcp_agents_default(engine), mcp_agents(engine)],
+        // The chat takes the Assistant tab once it is on, so its settings are beside the agents.
+        "agents" => vec![mcp_assistant(engine), mcp_agents(engine)],
         _ => {
             let (connection, tools) = mcp_server_tab(engine, view);
             vec![connection, tools]
@@ -1204,15 +1205,6 @@ fn mcp_assistant(engine: &Rc<Engine>) -> Value {
         "showTitle": true, "icon": "sparkles", "guide": "", "columns": [], "actions": [], "inline": inline,
         "rows": [{"id": "ai_assistant_settings", "kind": "ai_assistant_settings", "singleton": true,
             "name": tr("mcp.assistant.title"), "health": "standby", "text": tr("mcp.assistant.about")}]})
-}
-
-/// Compact default-assistant picker on the Agents tab.
-fn mcp_agents_default(engine: &Rc<Engine>) -> Value {
-    let inline = super::sections::agents_default(engine);
-    json!({"kind": "agent_default", "presentation": "settings", "domain": "mcp", "title": tr("mcp.agents.default_label"),
-        "showTitle": false, "icon": "star", "guide": "", "columns": [], "actions": [], "inline": inline,
-        "rows": [{"id": "agent_default", "kind": "agent_default", "singleton": true,
-            "name": tr("mcp.agents.default_label"), "health": "standby", "text": tr("mcp.assistant.agent_about")}]})
 }
 
 fn abbreviate_home(path: &std::path::Path) -> String {
@@ -2023,8 +2015,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
             {
                 return Err(tr("ai.agent.setup_only_about").into());
             }
-            engine.change(|config| config.ai_assistant.default_agent = id.to_owned());
-            crate::host::assistant();
+            super::ai_assistant::act(engine, "set_default", &json!({"agentId": id}), true)?;
             accepted
         }
         ("mcp", "test_agent") => super::ai_assistant::test_agent(engine, id),

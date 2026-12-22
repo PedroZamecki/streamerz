@@ -1,6 +1,6 @@
 //! Reusable controls. Pages choose content and actions, never a separate widget style.
 pub mod actions;
-pub mod ai_drawer;
+pub mod assistant;
 pub mod body;
 pub mod card;
 pub mod chat;

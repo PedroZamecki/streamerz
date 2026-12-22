@@ -132,7 +132,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     }
     let engine = engine.clone();
     let action = action.to_owned();
-    tokio::task::spawn_local(async move {
+    super::prompts::spawn(async move {
         let Ok(_operation) = engine.cloud.operation.try_lock() else {
             super::prompts::notice(tr("cloud.title").into(), tr("cloud.busy").into());
             return;

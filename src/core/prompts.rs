@@ -131,6 +131,42 @@ impl Reply {
         }
     }
 }
+/// Who agreed to what is running, so the same isn't asked twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agreed {
+    /// The streamer allowed this very operation: its own yes or no question is answered.
+    ToThis,
+    /// The streamer told the assistant never to ask: reviews with more to say are answered too.
+    ToAll,
+}
+
+tokio::task_local! {
+    static AGREED: Agreed;
+}
+
+fn agreed() -> Option<Agreed> {
+    AGREED.try_with(|agreed| *agreed).ok()
+}
+
+/// Runs `task` as something already agreed to.
+pub async fn agreed_to<F: std::future::Future>(agreed: Agreed, task: F) -> F::Output {
+    AGREED.scope(agreed, task).await
+}
+
+/// `spawn_local` for what asks from a task of its own: who agreed goes along.
+pub fn spawn(task: impl std::future::Future<Output = ()> + 'static) -> tokio::task::JoinHandle<()> {
+    match agreed() {
+        Some(agreed) => tokio::task::spawn_local(AGREED.scope(agreed, task)),
+        None => tokio::task::spawn_local(task),
+    }
+}
+
+fn yes() -> oneshot::Receiver<bool> {
+    let (sender, receiver) = oneshot::channel();
+    let _ = sender.send(true);
+    receiver
+}
+
 #[derive(Default)]
 struct Broker {
     entries: Vec<(Prompt, Reply)>,
@@ -244,6 +280,9 @@ pub async fn secret(title: String, prompt: String) -> Option<String> {
 }
 
 pub fn report(report: Report) -> oneshot::Receiver<bool> {
+    if skips(&report) {
+        return yes();
+    }
     let (sender, receiver) = oneshot::channel();
     if let Ok(mut broker) = BROKER.lock() {
         if report.yes.is_empty() {
@@ -266,7 +305,15 @@ pub fn report_with_id(report: Report) -> (u64, oneshot::Receiver<bool>) {
     report_entry(report, false)
 }
 
+/// Whether a review is answered already: only by "never ask", and never one that can't go ahead.
+fn skips(report: &Report) -> bool {
+    agreed() == Some(Agreed::ToAll) && !report.yes.is_empty() && !report.blocked
+}
+
 fn report_entry(report: Report, private: bool) -> (u64, oneshot::Receiver<bool>) {
+    if skips(&report) {
+        return (0, yes());
+    }
     let (sender, receiver) = oneshot::channel();
     let id = BROKER.lock().map_or(0, |mut broker| {
         let id = broker.insert(Content::Report(report), Reply::Confirm(sender));
@@ -287,6 +334,9 @@ pub fn input(title: String, prompt: String, text: String) -> oneshot::Receiver<O
     receiver
 }
 pub fn confirm(text: String, no: &str, yes: &str) -> oneshot::Receiver<bool> {
+    if agreed().is_some() && !yes.is_empty() {
+        return self::yes();
+    }
     let (sender, receiver) = oneshot::channel();
     if let Ok(mut broker) = BROKER.lock() {
         broker.insert(

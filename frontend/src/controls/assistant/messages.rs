@@ -1,0 +1,227 @@
+//! User and assistant messages, their actions and the retained Markdown documents.
+use super::*;
+use gpui_kit::component::text::TextViewState;
+use std::collections::HashMap;
+
+// Two extra small buttons with a 2 px gap. Reserve the same width while streaming
+// so text keeps its line breaks when the answer finishes or another turn starts.
+const ACTIONS_WIDTH: f32 = 42.;
+
+/// Only the current transcript owns documents. GPUI keeps parsed blocks and selection
+/// when set_text appends a delta. Completed answers never go through the parser again.
+#[derive(Default)]
+pub(super) struct Answers(HashMap<String, Answer>);
+
+struct Answer {
+    state: Entity<TextViewState>,
+    index: usize,
+}
+
+impl Answers {
+    pub(super) fn sync(&mut self, old: &Value, model: &Value, cx: &mut App) {
+        let before = items(old, "timeline");
+        let entries = items(model, "timeline");
+        for (index, entry) in entries.iter().enumerate().filter(|(_, e)| e["kind"] == "assistant") {
+            let id = field(entry, "id");
+            let text = field(entry, "markdown");
+            if let Some(answer) = self.0.get_mut(id) {
+                if before.get(answer.index).is_none_or(|e| e["markdown"] != text) {
+                    answer.state.update(cx, |state, cx| state.set_text(text, cx));
+                }
+                answer.index = index;
+            } else {
+                let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                self.0.insert(id.to_owned(), Answer { state, index });
+            }
+        }
+        self.0
+            .retain(|id, answer| entries.get(answer.index).is_some_and(|e| e["id"] == id.as_str()));
+    }
+}
+
+impl AiDrawer {
+    /// Puts a sent request back in the message box to change it and send it again.
+    fn edit(&mut self, index: usize, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = &self.model["timeline"][index];
+        self.recipe = entry["recipeId"]
+            .as_str()
+            .filter(|_| entry["text"] == text)
+            .map(str::to_owned);
+        cx.notify();
+        self.composer.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    /// Keep actions beside the text so hidden buttons never leave blank lines between turns.
+    fn message_bar(&self, index: usize, text: &SharedString, user: bool, last: bool, cx: &mut Context<Self>) -> Div {
+        let group = SharedString::from(format!("ai-msg-{index}"));
+        let button = |n: usize, icon: &str, label: &'static str| {
+            Button::new(("ai-msg-act", index * 4 + n))
+                .ghost()
+                .xsmall()
+                .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                .tooltip(label)
+                .accessibility_label(label)
+        };
+        let copy = text.clone();
+        let mut bar = div()
+            .flex()
+            .flex_shrink_0()
+            .w(px(ACTIONS_WIDTH))
+            .gap(px(2.))
+            .invisible()
+            .group_hover(group, |style| style.visible())
+            .keeps_presses()
+            .child(button(0, "copy", tr("ai.copy")).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+            }));
+        if user {
+            let text = text.clone();
+            bar = bar.child(
+                button(1, "pencil", tr("ai.edit"))
+                    .on_click(cx.listener(move |drawer, _, window, cx| drawer.edit(index, &text, window, cx))),
+            );
+        } else if last && !self.busy() {
+            bar = bar.child(
+                button(2, "rotate-ccw", tr("ai.retry"))
+                    .on_click(cx.listener(|drawer, _, _, cx| drawer.again(false, cx))),
+            );
+        }
+        bar
+    }
+
+    /// A message with its buttons and the same actions on a right click.
+    fn with_actions(
+        &self,
+        index: usize,
+        text: SharedString,
+        user: bool,
+        last: bool,
+        body: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bar = self.message_bar(index, &text, user, last, cx);
+        let view = cx.entity().downgrade();
+        let retry = last && !user && !self.busy();
+        div()
+            .id(("ai-msg", index))
+            .test_support()
+            .group(SharedString::from(format!("ai-msg-{index}")))
+            .flex()
+            .items_start()
+            .when(user, |row| row.flex_row_reverse().items_center())
+            .gap(px(SPACE_XS))
+            .w_full()
+            .min_w_0()
+            .child(body)
+            .child(bar)
+            .context_menu(move |menu, _, _| {
+                let item = |label: &'static str, icon: &str| {
+                    PopupMenuItem::new(label).icon(Icon::empty().path(format!("icons/{icon}.svg")))
+                };
+                let copy = text.clone();
+                let mut menu = menu.item(item(tr("ai.copy"), "copy").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                }));
+                if user {
+                    let (view, text) = (view.clone(), text.clone());
+                    menu = menu.item(item(tr("ai.edit"), "pencil").on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |drawer, cx| drawer.edit(index, &text, window, cx));
+                    }));
+                } else if retry {
+                    let view = view.clone();
+                    menu = menu.item(item(tr("ai.retry"), "rotate-ccw").on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |drawer, cx| drawer.again(false, cx));
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn entry(&self, index: usize, entry: &Value, last: bool, cx: &mut Context<Self>) -> AnyElement {
+        let id = format!("ai-entry-{index}");
+        match entry["kind"].as_str().unwrap_or_default() {
+            "user" => {
+                let text = SharedString::from(field(entry, "text").to_owned());
+                let bubble = div()
+                    .id(SharedString::from(id.clone()))
+                    .min_w_0()
+                    .max_w(relative(0.85))
+                    .px(px(SPACE_MD))
+                    .py(px(SPACE_SM))
+                    .rounded(px(16.))
+                    .bg(crate::theme::badge_bg(cx))
+                    .child(markdown::plain(&id, &text))
+                    .into_any_element();
+                self.with_actions(index, text, true, false, bubble, cx)
+            }
+            "assistant" => {
+                let text = field(entry, "markdown");
+                let streaming = entry["state"] == "streaming";
+                let answer = div()
+                    .id(SharedString::from(id.clone()))
+                    .flex_1()
+                    .min_w_0()
+                    .border_l_2()
+                    .border_color(if streaming {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .pl(px(SPACE_SM))
+                    .child(if text.is_empty() && streaming {
+                        div()
+                            .text_color(crate::theme::quiet(cx))
+                            .child(tr("ai.thinking"))
+                            .into_any_element()
+                    } else {
+                        markdown::retained(&self.answers.0[field(entry, "id")].state, cx).into_any_element()
+                    })
+                    .into_any_element();
+                if streaming || text.is_empty() {
+                    div()
+                        .flex()
+                        .w_full()
+                        .pr(px(ACTIONS_WIDTH + SPACE_XS))
+                        .child(answer)
+                        .into_any_element()
+                } else {
+                    self.with_actions(index, text.to_owned().into(), false, last, answer, cx)
+                }
+            }
+            _ => self.tool_entry(id, entry, cx),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::{json, Answers, Value};
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn streaming_keeps_finished_documents_and_drops_departed_ones(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+            let mut answers = Answers::default();
+            let mut model = json!({"timeline":[
+                {"kind":"assistant","id":"a","markdown":"Done"},
+                {"kind":"assistant","id":"b","markdown":"Start"}
+            ]});
+            answers.sync(&Value::Null, &model, cx);
+            let first = answers.0["a"].state.entity_id();
+            let second = answers.0["b"].state.entity_id();
+            let old = model.clone();
+            model["timeline"][1]["markdown"] = "Start and finish".into();
+            answers.sync(&old, &model, cx);
+            assert_eq!(first, answers.0["a"].state.entity_id());
+            assert_eq!(second, answers.0["b"].state.entity_id());
+            answers.sync(&model, &Value::Null, cx);
+            assert!(answers.0.is_empty());
+        });
+    }
+}

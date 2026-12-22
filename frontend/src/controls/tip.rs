@@ -55,7 +55,7 @@ mod tests {
                 .expect("open test window")
                 .0
         });
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let row = tip("Send Message to Live Chat: hey!", on_page(window, cx));
             assert_eq!(row(window, cx).entity_type(), TypeId::of::<Tooltip>());

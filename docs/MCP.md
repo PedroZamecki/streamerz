@@ -249,7 +249,10 @@ form on the current sections page, allowing offline layout checks without connec
 
 - `catalog`: searches pages, actions, commands, connections, overlays and quick tools (the same index
   as the `Ctrl+K` Command Palette).
-- `ai_context`: returns the redacted page/app summary prepared for the opt-in Assistant drawer. Secrets,
+- `recipes`: ready-made jobs with their steps (a whole look, alerts, a chat box, a command, song requests, a
+  check before going live...). Without arguments it lists them; with `id` it gives one with its steps.
+  When one matches the request, follow it. See [ASK-AI.md](ASK-AI.md).
+- `ai_context`: returns the redacted page/app summary prepared for [Ask AI](ASK-AI.md). Secrets,
   credentials, file paths and OBS captures are excluded by design.
 - `stream_studio`: reads the connected OBS Studio state for Stream Studio (horizontal and Aitum Vertical
   canvases, scenes, layers, audio mixer, multistream destinations, Plugin Doctor checks and cutout wizard

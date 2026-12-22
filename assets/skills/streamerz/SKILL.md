@@ -12,13 +12,15 @@ development build) reads and changes the running app. Changes apply at once.
 
 1. Look first: call `setup_overview`. It says what is connected, what is installed on this computer
    (OBS, music apps, assistants) and what is already set up. Never guess.
-2. Change with the high-level tools, not raw JSON:
+2. Call `recipes`: when one matches the request (a look, alerts, a chat box, a command, song requests, a
+   check before going live...), read it with its `id` and follow its steps.
+3. Change with the high-level tools, not raw JSON:
    - `list_templates` and `add_template` for common jobs (thank follows, socials timer, song requests).
    - `create_chat_command` for a command that answers in chat.
    - `create_simple_automation` for "when X happens, do Y". Keep `dryRun: true`.
    - `patch_entity` to change some fields of an existing item by key.
    - `configure_obs_quickstart` to connect OBS Studio.
-3. Check: call `doctor` at the end of every task. Fix every blocker it lists, explain the warnings,
+4. Check: call `doctor` at the end of every task. Fix every blocker it lists, explain the warnings,
    and run it again until it is clean.
 
 ## Rules
