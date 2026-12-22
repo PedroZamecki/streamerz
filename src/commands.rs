@@ -42,27 +42,76 @@ fn n(o: &Obj, k: &str) -> f64 {
 
 /// A command's aliases: its `command` text, one per line.
 pub fn aliases(c: &Obj) -> Vec<&str> {
-    s(c, "command")
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect()
+    alias_iter(c).collect()
+}
+
+fn alias_iter(c: &Obj) -> impl Iterator<Item = &str> {
+    s(c, "command").lines().map(str::trim).filter(|l| !l.is_empty())
+}
+
+const REGEX_CACHE_MAX: usize = 64;
+
+/// Bounded per-thread cache of compiled command regexes so busy chats do not recompile every pattern per line.
+fn cached_regex(pattern: &str, cs: bool) -> Option<regex_lite::Regex> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(String, bool, Option<regex_lite::Regex>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(found) = CACHE.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|(p, c, _)| *c == cs && p == pattern)
+            .map(|(_, _, r)| r.clone())
+    }) {
+        return found;
+    }
+    let compiled = if cs {
+        crate::engine::regex(pattern)
+    } else {
+        crate::engine::regex(&format!("(?i){pattern}"))
+    };
+    CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= REGEX_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((pattern.to_string(), cs, compiled.clone()));
+    });
+    compiled
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    let n = nb.len();
+    if n == 0 {
+        return true;
+    }
+    if n > hb.len() {
+        return false;
+    }
+    let first = nb[0].to_ascii_lowercase();
+    let rest = &nb[1..];
+    for i in 0..=(hb.len() - n) {
+        if hb[i].to_ascii_lowercase() == first && hb[i + 1..i + n].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `text` runs command `c`: the alias that matched, rawInput, and the regex match
 /// arguments (Regex mode).
 pub fn matches(c: &Obj, text: &str) -> Option<(String, String, Obj)> {
+    let raw_cmd = s(c, "command");
+    if raw_cmd.is_empty() {
+        return None;
+    }
     let text = text.trim();
     let cs = c.get("caseSensitive").and_then(Value::as_bool).unwrap_or(false);
     if n(c, "mode") as i64 == 1 {
         let mut m = Obj::new();
-        for pattern in aliases(c) {
-            let compiled = if cs {
-                crate::engine::regex(pattern)
-            } else {
-                crate::engine::regex(&format!("(?i){pattern}"))
-            };
-            let Some(r) = compiled else {
+        for pattern in raw_cmd.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Some(r) = cached_regex(pattern, cs) else {
                 continue;
             };
             if crate::engine::match_args(&r, text, &mut m) {
@@ -71,33 +120,80 @@ pub fn matches(c: &Obj, text: &str) -> Option<(String, String, Obj)> {
         }
         return None;
     }
-    let fold = |x: &str| if cs { x.to_string() } else { x.to_lowercase() };
-    let t = fold(text);
-    for alias in aliases(c) {
-        let a = fold(alias);
-        let hit = match n(c, "location") as i64 {
+    let location = n(c, "location") as i64;
+    if cs {
+        for alias in raw_cmd.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let hit = match location {
+                0 => text.starts_with(alias) && text[alias.len()..].chars().next().is_none_or(char::is_whitespace),
+                1 => text == alias,
+                _ => text.contains(alias),
+            };
+            if hit {
+                let raw = match location {
+                    0 => text[alias.len()..].trim().to_string(),
+                    1 => String::new(),
+                    _ => text.to_string(),
+                };
+                return Some((alias.to_string(), raw, Obj::new()));
+            }
+        }
+        return None;
+    }
+    let tb0 = text.as_bytes().first().copied();
+    let mut text_ascii: Option<bool> = None;
+    let mut t_lower: Option<String> = None;
+    for alias in raw_cmd.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // Fast reject on the first byte when both sides start with ASCII (no Unicode folding can turn
+        // an ASCII byte into a different ASCII byte).
+        if location == 0 || location == 1 {
+            if let (Some(t0), Some(&a0)) = (tb0, alias.as_bytes().first()) {
+                if t0.is_ascii() && a0.is_ascii() && !t0.eq_ignore_ascii_case(&a0) {
+                    continue;
+                }
+            }
+        }
+        if alias.is_ascii() && *text_ascii.get_or_insert_with(|| text.is_ascii()) {
+            let hit = match location {
+                0 => {
+                    text.len() >= alias.len()
+                        && text.as_bytes()[..alias.len()].eq_ignore_ascii_case(alias.as_bytes())
+                        && text[alias.len()..].chars().next().is_none_or(char::is_whitespace)
+                }
+                1 => text.eq_ignore_ascii_case(alias),
+                _ => contains_ascii_ci(text, alias),
+            };
+            if hit {
+                let raw = match location {
+                    0 => text[alias.len()..].trim().to_string(),
+                    1 => String::new(),
+                    _ => text.to_string(),
+                };
+                return Some((alias.to_string(), raw, Obj::new()));
+            }
+            continue;
+        }
+        let t = t_lower.get_or_insert_with(|| text.to_lowercase());
+        let a = alias.to_lowercase();
+        let hit = match location {
             // Start: the alias, then a space or the end.
             0 => t.starts_with(&a) && t[a.len()..].chars().next().is_none_or(char::is_whitespace),
-            1 => t == a,
+            1 => *t == a,
             _ => t.contains(&a),
         };
         if hit {
-            let raw = match n(c, "location") as i64 {
+            let raw = match location {
                 0 => {
-                    let end = if cs {
-                        a.len()
-                    } else {
-                        let mut folded_len = 0;
-                        text.char_indices()
-                            .find_map(|(i, ch)| {
-                                if folded_len >= a.len() {
-                                    return Some(i);
-                                }
-                                folded_len += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-                                None
-                            })
-                            .unwrap_or(text.len())
-                    };
+                    let mut folded_len = 0;
+                    let end = text
+                        .char_indices()
+                        .find_map(|(i, ch)| {
+                            if folded_len >= a.len() {
+                                return Some(i);
+                            }
+                            folded_len += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                            None
+                        })
+                        .unwrap_or(text.len());
                     text[end..].trim().to_string()
                 }
                 1 => String::new(),
