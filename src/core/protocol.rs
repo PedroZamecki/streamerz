@@ -6,6 +6,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 
 /// Bound a malformed child message before JSON decoding can allocate without a limit.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// What the reader keeps for the next message after a long one.
+const KEPT: usize = 64 * 1024;
 
 /// Keep partial bytes outside the read future so event delivery can safely cancel a pending read.
 pub struct Reader<R> {
@@ -38,6 +40,7 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
         }
         let value: Value = serde_json::from_slice(&self.pending)?;
         self.pending.clear();
+        self.pending.shrink_to(KEPT);
         if !value.is_object() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -165,6 +168,21 @@ mod tests {
     fn an_empty_line_is_not_a_frame() {
         block_on(async {
             assert!(Reader::new(BufReader::new(b"\n".as_slice())).read().await.is_err());
+        });
+    }
+
+    #[test]
+    fn a_long_message_does_not_keep_its_memory() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let long = json!({"text": "x".repeat(1_000_000)});
+            let mut wire = Vec::new();
+            write(&mut wire, &long).await.unwrap();
+            write(&mut wire, &json!({"id": "next"})).await.unwrap();
+            let mut reader = Reader::new(BufReader::new(wire.as_slice()));
+            assert_eq!(reader.read().await.unwrap().unwrap(), long);
+            assert!(reader.pending.capacity() <= KEPT);
+            assert_eq!(reader.read().await.unwrap().unwrap()["id"], "next");
         });
     }
 }
