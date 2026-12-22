@@ -67,11 +67,12 @@ fn set_page(change: impl FnOnce(&mut PageState)) {
 /// anywhere is ever made into code, the test goes in as an argument.
 const TEST_FUNCTION: &str = "function (test) { const handle = window.__streamerzPreviewTest; if (typeof handle !== 'function') return false; handle(test); return true; }";
 
-/// The newest picture: its number, its format (`jpeg` or `png`) and its bytes.
+/// The newest picture: its number, its format (`jpeg` or `png`) and its base64 payload (kept
+/// encoded as Chromium DevTools delivered it, avoiding a decode + re-encode on every frame).
 struct Frame {
     seq: u64,
     format: &'static str,
-    bytes: Vec<u8>,
+    data: String,
     width: u32,
     height: u32,
 }
@@ -79,7 +80,7 @@ struct Frame {
 static FRAME: Mutex<Frame> = Mutex::new(Frame {
     seq: 0,
     format: "jpeg",
-    bytes: Vec::new(),
+    data: String::new(),
     width: 0,
     height: 0,
 });
@@ -120,7 +121,7 @@ pub fn start_with(item: &str, ask: Ask, again: bool) {
         })
     });
     if let Ok(mut frame) = FRAME.lock() {
-        frame.bytes = Vec::new();
+        frame.data = String::new();
     }
     tokio::task::spawn_local(async move {
         if let Err(error) = run(ask, stop_rx, input_rx, None).await {
@@ -136,7 +137,7 @@ pub fn stop() {
     SESSION.with_borrow_mut(|s| s.take());
     PAGE.set(PageState::default());
     if let Ok(mut frame) = FRAME.lock() {
-        frame.bytes = Vec::new();
+        frame.data = String::new();
     }
     forget_scene();
     ERROR.with_borrow_mut(String::clear);
@@ -286,24 +287,23 @@ pub fn frame(have: u64) -> Value {
         return json!({"seq": have});
     };
     let page = PAGE.get();
-    if frame.seq <= have || frame.bytes.is_empty() {
+    if frame.seq <= have || frame.data.is_empty() {
         return json!({"seq": frame.seq, "running": running(), "error": error, "ready": page.ready, "reloading": page.reloading});
     }
-    use base64::Engine as _;
     json!({"seq": frame.seq, "format": frame.format, "width": frame.width, "height": frame.height,
-        "data": base64::engine::general_purpose::STANDARD.encode(&frame.bytes), "running": true, "error": error,
+        "data": frame.data.as_str(), "running": true, "error": error,
         "ready": page.ready, "reloading": page.reloading})
 }
 
 fn keep(format: &'static str, data: &str, width: u32, height: u32) {
-    use base64::Engine as _;
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+    if data.is_empty() {
         return;
-    };
+    }
     if let Ok(mut frame) = FRAME.lock() {
         frame.seq += 1;
         frame.format = format;
-        frame.bytes = bytes;
+        frame.data.clear();
+        frame.data.push_str(data);
         frame.width = width;
         frame.height = height;
     }
