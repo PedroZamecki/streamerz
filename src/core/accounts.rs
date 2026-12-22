@@ -574,7 +574,7 @@ fn save_avatars(all: &Value) {
 /// channels that are not ours).
 async fn channel_profile(engine: &Rc<Engine>, p: P, channel: &str) -> (Option<String>, Option<String>) {
     let clean = channel.trim().trim_start_matches('@');
-    if clean.is_empty() {
+    if clean.is_empty() || !engine.uses(p.slug()) {
         return (None, None);
     }
     let text = |v: &Value, pointer: &str| {
@@ -1015,6 +1015,13 @@ pub fn read_view(engine: &Rc<Engine>, view: &Value, peek: bool) -> Value {
     let config = engine.config();
     let mut tabs = Vec::with_capacity(5);
     let mut sections = Vec::new();
+    if super::modules::platforms(&config).is_empty() {
+        sections.push(
+            json!({"id": "platforms_off", "kind": "empty", "title": tr("accounts.all_off"), "icon": "plug",
+            "about": tr("accounts.all_off_about"),
+            "buttons": [{"id": "go_settings", "label": tr("error.action.open_settings"), "icon": "settings", "go": "Settings"}]}),
+        );
+    }
     for (i, p) in ALL.into_iter().enumerate().filter(|(_, p)| engine.uses(p.slug())) {
         let slug = p.slug();
         let active = on[i] || standby[i];
@@ -1187,7 +1194,8 @@ pub fn read_view(engine: &Rc<Engine>, view: &Value, peek: bool) -> Value {
     let cloud = super::cloud::workspace(engine, peek, selected == "cloud");
     tabs.push(json!({"id":"cloud","label":"Streamerz","icon":"user","state":cloud[0]["state"]}));
     if selected == "cloud" {
-        sections = cloud
+        // After the notice that every platform is off, when they are.
+        sections.extend(cloud);
     }
     let mut model =
         json!({"domain":"accounts","tabs":{"label":"","selected":selected,"options":tabs},"sections":sections});
@@ -2178,9 +2186,7 @@ pub fn save_external(engine: &Rc<Engine>, kind: &str, item: crate::model::Obj) -
 /// Connect a platform using the same checks for Accounts Connect and Connections Retry:
 /// an expired login starts relogin instead, and an unconfigured platform returns an error.
 fn connect_platform(engine: &Rc<Engine>, p: P) -> Result<Value, String> {
-    if !engine.uses(p.slug()) {
-        return Err(trf("modules.is_off", &[("name", p.name())]));
-    }
+    super::modules::require(engine, p.slug())?;
     let config = engine.config();
     if p.expired(&config, false) {
         drop(config);
@@ -2193,6 +2199,23 @@ fn connect_platform(engine: &Rc<Engine>, p: P) -> Result<Value, String> {
     drop(config);
     p.connect(engine, true);
     Ok(json!({"accepted": true}))
+}
+
+/// Disconnects `platform` (its slug), which is being turned off, and gives up on its open sign-ins.
+pub(super) fn leave(engine: &Rc<Engine>, platform: &str) {
+    if let Some(p) = P::from_slug(platform) {
+        ASKS.with_borrow_mut(|asks| {
+            asks.retain(|(q, _, handle)| {
+                if *q == p {
+                    handle.abort();
+                }
+                *q != p
+            });
+        });
+        crate::host::prompts_changed();
+        super::status::clear_failure(platform);
+        disconnect(engine, platform);
+    }
 }
 
 /// Disconnects `platform` (its slug) until something connects it again.
@@ -2233,6 +2256,9 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
         .split_once('.')
         .ok_or_else(|| format!("accounts has no action {action}"))?;
     let p = P::from_slug(slug).ok_or_else(|| format!("accounts has no platform {slug}"))?;
+    if !matches!(what, "disconnect" | "logout" | "bot_logout" | "follows_sign_out") {
+        super::modules::require(engine, slug)?;
+    }
     match what {
         "connect" => return connect_platform(engine, p),
         "disconnect" => {
@@ -2245,7 +2271,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
             engine.change(|c| c.twitch.more_permissions = true);
             login(engine, p, false);
         }
-        "logout" | "bot_logout" if p.expired(&engine.config(), what == "bot_logout") => {
+        "logout" | "bot_logout" if engine.uses(slug) && p.expired(&engine.config(), what == "bot_logout") => {
             login(engine, p, what == "bot_logout")
         }
         "logout" | "bot_logout" => logout(engine, p, what == "bot_logout"),
@@ -2434,6 +2460,9 @@ pub fn ask_relogin(engine: &Rc<Engine>, platform: &'static str, bot: bool) {
     let Some(p) = ALL.into_iter().find(|p| p.name() == platform) else {
         return;
     };
+    if !engine.uses(p.slug()) {
+        return;
+    }
     // A login that works but lacks what Streamerz now asks for says so, not that it ran out.
     let permissions = p.account_note(&engine.config(), bot) == Some(tr("accounts.note.new_permissions"));
     let text = trf(

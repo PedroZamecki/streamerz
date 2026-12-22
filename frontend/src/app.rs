@@ -967,6 +967,9 @@ impl Frontend {
             self.request_read();
             return;
         }
+        if let Some(kind) = answered_tab(&self.view["tab"], &value["tabs"]) {
+            self.view["tab"] = kind.into();
+        }
         // The same answer again (a change somewhere the page doesn't show): nothing to draw.
         if !self.leaving && value == self.data {
             if std::mem::take(&mut self.read_again) {
@@ -2473,8 +2476,28 @@ mod tests {
     }
 }
 
+/// The tab the core picked when the one asked for isn't there (its platform is turned off).
+fn answered_tab(asked: &Value, tabs: &Value) -> Option<String> {
+    let asked = asked.as_str()?;
+    let (kinds, selected) = super::controls::tabs::kinds(tabs);
+    (!kinds.iter().any(|kind| kind == asked))
+        .then(|| kinds.into_iter().nth(selected))
+        .flatten()
+}
+
 #[cfg(test)]
 mod workspace_tests {
+    use serde_json::{json, Value};
+
+    #[test]
+    fn a_page_moves_to_the_tab_the_core_answers_with() {
+        let tabs = json!({"selected": "kick", "options": [{"id": "kick"}, {"id": "cloud"}]});
+        assert_eq!(super::answered_tab(&json!("twitch"), &tabs).as_deref(), Some("kick"));
+        assert_eq!(super::answered_tab(&json!("cloud"), &tabs), None);
+        assert_eq!(super::answered_tab(&Value::Null, &tabs), None);
+        assert_eq!(super::answered_tab(&json!("twitch"), &Value::Null), None);
+    }
+
     #[test]
     fn old_donations_page_selects_the_catalog_tab() {
         let (page, view) = super::workspace("Donations");

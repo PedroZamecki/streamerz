@@ -926,6 +926,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             accepted
         }
         ("spotify", "connect") => {
+            super::modules::require(engine, "spotify")?;
             let id = engine.config().spotify.client_id.trim().to_owned();
             if id.is_empty() {
                 return Err(tr("accounts.spotify.need_client_id").into());
@@ -957,6 +958,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             accepted
         }
         ("spotify", "check_local") => {
+            super::modules::require(engine, "spotify")?;
             tokio::task::spawn_local(async move {
                 let message =
                     match tokio::time::timeout(std::time::Duration::from_secs(2), crate::spotify::local::current())

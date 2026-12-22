@@ -442,28 +442,35 @@ fn check_lines(report: &Value) -> Vec<Value> {
     out
 }
 
+/// Whether something the first step asks about is on.
+fn uses_any(config: &Config) -> bool {
+    super::modules::ASKED
+        .iter()
+        .any(|service| super::modules::on(config, service.id()))
+}
+
 /// What this person uses: the platforms, OBS, and whether they only moderate. The rest is in Settings.
-fn use_rows(engine: &Rc<Engine>, progress: &Progress) -> Vec<Value> {
+fn use_lines(engine: &Rc<Engine>, progress: &Progress) -> Vec<Value> {
     use crate::automation::requirements::Service;
     let config = engine.config();
-    let mut rows: Vec<Value> = [
-        Service::Twitch,
-        Service::YouTube,
-        Service::Kick,
-        Service::TikTok,
-        Service::Obs,
-    ]
-    .iter()
-    .map(|service| {
-        json!({"key": format!("module.{}", service.id()), "label": service.title(),
-            "control": {"type": "switch", "value": super::modules::on(&config, service.id())}})
-    })
-    .collect();
-    rows.push(
-        json!({"key": "moderate", "label": tr("setup.use.moderate"), "about": tr("setup.use.moderate_about"),
-        "control": {"type": "switch", "value": progress.moderate}}),
-    );
-    rows
+    let line = |key: String, name: &str, on: bool| {
+        json!({"id": format!("use:{key}"), "kind": "connection", "indent": true, "title": name,
+            "rows": [{"key": key, "label": name, "control": {"type": "switch", "value": on}}]})
+    };
+    let mut lines: Vec<Value> = super::modules::ASKED
+        .iter()
+        .map(|service| {
+            let id = service.id();
+            let mut line = line(format!("module.{id}"), service.title(), super::modules::on(&config, id));
+            line["brand"] = if *service == Service::Obs { "obsstudio" } else { id }.into();
+            line
+        })
+        .collect();
+    let mut moderate = line("moderate".into(), tr("setup.use.moderate"), progress.moderate);
+    moderate["icon"] = "shield".into();
+    moderate["note"] = tr("setup.use.moderate_about").into();
+    lines.push(moderate);
+    lines
 }
 
 /// The rows of the open step.
@@ -471,9 +478,7 @@ fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progres
     let mut lines = Vec::new();
     let mut report = Value::Null;
     match step {
-        "use" => lines.push(
-            json!({"id": "use.modules", "kind": "connection", "indent": true, "rows": use_rows(engine, progress)}),
-        ),
+        "use" => lines.extend(use_lines(engine, progress)),
         "channels" => {
             for p in &facts.platforms {
                 let mut l = line(
@@ -484,6 +489,10 @@ fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progres
                 );
                 l["brand"] = p["slug"].clone();
                 lines.push(l);
+            }
+            if lines.is_empty() {
+                lines.push(json!({"id": "channels:none", "kind": "connection", "indent": true,
+                    "note": tr("accounts.all_off")}));
             }
         }
         "obs" => lines.extend(obs_lines(&facts.obs)),
@@ -518,6 +527,10 @@ fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progres
         skip["itemId"] = step.into();
         let mut next = primary(button("continue", tr("setup.continue"), "arrow-right"));
         next["itemId"] = step.into();
+        if step == "use" && !uses_any(&engine.config()) {
+            next["disabled"] = true.into();
+            next["tip"] = tr("setup.use_none").into();
+        }
         vec![skip, next]
     };
     lines.push(
@@ -817,6 +830,9 @@ pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str, _value: &Value) -> 
             if !STEPS.contains(&item_id) {
                 return Err(format!("step: one of {}", STEPS.join(", ")));
             }
+            if (action, item_id) == ("continue", "use") && !uses_any(&engine.config()) {
+                return Err(tr("setup.use_none").into());
+            }
             // Nothing is disconnected: the step is only left for now.
             let next = next_after(engine, item_id);
             change(|p| {
@@ -1023,9 +1039,12 @@ mod tests {
             assert_eq!(model["completed"], false);
             assert_eq!(model["tab"], "guided");
             assert_eq!(model["step"], "use", "nothing set up: the first step");
-            let rows = section(&model, "use.modules")["rows"].as_array().unwrap();
-            assert_eq!(rows[0]["key"], "module.twitch");
-            assert_eq!(rows.last().unwrap()["key"], "moderate");
+            // One line each: the window draws one switch per line (only Twitch's showed once).
+            for key in ["module.twitch", "module.kick", "module.obs", "moderate"] {
+                let line = section(&model, &format!("use:{key}"));
+                assert_eq!(line["rows"].as_array().unwrap().len(), 1, "{key}");
+                assert_eq!(line["rows"][0]["key"], key);
+            }
             act(&engine, "continue", "use", &Value::Null).unwrap();
             let model = read(&engine, &json!({"tab": "guided"}));
             assert_eq!(model["step"], "channels");
@@ -1097,6 +1116,36 @@ mod tests {
             );
             act(&engine, "finish", "", &Value::Null).unwrap();
             assert!(!engine.config().workspace.is_automation());
+            reset();
+        });
+    }
+
+    #[test]
+    fn a_new_profile_turns_on_only_what_it_picks() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            reset();
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|c| {
+                c.modules_off = super::super::modules::ASKED.map(|s| s.id().to_owned()).to_vec();
+            });
+            let footer = |model: &Value| {
+                let sections = model["sections"].as_array().unwrap();
+                sections.iter().find(|s| s["end"] == true).unwrap()["buttons"][1].clone()
+            };
+            assert_eq!(footer(&read(&engine, &json!({"tab": "guided"})))["disabled"], true);
+            let accounts = super::super::accounts::read_view(&engine, &json!({}), true);
+            assert_eq!(accounts["sections"][0]["id"], "platforms_off");
+            let refused = act(&engine, "continue", "use", &Value::Null);
+            assert_eq!(refused, Err(tr("setup.use_none").to_owned()));
+            set(&engine, "module.kick", &json!(true)).unwrap();
+            act(&engine, "continue", "use", &Value::Null).unwrap();
+            let model = read(&engine, &json!({"tab": "guided"}));
+            assert_eq!(model["step"], "channels");
+            assert!(
+                has(&model, "channels:kick") && !has(&model, "channels:twitch"),
+                "{model}"
+            );
             reset();
         });
     }

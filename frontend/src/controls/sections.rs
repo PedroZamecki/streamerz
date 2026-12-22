@@ -700,7 +700,10 @@ impl Sections {
                         .flex()
                         .items_center()
                         .gap(px(SPACE_XS))
-                        .child(switch["label"].as_str().unwrap_or_default().to_owned())
+                        // Its line's own title already names it.
+                        .when(switch["label"] != section["title"], |line| {
+                            line.child(switch["label"].as_str().unwrap_or_default().to_owned())
+                        })
                         .child(self.control(switch, key, cx))
                         .tooltip(super::tip::tip(
                             switch["tip"].as_str().unwrap_or_default().to_owned(),
@@ -716,9 +719,11 @@ impl Sections {
         // Only a block with a heading line can take its buttons onto it: one without (a step's footer)
         // keeps them below. Icon-only actions (such as a platform's Settings gear) stay inline when narrow.
         let headed = section["title"].is_string() || state.is_object();
-        let only_icons = switch["control"]["type"] != "switch"
-            && !buttons.is_empty()
-            && buttons.iter().all(|b| b["icon_only"] == true);
+        let only_icons = if switch["control"]["type"] == "switch" {
+            buttons.is_empty() && switch["label"] == section["title"]
+        } else {
+            !buttons.is_empty() && buttons.iter().all(|b| b["icon_only"] == true)
+        };
         let inline = connection && headed && (self.fit >= 752. || only_icons);
         let mut footer = Some(actions);
         if inline && has_actions {

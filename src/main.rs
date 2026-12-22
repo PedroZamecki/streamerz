@@ -1313,7 +1313,11 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     };
     let mut c = match read(path) {
         Ok(c) => c,
-        Err(ReadConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        // A new profile says what it uses in the first step of Quick Configure.
+        Err(ReadConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Config {
+            modules_off: core::modules::ASKED.map(|service| service.id().to_owned()).to_vec(),
+            ..Config::default()
+        },
         Err(ReadConfigError::Io(e)) => return recover(e.to_string()),
         Err(ReadConfigError::Parse(e)) => return recover(e.to_string()),
     };
@@ -2098,7 +2102,9 @@ mod tests {
         crate::error::clear_all_active_for_test();
         let (dir, path) = damaged_dir("setup-completed");
         // No file: a new profile, saved with the setup still to do.
-        assert!(!load_from(&path).setup_completed);
+        let new = load_from(&path);
+        assert!(!new.setup_completed);
+        assert_eq!(new.modules_off, ["twitch", "youtube", "kick", "tiktok", "obs"]);
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["setup_completed"], false);
         assert!(
@@ -2107,7 +2113,9 @@ mod tests {
         );
         // A profile from before Quick Configure: done, and saved so.
         std::fs::write(&path, r#"{"dark":false}"#).unwrap();
-        assert!(load_from(&path).setup_completed);
+        let upgraded = load_from(&path);
+        assert!(upgraded.setup_completed);
+        assert!(upgraded.modules_off.is_empty(), "everything stays on");
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("\"setup_completed\": true"));
