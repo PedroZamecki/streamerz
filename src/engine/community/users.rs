@@ -84,17 +84,6 @@ impl Record {
         Self(serde_json::value::to_raw_value(&SavedUser(value)).expect("user JSON"))
     }
 
-    /// Kept as the file has it when it's written the compact way, else read and packed.
-    fn read(raw: Box<RawValue>) -> Result<Self, serde_json::Error> {
-        let text = raw.get();
-        // Spaces between values (an older or a hand edited file), and escapes, which only a full read checks.
-        let compact = !text.contains(['\\', '\n']) && !text.contains("\": ");
-        if compact && serde_json::from_str::<Identity>(text).is_ok() {
-            return Ok(Self(raw));
-        }
-        Ok(Self::new(&serde_json::from_str(text)?))
-    }
-
     fn row(&self) -> UserRow {
         serde_json::from_str(self.0.get()).unwrap_or_else(|_| UserRow::from_obj(&self.get()))
     }
@@ -102,6 +91,12 @@ impl Record {
     fn get(&self) -> Obj {
         serde_json::from_str(self.0.get()).unwrap_or_default()
     }
+}
+
+/// Whether a record in the file is written the compact way: no spaces between values (an older or a hand
+/// edited file), and no escapes, which only a full read checks.
+fn is_compact(text: &str) -> bool {
+    !text.bytes().any(|b| matches!(b, b'\\' | b'\n')) && !text.contains("\": ")
 }
 
 /// The index's keys are hashes already.
@@ -144,6 +139,19 @@ impl Users {
         self.place(self.key(&Identity::of(&value)), self.records.len());
         self.records.push(Record::new(&value));
         self.mark(self.records.len() - 1);
+    }
+
+    /// Adds a record as the file has it, when it can be kept that way.
+    fn read(&mut self, raw: Box<RawValue>) -> Result<(), serde_json::Error> {
+        let text = raw.get();
+        let who = is_compact(text).then(|| serde_json::from_str::<Identity>(text));
+        let Some(Ok(who)) = who else {
+            self.push(serde_json::from_str(text)?);
+            return Ok(());
+        };
+        self.place(self.key(&who), self.records.len());
+        self.records.push(Record(raw));
+        Ok(())
     }
 
     pub fn find(&self, platform: &str, id: &str, channel: &str) -> Option<usize> {
@@ -300,10 +308,10 @@ impl<'de> Deserialize<'de> for Users {
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Users, A::Error> {
                 let mut users = Users::default();
                 while let Some(raw) = seq.next_element::<Box<RawValue>>()? {
-                    users.records.push(Record::read(raw).map_err(serde::de::Error::custom)?);
+                    users.read(raw).map_err(serde::de::Error::custom)?;
                 }
                 users.records.shrink_to_fit();
-                users.reindex();
+                users.saved();
                 Ok(users)
             }
         }

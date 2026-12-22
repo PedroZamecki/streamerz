@@ -354,6 +354,8 @@ impl Engine {
             c.credits.clear();
         }
         self.st.borrow_mut().community = c;
+        // The file's text is gone, but the allocator keeps its room for later: 3.6 MB with 20,000 people.
+        crate::trim_memory();
     }
 
     /// Write community.json now, whole.
