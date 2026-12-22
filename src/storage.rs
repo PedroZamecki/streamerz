@@ -38,7 +38,7 @@ fn check_source(source: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     if let Some(from) = source.parent() {
-        for name in ["community.json", "plugins", "groups", "backups"] {
+        for name in ["community.json", "community.changes", "plugins", "groups", "backups"] {
             let path = from.join(name);
             if path.symlink_metadata().is_ok() {
                 reject_symlinks(&path)?;
@@ -101,6 +101,7 @@ pub fn migrate_selected(source: &Path, target: &Path) -> io::Result<()> {
             "streamerz.json",
             "streamerz.json.bak",
             "community.json",
+            "community.changes",
             "plugins",
             "groups",
             "backups",
@@ -115,7 +116,14 @@ pub fn migrate_selected(source: &Path, target: &Path) -> io::Result<()> {
         // The old global data is safely copied. Only replace related data present at the selected
         // location. Leave the old settings file until last so an interrupted backup changes nothing.
         if from != dir {
-            for name in ["streamerz.json.bak", "community.json", "plugins", "groups", "backups"] {
+            for name in [
+                "streamerz.json.bak",
+                "community.json",
+                "community.changes",
+                "plugins",
+                "groups",
+                "backups",
+            ] {
                 let old = dir.join(name);
                 if from.join(name).exists() && old.exists() {
                     if old.is_dir() {
@@ -143,7 +151,7 @@ pub fn migrate(source: &Path, target: &Path) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("target has no directory"))?;
     std::fs::create_dir_all(to)?;
-    for name in ["community.json", "plugins", "groups", "backups"] {
+    for name in ["community.json", "community.changes", "plugins", "groups", "backups"] {
         let path = from.join(name);
         if path.symlink_metadata().is_ok() {
             copy_tree(&path, &to.join(name))?;

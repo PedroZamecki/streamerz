@@ -2,33 +2,15 @@
 
 use super::{s, SavedUser};
 use crate::model::Obj;
-use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Read;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+use std::io::{self, Write};
 
-#[derive(Clone, Copy, Default)]
-enum Mode {
-    Map,
-    #[default]
-    Json,
-    Deflate,
-}
-
-fn mode() -> Mode {
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        if crate::brand::IS_DEV {
-            match std::env::var("STREAMERZ_MEMORY_RECORDS").as_deref() {
-                Ok("map") => return Mode::Map,
-                Ok("deflate") => return Mode::Deflate,
-                _ => {}
-            }
-        }
-        Mode::Json
-    })
-}
+/// Past this many changes to write, a whole save is as good.
+pub(super) const MANY: usize = 1000;
 
 /// Only the columns needed by the Community list. Full records stay packed in the engine.
 #[derive(Deserialize, Serialize)]
@@ -72,76 +54,85 @@ impl UserRow {
     }
 }
 
-enum Record {
-    Map(Obj),
-    Json(Box<RawValue>),
-    Deflate(Box<[u8]>),
+/// Who a record is of.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Identity<'a> {
+    #[serde(borrow, rename = "type")]
+    platform: Cow<'a, str>,
+    #[serde(borrow)]
+    channel: Cow<'a, str>,
+    #[serde(borrow)]
+    id: Cow<'a, str>,
 }
 
-impl Record {
-    fn new(value: Obj) -> Self {
-        Self::with_mode(value, mode())
-    }
-
-    fn with_mode(value: Obj, mode: Mode) -> Self {
-        match mode {
-            Mode::Map => Self::Map(value),
-            Mode::Json => Self::Json(serde_json::value::to_raw_value(&SavedUser(&value)).expect("user JSON")),
-            Mode::Deflate => {
-                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-                serde_json::to_writer(&mut encoder, &SavedUser(&value)).expect("user compression");
-                Self::Deflate(encoder.finish().expect("compressed user").into_boxed_slice())
-            }
+impl<'a> Identity<'a> {
+    fn of(value: &'a Obj) -> Self {
+        Self {
+            platform: s(value, "type").into(),
+            channel: s(value, "channel").into(),
+            id: s(value, "id").into(),
         }
     }
+}
 
-    fn raw(&self) -> Vec<u8> {
-        let Self::Deflate(bytes) = self else { unreachable!() };
-        let mut data = Vec::new();
-        DeflateDecoder::new(&bytes[..])
-            .read_to_end(&mut data)
-            .expect("resident user compression");
-        data
+/// A person's record as it is written to the file.
+struct Record(Box<RawValue>);
+
+impl Record {
+    fn new(value: &Obj) -> Self {
+        Self(serde_json::value::to_raw_value(&SavedUser(value)).expect("user JSON"))
+    }
+
+    /// Kept as the file has it when it's written the compact way, else read and packed.
+    fn read(raw: Box<RawValue>) -> Result<Self, serde_json::Error> {
+        let text = raw.get();
+        // Spaces between values (an older or a hand edited file), and escapes, which only a full read checks.
+        let compact = !text.contains(['\\', '\n']) && !text.contains("\": ");
+        if compact && serde_json::from_str::<Identity>(text).is_ok() {
+            return Ok(Self(raw));
+        }
+        Ok(Self::new(&serde_json::from_str(text)?))
     }
 
     fn row(&self) -> UserRow {
-        let parsed = match self {
-            Self::Map(value) => return UserRow::from_obj(value),
-            Self::Json(value) => serde_json::from_str(value.get()),
-            Self::Deflate(_) => serde_json::from_slice(&self.raw()),
-        };
-        parsed.unwrap_or_else(|_| UserRow::from_obj(&self.get()))
+        serde_json::from_str(self.0.get()).unwrap_or_else(|_| UserRow::from_obj(&self.get()))
     }
 
     fn get(&self) -> Obj {
-        match self {
-            Self::Map(value) => value.clone(),
-            Self::Json(value) => serde_json::from_str(value.get()).expect("resident user JSON"),
-            Self::Deflate(_) => serde_json::from_slice(&self.raw()).expect("resident user JSON"),
-        }
+        serde_json::from_str(self.0.get()).unwrap_or_default()
     }
 }
 
-impl Serialize for Record {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Map(value) => SavedUser(value).serialize(serializer),
-            Self::Json(value) => value.serialize(serializer),
-            Self::Deflate(_) => {
-                let data = self.raw();
-                let raw = RawValue::from_string(String::from_utf8(data).expect("resident user UTF-8"))
-                    .map_err(serde::ser::Error::custom)?;
-                raw.serialize(serializer)
-            }
-        }
+/// The index's keys are hashes already.
+#[derive(Default)]
+struct AsIs(u64);
+
+impl Hasher for AsIs {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only whole hashes");
+    }
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
     }
 }
 
-/// Identity index plus packed records. This does not discard historical users.
+/// Packed records, and where each person's is: by the hash of who they are, as the names themselves are in
+/// the records (two people out of a million sharing one: a chance in 30 million). This does not discard
+/// historical users.
 #[derive(Default)]
 pub(super) struct Users {
     records: Vec<Record>,
-    index: HashMap<String, HashMap<String, HashMap<String, usize>>>,
+    index: HashMap<u64, u32, BuildHasherDefault<AsIs>>,
+    keys: RandomState,
+    /// Somebody has two records (an old file): the first counts.
+    twins: bool,
+    /// Records changed since the last save, and whether they moved or are too many to tell.
+    changed: Vec<u32>,
+    rebuilt: bool,
 }
 
 impl Users {
@@ -150,25 +141,88 @@ impl Users {
     }
 
     pub fn push(&mut self, value: Obj) {
-        self.index_value(&value, self.records.len());
-        self.records.push(Record::new(value));
+        self.place(self.key(&Identity::of(&value)), self.records.len());
+        self.records.push(Record::new(&value));
+        self.mark(self.records.len() - 1);
     }
 
     pub fn find(&self, platform: &str, id: &str, channel: &str) -> Option<usize> {
-        let channels = self.index.get(platform)?;
-        let exact = channels.get(channel).and_then(|ids| ids.get(id)).copied();
-        let legacy = channels.get("").and_then(|ids| ids.get(id)).copied();
-        exact.into_iter().chain(legacy).min()
+        let at = |channel: &str| {
+            let key = self.key(&Identity {
+                platform: platform.into(),
+                channel: channel.into(),
+                id: id.into(),
+            });
+            self.index.get(&key).map(|&index| index as usize)
+        };
+        let exact = at(channel);
+        if channel.is_empty() {
+            return exact;
+        }
+        exact.into_iter().chain(at("")).min()
     }
 
-    fn index_value(&mut self, value: &Obj, index: usize) {
+    fn key(&self, who: &Identity) -> u64 {
+        self.keys.hash_one((&*who.platform, &*who.channel, &*who.id))
+    }
+
+    fn key_at(&self, index: usize) -> u64 {
+        let record = &self.records[index];
+        match serde_json::from_str::<Identity>(record.0.get()) {
+            Ok(who) => self.key(&who),
+            Err(_) => self.key(&Identity::of(&record.get())),
+        }
+    }
+
+    /// The index's entry for the record at `index`; the first record of somebody with two keeps it.
+    fn place(&mut self, key: u64, index: usize) {
+        let index = index as u32;
         self.index
-            .entry(s(value, "type").into())
-            .or_default()
-            .entry(s(value, "channel").into())
-            .or_default()
-            .entry(s(value, "id").into())
+            .entry(key)
+            .and_modify(|at| {
+                *at = index.min(*at);
+                self.twins = true;
+            })
             .or_insert(index);
+    }
+
+    fn mark(&mut self, index: usize) {
+        if self.rebuilt {
+            return;
+        }
+        self.changed.push(index as u32);
+        if self.changed.len() > MANY {
+            self.moved();
+        }
+    }
+
+    /// The records can no longer be told apart from the file's one by one.
+    fn moved(&mut self) {
+        self.rebuilt = true;
+        self.changed = Vec::new();
+    }
+
+    pub fn rebuilt(&self) -> bool {
+        self.rebuilt
+    }
+
+    pub fn changed(&self) -> bool {
+        self.rebuilt || !self.changed.is_empty()
+    }
+
+    pub fn saved(&mut self) {
+        self.rebuilt = false;
+        self.changed.clear();
+    }
+
+    /// The records changed since the last save, as the journal's lines.
+    pub fn write_changed(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.changed.sort_unstable();
+        self.changed.dedup();
+        for &index in &self.changed {
+            writeln!(out, "{{\"user\":{}}}", self.records[index as usize].0.get())?;
+        }
+        Ok(())
     }
 
     pub fn get(&self, index: usize) -> Obj {
@@ -176,16 +230,19 @@ impl Users {
     }
 
     pub fn put(&mut self, index: usize, value: Obj) {
-        let unchanged = self
-            .index
-            .get(s(&value, "type"))
-            .and_then(|channels| channels.get(s(&value, "channel")))
-            .and_then(|ids| ids.get(s(&value, "id")))
-            == Some(&index);
-        self.records[index] = Record::new(value);
-        if !unchanged {
+        let key = self.key(&Identity::of(&value));
+        if self.index.get(&key) == Some(&(index as u32)) {
+            self.records[index] = Record::new(&value);
+        } else if self.twins {
+            self.records[index] = Record::new(&value);
             self.reindex();
+        } else {
+            let old = self.key_at(index);
+            self.index.remove(&old);
+            self.records[index] = Record::new(&value);
+            self.place(key, index);
         }
+        self.mark(index);
     }
 
     pub fn rows(&self) -> impl Iterator<Item = UserRow> + '_ {
@@ -198,8 +255,10 @@ impl Users {
 
     fn reindex(&mut self) {
         self.index.clear();
-        for i in 0..self.records.len() {
-            self.index_value(&self.records[i].get(), i);
+        self.index.reserve(self.records.len());
+        self.twins = false;
+        for index in 0..self.records.len() {
+            self.place(self.key_at(index), index);
         }
     }
 
@@ -208,6 +267,7 @@ impl Users {
         self.reindex();
         self.records.shrink_to_fit();
         self.index.shrink_to_fit();
+        self.moved();
     }
 
     pub fn edit_matching(&mut self, mut predicate: impl FnMut(&Obj) -> bool, mut edit: impl FnMut(&mut Obj)) {
@@ -215,16 +275,17 @@ impl Users {
             let mut value = record.get();
             if predicate(&value) {
                 edit(&mut value);
-                *record = Record::new(value);
+                *record = Record::new(&value);
             }
         }
         self.reindex();
+        self.moved();
     }
 }
 
 impl Serialize for Users {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.records.serialize(serializer)
+        serializer.collect_seq(self.records.iter().map(|record| &record.0))
     }
 }
 
@@ -238,9 +299,11 @@ impl<'de> Deserialize<'de> for Users {
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Users, A::Error> {
                 let mut users = Users::default();
-                while let Some(value) = seq.next_element::<Obj>()? {
-                    users.push(value);
+                while let Some(raw) = seq.next_element::<Box<RawValue>>()? {
+                    users.records.push(Record::read(raw).map_err(serde::de::Error::custom)?);
                 }
+                users.records.shrink_to_fit();
+                users.reindex();
                 Ok(users)
             }
         }
@@ -248,6 +311,7 @@ impl<'de> Deserialize<'de> for Users {
     }
 }
 
+#[cfg(test)]
 impl From<Vec<Obj>> for Users {
     fn from(values: Vec<Obj>) -> Self {
         let mut users = Self::default();
@@ -263,18 +327,50 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn every_encoding_preserves_compact_records_and_unknown_fields() {
+    fn records_keep_unknown_fields_and_leave_defaults_out() {
         let value = json!({"type":"kick","id":"ü7","channel":"ana","role":1,
             "present":false,"messages":8,"lastActive":"2026-11-01T01:02:03.5-03:00",
             "custom":{"nested":[1,"hello",true]},"display":"Ana"});
         let mut expected = value.as_object().unwrap().clone();
         super::super::shrink(&mut expected);
-        for mode in [Mode::Map, Mode::Json, Mode::Deflate] {
-            let record = Record::with_mode(value.as_object().unwrap().clone(), mode);
-            let output = serde_json::to_value(&record).unwrap();
-            assert_eq!(output, serde_json::Value::Object(expected.clone()));
-            assert_eq!(record.get()["custom"], value["custom"]);
+        let record = Record::new(value.as_object().unwrap());
+        assert_eq!(serde_json::to_value(&record.0).unwrap(), json!(expected));
+        assert_eq!(record.get()["custom"], value["custom"]);
+    }
+
+    #[test]
+    fn a_file_written_any_way_reads_the_same() {
+        let people = json!([
+            {"type":"kick","id":"1","channel":"ana","display":"Ana \"A\" \\","messages":2},
+            {"type":"twitch","id":"2","display":"Bo: \n"},
+            {"type":"twitch","id":"3","display":"Cy","custom":{"a":[1.5,null,true]}},
+        ]);
+        let compact: Users = serde_json::from_slice(&serde_json::to_vec(&people).unwrap()).unwrap();
+        let pretty: Users = serde_json::from_slice(&serde_json::to_vec_pretty(&people).unwrap()).unwrap();
+        for users in [&compact, &pretty] {
+            assert_eq!(serde_json::to_value(users).unwrap(), people);
+            assert_eq!(users.find("kick", "1", "ana"), Some(0));
+            assert!(!users.changed());
         }
+        assert!(!pretty.records[2].0.get().contains('\n'), "packed in memory");
+        for broken in [r#"[5]"#, r#"[{"id":"\ud800"}]"#, r#"[{"id":}]"#] {
+            assert!(serde_json::from_slice::<Users>(broken.as_bytes()).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn a_person_who_gets_a_channel_is_found_there_only() {
+        let people: Vec<_> = (0..50).map(|i| json!({"type":"kick","id":i.to_string()})).collect();
+        let mut users: Users = serde_json::from_value(json!(people)).unwrap();
+        for i in [7, 3] {
+            let mut user = users.get(i);
+            user.insert("channel".into(), json!("ana"));
+            users.put(i, user);
+            assert_eq!(users.find("kick", &i.to_string(), "ana"), Some(i));
+            assert_eq!(users.find("kick", &i.to_string(), "bia"), None);
+        }
+        assert_eq!((users.index.len(), users.twins), (50, false));
+        assert_eq!(users.find("kick", "4", "bia"), Some(4));
     }
 
     #[test]
@@ -283,13 +379,13 @@ mod tests {
             serde_json::json!({"type":"twitch","id":"1","display":"Ana","custom":{"keep":true}}),
             serde_json::json!({"type":"kick","id":"2","display":null,"role":"future"}),
         ] {
-            let record = Record::with_mode(value.as_object().unwrap().clone(), Mode::Json);
-            let before = serde_json::to_value(&record).unwrap();
+            let record = Record::new(value.as_object().unwrap());
+            let before = serde_json::to_value(&record.0).unwrap();
             let row = record.row();
             assert_eq!(row.id, value["id"].as_str().unwrap());
             assert_eq!(row.role, 1);
             assert_eq!(row.display, value["display"].as_str().unwrap_or(""));
-            assert_eq!(serde_json::to_value(&record).unwrap(), before);
+            assert_eq!(serde_json::to_value(&record.0).unwrap(), before);
         }
     }
 
@@ -360,16 +456,18 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub fn add(&mut self, name: &str) {
+    /// Whether it is new.
+    pub fn add(&mut self, name: &str) -> bool {
         if name.is_empty() {
-            return;
+            return false;
         }
         let at = match self.sorted.binary_search_by(|&i| self.values[i].as_str().cmp(name)) {
-            Ok(_) => return,
+            Ok(_) => return false,
             Err(at) => at,
         };
         self.sorted.insert(at, self.values.len());
         self.values.push(name.into());
+        true
     }
 
     pub fn as_slice(&self) -> &[String] {

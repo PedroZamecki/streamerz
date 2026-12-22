@@ -1532,7 +1532,12 @@ fn prepare_dev(source: &Path) -> std::io::Result<PathBuf> {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         match builder.create(&dir) {
             Ok(()) => {
-                for name in ["streamerz.json", "streamerz.json.bak", "community.json"] {
+                for name in [
+                    "streamerz.json",
+                    "streamerz.json.bak",
+                    "community.json",
+                    "community.changes",
+                ] {
                     let from = if name == "streamerz.json" {
                         source.to_path_buf()
                     } else {

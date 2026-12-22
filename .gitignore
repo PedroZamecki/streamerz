@@ -1,6 +1,7 @@
 /target
 streamerz.json*
 community.json*
+community.changes
 *.bak
 *.tmp
 .claude/

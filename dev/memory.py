@@ -278,20 +278,26 @@ def run(args, name):
                     import gzip
                     data = community.read_bytes()
                     shutil.copyfile(community, output / "community.json")
-                    users = json.loads(data).get("users", [])
+                    identity = lambda u: (u.get("type", ""), u.get("id", ""), u.get("channel", ""))
+                    users = {identity(u): u for u in json.loads(data).get("users", [])}
+                    # The latest changes are beside it until it's written whole (src/engine/community/journal.rs).
+                    changes = community.with_suffix(".changes")
+                    lines = [json.loads(x) for x in changes.read_text().splitlines()] if changes.exists() else []
+                    if lines and lines[0]["after"] == json.loads(data)["saved"]:
+                        users.update((identity(x["user"]), x["user"]) for x in lines if "user" in x)
+                    users = list(users.values())
                     old = json.loads(args.seed.read_bytes()).get("users", []) if args.seed else []
                     expected = sum(u.get("messages", 0) for u in old) + args.messages
                     actual = sum(u.get("messages", 0) for u in users)
                     if actual != expected:
                         raise AssertionError(f"Persisted message count: {actual}, expected {expected}")
-                    identity = lambda u: (u.get("type", ""), u.get("id", ""), u.get("channel", ""))
                     expected_counts = Counter({identity(u): u.get("messages", 0) for u in old})
                     for i in range(args.messages):
                         expected_counts[("twitch", str(i % 10 if name == "repeat" else i), "")] += 1
                     actual_counts = Counter({identity(u): u.get("messages", 0) for u in users})
                     if actual_counts != expected_counts or len(users) != len(expected_counts):
                         raise AssertionError("Persisted users or individual message counts differ")
-                    info = dict(users=len(json.loads(data).get("users", [])), bytes=len(data),
+                    info = dict(users=len(users), bytes=len(data),
                                 messages=actual, gzip_bytes=len(gzip.compress(data, mtime=0)))
                     (output / "community-size.json").write_text(json.dumps(info, indent=2))
                 summary.update(peak_rss=max(r["Rss"] for r in rows + timeline), kernel_peak_rss=rows[-1]["VmHWM"],
