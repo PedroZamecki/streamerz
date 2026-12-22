@@ -489,8 +489,10 @@ pub struct Log {
     /// Per platform, each emote's raw token (Twitch "Kappa", YouTube ":yt:", Kick "[emote:1:KEKW]") and
     /// picture URL.
     emotes: [VecDeque<(String, String)>; 4],
-    /// What each chatter's messages said about them, by (platform, user id).
-    users: HashMap<(String, String), Seen>,
+    /// What each chatter's messages said about them, indexed by platform then user id.
+    users: [HashMap<String, Seen>; 4],
+    /// Min-heap of `(last_seen, platform_idx, user_id)` for O(log N) exact LRU eviction of `users`.
+    user_lru: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u8, String)>>,
     /// What the platforms said about chatters (user cards), and when: reopened at once for a while.
     cards: HashMap<(String, String), (std::time::Instant, Facts)>,
     /// The message pinned in each platform's chat, if any (one each).
@@ -706,29 +708,128 @@ impl Log {
         self.trim();
     }
 
+    fn note_trimmed(&mut self, seq: u64, platform: Option<usize>) {
+        let noted = (seq, platform.map(|p| p as u8));
+        if self.trimmed.len() >= TRIMMED {
+            self.trimmed.pop_front();
+        }
+        self.trimmed.push_back(noted);
+        self.trimmed_total += 1;
+    }
+
+    fn record_seen(&mut self, i: usize, user_id: &str, name: &str, args: &Obj, time_fn: impl FnOnce() -> String) {
+        self.seen_seq += 1;
+        let last_seen = self.seen_seq;
+        if let Some(seen) = self.users[i].get_mut(user_id) {
+            seen.messages += 1;
+            seen.last = last_seen;
+            seen.name.clear();
+            seen.name.push_str(name);
+            seen.args.clear();
+            for (k, v) in args {
+                if about_user(k) && !v.is_array() && !v.is_object() {
+                    seen.args.insert(k.clone(), v.clone());
+                }
+            }
+            return;
+        }
+        let user_cap = self.limits.total.max(256);
+        let total_users: usize = self.users.iter().map(HashMap::len).sum();
+        if total_users >= user_cap {
+            while let Some(std::cmp::Reverse((seq, pi, uid))) = self.user_lru.pop() {
+                match self.users[usize::from(pi)].get(&uid) {
+                    Some(entry) if entry.last == seq => {
+                        self.users[usize::from(pi)].remove(&uid);
+                        break;
+                    }
+                    Some(entry) => {
+                        let actual = entry.last;
+                        self.user_lru.push(std::cmp::Reverse((actual, pi, uid)));
+                    }
+                    None => {}
+                }
+            }
+        }
+        let mut kept_args = Obj::new();
+        for (k, v) in args {
+            if about_user(k) && !v.is_array() && !v.is_object() {
+                kept_args.insert(k.clone(), v.clone());
+            }
+        }
+        self.users[i].insert(
+            user_id.to_owned(),
+            Seen {
+                args: kept_args,
+                name: name.to_owned(),
+                messages: 1,
+                first: time_fn(),
+                last: last_seen,
+            },
+        );
+        self.user_lru
+            .push(std::cmp::Reverse((last_seen, i as u8, user_id.to_owned())));
+    }
+
     /// Lines over the limits go, the oldest first.
     fn trim(&mut self) -> usize {
         if !self.limits.save_history {
             let n = self.lines.len();
-            self.lines.clear();
-            self.lines.shrink_to_fit();
-            crate::trim_memory();
+            if n > 0 || self.lines.capacity() > 0 {
+                self.lines.clear();
+                self.lines.shrink_to_fit();
+                crate::trim_memory();
+            }
             return n;
         }
         let limits = self.limits.clamped();
         if self.lines.len() <= limits.total.min(limits.per_platform) {
             return 0;
         }
+        let mut each = [0usize; 4];
+        for line in &self.lines {
+            if let Some(p) = index(&line.platform) {
+                each[p] += 1;
+            }
+        }
+        let mut plat_excess = 0usize;
+        let mut excess_plat = None;
+        for (p, &count) in each.iter().enumerate() {
+            if count > limits.per_platform {
+                plat_excess += count - limits.per_platform;
+                excess_plat = Some(p);
+            }
+        }
+        let after_plat = self.lines.len().saturating_sub(plat_excess);
+        let total_excess = plat_excess + after_plat.saturating_sub(limits.total);
+        if total_excess == 0 {
+            return 0;
+        }
+        if total_excess == 1 {
+            let at = match excess_plat {
+                Some(p) => self
+                    .lines
+                    .iter()
+                    .position(|l| index(&l.platform) == Some(p))
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let line = if at == 0 {
+                self.lines.pop_front().unwrap()
+            } else {
+                self.lines.remove(at).unwrap()
+            };
+            self.note_trimmed(line.seq, index(&line.platform));
+            if self.lines.capacity() > 2 * self.lines.len().max(16) {
+                self.lines.shrink_to_fit();
+                crate::trim_memory();
+            }
+            return 1;
+        }
         let gone = limits.excess(self.lines.iter().map(|l| index(&l.platform)));
         let n = gone.len();
         for &at in &gone {
             let line = &self.lines[at];
-            let noted = (line.seq, index(&line.platform).map(|p| p as u8));
-            if self.trimmed.len() >= TRIMMED {
-                self.trimmed.pop_front();
-            }
-            self.trimmed.push_back(noted);
-            self.trimmed_total += 1;
+            self.note_trimmed(line.seq, index(&line.platform));
         }
         if n == 1 && gone[0] == 0 {
             self.lines.pop_front();
@@ -902,8 +1003,9 @@ impl Engine {
             if let Some(i) = index(platform) {
                 log.viewers[i] = None;
                 log.emotes[i].clear();
+                log.users[i].clear();
+                log.user_lru.retain(|e| usize::from(e.0 .1) != i);
             }
-            log.users.retain(|k, _| k.0 != platform);
             log.cards.retain(|k, _| k.0 != platform);
             log.reset_gen += 1;
         }
@@ -1059,32 +1161,18 @@ impl Engine {
                 };
                 log.remember_emote(i, tok, e.1.clone());
             }
+            let listening = self.listening("Chat", "Line");
             let mut line = live_line(c);
             if c.platform == "twitch" {
                 line.raid_source = self.moderator_bridge.take_raider(&c.msg_id).map(String::into_boxed_str);
             }
-            let key = (c.platform.clone(), c.user_id.clone());
-            let user_cap = log.limits.total.max(256);
-            if !log.users.contains_key(&key) && log.users.len() >= user_cap {
-                if let Some(old) = log.users.iter().min_by_key(|u| u.1.last).map(|u| u.0.clone()) {
-                    log.users.remove(&old);
-                }
-            }
-            log.seen_seq += 1;
-            let last_seen = log.seen_seq;
-            let seen = log.users.entry(key).or_insert_with(|| Seen {
-                first: line.time.clone(),
-                ..Default::default()
-            });
-            seen.messages += 1;
-            seen.last = last_seen;
-            seen.name = line.handle.as_deref().unwrap_or(&c.user).to_string();
-            seen.args = c
-                .args
-                .iter()
-                .filter(|(k, v)| about_user(k) && !v.is_array() && !v.is_object())
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            log.record_seen(
+                i,
+                &c.user_id,
+                line.handle.as_deref().unwrap_or(&c.user),
+                &c.args,
+                || line.time.clone(),
+            );
             // The platform's copy of what we sent from here: it takes the place of the line shown at send.
             let norm_user = |s: &str| -> String {
                 s.chars()
@@ -1138,7 +1226,7 @@ impl Engine {
                 (mine.broadcaster, mine.moderator, mine.vip, mine.subscriber) =
                     (line.broadcaster, line.moderator, line.vip, line.subscriber);
                 // Ours, now as the platform has it: this is when the overlays get it.
-                let told = self.listening("Chat", "Line").then(|| mine.clone());
+                let told = listening.then(|| mine.clone());
                 if log.echoed.len() >= ECHOED {
                     log.echoed.pop_front();
                 }
@@ -1162,7 +1250,7 @@ impl Engine {
                 return;
             }
             line.historical = false;
-            if self.listening("Chat", "Line") {
+            if listening {
                 told = Some(line.clone());
             }
             log.push(line);
@@ -1472,11 +1560,9 @@ impl Engine {
     }
 
     pub fn chatter(&self, platform: &str, user_id: &str) -> Option<Seen> {
+        let i = index(platform)?;
         let st = self.st.borrow();
-        st.chat_log
-            .users
-            .get(&(platform.to_string(), user_id.to_string()))
-            .cloned()
+        st.chat_log.users[i].get(user_id).cloned()
     }
 
     /// What the platform says about a chatter (for the chat's user card): label and value. Twitch,
@@ -1618,9 +1704,8 @@ impl Engine {
                         .find(|l| l.platform == "kick" && l.user_id == user_id)
                         .map(|l| kick_slug(&l.user))
                         .or_else(|| {
-                            st.chat_log
-                                .users
-                                .get(&("kick".to_string(), user_id.to_string()))
+                            st.chat_log.users[index("kick")?]
+                                .get(user_id)
                                 .filter(|u| !u.name.is_empty())
                                 .map(|u| kick_slug(&u.name))
                         })
@@ -1733,9 +1818,8 @@ impl Engine {
                 if needs_refresh {
                     let handle = {
                         let st = self.st.borrow();
-                        st.chat_log
-                            .users
-                            .get(&("tiktok".to_string(), user_id.to_string()))
+                        st.chat_log.users[index("tiktok").unwrap()]
+                            .get(user_id)
                             .and_then(|u| u.args.get("uniqueId").and_then(Value::as_str))
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
@@ -1788,12 +1872,11 @@ impl Engine {
             }
         }
         // When chat history is off (the default), lines are not retained, so read from session chatters.
-        let mut recent: Vec<(u64, &str, &str)> = st
-            .chat_log
-            .users
-            .iter()
-            .filter(|((p, _), u)| p == platform && !u.name.is_empty())
-            .map(|((_, id), u)| (u.last, u.name.as_str(), id.as_str()))
+        let mut recent: Vec<(u64, &str, &str)> = index(platform)
+            .into_iter()
+            .flat_map(|i| st.chat_log.users[i].iter())
+            .filter(|(_, u)| !u.name.is_empty())
+            .map(|(id, u)| (u.last, u.name.as_str(), id.as_str()))
             .collect();
         recent.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, name, id) in recent {
@@ -4332,6 +4415,68 @@ mod tests {
             assert_eq!(texts("kick")[0], "k7");
             assert_eq!(texts("twitch")[0], "t2");
         });
+    }
+
+    /// Taking one line out without looking at the whole log twice keeps the same lines as the rule in
+    /// `ChatLimits::excess`.
+    #[test]
+    fn trimming_one_line_keeps_what_the_limits_say() {
+        let names = ["twitch", "kick", "youtube", "tiktok"];
+        for (per_platform, total) in [(7, 20), (20, 9), (5, 5), (0, 3), (3, 0)] {
+            let mut log = Log {
+                limits: crate::ChatLimits {
+                    save_history: true,
+                    per_platform,
+                    total,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut kept: Vec<(usize, usize)> = Vec::new();
+            let mut roll = 7u32;
+            for n in 0..400 {
+                roll = roll.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let platform = ((roll >> 16) % 7).min(3) as usize;
+                log.push(Line {
+                    platform: names[platform].into(),
+                    text: n.to_string(),
+                    ..Default::default()
+                });
+                kept.push((platform, n));
+                let gone = log.limits.excess(kept.iter().map(|k| Some(k.0)));
+                let mut at = 0;
+                kept.retain(|_| {
+                    at += 1;
+                    !gone.contains(&(at - 1))
+                });
+                let texts: Vec<_> = log.lines.iter().map(|l| l.text.clone()).collect();
+                let want: Vec<_> = kept.iter().map(|k| k.1.to_string()).collect();
+                assert_eq!(texts, want, "limits {per_platform}/{total}, line {n}");
+            }
+            assert_eq!(log.trimmed_total as usize, 400 - kept.len());
+        }
+    }
+
+    #[test]
+    fn the_chatter_silent_the_longest_is_forgotten_first() {
+        let mut log = Log::default();
+        log.limits.total = 256;
+        let args = Obj::new();
+        let mut order: Vec<(usize, String)> = Vec::new();
+        let mut roll = 3u32;
+        for _ in 0..5000 {
+            roll = roll.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let who = ((roll >> 16) as usize % 4, format!("u{}", (roll >> 18) % 150));
+            log.record_seen(who.0, &who.1, "n", &args, String::new);
+            order.retain(|o| *o != who);
+            order.push(who);
+            if order.len() > 256 {
+                order.remove(0);
+            }
+        }
+        assert_eq!(log.users.iter().map(HashMap::len).sum::<usize>(), 256);
+        assert!(order.iter().all(|(p, id)| log.users[*p].contains_key(id)));
+        assert_eq!(log.user_lru.len(), 256, "one entry for each chatter kept");
     }
 
     #[test]
