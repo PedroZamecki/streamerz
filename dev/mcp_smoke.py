@@ -129,8 +129,10 @@ def check_core(call, active_config):
 
     setup = call('core_view', domain='quick_configure', view={'tab': 'guided', 'step': 'check'})
     assert setup['domain'] == 'quick_configure' and setup['step'] == 'check', setup
-    assert [step['id'] for step in setup['steps']] == ['channels', 'obs', 'extras', 'check'], setup
+    assert [step['id'] for step in setup['steps']] == ['use', 'channels', 'obs', 'extras', 'check'], setup
     assert call('core_view', domain='quick_configure', view={'tab': 'ai'})['tab'] == 'ai'
+
+    check_modules(call)
 
     layout = call('table_action', tableId='commands.command', op='layout', mode='flat')
     assert layout['layout']['mode'] == 'flat', layout
@@ -173,6 +175,31 @@ def check_core(call, active_config):
     assert ran['executionStatus'] == 'completed' and ran['outcome']['errors'] == 0, ran
     globals_ = call('core_read', domain='globals')['data']
     assert globals_['temporary']['mcpSmokeAnswer']['value'] == 42, globals_
+
+
+def check_modules(call):
+    def is_on(module):
+        return next(m for m in call('modules')['modules'] if m['id'] == module)['on']
+
+    def tabs():
+        view = call('core_view', domain='accounts', view={'tab': 'twitch'})
+        return [tab['id'] for tab in view['tabs']['options']], view['tabs']['selected']
+
+    # A Kick-only moderator: Accounts opens on Kick, with nothing of Twitch.
+    others = ['twitch', 'youtube', 'tiktok']
+    for module in others:
+        call('modules', module=module, on=False)
+        assert is_on(module) is False, module
+    assert tabs() == (['kick', 'cloud'], 'kick'), tabs()
+    call('modules', module='nothing', on=False, expected_error=True)
+    for module in others:
+        call('modules', module=module, on=True)
+        assert is_on(module) is True, module
+    assert tabs()[1] == 'twitch', tabs()
+
+    # Neither OBS nor TikTok sending is set up here, so there is nothing to put in place.
+    assert call('addons')['addons'] == []
+    call('addons', op='install', addon='nothing', expected_error=True)
 
 
 def check_overlays(call, scratch, http_port):
