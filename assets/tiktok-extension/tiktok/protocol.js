@@ -1,7 +1,7 @@
 // The desktop bridge contract, described in protocol/v2.schema.json.
 
 export const PROTOCOL = 2;
-export const FEATURES = ["relay", "moderation_handoff", "telemetry"];
+export const FEATURES = ["relay", "moderation_handoff", "telemetry", "once", "resume"];
 export const DEFAULT_PORT = 8080;
 export const BRIDGE_PATH = "/streamerz/tiktok";
 export const ENDPOINT_RE = /^ws:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})\/streamerz\/tiktok$/;

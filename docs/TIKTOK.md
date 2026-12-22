@@ -123,6 +123,23 @@ The hidden Chromium ends with Streamerz, also when Streamerz is killed (a parent
 `flatpak-spawn --watch-bus` in Flatpak, a job object on Windows). On Linux the profile folders a
 killed Streamerz left are removed the next time one starts.
 
+## When the browser's connection drops
+
+Sending goes through the browser extension, so a dropped connection used to lose the message. Now:
+
+- **The page stays.** The extension keeps its hidden TikTok page for 60 seconds after it loses Streamerz, and
+  throws it away only when the page itself broke or the login really changed (TikTok renews the same login
+  cookie about once an hour, which changes nothing). Coming back with the same page (`resume` in its hello) the
+  account and page details are used again, with no new lookup.
+- **Messages wait.** A message that surely never left waits in `engine/outbox.rs`, at most ten and for up to
+  90 seconds, and goes out in order when the connection is back. It is sent only to the live and from the
+  account it was written for.
+- **Never twice.** Every change carries a `key`, and the extension (1.7.0, feature `once`) runs each key once and
+  repeats its answer. A message whose answer was lost is asked about by key and looked for in the chat before
+  it is tried again. When neither can tell, the line says so instead of posting again.
+- **It always ends.** Each message is sent, refused by TikTok with its reason, or says it wasn't sent. Refusals
+  aren't tried again, and moderation is never repeated by itself.
+
 ## Extension installation and connection
 
 Accounts distinguishes an installed extension from one connected to this Streamerz. Set up lists the

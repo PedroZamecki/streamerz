@@ -1,6 +1,8 @@
 const frame = document.createElement("iframe");
 const origin = "https://www.tiktok.com";
 const pending = new Map();
+// A request that failed before it reached the page: asking again is safe.
+const unsent = (message, code = "not_sent") => Object.assign(new Error(message), { code });
 let next = 0;
 let readyResolve;
 const ready = new Promise(resolve => { readyResolve = resolve; });
@@ -18,14 +20,14 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (sender.id !== chrome.runtime.id || m?.target !== "offscreen") return;
   (async () => {
     const state = await Promise.race([ready, new Promise((_, reject) => {
-      const timer = setTimeout(() => reject(new Error("TikTok didn't load. Try again, or log in from Accounts.")), 30000);
+      const timer = setTimeout(() => reject(unsent("TikTok didn't load. Try again, or log in from Accounts.")), 30000);
       ready.then(() => clearTimeout(timer));
     })]);
-    if (state.error) throw Object.assign(new Error(state.error), { code: state.code });
-    if (!frame.contentWindow) throw new Error("TikTok frame closed");
+    if (state.error) throw unsent(state.error, state.code);
+    if (!frame.contentWindow) throw unsent("TikTok frame closed");
     return new Promise(resolve => {
       const id = ++next;
-      const timer = setTimeout(() => { pending.delete(id); resolve({ error: "TikTok didn't answer. Try again." }); }, 30000);
+      const timer = setTimeout(() => { pending.delete(id); resolve({ error: "TikTok didn't answer. Try again.", code: "unknown" }); }, 30000);
       pending.set(id, { resolve, timer });
       frame.contentWindow.postMessage({ streamerz: true, id, request: m.request }, origin);
     });

@@ -25,6 +25,7 @@ pub mod events;
 pub mod globals;
 mod midi_in;
 mod obs_tools;
+pub(crate) mod outbox;
 pub mod overlays;
 mod pear_songs;
 pub mod plugins;
@@ -241,7 +242,7 @@ struct State {
     kick_chatters: Option<chatters::Chatters>,
     kick_chatters_failed: bool,
     /// TikTok messages waiting their turn (text, the line shown for it), sent one at a time.
-    tiktok_out: std::collections::VecDeque<(String, Option<u64>)>,
+    tiktok_out: std::collections::VecDeque<outbox::Waiting>,
     /// A task is sending the TikTok messages that wait, and when the last one went.
     tiktok_sending: bool,
     tiktok_sent_at: Option<std::time::Instant>,
@@ -941,6 +942,11 @@ impl Engine {
 
     pub fn tiktok_connected(&self) -> bool {
         self.tiktok().is_some_and(|t| t.is_connected())
+    }
+
+    /// Whether the TikTok live being read was lost a moment ago and is being connected to again.
+    pub fn tiktok_recovering(&self) -> bool {
+        !self.tiktok_connected() && self.tiktok().is_some_and(|t| t.is_recovering())
     }
 
     pub fn tiktok_standby(&self) -> bool {

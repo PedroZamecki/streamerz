@@ -250,6 +250,8 @@ pub struct Shared {
     room_id: Arc<Mutex<Option<String>>>,
     /// Each way of reading the live (`feeds::ALL` order).
     feeds: Arc<Mutex<[FeedState; 3]>>,
+    /// When a live being read was lost, until it is read again or known to be over.
+    lost: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl AsRef<AtomicBool> for Shared {
@@ -260,12 +262,31 @@ impl AsRef<AtomicBool> for Shared {
 
 impl Shared {
     fn set(&self, s: TikTokStatus) {
-        self.connected
-            .store(matches!(s, TikTokStatus::Connected(_)), Ordering::Relaxed);
+        let was = self
+            .connected
+            .swap(matches!(s, TikTokStatus::Connected(_)), Ordering::Relaxed);
+        match s {
+            TikTokStatus::Error(_) | TikTokStatus::Connecting(_) => self.note_lost(was),
+            _ => self.over(),
+        }
         if let Ok(mut m) = self.status.lock() {
             *m = s;
         }
         crate::host::changed();
+    }
+
+    fn note_lost(&self, was_connected: bool) {
+        if let Ok(mut lost) = self.lost.lock() {
+            if was_connected && lost.is_none() {
+                *lost = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    fn over(&self) {
+        if let Ok(mut lost) = self.lost.lock() {
+            *lost = None;
+        }
     }
 }
 
@@ -282,6 +303,12 @@ impl TikTokHandle {
         feeds::ALL.map(|feed| (feed, states[feed as usize]))
     }
 
+    /// Whether a live that was being read is being connected to again.
+    pub fn is_recovering(&self) -> bool {
+        let lost = self.state.lost.lock().ok().and_then(|lost| *lost);
+        lost.is_some_and(|at| at.elapsed() < crate::engine::outbox::KEEP)
+    }
+
     pub fn is_standby(&self) -> bool {
         matches!(self.current_status(), TikTokStatus::Standby(_))
     }
@@ -290,9 +317,23 @@ impl TikTokHandle {
         self.state.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    /// A live being read, with nothing behind it.
+    #[cfg(test)]
+    pub(crate) fn test_live(room: &str) -> Self {
+        let handle = Self::new(mpsc::unbounded_channel().0, Shared::default());
+        handle.set_status(TikTokStatus::Connected("live".into()));
+        handle.set_room(Some(room));
+        handle
+    }
+
     #[cfg(test)]
     pub(crate) fn set_status(&self, s: TikTokStatus) {
         self.state.set(s);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_room(&self, room: Option<&str>) {
+        *self.state.room_id.lock().unwrap() = room.map(str::to_owned);
     }
 }
 
@@ -364,7 +405,8 @@ impl Runner {
 
     fn connect(&mut self) {
         gifts::invalidate();
-        self.shared.connected.store(false, Ordering::Relaxed);
+        let was = self.shared.connected.swap(false, Ordering::Relaxed);
+        self.shared.note_lost(was);
         self.engine.set_chat_viewers("tiktok", None);
         if let Ok(mut room) = self.shared.room_id.lock() {
             *room = None;

@@ -1845,7 +1845,9 @@ impl Engine {
             .into_iter()
             .filter(|p| {
                 if platform == "all" {
-                    self.chat_connected(p) && can_send(&self.cfg.borrow(), p)
+                    // TikTok back in a moment: its messages wait in the outbox.
+                    let there = self.chat_connected(p) || (*p == "tiktok" && self.tiktok_recovering());
+                    there && can_send(&self.cfg.borrow(), p)
                 } else {
                     *p == platform
                 }
@@ -2404,7 +2406,7 @@ impl Engine {
     }
 
     /// Takes away the line `chat_local` showed, if it is still waiting for the platform's copy.
-    fn chat_unlocal(&self, seq: u64) {
+    pub(super) fn chat_unlocal(&self, seq: u64) {
         let mut st = self.st.borrow_mut();
         let log = &mut st.chat_log;
         let before = log.lines.len();
@@ -2431,7 +2433,7 @@ impl Engine {
     }
 
     /// Whether a local line is still unconfirmed by the platform's incoming message stream.
-    fn is_chat_local(&self, seq: u64) -> bool {
+    pub(super) fn is_chat_local(&self, seq: u64) -> bool {
         self.st.borrow().chat_log.lines.iter().any(|l| l.seq == seq && l.local)
     }
 
@@ -2715,7 +2717,7 @@ impl Engine {
 
     /// What became of a message sent from here: the line shown for it waits for the platform's copy
     /// (gone after 8 s: the platform dropped it), or goes with a note saying why it wasn't sent.
-    fn chat_sent(
+    pub(super) fn chat_sent(
         self: &Rc<Self>,
         p: &'static str,
         local: Option<u64>,
@@ -2729,6 +2731,10 @@ impl Engine {
                     let e = self.clone();
                     tokio::task::spawn_local(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                        // The chat went away meanwhile: its copy may just not have been seen.
+                        if p == "tiktok" && !e.tiktok_connected() {
+                            return;
+                        }
                         if e.is_chat_local(seq) {
                             e.chat_unlocal(seq);
                             e.chat_note(
@@ -2743,93 +2749,12 @@ impl Engine {
                 if let Some(seq) = local {
                     self.chat_unlocal(seq);
                 }
+                crate::warn(format!("{p}: a message was not sent: {err}"));
                 self.chat_note(p, format!("not sent: {err}"));
             }
         }
     }
-
-    /// Puts a TikTok message in line. One task sends them in order, waiting the time set in Accounts
-    /// between two (TikTok hides or refuses comments that come too fast), and ends when none waits.
-    fn tiktok_queue(self: &Rc<Self>, text: String, local: Option<u64>) {
-        let start = {
-            let mut st = self.st.borrow_mut();
-            if st.tiktok_out.len() >= TIKTOK_WAITING {
-                drop(st);
-                if let Some(seq) = local {
-                    self.chat_unlocal(seq);
-                }
-                let n = TIKTOK_WAITING.to_string();
-                self.chat_note("tiktok", crate::i18n::trf("chat.tiktok_queue_full", &[("count", &n)]));
-                crate::tiktok_bridge::push_desktop_state(self);
-                return;
-            }
-            st.tiktok_out.push_back((text, local));
-            !std::mem::replace(&mut st.tiktok_sending, true)
-        };
-        crate::tiktok_bridge::push_desktop_state(self);
-        if !start {
-            return;
-        }
-        let e = self.clone();
-        tokio::task::spawn_local(async move {
-            loop {
-                let next = {
-                    let mut st = e.st.borrow_mut();
-                    let next = st.tiktok_out.pop_front();
-                    if next.is_none() {
-                        st.tiktok_sending = false;
-                    }
-                    next.map(|item| (item, st.tiktok_sent_at))
-                };
-                crate::tiktok_bridge::push_desktop_state(&e);
-                let Some(((text, local), last)) = next else { return };
-                let gap = e.cfg.borrow().tiktok.send_gap();
-                if let Some(wait) = last.and_then(|at| (at + gap).checked_duration_since(std::time::Instant::now())) {
-                    tokio::time::sleep(wait).await;
-                }
-                let started = std::time::Instant::now();
-                let r = crate::tiktok_bridge::send_message(&e, &text).await;
-                e.st.borrow_mut().tiktok_sent_at = Some(std::time::Instant::now());
-                crate::tiktok_bridge::push_desktop_state(&e);
-                e.chat_sent("tiktok", local, started, r);
-            }
-        });
-    }
-
-    /// How many TikTok messages wait to be sent.
-    pub fn tiktok_waiting(&self) -> usize {
-        self.st.borrow().tiktok_out.len()
-    }
-
-    /// Snapshot of the TikTok send queue for bridge `desktop_state` telemetry:
-    /// `(depth, limit, state, next_send_at_unix_ms)`.
-    pub fn tiktok_queue_telemetry(&self) -> (usize, usize, &'static str, Option<u64>) {
-        let (depth, last_sent) = {
-            let st = self.st.borrow();
-            (st.tiktok_out.len(), st.tiktok_sent_at)
-        };
-        let gap = self.cfg.borrow().tiktok.send_gap();
-        let next_send_at = last_sent
-            .and_then(|at| (at + gap).checked_duration_since(std::time::Instant::now()))
-            .filter(|rem| !rem.is_zero())
-            .map(|rem| crate::templates::clock::now_ms().saturating_add(rem.as_millis() as u64));
-        let state =
-            if !self.tiktok_bridge.is_connected() || self.tiktok_bridge.login_required() || !self.tiktok_bridge.ready()
-            {
-                "unavailable"
-            } else if depth >= TIKTOK_WAITING {
-                "full"
-            } else if depth > 0 || next_send_at.is_some() {
-                "paced"
-            } else {
-                "ready"
-            };
-        (depth, TIKTOK_WAITING, state, next_send_at)
-    }
 }
-
-/// The most TikTok messages that wait their turn: past that, a reply would come long after its question.
-const TIKTOK_WAITING: usize = 10;
 
 /// Whether `platform` has an account logged in to send with (a chat read without one is read only).
 pub fn can_send(c: &crate::Config, platform: &str) -> bool {

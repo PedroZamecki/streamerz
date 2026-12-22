@@ -105,15 +105,20 @@
     }
     const u = new URL(url);
     if (u.protocol !== "https:" || !["www.tiktok.com", "webcast.tiktok.com"].includes(u.hostname)) throw new Error("unsupported TikTok address");
-    const res = await fetch(url, { ...m.init, credentials: "include" });
-    return { status: res.status, body: await res.text() };
+    try {
+      const res = await fetch(url, { ...m.init, credentials: "include" });
+      return { status: res.status, body: await res.text() };
+    } catch (err) {
+      // The page works, this request didn't: it may or may not have reached TikTok.
+      throw Object.assign(err, { code: "request_failed" });
+    }
   }
   window.addEventListener("message", async e => {
     const fromExt = extension(e.origin);
     if (e.source !== parent || (e.origin !== parentOrigin && !fromExt) || e.data?.streamerz !== true) return;
     if (fromExt) parentOrigin = fromExt;
     let result;
-    try { result = await request(e.data.request); } catch (err) { result = { error: String(err.message || err) }; }
+    try { result = await request(e.data.request); } catch (err) { result = { error: String(err.message || err), code: err.code || undefined }; }
     send({ id: e.data.id, result });
   });
   // Only while loading, never an idle poll.
