@@ -50,11 +50,27 @@ were later dropped.
 - CPU for a busy chat fell by about 24 to 33%. Memory did not change by more than the runs differ.
 - Start to a listening server: about 22 ms before and after. Idle CPU over 2 seconds: 0 before and after.
 
+## Hidden, release builds
+
+`dev/hidden.py` with `STREAMERZ_VERSION` set. Three runs each:
+
+| Version | With | Hidden RSS | Of it its own | Idle CPU |
+|---|---|---:|---:|---:|
+| 1.15.0 | alone | 16.5 to 16.9 MB | 0.7 MB | 0.00% |
+| 1.16.0 | alone | 17.0 to 18.9 MB | 0.7 to 0.8 MB | 0.00% |
+| 1.15.0 | OBS | 22.1 to 22.4 MB | 2.6 MB | 0.00% |
+| 1.16.0 | OBS | 23.8 to 25.4 MB | 2.7 MB | 0.00% |
+| 1.15.0 | only Kick on | 16.0 to 16.9 MB | 0.7 MB | 0.00% |
+| 1.16.0 | only Kick on | 18.0 to 19.7 MB | 0.7 MB | 0.00% |
+
+The memory Streamerz holds itself did not grow. The rest is pages of the program file, which is 3 MB bigger
+(38.2 to 41.2 MB) and which the system drops when it needs the room. With OBS the highest run is 0.4 MB over
+the 25 MB budget. The own part was read in two of the three runs.
+
 ## Not measured
 
-- The release build, and the 25 MB budget with Twitch and OBS connected. This is still to do for the pull request.
+- The budget with a real Twitch login and a real OBS (the table above uses `dev/fake_obs.py`).
 - Memory of the open window, Windows, and real chats.
-- Binary size: no release build was made.
 
 ## Tried and dropped
 

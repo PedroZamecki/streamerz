@@ -50,9 +50,11 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def rss(pid):
-    line = next(line for line in open(f"/proc/{pid}/status") if line.startswith("VmRSS"))
-    return int(line.split()[1]) / 1024
+def memory(pid):
+    """The resident memory in MB: all of it, and the part that is its own (not pages of files, which the
+    kernel can drop)."""
+    values = dict(line.split(":", 1) for line in open(f"/proc/{pid}/status") if line.startswith(("VmRSS", "RssAnon")))
+    return [int(values[key].split()[0]) / 1024 for key in ("VmRSS", "RssAnon")]
 
 
 def ticks(pid):
@@ -101,7 +103,8 @@ def measure(job):
             before = ticks(app.pid)
             time.sleep(seconds)
             cpu = (ticks(app.pid) - before) / os.sysconf("SC_CLK_TCK") / seconds * 100
-            return f"| {label} | {case} | {rss(app.pid):.1f} MB | {cpu:.2f}% |"
+            total, own = memory(app.pid)
+            return f"| {label} | {case} | {total:.1f} MB | {own:.1f} MB | {cpu:.2f}% |"
         finally:
             for process in (app, fake):
                 if process and process.poll() is None:
@@ -159,7 +162,7 @@ def main():
         jobs += [(label, str(Path(binary).resolve()), case, args.display, args.seconds) for case in CASES]
 
     def work():
-        print("| Build | With | Hidden RSS | Idle CPU |\n|---|---|---|---|", flush=True)
+        print("| Build | With | Hidden RSS | Of it its own | Idle CPU |\n|---|---|---|---|---|", flush=True)
         with ThreadPoolExecutor(6) as pool:
             for line in pool.map(measure, jobs):
                 print(line, flush=True)
