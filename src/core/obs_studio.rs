@@ -4242,24 +4242,35 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     if size.0 == 0 || size.1 == 0 {
         return skipped();
     }
-    let view = engine.config().window.studio_view.clone();
-    let quality = usize::from(view.quality.min(2));
-    let rate = source.as_ref().and_then(|n| view.layers.get(n)).copied();
-    let fallback = rate.unwrap_or(if matches!(category.as_str(), "game" | "window" | "screen") {
-        LayerRate::Fps(0)
-    } else {
-        view.layer_fps
-    });
-    if source.as_ref().is_some_and(|name| view.placeholders.contains_key(name)) {
+    let (raw, view_fps, quality, rate, fallback, local_media, has_placeholder) = {
+        let cfg = engine.config();
+        let view = &cfg.window.studio_view;
+        let quality = usize::from(view.quality.min(2));
+        let rate = source.as_deref().and_then(|n| view.layers.get(n)).copied();
+        let fallback = rate.unwrap_or(if matches!(category.as_str(), "game" | "window" | "screen") {
+            LayerRate::Fps(0)
+        } else {
+            view.layer_fps
+        });
+        let has_placeholder = source
+            .as_deref()
+            .is_some_and(|name| view.placeholders.contains_key(name));
+        (
+            view.raw,
+            view.fps,
+            quality,
+            rate,
+            fallback,
+            view.local_media,
+            has_placeholder,
+        )
+    };
+    if has_placeholder {
         return Ok(json!({"off":true}));
     }
     let still = source.is_some() && fallback == LayerRate::Still;
     if let Some(name) = &source {
-        if !view.raw
-            && view.local_media
-            && rate.is_none()
-            && matches!(category.as_str(), "browser" | "overlay" | "media")
-        {
+        if !raw && local_media && rate.is_none() && matches!(category.as_str(), "browser" | "overlay" | "media") {
             let edge = req["maxEdge"].as_u64().unwrap_or(LAYER_EDGE).clamp(64, 1920) as u32;
             if let Some(frame) = render::picture(engine, &conn, name, size, edge, req["have"] == true).await {
                 return Ok(frame);
@@ -4278,7 +4289,7 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             LAYER_EDGE,
             70,
         ),
-        None => (view.fps, FEED_EDGE[quality], FEED_JPEG[quality]),
+        None => (view_fps, FEED_EDGE[quality], FEED_JPEG[quality]),
     };
     if fps == 0 {
         return Ok(json!({"off": true, "source": source}));
