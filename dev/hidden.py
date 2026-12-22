@@ -14,6 +14,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -65,7 +66,10 @@ def ticks(pid):
 def measure(job):
     label, binary, case, display, seconds = job
     options = dict(CASES[case])
-    with tempfile.TemporaryDirectory(prefix="streamerz-hidden-") as folder:
+    # On this disk, not in /tmp (which is memory, where a program's pages count differently), with a copy of
+    # the program for each run: pages that two running copies share are never given back.
+    with tempfile.TemporaryDirectory(prefix="hidden-", dir=ROOT / "target") as folder:
+        binary = shutil.copy2(binary, Path(folder) / "Streamerz")
         (Path(folder) / "streamerz").mkdir()
         obs_port = free_port()
         fake = None
@@ -141,6 +145,17 @@ def with_tray(work):
         raise SystemExit(str(failed[0]))
 
 
+def private_bus(script):
+    """Runs `script` again, with the same arguments, on a D-Bus of its own."""
+    with tempfile.TemporaryDirectory(prefix="streamerz-bus-") as folder:
+        config = Path(folder) / "bus.conf"
+        config.write_text(BUS)
+        env = dict(os.environ, STREAMERZ_PRIVATE_BUS="1", XDG_RUNTIME_DIR=folder)
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        return subprocess.call(["dbus-run-session", f"--config-file={config}", "--",
+                                sys.executable, "-P", script, *sys.argv[1:]], env=env)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("builds", nargs="+", metavar="LABEL=BINARY")
@@ -148,14 +163,7 @@ def main():
     parser.add_argument("--seconds", type=int, default=30, help="How long the CPU is watched")
     args = parser.parse_args()
     if os.environ.get("STREAMERZ_PRIVATE_BUS") != "1":
-        with tempfile.TemporaryDirectory(prefix="streamerz-bus-") as folder:
-            config = Path(folder) / "bus.conf"
-            config.write_text(BUS)
-            env = dict(os.environ, STREAMERZ_PRIVATE_BUS="1", XDG_RUNTIME_DIR=folder)
-            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
-            raise SystemExit(subprocess.call(
-                ["dbus-run-session", f"--config-file={config}", "--",
-                 sys.executable, "-P", __file__, *sys.argv[1:]], env=env))
+        raise SystemExit(private_bus(__file__))
     jobs = []
     for build in args.builds:
         label, binary = build.split("=", 1)
