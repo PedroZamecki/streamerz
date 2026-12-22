@@ -54,17 +54,16 @@ incremental = true
 [profile.dev.package."*"]
 opt-level = 2
 
-# Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized deps.
+# Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized dependencies.
+# Our own code isn't optimized: at opt-level 1 the main crate alone took 1700 s of processor time.
+# Without it all of our crates build in under 2 minutes, and what is heavy at work is a dependency.
 [profile.fast]
 inherits = "dev"
-opt-level = 1
 
-# CI test profile: fast compilation, opt-level 1 for speedy scenario execution, no LTO. Incremental
-# here: a test build after an edit takes 30 s instead of 6 minutes. CI turns it off (CARGO_INCREMENTAL=0
-# in the workflows), as nothing is left to reuse there.
+# Tests: like `fast`, without debug info. Incremental here: a test build after an edit takes under a
+# minute. CI turns it off (CARGO_INCREMENTAL=0 in the workflows), as nothing is left to reuse there.
 [profile.ci-test]
 inherits = "dev"
-opt-level = 1
 debug = false
 incremental = true
 
