@@ -131,6 +131,16 @@ pub struct ActiveError {
 
 static ACTIVE_ERRORS: Mutex<Vec<ActiveError>> = Mutex::new(Vec::new());
 
+/// Why an OBS setup backup or restore didn't go on: each says what to do.
+const OBS_BACKUP: &[&str] = &[
+    "obs_setup.close_obs_first",
+    "obs_setup.no_obs",
+    "obs_setup.choose_categories",
+    "obs_setup.media_not_in_plan",
+    "obs_setup.passphrase_mismatch",
+    "obs_setup.invalid_passphrase",
+];
+
 impl StreamerzError {
     pub fn new(
         code: impl Into<String>,
@@ -392,6 +402,43 @@ impl StreamerzError {
                 tr("error.obs_setup.title"),
                 clean,
                 tr("error.obs_setup.recommendation"),
+            ));
+        }
+        // "{name} is off. Turn it on in Settings.", whatever the service.
+        let off = ["modules.is_off", "modules.step_off", "modules.trigger_off"];
+        if off.iter().any(|key| {
+            let said = tr(key);
+            clean.ends_with(said.split("{name}").last().unwrap_or(said))
+        }) {
+            return Some(
+                Self::new(
+                    "module.off",
+                    tr("error.module_off.title"),
+                    clean,
+                    tr("error.module_off.recommendation"),
+                )
+                .with_action(ErrorAction {
+                    id: "open-settings".into(),
+                    kind: "navigate".into(),
+                    target: "Settings".into(),
+                    label: tr("error.action.open_settings").into(),
+                }),
+            );
+        }
+        if crate::core::addons::REASONS.iter().any(|key| clean == tr(key)) {
+            return Some(Self::new(
+                "addon",
+                tr("error.addon.title"),
+                clean,
+                tr("error.addon.recommendation"),
+            ));
+        }
+        if OBS_BACKUP.iter().any(|key| clean == tr(key)) {
+            return Some(Self::new(
+                "obs.backup",
+                tr("error.obs_backup.title"),
+                clean,
+                tr("error.obs_backup.recommendation"),
             ));
         }
         if clean == tr("overlays.test.closed") {
@@ -882,6 +929,23 @@ mod tests {
             StreamerzError::not_found("action not found").recommendation,
             tr("error.not_found.action_recommendation")
         );
+    }
+
+    #[test]
+    fn a_service_that_is_off_and_an_add_on_left_as_it_was_say_what_to_do() {
+        for key in ["modules.is_off", "modules.step_off", "modules.trigger_off"] {
+            let error = StreamerzError::from_message(&trf(key, &[("name", "Kick")]));
+            assert_eq!(error.code, "module.off", "{key}");
+            assert_eq!(error.recommendation, tr("error.module_off.recommendation"));
+        }
+        for key in crate::core::addons::REASONS {
+            let error = StreamerzError::from_message(tr(key));
+            assert_eq!(error.code, "addon", "{key}");
+        }
+        for key in super::OBS_BACKUP {
+            let error = StreamerzError::from_message(tr(key));
+            assert_eq!(error.code, "obs.backup", "{key}");
+        }
     }
 
     #[test]

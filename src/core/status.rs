@@ -62,6 +62,13 @@ fn outlook(config: &crate::Config, connection: &Connection) -> Option<Outlook> {
     Some(super::recover::outlook(config, &connection.key, reason))
 }
 
+/// Whether the connection `key`, which isn't up, is being tried again and needs nobody.
+pub(super) fn passing(config: &crate::Config, key: &str) -> bool {
+    FAILURES
+        .with_borrow(|items| items.iter().find(|(id, _, _)| id == key).map(|(_, reason, _)| *reason))
+        .is_some_and(|reason| super::recover::outlook(config, key, reason) == Outlook::Passing)
+}
+
 pub fn failure(key: &str) -> Option<Value> {
     FAILURES.with_borrow(|items| {
         items.iter().find(|(id, _, _)| id == key).map(|(_, reason, when)| {
