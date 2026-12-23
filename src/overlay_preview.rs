@@ -13,8 +13,15 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-/// The fastest the pictures come: one each 33 ms (30 a second).
-const FRAME_GAP: Duration = Duration::from_millis(33);
+/// The fastest the pictures come: one each 50 ms (20 a second), smooth enough to judge a motion.
+const FRAME_GAP: Duration = Duration::from_millis(50);
+
+/// The gap with another program in front: the page may be edited there, so it still follows.
+const AWAY_GAP: Duration = Duration::from_millis(200);
+/// How long a picture waits to be taken by the window before the next one is made all the same.
+const TAKEN: Duration = Duration::from_millis(250);
+/// The longest side of the pictures until the window says how large it draws them.
+const FIRST_EDGE: u32 = 1280;
 
 /// How long the browser has to answer a request while the preview starts.
 const ANSWER: Duration = Duration::from_secs(15);
@@ -40,6 +47,36 @@ pub(crate) enum Command {
     /// A test (`{events, topics}`) for this preview page alone.
     Test(Value),
     Media(&'static str),
+    /// The window draws the pictures at another size.
+    Fit,
+}
+
+/// What the window said when it took the last picture.
+#[derive(Clone, Copy, Default)]
+struct Want {
+    /// The longest side of the page as it is drawn, in pixels. 0: not said yet.
+    edge: u32,
+    away: bool,
+    /// How far OBS is behind (`strain`): the pictures wait for it.
+    strain: u8,
+}
+
+impl Want {
+    /// The longest side asked of the browser for a page this large: in steps, so a window being resized
+    /// doesn't start over at every pixel.
+    fn edge(self, page: u32) -> u32 {
+        if self.edge == 0 {
+            FIRST_EDGE
+        } else {
+            self.edge.div_ceil(64) * 64
+        }
+        .min(page)
+        .max(64)
+    }
+    fn gap(self) -> Duration {
+        let gap = if self.away { AWAY_GAP } else { FRAME_GAP };
+        gap * [1, 3, 10, 30][usize::from(self.strain.min(3))]
+    }
 }
 
 /// The state of the page in the preview browser, for the core's checks and the window's buttons.
@@ -53,6 +90,8 @@ struct PageState {
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static WANT: std::cell::Cell<Want> = const { std::cell::Cell::new(Want { edge: 0, away: false, strain: 0 }) };
+    static TOOK: std::rc::Rc<tokio::sync::Notify> = std::rc::Rc::default();
     static PAGE: std::cell::Cell<PageState> = const { std::cell::Cell::new(PageState { ready: false, reloading: false }) };
 }
 
@@ -280,6 +319,15 @@ pub(crate) fn test_preview(item: &str) -> mpsc::UnboundedReceiver<Command> {
     input_rx
 }
 
+/// How the window draws the pictures now: the longest side in pixels, whether another program is in front,
+/// and how far OBS is behind.
+pub fn fit(edge: u32, away: bool, strain: u8) {
+    let before = WANT.replace(Want { edge, away, strain });
+    if before.edge(u32::MAX) != WANT.get().edge(u32::MAX) {
+        send(Command::Fit);
+    }
+}
+
 /// The newest picture when it is newer than `have`, base64 encoded; else just where it is.
 pub fn frame(have: u64) -> Value {
     let error = ERROR.with_borrow(Clone::clone);
@@ -290,6 +338,8 @@ pub fn frame(have: u64) -> Value {
     if frame.seq <= have || frame.data.is_empty() {
         return json!({"seq": frame.seq, "running": running(), "error": error, "ready": page.ready, "reloading": page.reloading});
     }
+    // The browser makes the next one now, not before: a window that is slow or gone costs nothing.
+    TOOK.with(|took| took.notify_one());
     json!({"seq": frame.seq, "format": frame.format, "width": frame.width, "height": frame.height,
         "data": frame.data.as_str(), "running": true, "error": error,
         "ready": page.ready, "reloading": page.reloading})
@@ -323,6 +373,8 @@ fn command_request(command: &Command, context: Option<u64>) -> Option<(&'static 
             )
         }),
         Command::Input(event) => input_request(event),
+        // Two requests: the loop sends them.
+        Command::Fit => None,
         Command::Media(op) => {
             let expression = match *op {
                 "play" => "document.querySelector('video')?.play()",
@@ -526,15 +578,14 @@ pub(crate) async fn run(
     // A see-through page needs PNG (JPEG has no transparency); else JPEG, much smaller.
     let format = if see_through { "png" } else { "jpeg" };
     // While the page is still being put in place the browser says it has none: asked again a moment later.
-    let edge = stage.as_ref().map_or(ask.width.max(ask.height), |s| s.edge);
-    let gap = stage.as_ref().map_or(FRAME_GAP, |s| s.gap);
+    let page_edge = ask.width.max(ask.height);
+    let mut edge = stage.as_ref().map_or_else(|| WANT.get().edge(page_edge), |s| s.edge);
+    let took = TOOK.with(std::rc::Rc::clone);
+    let cast =
+        |edge: u32| json!({"format": format, "quality": 80, "maxWidth": edge, "maxHeight": edge, "everyNthFrame": 1});
     let mut tries = 0;
     loop {
-        let started = call!(
-            page,
-            "Page.startScreencast",
-            json!({"format": format, "quality": 80, "maxWidth": edge, "maxHeight": edge, "everyNthFrame": 1})
-        );
+        let started = call!(page, "Page.startScreencast", cast(edge));
         match started {
             Ok(_) => break,
             Err(error) if tries < 40 && error.contains("Not attached") => {
@@ -565,6 +616,17 @@ pub(crate) async fn run(
             _ = &mut stop => break,
             command = input.recv() => {
                 let Some(command) = command else { break };
+                if command == Command::Fit {
+                    let now = WANT.get().edge(page_edge);
+                    if stage.is_none() && std::mem::replace(&mut edge, now) != now {
+                        for (method, params) in [("Page.stopScreencast", json!({})), ("Page.startScreencast", cast(edge))] {
+                            next += 1;
+                            let request = json!({"id": next, "method": method, "params": params, "sessionId": session});
+                            ws.send(Message::text(request.to_string())).await.map_err(|e| format!("the browser went away: {e}"))?;
+                        }
+                    }
+                    continue;
+                }
                 let Some((method, params)) = command_request(&command, context) else {
                     if matches!(command, Command::Test(_)) {
                         set_error(crate::i18n::tr("overlays.preview.unavailable").into());
@@ -578,7 +640,7 @@ pub(crate) async fn run(
                         loaded = false;
                     }
                     Command::Test(_) => test_id = next,
-                    Command::Input(_) | Command::Media(_) => {}
+                    Command::Input(_) | Command::Media(_) | Command::Fit => {}
                 }
                 let request = json!({"id": next, "method": method, "params": params, "sessionId": session});
                 ws.send(Message::text(request.to_string())).await.map_err(|e| format!("the browser went away: {e}"))?;
@@ -647,8 +709,10 @@ pub(crate) async fn run(
                     }
                 } else {
                     keep(format, data, width, height);
+                    let _ = tokio::time::timeout(TAKEN, took.notified()).await;
                 }
-                // The next picture only once this one is acknowledged: at most 30 a second.
+                // The next picture only once this one is acknowledged: at most 20 a second.
+                let gap = stage.as_ref().map_or_else(|| WANT.get().gap(), |s| s.gap);
                 tokio::time::sleep_until(last + gap).await;
                 last = tokio::time::Instant::now();
                 next += 1;
@@ -923,6 +987,27 @@ mod tests {
             seq,
             "its number stays, so the window never takes an old one"
         );
+    }
+
+    #[test]
+    fn pictures_are_no_larger_or_faster_than_what_is_shown() {
+        let want = |edge, away, strain| Want { edge, away, strain };
+        assert_eq!(want(0, false, 0).edge(1920), FIRST_EDGE);
+        assert_eq!(want(1000, false, 0).edge(1920), 1024);
+        assert_eq!(want(4000, false, 0).edge(1920), 1920);
+        assert_eq!(want(0, false, 0).edge(420), 420);
+        assert!(want(0, true, 0).gap() > want(0, false, 0).gap());
+        assert!(want(0, false, 3).gap() > want(0, true, 0).gap());
+        // The browser hears of a size only when it is another one.
+        let mut input = test_preview("group:sized.html");
+        fit(900, false, 0);
+        while input.try_recv().is_ok() {}
+        fit(910, true, 0);
+        assert!(input.try_recv().is_err());
+        fit(300, false, 0);
+        assert_eq!(input.try_recv(), Ok(Command::Fit));
+        WANT.set(Want::default());
+        SESSION.with_borrow_mut(|s| *s = None);
     }
 
     #[test]

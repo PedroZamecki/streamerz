@@ -59,6 +59,11 @@ pub struct OverlayPage {
     frame_seq: u64,
     frame_pending: bool,
     frame_again: bool,
+    /// Pixels to a point, and whether another program is in front, as of the last picture.
+    density: f32,
+    away: bool,
+    /// OBS is falling behind, so the pictures come slower.
+    strained: bool,
     preview_note: String,
     /// Where the picture is drawn, for turning a click into the page's own coordinates.
     preview_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -235,6 +240,9 @@ impl OverlayPage {
             frame_seq: 0,
             frame_pending: false,
             frame_again: false,
+            density: 1.,
+            away: false,
+            strained: false,
             preview_note: tr("overlays.preview.starting").to_owned(),
             preview_bounds: Rc::new(Cell::new(Bounds::default())),
             actual_size: false,
@@ -444,14 +452,26 @@ impl OverlayPage {
             return;
         }
         self.frame_pending = true;
+        // No larger than it is drawn here: every pixel is packed by the browser and unpacked again.
+        let (width, height) = self.frame_size;
+        let room = self.preview_bounds.get().size;
+        let scale = if self.actual_size {
+            1.
+        } else {
+            (f32::from(room.width) / width.max(1.)).min(f32::from(room.height) / height.max(1.)) * self.density
+        };
+        let edge = (width.max(height) * scale).ceil() as u32;
         send(
-            json!({"request": "StreamerzPreview", "op": "frame", "have": self.frame_seq,
+            json!({"request": "StreamerzPreview", "op": "frame", "have": self.frame_seq, "edge": edge, "away": self.away,
             "haveScene": self.scene_seq, "id": format!("{}:frame", self.route)}),
         );
     }
 
     fn take_frame(&mut self, value: &Value, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_pending = false;
+        self.density = window.scale_factor();
+        self.away = !window.is_window_active();
+        self.strained = value["strain"].as_u64().unwrap_or(0) > 0;
         self.ready = value["ready"] == true;
         self.reloading = value["reloading"] == true;
         self.model["snapshot"]["pending"] = value["scenePending"].clone();
@@ -1149,7 +1169,11 @@ impl OverlayPage {
                     .text_size(px(FONT_CAPTION))
                     .text_color(theme::quiet(cx))
                     .when(live, |b| b.child(Icon::empty().path("icons/radio.svg").size_3()))
-                    .child(tr(scope))
+                    .child(tr(if self.strained {
+                        "overlays.preview.strain"
+                    } else {
+                        scope
+                    }))
                     .tooltip(super::tip::tip(tr(tip), super::tip::on_page(window, cx))),
             );
         let owner = cx.entity().downgrade();

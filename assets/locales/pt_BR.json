@@ -2027,6 +2027,7 @@
   "overlays.preview.backdrop": "Fundo da prévia",
   "overlays.preview.presets": "Testes prontos",
   "overlays.preview.only": "Só a prévia",
+  "overlays.preview.strain": "Mais lento até o OBS se recuperar",
   "overlays.preview.only_tip": "Só esta prévia recebe o teste. Você pode ouvir o áudio dela.",
   "overlays.preview.all": "Todas as páginas abertas",
   "overlays.preview.all_tip": "Os testes chegam a todas as páginas abertas deste overlay, inclusive o OBS.",

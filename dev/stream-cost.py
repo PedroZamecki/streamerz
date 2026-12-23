@@ -17,6 +17,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -204,7 +205,7 @@ class App:
         self.log = (folder / "app.log").open("w")
         self.process = subprocess.Popen([program, "--config", str(home / "fixture.json")], env=env,
                                         stdout=self.log, stderr=self.log)
-        self.ws = connect(port)
+        self.ws, self.port = connect(port), port
 
     def ask(self, **request):
         return self.ws.ask({**request, "id": "cost"})
@@ -219,6 +220,28 @@ class App:
             self.ui(f"page {page}")
             time.sleep(0.25)
         raise RuntimeError(f"{page} did not open. Is the binary built with --features dev-ui?")
+
+    def press(self, words):
+        """Clicks where these words are."""
+        for _ in range(40):
+            found = [line for line in str(self.ui(f"find {words.rstrip('!')}")).splitlines() if line.strip()]
+            place = re.search(r" at (-?\d+),(-?\d+)$", found[0]) if found else None
+            if place:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f"{words!r} isn't on the page: {found}")
+        for _ in range(2 if words[-1:] != "!" else 1):
+            for step in ("press", "release"):
+                self.ui(f"{step} {place[1]} {place[2]}")
+
+    def talk(self, rate, stop):
+        """A chat as busy as this many messages a second."""
+        ws, n = connect(self.port), 0
+        while not stop.wait(1 / rate):
+            n += 1
+            ws.ask({"request": "InjectChat", "id": "chat", "platform": ("twitch", "youtube", "kick")[n % 3],
+                    "user": f"viewer{n % 40}", "text": f"message {n} with some words Kappa and a longer end of the line"})
 
     def connect(self, http_port):
         """A development build serves and connects to nothing by itself."""
@@ -347,14 +370,21 @@ def run(label, binary, options):
             if options.hitch:
                 threading.Thread(target=hitch, args=(obs.process,), daemon=True).start()
             for page in options.show.split(","):
+                page, _, words = page.partition(":")
                 app.open(page)
+                for each in filter(None, words.split(">")):
+                    app.press(each)
+                quiet = threading.Event()
+                if options.chat:
+                    threading.Thread(target=app.talk, args=(options.chat, quiet), daemon=True).start()
                 time.sleep(options.settle)
                 row = measure(app, obs, options.seconds)
+                quiet.set()
                 rows.append((label, page, row))
                 if options.pictures:
                     desktop.picture(Path(options.pictures) / f"{label}-{page}.png")
             for line in (folder / "app.log").read_text(errors="replace").splitlines():
-                if "Stream page's picture" in line:
+                if "its picture here" in line:
                     print(line, flush=True)
             obs.ask("StopRecord")
         except BaseException:
@@ -375,7 +405,8 @@ def main():
     parser.add_argument("--module", type=Path, help="the Streamerz module OBS loads")
     parser.add_argument("--group", type=Path, help="a folder with the overlay's files")
     parser.add_argument("--pages", help="its pages to show, separated by commas")
-    parser.add_argument("--show", default="Accounts,Stream", help="the pages of Streamerz measured")
+    parser.add_argument("--show", default="Accounts,Stream", help="the pages of Streamerz measured, each with words to double-click there, or click once with a !: Overlays:sky!>Open!")
+    parser.add_argument("--chat", type=float, help="this many chat messages a second meanwhile")
     parser.add_argument("--view", help='the preview settings, as {"mode": "raw", "fps": 5}')
     parser.add_argument("--hitch", action="store_true", help="hold OBS up again and again, so it is late and the page has to notice")
     parser.add_argument("--seconds", type=float, default=8)

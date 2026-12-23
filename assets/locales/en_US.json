@@ -2027,6 +2027,7 @@
   "overlays.preview.backdrop": "Preview background",
   "overlays.preview.presets": "Test presets",
   "overlays.preview.only": "Preview only",
+  "overlays.preview.strain": "Slower while OBS catches up",
   "overlays.preview.only_tip": "Only this preview receives the test. You may hear its audio.",
   "overlays.preview.all": "All open pages",
   "overlays.preview.all_tip": "Tests reach all open pages of this overlay, including OBS.",

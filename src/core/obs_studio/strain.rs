@@ -1,6 +1,7 @@
-//! Keeps the Stream page from costing the stream anything. While the page shows, OBS is asked now and then
-//! how many frames it was late for. When it falls behind, the page's pictures slow down in steps and in the
-//! end stop, the page says so, and they come back once OBS has kept up for a while.
+//! Keeps the Stream page and the overlay editor's preview from costing the stream anything. While one
+//! shows, OBS is asked now and then how many frames it was late for. When it falls behind, the pictures
+//! slow down in steps and in the end stop, the page says so, and they come back once OBS has kept up for
+//! a while.
 use super::*;
 
 /// How often OBS is asked, only while the page shows pictures.
@@ -162,7 +163,8 @@ pub(super) fn watch(conn: &str, port: Rc<dyn ObsPort>) {
                 () = &mut gone => return,
                 stats = answer => stats.ok().and_then(Result::ok),
             };
-            if !active() || generation(&conn) != made {
+            // The overlay preview is watched for too: nothing else tells when it ends.
+            if !(active() || crate::overlay_preview::running()) || generation(&conn) != made {
                 WATCH.with_borrow_mut(|w| {
                     w.take_if(|w| w.0 == conn && w.1 == made);
                 });
@@ -174,9 +176,9 @@ pub(super) fn watch(conn: &str, port: Rc<dyn ObsPort>) {
             if changed {
                 let step = step(Some(&conn));
                 crate::say(match step {
-                    0 => "OBS keeps up again: the Stream page's picture is back to its speed".to_owned(),
-                    PAUSED => "OBS is falling behind: the Stream page's picture is paused".to_owned(),
-                    _ => "OBS is falling behind: the Stream page's picture is slower".to_owned(),
+                    0 => "OBS keeps up again: its picture here is back to its speed".to_owned(),
+                    PAUSED => "OBS is falling behind: its picture here is paused".to_owned(),
+                    _ => "OBS is falling behind: its picture here is slower".to_owned(),
                 });
                 // The hidden browser is the most expensive way to draw a layer.
                 if step > 0 {

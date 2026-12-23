@@ -1078,6 +1078,17 @@ struct Conn {
     local: bool,
 }
 
+/// How far the OBS in use is behind (0: it keeps up), watched while something here draws beside it.
+pub(super) fn spare(engine: &Engine) -> u8 {
+    let Some(conn) = selected_connection(engine) else {
+        return 0;
+    };
+    if let Ok(port) = connected(engine, &conn) {
+        strain::watch(&conn, port);
+    }
+    strain::step(Some(&conn))
+}
+
 /// Another module may be the one to install now: it is looked at again.
 pub(super) fn module_moved() {
     module::invalidate();

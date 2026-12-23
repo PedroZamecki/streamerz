@@ -1059,6 +1059,10 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "frame" => {
             let mut out = crate::overlay_preview::frame(request["have"].as_u64().unwrap_or(0));
             if let (Some(out), Value::Object(scene)) = (
+            // The preview is a browser's work beside OBS's: it waits when OBS falls behind, as the Stream page.
+            let strain = super::obs_studio::spare(engine);
+            let edge = request["edge"].as_u64().unwrap_or(0).min(8192) as u32;
+            crate::overlay_preview::fit(edge, request["away"] == true, strain);
                 out.as_object_mut(),
                 crate::overlay_preview::scene(request["haveScene"].as_u64().unwrap_or(0)),
             ) {
@@ -1068,6 +1072,7 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 out.insert("scenePending".into(), SCENE_PENDING.get().into());
             }
             Ok(out)
+                out.insert("strain".into(), strain.into());
         }
         // Your scene: one still of what OBS shows now, taken when asked (no timer, one at a time).
         "scene" => {
