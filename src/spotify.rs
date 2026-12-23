@@ -350,7 +350,7 @@ async fn refresh_at(token_url: &str, client_id: &str, previous: &Token) -> Resul
     Ok(token)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub uri: String,
     pub name: String,

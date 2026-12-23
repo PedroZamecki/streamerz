@@ -378,28 +378,18 @@ impl AiDrawer {
         matches!(self.model["state"].as_str(), Some("streaming" | "review" | "stopping"))
     }
 
-    /// The chat's last request again, or a nudge to carry on with it, without retyping anything.
-    fn again(&mut self, carry_on: bool, cx: &mut Context<Self>) {
+    /// Goes on with the chat's last request where it was cut off, without retyping anything.
+    fn again(&mut self, cx: &mut Context<Self>) {
         if self.sending || self.busy() {
             return;
         }
         self.sending = true;
         self.stick = true;
-        let mut chat = json!({"origin": self.origin, "sessionId": self.model["sessionId"],
-            "agentId": self.model["agentId"], "packetId":self.model["context"]["packetId"]});
-        if carry_on {
-            chat["text"] = tr("ai.continue.prompt").into();
-            self.act("send", chat);
-        } else {
-            if let Some(entry) = items(&self.model, "timeline")
-                .iter()
-                .rev()
-                .find(|e| e["kind"] == "user")
-            {
-                chat["recipe"] = entry["recipeId"].clone();
-            }
-            self.act("retry", chat);
-        }
+        self.act(
+            "retry",
+            json!({"origin": self.origin, "sessionId": self.model["sessionId"],
+            "agentId": self.model["agentId"], "packetId":self.model["context"]["packetId"]}),
+        );
         cx.notify();
     }
 

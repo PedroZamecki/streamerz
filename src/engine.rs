@@ -728,7 +728,10 @@ impl Engine {
     ) -> Rc<Self> {
         crate::twitch::use_app(&cfg.borrow());
         if cfg.borrow().rest.contains_key("templateCountdowns") {
-            cfg.send_modify(|c| crate::templates::clock::resume_all(c, crate::templates::clock::now_ms()));
+            let now = crate::templates::clock::now_ms();
+            cfg.send_modify(|c| {
+                crate::templates::clock::resume_all(c, crate::comeback::alive_until().unwrap_or(0), now)
+            });
         }
         let memory_saver = cfg.borrow().memory_saver;
         Rc::new(Engine {
@@ -737,7 +740,7 @@ impl Engine {
             local_spotify: RefCell::new(None),
             music,
             pear: Default::default(),
-            songs: RefCell::default(),
+            songs: RefCell::new(crate::songrequests::Requests::last_run()),
             song_turn: tokio::sync::Mutex::new(()),
             song_watching: std::cell::Cell::new(false),
             song_pace: std::cell::Cell::new(None),
@@ -1495,6 +1498,10 @@ impl Engine {
 
     /// Streamerz started (Streamer.bot's Started trigger).
     pub fn started(self: &Rc<Self>) {
+        // A song taken back before a restart is still skipped.
+        if self.songs.borrow().has_skips() {
+            self.song_watch_start();
+        }
         self.fire(
             T_STARTED,
             "Streamerz Started",

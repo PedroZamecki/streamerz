@@ -270,6 +270,89 @@ impl AiDrawer {
             )
     }
 
+    /// Goes on with the last request where it was cut off.
+    fn go_on(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
+        Button::new("ai-retry")
+            .small()
+            .primary()
+            .icon(Icon::empty().path("icons/rotate-ccw.svg"))
+            .label(label)
+            .disabled(self.sending)
+            .on_click(cx.listener(|drawer, _, _, cx| drawer.again(cx)))
+    }
+
+    /// A chat that was cut off: what happened, when it goes on by itself, and going on or not right now.
+    fn waiting(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let waiting = &self.model["waiting"];
+        if !waiting.is_object() || self.busy() {
+            return None;
+        }
+        let alone = waiting["at"].is_u64();
+        let (icon, color) = health::appearance(if alone { "standby" } else { "attention" }, cx);
+        let quiet = crate::theme::quiet(cx);
+        let detail = field(waiting, "detail").to_owned();
+        let mut when = field(waiting, "when").to_owned();
+        if waiting["why"] == "limit" {
+            when = format!("{when} {}", tr("ai.wait.switch"));
+        }
+        let text = field(waiting, "text").to_owned();
+        Some(
+            div()
+                .id("ai-waiting")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(format!("{text}. {when}"))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_SM))
+                .px(px(SPACE_MD))
+                .py(px(SPACE_SM))
+                .rounded(px(10.))
+                .bg(crate::theme::row_surface(cx))
+                .border_1()
+                .border_color(crate::theme::row_border(cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .child(Icon::empty().path(format!("icons/{icon}.svg")).text_color(color))
+                        .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(text)),
+                )
+                .child(div().child(when))
+                .when(!detail.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_size(px(FONT_CAPTION))
+                            .line_height(px(LINE_CAPTION))
+                            .text_color(quiet)
+                            .line_clamp(3)
+                            .child(detail),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(SPACE_SM))
+                        .child(self.go_on(tr(if alone { "ai.wait.now" } else { "ai.continue" }), cx))
+                        .when(alone, |row| {
+                            row.child(
+                                Button::new("ai-stop-waiting")
+                                    .small()
+                                    .outline()
+                                    .label(tr("ai.wait.stop"))
+                                    .on_click(cx.listener(|drawer, _, _, _| {
+                                        drawer.act("stop", json!({"sessionId": drawer.model["sessionId"]}))
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn timeline(&self, cx: &mut Context<Self>) -> AnyElement {
         let timeline = self.model["timeline"].as_array().map(Vec::as_slice).unwrap_or_default();
         let ready = self.model.is_object();
@@ -337,31 +420,11 @@ impl AiDrawer {
                     .gap(px(SPACE_SM))
                     .child(notice::warn("ai-error", &detail, cx))
                     .when(!self.busy(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .gap(px(SPACE_SM))
-                                .child(
-                                    Button::new("ai-retry")
-                                        .small()
-                                        .primary()
-                                        .icon(Icon::empty().path("icons/rotate-ccw.svg"))
-                                        .label(tr("ai.retry"))
-                                        .disabled(self.sending)
-                                        .on_click(cx.listener(|drawer, _, _, cx| drawer.again(false, cx))),
-                                )
-                                .child(
-                                    Button::new("ai-continue")
-                                        .small()
-                                        .outline()
-                                        .label(tr("ai.continue"))
-                                        .disabled(self.sending)
-                                        .on_click(cx.listener(|drawer, _, _, cx| drawer.again(true, cx))),
-                                ),
-                        )
+                        el.child(div().flex().child(self.go_on(tr("ai.retry"), cx)))
                     }),
             );
         }
+        body = body.children(self.waiting(cx));
         body = body.when_some(self.model["change"].as_object(), |el, change| {
             let target = change
                 .get("target")
@@ -451,6 +514,21 @@ mod tests {
         assert_eq!(super::tool_detail(&entry), "No connection");
         entry["resultSummary"] = r#"{"data":"truncated..."#.into();
         assert_eq!(super::tool_detail(&entry), "");
+    }
+
+    #[test]
+    fn a_turn_that_went_on_says_so_before_its_answer() {
+        let e = |kind: &str, turn: &str| serde_json::json!({"kind": kind, "turnId": turn});
+        let timeline = [
+            e("user", "t1"),
+            e("assistant", "t1"),
+            e("tool", "t1"),
+            e("note", "t2"),
+            e("assistant", "t2"),
+            e("tool", "t2"),
+        ];
+        assert_eq!(super::reading_order(&timeline), [0, 2, 1, 3, 5, 4]);
+        assert!(!super::settled(&timeline, 3), "a note never folds with the calls");
     }
 
     #[test]

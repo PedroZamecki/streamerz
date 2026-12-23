@@ -88,7 +88,8 @@ fn compose(with: &With, text: &str) -> String {
     prompt
 }
 
-/// The chat so far as plain lines, newest kept, for an agent without its own handle.
+/// The chat so far as plain lines, newest kept, for an agent without its own handle: what was said, and
+/// what was done, so nothing is done twice.
 fn history_of(session: &Session) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut size = 0;
@@ -96,6 +97,20 @@ fn history_of(session: &Session) -> String {
         let line = match entry["kind"].as_str() {
             Some("user") => format!("User: {}", entry["text"].as_str().unwrap_or_default()),
             Some("assistant") => format!("Assistant: {}", entry["markdown"].as_str().unwrap_or_default()),
+            Some("tool") => {
+                let result: String = entry["resultSummary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect();
+                format!(
+                    "Tool ({}): {}{}{result}",
+                    entry["state"].as_str().unwrap_or_default(),
+                    entry["title"].as_str().unwrap_or_default(),
+                    if result.is_empty() { "" } else { ": " },
+                )
+            }
             _ => continue,
         };
         size += line.len();
@@ -135,6 +150,23 @@ struct Message {
     effort: String,
 }
 
+/// A turn ready to run.
+struct Ready {
+    turn: String,
+    session: String,
+    token: String,
+    stop: Rc<tokio::sync::Notify>,
+    backend: Rc<dyn Backend>,
+    message: Message,
+}
+
+/// The page `origin` is on, as it is now: None when there is none to send.
+fn page_now(engine: &Rc<Engine>, origin: &Value) -> Option<Result<Packet, String>> {
+    let domain = origin["domain"].as_str().filter(|domain| !domain.is_empty())?;
+    let generation = origin["generation"].as_u64().unwrap_or(0);
+    Some(ai_context::collect(engine, domain, &origin["view"], generation).map_err(|Refused(reason)| reason))
+}
+
 /// Starts a turn: the request (and the page, when included) goes to the chat's agent.
 pub(super) fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
     let recipe = match string(value, "recipe") {
@@ -158,16 +190,8 @@ pub(super) fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> 
     let pin_id = value["packetId"].as_str().filter(|id| !id.is_empty());
     let origin_domain = origin["domain"].as_str().unwrap_or_default();
     // Collect live context outside STATE's borrow so page models (such as mcp/agents) never re-enter STATE.
-    let live_packet = if include && pin_id.is_none() && !origin_domain.is_empty() {
-        Some(
-            ai_context::collect(
-                engine,
-                origin_domain,
-                &origin["view"],
-                origin["generation"].as_u64().unwrap_or(0),
-            )
-            .map_err(|Refused(reason)| reason)?,
-        )
+    let live_packet = if include && pin_id.is_none() {
+        page_now(engine, origin).transpose()?
     } else {
         None
     };
@@ -218,6 +242,15 @@ pub(super) fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> 
             let same_page = resume.is_some() && sent.is_some() && chat.page == sent;
             chat.page = sent.or(chat.page.filter(|_| resume.is_some()));
             let history = if resume.is_some() { String::new() } else { history_of(chat) };
+            // Asking something new ends a wait.
+            chat.parked = None;
+            chat.luck = Default::default();
+            chat.request = Some(Request {
+                text: text.clone(),
+                origin: if include { origin.clone() } else { Value::Null },
+                brief: brief.clone().unwrap_or_default(),
+                recipe: recipe.as_ref().map(|recipe| recipe.id.clone()),
+            });
             (history, resume, same_page, chat.model.clone(), chat.effort.clone())
         };
         let turn_id = assistant.id("turn");
@@ -227,34 +260,7 @@ pub(super) fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> 
         assistant.push(&session, json!({"id": user, "turnId": turn_id, "at": at, "kind": "user", "text": text,
             "agentId": agent, "agentName": name, "contextSummary": summary,
             "recipe": recipe.as_ref().map(|recipe| recipe.label.clone()), "recipeId": recipe.as_ref().map(|recipe| recipe.id.clone())}));
-        let answer = assistant.id("m");
-        assistant.push(&session, json!({"id": answer, "turnId": turn_id, "at": at, "kind": "assistant", "markdown": "", "state": "streaming"}));
-        assistant.pins.clear();
-        assistant.error = None;
-        assistant.outcome = None;
-        let token = format!("{:016x}{:016x}", crate::math::secure_u64(), crate::math::secure_u64());
-        let stop = Rc::new(tokio::sync::Notify::new());
-        let now = crate::fmt::now_ms();
-        assistant.turn = Some(Turn {
-            id: turn_id.clone(),
-            session: session.clone(),
-            token: token.clone(),
-            stop: stop.clone(),
-            task: None,
-            answer,
-            stopping: false,
-            calls: Vec::new(),
-            pending: Vec::new(),
-            edits: Vec::new(),
-            open: Vec::new(),
-            since: now,
-            phase: Phase::Starting,
-            phase_since: now,
-            heard: now,
-            told: now,
-            unchecked: 0,
-        });
-        assistant.changed();
+        let (token, stop) = begin(assistant, &session, &turn_id);
         let with = With {
             history: &history,
             packet: packet.as_ref(),
@@ -263,20 +269,171 @@ pub(super) fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> 
             recipe: recipe.as_ref(),
         };
         let message = Message { prompt: compose(&with, &text), resume, model, effort };
-        Ok((turn_id, session, token, stop, backend, message))
+        Ok(Ready {
+            turn: turn_id,
+            session,
+            token,
+            stop,
+            backend,
+            message,
+        })
     })
     .ok_or(tr("ai.off"))??;
-    let (turn_id, session, token, stop, backend, message) = prepared;
+    Ok(run(engine, prepared))
+}
+
+/// Goes on with a chat's last request where it was cut off: with the agent's own conversation when it
+/// still has it, else with the chat to read. `alone`: nobody pressed anything.
+pub(super) fn go_on(engine: &Rc<Engine>, session: &str, alone: bool) -> Result<Value, String> {
+    let request = with(engine, |assistant| {
+        if assistant.turn.is_some() {
+            return Err(tr("ai.send.busy").to_owned());
+        }
+        let chat = assistant.session(session).ok_or(tr("ai.chat.gone"))?;
+        chat.request.clone().ok_or_else(|| tr("ai.retry.none").to_owned())
+    })
+    .ok_or(tr("ai.off"))??;
+    // The page as it is now. One that can't be read any more is no reason to stop.
+    let packet = page_now(engine, &request.origin).and_then(Result::ok);
+    let recipe = request
+        .recipe
+        .as_ref()
+        .and_then(|id| recipes::find(&engine.config().ai_assistant, id));
+    let ready = with(engine, |assistant| -> Result<_, String> {
+        let chat = assistant.session(session).ok_or(tr("ai.chat.gone"))?;
+        let (_, backend) = backend(engine, &chat.agent).ok_or(tr("ai.agent.unavailable"))?;
+        let parked = chat.parked.take();
+        if alone {
+            chat.luck.went_on += 1;
+        } else {
+            chat.luck = Default::default();
+        }
+        let history = if chat.provider.is_some() {
+            String::new()
+        } else {
+            history_of(chat)
+        };
+        let text = recovery::prompt(chat, &request);
+        let message = Message {
+            prompt: compose(
+                &With {
+                    history: &history,
+                    packet: packet.as_ref(),
+                    same_page: false,
+                    brief: Some(&request.brief).filter(|brief| !brief.is_null()),
+                    recipe: recipe.as_ref(),
+                },
+                &text,
+            ),
+            resume: chat.provider.clone(),
+            model: chat.model.clone(),
+            effort: chat.effort.clone(),
+        };
+        let turn_id = assistant.id("turn");
+        // One quiet line says it went on, however many tries it took.
+        let note = parked.map_or("ai.note.went_on", |parked| match parked.why {
+            recovery::Why::Limit => "ai.note.limit",
+            recovery::Why::Connection => "ai.note.connection",
+            recovery::Why::Stuck => "ai.note.stuck",
+            recovery::Why::Restart => "ai.note.restart",
+            _ => "ai.note.went_on",
+        });
+        let last = assistant.session(session).and_then(|chat| chat.entries.back_mut());
+        let text = crate::i18n::lookup(note).unwrap_or_default();
+        let at = crate::engine::globals::iso_now();
+        match last.filter(|entry| entry["kind"] == "note") {
+            Some(entry) => {
+                entry["text"] = text.into();
+                entry["turnId"] = turn_id.clone().into();
+                entry["at"] = at.into();
+            }
+            None => {
+                let id = assistant.id("m");
+                let entry = json!({"id": id, "turnId": turn_id, "at": at, "kind": "note", "text": text});
+                assistant.push(session, entry);
+            }
+        }
+        let (token, stop) = begin(assistant, session, &turn_id);
+        Ok(Ready {
+            turn: turn_id,
+            session: session.to_owned(),
+            token,
+            stop,
+            backend,
+            message,
+        })
+    })
+    .ok_or(tr("ai.off"))??;
+    Ok(run(engine, ready))
+}
+
+/// The chat's turn starts: a place for its answer, and what follows it.
+fn begin(assistant: &mut Assistant, session: &str, turn_id: &str) -> (String, Rc<tokio::sync::Notify>) {
+    let answer = assistant.id("m");
+    let at = crate::engine::globals::iso_now();
+    assistant.push(
+        session,
+        json!({"id": answer, "turnId": turn_id, "at": at, "kind": "assistant", "markdown": "", "state": "streaming"}),
+    );
+    assistant.pins.clear();
+    assistant.error = None;
+    assistant.outcome = None;
+    let token = format!("{:016x}{:016x}", crate::math::secure_u64(), crate::math::secure_u64());
+    let stop = Rc::new(tokio::sync::Notify::new());
+    let now = crate::fmt::now_ms();
+    if let Some(chat) = assistant.session(session) {
+        chat.running = Some(now);
+        chat.cut = false;
+    }
+    assistant.turn = Some(Turn {
+        id: turn_id.to_owned(),
+        session: session.to_owned(),
+        token: token.clone(),
+        stop: stop.clone(),
+        task: None,
+        answer,
+        stopping: false,
+        calls: Vec::new(),
+        pending: Vec::new(),
+        edits: Vec::new(),
+        open: Vec::new(),
+        failed: None,
+        limit: None,
+        cut: None,
+        leaving: None,
+        moved: false,
+        since: now,
+        phase: Phase::Starting,
+        phase_since: now,
+        heard: now,
+        told: now,
+        unchecked: 0,
+    });
+    // On disk before anything runs: a crash from here on finds it.
+    store::save(assistant);
+    assistant.changed();
+    (token, stop)
+}
+
+/// How often a running turn is looked after.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 20 } else { 20_000 });
+
+/// Runs a turn to its end, whatever that is.
+fn run(engine: &Rc<Engine>, ready: Ready) -> Value {
+    let Ready {
+        turn: turn_id,
+        session,
+        token,
+        stop,
+        backend,
+        message,
+    } = ready;
     let scope = scope(engine, &token);
-    let sounds = {
-        let engine = engine.clone();
-        move || engine.config().ai_assistant.sounds
-    };
-    let finished = turn_id.clone();
+    let (engine, id) = (engine.clone(), turn_id.clone());
     let task = tokio::task::spawn_local(async move {
         let workspace = match ai_runtime::Workspace::new() {
             Ok(workspace) => workspace,
-            Err(error) => return finish(&finished, Err(error), sounds()),
+            Err(error) => return finish(&engine, &id, Err(error)),
         };
         let turn = ai_runtime::Turn {
             system: SYSTEM.to_owned(),
@@ -287,18 +444,73 @@ pub(super) fn send(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> 
             model: message.model,
             effort: message.effort,
         };
-        let events = finished.clone();
+        let events = id.clone();
         let sink: ai_runtime::Sink = Rc::new(move |event| on_event(&events, event));
-        let result = backend.run(turn, sink, stop).await;
+        let mut work = backend.run(turn, sink, stop);
+        let result = loop {
+            let slept = std::time::Instant::now();
+            let before = crate::fmt::now_ms();
+            tokio::select! {
+                result = &mut work => break result,
+                _ = tokio::time::sleep(LOOK) => {
+                    // The clock went further than the wait: the computer was asleep, not the agent.
+                    let away = crate::fmt::now_ms().saturating_sub(before) > slept.elapsed().as_millis() as u64 + 10_000;
+                    if look_after(&id, away) {
+                        break Ok(());
+                    }
+                }
+            }
+        };
+        // Whatever is left of the agent goes now.
+        drop(work);
         drop(workspace);
-        finish(&finished, result, sounds());
+        finish(&engine, &id, result);
     });
     with_existing(|assistant| {
         if let Some(turn) = assistant.turn.as_mut().filter(|turn| turn.id == turn_id) {
             turn.task = Some(task.abort_handle());
         }
     });
-    Ok(json!({"state": "accepted", "sessionId": session, "turnId": turn_id}))
+    json!({"state": "accepted", "sessionId": session, "turnId": turn_id})
+}
+
+/// How long an agent that was asked to end may take, and how long a tool may run.
+const LEAVE: u64 = 10_000;
+const TOOL: u64 = 20 * 60_000;
+
+/// Lets an agent go that gave no sign of life for far too long: it is started again (`recovery`). True
+/// when it doesn't even end when asked to, and is left behind.
+fn look_after(turn_id: &str, away: bool) -> bool {
+    with_existing(|assistant| {
+        let agent = assistant.turn.as_ref().and_then(|turn| {
+            let chat = assistant.sessions.iter().find(|chat| chat.id == turn.session)?;
+            Some((chat.agent.clone(), notify::running(chat, &turn.id).is_some()))
+        });
+        let Some((turn, (agent, tool))) = assistant.turn.as_mut().filter(|turn| turn.id == turn_id).zip(agent) else {
+            return false;
+        };
+        let now = crate::fmt::now_ms();
+        if let Some(asked) = turn.leaving {
+            return now.saturating_sub(asked) > LEAVE;
+        }
+        // The streamer takes the time they need to answer.
+        if away || !turn.pending.is_empty() {
+            turn.heard = now;
+        }
+        let patience = if tool { TOOL } else { notify::gone_after(&agent) * 1_000 };
+        if now.saturating_sub(turn.heard) > patience {
+            let_go(turn, recovery::Why::Stuck);
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+/// Ends a turn that can't get anywhere, to go on with it later.
+fn let_go(turn: &mut Turn, why: recovery::Why) {
+    turn.cut = Some(why);
+    turn.leaving = Some(crate::fmt::now_ms());
+    turn.stop.notify_one();
 }
 
 /// What an agent said during a turn.
@@ -330,8 +542,19 @@ pub(super) fn on_event(turn_id: &str, event: Event) {
             }
             _ => {}
         }
+        if let Some(turn) = assistant.turn.as_mut() {
+            turn.moved |= matches!(event, Event::Text(_) | Event::Tool { .. });
+        }
         match event {
             Event::Sign(_) => {}
+            Event::Limit { until, waiting } => {
+                if let Some(turn) = assistant.turn.as_mut() {
+                    turn.limit = Some(until);
+                    if waiting {
+                        let_go(turn, recovery::Why::Limit);
+                    }
+                }
+            }
             Event::Model(model) => {
                 if let Some(chat) = assistant.session(&session) {
                     chat.answered = model;
@@ -393,13 +616,21 @@ pub(super) fn on_event(turn_id: &str, event: Event) {
                         json!([{"key": "result", "label": tr("ai.tool.result"), "value": text, "dirty": false}]);
                     entry["truncated"] = truncated.into();
                 }
+                store::save_some(assistant);
             }
             Event::Provider(handle) => {
-                if let Some(chat) = assistant.session(&session) {
-                    chat.provider = Some(handle);
+                let known = assistant
+                    .session(&session)
+                    .map(|chat| chat.provider.replace(handle.clone()));
+                if known.flatten().as_ref() != Some(&handle) {
+                    store::save(assistant);
                 }
             }
-            Event::Failed(reason) => assistant.error = Some(reason),
+            Event::Failed(reason) => {
+                if let Some(turn) = assistant.turn.as_mut() {
+                    turn.failed = Some(reason);
+                }
+            }
         }
         assistant.changed();
     });
@@ -444,66 +675,65 @@ fn streamed(assistant: &mut Assistant) {
     });
 }
 
-/// The turn ended: its answer is final, what ran is final, what was still asked is closed.
-fn finish(turn_id: &str, result: Result<(), String>, sounds: bool) {
+/// The turn ended: its answer is final, what ran is final, what was still asked is closed. One that was
+/// cut off is parked, to go on by itself or when the streamer says so.
+fn finish(engine: &Rc<Engine>, turn_id: &str, result: Result<(), String>) {
+    let sounds = engine.config().ai_assistant.sounds;
     let prompts = with_existing(|assistant| {
         let Some(turn) = assistant.turn.take_if(|turn| turn.id == turn_id) else {
             return Vec::new();
         };
         let stopped = turn.stopping;
-        if let Err(error) = &result {
-            if !stopped {
-                assistant.error = Some(error.clone());
+        let said = turn.failed.or(result.err());
+        // Why it was cut off, and when it can go on.
+        let trouble = match (turn.cut, &said) {
+            _ if stopped => None,
+            (Some(why), _) => Some((why, None)),
+            (None, Some(said)) => Some(recovery::read_failure(said, crate::fmt::now_secs() as i64)),
+            (None, None) => None,
+        };
+        let said = said.unwrap_or_default();
+        let next = trouble
+            .zip(assistant.session(&turn.session))
+            .map(|((why, until), chat)| {
+                let until = turn.limit.flatten().map(|until| until as i64).or(until);
+                recovery::cut(chat, why, until, &said, turn.moved)
+            });
+        // Stopping it is the streamer's own doing, and one that goes on by itself needs nobody.
+        let outcome = match &next {
+            _ if stopped => None,
+            None => Some((Outcome::Done, notify::Sound::Done)),
+            Some(recovery::Next::At(_)) => None,
+            Some(recovery::Next::Hold) => Some((Outcome::Failed(said), notify::Sound::Stopped)),
+            Some(recovery::Next::Over) => {
+                assistant.error = Some(said.clone());
+                Some((Outcome::Failed(said), notify::Sound::Stopped))
             }
-        }
-        let failed = assistant.error.is_some() && !stopped;
-        // Stopping it is the streamer's own doing: nothing to tell.
-        if !stopped {
-            let error = assistant.error.clone();
-            assistant.outcome = Some(error.map_or(Outcome::Done, Outcome::Failed));
-            notify::say(
-                sounds,
-                if failed {
-                    notify::Sound::Stopped
-                } else {
-                    notify::Sound::Done
-                },
-            );
+        };
+        if let Some((outcome, sound)) = outcome {
+            assistant.outcome = Some(outcome);
+            notify::say(sounds, sound);
         }
         if let Some(chat) = assistant.session(&turn.session) {
+            chat.running = None;
+            chat.cut = stopped || next.is_some();
             // Cut short, the agent may never have taken the page in: it goes along again.
-            if stopped || failed {
+            if chat.cut {
                 chat.page = None;
             }
-            for entry in chat.entries.iter_mut().filter(|entry| entry["turnId"] == turn.id) {
-                match (entry["kind"].as_str(), entry["state"].as_str()) {
-                    (Some("assistant"), Some("streaming")) => {
-                        entry["state"] = if stopped {
-                            "stopped"
-                        } else if failed {
-                            "error"
-                        } else {
-                            "done"
-                        }
-                        .into()
-                    }
-                    (Some("tool"), Some("running")) => {
-                        entry["state"] = if stopped { "stopped" } else { "unknown" }.into();
-                        entry["health"] = if stopped {
-                            health("standby", tr("ai.tool.stopped"), "")
-                        } else {
-                            health("attention", tr("ai.tool.unknown_state"), "")
-                        };
-                    }
-                    (Some("confirmation"), Some("pending")) => entry["state"] = "expired".into(),
-                    _ => {}
-                }
-            }
-            chat.seq += 1;
+            let (answer, call) = match next {
+                _ if stopped => ("stopped", "stopped"),
+                Some(recovery::Next::Over) => ("error", "unknown"),
+                Some(_) => ("stopped", "unknown"),
+                None => ("done", "unknown"),
+            };
+            recovery::close(chat, answer, call);
         }
+        store::save(assistant);
         assistant.changed();
         turn.pending.iter().map(|pending| pending.prompt).collect()
     })
     .unwrap_or_default();
     decline(prompts);
+    recovery::schedule(engine);
 }

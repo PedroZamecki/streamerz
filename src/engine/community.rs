@@ -343,10 +343,25 @@ impl Engine {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(error) => {
-                self.st.borrow_mut().community.read_failed = true;
-                crate::error(format!(
-                    "Cannot load community.json: {error}. Community saves are paused until restart."
-                ));
+                use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+                // Damaged: kept aside, and counted anew. One that can't be read may be fine, so it is
+                // left alone and nothing is saved over it.
+                let kept = if matches!(error.kind(), InvalidData | UnexpectedEof) {
+                    crate::keep_damaged(&journal::beside(path)).and_then(|()| crate::keep_damaged(path))
+                } else {
+                    Err(error)
+                };
+                self.st.borrow_mut().community.read_failed = kept.is_err();
+                crate::error(match kept {
+                    Ok(()) => "community.json is damaged: it is kept beside it as .damaged, and the community \
+                               is counted anew."
+                        .to_owned(),
+                    Err(error) => {
+                        format!(
+                            "Can't read community.json: {error}. The community isn't saved until Streamerz restarts."
+                        )
+                    }
+                });
                 return;
             }
         };
@@ -1188,23 +1203,32 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_community_survives_a_flush_and_a_repair_can_be_loaded() {
-        let dir = std::env::temp_dir().join(format!("streamerz-community-load-{}", crate::engine::uuid()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("community.json");
-        let damaged = b"{bad";
-        std::fs::write(&path, damaged).unwrap();
+    fn a_damaged_community_is_kept_aside_and_counting_goes_on() {
+        let (dir, path, _) = scratch();
+        std::fs::write(&path, b"{bad").unwrap();
+        let e = engine();
+        e.load_community_from(&path);
+        assert!(!e.st.borrow().community.read_failed);
+        assert_eq!(std::fs::read(dir.join("community.json.damaged")).unwrap(), b"{bad");
+        e.flush_community_to(&path).unwrap();
+        assert!(serde_json::from_reader::<_, Community>(std::fs::File::open(&path).unwrap()).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A folder where the file should be stands in for one the system won't let us read.
+    #[test]
+    fn a_community_that_cant_be_read_is_never_written_over() {
+        let (dir, path, _) = scratch();
+        std::fs::create_dir(&path).unwrap();
         let e = engine();
         e.load_community_from(&path);
         assert!(e.st.borrow().community.read_failed);
         e.flush_community_to(&path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), damaged);
-
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, br#"{"users":[],"credits":{}}"#).unwrap();
         e.load_community_from(&path);
         assert!(!e.st.borrow().community.read_failed);
-        e.flush_community_to(&path).unwrap();
-        assert!(serde_json::from_reader::<_, Community>(std::fs::File::open(&path).unwrap()).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

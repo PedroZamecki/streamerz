@@ -15,6 +15,7 @@ mod browsers;
 mod cache;
 mod catalog;
 mod cloud;
+mod comeback;
 mod commands;
 pub mod core;
 mod crash;
@@ -42,6 +43,7 @@ pub mod inputs;
 mod instance;
 mod irc;
 pub mod kick;
+mod listen;
 mod mcp;
 mod midi;
 mod moderator_bridge;
@@ -61,6 +63,7 @@ mod rewards;
 pub mod roles;
 mod runner;
 mod sandbox;
+mod saver;
 mod scenario;
 mod search;
 mod secrets;
@@ -1094,7 +1097,7 @@ fn with(path: &Path, ext: &str) -> PathBuf {
 /// Written to a temp file and renamed over the old one, so a crash never leaves half a file; the
 /// previous version is kept as `.bak`.
 fn save_to(path: &Path, c: &Config) -> std::io::Result<()> {
-    write_value(path, serde_json::to_value(c).unwrap_or_default())
+    write_value(path, &mut serde_json::to_value(c).unwrap_or_default())
 }
 
 fn display_config_path(path: &Path) -> String {
@@ -1166,7 +1169,7 @@ fn keep_damaged(path: &Path) -> std::io::Result<()> {
 }
 
 /// `save_to`, from the config already as JSON (sealing its secrets happens here).
-fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
+fn write_value(path: &Path, v: &mut serde_json::Value) -> std::io::Result<()> {
     let _dev_guard = dev_write_guard()?;
     let mut failed = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     // Development cleanup removes the directory while shutdown saves may still be queued.
@@ -1176,22 +1179,28 @@ fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    secrets::seal(&mut v);
+    // What is sealed already stays as it is: a save that failed can be tried again.
+    secrets::seal(v);
     let damaged = failed.iter().position(|p| p == path);
-    if damaged.is_some() {
-        // Its bytes are kept first, and the .bak stays: it is the last good version.
-        keep_damaged(path)?;
-    } else {
-        match std::fs::copy(path, with(path, ".bak")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    fileio::replace(path, private_file(), |f| {
+    // The new file is written before anything is touched: on a full disk both good copies stay.
+    let staged = fileio::stage(path, private_file(), |f| {
         let mut w = std::io::BufWriter::new(f);
-        serde_json::to_writer_pretty(&mut w, &v)?;
+        serde_json::to_writer_pretty(&mut w, v)?;
         w.flush()
     })?;
+    // Its bytes are kept first when it failed to load, and the .bak stays: it is the last good version.
+    let kept = match damaged {
+        Some(_) => keep_damaged(path),
+        None => match std::fs::copy(path, with(path, ".bak")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    if let Err(e) = kept {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    fileio::commit(&staged, path)?;
     if let Some(i) = damaged {
         failed.swap_remove(i);
     }
@@ -1199,10 +1208,10 @@ fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
 }
 
 fn save(c: &Config) -> std::io::Result<()> {
-    save_value(serde_json::to_value(c).unwrap_or_default())
+    save_value(&mut serde_json::to_value(c).unwrap_or_default())
 }
 
-fn save_value(v: serde_json::Value) -> std::io::Result<()> {
+fn save_value(v: &mut serde_json::Value) -> std::io::Result<()> {
     let path = config_path();
     let r = write_value(&path, v);
     if let Err(e) = &r {
@@ -1214,59 +1223,24 @@ fn save_value(v: serde_json::Value) -> std::io::Result<()> {
     r
 }
 
-/// Saves `c` without making the caller wait: the window's thread must never sit on the disk, the keyring
-/// or the save lock (the engine may hold it). One short thread writes the latest config, and the next
-/// one asked for meanwhile replaces a pending one, so a burst of changes is one write.
-#[derive(Default)]
-struct SaveQueue {
-    pending: Option<serde_json::Value>,
-    busy: bool,
-}
-
-static SAVE_QUEUE: Mutex<SaveQueue> = Mutex::new(SaveQueue {
-    pending: None,
-    busy: false,
-});
-static SAVE_DONE: std::sync::Condvar = std::sync::Condvar::new();
+/// Saves without making the caller wait: the window's thread must never sit on the disk, the keyring
+/// or the save lock (the engine may hold it).
+static SAVES: saver::Saver<serde_json::Value> = saver::Saver::new(save_value);
 
 fn save_later(c: &Config) {
-    let mut queue = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    queue.pending = Some(serde_json::to_value(c).unwrap_or_default());
-    if queue.busy {
-        return;
-    }
-    queue.busy = true;
-    drop(queue);
-    if std::thread::Builder::new()
-        .name("save".into())
-        .spawn(drain_saves)
-        .is_err()
-    {
-        drain_saves();
-    }
+    SAVES.put(serde_json::to_value(c).unwrap_or_default());
 }
 
-fn drain_saves() {
-    loop {
-        let mut queue = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(value) = queue.pending.take() else {
-            queue.busy = false;
-            SAVE_DONE.notify_all();
-            return;
-        };
-        drop(queue);
-        drop(save_value(value));
-    }
+/// Wait for the last requested saves before deleting development storage or exiting, up to `most` for each
+/// kind: a disk that doesn't answer can't keep the program open.
+fn wait_for_saves_within(most: std::time::Duration) {
+    SAVES.finish(most);
+    core::ai_assistant::wait_for_saves(most);
+    songrequests::wait_for_saves(most);
 }
 
-/// Wait for the last requested save before deleting development storage or exiting.
 fn wait_for_saves() {
-    wait_on_saves(&SAVE_QUEUE, &SAVE_DONE);
-}
-
-fn wait_on_saves(queue: &Mutex<SaveQueue>, done: &std::sync::Condvar) {
-    let state = queue.lock().unwrap_or_else(|e| e.into_inner());
-    drop(done.wait_while(state, |q| q.busy).unwrap_or_else(|e| e.into_inner()));
+    wait_for_saves_within(std::time::Duration::from_secs(20));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1922,6 +1896,7 @@ fn main() {
                 e.plugins_start();
                 e.auto_connect();
                 core::cloud::resume_at_start(&e);
+                core::ai_assistant::resume_at_start(&e);
             }
             // A login that needs redoing is asked about now, not when something first uses it.
             core::accounts::check_logins(&e, !brand::IS_DEV);
@@ -1933,6 +1908,7 @@ fn main() {
                 e.started();
             }
             tokio::task::spawn_local(crash::offer());
+            comeback::tell();
             e.watchers();
             if !brand::IS_DEV {
                 tokio::task::spawn_local(update::watch(e.clone()));
@@ -2045,26 +2021,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shutdown_waits_for_the_pending_save() {
-        let queue = std::sync::Arc::new(std::sync::Mutex::new(super::SaveQueue {
-            busy: true,
-            pending: None,
-        }));
-        let done = std::sync::Arc::new(std::sync::Condvar::new());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker_queue = queue.clone();
-        let worker_done = done.clone();
-        let worker = std::thread::spawn(move || {
-            super::wait_on_saves(&worker_queue, &worker_done);
-            tx.send(()).unwrap();
-        });
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
-        queue.lock().unwrap().busy = false;
-        done.notify_all();
-        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        worker.join().unwrap();
-    }
     use super::*;
 
     /// Start with Windows writes the Run value Windows reads, and turning it off removes it (twice is fine).

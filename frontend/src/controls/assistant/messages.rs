@@ -118,8 +118,7 @@ impl AiDrawer {
             );
         } else if last && !self.busy() {
             bar = bar.child(
-                button(2, "rotate-ccw", tr("ai.retry"))
-                    .on_click(cx.listener(|drawer, _, _, cx| drawer.again(false, cx))),
+                button(2, "rotate-ccw", tr("ai.retry")).on_click(cx.listener(|drawer, _, _, cx| drawer.again(cx))),
             );
         }
         bar
@@ -166,7 +165,7 @@ impl AiDrawer {
                 } else if retry {
                     let view = view.clone();
                     menu = menu.item(item(tr("ai.retry"), "rotate-ccw").on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |drawer, cx| drawer.again(false, cx));
+                        let _ = view.update(cx, |drawer, cx| drawer.again(cx));
                     }));
                 }
                 menu
@@ -218,6 +217,17 @@ impl AiDrawer {
                     self.with_actions(index, text.to_owned().into(), false, last, answer, cx)
                 }
             }
+            // It went on by itself: a quiet line between what it did before and after.
+            "note" => div()
+                .id(SharedString::from(id))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_SM))
+                .text_size(px(FONT_CAPTION))
+                .text_color(crate::theme::quiet(cx))
+                .child(icon("rotate-ccw").size(px(12.)))
+                .child(div().flex_1().min_w_0().child(field(entry, "text").to_owned()))
+                .into_any_element(),
             _ => self.tool_entry(id, entry, cx),
         }
     }

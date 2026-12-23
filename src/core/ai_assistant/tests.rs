@@ -915,3 +915,395 @@ fn a_favorite_model_is_kept_once_and_can_go() {
         shut_down();
     });
 }
+
+/// A pretend agent that plays one part per turn: what it says before it ends, and how it ends.
+struct Troubled {
+    parts: RefCell<VecDeque<Part>>,
+    turns: Turns,
+}
+
+type Part = (Vec<Event>, Result<(), String>);
+
+impl Backend for Troubled {
+    fn run(
+        &self,
+        turn: ai_runtime::Turn,
+        sink: ai_runtime::Sink,
+        stop: Rc<tokio::sync::Notify>,
+    ) -> futures_util::future::LocalBoxFuture<'static, Result<(), String>> {
+        self.turns.borrow_mut().push((turn.prompt.clone(), turn.resume.clone()));
+        let part = self.parts.borrow_mut().pop_front();
+        Box::pin(async move {
+            let Some((events, end)) = part else {
+                // Silent: it never ends, not even when asked to.
+                stop.notified().await;
+                return std::future::pending().await;
+            };
+            let waits = events
+                .iter()
+                .any(|event| matches!(event, Event::Limit { waiting: true, .. }));
+            events.into_iter().for_each(|event| sink(event));
+            if waits {
+                stop.notified().await;
+            }
+            end
+        })
+    }
+}
+
+/// What each turn was asked, and the provider's chat it went on with.
+type Turns = Rc<RefCell<Vec<(String, Option<String>)>>>;
+
+fn troubled(parts: Vec<(Vec<Event>, Result<(), &str>)>) -> Turns {
+    let turns = Turns::default();
+    let backend = Rc::new(Troubled {
+        parts: RefCell::new(
+            parts
+                .into_iter()
+                .map(|(events, end)| (events, end.map_err(str::to_owned)))
+                .collect(),
+        ),
+        turns: turns.clone(),
+    });
+    use_backend(Some(Rc::new(move |id: &str| {
+        ["fake", "other"]
+            .contains(&id)
+            .then(|| (id.to_owned(), backend.clone() as Rc<dyn Backend>))
+    })));
+    turns
+}
+
+fn ask(engine: &Rc<Engine>) {
+    send(
+        engine,
+        &json!({"agentId": "fake", "text": "Build my scene", "origin": {}}),
+    )
+    .unwrap();
+}
+
+/// Makes the waiting chat due now, and lets it go on.
+async fn due(engine: &Rc<Engine>) {
+    with_existing(|assistant| {
+        for chat in &mut assistant.sessions {
+            if let Some(parked) = &mut chat.parked {
+                parked.at = parked.at.map(|_| 0);
+            }
+        }
+    });
+    recovery::schedule(engine);
+    settle().await;
+}
+
+fn call(id: &str, name: &str) -> Event {
+    Event::Tool {
+        call: id.into(),
+        name: name.into(),
+        args: json!({"name": "BRB"}),
+    }
+}
+
+#[test]
+fn a_lost_connection_goes_on_by_itself_and_repeats_nothing() {
+    let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::engine::tests::run(async {
+        shut_down();
+        PLAYED.take();
+        let engine = engine(true);
+        let turns = troubled(vec![
+            (
+                vec![
+                    Event::Provider("P1".into()),
+                    Event::Text("First,".into()),
+                    call("c1", "create_chat_command"),
+                ],
+                Err("Connection dropped (ECONNRESET)"),
+            ),
+            (vec![], Err("API Error: 529 Overloaded")),
+            (vec![Event::Text("Done.".into())], Ok(())),
+        ]);
+        ask(&engine);
+        settle().await;
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["state"], "waiting", "{model}");
+        assert_eq!(model["waiting"]["why"], "connection");
+        assert!(model["waiting"]["at"].is_u64() && model["error"].is_null());
+        assert_eq!(status(&engine)["state"], "waiting");
+        assert!(PLAYED.take().is_empty(), "nobody is called for what passes");
+        due(&engine).await;
+        assert_eq!(read(&engine, &json!({}))["waiting"]["why"], "connection", "still busy");
+        due(&engine).await;
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["state"], "ready", "{model}");
+        assert_eq!(PLAYED.take(), [Sound::Done]);
+        let kinds: Vec<&str> = model["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        // The request shows once, and going on says so once.
+        assert_eq!(kinds, ["user", "assistant", "tool", "note", "assistant"], "{model}");
+        let turns = turns.borrow();
+        assert_eq!(turns.len(), 3);
+        // The agent goes on with its own conversation, and knows which call nobody knows the end of.
+        assert_eq!(turns[2].1.as_deref(), Some("P1"));
+        assert!(turns[2]
+            .0
+            .contains("may or may not have taken effect: Create chat command: BRB."));
+        assert!(turns[2].0.ends_with("Build my scene"));
+        use_backend(None);
+        shut_down();
+    });
+}
+
+#[test]
+fn a_usage_limit_waits_for_its_end_and_another_model_goes_on_now() {
+    crate::engine::tests::run(async {
+        shut_down();
+        let engine = engine(true);
+        let until = crate::fmt::now_secs() + 3_600;
+        let turns = troubled(vec![
+            (
+                vec![Event::Limit {
+                    until: Some(until),
+                    waiting: true,
+                }],
+                Ok(()),
+            ),
+            (
+                vec![Event::Limit {
+                    until: Some(until),
+                    waiting: false,
+                }],
+                Err("You've hit your 5-hour limit"),
+            ),
+            (vec![Event::Text("Done.".into())], Ok(())),
+        ]);
+        ask(&engine);
+        settle().await;
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["waiting"]["why"], "limit", "{model}");
+        let at = model["waiting"]["at"].as_u64().unwrap() / 1_000;
+        assert!((until..until + 120).contains(&at));
+        // Asked to go on too early: it waits again.
+        act(&engine, "retry", &json!({"sessionId": model["sessionId"]}), true).unwrap();
+        settle().await;
+        assert_eq!(read(&engine, &json!({}))["waiting"]["why"], "limit");
+        act(&engine, "pick", &json!({"agentId": "other", "model": "big"}), true).unwrap();
+        settle().await;
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["state"], "ready", "{model}");
+        assert_eq!(model["agentId"], "other");
+        assert_eq!(turns.borrow().len(), 3);
+        use_backend(None);
+        shut_down();
+    });
+}
+
+#[test]
+fn a_conversation_the_agent_lost_is_read_from_the_chat() {
+    crate::engine::tests::run(async {
+        shut_down();
+        let engine = engine(true);
+        let turns = troubled(vec![
+            (
+                vec![Event::Provider("P1".into()), Event::Text("A scene is there.".into())],
+                Ok(()),
+            ),
+            (vec![], Err("No conversation found with session ID: P1")),
+            (vec![Event::Text("Done.".into())], Ok(())),
+        ]);
+        ask(&engine);
+        settle().await;
+        ask_more(&engine, "And a camera");
+        settle().await;
+        due(&engine).await;
+        assert_eq!(read(&engine, &json!({}))["state"], "ready");
+        let turns = turns.borrow();
+        assert_eq!(turns[1].1.as_deref(), Some("P1"));
+        assert_eq!(turns[2].1, None);
+        assert!(turns[2].0.contains("Assistant: A scene is there."), "{}", turns[2].0);
+        use_backend(None);
+        shut_down();
+    });
+}
+
+fn ask_more(engine: &Rc<Engine>, text: &str) {
+    let session = read(engine, &json!({}))["sessionId"].clone();
+    send(
+        engine,
+        &json!({"sessionId": session, "agentId": "fake", "text": text, "origin": {}}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn what_only_a_person_can_fix_is_told_and_goes_on_when_they_say_so() {
+    let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::engine::tests::run(async {
+        shut_down();
+        PLAYED.take();
+        let engine = engine(true);
+        troubled(vec![
+            (vec![], Err("Not logged in. Please run /login")),
+            (vec![], Err("Connection error.")),
+            (vec![Event::Text("Done.".into())], Ok(())),
+        ]);
+        ask(&engine);
+        settle().await;
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["state"], "error", "{model}");
+        assert!(model["waiting"].is_null());
+        assert_eq!(status(&engine)["state"], "failed");
+        assert_eq!(PLAYED.take(), [Sound::Stopped]);
+        let chat = json!({"sessionId": model["sessionId"]});
+        act(&engine, "retry", &chat, true).unwrap();
+        settle().await;
+        // A wait can be ended: the chat stays as it is, and can still go on later.
+        assert_eq!(read(&engine, &json!({}))["state"], "waiting");
+        act(&engine, "stop", &chat, true).unwrap();
+        due(&engine).await;
+        assert_eq!(read(&engine, &json!({}))["state"], "ready");
+        assert_eq!(status(&engine)["state"], "idle");
+        act(&engine, "retry", &chat, true).unwrap();
+        settle().await;
+        assert_eq!(status(&engine)["state"], "done");
+        use_backend(None);
+        shut_down();
+    });
+}
+
+#[test]
+fn a_silent_agent_is_let_go_and_started_again() {
+    crate::engine::tests::run(async {
+        shut_down();
+        let engine = engine(true);
+        let turns = troubled(vec![]);
+        ask(&engine);
+        settle().await;
+        with_existing(|assistant| assistant.turn.as_mut().unwrap().heard = 0);
+        let look = std::time::Duration::from_millis(80);
+        tokio::time::sleep(look).await;
+        let asked = with_existing(|assistant| assistant.turn.as_ref().is_some_and(|turn| turn.leaving.is_some()));
+        assert_eq!(asked, Some(true));
+        // It doesn't even end: it is left behind.
+        with_existing(|assistant| assistant.turn.as_mut().unwrap().leaving = Some(0));
+        tokio::time::sleep(look).await;
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["waiting"]["why"], "stuck", "{model}");
+        assert_eq!(turns.borrow().len(), 1);
+        use_backend(None);
+        shut_down();
+    });
+}
+
+/// The chats of a test on disk, in a folder of its own.
+struct OnDisk(std::path::PathBuf);
+
+fn written() {
+    store::wait_for_saves(std::time::Duration::from_secs(5));
+}
+
+impl OnDisk {
+    fn new(name: &str) -> OnDisk {
+        let dir = std::env::temp_dir().join(format!("streamerz-chats-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        store::PATH.set(Some(dir.join("ai-chats.json")));
+        OnDisk(dir)
+    }
+    /// Streamerz dies: what is in memory is gone, nothing is told.
+    fn crash(&self) {
+        written();
+        let bytes = std::fs::read(self.0.join("ai-chats.json")).unwrap();
+        shut_down();
+        written();
+        std::fs::write(self.0.join("ai-chats.json"), bytes).unwrap();
+    }
+}
+
+impl Drop for OnDisk {
+    fn drop(&mut self) {
+        store::PATH.set(None);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn chats_outlive_a_crash_and_the_one_cut_off_goes_on() {
+    let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::engine::tests::run(async {
+        shut_down();
+        let disk = OnDisk::new("crash");
+        let engine = engine(true);
+        assert!(!store::going());
+        fake(&engine, vec![("list_actions", json!({}))], true);
+        ask(&engine);
+        settle().await;
+        assert_eq!(read(&engine, &json!({}))["state"], "streaming");
+        disk.crash();
+        assert!(!allocated() && store::going());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(disk.0.join("ai-chats.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let turns = troubled(vec![(vec![Event::Text("Done.".into())], Ok(()))]);
+        resume_at_start(&engine);
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["waiting"]["why"], "restart", "{model}");
+        due(&engine).await;
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["state"], "ready", "{model}");
+        assert_eq!(turns.borrow().len(), 1);
+        written();
+        assert!(!store::going(), "nothing is left to go on with");
+        // A deleted chat is gone from the disk too.
+        act(&engine, "delete_chat", &json!({"sessionId": model["sessionId"]}), true).unwrap();
+        written();
+        assert!(!std::fs::read_to_string(disk.0.join("ai-chats.json"))
+            .unwrap()
+            .contains("Build my scene"));
+        use_backend(None);
+        shut_down();
+    });
+}
+
+#[test]
+fn a_chat_cut_off_long_ago_waits_for_the_streamer_and_a_damaged_file_is_kept_aside() {
+    let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::engine::tests::run(async {
+        shut_down();
+        let disk = OnDisk::new("old");
+        let file = disk.0.join("ai-chats.json");
+        let engine = engine(true);
+        fake(&engine, vec![], true);
+        ask(&engine);
+        settle().await;
+        with_existing(|assistant| {
+            assistant.sessions[0].running = Some(1_000);
+            // Opened, never used.
+            let used = assistant.active.clone();
+            new_session(assistant, "claude", &Settings::default());
+            assistant.active = used;
+            store::save(assistant);
+        });
+        disk.crash();
+        resume_at_start(&engine);
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["state"], "waiting", "{model}");
+        assert!(model["waiting"]["at"].is_null());
+        assert_eq!(model["sessions"].as_array().unwrap().len(), 1, "{model}");
+        shut_down();
+        written();
+        std::fs::write(&file, "{\"going\":true, broken").unwrap();
+        resume_at_start(&engine);
+        assert_eq!(read(&engine, &json!({}))["state"], "ready");
+        assert!(disk.0.join("ai-chats.json.damaged").exists());
+        use_backend(None);
+        shut_down();
+    });
+}

@@ -6,6 +6,7 @@ pub(super) fn status_color(status: &Value) -> Option<&'static str> {
         "asking" => Some("attention"),
         "done" => Some("up"),
         "failed" => Some("down"),
+        "waiting" => Some("standby"),
         _ => None,
     }
 }

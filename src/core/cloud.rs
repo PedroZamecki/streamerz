@@ -153,11 +153,20 @@ pub fn resume_at_start(engine: &Rc<Engine>) {
     }
     let engine = engine.clone();
     tokio::task::spawn_local(async move {
-        let Ok(_operation) = engine.cloud.operation.try_lock() else {
-            return;
-        };
-        if engine.cloud.resume().await.is_ok() {
-            crate::host::changed();
+        let mut tries = 0;
+        loop {
+            {
+                let Ok(_operation) = engine.cloud.operation.try_lock() else {
+                    return;
+                };
+                match engine.cloud.resume().await {
+                    Ok(()) => return crate::host::changed(),
+                    // Started before the network was up: the account comes back when it is.
+                    Err(cloud::Error::Network) => {}
+                    Err(_) => return,
+                }
+            }
+            tokio::time::sleep(crate::http::reconnect_delay(&mut tries, 300)).await;
         }
     });
 }

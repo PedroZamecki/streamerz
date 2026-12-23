@@ -101,7 +101,7 @@ fn only_the_bubble_takes_a_draft_and_retry_unlocks_send(cx: &mut TestAppContext)
             d.apply("assistant:1", model, window, cx);
             assert_eq!(d.message(cx).0, "Draft");
             assert_eq!(take_sent().iter().filter(|r| r["action"] == "take_draft").count(), 1);
-            d.again(false, cx);
+            d.again(cx);
             assert!(d.sending);
             d.apply("assistant-act:retry", json!({"state":"done"}), window, cx);
             assert!(!d.sending);
@@ -377,4 +377,40 @@ fn a_growing_answer_is_drawn_once_an_update(cx: &mut TestAppContext) {
     assert!(news(&model) > 0, "the end");
     model["timeline"][0]["markdown"] = "Other".into();
     assert!(news(&model) > 0, "another text");
+}
+
+#[gpui_kit::test]
+fn a_chat_that_was_cut_off_says_when_it_goes_on_and_lets_the_streamer_decide(cx: &mut TestAppContext) {
+    let (handle, drawer) = open(cx, false);
+    cx.update_window(handle, |_, window, cx| {
+        let mut model = snapshot();
+        model["state"] = "waiting".into();
+        model["timeline"] = json!([{"kind":"user","id":"m1","turnId":"t1","text":"Build it"},
+            {"kind":"note","id":"m2","turnId":"t2","text":"The connection was lost, it went on"}]);
+        model["waiting"] = json!({"why":"limit","text":"The usage limit was reached",
+            "when":"It goes on by itself at 16:40.","detail":"You've hit your limit","at":1_800_000_000_000_u64});
+        drawer.update(cx, |d, cx| d.apply("assistant:1", model.clone(), window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("ai-waiting").is_some());
+        // The chat can be used meanwhile: a new message ends the wait.
+        assert!(!drawer.read(cx).busy());
+        take_sent();
+        window.click("ai-stop-waiting", cx);
+        assert_eq!(take_sent()[0]["value"], json!({"sessionId":"current"}));
+        window.click("ai-retry", cx);
+        assert_eq!(take_sent()[0]["action"], "retry");
+        // Held for the streamer: only going on is offered.
+        model["waiting"]["at"] = Value::Null;
+        model["rev"] = 2.into();
+        drawer.update(cx, |d, cx| {
+            d.sending = false;
+            d.read();
+            let id = format!("assistant:{}", d.generation);
+            d.apply(&id, model, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("ai-stop-waiting").is_none());
+        assert!(window.try_find("ai-retry").is_some());
+    })
+    .unwrap();
 }

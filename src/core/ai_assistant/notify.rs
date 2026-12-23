@@ -24,6 +24,7 @@ fn said(state: &str, detail: &str, since: Value) -> Value {
         "asking" => tr("ai.status.asking"),
         "done" => tr("ai.status.done"),
         "failed" => tr("ai.status.failed"),
+        "waiting" => tr("ai.status.waiting"),
         _ => tr("ai.status.idle"),
     };
     json!({"state": state, "text": text, "detail": detail, "since": since})
@@ -34,6 +35,8 @@ pub(super) fn of(assistant: &Assistant) -> Value {
         return match &assistant.outcome {
             Some(Outcome::Done) => said("done", "", Value::Null),
             Some(Outcome::Failed(why)) => said("failed", why, Value::Null),
+            // It goes on by itself: nothing to look at, but it isn't over either.
+            None if assistant.sessions.iter().any(Session::waits) => said("waiting", "", Value::Null),
             None => said("idle", "", Value::Null),
         };
     };
@@ -45,11 +48,28 @@ pub(super) fn of(assistant: &Assistant) -> Value {
             .and_then(|entry| entry["operation"].as_str());
         return said("asking", what.unwrap_or_default(), turn.since.into());
     }
-    let doing = entries()
-        .take_while(|entry| entry["turnId"] == turn.id.as_str())
-        .find(|entry| entry["kind"] == "tool" && entry["state"] == "running")
+    let doing = chat
+        .and_then(|chat| running(chat, &turn.id))
         .and_then(|entry| entry["title"].as_str());
     said("working", doing.unwrap_or_default(), turn.since.into())
+}
+
+/// The call of a turn that runs right now.
+pub(super) fn running<'a>(chat: &'a Session, turn: &str) -> Option<&'a Value> {
+    chat.entries
+        .iter()
+        .rev()
+        .take_while(|entry| entry["turnId"] == turn)
+        .find(|entry| entry["kind"] == "tool" && entry["state"] == "running")
+}
+
+/// Seconds without a sign of life before an agent is let go and started again. Claude tells of every step.
+pub(super) fn gone_after(agent: &str) -> u64 {
+    if agent == "claude" {
+        300
+    } else {
+        900
+    }
 }
 
 /// Seconds without a sign of life before the chat says so, and before it says the agent may be stuck.
@@ -70,11 +90,7 @@ pub(super) fn live(assistant: &Assistant) -> Value {
     };
     let chat = assistant.sessions.iter().find(|chat| chat.id == turn.session);
     let agent = chat.map(|chat| chat.agent.as_str()).unwrap_or_default();
-    let running = chat
-        .into_iter()
-        .flat_map(|chat| chat.entries.iter().rev())
-        .take_while(|entry| entry["turnId"] == turn.id.as_str())
-        .find(|entry| entry["kind"] == "tool" && entry["state"] == "running");
+    let running = chat.and_then(|chat| running(chat, &turn.id));
     let (quiet, stuck) = patience(agent);
     let (phase, text) = if turn.stopping {
         ("stopping", tr("ai.live.stopping").to_owned())

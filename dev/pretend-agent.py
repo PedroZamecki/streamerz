@@ -7,13 +7,18 @@ What it does depends on the words of the request:
   command   writes, makes a chat command, writes again
   delete    makes a chat command, then deletes it
   slow      writes for a minute, until it is stopped
-  fail      ends with an error
+  fail      ends with an error that needs a person
+  drop      loses the connection after a call, the first two times, then finishes
+  limit     reaches its usage limit for two minutes, the first time, then finishes
+  stuck     says nothing more and ignores Stop
+  die       ends in the middle, the first time
 Anything else is answered with a line that names the model.
 """
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -77,6 +82,19 @@ class Tools:
         return text
 
 
+def times(what):
+    """How often this has happened to this Streamerz: each try is a new process, so a file counts."""
+    path = os.path.join(tempfile.gettempdir(), f"pretend-agent-{what}-{os.getppid()}")
+    try:
+        with open(path) as file:
+            count = int(file.read())
+    except (OSError, ValueError):
+        count = 0
+    with open(path, "w") as file:
+        file.write(str(count + 1))
+    return count
+
+
 def answer(number, prompt):
     try:
         work(number, prompt)
@@ -88,7 +106,20 @@ def work(number, prompt):
     request = prompt.rsplit("Request:\n", 1)[-1].lower()
     reason = "end_turn"
     if "fail" in request:
-        return send({"id": number, "error": {"code": -32000, "message": "The pretend agent failed on purpose"}})
+        return send({"id": number, "error": {"code": -32000, "message": "Authentication required: the pretend agent failed on purpose"}})
+    if "drop" in request and times("drop") < 2:
+        Tools(servers[0]).call("list_actions", {})
+        say("I looked at your actions, and")
+        return send({"id": number, "error": {"code": -32603, "message": "Internal error", "data": "stream disconnected before completion"}})
+    if "limit" in request and times("limit") < 1:
+        until = time.strftime("%H:%M", time.localtime(time.time() + 120))
+        return send({"id": number, "error": {"code": -32603, "message": f"You've hit your usage limit. Try again at {until}."}})
+    if "die" in request.split() and times("die") < 1:
+        say("I am about to")
+        os._exit(1)
+    if "stuck" in request:
+        while True:
+            time.sleep(60)
     if "slow" in request:
         # Paragraphs and lists, as a real answer has: one endless paragraph is laid out again at every word.
         while not cancelled.is_set() and time.monotonic() < started + 60:

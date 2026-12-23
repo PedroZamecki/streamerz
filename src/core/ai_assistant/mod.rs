@@ -12,15 +12,20 @@ mod gate;
 mod models;
 mod notify;
 mod recipes;
+mod recovery;
 mod results;
 mod starters;
+mod store;
 mod turn;
 
 pub use gate::{approved, done, gate};
 pub use notify::status;
 use notify::Outcome;
 pub use recipes::{for_agents as recipes_for_agents, Custom as CustomRecipe};
+pub use recovery::resume_at_start;
+use recovery::{Parked, Request};
 use starters::starters;
+pub use store::wait_for_saves;
 use turn::send;
 
 use super::ai_context::{self, Packet, Refused};
@@ -234,6 +239,9 @@ fn mcp_url(engine: &Rc<Engine>) -> String {
 /// A context summary: its text and size, or why the page can't be sent.
 type Summary = Result<(String, usize, bool), Refused>;
 
+/// A chat, as it is kept on disk too (`store`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Session {
     id: String,
     title: String,
@@ -255,9 +263,27 @@ struct Session {
     /// The exact model that answered last, as the agent said it.
     answered: String,
     seq: u64,
+    /// The last request with all that went along, to go on with it.
+    #[serde(default)]
+    request: Option<Request>,
+    /// The last turn didn't end by itself: there is something to go on with.
+    #[serde(default)]
+    cut: bool,
+    /// Cut off, and what happens next (`recovery`).
+    #[serde(default)]
+    parked: Option<Parked>,
+    #[serde(default)]
+    luck: recovery::Luck,
+    /// When a turn of it was last known to run, for the next start: null while none does.
+    #[serde(default)]
+    running: Option<u64>,
 }
 
 impl Session {
+    /// It goes on by itself at a known time.
+    fn waits(&self) -> bool {
+        self.parked.as_ref().is_some_and(|parked| parked.at.is_some())
+    }
     fn bytes(&self) -> usize {
         self.entries.iter().map(|entry| entry.to_string().len()).sum()
     }
@@ -286,6 +312,15 @@ struct Turn {
     edits: Vec<(String, usize, String)>,
     /// Calls let through and not finished yet, with who agreed (see `prompts::Agreed`).
     open: Vec<(String, super::prompts::Agreed)>,
+    /// The agent said it can't go on, and what it knows of the usage limit.
+    failed: Option<String>,
+    limit: Option<Option<u64>>,
+    /// Let go by Streamerz itself, and why.
+    cut: Option<recovery::Why>,
+    /// When it was asked to end: an agent that doesn't is left behind.
+    leaving: Option<u64>,
+    /// It said or did something: whatever cuts it off now is a new trouble.
+    moved: bool,
     since: u64,
     /// What it does now and since when, when it last gave a sign of life, and when the window heard of one.
     phase: Phase,
@@ -337,6 +372,10 @@ struct Assistant {
     agents: Option<(std::time::Instant, Vec<Choice>)>,
     /// The window is told of new text soon (see `turn::streamed`).
     telling: bool,
+    /// Waits to go on with a chat that was cut off.
+    timer: Option<tokio::task::AbortHandle>,
+    /// When the chats were last written to disk.
+    saved_at: u64,
 }
 
 impl Assistant {
@@ -356,11 +395,18 @@ impl Assistant {
             outcome: None,
             agents: None,
             telling: false,
+            timer: None,
+            saved_at: 0,
         }
     }
     fn id(&mut self, prefix: &str) -> String {
         self.next += 1;
         format!("{prefix}{}", self.next)
+    }
+    /// The chat on screen.
+    fn active(&self) -> Option<&Session> {
+        let id = self.active.as_deref()?;
+        self.sessions.iter().find(|session| session.id == id)
     }
     fn session(&mut self, id: &str) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|session| session.id == id)
@@ -432,7 +478,7 @@ fn with<T>(engine: &Rc<Engine>, f: impl FnOnce(&mut Assistant) -> T) -> Option<T
     if !enabled(engine) {
         return None;
     }
-    STATE.with_borrow_mut(|state| Some(f(state.get_or_insert_with(Assistant::new))))
+    STATE.with_borrow_mut(|state| Some(f(state.get_or_insert_with(store::load))))
 }
 
 /// Runs `f` on the assistant if it exists (an event of a turn that outlived nothing).
@@ -451,6 +497,7 @@ fn stop_turn(assistant: &mut Assistant) -> Vec<u64> {
         return Vec::new();
     };
     turn.stopping = true;
+    turn.leaving.get_or_insert_with(crate::fmt::now_ms);
     turn.stop.notify_one();
     turn.pending.iter().map(|pending| pending.prompt).collect()
 }
@@ -462,10 +509,20 @@ fn decline(prompts: Vec<u64>) {
 }
 
 /// Turns the assistant off: the turn stops, its child goes, its questions close, and everything of it
-/// is let go.
+/// is let go. The chats stay on disk, and nothing goes on by itself.
 fn shut_down() {
     let taken = STATE.with_borrow_mut(Option::take);
     if let Some(mut assistant) = taken {
+        if let Some(timer) = assistant.timer.take() {
+            timer.abort();
+        }
+        for chat in &mut assistant.sessions {
+            chat.running = None;
+            if let Some(parked) = &mut chat.parked {
+                parked.at = None;
+            }
+        }
+        store::save(&mut assistant);
         let prompts = stop_turn(&mut assistant);
         if let Some(task) = assistant.turn.as_ref().and_then(|turn| turn.task.clone()) {
             task.abort();
@@ -546,6 +603,7 @@ fn state_name(assistant: &Assistant, has_agent: bool) -> &'static str {
         Some(turn) if !turn.pending.is_empty() => "review",
         Some(_) => "streaming",
         None if !has_agent => "no_agent",
+        None if assistant.active().is_some_and(|chat| chat.parked.is_some()) => "waiting",
         None if assistant.error.is_some() => "error",
         None => "ready",
     }
@@ -666,6 +724,7 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
             .map(|session| {
                 json!({"id": session.id, "title": session.title, "agentId": session.agent, "updatedAt": session.updated,
                     "running": assistant.turn.as_ref().is_some_and(|turn| turn.session == session.id),
+                    "waiting": session.waits(),
                     "shownAt": crate::fmt::shown_iso(&session.updated, true)})
             })
             .collect();
@@ -708,6 +767,7 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
             "turnId": assistant.turn.as_ref().map(|turn| turn.id.clone()), "seq": seq, "mode": mode.id(),
             "includeContext": settings.include_context, "context": context,
             "starters": starters(domain), "recipes": recipes::list(&settings), "timeline": timeline, "older": older,
+            "waiting": assistant.active().map_or(Value::Null, recovery::shown),
             "change": change, "draft": assistant.draft.as_ref().map(|(id, text, extra)| json!({"id": id, "text": text, "brief": !extra.is_null()})),
             "panel": {"w": settings.panel.0, "h": settings.panel.1},
             "limits": {"chats": CHATS, "records": RECORDS, "bytes": BUDGET},
@@ -731,7 +791,8 @@ fn new_session(assistant: &mut Assistant, agent: &str, settings: &Settings) -> S
             .iter()
             .enumerate()
             .filter(|(_, session)| busy.as_deref() != Some(session.id.as_str()))
-            .min_by(|a, b| a.1.updated.cmp(&b.1.updated))
+            // One that goes on by itself later goes last.
+            .min_by_key(|(_, session)| (session.waits(), session.updated.clone()))
             .map(|(index, _)| index)
         else {
             break;
@@ -761,6 +822,11 @@ fn new_session(assistant: &mut Assistant, agent: &str, settings: &Settings) -> S
         page: None,
         answered: String::new(),
         seq: 0,
+        request: None,
+        cut: false,
+        parked: None,
+        luck: Default::default(),
+        running: None,
     });
     assistant.active = Some(id.clone());
     id
@@ -852,20 +918,25 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
         "recipe_delete" => return recipes::delete(engine, string(value, "id")),
         "load_models" => return models::load(engine, string(value, "agentId")),
         "send" => return send(engine, value),
-        // The chat's last request again, as it was typed: after a failure, without retyping it.
+        // Goes on with a request that was cut off. One that ended is sent again, as it was typed.
         "retry" => {
             let session_id = string(value, "sessionId").to_owned();
-            let (text, recipe) = with(engine, |assistant| {
-                assistant.session(&session_id).and_then(|chat| {
-                    chat.entries
-                        .iter()
-                        .rev()
-                        .find(|entry| entry["kind"] == "user")
-                        .and_then(|entry| Some((entry["text"].as_str()?.to_owned(), entry["recipeId"].clone())))
-                })
+            let (cut, last) = with(engine, |assistant| {
+                let chat = assistant.session(&session_id)?;
+                let last = chat
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|entry| entry["kind"] == "user")
+                    .and_then(|entry| Some((entry["text"].as_str()?.to_owned(), entry["recipeId"].clone())));
+                Some((chat.cut && chat.request.is_some(), last))
             })
             .flatten()
             .ok_or(tr("ai.retry.none"))?;
+            if cut {
+                return turn::go_on(engine, &session_id, false);
+            }
+            let (text, recipe) = last.ok_or(tr("ai.retry.none"))?;
             let mut again = value.clone();
             again["text"] = text.into();
             again["recipe"] = recipe;
@@ -900,6 +971,7 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
     }
     let mut prompts = Vec::new();
     let mut allowed = None;
+    let mut resume = None;
     let result = with(engine, |assistant| -> Result<Value, String> {
         let done = json!({"state": "done"});
         let result = match action {
@@ -926,7 +998,8 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned)
                     .or_else(|| assistant.active.clone());
-                if let Some(chat) = id.and_then(|id| assistant.session(&id)) {
+                let picked = id.as_deref();
+                if let Some(chat) = picked.and_then(|id| assistant.session(id)) {
                     if chat.agent != agent || chat.model != model {
                         chat.answered.clear();
                     }
@@ -935,9 +1008,19 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
                         chat.provider = None;
                         chat.page = None;
                     }
+                    let other = chat.agent != agent || chat.model != model;
                     chat.agent = agent.clone();
                     chat.model = model.clone();
                     chat.effort = effort.clone();
+                    // The one it waits for has reached its limit: another can go on now.
+                    if other
+                        && chat
+                            .parked
+                            .as_ref()
+                            .is_some_and(|parked| parked.why == recovery::Why::Limit)
+                    {
+                        resume = id;
+                    }
                 }
                 engine.change(|config| {
                     config.ai_assistant.default_agent = agent;
@@ -1000,6 +1083,14 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
             }
             "stop" => {
                 prompts = stop_turn(assistant);
+                // With nothing running, it stops the wait of a chat that was cut off.
+                let id = Some(string(value, "sessionId"))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| assistant.active.clone());
+                if let Some(id) = id.filter(|_| assistant.turn.is_none()) {
+                    recovery::let_be(assistant, &id);
+                }
                 done
             }
             "allow" | "decline" => {
@@ -1051,10 +1142,22 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
             }
             _ => return Err(format!("ai_assistant has no action {action}")),
         };
+        if matches!(
+            action,
+            "new_chat" | "pick" | "select_chat" | "rename_chat" | "delete_chat" | "set_mode" | "stop"
+        ) {
+            store::save(assistant);
+        }
         assistant.changed();
         Ok(result)
     })
     .ok_or(tr("ai.off"))?;
+    if matches!(action, "delete_chat" | "stop") {
+        recovery::schedule(engine);
+    }
+    if let Some(id) = resume {
+        turn::go_on(engine, &id, false)?;
+    }
     decline(prompts);
     if let Some(prompt) = allowed {
         super::prompts::answer(prompt, json!(true))?;

@@ -25,6 +25,9 @@ pub enum Event {
     Provider(String),
     /// It stopped with an error.
     Failed(String),
+    /// The account's usage limit was reached, and when it ends (Unix seconds) if it said. `waiting`: the
+    /// agent sits there until then, and is let go instead.
+    Limit { until: Option<u64>, waiting: bool },
     /// The exact model that answers, as its maker names it.
     Model(String),
     /// What it does between its words and calls: it is there and working.
@@ -345,6 +348,19 @@ pub struct Parse {
     streamed: bool,
     /// The tool whose arguments are being written, and their size.
     preparing: Option<(String, usize)>,
+    /// What went wrong, until the turn's end says whether the agent got past it.
+    trouble: Option<String>,
+}
+
+/// The time a usage limit ends, wherever an agent puts it.
+fn resets_at(value: &Value) -> Option<u64> {
+    match value {
+        Value::Object(fields) => ["resetsAt", "resets_at"]
+            .iter()
+            .find_map(|key| fields.get(*key)?.as_u64())
+            .or_else(|| fields.values().find_map(resets_at)),
+        _ => None,
+    }
 }
 
 impl Parse {
@@ -378,6 +394,11 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
                 }
                 Some("status") if value["status"] == "requesting" => out.push(Event::Sign(Sign::Waiting)),
                 Some("thinking_tokens") => out.push(Event::Sign(Sign::Thinking)),
+                // It would wait for the limit to end with everything loaded: Streamerz waits instead.
+                Some("api_retry") if resets_at(&value).is_some() => out.push(Event::Limit {
+                    until: resets_at(&value),
+                    waiting: true,
+                }),
                 Some("api_retry") => out.push(Event::Sign(Sign::Retrying(
                     value["attempt"].as_u64().unwrap_or(1),
                     value["max_retries"].as_u64().unwrap_or(0),
@@ -423,6 +444,12 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
                 _ => {}
             }
         }
+        Some("rate_limit_event") if value["rate_limit_info"]["status"] == "rejected" => out.push(Event::Limit {
+            until: resets_at(&value),
+            waiting: false,
+        }),
+        // Its own words for a failure, not an answer: the result says it again.
+        Some("assistant") if value["error"].is_string() => {}
         Some("assistant") => {
             for part in value["message"]["content"].as_array().into_iter().flatten() {
                 match part["type"].as_str() {
@@ -468,6 +495,13 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
     out
 }
 
+/// "Reconnecting... 2/5" is Codex at work on a lost connection, not an error: the attempt, and of how many.
+fn reconnecting(said: &str) -> Option<(u64, u64)> {
+    let rest = said.strip_prefix("Reconnecting...")?.trim_start();
+    let (attempt, of) = rest.split_whitespace().next().unwrap_or_default().split_once('/')?;
+    Some((attempt.parse().ok()?, of.parse().ok()?))
+}
+
 /// One line of `codex exec --json` (the item events, and the older `msg` ones).
 pub fn parse_codex(line: &str, state: &mut Parse) -> Vec<Event> {
     let mut out = Vec::new();
@@ -502,10 +536,20 @@ pub fn parse_codex(line: &str, state: &mut Parse) -> Vec<Event> {
                 result_text(&item["error"]["message"])
             },
         }),
-        (Some("turn.failed"), _) => out.push(Event::Failed(
-            value["error"]["message"].as_str().unwrap_or("error").to_owned(),
-        )),
-        (Some("error"), _) => out.push(Event::Failed(value["message"].as_str().unwrap_or("error").to_owned())),
+        (Some("turn.failed"), _) => {
+            state.trouble = None;
+            out.push(Event::Failed(
+                value["error"]["message"].as_str().unwrap_or("error").to_owned(),
+            ));
+        }
+        (Some("turn.completed"), _) => state.trouble = None,
+        (Some("error"), _) => {
+            let said = value["message"].as_str().unwrap_or("error");
+            match reconnecting(said) {
+                Some((attempt, of)) => out.push(Event::Sign(Sign::Retrying(attempt, of))),
+                None => state.trouble = Some(said.to_owned()),
+            }
+        }
         _ => {
             if value["msg"]["type"] == "agent_message" {
                 state.text(value["msg"]["message"].as_str().unwrap_or_default(), &mut out);
@@ -633,7 +677,12 @@ async fn lines(
         tokio::select! {
             line = reader.next_line() => match line {
                 Ok(Some(line)) => parse(&line, &mut state).into_iter().for_each(|event| sink(event)),
-                Ok(None) => return Ok(false),
+                Ok(None) => {
+                    if let Some(trouble) = state.trouble.take() {
+                        sink(Event::Failed(trouble));
+                    }
+                    return Ok(false);
+                }
                 Err(error) => return Err(error.to_string()),
             },
             _ = stop.notified() => return Ok(true),
@@ -721,7 +770,12 @@ async fn acp_answer<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         };
         if message["id"] == id && message.get("method").is_none() {
             if let Some(error) = message.get("error") {
-                return Err(error["message"].as_str().unwrap_or("error").to_owned());
+                // What went wrong is often only in the data ("Internal error" beside it).
+                let said = error["message"].as_str().unwrap_or("error");
+                return Err(match result_text(&error["data"]) {
+                    more if more.is_empty() || more.contains(said) && more.len() < said.len() + 3 => said.to_owned(),
+                    more => format!("{said}: {}", more.chars().take(600).collect::<String>()),
+                });
             }
             return Ok(message["result"].clone());
         }
@@ -1270,6 +1324,61 @@ pub mod tests {
             (codex, acp),
             (vec![Event::Sign(Sign::Thinking)], vec![Event::Sign(Sign::Thinking)])
         );
+    }
+
+    #[test]
+    fn a_usage_limit_is_told_from_an_answer_and_says_when_it_ends() {
+        let mut state = Parse::default();
+        let limit = |until, waiting| Event::Limit { until, waiting };
+        let mut claude = |line: &str| parse_claude(line, &mut state);
+        assert_eq!(
+            claude(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1790000000}}"#),
+            [limit(Some(1_790_000_000), false)]
+        );
+        assert_eq!(
+            claude(
+                r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1790000000}}"#
+            ),
+            []
+        );
+        // It would sit there until then.
+        assert_eq!(
+            claude(r#"{"type":"system","subtype":"api_retry","attempt":1,"error":{"resets_at":1790000000}}"#),
+            [limit(Some(1_790_000_000), true)]
+        );
+        // The notice of a failure isn't something the assistant said.
+        assert_eq!(
+            claude(
+                r#"{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your limit"}]}}"#
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn codex_getting_past_a_lost_connection_is_no_failure() {
+        let mut state = Parse::default();
+        assert_eq!(
+            parse_codex(
+                r#"{"type":"error","message":"Reconnecting... 2/5 (stream closed)"}"#,
+                &mut state
+            ),
+            [Event::Sign(Sign::Retrying(2, 5))]
+        );
+        // An error is only one once nothing better follows it.
+        assert_eq!(
+            parse_codex(r#"{"type":"error","message":"stream lost"}"#, &mut state),
+            []
+        );
+        assert_eq!(state.trouble.as_deref(), Some("stream lost"));
+        parse_codex(r#"{"type":"turn.completed"}"#, &mut state);
+        assert_eq!(state.trouble, None);
+        parse_codex(r#"{"type":"error","message":"stream lost"}"#, &mut state);
+        assert_eq!(
+            parse_codex(r#"{"type":"turn.failed","error":{"message":"offline"}}"#, &mut state),
+            [Event::Failed("offline".into())]
+        );
+        assert_eq!(state.trouble, None, "said once");
     }
 
     #[test]

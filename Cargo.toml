@@ -39,6 +39,8 @@ regex-lite = "0.1"
 # HTTPS with the OS TLS (SChannel / OpenSSL); the same crates tokio-tungstenite uses for wss://.
 native-tls = "0.2"
 tokio-native-tls = "0.3"
+# Already in the build through tokio (same version): how soon the system notices a dead connection (listen.rs).
+socket2 = { version = "0.6", features = ["all"] }
 serde = { workspace = true }
 # Plugins (WebAssembly), interpreted: nothing is loaded until a plugin is turned on. Portable dispatch:
 # the tail-call one overflowed the stack at opt-level 0 (dev builds and tests).
@@ -112,6 +114,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Recovery",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

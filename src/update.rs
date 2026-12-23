@@ -948,6 +948,9 @@ pub async fn watch(engine: std::rc::Rc<crate::engine::Engine>) {
     }
 }
 
+/// What an AppImage tells its own children.
+pub const APPIMAGE_VARS: [&str; 4] = ["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
+
 /// Starts the new build and quits this one.
 pub fn restart() {
     match launch_replacement() {
@@ -984,10 +987,14 @@ fn launch_replacement_with(
 ) -> Result<(), String> {
     let exe = exe.ok_or("Could not restart Streamerz. Its executable path is unavailable.")?;
     let mut cmd = std::process::Command::new(&exe);
-    cmd.args(std::env::args_os().skip(1).filter(|a| a != "--restart-handover"));
+    cmd.args(
+        std::env::args_os()
+            .skip(1)
+            .filter(|a| a != "--restart-handover" && a != crate::comeback::FLAG),
+    );
     cmd.arg("--restart-handover");
     // The AppImage this ran from mounted itself and told its children where; the new one makes its own.
-    for v in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+    for v in APPIMAGE_VARS {
         cmd.env_remove(v);
     }
     spawn(&mut cmd).map_err(|e| format!("Could not restart Streamerz ({}): {e}", exe.display()))
