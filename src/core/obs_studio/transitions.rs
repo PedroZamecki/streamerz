@@ -588,7 +588,7 @@ async fn list(engine: &Engine, port: &dyn ObsPort, conn: &str, snap: &Snap) -> R
 }
 
 /// A file as `overlay/file`, the path of one of this computer, or a sound of the pack.
-fn file(engine: &Engine, named: &str) -> Result<PathBuf, String> {
+pub(super) fn file(engine: &Engine, named: &str) -> Result<PathBuf, String> {
     let named = named.trim();
     let missing = || trf("transitions.no_file", &[("file", named)]);
     if Path::new(named).is_absolute() {
@@ -605,7 +605,7 @@ fn file(engine: &Engine, named: &str) -> Result<PathBuf, String> {
         .ok_or_else(missing)
 }
 
-fn contents(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn contents(path: &Path) -> Result<Vec<u8>, String> {
     let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let large = std::fs::metadata(path).is_ok_and(|m| m.len() > FILE);
     if large {

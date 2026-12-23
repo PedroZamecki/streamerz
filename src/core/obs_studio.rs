@@ -15,6 +15,7 @@
 mod build;
 mod create;
 mod feed;
+mod lighter;
 mod links;
 mod module;
 mod profiler;
@@ -2300,7 +2301,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
     );
     let module = module::model(chosen.as_ref());
     let strain = strain::step(conn_id.as_deref());
-    let notice = strain::notice(strain).or_else(|| {
+    let notice = strain::notice(strain).or_else(|| lighter::notice(engine, conn_id.as_deref()?)).or_else(|| {
         let config = engine.config();
         snap.and_then(|_| module::notice(&module, config.window.studio_view.module_note.as_deref()))
     });
@@ -2311,6 +2312,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "module":module,
         "nativeLinks":snap.is_some_and(|s| s.native_links.is_some()),
         "profile":profiler::latest(conn_id.as_deref()),
+        "lighter":conn_id.as_deref().map(|c| lighter::model(engine, c)),
         "version": 1, "revision": snap.as_ref().map_or(0, |s| s.revision), "state": state,
         "connections": conns, "connectionId": conn_id,
         "generation": conn_id.as_deref().map(generation),
@@ -3014,6 +3016,7 @@ pub fn handles(action: &str) -> bool {
         "doctor.",
         "cutout.",
         "transition.",
+        "lighter.",
     ]
     .iter()
     .any(|p| action.starts_with(p))
@@ -3043,6 +3046,9 @@ fn side_effect(action: &str) -> bool {
             | "cutout.reconcile"
             | "transition.list"
             | "transition.preview"
+            | "lighter.list"
+            | "lighter.check"
+            | "lighter.stop"
     )
 }
 
@@ -3375,6 +3381,9 @@ async fn run_inner(
         "scene.link" => return links::set(engine, &conn, item_id, value).await,
         _ if action.starts_with("transition.") => {
             return Box::pin(transitions::run(engine, &conn, action, item_id, value)).await
+        }
+        _ if action.starts_with("lighter.") => {
+            return Box::pin(lighter::run(engine, &conn, action, value, origin)).await
         }
         "studio.build" => return Box::pin(build::build(engine, &conn, value, origin)).await,
         "scene.inspect" => {

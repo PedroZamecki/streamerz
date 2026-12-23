@@ -88,6 +88,11 @@ late rather than never, and speak up only when a person has to do something.
   the hidden browser that drew a second copy of every overlay only runs when picked. The page watches OBS's late
   frames, slows down and pauses by itself when OBS falls behind, and says so. A missing or old module is said on the
   page, with its button. `dev/stream-cost.py` measures it with a real OBS on the real graphics card.
+- [x] **Overlays that never change become films** (decided 2026-12-23, "Make OBS lighter"): Streamerz looks at every overlay
+  page OBS shows, and draws the ones nothing can change once, as a film that loops or as a picture, in the same place.
+  With the module they are films of our own format, which cost OBS about a tenth of the page and may be see-through;
+  without it, H.264. It asks first, everything can be put back, and the assistant offers it after making a look.
+- [x] **Transitions on the vertical canvas too**: they follow the main ones, with a tall film for each stinger.
 - [x] **Development builds use the add-ons built beside them** (`src/addons/local.rs`), labelled as such, with a switch
   and `STREAMERZ_ADDONS` for the released ones.
 - [x] **Performance pass** with measured before and after numbers, trade-offs written down (`docs/PERFORMANCE-1.16.md`).

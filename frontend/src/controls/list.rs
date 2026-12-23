@@ -377,8 +377,9 @@ impl List {
         pct.is_finite().then_some(pct.clamp(0.0, 100.0) as f32)
     }
 
-    /// Shared live progress bar for lists with background work (e.g. voice downloads).
-    fn progress_bar(progress: &Value, cx: &App) -> Option<AnyElement> {
+    /// Shared live progress bar for background work (a voice's download, films being drawn): `label`,
+    /// `percent` and the `icon` of what goes on.
+    pub(crate) fn progress_bar(progress: &Value, cx: &App) -> Option<AnyElement> {
         let percent = Self::progress_percent(progress)?;
         let label = progress["label"].as_str().unwrap_or_default().to_owned();
         let pct_text = format!("{}%", percent.round() as u32);
@@ -413,7 +414,10 @@ impl List {
                                 .flex_1()
                                 .child(
                                     Icon::empty()
-                                        .path("icons/download.svg")
+                                        .path(SharedString::from(format!(
+                                            "icons/{}.svg",
+                                            progress["icon"].as_str().unwrap_or("download")
+                                        )))
                                         .size(px(13.))
                                         .text_color(cx.theme().primary),
                                 )

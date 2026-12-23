@@ -771,7 +771,7 @@ fn every_recipe_is_whole_and_names_only_tools_that_exist() {
     let engine = engine(false);
     let settings = Settings::default();
     let listed = recipes::list(&settings);
-    assert_eq!(listed.len(), 15);
+    assert_eq!(listed.len(), 16);
     for recipe in &listed {
         for key in ["label", "about", "categoryLabel", "prompt"] {
             assert!(!recipe[key].as_str().unwrap().is_empty(), "{}: {key}", recipe["id"]);
@@ -832,7 +832,7 @@ fn a_recipe_sends_its_steps_and_the_streamer_keeps_their_own() {
         act(&engine, "recipe_save", &changed, true).unwrap();
         let model = read(&engine, &json!({}));
         assert_eq!(model["recipes"][0]["label"], "Ours");
-        assert_eq!(model["recipes"].as_array().unwrap().len(), 16);
+        assert_eq!(model["recipes"].as_array().unwrap().len(), 17);
         assert_eq!(
             recipes_for_agents(&engine, id.as_str().unwrap()).unwrap()["steps"],
             "1. Do it."

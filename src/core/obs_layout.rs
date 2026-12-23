@@ -114,7 +114,7 @@ pub fn category(kind: &str, source_type: &str, is_group: bool) -> &'static str {
         | "pipewire-screen-capture-source"
         | "screen_capture" => "screen",
         "window_capture" | "xcomposite_input" | "pipewire-window-capture-source" => "window",
-        "ffmpeg_source" | "vlc_source" => "media",
+        "ffmpeg_source" | "vlc_source" | "streamerz_film" => "media",
         "image_source" | "slideshow" => "image",
         "text_gdiplus" | "text_ft2_source" | "text_pango_source" => "text",
         "browser_source" => "browser",
@@ -287,6 +287,12 @@ pub(crate) fn overlay_of(url: &str, ours: &Ours) -> Option<String> {
     browser_target(url, None, ours)["overlay"]["name"]
         .as_str()
         .map(str::to_owned)
+}
+
+/// The overlay and the file of it that a browser source's address shows.
+pub(crate) fn overlay_page(url: &str, ours: &Ours) -> Option<(String, String)> {
+    let shown = &browser_target(url, None, ours)["overlay"];
+    Some((shown["name"].as_str()?.to_owned(), shown["file"].as_str()?.to_owned()))
 }
 
 /// A browser source's address, cut to what is safe to show: a Streamerz overlay (its name, file and

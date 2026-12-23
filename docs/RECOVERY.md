@@ -52,10 +52,13 @@ happens twice?
 | OBS, Streamlabs Desktop | closed, restarted, its computer off or asleep | connects again when it is back; a computer gone without a word is noticed within about a minute |
 | OBS during a stream | it falls behind while the Stream page or the overlay editor shows a picture | the picture slows down in steps, then pauses, and the page says so. It speeds up again once OBS kept up, waiting longer each time that was too soon |
 | OBS's picture on the Stream page | OBS closes, or crashes with a view open | the view ends within seconds and another opens when OBS is back. The shared memory has no name once opened, so nothing is left behind |
-| sound levels on the Stream page | OBS closes, or lets the shared memory go | they stand still for three seconds, then are asked for again. Without the module, or when it can't be opened, they come through the connection |
-| a transition for the vertical canvas | Aitum Vertical isn't there, is live, or refuses it | OBS's own transition is set all the same, and the vertical one says why. "Use there too" does only what's missing |
 | | the graphics card can't show OBS's textures | the view goes through memory instead, and if that can't be read either, screenshots |
 | | OBS never sends the textures | the socket is ours and is only read, never waited for: the view opens again through memory |
+| sound levels on the Stream page | OBS closes, or lets the shared memory go | they stand still for three seconds, then are asked for again. Without the module, or when it can't be opened, they come through the connection |
+| a transition for the vertical canvas | Aitum Vertical isn't there, is live, or refuses it | OBS's own transition is set all the same, and the vertical one says why. "Use there too" does only what's missing |
+| an overlay page made a film (Make OBS lighter) | Streamerz or OBS ends halfway, or OBS refuses a step | what is done is on disk before OBS hears of it: a swap that fails is put back at once, or later with "Put it back". A film that was never finished is deleted |
+| | its overlay changes | OBS shows the older look, and the Stream page says so with a button that makes it again |
+| a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
 | Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |

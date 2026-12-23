@@ -106,6 +106,43 @@ real GPU. Percent of one core, two runs each; the overlay editor one run each.
 - Every other page was at 0% when nothing moves, and Chat at 20 messages a second took 6% and 11%
   (program and window, a test build).
 
+## The window while OBS's picture moves
+
+The page was drawn again as a whole for every picture of OBS. Now new pictures and sound levels go straight to the
+layer that shows them. Release builds on the real GPU, two canvases that move, OBS module 1.1.0, percent of one core:
+
+| | Before | After |
+|---|---:|---:|
+| Window | 15 to 21% | 3.5 to 4.5% |
+| Program | 1% | 0.5 to 0.7% |
+
+- Sound levels are read from memory the module shares, not from 20 messages a second, and several questions to OBS go in
+  one message.
+- Building the drawing crates for speed (`opt-level = 3`) made no difference worth its 9.5 MB.
+
+## Overlay pages in OBS
+
+What one full-screen source (1920x1080, OBS at 30 pictures a second) adds to a private OBS, which takes 3% of a core and
+1% of the graphics card with nothing in it:
+
+| Source | CPU | GPU |
+|---|---:|---:|
+| Page that paints a moving background, alone in OBS | 35% | 7 to 14% |
+| Page that never moves | 8% | 2% |
+| See-through VP9 video | 90% | |
+| H.264 video, 30 pictures a second, by the graphics card | 15 to 23% | 13% |
+| Streamerz film, 20 to 30 a second | 3% | 1 to 2% |
+| Streamerz film, see-through | 5% | 2% |
+| Picture | 1% | 0% |
+
+- Most of a video's cost is bringing each decoded picture back from the card, copying it twice and sending it there
+  again. A film for the module skips all of it.
+- OBS's own mixer draws a meter for every video, a fifth of its cost: silent ones are hidden from the mixer.
+- A whole look with `dev/test-lighter.py` (4 pages on each of two canvases, chat left as a page): OBS went from 79% to
+  23% of a core and from 15% to 8% of the card. A real theme's backgrounds and frames: 75% to 41%, where what is left
+  is a chat page that never rests.
+- A film of 10 seconds takes about 25 seconds to make and 7 to 70 MB of disk.
+
 ## First pass: method
 
 - Bench: the same small test compiled into the code before (`d54d96d3`) and after, `ci-test` profile

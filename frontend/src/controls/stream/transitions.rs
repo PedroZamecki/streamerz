@@ -142,7 +142,7 @@ impl Sections {
             })
             .collect::<Vec<_>>();
         let parts: &[f32] = if tall.is_object() {
-            &[0.42, 0.33, 0.25]
+            &[0.4, 0.31, 0.29]
         } else {
             &[0.56, 0.44]
         };

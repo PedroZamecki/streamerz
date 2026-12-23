@@ -639,6 +639,11 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 
 - **Transitions** (`controls/stream/transitions.rs`): a dialog from the top bar, and a Transition submenu on
   main scenes. New stinger shows its frames as soon as it opens and after each change of look.
+- **Make OBS lighter** (`controls/stream/lighter.rs`): each row is ticked when it is worth it, with what it takes now
+  and after under its name. What was made is a table below, each row with "Put it back". Looking starts by itself when
+  the dialog opens, and the work goes on when it is closed.
+- **The Stream page's top bar** has buttons for what is used during a stream. What is needed now and then
+  (transitions, performance, lighter, plugins) is in the menu at its end, with words. A new tool goes there.
 - **Add-ons** (`core/addons.rs`): every download in one sections page. A row says its state; one on its way has a
   bar and Cancel, one that failed says why and has Try again. Anything new that Streamerz downloads goes here.
 

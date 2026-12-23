@@ -193,6 +193,7 @@ const MIXED: &[&str] = &[
     "overlay_generate",
     "overlay_history",
     "obs_transitions",
+    "obs_lighter",
 ];
 
 /// The tools the Tool explorer may run as a Test call: reads of local state that start nothing,
@@ -331,7 +332,7 @@ pub fn classify(name: &str, args: &Value) -> Class {
             return Class::Refuse("local image files are not available to the assistant")
         }
         // Its frames come back as a picture.
-        "obs_transitions" if ["logo", "path"].iter().any(|key| outside(&args[*key])) => {
+        "obs_transitions" | "obs_lighter" if ["logo", "path", "sound"].iter().any(|key| outside(&args[*key])) => {
             return Class::Refuse(
                 "files outside Streamerz are not available to the assistant: use one of an overlay's, as overlay/file",
             )
@@ -380,6 +381,7 @@ pub fn classify(name: &str, args: &Value) -> Class {
                 "kick_follows" => matches!(op(args), "" | "status"),
                 "overlay_preview" => op(args) == "status",
                 "obs_transitions" => matches!(op(args), "list" | "preview"),
+                "obs_lighter" => matches!(op(args), "list" | "check" | "stop"),
                 _ => false,
             };
             // Anything but a read of a mixed tool may change something outside: asked every time.

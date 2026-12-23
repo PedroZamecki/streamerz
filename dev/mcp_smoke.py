@@ -72,6 +72,7 @@ def check_core(call, active_config):
                for issue in preflight['issues']), preflight
     call('obs_outputs', expected_error='OBS is not connected')
     call('obs_transitions', expected_error='Connect OBS first', op='list')
+    call('obs_lighter', expected_error='Connect OBS first', op='check')
     call('obs_transitions', expected_error=True, op='preview', style='nothing')
     call('obs_layout', expected_error='OBS is not connected')
     call('obs_stage_shot', expected_error='OBS is not connected', pattern='dark', outline=True)

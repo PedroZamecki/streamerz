@@ -101,6 +101,26 @@ A stinger is a page drawn frame by frame in a hidden Chromium browser and saved 
 at the canvas's size. OBS plays the file: nothing of Streamerz runs during the transition. The files stay in
 the `stingers` folder beside your settings, and editing one there makes it again.
 
+The vertical canvas of Aitum Vertical has transitions of its own. With **Use the same transition on the vertical
+canvas** on, picking or adding one does the same there, and a new stinger gets a second film as tall as that canvas.
+One made before gets it with **Use there too**. OBS refuses changes there while Aitum streams or records.
+
+## Films in the place of pages
+
+A browser source works all the time, even for a background that only goes round. **Make OBS lighter** (the menu at the
+top of the Stream page, or the assistant) looks at each overlay page OBS shows. One that nothing can change (no chat,
+events, clock, network or media) is drawn once in a hidden Chromium browser and becomes a film that loops, or a picture
+when it never moves. It takes the page's name, place, size and filters on every canvas. The page stays in the scene,
+hidden and not loaded, as "Name (page)", so **Put it back** is exact.
+
+With the module, OBS plays the film as the source **Streamerz film** (`streamerz_film`): its pictures are kept the way
+graphics cards read them, so nothing is decoded, and it may be see-through. Without it, a film is an H.264 video and
+see-through ones stay pages. A film with a sound (rare, asked for through the assistant) is always a video.
+
+The films are in `films` beside your settings, with what was done in `made.json`. When an overlay changes, the page says
+that its film shows the older look, and **Make it again** draws it anew. Nothing is done while OBS is live or
+recording. If you remove the module, put the pages back first: OBS shows nothing for a source it doesn't know.
+
 ## Interpret a sample
 
 - At 60 FPS each frame has about 16.7 ms. A row is flagged when its CPU or GPU

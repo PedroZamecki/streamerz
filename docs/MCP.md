@@ -258,6 +258,10 @@ form on the current sections page, allowing offline layout checks without connec
 - `stream_studio`: reads the connected OBS Studio state for Stream Studio (horizontal and Aitum Vertical
   canvases, scenes, layers, audio mixer, multistream destinations, Plugin Doctor checks and cutout wizard
   state) without capturing OBS frames.
+- `obs_lighter`: `check` (what can make OBS lighter: overlay pages nothing changes as a looping film or a
+  picture, and settings that cost for nothing), `list`, `apply` and `undo` with `ids`, `again` (a film whose
+  overlay changed since) and `stop`. `check` changes nothing in OBS. A film can have a `sound`. Refused while OBS
+  is live or recording. The recipe `lighter` has the steps.
 - `obs_transitions`: `list` (the transitions, the one in use, its time and each scene's own), `use`, `duration`,
   `scene` (one scene's own), `set` (settings of one), `remove`, `preview` and `stinger`. A stinger comes from a
   style with colours, words, a picture and a sound, or from a page of your own in `html`. `preview` answers with

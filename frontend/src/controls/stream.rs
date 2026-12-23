@@ -3,6 +3,8 @@
 mod dock;
 #[path = "stream/feed.rs"]
 mod feed;
+#[path = "stream/lighter.rs"]
+mod lighter;
 #[path = "stream/live.rs"]
 pub(crate) mod live;
 #[path = "stream/performance.rs"]
@@ -43,6 +45,8 @@ pub(super) struct Studio {
     tables: HashMap<&'static str, Entity<TableState<Rows>>>,
     forms: HashMap<String, Entity<Form>>,
     stinger: transitions::Stinger,
+    /// What the person ticked or unticked of what can make OBS lighter.
+    lighter: HashMap<String, bool>,
     faders: HashMap<String, Fader>,
     meter_ticket: Option<String>,
     moving: bool,
@@ -672,6 +676,7 @@ impl Sections {
         let mut v = b["value"].clone();
         match id {
             "local.performance" => self.performance_dialog(window, cx),
+            "local.lighter" => self.lighter_dialog(window, cx),
             "local.links" => self.links_dialog(&b, window, cx),
             "local.transitions" => self.transitions_dialog(window, cx),
             "local.stinger" => {
@@ -3556,14 +3561,18 @@ impl Sections {
             &self.studio.selected,
             json!({"canvasId":self.studio.canvas}),
         ));
+        // What is needed now and then has its words in a menu.
+        let mut more = vec![];
         if !manager && st["transitions"].is_object() {
-            commands.push(local("local.transitions", "transitions.title", "film"));
+            more.push(local("local.transitions", "transitions.title", "film"));
         }
         if st["connectionId"].is_string() {
-            commands.push(local("local.performance", "studio.profile", "gauge"));
+            more.push(local("local.performance", "studio.profile", "gauge"));
+            more.push(local("local.lighter", "lighter.title", "feather"));
         }
-        commands.push(local("local.doctor", "doctor.title", "puzzle"));
+        more.push(local("local.doctor", "doctor.title", "puzzle"));
         if width < 800. {
+            commands.append(&mut more);
             bar = bar.child(menu_button("studio-tools", "studio.controls", "ellipsis", commands, cx));
         } else {
             for b in commands {
@@ -3576,12 +3585,13 @@ impl Sections {
                         && text(&b["id"]) == "everywhere.review";
                 bar = bar.child(button(b, !show, cx));
             }
+            bar = bar.child(menu_button("studio-more", "studio.tools", "ellipsis", more, cx));
         }
         bar
     }
 
     fn canvas_picker(&self, st: &Value, c: &Value, width: f32, cx: &Context<Self>) -> Div {
-        let mut tools = row().gap(px(SPACE_XS));
+        let mut tools = row().flex_nowrap().flex_shrink_0().gap(px(SPACE_XS));
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));
         let pair = vertical["inspectedId"].is_string();
         if pair {
@@ -3784,6 +3794,9 @@ impl Sections {
                     false,
                     cx,
                 ));
+            }
+            "lighter" => {
+                line = line.child(button(local("local.lighter", "lighter.open", "feather"), false, cx));
             }
             _ => {}
         }
