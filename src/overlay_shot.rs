@@ -185,7 +185,18 @@ pub async fn take(ask: Ask, ready: impl FnOnce()) -> Result<Value, String> {
 /// A Chromium browser found on this computer, started with no window, a profile of its own (removed
 /// with it) and its debugging socket open.
 pub(crate) fn launch(width: u32, height: u32, mute: bool) -> Result<Browser, String> {
-    launch_with(width, height, mute, &[])
+    launch_with(width, height, mute, drawn_by())
+}
+
+/// What a browser with no window draws 3D with. Chromium on Linux gives such pages no WebGL unless it is
+/// told: a 3D overlay then drew itself on the processor. Mesa's own software driver answers when there is
+/// no graphics card.
+fn drawn_by() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["--use-angle=gl"]
+    } else {
+        &[]
+    }
 }
 
 /// `launch`, with `extra` switches for the browser.
@@ -933,6 +944,11 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_with_no_window_can_draw_in_3d() {
+        assert_eq!(!drawn_by().is_empty(), cfg!(target_os = "linux"));
+    }
+
     #[test]
     fn a_killed_streamerz_leaves_no_browser_folder_behind_but_a_running_ones_stay() {
         let dir = std::env::temp_dir().join(format!("streamerz-sweep-test-{}", std::process::id()));
