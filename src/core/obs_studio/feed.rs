@@ -1,6 +1,6 @@
 //! OBS's own picture of a scene on the Stream page, through the Streamerz module: OBS draws the scene
 //! small on the graphics card it already uses and shares it in memory (docs/PROTOCOL.md of streamerz-obs).
-//! This only opens and closes the views; the window reads them, so a picture crosses no pipe or socket.
+//! The mixer's sound levels come the same way. This only opens and closes them; the window reads them, so a picture crosses no pipe or socket.
 use super::*;
 
 /// The longest side of a picture, by the quality picked (low, normal, high).
@@ -93,6 +93,30 @@ pub(super) async fn open(
     Some(got)
 }
 
+/// The sound levels of the mixer's inputs in memory, which the window reads by itself. None when this OBS
+/// can't: then OBS sends them.
+pub(super) async fn levels(engine: &Engine, conn: &str) -> Option<Value> {
+    let chosen = chosen(engine).filter(|c| c.id == conn)?;
+    if offered(Some(&chosen)) != Offer::Yes || module::model(Some(&chosen))["levels"] != true {
+        return None;
+    }
+    let port = connected(engine, conn).ok()?;
+    let inputs: Vec<(String, String)> = SNAP.with_borrow(|all| {
+        let mixer = all.get(conn).map(|s| &s.mixer)?;
+        Some(mixer.iter().map(|c| (oid("a", &[&c.name]), c.uuid.clone())).collect())
+    })?;
+    read_levels(port.as_ref(), conn, &inputs).await
+}
+
+async fn read_levels(port: &dyn ObsPort, conn: &str, inputs: &[(String, String)]) -> Option<Value> {
+    let asked: Vec<_> = inputs.iter().map(|(_, uuid)| json!({"uuid": uuid})).collect();
+    let got = module::call(port, conn, "levels_open", json!({"inputs": asked}))
+        .await
+        .ok()?;
+    let ids: Vec<_> = inputs.iter().map(|(id, _)| id).collect();
+    (got["state"] == "ready" && got["count"] == ids.len()).then(|| json!({"name": got["name"], "inputs": ids}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +158,24 @@ mod tests {
                 json!({"responseData":{"state":"no_scene"}}),
             );
             assert!(open(&obs, "c", "feed-main", "gone", None, None, &view).await.is_none());
+        });
+    }
+
+    #[test]
+    fn levels_come_through_memory_only_from_an_obs_that_has_them_for_every_input() {
+        crate::engine::tests::run(async {
+            let obs = crate::ports::fakes::FakeObs::default();
+            let answer = |v: Value| obs.answer("CallVendorRequest#streamerz/levels_open", json!({"responseData": v}));
+            let inputs = [("a".to_owned(), "mic".to_owned()), ("b".to_owned(), String::new())];
+            answer(json!({"state":"ready","name":"/streamerz-levels-1","count":2}));
+            let got = read_levels(&obs, "c", &inputs).await.unwrap();
+            assert_eq!(got, json!({"name":"/streamerz-levels-1","inputs":["a","b"]}));
+            assert_eq!(
+                obs.requests("CallVendorRequest")[0]["requestData"],
+                json!({"inputs":[{"uuid":"mic"},{"uuid":""}]})
+            );
+            answer(json!({"state":"no_input"}));
+            assert!(read_levels(&obs, "c", &inputs).await.is_none());
         });
     }
 }

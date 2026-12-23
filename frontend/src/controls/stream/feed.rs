@@ -11,6 +11,8 @@ const WANT: u64 = 16;
 const SEQ: u64 = 24;
 /// OBS draws a picture within two frames. This long without one means its view is gone.
 const SILENT: Duration = Duration::from_secs(2);
+/// The same for the sound levels, which say each second that they are there.
+const GONE: Duration = Duration::from_secs(4);
 
 /// The memory, by the name the module gave it.
 #[cfg(not(windows))]
@@ -91,6 +93,111 @@ impl Drop for Memory {
     fn drop(&mut self) {
         // SAFETY: mapped in `open`, unmapped once.
         unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.0) };
+    }
+}
+
+const LEVELS: u32 = 0x4C56_5A53;
+const METER: usize = 32;
+/// How often levels are read.
+const TURN: Duration = Duration::from_millis(50);
+/// An input that sent no sound for this long is silent.
+const QUIET: Duration = Duration::from_millis(400);
+
+struct Meter {
+    input: String,
+    seq: u32,
+    at: Instant,
+    shown: [u8; 4],
+}
+
+/// The mixer's sound levels, where OBS leaves them.
+pub(super) struct Levels {
+    memory: Memory,
+    meters: Vec<Meter>,
+    want: u64,
+    beat: (u64, Instant),
+    read: Instant,
+}
+
+/// Decibels as a meter shows them: 60 of them, in 255 steps.
+fn meter_byte(db: f32) -> u8 {
+    ((1. + db.clamp(-60., 0.) / 60.) * 255.).round() as u8
+}
+
+impl Levels {
+    pub fn open(v: &Value) -> Option<Self> {
+        let name = text(&v["name"]);
+        let own = name
+            .strip_prefix("/streamerz-levels-")
+            .or_else(|| name.strip_prefix("Local\\streamerz-levels-"))?;
+        if !own.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let memory = Memory::open(name)?;
+        let mut head = [0; 8];
+        let now = Instant::now();
+        let meters: Vec<_> = list(&v["inputs"])
+            .iter()
+            .map(|id| Meter {
+                input: text(id).to_owned(),
+                seq: 0,
+                at: now,
+                shown: [0; 4],
+            })
+            .collect();
+        let magic = memory.read(0, &mut head) && head[..4] == LEVELS.to_ne_bytes();
+        (magic && head[4..] == (meters.len() as u32).to_ne_bytes()).then_some(Self {
+            memory,
+            meters,
+            want: 0,
+            beat: (0, now),
+            read: now,
+        })
+    }
+
+    /// The levels to show now, for the inputs whose changed. None when OBS let these go: they are opened again.
+    fn next(&mut self) -> Option<Vec<(&str, [u8; 4])>> {
+        if self.read.elapsed() < TURN * 9 / 10 {
+            return Some(vec![]);
+        }
+        let now = Instant::now();
+        self.read = now;
+        self.want += 1;
+        let mut beat = [0; 8];
+        let mut all = vec![0; self.meters.len() * METER];
+        if !self.memory.write(WANT, self.want)
+            || !self.memory.read(SEQ, &mut beat)
+            || !self.memory.read(PIXELS as u64, &mut all)
+        {
+            return None;
+        }
+        let beat = u64::from_ne_bytes(beat);
+        if beat != self.beat.0 {
+            self.beat = (beat, now);
+        } else if now - self.beat.1 > GONE {
+            return None;
+        }
+        let word = |at: usize| [all[at], all[at + 1], all[at + 2], all[at + 3]];
+        let changed = self.meters.iter_mut().enumerate().filter_map(|(i, meter)| {
+            let seq = u32::from_ne_bytes(word(i * METER));
+            if seq != meter.seq {
+                (meter.seq, meter.at) = (seq, now);
+            }
+            let sounds = now - meter.at < QUIET;
+            let mut next = meter.shown;
+            for (n, shown) in next.iter_mut().enumerate() {
+                // Two magnitudes, then two peaks. Shown as pairs, falling slower than the sound does.
+                let (side, peak) = (n / 2, n % 2);
+                let db = f32::from_ne_bytes(word(i * METER + 4 + (peak * 2 + side) * 4));
+                let level = if sounds && seq > 0 { meter_byte(db) } else { 0 };
+                *shown = shown.saturating_sub([12, 5][peak]).max(level);
+            }
+            (next != meter.shown).then(|| {
+                meter.shown = next;
+                (meter.input.as_str(), next)
+            })
+        });
+        Some(changed.collect())
     }
 }
 
@@ -409,6 +516,21 @@ impl Sections {
         if let Some(before) = self.studio.feeds.insert(cid.to_owned(), feed) {
             self.end_feed(cid, &before, cx);
         }
+        self.start_reading(cx);
+        true
+    }
+
+    /// Reads the mixer's levels from here on. False when their memory can't be read here.
+    pub(super) fn follow_levels(&mut self, v: &Value, cx: &mut Context<Self>) -> bool {
+        self.studio.levels = Levels::open(v);
+        if self.studio.levels.is_some() {
+            self.start_reading(cx);
+        }
+        self.studio.levels.is_some()
+    }
+
+    /// One loop reads all there is, and ends with it.
+    fn start_reading(&mut self, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.studio.feeding, true) {
             cx.spawn(async move |this, cx| loop {
                 let every = this.update(cx, |p, cx| p.take_feeds(cx)).ok().flatten();
@@ -417,7 +539,6 @@ impl Sections {
             })
             .detach();
         }
-        true
     }
 
     /// Frees a view's textures, but the one still on the stage: that goes when the next picture comes.
@@ -460,6 +581,20 @@ impl Sections {
         });
         self.studio.feeds = feeds;
         self.studio.no_textures |= refused;
+        if let Some(mut levels) = self.studio.levels.take() {
+            match levels.next() {
+                Some(next) => {
+                    for (input, next) in next {
+                        if let Some(fader) = self.studio.faders.get(input) {
+                            fader.meter.update(cx, |v, _| v.0 = next);
+                            self.studio.levels_moved = true;
+                        }
+                    }
+                    self.studio.levels = Some(levels);
+                }
+                None => self.levels_lost(cx),
+            }
+        }
         if std::mem::take(&mut self.studio.levels_moved) {
             present |= self.show_levels(cx);
         }
@@ -470,7 +605,8 @@ impl Sections {
             // Drawn again: it asks for a new view.
             cx.notify();
         }
-        let every = self.studio.feeds.values().map(|f| f.every).min();
+        let levels = self.studio.levels.as_ref().map(|_| TURN);
+        let every = self.studio.feeds.values().map(|f| f.every).chain(levels).min();
         self.studio.feeding = every.is_some();
         every
     }
@@ -478,7 +614,7 @@ impl Sections {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{json, Feed, Lost, MAGIC, SEQ, SILENT};
+    use super::{json, meter_byte, Feed, Levels, Lost, GONE, LEVELS, MAGIC, QUIET, SEQ, SILENT, TURN, WANT};
     use std::os::unix::fs::FileExt;
 
     #[test]
@@ -555,5 +691,59 @@ mod tests {
         withdraw(ours);
         withdraw(other);
         assert_eq!(draw(ours, vec![3; 4]), Drawn::Waiting);
+    }
+
+    #[test]
+    fn levels_are_read_from_memory_and_asked_for_again_when_obs_let_them_go() {
+        let id = format!("streamerz-levels-{:08x}", std::process::id());
+        let path = format!("/dev/shm/{id}");
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(64 + 2 * 32).unwrap();
+        file.write_all_at(&LEVELS.to_ne_bytes(), 0).unwrap();
+        file.write_all_at(&2u32.to_ne_bytes(), 4).unwrap();
+        let sound = |input: u64, seq: u32, db: [f32; 4]| {
+            let at = 64 + input * 32;
+            for (i, db) in db.iter().enumerate() {
+                file.write_all_at(&db.to_ne_bytes(), at + 4 + i as u64 * 4).unwrap();
+            }
+            file.write_all_at(&seq.to_ne_bytes(), at).unwrap();
+        };
+        assert!(Levels::open(&json!({"name":"/../etc/passwd","inputs":[]})).is_none());
+        let mut levels = Levels::open(&json!({"name": format!("/{id}"), "inputs":["mic","game"]})).unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+        let mut read = || {
+            levels.read -= TURN;
+            levels
+                .next()
+                .map(|all| all.iter().map(|(i, v)| (i.to_string(), *v)).collect::<Vec<_>>())
+        };
+        let silent = f32::NEG_INFINITY;
+        assert_eq!(read().unwrap(), [], "nothing was heard yet");
+        // Both magnitudes come first, and are shown beside their peaks.
+        sound(0, 1, [-30., -60., -6., silent]);
+        let loud = meter_byte(-6.);
+        assert_eq!(read().unwrap(), [("mic".to_owned(), [128, loud, 0, 0])]);
+        assert_eq!(read().unwrap(), [], "the same sound goes on");
+        sound(0, 2, [silent; 4]);
+        assert_eq!(
+            read().unwrap(),
+            [("mic".to_owned(), [116, loud - 5, 0, 0])],
+            "it falls slowly"
+        );
+        let mut want = [0; 8];
+        file.read_exact_at(&mut want, WANT).unwrap();
+        assert_eq!(u64::from_ne_bytes(want), 4, "OBS sees that they are read");
+        // An input that stops sending is silent, and memory OBS let go is given up.
+        sound(1, 1, [0.; 4]);
+        assert_eq!(read().unwrap().len(), 2);
+        levels.meters[1].at -= QUIET;
+        levels.read -= TURN;
+        assert!(levels.next().unwrap().contains(&("game", [243, 250, 243, 250])));
+        levels.beat.1 -= GONE;
+        levels.read -= TURN;
+        assert!(levels.next().is_none());
+        file.write_all_at(&1u64.to_ne_bytes(), SEQ).unwrap();
+        levels.read -= TURN;
+        assert!(levels.next().is_some());
     }
 }
