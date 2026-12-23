@@ -246,7 +246,7 @@ def main():
                     close = strings["dialogs.close"]
                     return [e for e in json.loads(ui("bounds " + close)) if e["label"] == close and e["w"] > 30]
                 def layout_pass():
-                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
+                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
                             continue
                         for width, height in ((1100, 800), (540, 700)):
@@ -515,7 +515,7 @@ def main():
                             red, green, blue = captured.convert("RGB").getpixel((width - 3, height // 2))
                             assert (min(red, green, blue) > 200) if args.theme == "light" else (max(red, green, blue) < 80), (args.theme, red, green, blue)
                 # Pages built on the core's table and section models: each loads, draws and keeps its window size.
-                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
+                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                     for width, height in ((1100, 800), (540, 700)):
                         resize(width, height)
                         load_page(page)
@@ -595,6 +595,18 @@ def main():
                     assert len([e for e in chat["timeline"] if e["kind"] == "confirmation"]) == asked, "full access still asked"
                     assert len(commands()) == before, "the command it made wasn't deleted"
                     shot("ask-ai-full")
+                    # The models open above the message box, and picking one closes them.
+                    click(strings["ai.ui.models"], role="Button")
+                    time.sleep(.3)
+                    shot("ask-ai-models")
+                    box = {e["label"]: e for e in json.loads(ui("bounds "))}
+                    large, message = box["Large"], box[strings["ai.composer.placeholder"]]
+                    assert large["y"] + large["h"] <= message["y"], f"the models cover the message box: {large}, {message}"
+                    click("Large")
+                    deadline = time.monotonic() + 5
+                    while assistant()["model"] != "large":
+                        assert time.monotonic() < deadline, assistant()["model"]
+                        time.sleep(.05)
                     assert assistant("set_enabled", enabled=False)["status"] == "ok"
                 # Actions: the tree, the open action's editor, the pickers, the forms and the operations are the core's.
                 def actions_page(action=""):

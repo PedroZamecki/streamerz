@@ -71,6 +71,8 @@ def check_core(call, active_config):
     assert any(issue['code'] == 'obs_not_configured' and 'Stream Apps' in issue['message']
                for issue in preflight['issues']), preflight
     call('obs_outputs', expected_error='OBS is not connected')
+    call('obs_transitions', expected_error='Connect OBS first', op='list')
+    call('obs_transitions', expected_error=True, op='preview', style='nothing')
     call('obs_layout', expected_error='OBS is not connected')
     call('obs_stage_shot', expected_error='OBS is not connected', pattern='dark', outline=True)
     call('obs_outputs_control', expected_error='OBS is not connected', op='stop', outputs=['mcp-missing'])
@@ -200,6 +202,11 @@ def check_modules(call):
     # Neither OBS nor TikTok sending is set up here, so there is nothing to put in place.
     assert call('addons')['addons'] == []
     call('addons', op='install', addon='nothing', expected_error=True)
+    page = call('core_view', domain='addons')
+    rows = {row['key']: row for section in page['sections'] for row in section['rows']}
+    assert rows['addon.obs-module']['control']['buttons'][0]['go'] == 'Stream Apps', rows
+    assert rows['addon.browser-extension']['control']['buttons'][0]['go'] == 'Accounts', rows
+    assert call('core_action', domain='addons', action='voice:cancel')['cancelled'] is False
 
 
 def check_overlays(call, scratch, http_port):
