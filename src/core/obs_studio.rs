@@ -1282,6 +1282,17 @@ fn monitor_wire(choice: &str) -> Option<&'static str> {
 
 /// At most this many inputs are looked at for the mixer (each costs a few requests).
 const MIXER_MAX: usize = 32;
+/// And this many web pages, which are only asked whether OBS gets their sound.
+const PAGES_MAX: usize = 256;
+
+/// Whether an input has a place in OBS's mixer. A web page sends its sound there only when told to.
+async fn in_mixer(port: &dyn ObsPort, conn: &str, name: &str, kind: &str) -> bool {
+    if kind != "browser_source" {
+        return true;
+    }
+    let set = ask(port, conn, "GetInputSettings", json!({"inputName": name})).await;
+    set.is_ok_and(|v| v["inputSettings"]["reroute_audio"] == true)
+}
 
 /// An input's row in the mixer. None when OBS says it has no volume.
 async fn channel(port: &dyn ObsPort, conn: &str, name: String, kind: String) -> Option<Channel> {
@@ -1499,12 +1510,15 @@ async fn read_snap(
     let mixer = s
         .inputs
         .iter()
-        .take(MIXER_MAX)
         .filter(|(name, kind)| {
             let category = super::obs_layout::category(kind, "", false);
             !matches!(category, "image" | "text" | "color" | "scene" | "group") && !silent.contains(name)
         })
-        .map(|(name, kind)| channel(port, conn, name.clone(), kind.clone()));
+        .take(PAGES_MAX);
+    let mixer = mixer.map(|(name, kind)| async move { in_mixer(port, conn, name, kind).await.then_some((name, kind)) });
+    let mixer = futures_util::future::join_all(mixer).await;
+    let mixer = mixer.into_iter().flatten().take(MIXER_MAX);
+    let mixer = mixer.map(|(name, kind)| channel(port, conn, name.clone(), kind.clone()));
     let mixer = futures_util::future::join_all(mixer.collect::<Vec<_>>());
     let vendors = has(&s, "CallVendorRequest");
     let vertical = read_vertical(port, conn, &canvases, vendors, ours.clone());
@@ -5874,6 +5888,10 @@ mod tests {
                 "GetSceneItemList" if (data["sceneName"] == "Vertical Scene") == on_vertical => {
                     Ok(json!({"sceneItems": [camera]}))
                 }
+                "GetInputSettings" if data["inputName"] != "Cam" => {
+                    let sound = data["inputName"] == "Ad break";
+                    Ok(json!({"inputSettings": {"reroute_audio": sound}}))
+                }
                 "GetSourceFilterList" | "GetInputSettings" if !on_vertical => {
                     Ok(json!({"filters": [], "inputSettings": {}}))
                 }
@@ -5882,10 +5900,18 @@ mod tests {
                     "requestType": "current_scene", "responseData": {"scene": "Vertical Scene", "success": true}}))
                 }
                 // Real OBS 33 caps: the camera has no sound, the desktop and the browser do.
-                "GetInputList" => Ok(json!({"inputs": [
-                    {"inputKind": "pulse_output_capture", "inputKindCaps": 642, "inputName": "Desktop Audio"},
-                    {"inputKind": "v4l2_input", "inputKindCaps": 133, "inputName": "Cam", "inputUuid":"cam-uuid"},
-                    {"inputKind": "browser_source", "inputKindCaps": 32939, "inputName": "Ad break"}]})),
+                // Forty pages come before them, whose sound stays outside OBS.
+                "GetInputList" => {
+                    let page = |n| json!({"inputKind": "browser_source", "inputKindCaps": 32939, "inputName": format!("Page {n}")});
+                    let mut all: Vec<Value> = (0..40).map(page).collect();
+                    all.extend([
+                        json!({"inputKind": "browser_source", "inputKindCaps": 32939, "inputName": "Ad break"}),
+                        json!({"inputKind": "v4l2_input", "inputKindCaps": 133, "inputName": "Cam", "inputUuid":"cam-uuid"}),
+                        json!({"inputKind": "pulse_output_capture", "inputKindCaps": 642, "inputName": "Desktop Audio"}),
+                    ]);
+                    all.rotate_left(20);
+                    Ok(json!({"inputs": all}))
+                }
                 "GetInputVolume" if data["inputName"] == "Cam" => {
                     Err("The specified input does not support audio.".to_owned())
                 }
@@ -6087,9 +6113,10 @@ mod tests {
                 .filter(|(kind, _)| kind == "GetInputVolume")
                 .map(|(_, data)| data["inputName"].as_str().unwrap_or_default().to_owned())
                 .collect();
-            assert_eq!(asked, ["Desktop Audio", "Ad break"]);
+            // Nor are pages whose sound OBS doesn't get, and however many there are, nothing is left out for them.
+            assert_eq!(asked, ["Ad break", "Desktop Audio"]);
             let mixer: Vec<_> = s.mixer.iter().map(|c| c.name.as_str()).collect();
-            assert_eq!(mixer, ["Desktop Audio", "Ad break"]);
+            assert_eq!(mixer, ["Ad break", "Desktop Audio"]);
         });
     }
 
