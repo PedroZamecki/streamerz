@@ -913,6 +913,18 @@ pub(crate) fn add_template(
 
 /// [`add_template`], choosing what an update of Song requests may do; with `preview` only says
 /// what it would do (`plan`).
+/// Says that the template's actions are already here: a second copy answers everything twice.
+fn had_already(config: &crate::Config, made: &crate::templates::Made) -> Option<String> {
+    let action = made.actions.iter().find(|made| {
+        config
+            .actions
+            .actions
+            .iter()
+            .any(|have| have.name == made.name && have.group == made.group)
+    })?;
+    Some(trf("automation.recipe_had", &[("name", &action.name)]))
+}
+
 pub(crate) fn add_template_with(
     engine: &Rc<Engine>,
     template: &crate::templates::Template,
@@ -1021,13 +1033,14 @@ pub(crate) fn add_template_with(
         "commands": made.commands.iter().map(|c| json!({"id": c.get("id"), "name": c.get("name"), "command": c.get("command")})).collect::<Vec<_>>(),
         "timers": made.timers.iter().map(|t| json!({"id": t.get("id"), "name": t.get("name")})).collect::<Vec<_>>(),
     });
+    let notes: Vec<String> = had_already(&engine.config(), &made).into_iter().collect();
     let mut result = Ok(());
     engine.change(|config| result = made.add_to(config));
     result?;
     if timers {
         engine.timers();
     }
-    Ok(json!({"accepted": true, "saved": first, "created": created}))
+    Ok(json!({"accepted": true, "saved": first, "created": created, "notes": notes}))
 }
 
 fn shown(label: &'static str) -> &'static str {
@@ -1609,7 +1622,9 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
                 }
             }
             form["okLabel"] = tr("btn.add").into();
-            form["notes"] = json!([tr("automation.recipe_draft_hint")]);
+            let mut notes = vec![tr("automation.recipe_draft_hint").to_owned()];
+            notes.splice(0..0, had_already(&config, &made));
+            form["notes"] = json!(notes);
             crate::automation::entities::activation_buttons(&mut form);
             Ok(form)
         }
@@ -3228,7 +3243,18 @@ mod tests {
             assert!(!action.enabled);
             assert_eq!(action.triggers[0]["type"], crate::tiktok::T_TIKTOK_FOLLOW);
             assert_eq!(action.sub_actions[0]["type"], 43001);
+            let name = action.name.clone();
             drop(config);
+            // A second copy would thank everyone twice: the form says it is here already.
+            let again = ask(
+                &engine,
+                json!({"request":"StreamerzEntityForm", "kind":"act:template_add", "code":"Thank follows"}),
+            );
+            assert!(again["notes"][0].as_str().unwrap().contains(&name), "{again}");
+            assert_eq!(
+                again["notes"].as_array().unwrap().len(),
+                form["notes"].as_array().unwrap().len() + 1
+            );
             let recipe = ask(
                 &engine,
                 json!({"request":"StreamerzEntityForm", "kind":"act:template_add", "code":"automation.template_reward"}),

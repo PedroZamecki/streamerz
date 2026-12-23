@@ -547,6 +547,8 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 - **Ask AI** is off by default. When enabled, the cached launcher in `controls/assistant/` follows core
   events even with the chat closed. Show a status dot while working, waiting for permission or reporting
   a result. Clear the result when the chat is visible and active. Drag the button at least 5 px to move it.
+  At rest it is docked in the bottom bar (`ask-ai-room` keeps its place), so it never covers a page's buttons; dropped on the
+  bar it docks again. Nothing else may float over a page at rest.
   Keep the floating chat clear of the button and status bar. Drag the free edges or far corner to resize,
   save on release and double-click a handle to reset. The Assistant tab in AI & MCP hides the launcher
   and fills the tab with the same chat. Show the switch there when off. Keep settings on Agents.
@@ -561,6 +563,14 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   More and the right-click menu. Show the operation, effects, expandable fields and approval choices
   in place of the composer. Size the question to its contents, with long details scrolling above the
   buttons. Show each result once. Fold finished calls and follow a streaming answer only at the end.
+  Words and calls stay in the order they happened. End a request with its card (`ending.rs`): each change opens its
+  row and has its own Undo. A reader who scrolled up stays there, with a button to the latest. Popovers never
+  cover the message box. From 860 px the workspace has a column of chats and text stays 780 px wide at most.
+- **Tabs in groups** (`controls/tabs.rs`): with more than about eight sections, give each option a `group` and the
+  model its `groups`. The groups (platforms) are the first bar and the chosen one's sections the second, with short
+  names that don't repeat the group.
+- **Empty lists** show their page's icon, the main action first, and no Refresh on a page that follows by itself
+  (`notEmpty`). A column that no row uses is left out. Say spans as `20 min`, not `1200 s`.
 - **OBS Stream Studio**: lives on the Stream page with a single compact 40 px top bar switching between
   `OBS Studio` and `Live Manager`. Each canvas on screen (main, and the Aitum Vertical canvas in `9:16` or
   `Dual`) is shown one of two ways, picked in the preview menu at the context bar's right (saved in

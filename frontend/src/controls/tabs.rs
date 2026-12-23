@@ -27,6 +27,9 @@ pub fn kinds(tabs: &Value) -> (Vec<String>, usize) {
 /// About how wide the label and the segmented bar are on one line: a page puts the bar in its toolbar
 /// when this and the rest of the toolbar fit.
 pub fn inline_width(tabs: &Value) -> f32 {
+    if tabs["groups"].is_array() {
+        return f32::MAX;
+    }
     let bar: f32 = tabs["options"].as_array().into_iter().flatten().map(option_width).sum();
     label_width(tabs) + bar
 }
@@ -43,8 +46,82 @@ fn option_width(option: &Value) -> f32 {
     28. + option["label"].as_str().unwrap_or_default().chars().count() as f32 * 7.4
 }
 
-/// The label and a segmented bar (or unified wrapping tray when many options wrap); `select` gets the kind that was picked.
+/// Options in groups (a platform and its sections): the groups as one bar, and the sections of the
+/// chosen group as another. Picking a group picks its first section.
+fn grouped(tabs: &Value) -> Option<(Value, Value)> {
+    let options = tabs["options"].as_array()?;
+    let (kinds, selected) = kinds(tabs);
+    let chosen = &options.get(selected)?["group"];
+    let mut groups = Vec::new();
+    let mut current = Value::Null;
+    for group in tabs["groups"].as_array()? {
+        let Some(first) = options.iter().find(|option| option["group"] == group["id"]) else {
+            continue;
+        };
+        let mut head = group.clone();
+        head["id"] = first["id"].clone();
+        if group["id"] == *chosen {
+            // Pressing the group already open keeps the section open in it.
+            head["id"] = kinds[selected].as_str().into();
+            current = head["id"].clone();
+        }
+        groups.push(head);
+    }
+    let mut top = tabs.clone();
+    top["groups"] = Value::Null;
+    top["options"] = groups.into();
+    top["selected"] = current;
+    let mut sections = tabs.clone();
+    sections["groups"] = Value::Null;
+    sections["label"] = "".into();
+    sections["options"] = options
+        .iter()
+        .filter(|option| option["group"] == *chosen)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    sections["selected"] = kinds[selected].as_str().into();
+    Some((top, sections))
+}
+
+/// A page's tabs: one bar, or two when the options are in groups.
 pub fn bar(
+    tabs: &Value,
+    window: &Window,
+    cx: &App,
+    select: impl Fn(String, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let Some((groups, sections)) = grouped(tabs) else {
+        return row(tabs, window, cx, select).into_any_element();
+    };
+    let select = std::rc::Rc::new(select);
+    let pick = select.clone();
+    let several = sections["options"].as_array().is_some_and(|options| options.len() > 1);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::SPACE_SM))
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .id("page-tab-groups")
+                .child(row(&groups, window, cx, move |kind, window, cx| pick(kind, window, cx))),
+        )
+        .when(several, |el| {
+            el.child(
+                div()
+                    .id("page-tab-sections")
+                    .child(row(&sections, window, cx, move |kind, window, cx| {
+                        select(kind, window, cx)
+                    })),
+            )
+        })
+        .into_any_element()
+}
+
+/// The label and a segmented bar (or unified wrapping tray when many options wrap); `select` gets the kind that was picked.
+fn row(
     tabs: &Value,
     window: &Window,
     cx: &App,
@@ -270,6 +347,19 @@ fn wrap_ranges(widths: &[f32], room: f32) -> Vec<std::ops::Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    // Moderation showed its seventeen sections as one wall of tabs.
+    #[test]
+    fn grouped_tabs_show_the_platforms_and_only_the_chosen_ones_sections() {
+        let tabs = serde_json::json!({"label": "Show:", "selected": "k2",
+            "groups": [{"id": "twitch", "label": "Twitch"}, {"id": "kick", "label": "Kick"}, {"id": "none", "label": "None"}],
+            "options": [{"id": "t1", "group": "twitch", "label": "Bans"}, {"id": "k1", "group": "kick", "label": "Bans"},
+                {"id": "t2", "group": "twitch", "label": "Terms"}, {"id": "k2", "group": "kick", "label": "Activity"}]});
+        let (groups, sections) = super::grouped(&tabs).unwrap();
+        assert_eq!(super::kinds(&groups), (vec!["t1".into(), "k2".into()], 1));
+        assert_eq!(super::kinds(&sections), (vec!["k1".into(), "k2".into()], 1));
+        assert!(super::grouped(&serde_json::json!({"options": [{"id": "a"}]})).is_none());
+    }
+
     #[test]
     fn long_translated_tabs_wrap_without_hiding_the_last_view() {
         assert_eq!(super::wrap_ranges(&[95., 160., 120.], 280.), vec![0..2, 2..3]);

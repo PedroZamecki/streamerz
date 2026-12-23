@@ -1216,13 +1216,21 @@ impl Render for Form {
                             .ghost()
                             .when(index > 0, |button| button.mt(px(SPACE_SM)))
                             .w_full()
-                            .justify_start()
-                            .icon(gpui_kit::component::Icon::empty().path(if collapsed {
-                                "icons/chevron-right.svg"
-                            } else {
-                                "icons/chevron-down.svg"
-                            }))
-                            .label(title.to_owned())
+                            .accessibility_label(title.to_owned())
+                            // A button centres its label: the heading starts where the fields do.
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .child(gpui_kit::component::Icon::empty().path(if collapsed {
+                                        "icons/chevron-right.svg"
+                                    } else {
+                                        "icons/chevron-down.svg"
+                                    }))
+                                    .child(title.to_owned()),
+                            )
                             .on_click(cx.listener(move |form, _, _, cx| {
                                 if !form.section_toggles.remove(&heading) {
                                     form.section_toggles.insert(heading);
@@ -1345,6 +1353,8 @@ impl Render for Form {
                     div()
                         .flex()
                         .items_center()
+                        // Beside a long list, a label in the middle is out of view.
+                        .when(height > 100., |row| row.items_start())
                         .gap(px(SPACE_SM))
                         .h(px(height))
                         .flex_shrink_0()

@@ -106,6 +106,15 @@ pub fn page_of(domain: &str) -> Option<&'static str> {
         .find(|id| self::domain(id) == domain)
 }
 
+/// The icon of a domain's page, as the navigation shows it.
+pub fn icon_of(domain: &str) -> Option<&'static str> {
+    let page = page_of(domain)?;
+    NAV.iter()
+        .flat_map(|(_, _, pages)| pages.iter())
+        .find(|(id, _, _)| *id == page)
+        .map(|(_, _, icon)| *icon)
+}
+
 pub fn snapshot(workspace: Workspace) -> serde_json::Value {
     serde_json::json!(NAV.iter().filter_map(|(id, label, pages)| {
         let pages: Vec<_> = pages.iter().filter(|(id, _, _)| shows(workspace, id)).map(|(id, label, icon)| {
