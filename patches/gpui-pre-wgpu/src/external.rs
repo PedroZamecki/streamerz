@@ -1,8 +1,14 @@
-//! Pictures another program drew, shown from the graphics card as they are (Linux, Vulkan).
+//! Images that change by themselves, shown without drawing the window's elements again (Linux).
 //!
-//! The owner of a `RenderImage` names a DMA-BUF for it before it is first painted. The atlas then uses that
-//! memory as the image's texture: nothing is copied or uploaded, and what the other program draws there later
-//! shows with the next frame. The image's own pixels are never read.
+//! GPUI builds the whole window anew for any change in it, which costs milliseconds of processor. A picture
+//! that comes thirty times a second changes nothing but one texture: here it is changed in place, and the
+//! window presents the scene it already has ([`turned`]).
+//!
+//! [`offer`]: pictures another program drew, as DMA-BUFs of the graphics card (Vulkan). Nothing is copied or
+//! uploaded. A picture has several, and [`turn`] says which is shown.
+//! [`offer_pixels`]: a small image of our own, changed with [`draw`].
+//!
+//! The owner of a `RenderImage` offers it before it is first painted. The image's own pixels are never read.
 use anyhow::{Context as _, Result, bail};
 use ash::vk;
 use gpui::ImageId;
@@ -32,41 +38,154 @@ pub enum Shown {
     No,
 }
 
-static ALL: Mutex<Vec<(ImageId, External, Shown)>> = Mutex::new(Vec::new());
+enum Source {
+    Files(Vec<External>),
+    /// BGRA, and whether the texture has them yet.
+    Pixels { width: u32, height: u32, bytes: Vec<u8>, sent: bool },
+}
 
-/// Uses `external` as the texture of the image `id`, until [`withdraw`].
-pub fn offer(id: ImageId, external: External) {
+struct Live {
+    id: ImageId,
+    source: Source,
+    /// The file shown.
+    slot: usize,
+    shown: Shown,
+    /// It changed since its window's last frame.
+    turned: bool,
+}
+
+static ALL: Mutex<Vec<Live>> = Mutex::new(Vec::new());
+
+fn add(id: ImageId, source: Source) {
     let mut all = ALL.lock();
-    all.retain(|(other, ..)| *other != id);
-    all.push((id, external, Shown::Waiting));
+    all.retain(|live| live.id != id);
+    all.push(Live { id, source, slot: 0, shown: Shown::Waiting, turned: false });
+}
+
+/// Uses `files` as the textures of the image `id`, until [`withdraw`].
+pub fn offer(id: ImageId, files: Vec<External>) {
+    add(id, Source::Files(files));
+}
+
+/// Gives the image `id` a texture of its own, empty until [`draw`].
+pub fn offer_pixels(id: ImageId, width: u32, height: u32) {
+    let bytes = vec![0; width as usize * height as usize * 4];
+    add(id, Source::Pixels { width, height, bytes, sent: true });
 }
 
 pub fn withdraw(id: ImageId) {
-    ALL.lock().retain(|(other, ..)| *other != id);
+    ALL.lock().retain(|live| live.id != id);
 }
 
 /// How it went with an image given to [`offer`].
 pub fn shown(id: ImageId) -> Option<Shown> {
-    ALL.lock().iter().find(|(other, ..)| *other == id).map(|(.., shown)| *shown)
+    ALL.lock().iter().find(|live| live.id == id).map(|live| live.shown)
+}
+
+/// Its textures are made (or can't be): what [`shown`] says from now on.
+pub fn painted(id: ImageId, how: Shown) {
+    if let Some(live) = ALL.lock().iter_mut().find(|live| live.id == id) {
+        live.shown = how;
+    }
+}
+
+/// What became of new pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drawn {
+    /// They are the ones it had.
+    Same,
+    /// A frame is all it takes: the caller asks for one.
+    Live,
+    /// The image wasn't painted yet.
+    Waiting,
+}
+
+fn changed(live: &mut Live) -> bool {
+    live.turned = live.shown == Shown::Yes;
+    live.turned
+}
+
+/// Shows another of the image's files from the next frame on. True when a frame is all it takes: the caller
+/// asks for one. False when the image wasn't painted yet.
+pub fn turn(id: ImageId, slot: usize) -> bool {
+    let mut all = ALL.lock();
+    all.iter_mut().find(|live| live.id == id).is_some_and(|live| {
+        live.slot = slot;
+        changed(live)
+    })
+}
+
+/// Gives an image of [`offer_pixels`] new pixels (BGRA, as large as offered).
+pub fn draw(id: ImageId, pixels: Vec<u8>) -> Drawn {
+    let mut all = ALL.lock();
+    let Some(live) = all.iter_mut().find(|live| live.id == id) else {
+        return Drawn::Waiting;
+    };
+    match &mut live.source {
+        Source::Pixels { bytes, sent, .. } if bytes.len() == pixels.len() && *bytes != pixels => {
+            (*bytes, *sent) = (pixels, false);
+        }
+        _ => return Drawn::Same,
+    }
+    if changed(live) { Drawn::Live } else { Drawn::Waiting }
+}
+
+/// An image changed since its window's last frame: the window has to present, even with nothing to draw anew.
+pub fn turned() -> bool {
+    ALL.lock().iter().any(|live| live.turned)
+}
+
+/// The file shown of the image `id`.
+pub fn slot(id: ImageId) -> usize {
+    ALL.lock().iter().find(|live| live.id == id).map_or(0, |live| live.slot)
+}
+
+/// A frame with the image `id` begins, and has every change up to here. The pixels its texture doesn't have
+/// yet, if there are any.
+pub fn frame(id: ImageId) -> Option<Vec<u8>> {
+    let mut all = ALL.lock();
+    let live = all.iter_mut().find(|live| live.id == id)?;
+    live.turned = false;
+    match &mut live.source {
+        Source::Pixels { bytes, sent, .. } => (!std::mem::replace(sent, true)).then(|| bytes.clone()),
+        Source::Files(_) => None,
+    }
 }
 
 fn fourcc(name: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*name)
 }
 
-/// The texture of the image `id`, when one was offered for it. It is opened again when the graphics device
-/// was lost, so the file stays with the image.
-pub(crate) fn texture(device: &wgpu::Device, id: ImageId) -> Option<wgpu::Texture> {
+/// The textures of the image `id`, when it is one of these. They are made again when the graphics device was
+/// lost, so the files and pixels stay with the image.
+pub(crate) fn textures(device: &wgpu::Device, id: ImageId, own: wgpu::TextureFormat) -> Option<Vec<wgpu::Texture>> {
     let mut all = ALL.lock();
-    let (_, external, shown) = all.iter_mut().find(|(other, ..)| *other == id)?;
-    match open(device, external) {
-        Ok(texture) => {
-            *shown = Shown::Yes;
-            Some(texture)
+    let live = all.iter_mut().find(|live| live.id == id)?;
+    let made: Result<Vec<_>> = match &mut live.source {
+        Source::Files(files) if files.is_empty() => Err(anyhow::anyhow!("it has no files")),
+        Source::Files(files) => files.iter().map(|file| open(device, file)).collect(),
+        Source::Pixels { width, height, sent, .. } => {
+            *sent = false;
+            Ok(vec![device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("live"),
+                size: wgpu::Extent3d { width: *width, height: *height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: own,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })])
+        }
+    };
+    match made {
+        Ok(textures) => {
+            live.shown = Shown::Yes;
+            Some(textures)
         }
         Err(error) => {
             log::warn!("Another program's picture can't be shown from the graphics card: {error:#}");
-            *shown = Shown::No;
+            live.shown = Shown::No;
             None
         }
     }

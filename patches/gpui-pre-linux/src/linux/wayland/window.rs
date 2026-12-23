@@ -952,7 +952,9 @@ impl WaylandWindowStatePtr {
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
-        let require_presentation = state.presentation.requires_presentation();
+        // An image that changes by itself needs the same scene presented again (Streamerz patch).
+        let require_presentation =
+            state.presentation.requires_presentation() || gpui_wgpu::external::turned();
         drop(state);
 
         let mut callbacks = self.callbacks.borrow_mut();

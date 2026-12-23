@@ -165,8 +165,11 @@ impl Drop for Door {
     }
 }
 
-/// The textures of a view, each as a picture the page can draw. Picture `seq` is in `seq % len`.
-struct Textures(Vec<Arc<RenderImage>>);
+/// The textures of a view, as one image that shows them in turn. Picture `seq` is in `seq % slots`.
+struct Textures {
+    image: Arc<RenderImage>,
+    slots: u64,
+}
 
 #[cfg(target_os = "linux")]
 impl Textures {
@@ -176,32 +179,42 @@ impl Textures {
         let number = |key: &str| shared[key].as_u64().and_then(|n| u32::try_from(n).ok());
         let (format, stride, offset) = (number("format")?, number("rowBytes")?, number("offset")?);
         let modifier = shared["modifier"].as_str()?.parse().ok()?;
-        let pictures = door?.take(slots)?.into_iter().map(|file| {
-            // The pixels are never read, so this room is never really taken.
-            let blank = RgbaImage::new(width, height);
-            let image = Arc::new(RenderImage::new(vec![Frame::new(blank)]));
-            offer(
-                image.id,
-                External {
-                    file,
-                    width,
-                    height,
-                    format,
-                    modifier,
-                    stride,
-                    offset,
-                },
-            );
-            image
+        let files = door?.take(slots)?.into_iter().map(|file| External {
+            file,
+            width,
+            height,
+            format,
+            modifier,
+            stride,
+            offset,
         });
-        Some(Self(pictures.collect()))
+        let image = blank(width, height);
+        offer(image.id, files.collect());
+        Some(Self {
+            image,
+            slots: slots as u64,
+        })
     }
 
     /// The card refused one of them.
     fn refused(&self) -> bool {
         use gpui_wgpu::external::{shown, Shown};
-        self.0.iter().any(|image| shown(image.id) == Some(Shown::No))
+        shown(self.image.id) == Some(Shown::No)
     }
+}
+
+/// An image whose texture comes from elsewhere (`gpui_wgpu::external`): its own pixels are never read, so
+/// their room is never really taken.
+#[cfg(target_os = "linux")]
+pub(super) fn blank(width: u32, height: u32) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::new(width, height))]))
+}
+
+/// A picture to show, and whether the window only has to present it: it is in the image on screen already.
+#[derive(Debug, PartialEq)]
+pub(super) struct Next {
+    pub image: Arc<RenderImage>,
+    pub live: bool,
 }
 
 /// Frees pictures no longer shown, and OBS's memory behind them. Later, as a window being drawn can't.
@@ -218,6 +231,13 @@ pub(super) fn let_go(images: Vec<Arc<RenderImage>>, cx: &mut App) {
     });
 }
 
+/// Has the window present the scene it already has: an image of it changed by itself.
+pub(super) fn present_again(cx: &mut App) {
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| window.on_next_frame(|_, _| ()));
+    }
+}
+
 /// Why a view ended.
 #[derive(Debug, PartialEq)]
 pub(super) enum Lost {
@@ -231,6 +251,9 @@ pub(super) enum Lost {
 pub(super) struct Feed {
     memory: Memory,
     textures: Option<Textures>,
+    /// The image the copied pictures go in.
+    #[cfg(target_os = "linux")]
+    copied: Option<Arc<RenderImage>>,
     width: u32,
     height: u32,
     /// What it shows: the scene, at up to this size. Another needs a view of its own.
@@ -272,6 +295,8 @@ impl Feed {
         let mut feed = Self {
             memory,
             textures,
+            #[cfg(target_os = "linux")]
+            copied: None,
             width,
             height,
             scene: text(&v["sceneId"]).to_owned(),
@@ -295,13 +320,17 @@ impl Feed {
         self.memory.read(SEQ, &mut seq).then(|| u64::from_ne_bytes(seq))
     }
 
-    /// The view's own pictures, drawn over and over: they go with the view, not with the next picture.
-    pub fn pictures(&self) -> &[Arc<RenderImage>] {
-        self.textures.as_ref().map_or(&[], |t| &t.0)
+    /// The view's own image, which shows picture after picture: it goes with the view, not with the next one.
+    pub fn image(&self) -> Option<&Arc<RenderImage>> {
+        #[cfg(target_os = "linux")]
+        if self.copied.is_some() {
+            return self.copied.as_ref();
+        }
+        self.textures.as_ref().map(|t| &t.image)
     }
 
     /// The newest picture, unless it is the one shown (`last`), and asks for the next.
-    pub fn next(&mut self, last: Option<&RenderImage>) -> Result<Option<Arc<RenderImage>>, Lost> {
+    pub fn next(&mut self, last: Option<&RenderImage>) -> Result<Option<Next>, Lost> {
         let mut seq = self.seq().ok_or(Lost::Gone)?;
         if seq == self.seen {
             return if self.at.elapsed() > SILENT {
@@ -311,15 +340,16 @@ impl Feed {
             };
         }
         self.at = Instant::now();
+        #[cfg(target_os = "linux")]
         if let Some(textures) = &self.textures {
-            #[cfg(target_os = "linux")]
             if textures.refused() {
                 return Err(Lost::Textures);
             }
-            let image = textures.0[(seq % textures.0.len() as u64) as usize].clone();
+            let image = textures.image.clone();
+            let live = gpui_wgpu::external::turn(image.id, (seq % textures.slots) as usize);
             self.seen = seq;
             self.ask();
-            return Ok(Some(image));
+            return Ok(Some(Next { image, live }));
         }
         let size = self.width as usize * self.height as usize * 4;
         let mut pixels = vec![0; size];
@@ -340,11 +370,31 @@ impl Feed {
             seq = now;
         }
         self.seen = seq;
-        if last.and_then(|l| l.as_bytes(0)) == Some(&pixels[..]) {
-            return Ok(None);
+        #[cfg(target_os = "linux")]
+        {
+            use gpui_wgpu::external::{draw, offer_pixels, Drawn};
+            let (width, height) = (self.width, self.height);
+            let image = self.copied.get_or_insert_with(|| {
+                let image = blank(width, height);
+                offer_pixels(image.id, width, height);
+                image
+            });
+            let drawn = draw(image.id, pixels);
+            let known = last.is_some_and(|last| last.id == image.id);
+            Ok((drawn != Drawn::Same || !known).then(|| Next {
+                image: image.clone(),
+                live: drawn == Drawn::Live,
+            }))
         }
-        let image = RgbaImage::from_raw(self.width, self.height, pixels).ok_or(Lost::Gone)?;
-        Ok(Some(Arc::new(RenderImage::new(vec![Frame::new(image)]))))
+        #[cfg(not(target_os = "linux"))]
+        {
+            if last.and_then(|l| l.as_bytes(0)) == Some(&pixels[..]) {
+                return Ok(None);
+            }
+            let image = RgbaImage::from_raw(self.width, self.height, pixels).ok_or(Lost::Gone)?;
+            let image = Arc::new(RenderImage::new(vec![Frame::new(image)]));
+            Ok(Some(Next { image, live: false }))
+        }
     }
 }
 
@@ -378,7 +428,7 @@ impl Sections {
             .get(cid)
             .and_then(|p| p.read(cx).image.clone())
             .map(|i| i.id);
-        let old = feed.pictures().iter().filter(|i| Some(i.id) != shown);
+        let old = feed.image().into_iter().filter(|i| Some(i.id) != shown);
         let_go(old.cloned().collect(), cx);
     }
 
@@ -391,12 +441,13 @@ impl Sections {
 
     /// The next picture of every view on the stage. None when there is nothing left to show.
     fn take_feeds(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
-        let (mut lost, mut refused) = (false, false);
+        let (mut lost, mut refused, mut present) = (false, false, false);
         let mut feeds = std::mem::take(&mut self.studio.feeds);
         feeds.retain(|cid, feed| {
             let shown = self.studio.pictures.get(cid).and_then(|p| p.read(cx).image.clone());
             match feed.next(shown.as_deref()) {
-                Ok(Some(image)) => self.show_picture(cid, image, feed.scene.clone(), feed.pictures(), cx),
+                Ok(Some(next)) if next.live && shown.is_some_and(|shown| shown.id == next.image.id) => present = true,
+                Ok(Some(next)) => self.show_picture(cid, next.image, feed.scene.clone(), feed.image(), cx),
                 Ok(None) => {}
                 Err(why) => {
                     self.end_feed(cid, feed, cx);
@@ -410,7 +461,10 @@ impl Sections {
         self.studio.feeds = feeds;
         self.studio.no_textures |= refused;
         if std::mem::take(&mut self.studio.levels_moved) {
-            self.redraw_layer(true, cx);
+            present |= self.show_levels(cx);
+        }
+        if present {
+            present_again(cx);
         }
         if lost {
             // Drawn again: it asks for a new view.
@@ -448,17 +502,58 @@ mod tests {
         };
         draw(1, 7);
         let first = feed.next(None).unwrap().unwrap();
-        assert_eq!(first.as_bytes(0).unwrap(), [7; 16]);
+        assert!(!first.live, "the window has to be drawn with it once");
         assert_eq!(feed.asked, 2, "the next picture was asked for");
         draw(2, 7);
-        assert_eq!(feed.next(Some(&first)), Ok(None), "the same picture isn't drawn again");
+        assert_eq!(
+            feed.next(Some(&first.image)),
+            Ok(None),
+            "the same picture isn't drawn again"
+        );
         draw(3, 9);
-        assert_eq!(feed.next(Some(&first)).unwrap().unwrap().as_bytes(0).unwrap(), [9; 16]);
+        let next = feed.next(Some(&first.image)).unwrap().unwrap();
+        assert_eq!(
+            next.image.id, first.image.id,
+            "a new picture goes in the image on screen"
+        );
+        assert_eq!(feed.image().map(|i| i.id), Some(first.image.id));
         feed.at -= SILENT * 2;
         assert_eq!(feed.next(None), Err(Lost::Gone));
         assert!(
             !std::path::Path::new(&path).exists(),
             "an OBS that crashes leaves nothing behind"
         );
+    }
+
+    #[test]
+    fn an_image_that_changes_is_presented_once_by_the_window_that_has_it() {
+        use gpui_wgpu::external::*;
+        let [ours, other] = [0, 1].map(|_| super::blank(1, 1).id);
+        offer_pixels(ours, 1, 1);
+        offer(other, vec![]);
+        assert_eq!(draw(ours, vec![1; 4]), Drawn::Waiting, "it isn't on screen yet");
+        assert!(!turn(other, 1));
+        painted(ours, Shown::Yes);
+        painted(other, Shown::Yes);
+        assert_eq!(
+            frame(ours),
+            Some(vec![1; 4]),
+            "what came before the first frame isn't lost"
+        );
+        assert_eq!(draw(ours, vec![1; 4]), Drawn::Same);
+        assert_eq!(
+            draw(ours, vec![1; 8]),
+            Drawn::Same,
+            "pixels of another size are refused"
+        );
+        assert_eq!(draw(ours, vec![2; 4]), Drawn::Live);
+        assert!(turn(other, 2) && turned());
+        assert_eq!((frame(other), slot(other)), (None, 2));
+        assert!(turned(), "another window's frame doesn't take this one's");
+        assert_eq!((frame(ours), frame(ours)), (Some(vec![2; 4]), None));
+        assert!(!turned());
+        withdraw(ours);
+        withdraw(other);
+        assert_eq!(draw(ours, vec![3; 4]), Drawn::Waiting);
     }
 }

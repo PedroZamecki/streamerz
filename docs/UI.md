@@ -549,8 +549,10 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   Searches pages, actions, connections, overlays and quick tools from `core::command_palette` and restores
   root focus on close.
 - **Ask AI** is off by default. When enabled, the cached launcher in `controls/assistant/` follows core
-  events even with the chat closed. Show a status dot while working, waiting for permission or reporting
-  a result. Clear the result when the chat is visible and active. Drag the button at least 5 px to move it.
+  events even with the chat closed. While it works a ring turns around the button; a question, a result, a
+  failure or a wait takes the sparkle's place with an icon and a border in its colour, never a dot over it.
+  Clear the result when the chat is visible and active. Asked for while it is off, a dialog offers to turn it
+  on right there and goes on with what was asked: never a notice that it is off. Drag the button at least 5 px to move it.
   At rest it is docked in the bottom bar (`ask-ai-room` keeps its place), so it never covers a page's buttons; dropped on the
   bar it docks again. Nothing else may float over a page at rest.
   Keep the floating chat clear of the button and status bar. Drag the free edges or far corner to resize,
@@ -614,7 +616,9 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   with its toggles and buttons. OBS's picture and the sound levels are painted in layers
   of their own, under and over the page (`stream/live.rs`), and the page is shown as last drawn meanwhile
   (`page_body` in `app.rs`, also behind an open Ask AI chat): anything new that moves by itself goes there,
-  since a redraw inside the page draws all of it again. One picture is asked per canvas or layer at a time, only while the stage is on screen. The
+  since a redraw inside the page draws all of it again. On Linux what moves is an image whose texture changes in
+  place (`gpui_wgpu::external`), and the window presents the scene it has: use it for whatever changes many times a
+  second. One picture is asked per canvas or layer at a time, only while the stage is on screen. The
   layers sit on it as outlines: the hovered one thin, the selected one with its 8 handles (drag, resize,
   Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until a picture comes (or when OBS can't
   give one, or a layer is rotated) a layer is drawn from the layout. Under the stage one

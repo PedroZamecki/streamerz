@@ -190,32 +190,9 @@ struct Fader {
     _listener: Subscription,
 }
 
-struct Vu([u8; 4]);
-
-fn paint_levels(levels: [u8; 4], bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
-    let colors = [
-        theme::health("up", cx),
-        theme::health("attention", cx),
-        theme::health("down", cx),
-    ];
-    let w = f32::from(bounds.size.width);
-    for (i, [mag, peak]) in levels.as_chunks::<2>().0.iter().enumerate() {
-        let y = bounds.origin.y + px(i as f32 * 8.);
-        let bar = |a: f32, b: f32| Bounds::new(point(bounds.origin.x + px(a), y), size(px(b - a), px(6.)));
-        let end = w * f32::from(*mag) / 255.;
-        let marker = w * f32::from(*peak) / 255.;
-        for ((lo, hi), color) in [(0., 0.67), (0.67, 0.85), (0.85, 1.)].into_iter().zip(colors) {
-            let (x, r) = (lo * w, hi * w);
-            window.paint_quad(fill(bar(x, r), color.opacity(0.22)));
-            if end > x {
-                window.paint_quad(fill(bar(x, end.min(r)), color));
-            }
-            if marker > x && marker <= r {
-                window.paint_quad(fill(bar((marker - 2.).max(0.), marker), color));
-            }
-        }
-    }
-}
+/// Sound levels, and the picture of them on screen.
+#[derive(Default)]
+struct Vu([u8; 4], #[cfg(target_os = "linux")] Option<live::Strip>);
 
 /// A menu of commands: `separator` entries split it, `submenu` ones (with `items`) open another,
 /// and `checked` ones show the choice in force.
@@ -1561,7 +1538,7 @@ impl Sections {
             return;
         }
         let Some(image) = frame_image(&v, cx) else { return };
-        self.show_picture(cid, image, text(&v["sceneId"]).to_owned(), &[], cx);
+        self.show_picture(cid, image, text(&v["sceneId"]).to_owned(), None, cx);
         if let Some(edge) = edge {
             self.request_frame(cid, edge);
         }
@@ -1573,7 +1550,7 @@ impl Sections {
         cid: &str,
         image: Arc<RenderImage>,
         scene: String,
-        kept: &[Arc<RenderImage>],
+        kept: Option<&Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
         let old = match self.studio.pictures.get(cid) {
@@ -1597,7 +1574,7 @@ impl Sections {
                 None
             }
         };
-        if let Some(old) = old.filter(|old| !kept.contains(old)) {
+        if let Some(old) = old.filter(|old| Some(old) != kept) {
             feed::let_go(vec![old], cx);
         }
     }
@@ -1889,8 +1866,8 @@ impl Sections {
             }
             // The next picture is near: one redraw shows both.
             self.studio.levels_moved |= moved && self.studio.feeding;
-            if moved && !self.studio.feeding {
-                self.redraw_layer(true, cx);
+            if moved && !self.studio.feeding && self.show_levels(cx) {
+                feed::present_again(cx);
             }
             self.request_meters(true);
         }
@@ -1936,7 +1913,7 @@ impl Sections {
                 });
                 Fader {
                     slider,
-                    meter: cx.new(|_| Vu([0; 4])),
+                    meter: live::meter(cx),
                     last: None,
                     _listener: listener,
                 }
