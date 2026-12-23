@@ -1410,3 +1410,11 @@ the numbers are rough.
 
 - Tokens at the start of a Claude chat: 109,216 before, 20,352 after.
 - Not tested: OpenCode and Gemini answering for real, and the sounds on Windows and macOS.
+
+### Recovery
+
+- `python3 -P dev/crash.py target/release/Streamerz` crashes a release build in its own folder and checks that it comes
+  back hidden with OBS connected, stays closed after too many crashes, and stays closed when asked to quit.
+- `dev/pretend-agent.py` fails on purpose when the request says `drop`, `limit`, `stuck` or `die`. Everything about
+  Ask AI's recovery can be tried with it, with no provider and no cost.
+- `core/boundary.rs` fails when code connects, listens, watches or writes a file without the shared parts that recover.

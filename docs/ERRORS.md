@@ -20,6 +20,7 @@ Titles, descriptions and recommendations are translated (`error.*` in `assets/lo
 
 ## Rules
 
+- First try to recover, then tell: see [RECOVERY.md](RECOVERY.md).
 - A new failure gets a constructor on `StreamerzError` with its own code and text, not a loose string.
 - A message nobody classified goes through `StreamerzError::from_message` (it picks a class, else
   `unexpected`) or `StreamerzError::unexpected`: the original text is always kept.
@@ -53,6 +54,13 @@ pipe, and the core writes them in the unified log as `[UI]`. The backend and the
 6. If the renderer cannot start at all, the core reports `frontend.launch` with what failed.
 
 A renderer that ends without a panic (killed, the display closed) is logged too, with the end of its log.
+
+## When Streamerz itself crashes
+
+1. The panic hook writes the report, saves what is pending (3 seconds at most) and starts a new Streamerz, which waits
+   for the old one to be gone (`src/comeback.rs`). A fault in a library does the same without the report's details.
+2. The new one is hidden if the window was, connects everything again and says once that it came back.
+3. After three crashes in ten minutes it stays closed. The report is offered at the next start by hand.
 
 ## Tests
 

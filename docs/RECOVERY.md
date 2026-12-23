@@ -1,0 +1,95 @@
+# Recovery
+
+Anything can stop at any moment: the internet, a platform, OBS, an AI agent, a cable, the disk, Streamerz
+itself. A streamer is live and looking elsewhere, so Streamerz gets back to work by itself, as if nothing
+happened, and only asks when a person is really needed.
+
+## The rules
+
+Each new feature, fix and review is held to these.
+
+1. **Say which kind of failure it is.** One that passes (no network, a busy server, a usage limit, a program
+   that is closed) is tried again. One that needs a person (a login refused, a permission denied, no space)
+   says so once, with what to do, and isn't tried in a loop.
+2. **Nothing gives up silently.** A task that ends because something failed starts again, or shows an error that
+   stays until it is fixed. "Until Streamerz restarts" is a bug.
+3. **Wait longer each time.** Use `http::reconnect_delay`. Tell of a failure the first time, not at each try, and
+   take the error away by itself once it works.
+4. **Every wait has an end.** Connecting, a request, a child program, a lock on something outside. An open
+   connection needs a way to notice that the other side is gone (its own pings, or `listen::keep_alive`).
+5. **Work a person would miss is on disk** before it matters, written whole or not at all (`fileio::replace`,
+   `Saver`), and comes back after a crash. A damaged file is kept aside, never written over.
+6. **Never do a thing twice.** When the answer to an action was lost, find out what happened before doing it
+   again. What can't be asked isn't repeated: say that it may have happened.
+7. **Catch up on what was missed** when the other side can tell (chat history, followers, events with an id),
+   without telling anything twice.
+8. **Any order of starting works.** OBS after Streamerz, the network after both, a device plugged in later.
+9. **What a person chose stays.** Something they stopped or turned off doesn't come back by itself.
+10. **Waiting costs nothing.** Wait for a word from the system or the other side. Only when there is none, look now
+    and then, and only while something needs it.
+11. **Each way of failing has a test** that breaks it and sees it come back. A new part gets a line in the
+    table below.
+
+`core/boundary.rs` fails the tests when code opens a port, takes a connection, opens a WebSocket, watches a
+folder or writes a file without the shared parts that recover.
+
+### Ask of every change
+
+What happens when this drops halfway? When it never answers? When it says no? When Streamerz crashes right
+here? When the disk is full? When the computer sleeps for an hour? When it starts with no internet? When it
+happens twice?
+
+## Every part, and how it comes back
+
+| Part | What goes wrong | What happens |
+|---|---|---|
+| Twitch, YouTube, Kick, TikTok | the connection drops or goes quiet, no network at start | connects again with growing waits; chat history fills the gap where the platform has it |
+| Twitch follows | follows while it was disconnected | read from the follower list after connecting again, up to an hour back, each told once |
+| Kick through the relay | the relay or the connection drops | goes on after the last event it got |
+| YouTube with several lives | the chat drops | goes on with the live that was picked, without asking again |
+| Login | expired, or refused by the platform | renewed by itself; if refused, one notice asks to sign in |
+| Streamerz account | no network at start | tried again until there is one |
+| OBS, Streamlabs Desktop | closed, restarted, its computer off or asleep | connects again when it is back; a computer gone without a word is noticed within about a minute |
+| Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
+| Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
+| Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
+| MIDI | plugged in later, or unplugged and back | listened to |
+| Sound devices | the sound server restarts | followed again |
+| File watchers, file tails, overlay folders, the desktop's theme | the folder goes away (a drive, a network folder) or isn't there yet | watched again when it is back; a tail reads the lines it missed |
+| Requests to a platform (chat, titles, moderation) | the network is gone for a moment | connects again within 2 seconds, before anything was sent |
+| Chat on Twitch and Kick | "slow down" | sent again after the wait they ask for, up to 5 seconds |
+| Chat on TikTok | the browser or its page is gone for a moment | waits its turn for up to 90 seconds; one whose answer was lost is looked for in the chat first |
+| Song requests | Streamerz or the player closes | the queue is on disk and goes on within 6 hours |
+| Countdowns | Streamerz closes or crashes | go on with the time that was left |
+| Downloads | cut halfway | go on from where they stopped, and are checked before use |
+| Settings | a crash while saving, a damaged file, a full disk | the last good copy is used and the damaged one kept aside; saving is tried again until it works |
+| Community, chats with the assistant, the song queue | the same | a crash leaves the old file whole; a damaged one is kept aside and it starts anew |
+| The window | it crashes | opens again by itself, twice a minute at most; everything else keeps running |
+| Streamerz | it crashes | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |
+| Updates | a download fails, a new version doesn't start | the old version stays and it is tried later |
+| Relay (`streamerz-relay`) | it crashes, or one request does | started again by the system without a limit; events are on disk and one bad request doesn't stop the rest |
+
+### Ask AI
+
+| What goes wrong | What happens |
+|---|---|
+| The connection drops, or the provider is busy or down | goes on by itself after 3, 10, 30, 60, 120 and then every 300 seconds, up to 26 times in a row |
+| A usage limit | waits until it ends and goes on by itself. When the agent doesn't say the time: after 15, 30, then every 60 minutes. Another model or agent goes on at once |
+| A limit that ends in more than a day, or a chat that went on by itself 24 times | waits for the person, with a **Continue** button |
+| The agent says nothing for 5 minutes (15 for agents that report less) | stopped and started again where it was. A tool at work gets 20 minutes, and a question to the person any time |
+| The agent crashes | started again where it was |
+| Its own memory of the chat is lost | gets what was said from Streamerz |
+| Streamerz closes or crashes | chats are on disk. One cut off less than 15 minutes ago goes on by itself, twice at most |
+| Not signed in, not installed, no credit | says so once, with what to do |
+
+The agent is told which of its calls finished and which may have, so it looks before it does one again.
+**Stop** ends the wait too. When a limit ends in the middle of a stream that started after you asked, it goes on
+once the stream is over, so nothing changes under you.
+
+## What can't come back
+
+- **Killed by the system** (out of memory, `kill -9`, the power): nothing runs after that, so nothing can start
+  Streamerz again. On Linux a desktop that starts it as a service can. The next start restores everything on disk.
+- **Subs, cheers and raids on Twitch while disconnected**: Twitch doesn't send them again and has no list of them.
+- **A poll in chat at the moment of a crash**: the votes are in memory only.
+- **An action halfway through at a crash**: it isn't run again, since some of it already happened.

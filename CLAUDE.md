@@ -56,6 +56,25 @@
 - Never commit secrets or user data: OAuth tokens, Kick client secret, passwords and anything read from
   the real Streamer.bot's `data/` live only in `streamerz.json` (gitignored) or stay outside the repo.
 
+## Recovery
+
+Everything recovers by itself. `docs/RECOVERY.md` has the rules, and a table of every part with what can go wrong and
+how it comes back. For every feature, fix and review:
+
+- Ask what happens when it drops halfway, never answers, is refused, starts offline, the disk is full, the
+  computer sleeps, or Streamerz crashes right there. The answer is part of the change, not a later fix.
+- A failure that passes is tried again with growing waits (`http::reconnect_delay`), told once, and its error goes
+  away by itself. One that needs a person says what to do, once, and isn't tried in a loop. Nothing gives up silently.
+- Every wait on something outside has a time limit, and every open connection notices when the other side is gone.
+- What a person would miss is on disk before it matters (`fileio::replace`, `saver::Saver`) and survives a crash. A
+  damaged file is kept aside, never written over.
+- Never repeat an action whose answer was lost without checking whether it happened.
+- Waiting costs nothing: listen for a word from the system or the other side before adding a timer.
+- Use the shared parts: `http::ws_connect`, `http::request_patiently`, `listen::until_bound`, `listen::accept`,
+  `fswatch::follow`. `core/boundary.rs` fails the tests on code that goes around them.
+- Each way of failing gets a test that breaks it and sees it recover, and each new part a line in the table. Run
+  `dev/crash.py` on the release build before closing a version.
+
 ## Writing and UI
 
 - Follow `docs/UI.md` for every UI change. Treat its page, list, form, dialog and verification patterns as

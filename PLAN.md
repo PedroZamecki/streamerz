@@ -39,6 +39,8 @@ Decided 2026-12-22 with the user.
   hand or by the assistant.
 - [x] **Add-ons page**: the OBS module, the browser extension, the voices and Streamerz itself in one place, with
   progress and Cancel.
+- [x] **It goes on by itself** (decided 2026-12-23): after a lost connection, a usage limit, a crash or an agent that
+  went silent. Chats are on disk now, so closing Streamerz keeps them (before, they were in memory only).
 - [ ] Later: split the main crate (1.17), undo for more than actions, tool names in Portuguese.
 
 ### Final run: recover by itself, parts kept up to date, only what you use
@@ -59,6 +61,11 @@ late rather than never, and speak up only when a person has to do something.
 - [x] **Recovery policy** (`core/recover.rs`): one place that says whether a failure is passing or needs the person.
   Passing ones show as "Reconnecting" with no notification; needs-a-person ones say what to do. While live, only the
   second kind may interrupt.
+- [x] **Everything recovers** (decided 2026-12-23): it is a rule for every change now (`docs/RECOVERY.md`, "Recovery" in
+  `CLAUDE.md`, checked by `core/boundary.rs`). Every part was gone through and the gaps closed: Streamerz starts
+  itself again after a crash, servers wait for a port that is taken, hotkeys survive a reload of the desktop, folders
+  and MIDI devices may come and go, saves are tried until they work, the song queue is on disk, and Twitch
+  follows made during a drop are told after it.
 - [x] **Add-ons** (download manager): the OBS module and the browser extension, each with its installed and newest
   version, install and update, and undo for the OBS module. Files come from the part's own GitHub releases, listed in a
   `SHA256SUMS` signed by that part's key, and are checked before they are placed. OBS files are placed only after the

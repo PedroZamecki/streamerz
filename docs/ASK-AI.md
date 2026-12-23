@@ -44,6 +44,21 @@ A call that failed and that the agent got past is folded with the finished ones,
 Tools that can't work on this computer (the ones for development, a camera that isn't there) aren't offered to
 the agent, so it doesn't try them.
 
+## When something goes wrong
+
+The assistant goes on by itself, from where it was:
+
+- **The connection dropped, or the provider is busy**: after 3 seconds, then longer each time.
+- **You reached a usage limit**: when the limit ends. The chat says when that is. Pick another model or agent to
+  go on at once.
+- **The agent went silent or crashed**: it is started again. It is told which of its calls finished, so it
+  doesn't do them twice.
+- **Streamerz closed or crashed**: your chats are kept on this computer (`ai-chats.json`, readable only by you). One
+  that was cut off a moment ago goes on, an older one has a **Continue** button.
+
+The chat shows what it waits for, and **Stop** ends the wait. It asks you only when you are needed: to sign in, to
+add credit, or when a limit ends in more than a day. Every case is in [RECOVERY.md](RECOVERY.md).
+
 ## Status and sounds
 
 The button shows what the assistant is doing by colour: working, waiting for your answer, finished, or
