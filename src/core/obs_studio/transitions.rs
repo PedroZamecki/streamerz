@@ -56,7 +56,11 @@ pub(super) fn forget(conn: &str) {
 
 /// Reads the transitions into a new reading of the studio.
 pub(super) async fn read(port: &dyn ObsPort, conn: &str, s: &mut Snap) {
-    let Ok(v) = ask(port, conn, "GetSceneTransitionList", json!({})).await else {
+    let (list, current) = tokio::join!(
+        ask(port, conn, "GetSceneTransitionList", json!({})),
+        ask(port, conn, "GetCurrentSceneTransition", json!({}))
+    );
+    let Ok(v) = list else {
         return;
     };
     s.transition = v["currentSceneTransitionName"].as_str().map(str::to_owned);
@@ -71,7 +75,7 @@ pub(super) async fn read(port: &dyn ObsPort, conn: &str, s: &mut Snap) {
             ))
         })
         .collect();
-    if let Ok(v) = ask(port, conn, "GetCurrentSceneTransition", json!({})).await {
+    if let Ok(v) = current {
         s.timing.ms = v["transitionDuration"].as_u64();
         s.timing.fixed = v["transitionFixed"] == true;
     }
@@ -82,20 +86,20 @@ pub(super) async fn read(port: &dyn ObsPort, conn: &str, s: &mut Snap) {
     s.timing.own = match known {
         Some(own) => own,
         None => {
-            let mut own = BTreeMap::new();
-            for scene in s.scenes.iter().take(SCENES) {
+            let scenes = s.scenes.iter().take(SCENES);
+            let asked = scenes.map(|scene| {
                 let data = json!({"sceneName": scene});
-                let Ok(v) = ask(port, conn, "GetSceneSceneTransitionOverride", data).await else {
-                    break;
-                };
-                let found = (
-                    v["transitionName"].as_str().map(str::to_owned),
-                    v["transitionDuration"].as_u64(),
-                );
-                if found != (None, None) {
-                    own.insert(scene.clone(), found);
+                async move {
+                    let v = ask(port, conn, "GetSceneSceneTransitionOverride", data).await.ok()?;
+                    let found = (
+                        v["transitionName"].as_str().map(str::to_owned),
+                        v["transitionDuration"].as_u64(),
+                    );
+                    (found != (None, None)).then(|| (scene.clone(), found))
                 }
-            }
+            });
+            let found = futures_util::future::join_all(asked).await;
+            let own: BTreeMap<_, _> = found.into_iter().flatten().collect();
             OWN.with_borrow_mut(|all| all.insert(conn.to_owned(), (s.generation, s.scenes.clone(), own.clone())));
             own
         }

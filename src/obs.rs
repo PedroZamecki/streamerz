@@ -134,6 +134,55 @@ pub struct ObsRequest {
     pub resp: oneshot::Sender<Result<Value, String>>,
 }
 
+/// At most this many questions in one message to OBS.
+const PACKED: usize = 128;
+
+/// The message for a request. Questions (`Get...`) asked together go together: a reading of the setup asks
+/// hundreds, and each message of its own costs OBS and us a wake-up. OBS answers each as if asked alone.
+/// Anything else is sent alone, in its turn: what was taken off the line and isn't a question comes back.
+async fn pack(
+    first: ObsRequest,
+    line: &mut mpsc::UnboundedReceiver<ConnCmd>,
+    pending: &mut HashMap<String, oneshot::Sender<Result<Value, String>>>,
+) -> (Value, Option<ConnCmd>) {
+    let mut packet = |req: ObsRequest| {
+        let mut d = json!({"requestType": req.request_type, "requestId": req.request_id});
+        if !req.request_data.is_null() {
+            d["requestData"] = req.request_data;
+        }
+        pending.insert(req.request_id, req.resp);
+        d
+    };
+    // A picture takes long to make: nothing waits for it.
+    let question = |req: &ObsRequest| {
+        req.request_type.starts_with("Get") && !crate::core::obs_layout::is_screenshot(&req.request_type)
+    };
+    let alone = !question(&first);
+    let mut requests = vec![packet(first)];
+    let mut held = None;
+    if !alone {
+        // Those asked in the same moment are on their way here.
+        tokio::task::yield_now().await;
+        while requests.len() < PACKED {
+            match line.try_recv() {
+                Ok(ConnCmd::Request(req)) if question(&req) => requests.push(packet(req)),
+                Ok(other) => {
+                    held = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let message = if requests.len() == 1 {
+        json!({"op": OP_REQUEST, "d": requests.remove(0)})
+    } else {
+        let id = format!("packed:{}", requests[0]["requestId"].as_str().unwrap_or_default());
+        json!({"op": OP_REQUEST_BATCH, "d": {"requestId": id, "haltOnFailure": false, "executionType": 0, "requests": requests}})
+    };
+    (message, held)
+}
+
 pub struct ObsBatchRequest {
     pub request_id: String,
     pub halt_on_failure: bool,
@@ -733,6 +782,7 @@ async fn run_conn_loop(
                     // The Studio mixer borrows this socket only while it is on screen.
                     let mut meters = crate::core::obs_studio::meter_subscription();
                     let mut subscribed = false;
+                    let mut held: Option<ConnCmd> = None;
                     meters.mark_changed();
                     // Step 2: Active communication loop
                     loop {
@@ -746,21 +796,11 @@ async fn run_conn_loop(
                                     subscribed = wanted;
                                 }
                             }
-                            cmd_opt = cmd_rx.recv() => {
+                            cmd_opt = async { match held.take() { Some(cmd) => Some(cmd), None => cmd_rx.recv().await } } => {
                                 match cmd_opt {
                                     Some(ConnCmd::Request(req)) => {
-                                        let mut d = json!({
-                                            "requestType": req.request_type,
-                                            "requestId": req.request_id,
-                                        });
-                                        if !req.request_data.is_null() {
-                                            d["requestData"] = req.request_data;
-                                        }
-                                        let req_msg = json!({
-                                            "op": OP_REQUEST,
-                                            "d": d,
-                                        });
-                                        pending.insert(req.request_id, req.resp);
+                                        let req_msg;
+                                        (req_msg, held) = pack(req, cmd_rx, &mut pending).await;
                                         if sink.send(Message::Text(req_msg.to_string().into())).await.is_err() {
                                             break;
                                         }
@@ -1260,38 +1300,48 @@ pub(crate) fn handle_obs_message(
             }
         }
         OP_REQUEST_RESPONSE => {
-            let req_id = d.get("requestId").and_then(Value::as_str).unwrap_or("");
-            if let Some(resp_tx) = pending.remove(req_id) {
-                let status = d.get("requestStatus");
-                let success = status
-                    .and_then(|s| s.get("result"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if success {
-                    let resp_data = d.get("responseData").cloned().unwrap_or(Value::Null);
-                    let _ = resp_tx.send(Ok(resp_data));
-                } else {
-                    let comment = status
-                        .and_then(|s| s.get("comment"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("OBS request returned error");
-                    let what = d.get("requestType").and_then(Value::as_str).unwrap_or("request");
-                    let code = status.and_then(|s| s.get("code")).and_then(Value::as_u64).unwrap_or(0);
-                    if !is_capability_answer(what, code, comment) {
-                        crate::error(format!("OBS {what}: {comment}"));
-                    }
-                    let _ = resp_tx.send(Err(comment.to_string()));
-                }
-            }
+            answered(d, pending);
         }
         OP_REQUEST_BATCH_RESPONSE => {
             let req_id = d.get("requestId").and_then(Value::as_str).unwrap_or("");
             if let Some(resp_tx) = batch_pending.remove(req_id) {
                 let results = d.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
                 let _ = resp_tx.send(Ok(results));
+            } else {
+                // Questions that went together (`pack`).
+                for each in d.get("results").and_then(Value::as_array).into_iter().flatten() {
+                    answered(each, pending);
+                }
             }
         }
         _ => {}
+    }
+}
+
+/// Hands OBS's answer to whoever asked.
+fn answered(d: &Value, pending: &mut HashMap<String, oneshot::Sender<Result<Value, String>>>) {
+    let req_id = d.get("requestId").and_then(Value::as_str).unwrap_or("");
+    if let Some(resp_tx) = pending.remove(req_id) {
+        let status = d.get("requestStatus");
+        let success = status
+            .and_then(|s| s.get("result"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if success {
+            let resp_data = d.get("responseData").cloned().unwrap_or(Value::Null);
+            let _ = resp_tx.send(Ok(resp_data));
+        } else {
+            let comment = status
+                .and_then(|s| s.get("comment"))
+                .and_then(Value::as_str)
+                .unwrap_or("OBS request returned error");
+            let what = d.get("requestType").and_then(Value::as_str).unwrap_or("request");
+            let code = status.and_then(|s| s.get("code")).and_then(Value::as_u64).unwrap_or(0);
+            if !is_capability_answer(what, code, comment) {
+                crate::error(format!("OBS {what}: {comment}"));
+            }
+            let _ = resp_tx.send(Err(comment.to_string()));
+        }
     }
 }
 
@@ -1308,6 +1358,68 @@ fn is_capability_answer(what: &str, code: u64, comment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn questions_asked_together_go_in_one_message_and_changes_alone_in_their_turn() {
+        let (line, mut rx) = mpsc::unbounded_channel();
+        let ask = |kind: &str, id: &str| {
+            let (resp, answer) = oneshot::channel();
+            let _ = line.send(ConnCmd::Request(ObsRequest {
+                request_type: kind.into(),
+                request_id: id.into(),
+                request_data: json!({"n": id}),
+                resp,
+            }));
+            answer
+        };
+        let next = |cmd: Option<ConnCmd>| match cmd {
+            Some(ConnCmd::Request(req)) => req,
+            _ => panic!("a request"),
+        };
+        let mut pending = HashMap::new();
+        let (first, second) = (ask("GetStats", "1"), ask("GetVersion", "2"));
+        let _change = ask("SetCurrentProgramScene", "3");
+        let _later = ask("GetSceneList", "4");
+        let _picture = ask("GetSourceScreenshot", "5");
+        let (message, held) = pack(next(rx.recv().await), &mut rx, &mut pending).await;
+        assert_eq!(message["op"], OP_REQUEST_BATCH);
+        let kinds = |m: &Value| -> Vec<String> {
+            let list = m["d"]["requests"].as_array().unwrap();
+            list.iter()
+                .map(|r| r["requestType"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(kinds(&message), ["GetStats", "GetVersion"]);
+        // The change waits for its turn, alone, and what was asked after it stays after it.
+        let (message, none) = pack(next(held), &mut rx, &mut pending).await;
+        assert_eq!((message["op"].as_u64(), none.is_none()), (Some(OP_REQUEST), true));
+        assert_eq!(message["d"]["requestType"], "SetCurrentProgramScene");
+        // A picture takes long: nothing waits for it.
+        let (message, held) = pack(next(rx.recv().await), &mut rx, &mut pending).await;
+        assert_eq!(message["d"]["requestType"], "GetSceneList");
+        assert_eq!(next(held).request_type, "GetSourceScreenshot");
+        // Each gets its own answer, also when OBS refused one of them.
+        let results = json!([
+            {"requestType": "GetStats", "requestId": "1", "requestStatus": {"result": true, "code": 100}, "responseData": {"cpuUsage": 1}},
+            {"requestType": "GetVersion", "requestId": "2", "requestStatus": {"result": false, "code": 604, "comment": "no"}},
+        ]);
+        let answer = json!({"op": OP_REQUEST_BATCH_RESPONSE, "d": {"requestId": "packed:1", "results": results}});
+        let info = ObsConnInfo {
+            id: "obs1".into(),
+            name: "OBS".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            password: String::new(),
+            auto_connect: true,
+            reconnect: true,
+            retry_interval: 5,
+            version: 5,
+        };
+        let engine = crate::engine::tests::engine(json!({}));
+        handle_obs_message(&engine, &info, &answer.to_string(), &mut pending, &mut HashMap::new());
+        assert_eq!(first.await.unwrap().unwrap()["cpuUsage"], 1);
+        assert_eq!(second.await.unwrap(), Err("no".into()));
+    }
 
     #[test]
     fn what_obs_cannot_do_here_is_not_logged_as_an_error() {

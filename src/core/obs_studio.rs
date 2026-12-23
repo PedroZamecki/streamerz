@@ -1279,6 +1279,51 @@ fn monitor_wire(choice: &str) -> Option<&'static str> {
 /// At most this many inputs are looked at for the mixer (each costs a few requests).
 const MIXER_MAX: usize = 32;
 
+/// An input's row in the mixer. None when OBS says it has no volume.
+async fn channel(port: &dyn ObsPort, conn: &str, name: String, kind: String) -> Option<Channel> {
+    let of = |request: &'static str| ask(port, conn, request, json!({"inputName": name}));
+    let (volume, muted, monitor, tracks, filters) = tokio::join!(
+        of("GetInputVolume"),
+        of("GetInputMute"),
+        of("GetInputAudioMonitorType"),
+        of("GetInputAudioTracks"),
+        ask(port, conn, "GetSourceFilterList", json!({"sourceName": name})),
+    );
+    let mut c = Channel {
+        name: name.clone(),
+        kind,
+        volume_db: volume.ok()?["inputVolumeDb"].as_f64(),
+        muted: muted.ok().and_then(|v| v["inputMuted"].as_bool()),
+        monitor: monitor.ok().and_then(|v| monitor_of(v["monitorType"].as_str())),
+        ..Channel::default()
+    };
+    if let Ok(Value::Object(tracks)) = tracks.map(|mut v| v["inputAudioTracks"].take()) {
+        c.tracks = tracks
+            .iter()
+            .filter(|(_, on)| **on == true)
+            .filter_map(|(k, _)| k.parse().ok())
+            .collect();
+        c.tracks.sort_unstable();
+    }
+    if let Ok(v) = filters {
+        c.filters = v["filters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                (
+                    f["filterName"].as_str().unwrap_or_default().to_owned(),
+                    f["filterKind"].as_str().unwrap_or_default().to_owned(),
+                    f["filterEnabled"] != false,
+                )
+            })
+            .collect();
+    }
+    Some(c)
+}
+
+/// Reads all the page shows. What doesn't wait for another answer is asked together: the connection sends
+/// it as one message (`obs::pack`), so a setup of hundreds of sources takes OBS a handful.
 async fn read_snap(
     port: &dyn ObsPort,
     conn: &str,
@@ -1291,24 +1336,75 @@ async fn read_snap(
         record: "unknown",
         ..Snap::default()
     };
-    if let Ok(v) = ask(port, conn, "GetVersion", json!({})).await {
-        s.requests = v["availableRequests"]
-            .as_array()
-            .map(|list| list.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect());
+    // What OBS can do stays the same while it is connected.
+    s.requests = SNAP.with_borrow(|all| {
+        let old = all.get(conn).filter(|old| old.generation == s.generation)?;
+        old.requests.clone()
+    });
+    if s.requests.is_none() {
+        if let Ok(v) = ask(port, conn, "GetVersion", json!({})).await {
+            s.requests = v["availableRequests"]
+                .as_array()
+                .map(|list| list.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect());
+        }
     }
     let has = |s: &Snap, r: &str| s.requests.as_ref().is_none_or(|list| list.iter().any(|x| x == r));
     let mut wanted = json!({"filters": true});
     if let Some(scene) = &inspected {
         wanted["scene"] = scene.clone().into();
     }
-    // A scene inspected before but gone since: read the program scene instead.
-    let layout = match super::obs_layout::read(port, Some(conn), &wanted, ours.clone()).await {
-        Ok(layout) => layout,
-        Err(_) if inspected.is_some() => {
-            super::obs_layout::read(port, Some(conn), &json!({"filters": true}), ours.clone()).await?
+    let layout = async {
+        // A scene inspected before but gone since: read the program scene instead.
+        match super::obs_layout::read(port, Some(conn), &wanted, ours.clone()).await {
+            Err(_) if inspected.is_some() => {
+                super::obs_layout::read(port, Some(conn), &json!({"filters": true}), ours.clone()).await
+            }
+            read => read,
         }
-        Err(e) => return Err(e),
     };
+    let plain = |request: &'static str| ask(port, conn, request, json!({}));
+    let if_has = |request: &'static str| {
+        let known = has(&s, request);
+        async move {
+            if known {
+                plain(request).await.unwrap_or_default()
+            } else {
+                Value::Null
+            }
+        }
+    };
+    let param = |category: &str, name: &str| {
+        let data = json!({"parameterCategory": category, "parameterName": name});
+        async move {
+            ask(port, conn, "GetProfileParameter", data)
+                .await
+                .ok()
+                .and_then(|v| v["parameterValue"].as_str().map(str::to_owned))
+        }
+    };
+    let state = async {
+        tokio::join!(
+            if_has("GetStudioModeEnabled"),
+            plain("GetStats"),
+            plain("GetStreamStatus"),
+            plain("GetRecordStatus"),
+            plain("GetReplayBufferStatus"),
+            plain("GetVirtualCamStatus"),
+            plain("GetProfileList"),
+            plain("GetSceneCollectionList"),
+            if_has("GetCanvasList"),
+        )
+    };
+    let (layout, inputs, special, state, (mode, vod_on, vod_track)) =
+        tokio::join!(layout, plain("GetInputList"), plain("GetSpecialInputs"), state, async {
+            tokio::join!(
+                param("Output", "Mode"),
+                param("AdvOut", "VodTrackEnabled"),
+                param("AdvOut", "VodTrackIndex")
+            )
+        },);
+    let layout = layout?;
+    let (studio_mode, stats, stream, record, replay, camera, profile, collection, canvases) = state;
     s.scenes = layout["scenes"]
         .as_array()
         .into_iter()
@@ -1326,17 +1422,12 @@ async fn read_snap(
         _ => None,
     };
     s.layout = layout;
-    if has(&s, "GetStudioModeEnabled") {
-        s.studio_mode = ask(port, conn, "GetStudioModeEnabled", json!({}))
-            .await
-            .ok()
-            .and_then(|v| v["studioModeEnabled"].as_bool());
-    }
+    s.studio_mode = studio_mode["studioModeEnabled"].as_bool();
     // OBS says which inputs carry sound (`inputKindCaps`, OBS_SOURCE_AUDIO): a camera without it is
     // never asked for its volume.
     let mut shared_sources = HashMap::new();
     let mut silent = std::collections::HashSet::new();
-    if let Ok(v) = ask(port, conn, "GetInputList", json!({})).await {
+    if let Ok(v) = inputs {
         for i in v["inputs"].as_array().into_iter().flatten() {
             if let (Some(name), Some(kind), Some(uuid)) = (
                 i["inputName"].as_str(),
@@ -1365,7 +1456,7 @@ async fn read_snap(
             })
             .collect();
     }
-    if let Ok(v) = ask(port, conn, "GetSpecialInputs", json!({})).await {
+    if let Ok(v) = special {
         for key in ["desktop1", "desktop2", "mic1", "mic2", "mic3", "mic4"] {
             if let Some(name) = v[key].as_str().filter(|n| !n.is_empty()) {
                 if !s.inputs.iter().any(|(n, _)| n == name) {
@@ -1374,82 +1465,13 @@ async fn read_snap(
             }
         }
     }
-    for (name, kind) in s.inputs.clone().into_iter().take(MIXER_MAX) {
-        let category = super::obs_layout::category(&kind, "", false);
-        // Inputs that never carry sound are not asked.
-        if matches!(category, "image" | "text" | "color" | "scene" | "group") || silent.contains(&name) {
-            continue;
-        }
-        let Ok(volume) = ask(port, conn, "GetInputVolume", json!({"inputName": name})).await else {
-            continue;
-        };
-        let mut c = Channel {
-            name: name.clone(),
-            kind,
-            volume_db: volume["inputVolumeDb"].as_f64(),
-            ..Channel::default()
-        };
-        c.muted = ask(port, conn, "GetInputMute", json!({"inputName": name}))
-            .await
-            .ok()
-            .and_then(|v| v["inputMuted"].as_bool());
-        c.monitor = ask(port, conn, "GetInputAudioMonitorType", json!({"inputName": name}))
-            .await
-            .ok()
-            .and_then(|v| monitor_of(v["monitorType"].as_str()));
-        if let Ok(v) = ask(port, conn, "GetInputAudioTracks", json!({"inputName": name})).await {
-            if let Some(tracks) = v["inputAudioTracks"].as_object() {
-                c.tracks = tracks
-                    .iter()
-                    .filter(|(_, on)| **on == true)
-                    .filter_map(|(k, _)| k.parse().ok())
-                    .collect();
-                c.tracks.sort_unstable();
-            }
-        }
-        if let Ok(v) = ask(port, conn, "GetSourceFilterList", json!({"sourceName": name})).await {
-            c.filters = v["filters"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|f| {
-                    (
-                        f["filterName"].as_str().unwrap_or_default().to_owned(),
-                        f["filterKind"].as_str().unwrap_or_default().to_owned(),
-                        f["filterEnabled"] != false,
-                    )
-                })
-                .collect();
-        }
-        s.mixer.push(c);
-    }
     // The VOD track is only known in Advanced output mode, where the profile names it.
-    let param = |category: &str, name: &str| {
-        let data = json!({"parameterCategory": category, "parameterName": name});
-        async move {
-            ask(port, conn, "GetProfileParameter", data)
-                .await
-                .ok()
-                .and_then(|v| v["parameterValue"].as_str().map(str::to_owned))
-        }
-    };
-    if param("Output", "Mode").await.as_deref() == Some("Advanced")
-        && param("AdvOut", "VodTrackEnabled")
-            .await
-            .is_some_and(|v| v == "true" || v == "1")
-    {
-        s.vod_track = param("AdvOut", "VodTrackIndex")
-            .await
-            .and_then(|v| v.parse().ok())
-            .filter(|t| (1..=6).contains(t));
+    if mode.as_deref() == Some("Advanced") && vod_on.is_some_and(|v| v == "true" || v == "1") {
+        s.vod_track = vod_track.and_then(|v| v.parse().ok()).filter(|t| (1..=6).contains(t));
     }
-    if let Ok(v) = ask(port, conn, "GetStats", json!({})).await {
-        s.stats = v;
-    }
-    if let Ok(v) = ask(port, conn, "GetStreamStatus", json!({})).await {
-        s.stream = v;
-    }
-    if let Ok(v) = ask(port, conn, "GetRecordStatus", json!({})).await {
+    s.stats = stats.unwrap_or_default();
+    s.stream = stream.unwrap_or_default();
+    if let Ok(v) = record {
         s.record = match (v["outputActive"].as_bool(), v["outputPaused"].as_bool()) {
             (Some(true), Some(true)) => "paused",
             (Some(true), _) => "recording",
@@ -1457,92 +1479,36 @@ async fn read_snap(
             _ => "unknown",
         };
     }
-    if let Ok(v) = ask(port, conn, "GetReplayBufferStatus", json!({})).await {
-        s.replay = v["outputActive"].as_bool();
-    }
-    if let Ok(v) = ask(port, conn, "GetVirtualCamStatus", json!({})).await {
-        s.virtual_cam = v["outputActive"].as_bool();
-    }
-    transitions::read(port, conn, &mut s).await;
-    if let Ok(v) = ask(port, conn, "GetProfileList", json!({})).await {
-        s.profile = v["currentProfileName"].as_str().map(str::to_owned);
-    }
-    if let Ok(v) = ask(port, conn, "GetSceneCollectionList", json!({})).await {
-        s.collection = v["currentSceneCollectionName"].as_str().map(str::to_owned);
+    s.replay = replay.ok().and_then(|v| v["outputActive"].as_bool());
+    s.virtual_cam = camera.ok().and_then(|v| v["outputActive"].as_bool());
+    s.profile = profile
+        .ok()
+        .and_then(|v| v["currentProfileName"].as_str().map(str::to_owned));
+    s.collection = collection
+        .ok()
+        .and_then(|v| v["currentSceneCollectionName"].as_str().map(str::to_owned));
+    // Inputs that never carry sound are not asked.
+    let mixer = s
+        .inputs
+        .iter()
+        .take(MIXER_MAX)
+        .filter(|(name, kind)| {
+            let category = super::obs_layout::category(kind, "", false);
+            !matches!(category, "image" | "text" | "color" | "scene" | "group") && !silent.contains(name)
+        })
+        .map(|(name, kind)| channel(port, conn, name.clone(), kind.clone()));
+    let mixer = futures_util::future::join_all(mixer.collect::<Vec<_>>());
+    let vendors = has(&s, "CallVendorRequest");
+    let vertical = read_vertical(port, conn, &canvases, vendors, ours.clone());
+    let (mixer, vertical, ()) = tokio::join!(mixer, vertical, transitions::read(port, conn, &mut s));
+    s.mixer = mixer.into_iter().flatten().collect();
+    if let Some(mut vertical) = vertical {
+        s.scenes.retain(|n| !vertical.scenes.contains(n));
+        vertical.shared_sources = shared_sources;
+        vertical.generation = s.generation;
+        s.portrait = Some(Box::new(vertical));
     }
     s.canvas_id = "main".into();
-    // The vertical canvas (OBS 31+ canvases, Aitum Vertical): its scenes are read on that canvas. OBS
-    // leaves its program scene empty there; Aitum says which one it shows.
-    if has(&s, "GetCanvasList") {
-        let canvases = ask(port, conn, "GetCanvasList", json!({})).await.unwrap_or_default();
-        let vertical = canvases["canvases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|c| {
-                let (w, h) = canvas_size(c);
-                w > 0 && h > w && c["canvasUuid"].is_string() && !is_main_canvas(c)
-            })
-            .collect::<Vec<_>>();
-        if let [canvas] = vertical.as_slice() {
-            let uuid = canvas["canvasUuid"].as_str().unwrap_or_default();
-            let list = ask(port, conn, "GetSceneList", json!({"canvasUuid": uuid}))
-                .await
-                .unwrap_or_default();
-            let names: Vec<String> = list["scenes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x["sceneName"].as_str().map(str::to_owned))
-                .collect();
-            let mut current = list["currentProgramSceneName"].as_str().map(str::to_owned);
-            if current.is_none() && has(&s, "CallVendorRequest") {
-                let got = ask(
-                    port,
-                    conn,
-                    "CallVendorRequest",
-                    json!({"vendorName":"aitum-vertical-canvas","requestType":"current_scene","requestData":{}}),
-                )
-                .await
-                .unwrap_or_default();
-                current = got["responseData"]["scene"].as_str().map(str::to_owned);
-            }
-            if current.is_none() && names.len() == 1 {
-                current = names.first().cloned();
-            }
-            let canvas_id = oid("c", &[uuid]);
-            let program = current.filter(|n| names.contains(n));
-            let picked = PICK.with_borrow(|p| {
-                p.portrait
-                    .as_ref()
-                    .filter(|(id, name)| *id == canvas_id && names.contains(name))
-                    .map(|(_, name)| name.clone())
-            });
-            if let Some(scene) = picked.or_else(|| program.clone()).or_else(|| names.first().cloned()) {
-                let (w, h) = canvas_size(canvas);
-                let ask_layout = json!({"scene": scene, "filters": true, "canvasUuid": uuid,
-                    "canvasVideoSettings": {"baseWidth": w, "baseHeight": h}});
-                if let Ok(layout) = super::obs_layout::read(port, Some(conn), &ask_layout, ours.clone()).await {
-                    s.scenes.retain(|n| !names.contains(n));
-                    s.portrait = Some(Box::new(Snap {
-                        canvas_id,
-                        shared_sources,
-                        canvas_uuid: Some(uuid.to_owned()),
-                        base: Some(masks::Size {
-                            width: w as u32,
-                            height: h as u32,
-                        }),
-                        inspected: Some(scene),
-                        program,
-                        scenes: names,
-                        layout,
-                        generation: s.generation,
-                        ..Snap::default()
-                    }));
-                }
-            }
-        }
-    }
     if let Some(size) = s.portrait.as_deref().and_then(|v| v.base) {
         if has(&s, "CallVendorRequest") {
             s.native_links = links::native(port, conn, size).await;
@@ -1550,6 +1516,77 @@ async fn read_snap(
     }
     s.observed_at_ms = now_ms();
     Ok(s)
+}
+
+/// The vertical canvas (OBS 31+ canvases, Aitum Vertical): its scenes are read on that canvas. OBS leaves
+/// its program scene empty there; Aitum says which one it shows.
+async fn read_vertical(
+    port: &dyn ObsPort,
+    conn: &str,
+    canvases: &Value,
+    vendors: bool,
+    ours: super::obs_layout::Ours,
+) -> Option<Snap> {
+    let mut vertical = canvases["canvases"].as_array().into_iter().flatten().filter(|c| {
+        let (w, h) = canvas_size(c);
+        w > 0 && h > w && c["canvasUuid"].is_string() && !is_main_canvas(c)
+    });
+    let (Some(canvas), None) = (vertical.next(), vertical.next()) else {
+        return None;
+    };
+    let uuid = canvas["canvasUuid"].as_str().unwrap_or_default();
+    let list = ask(port, conn, "GetSceneList", json!({"canvasUuid": uuid}))
+        .await
+        .unwrap_or_default();
+    let names: Vec<String> = list["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x["sceneName"].as_str().map(str::to_owned))
+        .collect();
+    let mut current = list["currentProgramSceneName"].as_str().map(str::to_owned);
+    if current.is_none() && vendors {
+        let got = ask(
+            port,
+            conn,
+            "CallVendorRequest",
+            json!({"vendorName":"aitum-vertical-canvas","requestType":"current_scene","requestData":{}}),
+        )
+        .await
+        .unwrap_or_default();
+        current = got["responseData"]["scene"].as_str().map(str::to_owned);
+    }
+    if current.is_none() && names.len() == 1 {
+        current = names.first().cloned();
+    }
+    let canvas_id = oid("c", &[uuid]);
+    let program = current.filter(|n| names.contains(n));
+    let picked = PICK.with_borrow(|p| {
+        p.portrait
+            .as_ref()
+            .filter(|(id, name)| *id == canvas_id && names.contains(name))
+            .map(|(_, name)| name.clone())
+    });
+    let scene = picked.or_else(|| program.clone()).or_else(|| names.first().cloned())?;
+    let (w, h) = canvas_size(canvas);
+    let ask_layout = json!({"scene": scene, "filters": true, "canvasUuid": uuid,
+        "canvasVideoSettings": {"baseWidth": w, "baseHeight": h}});
+    let layout = super::obs_layout::read(port, Some(conn), &ask_layout, ours)
+        .await
+        .ok()?;
+    Some(Snap {
+        canvas_id,
+        canvas_uuid: Some(uuid.to_owned()),
+        base: Some(masks::Size {
+            width: w as u32,
+            height: h as u32,
+        }),
+        inspected: Some(scene),
+        program,
+        scenes: names,
+        layout,
+        ..Snap::default()
+    })
 }
 
 /// Reads the studio again for the connection shown (the Stream page asks: opened, Refresh, an OBS

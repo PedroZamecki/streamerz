@@ -9,7 +9,9 @@
 //! asked of OBS. Nothing runs until a tool asks; the requests go over the OBS connection already open.
 
 use crate::ports::ObsPort;
+use futures_util::future::{join, join_all};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -360,7 +362,7 @@ struct Reader<'a> {
     connection: Option<&'a str>,
     filters: bool,
     ours: Ours,
-    settings: HashMap<String, Value>,
+    settings: RefCell<HashMap<String, Value>>,
     /// The canvas (OBS 31+) whose scenes are read; None for the main one. Inputs are shared by every
     /// canvas, so only requests that name a scene carry it.
     canvas: Option<String>,
@@ -387,22 +389,23 @@ impl<'a> Reader<'a> {
     }
 
     /// The settings of a browser or colour source: never of any other kind.
-    async fn settings(&mut self, name: &str, category: &str) -> Value {
+    async fn settings(&self, name: &str, category: &str) -> Value {
         debug_assert!(matches!(category, "browser" | "color"));
-        if let Some(known) = self.settings.get(name) {
-            return known.clone();
+        if let Some(known) = self.settings.borrow().get(name).cloned() {
+            return known;
         }
         let got = self
             .ask("GetInputSettings", json!({"inputName": name}))
             .await
             .map(|v| v["inputSettings"].clone())
             .unwrap_or_default();
-        self.settings.insert(name.to_owned(), got.clone());
+        self.settings.borrow_mut().insert(name.to_owned(), got.clone());
         got
     }
 
-    /// The items of a scene (or a group), bottom first as OBS draws them.
-    fn items<'s>(&'s mut self, scene: String, group: bool, path: Vec<String>) -> Items<'s>
+    /// The items of a scene (or a group), bottom first as OBS draws them. All are asked about at once: it
+    /// is one message to OBS, not one each.
+    fn items<'s>(&'s self, scene: String, group: bool, path: Vec<String>) -> Items<'s>
     where
         'a: 's,
     {
@@ -415,15 +418,11 @@ impl<'a> Reader<'a> {
             let got = self.ask_scene(kind, json!({"sceneName": scene})).await?;
             let mut list: Vec<Value> = got["sceneItems"].as_array().cloned().unwrap_or_default();
             list.sort_by_key(|item| item["sceneItemIndex"].as_i64().unwrap_or(0));
-            let mut items = Vec::with_capacity(list.len());
-            for raw in list {
-                items.push(self.item(&raw, &path).await);
-            }
-            Ok(items)
+            Ok(join_all(list.iter().map(|raw| self.item(raw, &path))).await)
         })
     }
 
-    async fn item(&mut self, raw: &Value, path: &[String]) -> Value {
+    async fn item(&self, raw: &Value, path: &[String]) -> Value {
         let name = raw["sourceName"].as_str().unwrap_or_default().to_owned();
         let kind = raw["inputKind"].as_str().unwrap_or_default();
         let is_group = raw["isGroup"] == true;
@@ -518,12 +517,12 @@ pub async fn read(
     ours: impl Into<Ours>,
 ) -> Result<Value, String> {
     let canvas = ask["canvasUuid"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
-    let mut reader = Reader {
+    let reader = Reader {
         obs,
         connection,
         filters: ask["filters"] != false,
         ours: ours.into(),
-        settings: HashMap::new(),
+        settings: RefCell::default(),
         canvas: canvas.clone(),
     };
     let (video, list) = match &canvas {
@@ -531,10 +530,14 @@ pub async fn read(
             ask["canvasVideoSettings"].clone(),
             reader.ask("GetSceneList", json!({"canvasUuid": uuid})).await?,
         ),
-        None => (
-            reader.ask("GetVideoSettings", json!({})).await?,
-            reader.ask("GetSceneList", json!({})).await?,
-        ),
+        None => {
+            let (video, list) = join(
+                reader.ask("GetVideoSettings", json!({})),
+                reader.ask("GetSceneList", json!({})),
+            )
+            .await;
+            (video?, list?)
+        }
     };
     let uuids: Map<String, Value> = list["scenes"]
         .as_array()
