@@ -4606,7 +4606,7 @@
   "addons.title": "Complementos",
   "addons.none.about": "Configure o OBS Studio ou o TikTok para ver os complementos aqui.",
   "addons.obs": "Módulo do OBS",
-  "addons.obs.about": "Mede o desempenho das fontes e vincula cenas verticais no OBS.",
+  "addons.obs.about": "Mostra a imagem do próprio OBS, vincula cenas verticais, cria transições e mede as fontes.",
   "addons.browser": "Extensão do navegador",
   "addons.browser.about": "Envia mensagens e modera no TikTok com a conta do seu navegador.",
   "addons.browser.closed": "Abra o navegador para usar.",

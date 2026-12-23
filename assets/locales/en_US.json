@@ -4606,7 +4606,7 @@
   "addons.title": "Add-ons",
   "addons.none.about": "Set up OBS Studio or TikTok to see add-ons here.",
   "addons.obs": "OBS module",
-  "addons.obs.about": "Measure source performance and link vertical scenes in OBS.",
+  "addons.obs.about": "Show OBS's own picture, link vertical scenes, make transitions and measure sources.",
   "addons.browser": "Browser extension",
   "addons.browser.about": "Send TikTok messages and moderate with your browser account.",
   "addons.browser.closed": "Open the browser to use it.",
