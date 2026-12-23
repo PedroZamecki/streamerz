@@ -36,11 +36,11 @@ test builds: the compiler already did part of it, and saving Community hid the r
 | Version | With | Hidden RSS | Of it its own | Idle CPU |
 |---|---|---:|---:|---:|
 | 1.15.0 | alone | 6.7 MB | 0.7 MB | 0.00% |
-| 1.16.0 | alone | 6.4 MB | 0.6 MB | 0.00% |
+| 1.16.0 | alone | 6.7 MB | 0.7 MB | 0.00% |
 | 1.15.0 | OBS | 13.5 MB | 2.6 MB | 0.00% |
 | 1.16.0 | OBS | 13.8 MB | 2.6 MB | 0.00% |
 | 1.15.0 | only Kick on | 6.6 MB | 0.7 MB | 0.00% |
-| 1.16.0 | only Kick on | 6.6 MB | 0.7 MB | 0.00% |
+| 1.16.0 | only Kick on | 6.6 MB | 0.6 MB | 0.00% |
 
 Earlier numbers of this pass (17 to 25 MB) were wrong: the script ran several copies of one file at once, and
 the system never takes back pages that two running programs share. The same happens when an assistant keeps
@@ -54,6 +54,29 @@ On the real GPU (headless sway), two runs each. Nothing changed by more than the
 |---|---:|---:|---:|---:|---:|
 | 1.15.0 | 53 MB | 38 MB | 0.00% | 13.5 to 13.9% | 5.6 to 5.9% |
 | 1.16.0 | 53 to 54 MB | 39 MB | 0.00% | 12.9 to 14.0% | 4.8 to 5.1% |
+
+This table was taken before the work below, on pages where nothing moves by itself.
+
+## Stream page and Ask AI
+
+Release builds of 1.16.0 before and after the page stopped being drawn again with every picture and every
+word, on the real GPU. Percent of one core, the window's process:
+
+| What is open | Before | After |
+|---|---:|---:|
+| Stream page, moving scene with sound at 30 pictures a second, OBS module | 53 to 64% | 23% |
+| The same, without the module (screenshots) | 57% | 42% |
+| Ask AI, nothing being written | 3.2% | 1.8% |
+| Ask AI, an answer 5 seconds in | 30% | 15% |
+| Ask AI, an answer 25 seconds in | 37% | 25% |
+| Ask AI, an answer 45 seconds in | 43% | 29% |
+
+- One run each, two for the first row. The program itself takes under 1% with the module, about 4% with
+  screenshots and about 3% while an answer is written, before and after.
+- OBS was a private one with a test scene. The answers came from `dev/pretend-agent.py`, not from a real model.
+- OBS's own process took more with the new build: 20 to 21% against 15 to 17% with the module, 16% against 11%
+  without. The cause was not looked into.
+- The Stream page still costs CPU while its picture moves. It costs nothing when the window is hidden.
 
 ## First pass: method
 
