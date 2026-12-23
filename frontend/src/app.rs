@@ -99,7 +99,7 @@ pub struct Frontend {
     news_subscription: Option<Subscription>,
     /// A page as tall as its content tells of its own news too: its height may change with it.
     sections_news: Option<Subscription>,
-    page_height: Rc<Cell<Option<Pixels>>>,
+    page_height: PageHeight,
 }
 
 /// A page's own view, filling the body. While the assistant writes over it, `kept` shows it as last drawn:
@@ -114,16 +114,19 @@ fn page_body<T: Render>(view: &Entity<T>, kept: bool) -> AnyElement {
     }
 }
 
-/// The same for a page as tall as what it shows: kept, it takes the height it last had.
-fn tall_page<T: Render>(view: &Entity<T>, kept: bool, height: &Rc<Cell<Option<Pixels>>>) -> Div {
+/// How tall a page was, and the room (the page's width, the window's height) it had then.
+type PageHeight = Rc<Cell<Option<(Size<Pixels>, Pixels)>>>;
+
+/// The same for a page as tall as what it shows: kept, it takes the height it last had in the same room.
+fn tall_page<T: Render>(view: &Entity<T>, kept: bool, room: Size<Pixels>, height: &PageHeight) -> Div {
     let page = div().relative().w_full();
-    if let Some(height) = height.get().filter(|_| kept) {
+    if let Some((_, height)) = height.get().filter(|(had, _)| kept && *had == room) {
         return page.h(height).child(page_body(view, true));
     }
     let measured = height.clone();
     page.child(
         canvas(
-            move |bounds, _, _| measured.set(Some(bounds.size.height)),
+            move |bounds, _, _| measured.set(Some((room, bounds.size.height))),
             |_, _, _, _| (),
         )
         .absolute()
@@ -1415,6 +1418,7 @@ impl Render for Frontend {
         crate::controls::picture::keep_page(kept, cx);
         crate::controls::picture::trim_after_page_left(window, cx);
         let small = f32::from(window.viewport_size().width) < 700.;
+        let room = size(px(self.content_width(window)), window.viewport_size().height);
         let (title, page_icon) = page_title(&self.navigation, &self.selected);
         let navigation = self.sidebar(window, cx);
         if let Some(drawer) = self.drawer(cx) {
@@ -1721,7 +1725,9 @@ impl Render for Frontend {
                     self.data["tabs"]["selected"].as_str().unwrap_or_default()
                 )))
                 .overflow_y_scrollbar()
-                .when(shown, |body| body.child(tall_page(sections, kept, &self.page_height)));
+                .when(shown, |body| {
+                    body.child(tall_page(sections, kept, room, &self.page_height))
+                });
             body_view = Some(match layers {
                 Some([under, over]) => div()
                     .relative()
@@ -1734,12 +1740,11 @@ impl Render for Frontend {
                 None => scroll.into_any_element(),
             });
         } else if let Some(ws) = &self.assistant_workspace {
-            let host = size(px(self.content_width(window)), window.viewport_size().height);
             body_view = Some(
                 body()
                     .id("assistant-tab-layout")
                     .test_support()
-                    .child(AiDrawer::surface(ws, host, cx))
+                    .child(AiDrawer::surface(ws, room, cx))
                     .into_any_element(),
             );
         } else if visible.len() == 1 {
@@ -2145,6 +2150,41 @@ mod tests {
         frontend.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert!(told.get(), "its next frame draws the page");
+    }
+
+    /// A larger window left the page scrolled past its end: it was as tall as in the smaller one.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_kept_page_takes_its_new_height_when_the_window_is_resized(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{div, prelude::*, px, size, AnyWindowHandle, Context, Entity, Window, WindowOptions};
+        struct Page;
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w_full().h(window.viewport_size().width / 2.)
+            }
+        }
+        struct Host(Entity<Page>, super::PageHeight);
+        impl Render for Host {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                super::tall_page(&self.0, self.1.get().is_some(), window.viewport_size(), &self.1)
+            }
+        }
+        cx.update(gpui_kit::init);
+        let height = super::PageHeight::default();
+        let shown = height.clone();
+        let window: AnyWindowHandle = cx.update(|cx| {
+            let host = cx.new(|cx| Host(cx.new(|_| Page), shown));
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| host)
+                .expect("open test window")
+                .0
+        });
+        let mut at = |width: f32| {
+            cx.simulate_window_resize(window, size(px(width), px(600.)));
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            height.get().unwrap().1
+        };
+        assert_eq!([at(800.), at(400.), at(400.)], [px(400.), px(200.), px(200.)]);
     }
 
     #[cfg(feature = "test-support")]
