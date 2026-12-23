@@ -57,7 +57,9 @@ impl AiDrawer {
             self.beating = Some(cx.spawn_in(window, async move |drawer, cx| loop {
                 cx.background_executor().timer(BEAT).await;
                 let on = drawer.update_in(cx, |drawer, window, cx| {
-                    if window.is_window_active() && window.is_visible() {
+                    // Words arriving draw it too, and it reads the clock each time.
+                    let fresh = now_ms().saturating_sub(drawer.drawn.get()) < BEAT.as_millis() as u64 / 2;
+                    if !fresh && window.is_window_active() && window.is_visible() {
                         cx.notify();
                     }
                     drawer.busy()
@@ -76,6 +78,7 @@ impl AiDrawer {
             return None;
         }
         let now = now_ms();
+        self.drawn.set(now);
         let since = |key: &str| now.saturating_sub(live[key].as_u64().unwrap_or(now)) / 1000;
         let quiet = crate::theme::quiet(cx);
         let accent = crate::theme::health("busy", cx);

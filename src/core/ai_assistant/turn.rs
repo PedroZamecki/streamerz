@@ -429,7 +429,7 @@ fn heard(assistant: &mut Assistant, phase: Phase) -> bool {
 }
 
 /// How often the window hears of new text: words come far faster than anyone reads.
-const TELL_EVERY: std::time::Duration = std::time::Duration::from_millis(125);
+const TELL_EVERY: std::time::Duration = std::time::Duration::from_millis(160);
 
 /// New text: the window is told once for everything that comes within `TELL_EVERY`.
 fn streamed(assistant: &mut Assistant) {

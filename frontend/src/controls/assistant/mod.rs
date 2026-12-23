@@ -85,6 +85,8 @@ pub struct AiDrawer {
     dirty: bool,
     /// Moves the live line while a turn runs.
     beating: Option<Task<()>>,
+    /// When the live line was last drawn.
+    drawn: std::cell::Cell<u64>,
     /// The agent already asked which models it has.
     asked: String,
     _subscriptions: [Subscription; 3],
@@ -166,6 +168,7 @@ impl AiDrawer {
             reading: false,
             dirty: false,
             beating: None,
+            drawn: Default::default(),
             asked: String::new(),
             _subscriptions: [
                 subscription,
@@ -275,6 +278,7 @@ impl AiDrawer {
                     self.expanded = false;
                 }
                 self.answers.sync(&self.model, &value, cx);
+                let only_words = messages::only_words(&self.model, &value);
                 self.model = value;
                 if self.selected_recipe().is_none() {
                     self.recipe = None;
@@ -282,7 +286,9 @@ impl AiDrawer {
                 self.know_models();
                 self.beat(window, cx);
                 self.mark_seen(window, cx);
-                cx.notify();
+                if !only_words {
+                    cx.notify();
+                }
             }
             return;
         }

@@ -340,3 +340,41 @@ fn an_open_chat_at_rest_draws_nothing(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(frames_wanted(handle, cx), 0, "picker");
 }
+
+/// New words are drawn once, when their document has them, and anything else is drawn at the news.
+#[gpui_kit::test]
+fn a_growing_answer_is_drawn_once_an_update(cx: &mut TestAppContext) {
+    let (handle, drawer) = open(cx, false);
+    let mut model = snapshot();
+    model["rev"] = 8.into();
+    model["timeline"] = json!([{"kind":"assistant","id":"a","state":"streaming","markdown":"One"}]);
+    model["activity"] = json!({"live":{"phase":"writing","text":"Writing","heard":1}});
+    let told = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = told.clone();
+    let _watch = cx.update(|cx| cx.observe(&drawer, move |_, _| count.set(count.get() + 1)));
+    let mut news = |model: &Value| {
+        told.set(0);
+        cx.update_window(handle, |_, window, cx| {
+            drawer.update(cx, |d, cx| {
+                d.reading = true;
+                let id = format!("assistant:{}", d.generation);
+                d.apply(&id, model.clone(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        told.get()
+    };
+    assert!(news(&model) > 0, "the first words");
+    model["rev"] = 9.into();
+    model["timeline"][0]["markdown"] = "One two".into();
+    model["activity"]["live"]["heard"] = 2.into();
+    assert_eq!(news(&model), 0, "more words");
+    model["activity"]["live"]["text"] = "Reading".into();
+    model["timeline"][0]["markdown"] = "One two three".into();
+    assert!(news(&model) > 0, "the live line says something else");
+    model["timeline"][0]["state"] = "done".into();
+    assert!(news(&model) > 0, "the end");
+    model["timeline"][0]["markdown"] = "Other".into();
+    assert!(news(&model) > 0, "another text");
+}

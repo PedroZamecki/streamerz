@@ -90,8 +90,10 @@ def work(number, prompt):
     if "fail" in request:
         return send({"id": number, "error": {"code": -32000, "message": "The pretend agent failed on purpose"}})
     if "slow" in request:
+        # Paragraphs and lists, as a real answer has: one endless paragraph is laid out again at every word.
         while not cancelled.is_set() and time.monotonic() < started + 60:
-            say("Still **writing** this answer.")
+            say("Still **writing** this answer, " + "with words enough to fill a few lines of the chat " * 3 + "in `one` paragraph.\n\n")
+            say("- **First** thing it would do\n- Second thing, a little longer than the first\n\n")
     elif "command" in request or "delete" in request:
         tools = Tools(servers[0])
         say("I'll look at your setup first.")

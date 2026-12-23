@@ -39,6 +39,39 @@ impl Answers {
     }
 }
 
+/// Whether the answer being written only grew. Its document asks for the redraw itself once the new words
+/// are parsed, so redrawing the chat at the news would only show the old ones again.
+pub(super) fn only_words(old: &Value, new: &Value) -> bool {
+    /// Equal but for `except`, which `inner` compares.
+    fn same(old: &Value, new: &Value, except: &[&str], inner: impl Fn(&str, &Value, &Value) -> bool) -> bool {
+        let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
+            return old == new;
+        };
+        old.len() == new.len()
+            && new.iter().all(|(key, now)| {
+                old.get(key)
+                    .is_some_and(|was| was == now || except.contains(&key.as_str()) && inner(key, was, now))
+            })
+    }
+    let grew = |old: &Value, new: &Value| {
+        same(old, new, &["markdown"], |_, was, now| {
+            let (was, now) = (was.as_str().unwrap_or_default(), now.as_str().unwrap_or_default());
+            new["kind"] == "assistant" && !was.is_empty() && now.starts_with(was)
+        })
+    };
+    let (before, now) = (items(old, "timeline"), items(new, "timeline"));
+    before != now
+        && before.len() == now.len()
+        && before.iter().zip(now).all(|(old, new)| grew(old, new))
+        && same(old, new, &["rev", "timeline", "activity"], |key, was, now| {
+            // The live line reads when the agent was last heard at each of its own beats.
+            key != "activity"
+                || same(was, now, &["live"], |_, was, now| {
+                    same(was, now, &["heard"], |_, _, _| true)
+                })
+        })
+}
+
 impl AiDrawer {
     /// Puts a sent request back in the message box to change it and send it again.
     fn edit(&mut self, index: usize, text: &str, window: &mut Window, cx: &mut Context<Self>) {
