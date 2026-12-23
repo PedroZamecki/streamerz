@@ -551,9 +551,13 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   save on release and double-click a handle to reset. The Assistant tab in AI & MCP hides the launcher
   and fills the tab with the same chat. Show the switch there when off. Keep settings on Agents.
   Start with a greeting, up to three page suggestions and Open recipes. Keep history in the header.
+  While a turn runs, the last line moves and says what the agent does now and for how long
+  (`controls/assistant/live.rs`). Say when nothing was heard for 20 seconds, and that it may be stuck after 90.
+  Never show wire data (`null`, JSON) in a card.
   The composer holds a page chip with Inspect in its menu, an optional recipe chip, the draft and one
-  row for model, effort when available, permissions and Send or Stop. Group searchable models by agent
-  and recipes by category. A slash in an empty draft opens recipes. Keep edit and delete actions in
+  row for model, effort when available, permissions and Send or Stop. The models open above the message
+  box: agents on a rail at the left, one agent's models with their exact versions, and the thinking levels of the
+  model in use at the right (below when narrow). Group recipes by category. A slash in an empty draft opens recipes. Keep edit and delete actions in
   More and the right-click menu. Show the operation, effects, expandable fields and approval choices
   in place of the composer. Size the question to its contents, with long details scrolling above the
   buttons. Show each result once. Fold finished calls and follow a streaming answer only at the end.
@@ -605,6 +609,11 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 - **Overlay Generator and inline Code tab**: Overlays adds a 3-step generator (brand palette with 5-color
   preset thumbnails and WCAG 2.2 contrast readout, template picker, name/aspect ratio), Duplicate overlay, and
   a Code tab with compare-and-swap save and bounded undo/redo history (shared 4 MiB cap).
+
+- **Transitions** (`controls/stream/transitions.rs`): a dialog from the top bar, and a Transition submenu on
+  main scenes. New stinger shows its frames as soon as it opens and after each change of look.
+- **Add-ons** (`core/addons.rs`): every download in one sections page. A row says its state; one on its way has a
+  bar and Cancel, one that failed says why and has Try again. Anything new that Streamerz downloads goes here.
 
 ## Check before finishing
 

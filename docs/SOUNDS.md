@@ -28,9 +28,9 @@ folders**). It doesn't pick the same sound twice in a row while the folder has a
 
 ## Sounds that come with Streamerz
 
-Sixteen short sounds are ready to use, drawn by Streamerz itself (no licence to mind, nothing to download):
+Seventeen short sounds are ready to use, drawn by Streamerz itself (no licence to mind, nothing to download):
 `follow`, `subscription`, `gifted`, `tip`, `cheer`, `raid`, `goal`, `gift`, `win`, `message`, `command`,
-`countdown`, `oops`, and the assistant's `ai-done`, `ai-asks` and `ai-stopped`.
+`countdown`, `oops`, `whoosh` (for transitions), and the assistant's `ai-done`, `ai-asks` and `ai-stopped`.
 
 - In the **Library** they are listed under Streamerz: play them, put one on the Board or make an action.
 - In an overlay, use `sounds/follow.wav` (or any other name). A file of the overlay with that name wins.

@@ -9,11 +9,14 @@ OpenCode, Gemini CLI or any that speaks the Agent Client Protocol) with the logi
 
 ## Agent and model
 
-Pick both below the message box, with how hard the model thinks where it has that. The pick stays for new
-chats. Changing the agent in the middle of a chat keeps the chat: the new one reads what was said.
+Click the model below the message box. The list opens above it: your agents down the left, the models of the
+one you chose, and how hard the model in use thinks at the right. Each model shows its exact version (Opus 5.6, not only
+Opus), also when it is the agent's default. Older versions are under **Show more**. The star keeps a model
+under your favourites, search looks through every agent, and Ctrl+1 to Ctrl+9 pick from the list.
 
-The models listed are the agent's own. Agents that keep no list on disk are asked for it the first time you
-open them, which takes a few seconds.
+The pick stays for new chats. Changing the agent in the middle of a chat keeps the chat: the new one reads
+what was said. The models listed are the agent's own. Agents that keep no list on disk are asked for it the
+first time you open them, which takes a few seconds.
 
 ## Permissions
 
@@ -31,6 +34,16 @@ never asks. Passwords, raw OBS requests and the like stay out of reach with ever
 Only the Streamerz window can allow something or give full access. A program connected through MCP can't
 answer for you.
 
+## While it works
+
+The last line of the chat says what the agent does right now (thinking, writing, preparing a call, using a
+tool by its name), how many steps it took and for how long. When nothing comes from it for 20 seconds the line says
+so, and after 90 it says that it may be stuck. A tool at work or a question to you doesn't count as silence.
+
+A call that failed and that the agent got past is folded with the finished ones, which say how many failed.
+Tools that can't work on this computer (the ones for development, a camera that isn't there) aren't offered to
+the agent, so it doesn't try them.
+
 ## Status and sounds
 
 The button shows what the assistant is doing by colour: working, waiting for your answer, finished, or
@@ -45,7 +58,7 @@ check. Pick one, add what you want in your own words, and send. The agent gets t
 shows only your request.
 
 There are recipes for overlays (a whole look, alerts, a chat box, waiting screens, a goal, socials, TikTok
-gifts), the stream (a check before going live, vertical scenes), chat (a command, thanks, reminders, song
+gifts), the stream (a check before going live, vertical scenes, transitions), chat (a command, thanks, reminders, song
 requests) and fixing problems. Write your own with **New recipe**. Any other assistant reads the same ones
 with the MCP tool `recipes`.
 

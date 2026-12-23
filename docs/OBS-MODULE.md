@@ -2,13 +2,18 @@
 
 An optional OBS module that answers a few requests on the OBS connection Streamerz
 already has (the `streamerz` vendor of obs-websocket). It opens no port and runs
-nothing until Streamerz asks. It does two things:
+nothing until Streamerz asks. It does four things:
 
 - **Scene links that OBS switches itself.** With Aitum Vertical, linking a main
   scene to a vertical one writes Aitum's own link (the same as its Link box), so
   OBS switches the vertical canvas the moment the main scene changes, with no wait,
   even with Streamerz closed. Without the module, Streamerz keeps the link and
   switches Aitum on OBS's event, which takes a request and only works while it runs.
+- **OBS's own picture on the Stream page.** OBS draws the scene small on the graphics card it already uses and
+  shares it in memory. Nothing is encoded, sent or drawn a second time, so what you see is what OBS makes, 3D
+  overlays included. It stops when the page isn't on screen. Without the module (or with OBS on another
+  computer) Streamerz draws the scene itself or asks for screenshots.
+- **Transitions.** Adding, changing and removing them, which OBS's own connection can't do.
 - **Finding expensive sources.** A one-second profile of what OBS spends on each
   source and filter.
 
@@ -17,7 +22,7 @@ nothing until Streamerz asks. It does two things:
 Open **Stream > OBS Plugin Doctor**. Choose **Install module** or **Update module**.
 Review the plugin file, then confirm in the Streamerz window. This works with
 OBS closed. Only a signed release of the Streamerz module is installed, and your
-scenes, outputs and OBS settings stay the same. **Settings > Add-ons** shows the
+scenes, outputs and OBS settings stay the same. The **Add-ons** page shows the
 installed, running and latest versions, and can undo an update.
 
 - Start OBS, or restart it when streams, recordings and other outputs are idle.
@@ -72,8 +77,20 @@ Streamerz reads the links with the studio and shows them as OBS's own
 whole-look build writes them through the module when it is there; if OBS refuses,
 Streamerz keeps the link itself. Links Streamerz kept before the module was
 installed keep working. In Linked scenes, choose **Save in OBS** beside an
-existing local link to transfer it. The module checks for conflicts on the OBS
+existing local link to transfer it. Right-click a scene and use **Linked scenes** to link it with a check
+beside each scene, as Aitum's own menu does. After a change the module asks Aitum to show it at once. The module checks for conflicts on the OBS
 UI thread. A conflicting OBS edit leaves both links intact.
+
+## Transitions
+
+**Transitions** at the top of the Stream page lists the ones in OBS, with the one in use and its time. Right-click
+a main scene for **Transition**, to give that scene its own. **New stinger** makes an animated one from a style,
+three colours, words, a picture and a sound, and shows its frames before anything is added. **Use a video** takes a
+file you have.
+
+A stinger is a page drawn frame by frame in a hidden Chromium browser and saved as a WebM with transparency (VP9),
+at the canvas's size. OBS plays the file: nothing of Streamerz runs during the transition. The files stay in
+the `stingers` folder beside your settings, and editing one there makes it again.
 
 ## Interpret a sample
 

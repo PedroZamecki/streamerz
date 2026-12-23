@@ -25,11 +25,20 @@ Decided 2026-12-22 with the user.
 - [x] Three permissions: confirm changes, apply directly, full access. Full access never asks, and only the
   window can give it. "Always allow in this chat" covers one operation.
 - [x] Status by colour on the button, and a sound when it finishes, needs an answer or fails (can be off).
-- [x] 14 recipes with their steps for the agent, the streamer's own beside them, and `recipes` for any MCP client.
-- [x] 16 sounds that come with Streamerz, for overlays, actions and the assistant, drawn by code.
+- [x] 15 recipes with their steps for the agent, the streamer's own beside them, and `recipes` for any MCP client.
+- [x] 17 sounds that come with Streamerz, for overlays, actions and the assistant, drawn by code.
 - [x] Faster: the agent loads tools when it needs them (109,000 to 20,000 tokens at the start), text shows as it
   is written, pages are shortened to 32 KB and sent once.
 - [x] Builds: our own code isn't optimized in development builds (`docs/TESTING.md`, "Builds without optimization").
+- [x] After the user's first try (decided 2026-12-22): exact model versions in a picker like T3 Code's, a line that
+  moves and says what the agent does, no `null` or repeated failures in the chat, and tools that can't work here
+  aren't offered.
+- [x] **OBS does the work.** The preview is OBS's own picture, shared in memory by the module. Vertical links are
+  Aitum's own, shown in Aitum's menu too. (`streamerz-obs` 1.1.0)
+- [x] **Transitions**: list, pick, per scene, and stingers made from a style or a page (`stinger.rs`, `webm.rs`), by
+  hand or by the assistant.
+- [x] **Add-ons page**: the OBS module, the browser extension, the voices and Streamerz itself in one place, with
+  progress and Cancel.
 - [ ] Later: split the main crate (1.17), undo for more than actions, tool names in Portuguese.
 
 ### Final run: recover by itself, parts kept up to date, only what you use
@@ -51,7 +60,7 @@ late rather than never, and speak up only when a person has to do something.
   Passing ones show as "Reconnecting" with no notification; needs-a-person ones say what to do. While live, only the
   second kind may interrupt.
 - [x] **Add-ons** (download manager): the OBS module and the browser extension, each with its installed and newest
-  version, install and update, and undo for the OBS module. (Later: the neural voice engine.) Files come from the part's own GitHub releases, listed in a
+  version, install and update, and undo for the OBS module. Files come from the part's own GitHub releases, listed in a
   `SHA256SUMS` signed by that part's key, and are checked before they are placed. OBS files are placed only after the
   person agrees and never while mapped by a running OBS.
 - [x] **Modules** (`core/modules.rs`): switches for Twitch, YouTube, Kick, TikTok, OBS and the rest, and a first setup step to choose them. One that is off opens nothing, loads

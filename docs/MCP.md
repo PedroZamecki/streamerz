@@ -118,7 +118,8 @@ browser account when `refresh: true` is passed).
 `modules` lists the platforms, stream apps and services with whether each is on, connected and used by an action;
 with `module` and `on` it turns one on or off. Turning off one in use asks the user in the window first.
 `addons` lists the parts with a release of their own (the browser extension, the OBS module), checks for new
-versions and installs them. Placing files in OBS always asks the user.
+versions and installs them. `cancel` stops a download. Placing files in OBS always asks the user. The Add-ons page
+is the `addons` domain of `core_view`, with the voices too.
 
 ## Development and failures
 
@@ -257,6 +258,12 @@ form on the current sections page, allowing offline layout checks without connec
 - `stream_studio`: reads the connected OBS Studio state for Stream Studio (horizontal and Aitum Vertical
   canvases, scenes, layers, audio mixer, multistream destinations, Plugin Doctor checks and cutout wizard
   state) without capturing OBS frames.
+- `obs_transitions`: `list` (the transitions, the one in use, its time and each scene's own), `use`, `duration`,
+  `scene` (one scene's own), `set` (settings of one), `remove`, `preview` and `stinger`. A stinger comes from a
+  style with colours, words, a picture and a sound, or from a page of your own in `html`. `preview` answers with
+  its frames as a picture and `coveredAtCut`, and needs no OBS. `set`, `remove` and `stinger` need the Streamerz
+  module to add or remove a transition; without it a stinger's file is made and an existing stinger takes it.
+  The recipe `transitions` has the steps.
 - `stream_action`: executes validated Stream Studio mutations (scene switch, layer visibility/lock/order,
   audio mute/volume, output start/stop, cutout wizard steps) using idempotent `requestId` tokens.
   Read `stream_studio` first. Use its connectionId, generation and revision. Inspect the target
