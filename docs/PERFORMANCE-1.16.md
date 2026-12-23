@@ -77,6 +77,34 @@ word, on the real GPU. Percent of one core, the window's process:
 - OBS's own process took more with the new build: 20 to 21% against 15 to 17% with the module, 16% against 11%
   without. The cause was not looked into.
 - The Stream page still costs CPU while its picture moves. It costs nothing when the window is hidden.
+- Measured again below with OBS under load, where the page without the module turned out far more expensive.
+
+## The Stream page while OBS is live
+
+The page made OBS lag on a real stream. `dev/stream-cost.py` rebuilds that case: a private OBS (1080p, 30 frames)
+with full-screen animated overlays on two canvases, recording in x264, and a release build beside it on the
+real GPU. Percent of one core, two runs each; the overlay editor one run each.
+
+| What is open | | Program | Window | Hidden Chromium | GPU, all of Streamerz |
+|---|---|---:|---:|---:|---:|
+| Any other page | before | 0% | 0% | 0% | 0% |
+| Stream page, no OBS module | before | 3% | 99 to 101% | 220 to 249% | 61 to 63% |
+| | after | 1% | 12 to 13% | 0% | 4% |
+| Stream page, OBS module 1.1.0 | after | 0 to 1% | 20 to 22% | 0% | 13% |
+| Overlay editor, an overlay that repaints every frame | before | 6% | 95% | 127% | 27% |
+| | after | 3% | 46% | 59% | 20% |
+
+- Before, a hidden Chromium drew every overlay again, at up to 30 pictures a second, whenever the module was
+  missing. Now the page shows 5 OBS screenshots a second unless something else is picked.
+- With the module on Linux the picture stays on the graphics card: OBS hands the texture over and nothing is copied.
+- While pictures show, OBS's count of late frames is read every 3 seconds. When it falls behind they slow down,
+  then pause, and the page says so.
+- The overlay editor asks for pictures no larger than they are drawn, 20 a second at most instead of 30, and
+  only once the last one was taken.
+- OBS itself was late with no frame in any run on this computer, before or after: the lag was not reproduced
+  here, only its cause. OBS's own CPU moved by more between runs (196 to 314%) than between builds.
+- Every other page was at 0% when nothing moves, and Chat at 20 messages a second took 6% and 11%
+  (program and window, a test build).
 
 ## First pass: method
 

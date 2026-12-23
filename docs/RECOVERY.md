@@ -50,7 +50,7 @@ happens twice?
 | Login | expired, or refused by the platform | renewed by itself; if refused, one notice asks to sign in |
 | Streamerz account | no network at start | tried again until there is one |
 | OBS, Streamlabs Desktop | closed, restarted, its computer off or asleep | connects again when it is back; a computer gone without a word is noticed within about a minute |
-| OBS during a stream | it falls behind while the Stream page shows its picture | the picture slows down in steps, then pauses, and the page says so. It speeds up again once OBS kept up, waiting longer each time that was too soon |
+| OBS during a stream | it falls behind while the Stream page or the overlay editor shows a picture | the picture slows down in steps, then pauses, and the page says so. It speeds up again once OBS kept up, waiting longer each time that was too soon |
 | OBS's picture on the Stream page | OBS closes, or crashes with a view open | the view ends within seconds and another opens when OBS is back. The shared memory has no name once opened, so nothing is left behind |
 | | the graphics card can't show OBS's textures | the view goes through memory instead, and if that can't be read either, screenshots |
 | | OBS never sends the textures | the socket is ours and is only read, never waited for: the view opens again through memory |

@@ -272,11 +272,13 @@ def main():
                                 span = headers[-1]["x"] + headers[-1]["w"] - headers[0]["x"]
                                 assert abs(span - expected_w) <= 2, (width, expected_w, span, headers)
                             if page == "Moderation" and args.locale == "en_US":
-                                # The Kick buttons were clipped when many list sections shared a page.
+                                # The Kick buttons were clipped when many list sections shared a page. Nobody is logged in here,
+                                # so the one section shown offers Accounts instead of buttons that can't work.
+                                first = "Log in to Twitch in Accounts to use this."
                                 deadline = time.monotonic() + 5
                                 while True:
-                                    visible = [entry for entry in json.loads(ui("bounds Ban or timeout"))
-                                               if entry.get("label") == "Ban or timeout" and entry.get("enabled", True)]
+                                    visible = [entry for entry in json.loads(ui("bounds " + first))
+                                               if entry.get("label") == first]
                                     if len(visible) == 1 or time.monotonic() >= deadline:
                                         break
                                     time.sleep(.05)
