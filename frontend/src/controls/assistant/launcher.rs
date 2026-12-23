@@ -1,5 +1,8 @@
 //! The button stays alive while enabled. No view requests until the chat opens.
 use super::*;
+use gpui_kit::{canvas, ease_out_quint, Animation, AnimationExt, PathBuilder};
+use std::time::Duration;
+
 pub(super) fn status_color(status: &Value) -> Option<&'static str> {
     match field(status, "state") {
         "working" => Some("busy"),
@@ -10,6 +13,45 @@ pub(super) fn status_color(status: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
+/// What the button shows instead of its own icon once there is something to see or answer.
+fn status_icon(state: &str) -> Option<&'static str> {
+    match state {
+        "asking" => Some("icons/message-circle-question.svg"),
+        "done" => Some("icons/check.svg"),
+        "failed" => Some("icons/triangle-alert.svg"),
+        "waiting" => Some("icons/clock.svg"),
+        _ => None,
+    }
+}
+
+/// How often the ring moves while the assistant works: smooth to the eye, and nothing for the computer.
+const RING_FPS: f32 = 15.;
+const RING: f32 = 2.;
+
+/// A part of the button's edge in the state's colour, `turn` (0 to 1) of the way around.
+fn ring(turn: f32, colour: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let radius = f32::from(bounds.size.width) / 2. - RING / 2.;
+            let middle = bounds.center();
+            let at = |part: f32| {
+                let angle = (turn + part) * std::f32::consts::TAU;
+                middle + point(px(radius * angle.sin()), px(-radius * angle.cos()))
+            };
+            let mut path = PathBuilder::stroke(px(RING));
+            path.move_to(at(0.));
+            path.arc_to(point(px(radius), px(radius)), px(0.), false, true, at(0.3));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, colour);
+            }
+        },
+    )
+    // Over the button's own border.
+    .absolute()
+    .inset(px(-1.))
+}
+
 pub(super) const BUTTON: f32 = 44.;
 pub(super) const INSET: f32 = 12.;
 pub(super) const BOTTOM: f32 = 52.;
@@ -84,6 +126,11 @@ impl AiLauncher {
         self.anchor.is_none()
     }
 
+    /// Its ring turns by itself: the page behind stays as last drawn.
+    pub fn moves(&self) -> bool {
+        field(&self.status, "state") == "working"
+    }
+
     pub fn set_status(&mut self, status: &Value, cx: &mut Context<Self>) {
         if status.is_object() && self.status != *status {
             self.status = status.clone();
@@ -127,8 +174,8 @@ impl Render for AiLauncher {
         let open = self.drawer.is_some();
         let surface = cx.theme().background;
         let accent = cx.theme().primary;
-        let state = status_color(&self.status);
-        let tooltip = if state.is_some() {
+        let colour = status_color(&self.status).map(|state| crate::theme::health(state, cx));
+        let tooltip = if colour.is_some() {
             format!("{}\n{}", tr("ai.ask_tooltip"), field(&self.status, "text"))
         } else {
             tr("ai.ask_tooltip").to_owned()
@@ -174,7 +221,11 @@ impl Render for AiLauncher {
             .justify_center()
             .rounded_full()
             .border_1()
-            .border_color(if open { accent } else { cx.theme().border })
+            .border_color(match colour {
+                _ if open => accent,
+                Some(colour) if !self.moves() => colour,
+                _ => cx.theme().border,
+            })
             .when(!self.docked(), |fab| fab.shadow_md())
             .bg(if open { accent } else { surface })
             .text_color(if open {
@@ -205,22 +256,36 @@ impl Render for AiLauncher {
                     window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
                 }
             })
-            .child(
-                Icon::empty()
-                    .path("icons/sparkles.svg")
-                    .size(px(if self.docked() { 16. } else { 20. })),
-            )
-            .when_some(state, |fab, state| {
+            .child({
+                let state = field(&self.status, "state").to_owned();
+                let size = px(if self.docked() { 16. } else { 20. });
+                let icon = Icon::empty().size(size);
+                match status_icon(&state) {
+                    // Fades in once, so the change is seen.
+                    Some(path) => div()
+                        .flex()
+                        .child(
+                            icon.path(path)
+                                .when_some(colour.filter(|_| !open), |icon, colour| icon.text_color(colour)),
+                        )
+                        .with_animation(
+                            SharedString::from(format!("ask-ai-{state}")),
+                            Animation::new(Duration::from_millis(250)).with_easing(ease_out_quint()),
+                            |icon, shown| icon.opacity(shown),
+                        )
+                        .into_any_element(),
+                    None => icon.path("icons/sparkles.svg").into_any_element(),
+                }
+            })
+            .when_some(colour.filter(|_| self.moves()), |fab, colour| {
                 fab.child(
-                    div()
-                        .absolute()
-                        .right(px(if self.docked() { 0. } else { 4. }))
-                        .bottom(px(if self.docked() { 0. } else { 4. }))
-                        .size(px(12.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(surface)
-                        .bg(crate::theme::health(state, cx)),
+                    div().absolute().inset_0().with_animation(
+                        "ask-ai-ring",
+                        Animation::new(Duration::from_millis(1600))
+                            .repeat()
+                            .with_max_fps(RING_FPS),
+                        move |edge, turn| edge.child(ring(turn, colour)),
+                    ),
                 )
             });
         layer
@@ -250,7 +315,24 @@ impl Render for AiLauncher {
 #[cfg(test)]
 mod tests {
     use super::{anchor, button_position, chat_corner, Press, BAR, BOTTOM, BUTTON, DOCKED, GAP, INSET};
-    use gpui_kit::{point, px, size};
+    use gpui_kit::{point, px, size, AssetSource};
+
+    #[test]
+    fn every_state_worth_a_look_has_its_own_icon_and_working_has_the_ring() {
+        let launcher = |state: &str| super::AiLauncher {
+            status: serde_json::json!({"state": state}),
+            ..Default::default()
+        };
+        assert!(launcher("working").moves() && super::status_icon("working").is_none());
+        let states = ["asking", "done", "failed", "waiting"];
+        let icons: std::collections::HashSet<_> = states.iter().map(|s| super::status_icon(s).unwrap()).collect();
+        assert_eq!(icons.len(), states.len());
+        for icon in icons {
+            assert!(crate::assets::Assets.load(icon).unwrap().is_some(), "{icon}");
+        }
+        assert!(states.iter().all(|s| !launcher(s).moves()) && !launcher("idle").moves());
+        assert!(super::status_icon("idle").is_none());
+    }
 
     #[test]
     fn a_five_pixel_move_commits_to_a_drag_even_if_the_pointer_returns() {
