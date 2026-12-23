@@ -105,22 +105,26 @@ impl WgpuAtlas {
         })
     }
 
-    /// The images shown on planes of their own, with the texture that stands for each in the scene.
+    /// The images shown on planes of their own, with the texture that stands for each in the scene, and whether
+    /// they are above the window.
     #[cfg(target_os = "linux")]
-    pub fn planes(&self) -> Vec<(AtlasTextureId, gpui::ImageId)> {
+    pub fn planes(&self) -> Vec<(AtlasTextureId, gpui::ImageId, bool)> {
         let lock = self.0.lock();
         let textures = lock.backend.storage.polychrome_textures.textures.iter().flatten();
         textures
-            .filter_map(|texture| Some((texture.id, texture.live.as_ref()?.id)))
-            .filter(|(_, id)| crate::external::hole(*id).is_some())
+            .filter_map(|texture| {
+                let id = texture.live.as_ref()?.id;
+                Some((texture.id, id, crate::external::above(id)?))
+            })
             .collect()
     }
 
-    /// Whether this texture stands for a plane, and whether to cut the window open for it.
+    /// What to do where this texture is.
     #[cfg(target_os = "linux")]
-    pub(crate) fn hole(&self, id: AtlasTextureId) -> Option<bool> {
+    pub(crate) fn hole(&self, id: AtlasTextureId) -> crate::external::Hole {
         let lock = self.0.lock();
-        crate::external::hole(lock.backend.storage.get(id)?.live.as_ref()?.id)
+        let live = lock.backend.storage.get(id).and_then(|texture| texture.live.as_ref());
+        live.map_or(crate::external::Hole::None, |live| crate::external::hole(live.id))
     }
 
     /// Clears all cached textures and tiles, forcing them to be recreated.
@@ -308,6 +312,7 @@ impl WgpuAtlasTextures {
     /// Sends the new pixels of the images that have some.
     #[cfg(target_os = "linux")]
     fn update_live(&mut self) {
+        crate::external::begin();
         let textures = self.storage.polychrome_textures.textures.iter().flatten();
         let fresh: Vec<_> = textures
             .filter_map(|texture| {

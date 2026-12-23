@@ -5,11 +5,13 @@
 //!
 //! 1. As a surface of its own ([`Plane`], Wayland). The window is above it with a hole in it, and the
 //!    compositor shows both. A new picture is one message to the compositor: the window draws nothing.
+//!    One the page shows through is above the window instead, for as long as nothing of the window covers it.
 //! 2. As a texture changed in place. The window presents the scene it already has ([`turned`]).
 //!
 //! [`offer`]: pictures another program drew, as DMA-BUFs of the graphics card (Vulkan). Nothing is copied or
 //! uploaded. A picture has several, and [`turn`] says which is shown.
 //! [`offer_pixels`]: a small image of our own, changed with [`draw`].
+//! [`offer_see_through`]: the same, for one the window shows through, which may be in it many times.
 //!
 //! The owner of a `RenderImage` offers it before it is first painted. The image's own pixels are never read.
 use anyhow::{Context as _, Result, bail};
@@ -17,6 +19,7 @@ use ash::vk;
 use gpui::{Bounds, DevicePixels, ImageId, ScaledPixels};
 use parking_lot::Mutex;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::hal::api::Vulkan;
 
 /// One texture's memory, as the other program described it.
@@ -43,8 +46,8 @@ pub enum Shown {
 
 enum Source {
     Files(Vec<External>),
-    /// BGRA, and whether the texture has them yet.
-    Pixels { width: u32, height: u32, bytes: Vec<u8>, sent: bool },
+    /// BGRA, whether the texture has them yet, and whether what is under the image is seen through it.
+    Pixels { width: u32, height: u32, bytes: Vec<u8>, sent: bool, see_through: bool },
 }
 
 type Area = Bounds<ScaledPixels>;
@@ -72,18 +75,19 @@ pub fn inside(part: [f64; 4], size: (u32, u32)) -> [f64; 4] {
     [left, top, wide, high]
 }
 
-/// Where a plane goes to fill its hole: whole units of the window, so it may reach a little under the edge.
+/// Where a plane goes: whole units of the window. To fill its `hole` it may reach a little under the edge. Without
+/// one it goes to the nearest.
 ///
 /// `all` is where the whole picture would be, `clip` what may be seen of it, `tile` the picture in its texture.
-pub fn place_of(all: Area, clip: Area, tile: Bounds<DevicePixels>, scale: f32) -> Option<Place> {
+pub fn place_of(all: Area, clip: Area, tile: Bounds<DevicePixels>, scale: f32, hole: bool) -> Option<Place> {
     let clip = all.intersect(&clip);
     if clip.is_empty() {
         return None;
     }
     let scale = f64::from(scale);
     let axis = |from: f32, length: f32, whole: f32, wide: f32, tile: i32, texels: i32| {
-        let start = (f64::from(from) / scale).floor();
-        let end = (f64::from(from + length) / scale).ceil();
+        let (start, end) = (f64::from(from) / scale, f64::from(from + length) / scale);
+        let (start, end) = if hole { (start.floor(), end.ceil()) } else { (start.round(), end.round().max(start.round() + 1.)) };
         let texel = |at: f64| f64::from(tile) + (at * scale - f64::from(whole)) / f64::from(wide) * f64::from(texels);
         (start as i32, (end - start) as i32, texel(start), texel(end) - texel(start))
     };
@@ -106,10 +110,11 @@ pub trait Plane: Send {
     fn released(&mut self);
     /// The last change was seen and nothing reads the file: the other program may draw in it.
     fn free(&self, slot: usize) -> bool;
-    /// It has a picture and a place: the window shows it through a hole.
+    /// It has a picture and a place: the window has a hole for it, or leaves it out.
     fn mapped(&self) -> bool;
-    /// Follows its hole with the window's next frame. None takes it off the screen.
-    fn place(&mut self, place: Option<Place>);
+    /// Where it is from the window's next frame on, as many times as the window has it. Nowhere takes it off
+    /// the screen.
+    fn place(&mut self, places: &[Place]);
     /// Over the planes raised before it.
     fn raise(&self);
     /// The window's frame is on its way: it shows new pictures by itself again.
@@ -119,7 +124,7 @@ pub trait Plane: Send {
 /// What a plane is made of.
 pub enum Content<'a> {
     Files(&'a [External], usize),
-    Pixels { width: u32, height: u32, bytes: &'a [u8] },
+    Pixels { width: u32, height: u32, bytes: &'a [u8], see_through: bool },
 }
 
 enum Way {
@@ -127,6 +132,17 @@ enum Way {
     Texture,
     /// The window has a hole for it. None until the platform made the plane.
     Plane(Option<Box<dyn Plane>>),
+    /// Over the window while it is `up`, which leaves it out. Else a texture.
+    Above { plane: Option<Box<dyn Plane>>, up: bool },
+}
+
+impl Way {
+    fn plane(&mut self) -> Option<&mut Option<Box<dyn Plane>>> {
+        match self {
+            Way::Texture => None,
+            Way::Plane(plane) | Way::Above { plane, .. } => Some(plane),
+        }
+    }
 }
 
 struct Live {
@@ -140,6 +156,8 @@ struct Live {
     turned: bool,
     /// Its hole's texture is still empty.
     fresh: bool,
+    /// The last frame that had it.
+    frame: u64,
 }
 
 impl Live {
@@ -167,11 +185,13 @@ pub fn planes(can: fn(&[External]) -> bool) {
 pub fn with_plane(id: ImageId, make: impl FnOnce(Content) -> Option<Box<dyn Plane>>, then: impl FnOnce(&mut dyn Plane)) {
     let mut all = ALL.lock();
     let Some(live) = all.iter_mut().find(|live| live.id == id) else { return };
-    let Way::Plane(plane) = &mut live.way else { return };
+    let Some(plane) = live.way.plane() else { return };
     if plane.is_none() {
         *plane = make(match &live.source {
             Source::Files(files) => Content::Files(files, live.slot),
-            Source::Pixels { width, height, bytes, .. } => Content::Pixels { width: *width, height: *height, bytes },
+            Source::Pixels { width, height, bytes, see_through, .. } => {
+                Content::Pixels { width: *width, height: *height, bytes, see_through: *see_through }
+            }
         });
     }
     if let Some(plane) = plane {
@@ -199,12 +219,44 @@ pub fn take_gone() -> Vec<Box<dyn Plane>> {
     std::mem::take(&mut *GONE.lock())
 }
 
-/// Whether the window has a hole for the image `id`, and whether to cut it now.
-pub fn hole(id: ImageId) -> Option<bool> {
+/// What the window does where an image is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hole {
+    /// Draws it: it is a texture.
+    None,
+    Cut,
+    /// Leaves it out: it is above the window, or its plane has nothing to show yet.
+    Out,
+}
+
+pub fn hole(id: ImageId) -> Hole {
+    ALL.lock().iter().find(|live| live.id == id).map_or(Hole::None, |live| match &live.way {
+        Way::Plane(Some(plane)) if plane.mapped() => Hole::Cut,
+        Way::Plane(_) | Way::Above { up: true, .. } => Hole::Out,
+        Way::Texture | Way::Above { .. } => Hole::None,
+    })
+}
+
+/// Whether the image `id` has planes, and whether they are above the window.
+pub fn above(id: ImageId) -> Option<bool> {
     ALL.lock().iter().find(|live| live.id == id).and_then(|live| match &live.way {
         Way::Texture => None,
-        Way::Plane(plane) => Some(plane.as_ref().is_some_and(|plane| plane.mapped())),
+        Way::Plane(_) => Some(false),
+        Way::Above { .. } => Some(true),
     })
+}
+
+/// Shows an image that can be above the window there, at `places`, or lets the window draw it.
+pub fn lift(id: ImageId, make: impl FnOnce(Content) -> Option<Box<dyn Plane>>, places: Option<&[Place]>) {
+    let mut lifted = false;
+    let make = |content: Content| if places.is_some() { make(content) } else { None };
+    with_plane(id, make, |plane| {
+        plane.place(places.unwrap_or_default());
+        lifted = plane.mapped();
+    });
+    if let Some(Live { way: Way::Above { up, .. }, .. }) = ALL.lock().iter_mut().find(|live| live.id == id) {
+        *up = lifted;
+    }
 }
 
 /// The window has a hole for the image `id` from now on. For tests: the window does it with the first frame.
@@ -217,8 +269,10 @@ pub fn cut(id: ImageId) {
 
 fn add(id: ImageId, source: Source) {
     withdraw(id);
+    let see_through = matches!(source, Source::Pixels { see_through: true, .. });
+    let way = if see_through && PLANES.lock().is_some() { Way::Above { plane: None, up: false } } else { Way::Texture };
     let mut all = ALL.lock();
-    all.push(Live { id, way: Way::Texture, source, slot: 0, shown: Shown::Waiting, turned: false, fresh: false });
+    all.push(Live { id, way, source, slot: 0, shown: Shown::Waiting, turned: false, fresh: false, frame: 0 });
 }
 
 /// Uses `files` as the textures of the image `id`, until [`withdraw`].
@@ -228,14 +282,23 @@ pub fn offer(id: ImageId, files: Vec<External>) {
 
 /// Gives the image `id` a texture of its own, empty until [`draw`].
 pub fn offer_pixels(id: ImageId, width: u32, height: u32) {
+    pixels(id, width, height, false);
+}
+
+/// The same for an image that isn't opaque: what the window has under it shows through.
+pub fn offer_see_through(id: ImageId, width: u32, height: u32) {
+    pixels(id, width, height, true);
+}
+
+fn pixels(id: ImageId, width: u32, height: u32, see_through: bool) {
     let bytes = vec![0; width as usize * height as usize * 4];
-    add(id, Source::Pixels { width, height, bytes, sent: true });
+    add(id, Source::Pixels { width, height, bytes, sent: true, see_through });
 }
 
 pub fn withdraw(id: ImageId) {
     let mut all = ALL.lock();
     let Some(at) = all.iter().position(|live| live.id == id) else { return };
-    if let Way::Plane(Some(plane)) = all.swap_remove(at).way {
+    if let Some(Some(plane)) = all.swap_remove(at).way.plane().map(Option::take) {
         GONE.lock().push(plane);
     }
 }
@@ -268,7 +331,9 @@ pub enum Drawn {
 fn changed(live: &mut Live) -> Drawn {
     let told = match (&mut live.way, &live.source) {
         (Way::Plane(Some(plane)), Source::Files(_)) => plane.turn(live.slot),
-        (Way::Plane(Some(plane)), Source::Pixels { bytes, .. }) => plane.draw(bytes),
+        (Way::Plane(Some(plane)) | Way::Above { plane: Some(plane), up: true }, Source::Pixels { bytes, .. }) => {
+            plane.draw(bytes)
+        }
         // Out of sight since its first frame: its plane is made with the newest when it comes in.
         (Way::Plane(None), _) => true,
         _ => false,
@@ -292,8 +357,8 @@ pub fn turn(id: ImageId, slot: usize) -> Drawn {
 /// The last change was seen, and nothing reads this file: the other program may draw in it.
 pub fn free(id: ImageId, slot: usize) -> bool {
     ALL.lock().iter().find(|live| live.id == id).is_none_or(|live| match &live.way {
-        Way::Plane(plane) => plane.as_ref().is_some_and(|plane| plane.free(slot)),
-        Way::Texture => true,
+        Way::Plane(plane) | Way::Above { plane, up: true } => plane.as_ref().is_some_and(|plane| plane.free(slot)),
+        Way::Texture | Way::Above { .. } => true,
     })
 }
 
@@ -317,9 +382,28 @@ pub fn turned() -> bool {
     ALL.lock().iter().any(|live| live.turned)
 }
 
-/// The file shown of the image `id`.
+/// The window's frames so far.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// A frame of the window begins.
+pub(crate) fn begin() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The image `id` is in this frame: the file to show of it.
 pub fn slot(id: ImageId) -> usize {
-    ALL.lock().iter().find(|live| live.id == id).map_or(0, |live| live.slot)
+    ALL.lock().iter_mut().find(|live| live.id == id).map_or(0, |live| {
+        live.frame = FRAMES.load(Ordering::Relaxed);
+        live.slot
+    })
+}
+
+/// Whether the image `id` was in the window's last frame, or over it.
+pub fn in_sight(id: ImageId) -> bool {
+    let last = FRAMES.load(Ordering::Relaxed);
+    let all = ALL.lock();
+    let Some(live) = all.iter().find(|live| live.id == id) else { return false };
+    matches!(live.way, Way::Above { up: true, .. }) || last > 0 && live.frame == last
 }
 
 /// A frame with the image `id` begins, and has every change up to here. The pixels its texture doesn't have
@@ -328,9 +412,12 @@ pub fn frame(id: ImageId) -> Option<Vec<u8>> {
     let mut all = ALL.lock();
     let live = all.iter_mut().find(|live| live.id == id)?;
     live.turned = false;
-    if let Way::Plane(_) = live.way {
+    match live.way {
         // The hole's one pixel.
-        return std::mem::take(&mut live.fresh).then(|| vec![255; 4]);
+        Way::Plane(_) => return std::mem::take(&mut live.fresh).then(|| vec![255; 4]),
+        // Its texture gets the newest once it is needed.
+        Way::Above { up: true, .. } => return None,
+        _ => {}
     }
     match &mut live.source {
         Source::Pixels { bytes, sent, .. } => (!std::mem::replace(sent, true)).then(|| bytes.clone()),
@@ -350,7 +437,7 @@ pub(crate) fn textures(device: &wgpu::Device, id: ImageId, own: wgpu::TextureFor
     let can = *PLANES.lock();
     let plane = matches!(live.way, Way::Plane(_)) || can.is_some_and(|can| match &live.source {
         Source::Files(files) => !files.is_empty() && can(files),
-        Source::Pixels { .. } => true,
+        Source::Pixels { see_through, .. } => !see_through,
     });
     if plane {
         live.cut();

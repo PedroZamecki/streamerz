@@ -24,6 +24,7 @@ pub mod page;
 pub mod picker;
 pub mod picture;
 pub mod prompt;
+pub mod reads;
 pub mod rows;
 pub mod sections;
 pub mod slot;

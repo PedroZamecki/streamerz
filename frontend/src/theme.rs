@@ -2,11 +2,15 @@
 //! desktop takes its accent and, when the desktop has one (an Omarchy theme, a KDE colour scheme), its
 //! palette instead, deriving the tones the palette doesn't name and keeping every text and icon colour
 //! readable on what it is drawn on (WCAG contrast). High contrast makes quiet text and lines stronger.
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{input::CursorBlink, Theme, ThemeMode};
 use gpui_kit::{px, rgb, App, Global, Hsla, Rgba};
 use streamerz_common::color::{mix, Rgb, Tones};
 
 pub use streamerz_common::color::Look;
+
+/// The caret of a text box, and how long after the last key it stops blinking.
+const BLINK: std::time::Duration = std::time::Duration::from_millis(500);
+const BLINKS: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn hsla(c: Rgb) -> Hsla {
     Rgba {
@@ -53,6 +57,8 @@ pub fn apply_look(look: &Look, cx: &mut App) {
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     Theme::update(cx, |theme| {
         theme.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
+        // Every blink draws the window: it stops when nothing is typed for a while, and the caret stays.
+        theme.cursor_blink = CursorBlink::blinking(BLINK).with_idle_timeout(BLINKS);
         theme.font_size = px(13.);
         theme.font_family = "Streamerz Sans".into();
         let colors = &mut theme.colors;

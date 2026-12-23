@@ -5,12 +5,20 @@
 //! texture the window presents again (`gpui_wgpu::external`). So whatever moves on its own belongs here, and
 //! never in an animation of the toolkit, which draws the whole window for every step.
 //!
-//! What is behind such an image isn't the page: its pixels may not be see-through, but at rounded corners cut by
+//! An animation with frames of its own (an emote, a GIF) shows what is under it ([`play`]). Its surfaces, one for
+//! each copy on the page, are over the window, and it is a texture while something of the window covers it.
+//!
+//! Behind the other kind there is the desktop, not the page: they are opaque, but at rounded corners cut by
 //! the `corners` it is painted with.
 use gpui_kit::*;
-#[cfg(target_os = "linux")]
-use image::{Frame, RgbaImage};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use {
+    super::picture::{clock, frame_at},
+    image::{Frame, RgbaImage},
+    std::cell::{Cell, RefCell},
+    std::time::{Duration, Instant},
+};
 
 /// What a new picture takes to be seen.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +99,13 @@ impl Sprite {
         Self { image, width, height }
     }
 
+    /// One the page shows through, and which may be painted many times.
+    fn see_through(width: u32, height: u32) -> Self {
+        let image = blank(width, height);
+        gpui_wgpu::external::offer_see_through(image.id, width, height);
+        Self { image, width, height }
+    }
+
     pub fn show(&self, pixels: Vec<u8>) -> Takes {
         gpui_wgpu::external::draw(self.image.id, pixels).into()
     }
@@ -98,6 +113,171 @@ impl Sprite {
     /// Frees it once no frame shows it.
     pub fn let_go(self, cx: &mut App) {
         let_go(vec![self.image], cx);
+    }
+}
+
+/// A picture replaced again and again by newer ones, which the page may show through.
+#[derive(Default)]
+pub(crate) struct Newest {
+    pub image: Option<Arc<RenderImage>>,
+    #[cfg(target_os = "linux")]
+    size: (u32, u32),
+}
+
+impl Newest {
+    /// Whether the page has to be drawn with it.
+    pub fn show(&mut self, picture: Arc<RenderImage>, cx: &mut App) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(pixels) = picture.as_bytes(0).map(<[u8]>::to_vec) {
+            let size = picture.size(0);
+            let size = (size.width.0.max(1) as u32, size.height.0.max(1) as u32);
+            if let Some(image) = self.image.as_ref().filter(|_| self.size == size) {
+                let takes = Takes::from(gpui_wgpu::external::draw(image.id, pixels));
+                if takes == Takes::Present {
+                    present_again(cx);
+                }
+                return takes == Takes::Draw;
+            }
+            let sprite = Sprite::see_through(size.0, size.1);
+            sprite.show(pixels);
+            self.size = size;
+            let_go(self.image.replace(sprite.image).into_iter().collect(), cx);
+            return true;
+        }
+        let_go(self.image.replace(picture).into_iter().collect(), cx);
+        true
+    }
+
+    /// The last one waits to be seen: the window is on another workspace, or covered.
+    pub fn hidden(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.image.as_ref().is_some_and(|image| !seen(image, 0));
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    pub fn let_go(&mut self, cx: &mut App) {
+        let_go(self.image.take().into_iter().collect(), cx);
+    }
+}
+
+/// An animation on screen.
+#[cfg(target_os = "linux")]
+struct Reel {
+    frames: Arc<RenderImage>,
+    sprite: Sprite,
+    shown: usize,
+    /// Painted since the last step: the frame with it is still to come.
+    painted: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Reel {
+    fn show(&mut self, frame: usize) -> bool {
+        let pixels = self.frames.as_bytes(frame).filter(|_| self.shown != frame);
+        self.shown = frame;
+        pixels.is_some_and(|pixels| self.sprite.show(pixels.to_vec()) != Takes::Nothing)
+    }
+}
+
+/// Animations take a step at most this often, all together: each step is a frame.
+#[cfg(target_os = "linux")]
+const STEP: Duration = Duration::from_millis(33);
+/// How often one nobody sees is looked at, after this many steps.
+#[cfg(target_os = "linux")]
+const HIDDEN: (u32, Duration) = (15, Duration::from_millis(500));
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static REELS: RefCell<Vec<Reel>> = const { RefCell::new(Vec::new()) };
+    /// When the next step is due.
+    static STEPS: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Steps in a row that nobody saw.
+    static UNSEEN: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The image to paint for an animation, which plays by itself from here on. None when it can't.
+#[cfg(target_os = "linux")]
+pub(crate) fn play(frames: &Arc<RenderImage>, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+    let size = frames.size(0);
+    if (1..frames.frame_count()).any(|frame| frames.size(frame) != size) {
+        return None;
+    }
+    let (frame, next) = frame_at(frames, clock());
+    let image = REELS.with_borrow_mut(|reels| {
+        let known = reels.iter().position(|reel| Arc::ptr_eq(&reel.frames, frames));
+        let at = known.unwrap_or_else(|| {
+            reels.push(Reel {
+                frames: frames.clone(),
+                sprite: Sprite::see_through(size.width.0.max(1) as u32, size.height.0.max(1) as u32),
+                shown: usize::MAX,
+                painted: true,
+            });
+            reels.len() - 1
+        });
+        reels[at].painted = true;
+        reels[at].show(frame);
+        reels[at].sprite.image.clone()
+    });
+    step_in(next, window, cx);
+    Some(image)
+}
+
+/// Takes the next step after `wait`, once for all of them.
+#[cfg(target_os = "linux")]
+fn step_in(wait: Duration, window: &mut Window, cx: &mut App) {
+    let now = Instant::now();
+    let due = now + wait.max(STEP);
+    if STEPS.get().is_some_and(|step| step <= due && step > now) {
+        return;
+    }
+    STEPS.set(Some(due));
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor()
+                .timer(due.saturating_duration_since(Instant::now()))
+                .await;
+            // An earlier step took its place.
+            if STEPS.get() == Some(due) {
+                STEPS.set(None);
+                let _ = cx.update(step);
+            }
+        })
+        .detach();
+}
+
+/// Shows the frames that are due, and lets go of the animations the window's last frame didn't have.
+#[cfg(target_os = "linux")]
+fn step(window: &mut Window, cx: &mut App) {
+    let (mut gone, mut next, mut changed, mut watched) = (vec![], Duration::MAX, false, false);
+    REELS.with_borrow_mut(|reels| {
+        for mut reel in std::mem::take(reels) {
+            if !std::mem::take(&mut reel.painted) && !gpui_wgpu::external::in_sight(reel.sprite.image.id) {
+                gone.push(reel.sprite.image);
+                continue;
+            }
+            let (frame, wait) = frame_at(&reel.frames, clock());
+            if seen(&reel.sprite.image, 0) {
+                watched = true;
+                changed |= reel.show(frame);
+            }
+            next = next.min(wait);
+            reels.push(reel);
+        }
+    });
+    let_go(gone, cx);
+    if next == Duration::MAX {
+        return;
+    }
+    UNSEEN.set(if watched { 0 } else { UNSEEN.get() + 1 });
+    if UNSEEN.get() > HIDDEN.0 {
+        next = HIDDEN.1;
+    }
+    if changed {
+        // Counted from the frame that shows this one. A hidden window has none, and nothing goes on there.
+        window.on_next_frame(move |window, cx| step_in(next, window, cx));
+    } else {
+        step_in(next, window, cx);
     }
 }
 
@@ -120,7 +300,7 @@ mod tests {
             point(DevicePixels(0), DevicePixels(0)),
             size(DevicePixels(100), DevicePixels(50)),
         );
-        place_of(area(all), area(clip), tile, scale)
+        place_of(area(all), area(clip), tile, scale, true)
     }
 
     #[test]
@@ -197,22 +377,60 @@ mod tests {
         fn mapped(&self) -> bool {
             self.1.is_some()
         }
-        fn place(&mut self, place: Option<Place>) {
-            self.1 = place;
+        fn place(&mut self, places: &[Place]) {
+            self.1 = places.first().copied();
         }
         fn raise(&self) {}
         fn follow(&mut self) {}
+    }
+
+    /// Every step of an emote drew the whole chat again.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn an_animation_plays_without_its_page_and_stops_out_of_sight(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{test::TestWindowExt, AppContext, Context, IntoElement, Render, RenderImage, Window};
+        struct Page(Arc<RenderImage>, usize);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.1 += 1;
+                super::super::picture::played(self.0.clone())
+            }
+        }
+        cx.update(gpui_kit::init);
+        let frames = [1, 2].map(|n| image::Frame::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([n; 4]))));
+        let frames = Arc::new(RenderImage::new(frames.to_vec()));
+        let page = cx.update(|cx| cx.new(|_| Page(frames.clone(), 0)));
+        let shown = page.clone();
+        let (window, _) =
+            cx.update(|cx| gpui_kit::open_window(Default::default(), cx, move |_, _| shown).expect("open test window"));
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let drawn = page.read_with(cx, |page, _| page.1);
+        let reel = || super::REELS.with_borrow(|reels| reels.first().map(|reel| (reel.shown, reel.sprite.image.id)));
+        let (first, id) = reel().expect("it plays");
+        assert_ne!(id, frames.id);
+        assert_eq!(frame(id), Some(vec![first as u8 + 1; 4]));
+        // This window has no renderer, so nothing says the picture is in its frames.
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(reel(), None);
+        assert_eq!(shown_as(id), None, "its texture goes too");
+        assert_eq!(page.read_with(cx, |page, _| page.1), drawn);
+    }
+
+    fn shown_as(id: gpui_kit::ImageId) -> Option<Shown> {
+        gpui_wgpu::external::shown(id)
     }
 
     #[test]
     fn a_plane_takes_new_pictures_without_a_frame_of_the_window() {
         let id = blank(1, 1).id;
         offer_pixels(id, 1, 1);
-        assert_eq!((hole(id), draw(id, vec![1; 4])), (None, Drawn::Waiting));
+        assert_eq!((hole(id), draw(id, vec![1; 4])), (Hole::None, Drawn::Waiting));
         cut(id);
         assert_eq!(
             hole(id),
-            Some(false),
+            Hole::Out,
             "nothing is cut out before there is something to see through it"
         );
         assert_eq!(frame(id), Some(vec![255; 4]));
@@ -232,9 +450,9 @@ mod tests {
             Some(Box::new(Fake(told.clone(), None)) as Box<dyn Plane>)
         };
         with_plane(id, make, |plane| {
-            plane.place(place([0., 0., 1., 1.], [0., 0., 1., 1.], 1.))
+            plane.place(&[place([0., 0., 1., 1.], [0., 0., 1., 1.], 1.).unwrap()])
         });
-        assert_eq!((hole(id), free(id, 0)), (Some(true), true));
+        assert_eq!((hole(id), free(id, 0)), (Hole::Cut, true));
         assert_eq!((draw(id, vec![3; 4]), draw(id, vec![3; 4])), (Drawn::Done, Drawn::Same));
         assert_eq!(frame(id), None);
         ready(id);

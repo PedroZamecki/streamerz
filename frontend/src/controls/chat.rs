@@ -7,6 +7,7 @@
 use super::emotes::{EmotePicker, Picked};
 use super::images::{Pictures, MAX_PENDING};
 use super::layer::OnTop;
+use super::reads::Reads;
 use super::sections::Sections;
 use crate::send;
 use crate::theme::{
@@ -167,6 +168,44 @@ struct Pane {
     hovered: bool,
 }
 
+/// How often the count of the lines that wait under the mouse is drawn.
+const COUNT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The platforms the page has.
+fn present(chat: &Value) -> impl Iterator<Item = &Value> {
+    chat["platforms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|platform| platform["present"] == true)
+}
+
+/// The panes on screen, left to right, with their platform (none: all the chats together).
+fn columns(chat: &Value) -> Vec<(usize, Option<&Value>)> {
+    let shown: Vec<_> = present(chat)
+        .filter(|platform| chat["view"] == "side" || platform["id"] == chat["view"])
+        .map(|platform| {
+            let at = PLATFORMS.iter().position(|id| platform["id"] == *id);
+            (at.map_or(0, |at| at + 1), Some(platform))
+        })
+        .collect();
+    if shown.is_empty() {
+        vec![(0, None)]
+    } else {
+        shown
+    }
+}
+
+/// Whether two reads of the page differ only in how far they read.
+fn same_page(before: &Value, now: &Value) -> bool {
+    let (Some(before), Some(now)) = (before["chat"].as_object(), now["chat"].as_object()) else {
+        return false;
+    };
+    let far = |key: &str| matches!(key, "seq" | "gen" | "reset" | "lines" | "gone" | "trimmed");
+    now.iter()
+        .all(|(key, value)| far(key) || before.get(key) == Some(value))
+}
+
 /// Draft held across a `"send"` round trip so a validation error restores what the user typed.
 struct PendingSend {
     pane: Option<usize>,
@@ -192,8 +231,7 @@ pub struct ChatView {
     all_input: Entity<InputState>,
     reply: Option<(u64, String, String)>,
     images: Pictures,
-    reading: bool,
-    read_again: bool,
+    reads: Reads,
     /// Bumped whenever a reset/full read supersedes an older in-flight incremental `chat:read`.
     read_token: u64,
     notice: Option<String>,
@@ -210,6 +248,8 @@ pub struct ChatView {
     /// from here once they are fully in).
     born: HashMap<u64, std::time::Instant>,
     fading: bool,
+    /// A page whose only news is how many lines wait is drawn again within [`COUNT`].
+    counting: bool,
     /// The Show box's choices (ids) and the box.
     view_ids: Vec<String>,
     view_select: Option<Entity<SelectState<Vec<String>>>>,
@@ -296,8 +336,7 @@ impl ChatView {
             all_input,
             reply: None,
             images: Pictures::new("chat:images", BATCH, REMEMBERED, MAX_PENDING),
-            reading: false,
-            read_again: false,
+            reads: Default::default(),
             read_token: 0,
             notice: None,
             pending_sends: HashMap::new(),
@@ -308,6 +347,7 @@ impl ChatView {
             emote_cycle: None,
             born: HashMap::new(),
             fading: false,
+            counting: false,
             view_ids: Vec::new(),
             view_select: None,
             view_select_sub: None,
@@ -326,11 +366,9 @@ impl ChatView {
 
     /// Ask the core for what is new. One request at a time; a change meanwhile asks again after.
     pub fn refresh(&mut self) {
-        if self.reading {
-            self.read_again = true;
+        if !self.reads.ask() {
             return;
         }
-        self.reading = true;
         send(
             json!({"request": "StreamerzCoreView", "domain": "chat", "gen": self.generation, "seq": self.seq,
             "have": self.lines.len(), "look": self.model["chat"]["look"], "trimmed": self.trimmed,
@@ -442,6 +480,7 @@ impl ChatView {
         }
         // The lines the core trimmed off for its limits since the last read go here too.
         let before = self.lines.len();
+        let rows = self.rows();
         if let Some(gone) = chat["gone"].as_array().filter(|gone| !gone.is_empty()) {
             let gone: HashSet<u64> = gone.iter().filter_map(Value::as_u64).collect();
             self.lines
@@ -465,6 +504,8 @@ impl ChatView {
         self.generation = chat["gen"].as_u64().unwrap_or(0);
         let next_seq = chat["seq"].as_u64().unwrap_or(0);
         self.seq = if replaced { next_seq } else { self.seq.max(next_seq) };
+        // Under the mouse, a busy chat holds its new lines: only their count changes.
+        let still = !replaced && !trimmed && !unpaused && rows == self.rows() && same_page(&self.model, &value);
         self.model = value;
         if *self.line_texts != self.model["chat"]["texts"] {
             let texts = self.model["chat"]["texts"].clone();
@@ -480,15 +521,45 @@ impl ChatView {
             }
         }
         self.images.ask();
-        self.finish_read();
-        cx.notify();
+        self.finish_read(cx);
+        if still {
+            self.count_later(cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    fn finish_read(&mut self) {
-        self.reading = false;
-        if std::mem::take(&mut self.read_again) {
-            self.refresh();
+    /// The lines on screen: how many each pane shows, and its newest.
+    fn rows(&self) -> Vec<(usize, Option<u64>)> {
+        columns(&self.model["chat"])
+            .into_iter()
+            .filter_map(|(pane, _)| self.panes.get(pane))
+            .map(|pane| (pane.seqs.len(), pane.seqs.last().copied()))
+            .collect()
+    }
+
+    /// Draws the count of the lines that wait, at most once in [`COUNT`].
+    fn count_later(&mut self, cx: &mut Context<Self>) {
+        if self.counting || self.panes.iter().all(|pane| pane.held == 0) {
+            return;
         }
+        self.counting = true;
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(COUNT).await;
+            let _ = view.update(cx, |view, cx| {
+                view.counting = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_read(&mut self, cx: &mut Context<Self>) {
+        self.reads.answered(super::reads::LINES, cx, |view| {
+            if view.reads.rested() {
+                view.refresh();
+            }
+        });
     }
 
     /// Redraw about 30 times a second while lines are fading in, and not at all when none is.
@@ -1143,7 +1214,7 @@ impl ChatView {
                     if let Some(err) = &err {
                         super::notice::raise(err, window, cx);
                     }
-                    self.finish_read();
+                    self.finish_read(cx);
                     cx.notify();
                 } else {
                     self.update_model(value, window, cx);
@@ -1160,7 +1231,7 @@ impl ChatView {
                     if let Some(err) = &err {
                         super::notice::raise(err, window, cx);
                     }
-                    self.finish_read();
+                    self.finish_read(cx);
                     cx.notify();
                 } else {
                     self.update_model(value, window, cx);
@@ -4144,12 +4215,6 @@ impl Render for ChatView {
         let texts = &chat["texts"];
         let text = |key: &str| texts[key].as_str().unwrap_or_default().to_owned();
         let theme = cx.theme().clone();
-        let present: Vec<&Value> = chat["platforms"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|platform| platform["present"] == true)
-            .collect();
         let history_off = chat["historyDisabled"] == true;
         // The top bar: what the chat shows, then the page's actions.
         let mut shows = div()
@@ -4218,7 +4283,7 @@ impl Render for ChatView {
             .gap(px(SPACE_SM))
             .flex_wrap()
             .flex_shrink_0()
-            .when(!present.is_empty(), |bar| bar.child(shows))
+            .when(present(chat).next().is_some(), |bar| bar.child(shows))
             .when(has_quick_actions(&chat["quickActions"]["global"]), |bar| {
                 bar.child(quick_button("chat-quick-actions", chat["quickActions"]["global"].clone(), json!({"scope":"global"})))
             })
@@ -4316,32 +4381,10 @@ impl Render for ChatView {
                     .child(div().child(text("off"))),
             );
         }
-        let view = chat["view"].as_str().unwrap_or("all");
-        let at_of = |id: &str| {
-            PLATFORMS
-                .iter()
-                .position(|platform| *platform == id)
-                .map_or(0, |at| at + 1)
-        };
-        let body = match view {
-            "side" if !present.is_empty() => {
-                let mut row = div().flex().gap(px(SPACE_SM)).flex_1().min_h_0();
-                for platform in present {
-                    let pane = at_of(platform["id"].as_str().unwrap_or_default());
-                    row = row.child(self.column(pane, Some(platform), cx));
-                }
-                row
-            }
-            id if present.iter().any(|platform| platform["id"] == id) => {
-                let platform = present.iter().find(|platform| platform["id"] == id).copied();
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.column(at_of(id), platform, cx))
-            }
-            _ => div().flex().flex_1().min_h_0().child(self.column(0, None, cx)),
-        };
+        let mut body = div().flex().gap(px(SPACE_SM)).flex_1().min_h_0();
+        for (pane, platform) in columns(chat) {
+            body = body.child(self.column(pane, platform, cx));
+        }
         page.child(body)
     }
 }
@@ -4561,6 +4604,7 @@ mod tests {
     #[cfg(feature = "test-support")]
     mod ui {
         use super::super::{ChatView, MOST};
+        use crate::controls::reads::Reads;
         use gpui_kit::component::WindowExt;
         use gpui_kit::test::TestWindowExt;
         use gpui_kit::{
@@ -4651,6 +4695,40 @@ mod tests {
                 });
             })
             .unwrap();
+        }
+
+        // Every group of lines a busy chat held under the mouse drew the whole window for "57 new".
+        #[gpui_kit::test]
+        fn lines_held_under_the_mouse_are_counted_once_a_second(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": format!("msg {seq}")}]});
+            let told = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = told.clone();
+            let _watch = cx.update(|cx| cx.observe(&chat, move |_, _| count.set(count.get() + 1)));
+            let news = |model: serde_json::Value, cx: &mut TestAppContext| {
+                told.set(0);
+                cx.update_window(window.into(), |_, window, cx| {
+                    chat.update(cx, |view, cx| view.update_model(model, window, cx));
+                })
+                .unwrap();
+                cx.run_until_parked();
+                told.get()
+            };
+            assert!(news(base_chat((1..=3).map(line).collect(), true, 3), cx) > 0);
+            chat.update(cx, |view, cx| {
+                view.hover_pane(0, true, cx);
+            });
+            for seq in 4..=20 {
+                assert_eq!(news(base_chat(vec![line(seq)], false, seq), cx), 0);
+            }
+            cx.executor().advance_clock(super::super::COUNT);
+            cx.run_until_parked();
+            assert_eq!(told.get(), 1);
+            assert_eq!(chat.read_with(cx, |view, _| view.panes[0].held), 17);
+            // Something else on the page changed: it is drawn at once.
+            let mut model = base_chat(vec![line(21)], false, 21);
+            model["chat"]["stillEmotes"] = true.into();
+            assert_eq!(news(model, cx), 1);
         }
 
         // A pane hovered while empty held every line out of sight ("2 new" over nothing): its first lines
@@ -4845,17 +4923,28 @@ mod tests {
                 chat.update(cx, |view, cx| {
                     view.refresh();
                     view.refresh();
-                    assert!(view.reading && view.read_again);
+                    assert_eq!(view.reads, Reads::Asked(true));
                     view.apply("read", json!({"status": "error", "error": "Read failed."}), window, cx);
                     assert_eq!(window.notifications(cx).len(), 1);
-                    assert!(view.reading);
-                    assert!(!view.read_again);
-                    view.apply("read", base_chat(Vec::new(), false, 0), window, cx);
-                    assert_eq!(window.notifications(cx).len(), 1);
-                    assert!(!view.reading);
                 });
             })
             .unwrap();
+            // The next one waits a moment, so a busy chat draws the page ten times a second at most.
+            chat.read_with(cx, |view, _| assert_eq!(view.reads, Reads::Resting(true)));
+            let pass = |then: Reads, cx: &mut TestAppContext| {
+                cx.executor().advance_clock(crate::controls::reads::LINES);
+                cx.run_until_parked();
+                chat.read_with(cx, |view, _| assert_eq!(view.reads, then))
+            };
+            pass(Reads::Asked(false), cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.apply("read", base_chat(Vec::new(), false, 0), window, cx);
+                    assert_eq!(window.notifications(cx).len(), 1);
+                });
+            })
+            .unwrap();
+            pass(Reads::Idle, cx);
         }
 
         #[gpui_kit::test]

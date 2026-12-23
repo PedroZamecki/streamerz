@@ -154,9 +154,8 @@ fn the_question_fits_its_details_and_keeps_the_actions_in_view(cx: &mut TestAppC
         assert!(short.size.height < px(200.), "{short:?}");
         model["timeline"][0]["fields"] = json!(vec![json!({"label":"Field","value":"Long value"}); 12]);
         drawer.update(cx, |d, cx| {
-            d.read();
             d.expanded = true;
-            d.apply("assistant:2", model, window, cx);
+            d.apply("assistant:1", model, window, cx);
         });
         window.render_frame(cx);
         let long = window.find("ai-approval").bounds();
@@ -275,14 +274,23 @@ fn many_changes_while_reading_request_one_follow_up_snapshot(cx: &mut TestAppCon
             }
             assert!(take_sent().is_empty());
             d.apply("assistant:1", snapshot(), window, cx);
-            let sent = take_sent();
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0]["id"], "assistant:2");
-            d.apply("assistant:2", snapshot(), window, cx);
-            assert!(take_sent().is_empty());
+            assert!(take_sent().is_empty(), "the words of an answer are drawn in groups");
         });
     })
     .unwrap();
+    let rest = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(crate::controls::reads::WORDS);
+        cx.run_until_parked();
+        take_sent()
+    };
+    let sent = rest(cx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["id"], "assistant:2");
+    cx.update_window(handle, |_, window, cx| {
+        drawer.update(cx, |d, cx| d.apply("assistant:2", snapshot(), window, cx));
+    })
+    .unwrap();
+    assert!(rest(cx).is_empty());
 }
 
 #[gpui_kit::test]
@@ -359,7 +367,7 @@ fn a_growing_answer_is_drawn_once_an_update(cx: &mut TestAppContext) {
         told.set(0);
         cx.update_window(handle, |_, window, cx| {
             drawer.update(cx, |d, cx| {
-                d.reading = true;
+                d.reads = crate::controls::reads::Reads::Asked(false);
                 let id = format!("assistant:{}", d.generation);
                 d.apply(&id, model.clone(), window, cx)
             });
@@ -421,7 +429,7 @@ fn a_chat_that_was_cut_off_says_when_it_goes_on_and_lets_the_streamer_decide(cx:
 /// Gives the drawer its next model.
 fn news(drawer: &Entity<AiDrawer>, model: &Value, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     drawer.update(cx, |d, cx| {
-        d.reading = true;
+        d.reads = crate::controls::reads::Reads::Asked(false);
         let id = format!("{}:{}", d.prefix, d.generation);
         d.apply(&id, model.clone(), window, cx);
     });

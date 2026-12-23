@@ -110,6 +110,17 @@ def main():
                     while ui("pageready") != "true":
                         if time.monotonic() >= deadline: raise RuntimeError(f"page did not load: {name}")
                         time.sleep(.05)
+                def at_rest(name):
+                    # A page nobody touches draws nothing: a timer or a read that redraws it would cost CPU all day.
+                    # The caret of a field blinks for 5 seconds, so that long is allowed.
+                    before, tries = ui("frames"), 0
+                    while True:
+                        time.sleep(.5)
+                        now = ui("frames")
+                        if now == before:
+                            return
+                        before, tries = now, tries + 1
+                        assert tries < 14, f"{name} goes on drawing with nothing to show"
                 def click(label, occurrence=0, role=None, button=1, count=1, min_height=0, stated=False):
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
@@ -519,12 +530,14 @@ def main():
                         with Image.open(out / (stem + ".png")) as captured:
                             red, green, blue = captured.convert("RGB").getpixel((width - 3, height // 2))
                             assert (min(red, green, blue) > 200) if args.theme == "light" else (max(red, green, blue) < 80), (args.theme, red, green, blue)
+                    at_rest(page)
                 # Pages built on the core's table and section models: each loads, draws and keeps its window size.
                 for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                     for width, height in ((1100, 800), (540, 700)):
                         resize(width, height)
                         load_page(page)
                         assert shot(f"{page.lower()}-{width}") == (width, height), page
+                    at_rest(page)
                 # Provider settings open independently, including after returning from a dialog.
                 resize(1100, 800)
                 load_page("Integrations")

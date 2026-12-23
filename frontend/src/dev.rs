@@ -9,6 +9,12 @@ pub fn dispatch(message: &serde_json::Value, handle: AnyWindowHandle, view: &Ent
     let command = message["command"].as_str().unwrap_or_default().to_owned();
     let id = message["commandId"].clone();
     let view = view.clone();
+    // How many times the window was drawn. Asking draws nothing, or no page would ever be at rest.
+    if command == "frames" {
+        let drawn = crate::app::DRAWN.load(std::sync::atomic::Ordering::Relaxed);
+        crate::send(json!({"request": "FrontendDevResult", "commandId": id, "result": drawn.to_string()}));
+        return;
+    }
     let failed_id = id.clone();
     // A picture of the window is drawn without OBS's pictures (the overlay preview's still, the Stream
     // Studio's live preview): what OBS shows (a camera, a desktop) never ends up in a file an assistant

@@ -149,7 +149,7 @@ gpui-pre-windows = { path = "patches/gpui-pre-windows" }
 blocking = { path = "patches/blocking" }
 # An idle X11 window drew 60 frames a second (a refresh timer that never stopped): it parks the timer
 # when nothing changes and GPUI wakes it, as on Wayland. An image that changes by itself (gpui-pre-wgpu) is
-# presented without drawing the window again, and on Wayland it is a surface of its own under the window
+# presented without drawing the window again, and on Wayland it is a surface of its own, under the window or over it
 # (src/linux/wayland/planes.rs): the window doesn't even present.
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 # The window asked for Vulkan and OpenGL at once, and opening OpenGL loads its whole driver (EGL, Mesa's

@@ -209,14 +209,24 @@ room) and lines up with its right edge when it would leave the window.
 GPUI draws the whole window for any change in it, which costs milliseconds of processor and of the graphics card.
 So what changes many times a second isn't drawn by the window (`controls/moving.rs`, `gpui_wgpu::external`):
 
-- On Wayland its image is a surface of its own that the desktop puts under the window, seen through a hole in it.
-  A new picture is one message to the desktop. The window draws nothing, and menus and dialogs stay over it.
+- On Wayland its image is a surface of its own, and a new picture is one message to the desktop. The window draws
+  nothing. One that covers all of its box (OBS's picture, the meters, the Ask AI ring) goes under the window, seen
+  through a hole in it, so menus and dialogs stay over it. A see-through one (an animated emote, the overlay editor's
+  preview) goes over the window, once for each place it has on the page, and the mouse goes through it. While a menu
+  or a dialog covers it, or it is faded, grey or round, the window draws it instead.
 - On X11 the image's texture changes in place, and the window presents the scene it already has.
 - On Windows it is still drawn by the window, so there it moves less often.
 
-Rules: paint it once and change it with `Sprite::show`. Make the next picture only once the last was `seen`: a
-hidden window sees none, so it costs nothing there. Cover every pixel, as the desktop is behind it. With reduced
-motion it stands still. `STREAMERZ_NO_PLANES=1` turns the surfaces off, to compare.
+Rules: paint it once and change it with `Sprite::show`, `moving::play` (frames known beforehand) or
+`moving::Newest` (pictures that come in). Make the next picture only once the last was `seen`: a hidden window sees
+none, so it costs nothing there. Cover every pixel, or say `see_through`. With reduced motion it stands still. `STREAMERZ_NO_PLANES=1` turns the surfaces off, to compare.
+
+What comes in a stream is drawn in groups, with `controls/reads.rs`: one read at a time, then a short rest (`WORDS`
+for an answer being written, `LINES` for a chat). Draw only for what shows: lines a chat holds under the mouse are
+counted once a second. The caret stops blinking 5 seconds after the last key.
+
+A page nobody touches draws nothing at all. `dev/ui-smoke.py` counts the draws of every page (`frames` of the MCP `ui`
+tool) and fails on one that goes on.
 
 ## Lists and actions
 

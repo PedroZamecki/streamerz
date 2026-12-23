@@ -1667,10 +1667,9 @@ impl WgpuRendererCore {
                         let pipelines = &self.resources().pipelines;
                         #[cfg(target_os = "linux")]
                         let pipeline = match self.atlas.hole(texture_id) {
-                            None => &pipelines.poly_sprites,
-                            Some(true) => &pipelines.holes,
-                            // Its plane has nothing to show yet: what is under it stays.
-                            Some(false) => continue,
+                            crate::external::Hole::None => &pipelines.poly_sprites,
+                            crate::external::Hole::Cut => &pipelines.holes,
+                            crate::external::Hole::Out => continue,
                         };
                         #[cfg(not(target_os = "linux"))]
                         let pipeline = &pipelines.poly_sprites;

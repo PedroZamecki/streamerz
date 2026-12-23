@@ -1405,8 +1405,14 @@ fn page_title(navigation: &Value, selected: &str) -> (String, Option<String>) {
 fn bar_content(button: Button, icon: &'static str, label: &'static str, small: bool, cx: &App) -> Button {
     crate::controls::body::with_body(button, Some(icon), (!small).then(|| label.to_owned()), cx)
 }
+/// How many times the window was drawn (`frames` of the inspection commands): a page at rest adds none.
+#[cfg(feature = "test-support")]
+pub(crate) static DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Render for Frontend {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "test-support")]
+        DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The toolkit sets the rem to the 13px text size; sizes are designed for 16px.
         window.set_rem_size(px(16.));
         self.news_subscription

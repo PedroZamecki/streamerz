@@ -27,6 +27,7 @@ use wayland_client::{
     protocol::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
+        wl_compositor::WlCompositor,
         wl_shm::Format,
         wl_subcompositor::WlSubcompositor,
         wl_subsurface::WlSubsurface,
@@ -38,7 +39,7 @@ use wayland_protocols::wp::{
         zwp_linux_buffer_params_v1::{self, Flags, ZwpLinuxBufferParamsV1},
         zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
     },
-    viewporter::client::wp_viewport::WpViewport,
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 
 use super::client::{Globals, WaylandClientStatePtr};
@@ -118,19 +119,75 @@ enum Pictures {
     Pixels { memory: std::fs::File, all: Vec<Buffer>, bytes: Vec<u8>, row: usize },
 }
 
-struct Surface {
-    image: ImageId,
+impl Pictures {
+    fn buffer(&self, shown: Option<usize>) -> Option<&Buffer> {
+        let (Self::Files { all, .. } | Self::Pixels { all, .. }) = self;
+        all.get(shown?)
+    }
+}
+
+/// One place of the image. Those with none are kept for the next that comes in sight.
+struct View {
     it: WlSurface,
     sub: WlSubsurface,
-    parent: WlSurface,
     viewport: WpViewport,
+    place: Option<Place>,
+}
+
+/// What makes them.
+struct Maker {
     qh: Queue,
+    compositor: WlCompositor,
+    subcompositor: WlSubcompositor,
+    viewporter: WpViewporter,
+    parent: WlSurface,
+    /// Over the window, not under it.
+    above: bool,
+}
+
+impl Maker {
+    fn view(&self) -> View {
+        let Self { qh, compositor, subcompositor, viewporter, parent, above } = self;
+        let it = compositor.create_surface(qh, ());
+        let sub = subcompositor.get_subsurface(&it, parent, qh, ());
+        let viewport = viewporter.get_viewport(&it, qh, ());
+        if *above {
+            // The mouse goes to the window behind it.
+            let nothing = compositor.create_region(qh, ());
+            it.set_input_region(Some(&nothing));
+            nothing.destroy();
+        } else {
+            sub.place_below(parent);
+        }
+        View { it, sub, viewport, place: None }
+    }
+}
+
+impl View {
+    fn show(&self, buffer: &Buffer, (top, height): (i32, i32)) {
+        buffer.show(&self.it);
+        self.it.damage_buffer(0, top, i32::MAX, height);
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.viewport.destroy();
+        self.sub.destroy();
+        self.it.destroy();
+    }
+}
+
+struct Surface {
+    image: ImageId,
+    maker: Maker,
+    views: Vec<View>,
     size: (u32, u32),
     pictures: Pictures,
+    /// The file to show.
     slot: usize,
-    place: Option<Place>,
-    /// Something was shown on it, and wasn't taken away.
-    filled: bool,
+    /// The buffer shown, while it is in sight.
+    shown: Option<usize>,
     /// The compositor hasn't shown the last change yet.
     waiting: bool,
     /// Changed meanwhile.
@@ -139,8 +196,10 @@ struct Surface {
     tied: bool,
 }
 
+const ALL: (i32, i32) = (0, i32::MAX);
+
 impl Surface {
-    /// Puts the current picture on the surface. False when there is none to put now.
+    /// Makes the newest picture the one shown. False when there is none to show now.
     fn fill(&mut self) -> bool {
         match &mut self.pictures {
             Pictures::Files { made, all } => {
@@ -157,8 +216,10 @@ impl Surface {
                     });
                     *all = taken.collect();
                 }
-                let Some(buffer) = all.get(self.slot) else { return false };
-                buffer.show(&self.it);
+                if self.slot >= all.len() {
+                    return false;
+                }
+                self.shown = Some(self.slot);
             }
             Pictures::Pixels { memory, all, bytes, .. } => {
                 let Some(free) = all.iter().position(Buffer::free) else { return false };
@@ -166,20 +227,15 @@ impl Surface {
                 if std::os::unix::fs::FileExt::write_all_at(memory, bytes, at).is_err() {
                     return false;
                 }
-                all[free].show(&self.it);
+                self.shown = Some(free);
             }
         }
-        self.filled = true;
+        self.late = false;
         true
     }
 
-    fn commit(&mut self, damage: (i32, i32)) {
-        let (top, height) = damage;
-        self.it.damage_buffer(0, top, i32::MAX, height);
-        self.it.frame(&self.qh, PlaneFrame(self.image));
-        self.it.commit();
-        self.waiting = true;
-        self.late = false;
+    fn placed(&self) -> bool {
+        self.views.iter().any(|view| view.place.is_some())
     }
 
     /// It has something new. False when only the window's next frame can show it.
@@ -188,18 +244,31 @@ impl Surface {
             self.update(damage);
         }
         // With no place it is out of sight, and shows the newest when it comes back.
-        self.filled || self.place.is_none()
+        self.shown.is_some() || !self.placed()
     }
 
     /// Shows the newest picture now, by itself.
     fn update(&mut self, damage: (i32, i32)) {
-        if self.waiting {
+        if self.waiting || !self.fill() {
             self.late = true;
-        } else if self.fill() {
-            // Sent by the event loop before it waits, together with the other planes'.
-            self.commit(damage);
-        } else {
-            self.late = true;
+            return;
+        }
+        // Sent by the event loop before it waits, together with the other planes'.
+        let Some(buffer) = self.pictures.buffer(self.shown) else { return };
+        for view in self.views.iter().filter(|view| view.place.is_some()) {
+            view.show(buffer, damage);
+        }
+        self.ask();
+        for view in self.views.iter().filter(|view| view.place.is_some()) {
+            view.it.commit();
+        }
+    }
+
+    /// Has the compositor say when the next commit of the first view was shown.
+    fn ask(&mut self) {
+        if let Some(view) = self.views.iter().find(|view| view.place.is_some()) {
+            view.it.frame(&self.maker.qh, PlaneFrame(self.image));
+            self.waiting = true;
         }
     }
 }
@@ -207,7 +276,7 @@ impl Surface {
 impl Plane for Surface {
     fn turn(&mut self, slot: usize) -> bool {
         self.slot = slot;
-        self.change((0, i32::MAX))
+        self.change(ALL)
     }
 
     fn draw(&mut self, pixels: &[u8]) -> bool {
@@ -215,12 +284,13 @@ impl Plane for Surface {
         if bytes.len() != pixels.len() {
             return false;
         }
+        let new = own(pixels, self.maker.above);
         // Only the rows that changed are read again.
-        let mut rows = bytes.chunks_exact(*row).zip(pixels.chunks_exact(*row));
+        let mut rows = bytes.chunks_exact(*row).zip(new.chunks_exact(*row));
         let top = rows.position(|(old, new)| old != new).unwrap_or(0);
         let more = rows.rposition(|(old, new)| old != new).map_or(1, |last| last + 2);
-        let damage = if self.late { (0, i32::MAX) } else { (top as i32, more as i32) };
-        bytes.copy_from_slice(pixels);
+        let damage = if self.late { ALL } else { (top as i32, more as i32) };
+        bytes.copy_from_slice(&new);
         self.change(damage)
     }
 
@@ -231,13 +301,13 @@ impl Plane for Surface {
 
     fn released(&mut self) {
         if self.late && !self.waiting && self.mapped() {
-            self.update((0, i32::MAX));
+            self.update(ALL);
         }
     }
 
     fn free(&self, slot: usize) -> bool {
         // Not shown yet, the compositor still has the last one: asking for more is no use.
-        self.place.is_some()
+        self.placed()
             && !self.waiting
             && match &self.pictures {
                 Pictures::Files { all, .. } => all.get(slot).is_none_or(Buffer::free),
@@ -246,62 +316,90 @@ impl Plane for Surface {
     }
 
     fn mapped(&self) -> bool {
-        self.filled && self.place.is_some()
+        self.shown.is_some() && self.placed()
     }
 
-    fn place(&mut self, place: Option<Place>) {
-        if place == self.place && (self.filled || place.is_none()) {
+    fn place(&mut self, places: &[Place]) {
+        while self.views.len() < places.len() {
+            self.views.push(self.maker.view());
+        }
+        let known = self.shown.is_some();
+        let now = |n: usize| places.get(n).copied();
+        if (0..self.views.len()).all(|n| self.views[n].place == now(n)) && (known || places.is_empty()) {
             return;
         }
-        self.tie();
-        self.place = place;
-        // Its last change may never be shown now.
-        self.waiting = false;
-        let Some(Place { at: [x, y, width, height], part }) = place else {
-            self.it.attach(None, 0, 0);
-            self.it.commit();
-            self.filled = false;
-            return;
-        };
-        if !self.filled && !self.fill() {
-            return;
+        if places.is_empty() {
+            (self.shown, self.waiting) = (None, false);
+        } else if !known {
+            self.fill();
         }
-        let [left, top, wide, high] = external::inside(part, self.size);
-        self.sub.set_position(x, y);
-        self.viewport.set_source(left, top, wide, high);
-        self.viewport.set_destination(width, height);
-        self.commit((0, i32::MAX));
+        let buffer = self.pictures.buffer(self.shown);
+        let mut asked = false;
+        for (n, view) in self.views.iter_mut().enumerate() {
+            let place = now(n);
+            if view.place == place && known {
+                continue;
+            }
+            view.place = place;
+            view.sub.set_sync();
+            self.tied = true;
+            match (place, buffer) {
+                (None, _) => view.it.attach(None, 0, 0),
+                (_, None) => continue,
+                (Some(Place { at: [x, y, width, height], part }), Some(buffer)) => {
+                    let [left, top, wide, high] = external::inside(part, self.size);
+                    view.sub.set_position(x, y);
+                    view.viewport.set_source(left, top, wide, high);
+                    view.viewport.set_destination(width, height);
+                    view.show(buffer, ALL);
+                    if n == 0 {
+                        // Its last change may never be shown now.
+                        view.it.frame(&self.maker.qh, PlaneFrame(self.image));
+                        asked = true;
+                    }
+                }
+            }
+            view.it.commit();
+        }
+        self.waiting |= asked;
     }
 
     fn raise(&self) {
-        // Right below the window, so over the planes raised before it.
-        self.sub.place_below(&self.parent);
+        if !self.maker.above {
+            // Right below the window, so over the planes raised before it.
+            for view in &self.views {
+                view.sub.place_below(&self.maker.parent);
+            }
+        }
     }
 
     fn follow(&mut self) {
         if std::mem::take(&mut self.tied) {
-            self.sub.set_desync();
+            for view in &self.views {
+                view.sub.set_desync();
+            }
         }
     }
 }
 
-impl Surface {
-    fn tie(&mut self) {
-        self.sub.set_sync();
-        self.tied = true;
+/// Pixels as the compositor takes them. Under the window they cover everything, so there is nothing to change.
+fn own(pixels: &[u8], see_through: bool) -> std::borrow::Cow<'_, [u8]> {
+    if !see_through {
+        return pixels.into();
     }
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        self.viewport.destroy();
-        self.sub.destroy();
-        self.it.destroy();
+    // A colour is as strong as its pixel covers.
+    let mut out = pixels.to_vec();
+    for [blue, green, red, alpha] in out.as_chunks_mut().0 {
+        for part in [blue, green, red] {
+            *part = ((u16::from(*part) * u16::from(*alpha) + 127) / 255) as u8;
+        }
     }
+    out.into()
 }
 
 fn surface(globals: &Globals, parent: &WlSurface, image: ImageId, content: Content) -> Option<Surface> {
     let qh = globals.qh.clone();
+    let mut above = false;
     let (size, slot, pictures) = match content {
         Content::Files(files, slot) => {
             let dmabuf = globals.dmabuf.as_ref()?;
@@ -317,7 +415,8 @@ fn surface(globals: &Globals, parent: &WlSurface, image: ImageId, content: Conte
             let first = files.first()?;
             ((first.width, first.height), slot, Pictures::Files { made: all, all: vec![] })
         }
-        Content::Pixels { width, height, bytes } => {
+        Content::Pixels { width, height, bytes, see_through } => {
+            above = see_through;
             // SAFETY: the name is a constant, and the file is owned once.
             let memory = unsafe {
                 let fd = libc::memfd_create(c"streamerz-plane".as_ptr(), libc::MFD_CLOEXEC);
@@ -339,29 +438,49 @@ fn surface(globals: &Globals, parent: &WlSurface, image: ImageId, content: Conte
                 })
                 .collect();
             pool.destroy();
-            ((width, height), 0, Pictures::Pixels { memory, all, bytes: bytes.to_vec(), row })
+            let bytes = own(bytes, see_through).into_owned();
+            ((width, height), 0, Pictures::Pixels { memory, all, bytes, row })
         }
     };
-    let it = globals.compositor.create_surface(&qh, ());
-    let sub = globals.subcompositor.as_ref()?.get_subsurface(&it, parent, &qh, ());
-    sub.place_below(parent);
-    let viewport = globals.viewporter.as_ref()?.get_viewport(&it, &qh, ());
     Some(Surface {
         image,
-        it,
-        sub,
-        parent: parent.clone(),
-        viewport,
-        qh,
+        maker: Maker {
+            qh,
+            compositor: globals.compositor.clone(),
+            subcompositor: globals.subcompositor.clone()?,
+            viewporter: globals.viewporter.clone()?,
+            parent: parent.clone(),
+            above,
+        },
+        views: vec![],
         size,
         pictures,
         slot,
-        place: None,
-        filled: false,
+        shown: None,
         waiting: false,
         late: false,
         tied: false,
     })
+}
+
+/// Whether the scene draws something over a sprite of it. Each kind is in the order it is drawn.
+fn covered(scene: &Scene, index: usize) -> bool {
+    let sprite = &scene.polychrome_sprites[index];
+    let area = sprite.bounds.intersect(&sprite.content_mask.bounds);
+    macro_rules! over {
+        ($($kind:ident)*) => {
+            $({
+                let from = scene.$kind.partition_point(|one| one.order <= sprite.order);
+                scene.$kind[from..]
+                    .iter()
+                    .any(|one| !one.bounds.intersect(&one.content_mask.bounds).intersect(&area).is_empty())
+            })||*
+        };
+    }
+    over!(shadows quads paths underlines monochrome_sprites subpixel_sprites surfaces)
+        || scene.polychrome_sprites[index + 1..]
+            .iter()
+            .any(|one| !one.bounds.intersect(&one.content_mask.bounds).intersect(&area).is_empty())
 }
 
 /// The planes of a window.
@@ -373,32 +492,63 @@ pub(super) struct Planes {
     pub holes: Vec<[i32; 4]>,
 }
 
+/// More places than this over the window cost the compositor more than they save here.
+const MOST: usize = 256;
+
 impl Planes {
-    /// Puts the planes where `scene` has their holes, with the frame about to be drawn. True when the holes
+    /// Puts the planes where `scene` has their images, with the frame about to be drawn. True when the holes
     /// changed.
     pub fn place(&mut self, globals: &Globals, parent: &WlSurface, atlas: &WgpuAtlas, scene: &Scene, scale: f32) -> bool {
         let known = atlas.planes();
         if known.is_empty() && self.shown.is_empty() {
             return false;
         }
-        let (mut shown, mut holes) = (vec![], vec![]);
-        for sprite in &scene.polychrome_sprites {
-            let Some((_, image)) = known.iter().find(|(texture, _)| *texture == sprite.tile.texture_id) else {
+        // Each image in the scene with its places. None when one of them has to be the window's.
+        let mut found: Vec<(ImageId, bool, Option<Vec<Place>>)> = vec![];
+        let mut over = 0;
+        for (index, sprite) in scene.polychrome_sprites.iter().enumerate() {
+            let Some((_, image, above)) = known.iter().find(|(texture, ..)| *texture == sprite.tile.texture_id) else {
                 continue;
             };
-            let place = external::place_of(sprite.bounds, sprite.content_mask.bounds, sprite.tile.bounds, scale).filter(|_| !shown.contains(image));
-            let Some(place) = place else { continue };
-            let make = |content: Content| Some(Box::new(surface(globals, parent, *image, content)?) as Box<dyn Plane>);
-            external::with_plane(*image, make, |plane| {
-                plane.place(Some(place));
-                shown.push(*image);
+            let (all, clip) = (sprite.bounds, sprite.content_mask.bounds);
+            let Some(place) = external::place_of(all, clip, sprite.tile.bounds, scale, !above) else { continue };
+            let at = found.iter().position(|(known, ..)| known == image).unwrap_or_else(|| {
+                found.push((*image, *above, Some(vec![])));
+                found.len() - 1
+            });
+            let Some(places) = &mut found[at].2 else { continue };
+            places.push(place);
+            over += usize::from(*above);
+            let round = sprite.corner_radii != Default::default();
+            let plain = sprite.opacity == 1. && sprite.grayscale == false.into() && !round;
+            if *above && (!plain || over > MOST || covered(scene, index)) {
+                found[at].2 = None;
+            }
+        }
+        for (_, image, above) in &known {
+            if !found.iter().any(|(there, ..)| there == image) {
+                found.push((*image, *above, None));
+            }
+        }
+        let (mut shown, mut holes) = (vec![], vec![]);
+        for (image, above, places) in found {
+            let make = |content: Content| Some(Box::new(surface(globals, parent, image, content)?) as Box<dyn Plane>);
+            if above {
+                external::lift(image, make, places.as_deref());
+                shown.extend(places.map(|_| image));
+                continue;
+            }
+            let Some(places) = places else {
+                external::with_plane(image, |_| None, |plane| plane.place(&[]));
+                continue;
+            };
+            external::with_plane(image, make, |plane| {
+                plane.place(&places);
+                shown.push(image);
                 if plane.mapped() {
-                    holes.push(place.at);
+                    holes.extend(places.iter().map(|place| place.at));
                 }
             });
-        }
-        for (_, image) in known.iter().filter(|(_, image)| !shown.contains(image)) {
-            external::with_plane(*image, |_| None, |plane| plane.place(None));
         }
         if shown != self.shown {
             for image in &shown {
@@ -410,9 +560,9 @@ impl Planes {
     }
 
     /// The window's frame is on its way: the planes go on by themselves, and those without an image go.
-    pub fn follow(&self) {
-        for image in &self.shown {
-            external::with_plane(*image, |_| None, |plane| plane.follow());
+    pub fn follow(&self, atlas: &WgpuAtlas) {
+        for (_, image, _) in atlas.planes() {
+            external::with_plane(image, |_| None, |plane| plane.follow());
         }
         drop(external::take_gone());
     }

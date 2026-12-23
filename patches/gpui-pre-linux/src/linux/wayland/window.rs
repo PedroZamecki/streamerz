@@ -2068,7 +2068,7 @@ impl PlatformWindow for WaylandWindow {
         }
         let Some(renderer) = &mut state.renderer else { return };
         let drawn = renderer.draw(scene);
-        state.planes.follow();
+        state.planes.follow(&atlas);
         if drawn {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);

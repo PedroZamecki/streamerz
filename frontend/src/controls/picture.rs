@@ -481,8 +481,17 @@ fn delay(image: &RenderImage, frame: usize) -> Duration {
     }
 }
 
+/// The time on the clock every animated picture plays by.
+pub(super) fn clock() -> Duration {
+    let now = Instant::now();
+    now - EPOCH.get().unwrap_or_else(|| {
+        EPOCH.set(Some(now));
+        now
+    })
+}
+
 /// The frame to show at `elapsed` on the shared clock, and how long until the next one.
-fn frame_at(image: &RenderImage, elapsed: Duration) -> (usize, Duration) {
+pub(super) fn frame_at(image: &RenderImage, elapsed: Duration) -> (usize, Duration) {
     let count = image.frame_count();
     if count < 2 {
         return (0, Duration::MAX);
@@ -497,6 +506,27 @@ fn frame_at(image: &RenderImage, elapsed: Duration) -> (usize, Duration) {
         at -= d;
     }
     (0, delay(image, 0))
+}
+
+/// What to paint of a picture now: itself or, when it moves, an image that plays by itself where one can
+/// (`moving.rs`). Elsewhere its view is drawn again for each frame.
+fn playing(data: Arc<RenderImage>, still: bool, window: &mut Window, cx: &mut App) -> (Arc<RenderImage>, usize) {
+    if still || data.frame_count() < 2 {
+        return (data, 0);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(image) = super::moving::play(&data, window, cx) {
+        return (image, 0);
+    }
+    let (frame, next) = frame_at(&data, clock());
+    let view = window.current_view();
+    MOVING.with_borrow_mut(|views| {
+        if !views.contains(&view) {
+            views.push(view);
+        }
+    });
+    wake_at(Instant::now() + next, window, cx);
+    (data, frame)
 }
 
 /// Draws the window again when the next animation frame is due (once, however many pictures move).
@@ -749,25 +779,8 @@ impl Element for Picture {
         if data.frame_count() == 0 {
             return;
         }
-        let now = Instant::now();
-        let epoch = EPOCH.get().unwrap_or_else(|| {
-            EPOCH.set(Some(now));
-            now
-        });
-        let (frame, next) = if self.still || cx.reduce_motion() {
-            (0, Duration::MAX)
-        } else {
-            frame_at(&data, now - epoch)
-        };
-        if next != Duration::MAX {
-            let view = window.current_view();
-            MOVING.with_borrow_mut(|views| {
-                if !views.contains(&view) {
-                    views.push(view);
-                }
-            });
-            wake_at(now + next, window, cx);
-        }
+        let still = self.still || cx.reduce_motion();
+        let (data, frame) = playing(data, still, window, cx);
         let fit = if self.mods.is_wide() {
             ObjectFit::Fill
         } else {
@@ -849,25 +862,8 @@ impl Element for Played {
         if data.frame_count() == 0 {
             return;
         }
-        let now = Instant::now();
-        let epoch = EPOCH.get().unwrap_or_else(|| {
-            EPOCH.set(Some(now));
-            now
-        });
-        let (frame, next) = if cx.reduce_motion() {
-            (0, Duration::MAX)
-        } else {
-            frame_at(&data, now - epoch)
-        };
-        if next != Duration::MAX {
-            let view = window.current_view();
-            MOVING.with_borrow_mut(|views| {
-                if !views.contains(&view) {
-                    views.push(view);
-                }
-            });
-            wake_at(now + next, window, cx);
-        }
+        let still = cx.reduce_motion();
+        let (data, frame) = playing(data, still, window, cx);
         let _ = window.paint_image(bounds, bounds, Corners::default(), data, frame, false);
     }
 }

@@ -93,8 +93,7 @@ pub struct AiDrawer {
     review: Option<Value>,
     expanded: bool,
     seen: bool,
-    reading: bool,
-    dirty: bool,
+    reads: super::reads::Reads,
     /// Moves the live line while a turn runs.
     beating: Option<Task<()>>,
     /// When the live line was last drawn.
@@ -244,8 +243,7 @@ impl AiDrawer {
             review: None,
             expanded: false,
             seen: false,
-            reading: false,
-            dirty: false,
+            reads: Default::default(),
             beating: None,
             drawn: Default::default(),
             asked: String::new(),
@@ -293,11 +291,9 @@ impl AiDrawer {
 
     pub fn read(&mut self) {
         // At most one read in flight. A burst of deltas needs just one more snapshot.
-        if self.reading {
-            self.dirty = true;
+        if !self.reads.ask() {
             return;
         }
-        self.reading = true;
         self.generation += 1;
         send(
             json!({"request": "StreamerzCoreView", "domain": "ai_assistant", "peek": true,
@@ -333,10 +329,11 @@ impl AiDrawer {
             if generation.parse() != Ok(self.generation) {
                 return;
             }
-            self.reading = false;
-            if std::mem::take(&mut self.dirty) {
-                self.read();
-            }
+            self.reads.answered(super::reads::WORDS, cx, |drawer| {
+                if drawer.reads.rested() {
+                    drawer.read();
+                }
+            });
             if let Some(error) = crate::error::StreamerzError::from_response(&value) {
                 notice::raise(&error, window, cx);
             } else if self.model != value {

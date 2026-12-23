@@ -2,6 +2,7 @@
 //! its tabs (Settings, Test, Media, Live, Alerts for an alert box, Code). The core gives the model (the
 //! `overlay` of the Overlays read); every change is a core request, as everywhere else.
 use super::form::Form;
+use super::moving;
 use super::page::{foldable, label_width, title_room};
 use crate::i18n::tr;
 use crate::send;
@@ -54,7 +55,7 @@ pub struct OverlayPage {
     /// The live preview: the overlay it was started for, what is behind it, and the newest picture.
     preview_key: String,
     background: &'static str,
-    frame: Option<Arc<RenderImage>>,
+    frame: moving::Newest,
     frame_size: (f32, f32),
     frame_seq: u64,
     frame_pending: bool,
@@ -223,6 +224,7 @@ impl EventEmitter<OverlayEvent> for OverlayPage {}
 
 impl OverlayPage {
     pub fn new(model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|page, cx| page.frame.let_go(cx)).detach();
         let mut page = Self {
             model: Value::Null,
             route,
@@ -235,7 +237,7 @@ impl OverlayPage {
             focus: cx.focus_handle(),
             preview_key: String::new(),
             background: "transparent",
-            frame: None,
+            frame: Default::default(),
             frame_size: (0., 0.),
             frame_seq: 0,
             frame_pending: false,
@@ -462,13 +464,24 @@ impl OverlayPage {
         };
         let edge = (width.max(height) * scale).ceil() as u32;
         send(
-            json!({"request": "StreamerzPreview", "op": "frame", "have": self.frame_seq, "edge": edge, "away": self.away,
+            json!({"request": "StreamerzPreview", "op": "frame", "have": self.frame_seq, "edge": edge, "away": self.away || self.frame.hidden(),
             "haveScene": self.scene_seq, "id": format!("{}:frame", self.route)}),
         );
     }
 
     fn take_frame(&mut self, value: &Value, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_pending = false;
+        let words = |page: &Self| {
+            (
+                page.strained,
+                page.ready,
+                page.reloading,
+                page.preview_note.clone(),
+                page.frame_size,
+            )
+        };
+        let before = (words(self), self.model["snapshot"]["pending"].clone());
+        let mut news = false;
         self.density = window.scale_factor();
         self.away = !window.is_window_active();
         self.strained = value["strain"].as_u64().unwrap_or(0) > 0;
@@ -478,6 +491,7 @@ impl OverlayPage {
         if let Some(error) = value["sceneError"].as_str().filter(|_| self.background == "scene") {
             if let Some(old) = self.scene.take() {
                 let _ = window.drop_image(old);
+                news = true;
             }
             if self.preview_note != error {
                 window.push_notification(error.to_owned(), cx);
@@ -495,9 +509,8 @@ impl OverlayPage {
             };
             let image = Image::from_bytes(format, base64(data));
             if let Ok(render) = image.to_image_data(cx.svg_renderer()) {
-                if let Some(old) = self.frame.replace(render) {
-                    let _ = window.drop_image(old);
-                }
+                // A new picture alone doesn't draw the page again.
+                news |= self.frame.show(render, cx);
                 self.frame_size = (
                     value["width"].as_f64().unwrap_or(1920.) as f32,
                     value["height"].as_f64().unwrap_or(1080.) as f32,
@@ -511,13 +524,16 @@ impl OverlayPage {
                 if let Some(old) = self.scene.replace(render) {
                     let _ = window.drop_image(old);
                 }
+                news = true;
             }
             self.scene_seq = value["sceneSeq"].as_u64().unwrap_or(self.scene_seq);
         }
         if std::mem::take(&mut self.frame_again) {
             self.want_frame();
         }
-        cx.notify();
+        if news || (words(self), self.model["snapshot"]["pending"].clone()) != before {
+            cx.notify();
+        }
     }
 
     /// A click, the wheel or a key at a point of the preview, sent to the page at its own coordinates.
@@ -1003,7 +1019,7 @@ impl OverlayPage {
                 layers = layers.child(div().absolute().size_full().bg(cx.theme().background.opacity(0.5)));
             }
         }
-        layers = match &self.frame {
+        layers = match &self.frame.image {
             Some(frame) => layers.child(
                 img(ImageSource::Render(frame.clone()))
                     .absolute()
