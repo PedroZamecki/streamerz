@@ -80,11 +80,26 @@ async fn remove_profile(profile: PathBuf) {
         return;
     }
     for _ in 0..10 {
-        if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+        if clear_profile(&profile).is_ok() || !profile.exists() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+}
+
+/// Removes a browser's folder, and the one Chromium makes in the temporary folder for its socket and
+/// leaves behind when it is killed. The browser's folder has a link to it.
+fn clear_profile(profile: &std::path::Path) -> std::io::Result<()> {
+    if let Ok(socket) = std::fs::read_link(profile.join("SingletonSocket")) {
+        // Only what Chromium puts there, and the folder when nothing else is in it.
+        if let Some(dir) = socket.parent().filter(|dir| dir.is_absolute()) {
+            for file in ["SingletonSocket", "SingletonCookie"] {
+                let _ = std::fs::remove_file(dir.join(file));
+            }
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    std::fs::remove_dir_all(profile)
 }
 
 const PROFILE_PREFIX: &str = "streamerz-shot-";
@@ -113,7 +128,7 @@ fn sweep_in(dir: &std::path::Path) {
             continue;
         };
         if pid != std::process::id() && !std::path::Path::new("/proc").join(pid.to_string()).exists() {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = clear_profile(&entry.path());
         }
     }
 }
@@ -122,7 +137,7 @@ impl Drop for Browser {
     fn drop(&mut self) {
         let profile = std::mem::take(&mut self.profile);
         let Some(mut child) = self.child.take() else {
-            let _ = std::fs::remove_dir_all(&profile);
+            let _ = clear_profile(&profile);
             return;
         };
         let _ = child.start_kill();
@@ -134,7 +149,7 @@ impl Drop for Browser {
                 });
             }
             Err(_) => {
-                let _ = std::fs::remove_dir_all(&profile);
+                let _ = clear_profile(&profile);
             }
         }
     }
@@ -225,6 +240,9 @@ pub(crate) fn launch_with(width: u32, height: u32, mute: bool, extra: &[&str]) -
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
+            // It is open for moments: it fetches nothing for itself.
+            "--disable-component-update",
+            "--disable-background-networking",
             "--hide-scrollbars",
             "--autoplay-policy=no-user-gesture-required",
             "about:blank",
@@ -990,12 +1008,23 @@ mod tests {
         assert_eq!(backdrop("#zzz")["r"], 31);
     }
 
+    #[cfg(target_os = "linux")]
+    fn socket_folder(profile: &std::path::Path) -> PathBuf {
+        profile.with_extension("socket")
+    }
+
     /// A process that waits, in a profile folder of its own, standing in for a browser.
     #[cfg(target_os = "linux")]
     fn sleeper(tag: &str) -> (Browser, u32) {
         let profile = std::env::temp_dir().join(format!("streamerz-shot-test-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(profile.join("Local State"), "{}").unwrap();
+        // Chromium's socket is in a folder of its own.
+        let socket = socket_folder(&profile);
+        std::fs::create_dir_all(&socket).unwrap();
+        std::fs::write(socket.join("SingletonSocket"), "").unwrap();
+        std::os::unix::fs::symlink("1", socket.join("SingletonCookie")).unwrap();
+        std::os::unix::fs::symlink(socket.join("SingletonSocket"), profile.join("SingletonSocket")).unwrap();
         let child = tokio::process::Command::new("sleep")
             .arg("30")
             .kill_on_drop(true)
@@ -1028,6 +1057,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(!profile.exists(), "the folder goes");
+            assert!(!socket_folder(&profile).exists(), "the socket's folder goes");
             assert!(
                 !std::path::Path::new(&format!("/proc/{pid}")).exists(),
                 "the process is gone"
@@ -1037,6 +1067,7 @@ mod tests {
             let profile = browser.profile.clone();
             browser.close(Duration::ZERO).await;
             assert!(!profile.exists() && !std::path::Path::new(&format!("/proc/{pid}")).exists());
+            assert!(!socket_folder(&profile).exists());
         });
     }
 
