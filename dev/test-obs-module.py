@@ -63,6 +63,7 @@ class Obs:
                 break
             except OSError:
                 if time.monotonic() > deadline or self.process.poll() is not None:
+                    self.process.kill()
                     raise RuntimeError("The private OBS did not start:\n" + self.log.read_text()[-4000:])
                 time.sleep(0.2)
         self.ws.ask({"op": 1, "d": {"rpcVersion": 1, "eventSubscriptions": 0}})

@@ -141,7 +141,15 @@ class Obs:
         self.process = subprocess.Popen(["obs", "--multi", "--disable-missing-files-check", "--disable-shutdown-check"],
                                         env=env, stdout=self.log, stderr=self.log)
         self.port = port
-        self.ws = connect(port)
+        try:
+            self.fill(page_url, pages, vertical)
+        except BaseException:
+            # Nobody else knows of it yet: it would stay open.
+            self.stop()
+            raise
+
+    def fill(self, page_url, pages, vertical):
+        self.ws = connect(self.port)
         self.ws.ask({"op": 1, "d": {"rpcVersion": 1, "eventSubscriptions": 0}})
         scenes = [(None, "Overlay scene", 1920, 1080)]
         if vertical:
@@ -205,7 +213,11 @@ class App:
         self.log = (folder / "app.log").open("w")
         self.process = subprocess.Popen([program, "--config", str(home / "fixture.json")], env=env,
                                         stdout=self.log, stderr=self.log)
-        self.ws, self.port = connect(port), port
+        try:
+            self.ws, self.port = connect(port), port
+        except BaseException:
+            self.stop()
+            raise
 
     def ask(self, **request):
         return self.ws.ask({**request, "id": "cost"})

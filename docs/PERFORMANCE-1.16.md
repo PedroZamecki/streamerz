@@ -118,6 +118,7 @@ layer that shows them. Release builds on the real GPU, two canvases that move, O
 
 - Sound levels are read from memory the module shares, not from 20 messages a second, and several questions to OBS go in
   one message.
+- The ring that turns around the Ask AI button while it works takes about 2% of a core, on any page, and nothing at rest.
 - Building the drawing crates for speed (`opt-level = 3`) made no difference worth its 9.5 MB.
 
 ## Overlay pages in OBS
