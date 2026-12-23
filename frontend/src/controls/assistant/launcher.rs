@@ -25,7 +25,7 @@ fn status_icon(state: &str) -> Option<&'static str> {
 }
 
 /// How often the ring moves while the assistant works: smooth to the eye, and nothing for the computer.
-const RING_FPS: f32 = 15.;
+const RING_FPS: f32 = 10.;
 const RING: f32 = 2.;
 
 /// A part of the button's edge in the state's colour, `turn` (0 to 1) of the way around.
@@ -278,15 +278,11 @@ impl Render for AiLauncher {
                 }
             })
             .when_some(colour.filter(|_| self.moves()), |fab, colour| {
-                fab.child(
-                    div().absolute().inset_0().with_animation(
-                        "ask-ai-ring",
-                        Animation::new(Duration::from_millis(1600))
-                            .repeat()
-                            .with_max_fps(RING_FPS),
-                        move |edge, turn| edge.child(ring(turn, colour)),
-                    ),
-                )
+                fab.child(div().absolute().inset_0().with_animation(
+                    "ask-ai-ring",
+                    Animation::new(Duration::from_secs(2)).repeat().with_max_fps(RING_FPS),
+                    move |edge, turn| edge.child(ring(turn, colour)),
+                ))
             });
         layer
             .child(fab)

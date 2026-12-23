@@ -1914,11 +1914,9 @@ impl Render for Frontend {
             }))
             .on_action(cx.listener(|this, _: &crate::OpenPalette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, place: &crate::OpenPage, window, cx| this.open_place(&place.0, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::ToggleAssistant, window, cx| this.toggle_assistant(window, cx)))
             .when(self.assistant.is_some(), |root| {
-                root.on_action(
-                    cx.listener(|this, _: &crate::ToggleAssistant, window, cx| this.toggle_assistant(window, cx)),
-                )
-                .on_action(cx.listener(|this, _: &crate::OpenAiSettings, window, cx| {
+                root.on_action(cx.listener(|this, _: &crate::OpenAiSettings, window, cx| {
                     this.close_assistant(window, cx);
                     this.navigate_to("MCP", true, window, cx);
                     this.view["tab"] = "assistant".into();
@@ -2204,10 +2202,6 @@ mod tests {
                 app.toggle_assistant(window, cx);
                 assert!(app.drawer(cx).is_some());
                 app.set_assistant(false, cx);
-                crate::SENT.with_borrow_mut(Vec::clear);
-                app.toggle_assistant(window, cx);
-                // Its shortcut asks whether to turn it on.
-                assert!(crate::SENT.with_borrow(|sent| sent.iter().any(|r| r["action"] == "offer")));
                 assert!(app.assistant.is_none() && app.drawer(cx).is_none() && app.assistant_workspace.is_none());
             });
             window.render_frame(cx);
@@ -2215,6 +2209,16 @@ mod tests {
             assert!(window.try_find("ai-drawer").is_none());
         })
         .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            // The closed chat had the keys; the page takes them back.
+            window.render_frame(cx);
+            crate::SENT.with_borrow_mut(Vec::clear);
+            window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        // Off, its shortcut asks whether to turn it on.
+        assert!(crate::SENT.with_borrow(|sent| sent.iter().any(|r| r["action"] == "offer")));
     }
 
     #[cfg(feature = "test-support")]
