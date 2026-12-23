@@ -1,4 +1,4 @@
-//! Images that change by themselves, as surfaces of their own under the window (Streamerz patch, see
+//! Images that change by themselves, as surfaces of their own under or over the window (Streamerz patch, see
 //! `external.rs` of gpui-pre-wgpu).
 //!
 //! The window has a hole where such an image is, and the compositor shows both together. What the window
@@ -8,19 +8,21 @@
 //!
 //! The places come from the scene being drawn, so scrolling, clipping and pages shown as last drawn need
 //! nothing of their own. A plane moves with the very frame that moves its hole.
+//!
+//! The small ones over the window share a surface ([`Layer`]).
 use std::{
-    io::Write as _,
-    os::fd::{AsFd as _, FromRawFd as _, OwnedFd},
+    os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use gpui::{ImageId, Scene};
 use gpui_wgpu::{
     WgpuAtlas,
-    external::{self, Content, External, Place, Plane},
+    external::{self, Content, External, Images, Place, Plane, Sheet},
+    layer::{self, Blocks, Rect, Room, Spot},
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
@@ -28,7 +30,7 @@ use wayland_client::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
-        wl_shm::Format,
+        wl_shm::{Format, WlShm},
         wl_subcompositor::WlSubcompositor,
         wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
@@ -80,9 +82,17 @@ fn readable(files: &[External]) -> bool {
     files.iter().all(|file| layout(file).is_some())
 }
 
-/// Whether the compositor still reads a buffer, and the image it is of when that image waits for one.
+/// Who hears what became of a surface.
+#[derive(Clone, Copy)]
+enum Owner {
+    Image(ImageId),
+    /// The layer of the window with this key.
+    Layer(u64),
+}
+
+/// Whether the compositor still reads a buffer, and whose it is when that one waits for it.
 #[derive(Default)]
-pub(crate) struct Held(AtomicBool, Option<ImageId>);
+pub(crate) struct Held(AtomicBool, Option<Owner>);
 
 /// A buffer, which the compositor reads from when it is shown until it says it is done.
 struct Buffer {
@@ -267,7 +277,7 @@ impl Surface {
     /// Has the compositor say when the next commit of the first view was shown.
     fn ask(&mut self) {
         if let Some(view) = self.views.iter().find(|view| view.place.is_some()) {
-            view.it.frame(&self.maker.qh, PlaneFrame(self.image));
+            view.it.frame(&self.maker.qh, PlaneFrame(Owner::Image(self.image)));
             self.waiting = true;
         }
     }
@@ -354,7 +364,7 @@ impl Plane for Surface {
                     view.show(buffer, ALL);
                     if n == 0 {
                         // Its last change may never be shown now.
-                        view.it.frame(&self.maker.qh, PlaneFrame(self.image));
+                        view.it.frame(&self.maker.qh, PlaneFrame(Owner::Image(self.image)));
                         asked = true;
                     }
                 }
@@ -397,6 +407,29 @@ fn own(pixels: &[u8], see_through: bool) -> std::borrow::Cow<'_, [u8]> {
     out.into()
 }
 
+/// Memory the compositor can read too.
+fn memory(length: usize) -> Option<std::fs::File> {
+    // SAFETY: the name is a constant, and the file is owned once.
+    let file = unsafe {
+        let fd = libc::memfd_create(c"streamerz-plane".as_ptr(), libc::MFD_CLOEXEC);
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))?
+    };
+    let file = std::fs::File::from(file);
+    file.set_len(length as u64).ok()?;
+    Some(file)
+}
+
+fn maker(globals: &Globals, parent: &WlSurface, above: bool) -> Option<Maker> {
+    Some(Maker {
+        qh: globals.qh.clone(),
+        compositor: globals.compositor.clone(),
+        subcompositor: globals.subcompositor.clone()?,
+        viewporter: globals.viewporter.clone()?,
+        parent: parent.clone(),
+        above,
+    })
+}
+
 fn surface(globals: &Globals, parent: &WlSurface, image: ImageId, content: Content) -> Option<Surface> {
     let qh = globals.qh.clone();
     let mut above = false;
@@ -417,20 +450,13 @@ fn surface(globals: &Globals, parent: &WlSurface, image: ImageId, content: Conte
         }
         Content::Pixels { width, height, bytes, see_through } => {
             above = see_through;
-            // SAFETY: the name is a constant, and the file is owned once.
-            let memory = unsafe {
-                let fd = libc::memfd_create(c"streamerz-plane".as_ptr(), libc::MFD_CLOEXEC);
-                (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))?
-            };
             let whole = bytes.len() * BUFFERS;
-            let mut memory = std::fs::File::from(memory);
-            memory.set_len(whole as u64).ok()?;
-            memory.flush().ok()?;
+            let memory = memory(whole)?;
             let pool = globals.shm.create_pool(memory.as_fd(), i32::try_from(whole).ok()?, &qh, ());
             let row = width as usize * 4;
             let all = (0..BUFFERS)
                 .map(|n| {
-                    let held = Arc::new(Held(AtomicBool::default(), Some(image)));
+                    let held = Arc::new(Held(AtomicBool::default(), Some(Owner::Image(image))));
                     let at = (n * bytes.len()) as i32;
                     let (width, height) = (width as i32, height as i32);
                     let it = pool.create_buffer(at, width, height, row as i32, Format::Argb8888, &qh, held.clone());
@@ -444,14 +470,7 @@ fn surface(globals: &Globals, parent: &WlSurface, image: ImageId, content: Conte
     };
     Some(Surface {
         image,
-        maker: Maker {
-            qh,
-            compositor: globals.compositor.clone(),
-            subcompositor: globals.subcompositor.clone()?,
-            viewporter: globals.viewporter.clone()?,
-            parent: parent.clone(),
-            above,
-        },
+        maker: maker(globals, parent, above)?,
         views: vec![],
         size,
         pictures,
@@ -463,8 +482,230 @@ fn surface(globals: &Globals, parent: &WlSurface, image: ImageId, content: Conte
     })
 }
 
-/// Whether the scene draws something over a sprite of it. Each kind is in the order it is drawn.
-fn covered(scene: &Scene, index: usize) -> bool {
+/// Memory of a buffer, open here as well.
+struct Memory(std::ptr::NonNull<u8>, usize);
+
+// SAFETY: nobody else in this process has the address.
+unsafe impl Send for Memory {}
+
+impl Memory {
+    fn of(file: &std::fs::File, length: usize) -> Option<Self> {
+        // SAFETY: a new mapping of a file that is `length` long and never becomes shorter.
+        let at = unsafe {
+            let how = libc::PROT_READ | libc::PROT_WRITE;
+            libc::mmap(std::ptr::null_mut(), length, how, libc::MAP_SHARED, file.as_raw_fd(), 0)
+        };
+        (at != libc::MAP_FAILED).then_some(Self(std::ptr::NonNull::new(at.cast())?, length))
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: mapped until it is dropped. The compositor only reads, and not while the buffer is free.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_ptr(), self.1) }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `of`, once.
+        unsafe { libc::munmap(self.0.as_ptr().cast(), self.1) };
+    }
+}
+
+/// One buffer of a [`Layer`].
+struct Page {
+    buffer: Buffer,
+    memory: Memory,
+    /// What changed since it was painted.
+    stale: Vec<Rect>,
+}
+
+/// The surface over the window that its small images share.
+struct Layer {
+    key: u64,
+    maker: Maker,
+    shm: WlShm,
+    view: View,
+    spots: Vec<Spot>,
+    room: Option<Room>,
+    blocks: Blocks,
+    /// The images' versions on it.
+    versions: Vec<(ImageId, u64)>,
+    pages: Vec<Page>,
+    /// Those the compositor may show until the window's next frame.
+    old: Vec<Page>,
+    /// What changed since the last commit.
+    news: Vec<Rect>,
+    /// It is on the screen.
+    mapped: bool,
+    /// As in [`Surface`].
+    waiting: bool,
+    late: bool,
+    tied: bool,
+}
+
+/// A compositor that keeps more buffers than this isn't given new ones for a change of the images alone.
+const PAGES: usize = 4;
+
+impl Layer {
+    fn new(globals: &Globals, parent: &WlSurface, key: u64) -> Option<Self> {
+        let maker = maker(globals, parent, true)?;
+        let view = maker.view();
+        let (blocks, room) = (Blocks::default(), None);
+        let (spots, versions, pages, old, news) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mapped, waiting, late, tied) = (false, false, false, false);
+        let shm = globals.shm.clone();
+        Some(Self { key, maker, shm, view, spots, room, blocks, versions, pages, old, news, mapped, waiting, late, tied })
+    }
+
+    fn page(&self, room: Room) -> Option<Page> {
+        let [left, top, right, bottom] = room.at;
+        let (width, height) = (right - left, bottom - top);
+        let length = width as usize * height as usize * 4;
+        let (qh, size) = (&self.maker.qh, i32::try_from(length).ok()?);
+        let file = memory(length)?;
+        let memory = Memory::of(&file, length)?;
+        let held = Arc::new(Held(AtomicBool::default(), Some(Owner::Layer(self.key))));
+        let pool = self.shm.create_pool(file.as_fd(), size, qh, ());
+        let it = pool.create_buffer(0, width, height, width * 4, Format::Argb8888, qh, held.clone());
+        pool.destroy();
+        Some(Page { buffer: Buffer { it, held }, memory, stale: vec![room.at] })
+    }
+
+    /// Notes where images have pixels it doesn't show yet.
+    fn look(&mut self, images: &Images) {
+        let mut versions = Vec::with_capacity(self.versions.len());
+        for spot in &self.spots {
+            let Some(newest) = images.newest(spot.image) else { continue };
+            let version = (spot.image, newest.version);
+            if !self.versions.contains(&version) {
+                layer::note(&mut self.news, spot.seen);
+            }
+            if !versions.contains(&version) {
+                versions.push(version);
+            }
+        }
+        self.versions = versions;
+    }
+
+    /// Shows all that is new. False when every buffer is still read, and there may be no more than `most`.
+    fn push(&mut self, images: &Images, most: usize) -> bool {
+        let Some(room) = self.room else { return false };
+        let free = self.pages.iter().position(|page| page.buffer.free()).or_else(|| {
+            let page = (self.pages.len() < most).then(|| self.page(room))??;
+            self.pages.push(page);
+            Some(self.pages.len() - 1)
+        });
+        let Some(free) = free else { return false };
+        let news = std::mem::take(&mut self.news);
+        for page in &mut self.pages {
+            for part in &news {
+                layer::note(&mut page.stale, *part);
+            }
+        }
+        for spot in &self.spots {
+            self.blocks.ready(spot, images.newest(spot.image));
+        }
+        let page = &mut self.pages[free];
+        for part in std::mem::take(&mut page.stale) {
+            self.blocks.paint(page.memory.bytes(), room.at, part, &self.spots);
+        }
+        let it = &self.view.it;
+        page.buffer.show(it);
+        for [left, top, right, bottom] in news.into_iter().filter_map(|part| layer::meet(part, room.at)) {
+            it.damage_buffer(left - room.at[0], top - room.at[1], right - left, bottom - top);
+        }
+        it.frame(&self.maker.qh, PlaneFrame(Owner::Layer(self.key)));
+        it.commit();
+        (self.mapped, self.waiting, self.late) = (true, true, false);
+        true
+    }
+}
+
+impl Sheet for Layer {
+    fn place(&mut self, spots: Vec<Spot>, room: Option<Room>, images: &Images) -> bool {
+        self.old.clear();
+        let room = room.filter(|_| !spots.is_empty());
+        if spots == self.spots && room == self.room && self.mapped == room.is_some() {
+            return true;
+        }
+        for (one, others) in [(&self.spots, &spots), (&spots, &self.spots)] {
+            for spot in one.iter().filter(|spot| !others.contains(spot)) {
+                layer::note(&mut self.news, spot.seen);
+            }
+        }
+        self.spots = spots;
+        self.blocks.keep(&self.spots);
+        self.view.sub.set_sync();
+        self.tied = true;
+        if room != self.room {
+            self.old.append(&mut self.pages);
+            self.room = room;
+            if let Some(room) = room {
+                let [left, top, wide, high] = room.units;
+                self.view.sub.set_position(left, top);
+                self.view.viewport.set_destination(wide, high);
+                self.news = vec![room.at];
+            }
+        }
+        if room.is_some() {
+            self.look(images);
+            // It has to go with the window's frame.
+            if self.push(images, 2 * PAGES) {
+                return true;
+            }
+        }
+        self.old.append(&mut self.pages);
+        (self.spots, self.versions, self.news) = Default::default();
+        (self.room, self.mapped, self.waiting, self.late) = (None, false, false, false);
+        self.blocks.keep(&[]);
+        self.view.it.attach(None, 0, 0);
+        self.view.it.commit();
+        room.is_none()
+    }
+
+    fn changed(&mut self, images: &Images) {
+        if !self.mapped {
+            return;
+        }
+        self.look(images);
+        if !self.news.is_empty() && (self.waiting || !self.push(images, PAGES)) {
+            self.late = true;
+        }
+    }
+
+    fn ready(&mut self, images: &Images) {
+        self.waiting = false;
+        self.released(images);
+    }
+
+    fn released(&mut self, images: &Images) {
+        if self.late && !self.waiting {
+            self.changed(images);
+        }
+    }
+
+    fn free(&self) -> bool {
+        self.mapped && !self.waiting
+    }
+
+    fn has(&self, id: ImageId) -> bool {
+        self.spots.iter().any(|spot| spot.image == id)
+    }
+
+    fn room(&self) -> Option<Room> {
+        self.room
+    }
+
+    fn follow(&mut self) {
+        if std::mem::take(&mut self.tied) {
+            self.view.sub.set_desync();
+        }
+    }
+}
+
+/// Whether the scene draws something over a sprite of it, other than the sprites at `besides`. Each kind is in the
+/// order it is drawn.
+fn covered(scene: &Scene, index: usize, besides: &[usize]) -> bool {
     let sprite = &scene.polychrome_sprites[index];
     let area = sprite.bounds.intersect(&sprite.content_mask.bounds);
     macro_rules! over {
@@ -478,33 +719,81 @@ fn covered(scene: &Scene, index: usize) -> bool {
         };
     }
     over!(shadows quads paths underlines monochrome_sprites subpixel_sprites surfaces)
-        || scene.polychrome_sprites[index + 1..]
-            .iter()
-            .any(|one| !one.bounds.intersect(&one.content_mask.bounds).intersect(&area).is_empty())
+        || scene.polychrome_sprites.iter().enumerate().skip(index + 1).any(|(at, one)| {
+            !one.bounds.intersect(&one.content_mask.bounds).intersect(&area).is_empty()
+                && besides.binary_search(&at).is_err()
+        })
 }
 
 /// The planes of a window.
-#[derive(Default)]
 pub(super) struct Planes {
+    /// Its layer's.
+    key: u64,
     /// From the lowest.
     shown: Vec<ImageId>,
     /// What the window doesn't cover because of them.
     pub holes: Vec<[i32; 4]>,
 }
 
-/// More places than this over the window cost the compositor more than they save here.
-const MOST: usize = 256;
+impl Default for Planes {
+    fn default() -> Self {
+        static KEYS: AtomicU64 = AtomicU64::new(0);
+        Self { key: KEYS.fetch_add(1, Ordering::Relaxed), shown: vec![], holes: vec![] }
+    }
+}
+
+impl Drop for Planes {
+    fn drop(&mut self) {
+        external::drop_sheet(self.key);
+    }
+}
+
+/// More places than this over the window, each a surface, cost the compositor more than they save here.
+const MOST: usize = 8;
+/// Images up to this many pixels wide and high share a surface.
+const SMALL: f32 = 256.;
+
+/// An image of the scene that changes by itself.
+struct Found {
+    image: ImageId,
+    above: bool,
+    /// None when the window has to draw one of them.
+    places: Option<Vec<Place>>,
+    /// All of them are small: where they are in the scene.
+    small: Option<Vec<usize>>,
+}
+
+/// A sprite's place on the layer.
+fn spot(scene: &Scene, index: usize, image: ImageId) -> Option<Spot> {
+    let sprite = &scene.polychrome_sprites[index];
+    let (all, clip) = (sprite.bounds, sprite.content_mask.bounds);
+    let round = |at: f32| at.round() as i32;
+    // As large wherever it is, so that moving it doesn't resize it.
+    let (left, top) = (round(all.origin.x.0), round(all.origin.y.0));
+    let all = [left, top, left + round(all.size.width.0).max(1), top + round(all.size.height.0).max(1)];
+    let (from, to) = (clip.origin, clip.bottom_right());
+    let seen = layer::meet(all, [round(from.x.0), round(from.y.0), round(to.x.0), round(to.y.0)])?;
+    Some(Spot { image, all, seen })
+}
 
 impl Planes {
-    /// Puts the planes where `scene` has their images, with the frame about to be drawn. True when the holes
-    /// changed.
-    pub fn place(&mut self, globals: &Globals, parent: &WlSurface, atlas: &WgpuAtlas, scene: &Scene, scale: f32) -> bool {
+    /// Puts the planes where `scene` has their images, with the frame about to be drawn, in a window of `size`
+    /// pixels. True when the holes changed.
+    pub fn place(
+        &mut self,
+        globals: &Globals,
+        parent: &WlSurface,
+        atlas: &WgpuAtlas,
+        scene: &Scene,
+        scale: f32,
+        size: (i32, i32),
+    ) -> bool {
         let known = atlas.planes();
         if known.is_empty() && self.shown.is_empty() {
+            external::spread(self.key, || None, vec![], |_| None);
             return false;
         }
-        // Each image in the scene with its places. None when one of them has to be the window's.
-        let mut found: Vec<(ImageId, bool, Option<Vec<Place>>)> = vec![];
+        let mut found: Vec<Found> = vec![];
         let mut over = 0;
         for (index, sprite) in scene.polychrome_sprites.iter().enumerate() {
             let Some((_, image, above)) = known.iter().find(|(texture, ..)| *texture == sprite.tile.texture_id) else {
@@ -512,29 +801,67 @@ impl Planes {
             };
             let (all, clip) = (sprite.bounds, sprite.content_mask.bounds);
             let Some(place) = external::place_of(all, clip, sprite.tile.bounds, scale, !above) else { continue };
-            let at = found.iter().position(|(known, ..)| known == image).unwrap_or_else(|| {
-                found.push((*image, *above, Some(vec![])));
+            let at = found.iter().position(|one| one.image == *image).unwrap_or_else(|| {
+                found.push(Found { image: *image, above: *above, places: Some(vec![]), small: above.then(Vec::new) });
                 found.len() - 1
             });
-            let Some(places) = &mut found[at].2 else { continue };
+            let one = &mut found[at];
+            let Some(places) = &mut one.places else { continue };
             places.push(place);
-            over += usize::from(*above);
-            let round = sprite.corner_radii != Default::default();
-            let plain = sprite.opacity == 1. && sprite.grayscale == false.into() && !round;
-            if *above && (!plain || over > MOST || covered(scene, index)) {
-                found[at].2 = None;
+            if *above {
+                let round = sprite.corner_radii != Default::default();
+                if sprite.opacity != 1. || sprite.grayscale != false.into() || round {
+                    (one.places, one.small) = (None, None);
+                } else if all.size.width.0.max(all.size.height.0) > SMALL {
+                    one.small = None;
+                } else if let Some(small) = &mut one.small {
+                    small.push(index);
+                }
+            }
+        }
+        // Those on the layer don't cover each other: it has them in the scene's order. One less may cover others.
+        let mut together;
+        loop {
+            together = found.iter().filter_map(|one| one.small.as_deref()).flatten().copied().collect::<Vec<_>>();
+            together.sort_unstable();
+            let mut less = false;
+            for one in &mut found {
+                if one.small.as_ref().is_some_and(|all| all.iter().any(|at| covered(scene, *at, &together))) {
+                    (one.places, one.small, less) = (None, None, true);
+                }
+            }
+            if !less {
+                break;
+            }
+        }
+        let own = |one: &Found| one.above && one.small.is_none();
+        for (index, sprite) in scene.polychrome_sprites.iter().enumerate() {
+            let Some((_, image, _)) = known.iter().find(|(texture, ..)| *texture == sprite.tile.texture_id) else {
+                continue;
+            };
+            let Some(one) = found.iter_mut().find(|one| one.image == *image && own(one)) else { continue };
+            over += usize::from(one.places.is_some());
+            if over > MOST || covered(scene, index, &[]) {
+                one.places = None;
             }
         }
         for (_, image, above) in &known {
-            if !found.iter().any(|(there, ..)| there == image) {
-                found.push((*image, *above, None));
+            if !found.iter().any(|one| one.image == *image) {
+                found.push(Found { image: *image, above: *above, places: None, small: None });
             }
         }
+        let spots = together.iter().filter_map(|index| {
+            let one = found.iter().find(|one| one.small.as_ref().is_some_and(|small| small.contains(index)))?;
+            spot(scene, *index, one.image)
+        });
+        let spots: Vec<_> = spots.collect();
         let (mut shown, mut holes) = (vec![], vec![]);
-        for (image, above, places) in found {
+        for Found { image, above, places, small } in found {
             let make = |content: Content| Some(Box::new(surface(globals, parent, image, content)?) as Box<dyn Plane>);
             if above {
-                external::lift(image, make, places.as_deref());
+                if small.is_none() {
+                    external::lift(image, make, places.as_deref());
+                }
                 shown.extend(places.map(|_| image));
                 continue;
             }
@@ -550,6 +877,9 @@ impl Planes {
                 }
             });
         }
+        let layer = || Some(Box::new(Layer::new(globals, parent, self.key)?) as Box<dyn Sheet>);
+        let whole = spots.clone();
+        external::spread(self.key, layer, spots, |had| layer::room(&whole, had, scale, size));
         if shown != self.shown {
             for image in &shown {
                 external::with_plane(*image, |_| None, |plane| plane.raise());
@@ -564,17 +894,21 @@ impl Planes {
         for (_, image, _) in atlas.planes() {
             external::with_plane(image, |_| None, |plane| plane.follow());
         }
+        external::with_sheets(Some(self.key), |sheet, _| sheet.follow());
         drop(external::take_gone());
     }
 }
 
-/// The image whose plane asked to hear when it was shown.
-pub(crate) struct PlaneFrame(ImageId);
+/// Who asked to hear when it was shown.
+pub(crate) struct PlaneFrame(Owner);
 
 impl Dispatch<WlCallback, PlaneFrame> for WaylandClientStatePtr {
     fn event(_: &mut Self, _: &WlCallback, event: wl_callback::Event, plane: &PlaneFrame, _: &Connection, _: &Queue) {
         if let wl_callback::Event::Done { .. } = event {
-            external::ready(plane.0);
+            match plane.0 {
+                Owner::Image(image) => external::ready(image),
+                Owner::Layer(key) => external::with_sheets(Some(key), |sheet, images| sheet.ready(images)),
+            }
         }
     }
 }
@@ -583,8 +917,10 @@ impl Dispatch<WlBuffer, Arc<Held>> for WaylandClientStatePtr {
     fn event(_: &mut Self, _: &WlBuffer, event: wl_buffer::Event, held: &Arc<Held>, _: &Connection, _: &Queue) {
         if let wl_buffer::Event::Release = event {
             held.0.store(false, Ordering::Release);
-            if let Some(image) = held.1 {
-                external::released(image);
+            match held.1 {
+                Some(Owner::Image(image)) => external::released(image),
+                Some(Owner::Layer(key)) => external::with_sheets(Some(key), |sheet, images| sheet.released(images)),
+                None => {}
             }
         }
     }

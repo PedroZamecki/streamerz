@@ -56,7 +56,7 @@ happens twice?
 | | the desktop doesn't take OBS's textures, or knows no surfaces under a window | the window draws them itself, and if it can't either, the view goes through memory |
 | | the window is hidden, on another workspace or covered | the desktop asks for no more pictures, so none is asked of OBS. The next one comes when it is seen again |
 | | OBS never sends the textures | the socket is ours and is only read, never waited for: the view opens again through memory |
-| animated emotes, the overlay editor's preview | something covers them, the desktop holds every buffer, or there are more than it should show | the window draws them itself, and they go back to their own surfaces once they can. The newest picture is shown when a buffer is free |
+| animated emotes, the overlay editor's preview | something covers them, the desktop holds every buffer, or won't make their surface | the window draws them itself, and they go back over it once they can. The newest picture is shown when a buffer is free |
 | sound levels on the Stream page | OBS closes, or lets the shared memory go | they stand still for three seconds, then are asked for again. Without the module, or when it can't be opened, they come through the connection |
 | a transition for the vertical canvas | Aitum Vertical isn't there, is live, or refuses it | OBS's own transition is set all the same, and the vertical one says why. "Use there too" does only what's missing |
 | an overlay page made a film (Make OBS lighter) | Streamerz or OBS ends halfway, or OBS refuses a step | what is done is on disk before OBS hears of it: a swap that fails is put back at once, or later with "Put it back". A film that was never finished is deleted |

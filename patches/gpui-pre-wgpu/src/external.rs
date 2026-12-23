@@ -6,6 +6,7 @@
 //! 1. As a surface of its own ([`Plane`], Wayland). The window is above it with a hole in it, and the
 //!    compositor shows both. A new picture is one message to the compositor: the window draws nothing.
 //!    One the page shows through is above the window instead, for as long as nothing of the window covers it.
+//!    The small ones share a surface there (`layer.rs`).
 //! 2. As a texture changed in place. The window presents the scene it already has ([`turned`]).
 //!
 //! [`offer`]: pictures another program drew, as DMA-BUFs of the graphics card (Vulkan). Nothing is copied or
@@ -14,6 +15,7 @@
 //! [`offer_see_through`]: the same, for one the window shows through, which may be in it many times.
 //!
 //! The owner of a `RenderImage` offers it before it is first painted. The image's own pixels are never read.
+use crate::layer::{Newest, Room, Spot};
 use anyhow::{Context as _, Result, bail};
 use ash::vk;
 use gpui::{Bounds, DevicePixels, ImageId, ScaledPixels};
@@ -121,6 +123,35 @@ pub trait Plane: Send {
     fn follow(&mut self);
 }
 
+/// The surface over the window that small images share.
+pub trait Sheet: Send {
+    /// Where they are from the window's next frame on. False when it can't show them.
+    fn place(&mut self, spots: Vec<Spot>, room: Option<Room>, images: &Images) -> bool;
+    /// Some of them may have new pixels.
+    fn changed(&mut self, images: &Images);
+    /// The compositor showed the last change, and wants the next.
+    fn ready(&mut self, images: &Images);
+    /// The compositor is done with one of its buffers.
+    fn released(&mut self, images: &Images);
+    /// The last change was seen.
+    fn free(&self) -> bool;
+    fn has(&self, id: ImageId) -> bool;
+    fn room(&self) -> Option<Room>;
+    /// The window's frame is on its way: it shows changes by itself again.
+    fn follow(&mut self);
+}
+
+/// The images there are, for a [`Sheet`].
+pub struct Images<'a>(&'a [Live]);
+
+impl Images<'_> {
+    pub fn newest(&self, id: ImageId) -> Option<Newest<'_>> {
+        let live = self.0.iter().find(|live| live.id == id)?;
+        let Source::Pixels { width, height, bytes, .. } = &live.source else { return None };
+        Some(Newest { width: *width, height: *height, bytes, version: live.version })
+    }
+}
+
 /// What a plane is made of.
 pub enum Content<'a> {
     Files(&'a [External], usize),
@@ -132,8 +163,9 @@ enum Way {
     Texture,
     /// The window has a hole for it. None until the platform made the plane.
     Plane(Option<Box<dyn Plane>>),
-    /// Over the window while it is `up`, which leaves it out. Else a texture.
-    Above { plane: Option<Box<dyn Plane>>, up: bool },
+    /// Over the window while it is `up`, which leaves it out. Else a texture. `shared`: on the window's [`Sheet`],
+    /// not on a plane of its own.
+    Above { plane: Option<Box<dyn Plane>>, up: bool, shared: bool },
 }
 
 impl Way {
@@ -145,7 +177,7 @@ impl Way {
     }
 }
 
-struct Live {
+pub struct Live {
     id: ImageId,
     way: Way,
     source: Source,
@@ -158,6 +190,8 @@ struct Live {
     fresh: bool,
     /// The last frame that had it.
     frame: u64,
+    /// Counts its pixels' changes.
+    version: u64,
 }
 
 impl Live {
@@ -173,6 +207,8 @@ impl Live {
 static ALL: Mutex<Vec<Live>> = Mutex::new(Vec::new());
 /// Planes of images that are gone. The window may still show its hole: they go with its next frame.
 static GONE: Mutex<Vec<Box<dyn Plane>>> = Mutex::new(Vec::new());
+/// Each window's. Locked after [`ALL`].
+static SHEETS: Mutex<Vec<(u64, Box<dyn Sheet>)>> = Mutex::new(Vec::new());
 /// Whether the platform can make a plane of these files. None: it makes no planes.
 static PLANES: Mutex<Option<fn(&[External]) -> bool>> = Mutex::new(None);
 
@@ -254,9 +290,61 @@ pub fn lift(id: ImageId, make: impl FnOnce(Content) -> Option<Box<dyn Plane>>, p
         plane.place(places.unwrap_or_default());
         lifted = plane.mapped();
     });
-    if let Some(Live { way: Way::Above { up, .. }, .. }) = ALL.lock().iter_mut().find(|live| live.id == id) {
-        *up = lifted;
+    if let Some(Live { way: Way::Above { up, shared, .. }, .. }) = ALL.lock().iter_mut().find(|live| live.id == id) {
+        (*up, *shared) = (lifted, false);
     }
+}
+
+/// Puts small images on the sheet of the window `key`, which `make` makes if there is none yet. Those of `spots`
+/// are over the window from its next frame on, or are the window's again when this isn't possible.
+pub fn spread(key: u64, make: impl FnOnce() -> Option<Box<dyn Sheet>>, spots: Vec<Spot>, room: impl FnOnce(Option<Room>) -> Option<Room>) {
+    let mut all = ALL.lock();
+    let mut sheets = SHEETS.lock();
+    let at = sheets.iter().position(|(known, _)| *known == key);
+    let sheet = match at {
+        Some(at) => Some(at),
+        None if spots.is_empty() => return,
+        None => make().map(|sheet| {
+            sheets.push((key, sheet));
+            sheets.len() - 1
+        }),
+    };
+    let there: Vec<ImageId> = spots.iter().map(|spot| spot.image).collect();
+    let shown = sheet.is_some_and(|at| {
+        let sheet = &mut sheets[at].1;
+        let room = room(sheet.room());
+        sheet.place(spots, room, &Images(&all))
+    });
+    for live in all.iter_mut().filter(|live| there.contains(&live.id)) {
+        if let Way::Above { plane, up, shared } = &mut live.way {
+            (*up, *shared) = (shown, true);
+            GONE.lock().extend(plane.take());
+        }
+    }
+}
+
+/// Calls `then` with the sheet of the window `key`, or with all of them.
+pub fn with_sheets(key: Option<u64>, mut then: impl FnMut(&mut dyn Sheet, &Images)) {
+    let all = ALL.lock();
+    for (known, sheet) in SHEETS.lock().iter_mut() {
+        if key.is_none_or(|key| key == *known) {
+            then(sheet.as_mut(), &Images(&all));
+        }
+    }
+}
+
+/// Shows the changes of the images that share a surface, all at once.
+pub fn flush() {
+    with_sheets(None, |sheet, images| sheet.changed(images));
+}
+
+/// The window `key` is gone.
+pub fn drop_sheet(key: u64) {
+    let gone = {
+        let mut sheets = SHEETS.lock();
+        sheets.iter().position(|(known, _)| *known == key).map(|at| sheets.swap_remove(at))
+    };
+    drop(gone);
 }
 
 /// The window has a hole for the image `id` from now on. For tests: the window does it with the first frame.
@@ -270,9 +358,9 @@ pub fn cut(id: ImageId) {
 fn add(id: ImageId, source: Source) {
     withdraw(id);
     let see_through = matches!(source, Source::Pixels { see_through: true, .. });
-    let way = if see_through && PLANES.lock().is_some() { Way::Above { plane: None, up: false } } else { Way::Texture };
+    let way = if see_through && PLANES.lock().is_some() { Way::Above { plane: None, up: false, shared: false } } else { Way::Texture };
     let mut all = ALL.lock();
-    all.push(Live { id, way, source, slot: 0, shown: Shown::Waiting, turned: false, fresh: false, frame: 0 });
+    all.push(Live { id, way, source, slot: 0, shown: Shown::Waiting, turned: false, fresh: false, frame: 0, version: 0 });
 }
 
 /// Uses `files` as the textures of the image `id`, until [`withdraw`].
@@ -331,7 +419,9 @@ pub enum Drawn {
 fn changed(live: &mut Live) -> Drawn {
     let told = match (&mut live.way, &live.source) {
         (Way::Plane(Some(plane)), Source::Files(_)) => plane.turn(live.slot),
-        (Way::Plane(Some(plane)) | Way::Above { plane: Some(plane), up: true }, Source::Pixels { bytes, .. }) => {
+        // Shown by `flush`, with the others that changed.
+        (Way::Above { up: true, shared: true, .. }, _) => true,
+        (Way::Plane(Some(plane)) | Way::Above { plane: Some(plane), up: true, .. }, Source::Pixels { bytes, .. }) => {
             plane.draw(bytes)
         }
         // Out of sight since its first frame: its plane is made with the newest when it comes in.
@@ -357,7 +447,10 @@ pub fn turn(id: ImageId, slot: usize) -> Drawn {
 /// The last change was seen, and nothing reads this file: the other program may draw in it.
 pub fn free(id: ImageId, slot: usize) -> bool {
     ALL.lock().iter().find(|live| live.id == id).is_none_or(|live| match &live.way {
-        Way::Plane(plane) | Way::Above { plane, up: true } => plane.as_ref().is_some_and(|plane| plane.free(slot)),
+        Way::Above { up: true, shared: true, .. } => {
+            SHEETS.lock().iter().any(|(_, sheet)| sheet.has(id) && sheet.free())
+        }
+        Way::Plane(plane) | Way::Above { plane, up: true, .. } => plane.as_ref().is_some_and(|plane| plane.free(slot)),
         Way::Texture | Way::Above { .. } => true,
     })
 }
@@ -371,6 +464,7 @@ pub fn draw(id: ImageId, pixels: Vec<u8>) -> Drawn {
     match &mut live.source {
         Source::Pixels { bytes, sent, .. } if bytes.len() == pixels.len() && *bytes != pixels => {
             (*bytes, *sent) = (pixels, false);
+            live.version += 1;
         }
         _ => return Drawn::Same,
     }

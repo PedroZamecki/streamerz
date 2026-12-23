@@ -2062,7 +2062,9 @@ impl PlatformWindow for WaylandWindow {
         }
         // Images on surfaces of their own move with this frame (Streamerz patch, planes.rs).
         let atlas = renderer.sprite_atlas().clone();
-        let holes = state.planes.place(&state.globals, &state.surface, &atlas, scene, state.scale);
+        let size = state.bounds.to_device_pixels(state.scale).size;
+        let size = (size.width.0, size.height.0);
+        let holes = state.planes.place(&state.globals, &state.surface, &atlas, scene, state.scale, size);
         if holes {
             set_opaque_region(state).destroy();
         }
