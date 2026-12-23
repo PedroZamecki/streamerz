@@ -172,14 +172,7 @@ impl AiDrawer {
                         cx.theme().border
                     })
                     .pl(px(SPACE_SM))
-                    .child(if text.is_empty() && streaming {
-                        div()
-                            .text_color(crate::theme::quiet(cx))
-                            .child(tr("ai.thinking"))
-                            .into_any_element()
-                    } else {
-                        markdown::retained(&self.answers.0[field(entry, "id")].state, cx).into_any_element()
-                    })
+                    .child(markdown::retained(&self.answers.0[field(entry, "id")].state, cx))
                     .into_any_element();
                 if streaming || text.is_empty() {
                     div()

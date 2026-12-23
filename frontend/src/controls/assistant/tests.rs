@@ -69,8 +69,13 @@ fn a_chat_switches_agents_without_sending_the_draft(cx: &mut TestAppContext) {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["action"], "load_models");
         assert_eq!(requests[0]["value"]["agentId"], "other");
-        assert!(window.try_find(("ai-choice", 3usize)).is_none());
-        window.click(("ai-choice", 2usize), cx);
+        // One provider at a time, and only those that are installed.
+        assert!(window.try_find("ai-rail-hidden").is_none());
+        window.click("ai-rail-other", cx);
+        window.render_frame(cx);
+        // The levels are the other agent's model's: they don't show here.
+        assert!(window.try_find("ai-reasoning").is_none());
+        window.click(("ai-choice", 0usize), cx);
         let requests = take_sent();
         assert_eq!(requests[0]["action"], "pick");
         assert_eq!(
@@ -182,7 +187,8 @@ fn models_with_and_without_descriptions_share_one_list(cx: &mut TestAppContext) 
         assert_eq!(short.left(), long.left());
         assert_eq!(short.right(), long.right());
         assert!(short.size.height >= px(crate::theme::CONTROL_HEIGHT));
-        assert!(long.size.height > short.size.height);
+        // What a model is for is in its tooltip: the rows stay the same height.
+        assert_eq!(long.size.height, short.size.height);
         assert!(long.top() >= short.bottom());
     })
     .unwrap();
@@ -300,4 +306,37 @@ fn only_the_assistant_report_is_replaced_by_an_inline_question() {
     assert!(AiDrawer::inline_review(&prompt));
     prompt["groups"] = json!([{"title": "Details"}]);
     assert!(!AiDrawer::inline_review(&prompt));
+}
+
+/// How many of the next frames an open, untouched chat still asks for. A window at rest draws nothing.
+fn frames_wanted(handle: AnyWindowHandle, cx: &mut TestAppContext) -> usize {
+    (0..40)
+        .filter(|_| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.simulate_next_frame(cx) > 0
+            })
+            .unwrap()
+        })
+        .count()
+}
+
+#[gpui_kit::test]
+fn an_open_chat_at_rest_draws_nothing(cx: &mut TestAppContext) {
+    let (handle, drawer) = open(cx, false);
+    cx.update_window(handle, |_, window, cx| {
+        drawer.update(cx, |d, cx| d.apply("assistant:1", snapshot(), window, cx));
+    })
+    .unwrap();
+    assert_eq!(frames_wanted(handle, cx), 0, "open");
+    cx.update_window(handle, |_, window, cx| {
+        drawer.update(cx, |d, cx| d.composer.update(cx, |c, cx| c.focus(window, cx)));
+    })
+    .unwrap();
+    assert_eq!(frames_wanted(handle, cx), 0, "focused");
+    cx.update_window(handle, |_, window, cx| window.click("ai-model", cx))
+        .unwrap();
+    assert_eq!(frames_wanted(handle, cx), 0, "picker");
 }

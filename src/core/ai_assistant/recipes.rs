@@ -35,7 +35,7 @@ macro_rules! recipes {
 const BUILT_IN: &[Recipe] = recipes! {
     "overlays": "look" "palette", "alerts" "bell", "chat-box" "message-square", "waiting" "timer",
         "goal" "target", "socials" "at-sign", "gifts" "gift";
-    "stream": "ready" "circle-check", "vertical" "smartphone";
+    "stream": "ready" "circle-check", "vertical" "smartphone", "transitions" "replace";
     "chat": "command" "terminal", "thanks" "heart", "timers" "clock", "songs" "music";
     "fix": "doctor" "wrench";
 };

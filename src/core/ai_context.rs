@@ -106,7 +106,7 @@ fn key_is_private(key: &str) -> bool {
 }
 
 /// Whether a text is a link, a place on disk, an embedded picture or something token-like.
-fn text_is_private(text: &str) -> bool {
+pub(super) fn text_is_private(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.contains("://") || trimmed.starts_with("data:") || trimmed.starts_with("mailto:") {
         return true;

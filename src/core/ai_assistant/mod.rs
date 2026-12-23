@@ -5,13 +5,14 @@
 //! own MCP server, scoped to the turn by a secret token: every call it makes passes `gate` first,
 //! which lets reads through, asks the user before changes (as far as the chat's permission says), and
 //! refuses the rest. `turn` sends and follows a turn, `gate` decides on its calls, `models` knows what
-//! each agent can run, `recipes` holds ready-made jobs, `starters` the suggestions of each page and
+//! each agent can run, `results` makes what a tool answered readable, `recipes` holds ready-made jobs, `starters` the suggestions of each page and
 //! `notify` the status and its sounds.
 
 mod gate;
 mod models;
 mod notify;
 mod recipes;
+mod results;
 mod starters;
 mod turn;
 
@@ -23,7 +24,7 @@ use starters::starters;
 use turn::send;
 
 use super::ai_context::{self, Packet, Refused};
-use super::ai_runtime::{self, Backend, Event};
+use super::ai_runtime::{self, Backend, Event, Sign};
 use crate::engine::Engine;
 use crate::i18n::{tr, trf};
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,9 @@ pub struct Settings {
     pub default_effort: String,
     pub approval_mode: Mode,
     pub include_context: bool,
+    /// Models kept at the top of the list, as `agent/model`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
     /// A short sound when it finishes, stops or needs an answer.
     pub sounds: bool,
     /// The chat's size over a page (width, height), 0 for automatic.
@@ -80,6 +84,7 @@ impl Default for Settings {
             default_effort: String::new(),
             approval_mode: Mode::Confirm,
             include_context: true,
+            favorites: Vec::new(),
             sounds: true,
             panel: (0, 0),
             recipes: Vec::new(),
@@ -247,6 +252,8 @@ struct Session {
     grants: Vec<String>,
     /// The page the agent already has in its own conversation: the same one isn't sent twice.
     page: Option<u64>,
+    /// The exact model that answered last, as the agent said it.
+    answered: String,
     seq: u64,
 }
 
@@ -280,8 +287,25 @@ struct Turn {
     /// Calls let through and not finished yet, with who agreed (see `prompts::Agreed`).
     open: Vec<(String, super::prompts::Agreed)>,
     since: u64,
+    /// What it does now and since when, when it last gave a sign of life, and when the window heard of one.
+    phase: Phase,
+    phase_since: u64,
+    heard: u64,
+    told: u64,
     /// Text since the budget was last counted.
     unchecked: usize,
+}
+
+/// What an agent does while it has nothing new to show.
+#[derive(Clone, Debug, PartialEq)]
+enum Phase {
+    Starting,
+    Waiting,
+    Thinking,
+    Writing,
+    /// The tool whose arguments it writes, and their size.
+    Preparing(String, usize),
+    Retrying(u64, u64),
 }
 
 struct Change {
@@ -646,7 +670,32 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
             })
             .collect();
         let state = state_name(assistant, agent.is_some());
-        let activity = notify::of(assistant);
+        let mut activity = notify::of(assistant);
+        activity["live"] = notify::live(assistant);
+        // The exact model: what the agent said it runs, else what the list says of the one picked.
+        let known = agents
+            .iter()
+            .find(|choice| Some(choice["id"].as_str().unwrap_or_default()) == agent.as_deref())
+            .and_then(|choice| choice["models"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let answered = session.map(|s| s.answered.as_str()).unwrap_or_default();
+        let model_name = if !answered.is_empty() {
+            models::name_of(known, answered)
+        } else {
+            known
+                .iter()
+                .find(|choice| {
+                    if model.is_empty() {
+                        choice["own"] == true
+                    } else {
+                        choice["id"] == model.as_str()
+                    }
+                })
+                .and_then(|choice| choice["name"].as_str())
+                .unwrap_or(&model)
+                .to_owned()
+        };
         let domain = view["origin"]["domain"].as_str().unwrap_or_default();
         let context = context(assistant, origin, settings.include_context, need_summary);
         let change = assistant.change.as_ref().map(|change| {
@@ -655,7 +704,7 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
                 "reason": if ours { "" } else { tr("ai.tool.undo_stale") }})
         });
         json!({"domain": "ai_assistant", "version": 1, "rev": assistant.rev, "enabled": true, "state": state, "activity": activity,
-            "agentId": agent, "model": model, "effort": effort, "agents": agents, "sessionId": active, "sessions": sessions,
+            "agentId": agent, "model": model, "modelName": model_name, "effort": effort, "favorites": settings.favorites, "agents": agents, "sessionId": active, "sessions": sessions,
             "turnId": assistant.turn.as_ref().map(|turn| turn.id.clone()), "seq": seq, "mode": mode.id(),
             "includeContext": settings.include_context, "context": context,
             "starters": starters(domain), "recipes": recipes::list(&settings), "timeline": timeline, "older": older,
@@ -710,6 +759,7 @@ fn new_session(assistant: &mut Assistant, agent: &str, settings: &Settings) -> S
         },
         grants: Vec::new(),
         page: None,
+        answered: String::new(),
         seq: 0,
     });
     assistant.active = Some(id.clone());
@@ -782,6 +832,19 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
             if engine.config().ai_assistant.panel != panel {
                 engine.change(|config| config.ai_assistant.panel = panel);
             }
+            return Ok(json!({"state": "done"}));
+        }
+        "favorite" => {
+            let key = format!("{}/{}", string(value, "agentId"), string(value, "model"));
+            let on = value["on"].as_bool().ok_or("on: true or false")?;
+            engine.change(|config| {
+                let favorites = &mut config.ai_assistant.favorites;
+                favorites.retain(|known| *known != key);
+                if on {
+                    favorites.push(key);
+                }
+            });
+            crate::host::assistant();
             return Ok(json!({"state": "done"}));
         }
         "recipe_read" => return recipes::read(engine, string(value, "id")),
@@ -864,7 +927,10 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
                     .map(str::to_owned)
                     .or_else(|| assistant.active.clone());
                 if let Some(chat) = id.and_then(|id| assistant.session(&id)) {
-                    // Another agent (or model) can't resume the conversation: it reads it instead.
+                    if chat.agent != agent || chat.model != model {
+                        chat.answered.clear();
+                    }
+                    // Another agent can't resume the conversation: it reads it instead.
                     if chat.agent != agent {
                         chat.provider = None;
                         chat.page = None;

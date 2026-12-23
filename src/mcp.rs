@@ -191,20 +191,37 @@ tokio::task_local! {
     static ASSISTANT_CALL: (String, String);
 }
 
-/// Whether the assistant drawer's agent may be offered `name` at all.
-fn offered(name: &str, assistant: bool) -> bool {
+/// Tools that work only in a Streamerz started for testing (`STREAMERZ_DEV=1`).
+const TESTING: &[&str] = &[
+    "fire_trigger",
+    "inject_chat",
+    "chat_out",
+    "platform_api",
+    "obs_request",
+    "ui",
+];
+
+/// Whether the assistant drawer's agent may be offered `name` at all: never what it may not do, and the
+/// testing tools only where they work. Trying one that can't work only costs the streamer time.
+fn offered(name: &str, assistant: bool, testing: bool) -> bool {
     !assistant
-        || !matches!(
-            crate::core::mcp_tools::classify(name, &json!({})),
-            crate::core::mcp_tools::Class::Refuse(_)
-        )
+        || (testing || !TESTING.contains(&name))
+            && !matches!(
+                crate::core::mcp_tools::classify(name, &json!({})),
+                crate::core::mcp_tools::Class::Refuse(_)
+            )
+}
+
+fn testing() -> bool {
+    crate::engine::dev_mode(std::env::var_os("STREAMERZ_DEV").as_deref())
 }
 
 fn tools() -> Value {
     let assistant = assistant_token().is_some();
+    let testing = testing();
     let list: Vec<Value> = TOOLS
         .iter()
-        .filter(|(name, ..)| offered(name, assistant))
+        .filter(|(name, ..)| offered(name, assistant, testing))
         .map(|(name, about, props, required)| {
             json!({"name": name, "description": about, "inputSchema": {"type": "object",
                 "properties": serde_json::from_str::<Value>(props).expect("tool schema"), "required": required, "additionalProperties": false}})
@@ -1332,7 +1349,7 @@ async fn handle(c: &Client, m: &Value) -> Option<Value> {
                 return Some(rpc_error(id, -32602, "arguments must be an object"));
             }
             let token = assistant_token();
-            if !offered(name, token.is_some()) {
+            if !offered(name, token.is_some(), testing()) {
                 return Some(rpc_error(id, -32602, &format!("no tool {name}")));
             }
             // For the assistant drawer, the app decides first: let through, asked, or refused.
@@ -2051,11 +2068,21 @@ mod tests {
     #[test]
     fn the_assistant_drawer_is_never_offered_the_tools_it_may_not_use() {
         for name in ["request", "ui", "answer_prompt", "agent_setup"] {
-            assert!(offered(name, false), "{name}");
-            assert!(!offered(name, true), "{name}");
+            assert!(offered(name, false, true), "{name}");
+            assert!(!offered(name, true, true), "{name}");
         }
+        // The testing tools only fail outside a testing start: the assistant isn't given them there.
+        for (name, about, ..) in TOOLS {
+            let needs = about.to_lowercase().contains("needs streamerz_dev=1");
+            assert_eq!(needs, TESTING.contains(name), "{name}");
+        }
+        assert!(offered("obs_request", true, true) && !offered("obs_request", true, false));
+        assert!(
+            offered("obs_request", false, false),
+            "another assistant still sees what it needs"
+        );
         for name in ["list_actions", "catalog", "ai_context", "core_view", "doctor"] {
-            assert!(offered(name, true), "{name}");
+            assert!(offered(name, true, false), "{name}");
         }
         // The gate can wait for the streamer; ordinary requests keep their short wait.
         assert!(answer_within(&json!({"request": "StreamerzAssistantGate"})) >= Duration::from_secs(600));

@@ -347,7 +347,7 @@ pub fn done(engine: &Rc<Engine>, token: &str, call: &str, ok: bool, summary: &st
                 .and_then(|e| e["id"].as_str().map(str::to_owned))
         });
         let undo = crate::core::undo::depth();
-        // What changed, in the words of the question; `summary` is only the tool's name.
+        // What changed, in the words of the question.
         let title = entry.as_deref().and_then(|id| assistant.entry(&session, id)?["title"].as_str().map(str::to_owned));
         let target = title.unwrap_or_else(|| summary.to_owned());
         let change = match &edit {
@@ -375,7 +375,7 @@ pub fn done(engine: &Rc<Engine>, token: &str, call: &str, ok: bool, summary: &st
                 };
             }
             if e["resultSummary"] == "" {
-                e["resultSummary"] = summary.chars().take(160).collect::<String>().into();
+                e["resultSummary"] = results::readable(summary).1.into();
             }
             e["change"] = change.unwrap_or(Value::Null);
         }

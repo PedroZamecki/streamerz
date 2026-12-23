@@ -574,7 +574,7 @@ pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOP
 
 /// A random version 4 UUID.
 /// Dev mode is on for `STREAMERZ_DEV=1` (any value but empty or `0`): `STREAMERZ_DEV=0` leaves it off.
-fn dev_mode(value: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn dev_mode(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 

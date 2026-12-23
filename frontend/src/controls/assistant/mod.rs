@@ -3,7 +3,9 @@
 mod approval;
 mod composer;
 mod launcher;
+mod live;
 mod messages;
+mod models;
 mod picker;
 mod recipes;
 mod resize;
@@ -81,6 +83,10 @@ pub struct AiDrawer {
     seen: bool,
     reading: bool,
     dirty: bool,
+    /// Moves the live line while a turn runs.
+    beating: Option<Task<()>>,
+    /// The agent already asked which models it has.
+    asked: String,
     _subscriptions: [Subscription; 3],
 }
 
@@ -159,6 +165,8 @@ impl AiDrawer {
             seen: false,
             reading: false,
             dirty: false,
+            beating: None,
+            asked: String::new(),
             _subscriptions: [
                 subscription,
                 cx.observe_window_activation(window, |drawer, window, cx| drawer.mark_seen(window, cx)),
@@ -271,6 +279,8 @@ impl AiDrawer {
                 if self.selected_recipe().is_none() {
                     self.recipe = None;
                 }
+                self.know_models();
+                self.beat(window, cx);
                 self.mark_seen(window, cx);
                 cx.notify();
             }
@@ -301,7 +311,7 @@ impl AiDrawer {
             }
             notice::raise(&error, window, cx);
         } else {
-            if matches!(action, "seen" | "load_models") {
+            if matches!(action, "seen" | "load_models" | "favorite") {
                 return;
             }
             if action == "recipe_read" {
@@ -439,7 +449,16 @@ impl Render for AiDrawer {
         if let Some(entry) = self.pending() {
             chat = chat.child(self.approval(entry, cx));
         } else if self.model["state"] != "no_agent" {
-            chat = chat.child(self.composer(cx));
+            // The models open right above the message, over the layer that closes them.
+            let models = self.picker.as_ref().filter(|p| p.kind == Menu::Models);
+            let models = models.map(|p| gpui_kit::deferred(self.popover(p, cx)).with_priority(1));
+            chat = chat.child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(self.composer(cx))
+                    .children(models),
+            );
         }
         if let Some(picker) = &self.picker {
             let view = cx.entity().downgrade();
@@ -450,7 +469,7 @@ impl Render for AiDrawer {
                     })
                     .occlude(),
                 )
-                .child(self.popover(picker, cx));
+                .when(picker.kind != Menu::Models, |chat| chat.child(self.popover(picker, cx)));
         }
         chat
     }

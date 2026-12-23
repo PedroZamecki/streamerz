@@ -25,6 +25,22 @@ pub enum Event {
     Provider(String),
     /// It stopped with an error.
     Failed(String),
+    /// The exact model that answers, as its maker names it.
+    Model(String),
+    /// What it does between its words and calls: it is there and working.
+    Sign(Sign),
+}
+
+/// Signs of life while an agent has nothing to show yet.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sign {
+    /// Its provider has the request.
+    Waiting,
+    Thinking,
+    /// It writes a tool's arguments: the tool, and the size so far.
+    Preparing(String, usize),
+    /// The provider didn't answer and is asked again: which attempt, of how many.
+    Retrying(u64, u64),
 }
 
 /// Streamerz's MCP server as the agent starts it for one turn.
@@ -327,6 +343,8 @@ pub struct Parse {
     texts: usize,
     /// Claude sends its text word by word, then the whole message: the whole one is skipped.
     streamed: bool,
+    /// The tool whose arguments are being written, and their size.
+    preparing: Option<(String, usize)>,
 }
 
 impl Parse {
@@ -351,6 +369,21 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
             if let Some(id) = value["session_id"].as_str() {
                 out.push(Event::Provider(id.to_owned()));
             }
+            match value["subtype"].as_str() {
+                Some("init") => {
+                    if let Some(model) = value["model"].as_str() {
+                        out.push(Event::Model(model.to_owned()));
+                    }
+                    out.push(Event::Sign(Sign::Waiting));
+                }
+                Some("status") if value["status"] == "requesting" => out.push(Event::Sign(Sign::Waiting)),
+                Some("thinking_tokens") => out.push(Event::Sign(Sign::Thinking)),
+                Some("api_retry") => out.push(Event::Sign(Sign::Retrying(
+                    value["attempt"].as_u64().unwrap_or(1),
+                    value["max_retries"].as_u64().unwrap_or(0),
+                ))),
+                _ => {}
+            }
         }
         Some("stream_event") if value["parent_tool_use_id"].is_null() => {
             let event = &value["event"];
@@ -363,6 +396,25 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
                     state.texts += 1;
                     state.streamed = true;
                 }
+                (Some("content_block_start"), _) if event["content_block"]["type"] == "thinking" => {
+                    out.push(Event::Sign(Sign::Thinking));
+                }
+                (Some("content_block_start"), _) if event["content_block"]["type"] == "tool_use" => {
+                    let name = event["content_block"]["name"].as_str().unwrap_or_default();
+                    // It looks its tools up by itself: that is only more thinking.
+                    state.preparing = (name != "ToolSearch").then(|| (tool_name(name), 0));
+                    out.push(Event::Sign(match &state.preparing {
+                        Some((name, _)) => Sign::Preparing(name.clone(), 0),
+                        None => Sign::Thinking,
+                    }));
+                }
+                (Some("content_block_delta"), Some("input_json_delta")) => {
+                    if let Some((name, size)) = &mut state.preparing {
+                        *size += event["delta"]["partial_json"].as_str().map_or(0, str::len);
+                        out.push(Event::Sign(Sign::Preparing(name.clone(), *size)));
+                    }
+                }
+                (Some("content_block_delta"), Some("thinking_delta")) => out.push(Event::Sign(Sign::Thinking)),
                 (Some("content_block_delta"), Some("text_delta")) => {
                     if let Some(text) = event["delta"]["text"].as_str().filter(|text| !text.is_empty()) {
                         out.push(Event::Text(text.to_owned()));
@@ -431,6 +483,10 @@ pub fn parse_codex(line: &str, state: &mut Parse) -> Vec<Event> {
         }
         (Some("item.completed"), Some("agent_message")) => {
             state.text(item["text"].as_str().unwrap_or_default(), &mut out)
+        }
+        (Some("turn.started"), _) => out.push(Event::Sign(Sign::Waiting)),
+        (Some("item.started" | "item.updated" | "item.completed"), Some("reasoning")) => {
+            out.push(Event::Sign(Sign::Thinking))
         }
         (Some("item.started"), Some("mcp_tool_call")) => out.push(Event::Tool {
             call: item["id"].as_str().unwrap_or_default().to_owned(),
@@ -630,6 +686,7 @@ fn acp_update(update: &Value) -> Vec<Event> {
             .as_str()
             .map(|text| vec![Event::Text(text.to_owned())])
             .unwrap_or_default(),
+        Some("agent_thought_chunk") => vec![Event::Sign(Sign::Thinking)],
         Some("tool_call") => vec![Event::Tool {
             call: update["toolCallId"].as_str().unwrap_or_default().to_owned(),
             name: tool_name(update["title"].as_str().unwrap_or_default()),
@@ -679,12 +736,12 @@ async fn acp_answer<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 thread_local! {
-    /// The models each ACP agent offers, as it said when a session started.
-    static ACP_MODELS: std::cell::RefCell<std::collections::HashMap<PathBuf, Vec<Value>>> = Default::default();
+    /// The models each agent offers, as it said when it was asked or a session started.
+    static MODELS: std::cell::RefCell<std::collections::HashMap<PathBuf, Vec<Value>>> = Default::default();
 }
 
-pub fn acp_models(program: &Path) -> Option<Vec<Value>> {
-    ACP_MODELS.with_borrow(|known| known.get(program).cloned())
+pub fn told_models(program: &Path) -> Option<Vec<Value>> {
+    MODELS.with_borrow(|known| known.get(program).cloned())
 }
 
 /// The options a session offers for a category (`model`, `thought_level`).
@@ -703,11 +760,14 @@ pub fn models_in(session: &Value) -> Vec<Value> {
         .flatten()
         .filter_map(|choice| choice["value"].as_str().filter(|value| *value != "default"))
         .collect();
+    let own =
+        acp_option(session, "model").map_or(&session["models"]["currentModelId"], |option| &option["currentValue"]);
     let model = |id: &Value, name: &Value, about: &Value| {
+        let own = id == own;
         let id = id.as_str()?;
         Some(
             json!({"id": id, "name": name.as_str().unwrap_or(id), "about": about.as_str().unwrap_or_default(),
-            "efforts": efforts, "defaultEffort": ""}),
+            "efforts": efforts, "defaultEffort": "", "own": own}),
         )
     };
     let choices = acp_option(session, "model").and_then(|option| option["options"].as_array());
@@ -726,13 +786,92 @@ pub fn models_in(session: &Value) -> Vec<Value> {
 }
 
 fn remember_models(program: &Path, session: &Value) {
-    ACP_MODELS.with_borrow_mut(|known| known.insert(program.to_owned(), models_in(session)));
+    keep_models(program, models_in(session));
 }
 
-/// Starts an ACP agent only to hear which models it has: no message goes to a provider.
+fn keep_models(program: &Path, models: Vec<Value>) {
+    MODELS.with_borrow_mut(|known| known.insert(program.to_owned(), models));
+}
+
+/// The models Claude Code says this account has, from its answer to `initialize`. Its own choice comes
+/// first there as `default`: here it is a mark on the model it stands for.
+pub fn claude_models(answer: &Value) -> Vec<Value> {
+    let list = answer["models"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let exact = |model: &Value| {
+        model["resolvedModel"]
+            .as_str()
+            .or(model["value"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let own = list.iter().find(|model| model["value"] == "default").map(exact);
+    let mut marked = false;
+    list.iter()
+        .filter(|model| model["value"] != "default")
+        .filter_map(|model| {
+            let id = model["value"].as_str()?;
+            let is_own = !marked && own.as_ref().is_some_and(|own| *own == exact(model));
+            marked |= is_own;
+            let more = model["overflow"] == true && !is_own;
+            Some(json!({"id": id, "name": model["displayName"].as_str().unwrap_or(id), "exact": exact(model),
+                "about": model["description"].as_str().unwrap_or_default(), "own": is_own, "more": more,
+                "efforts": model["supportedEffortLevels"].as_array().cloned().unwrap_or_default(), "defaultEffort": ""}))
+        })
+        .collect()
+}
+
+/// Starts Claude Code only to hear which models the account has: no message goes to the provider.
+async fn ask_claude(program: &Path) -> Result<Vec<Value>, String> {
+    let workspace = Workspace::new()?;
+    let args = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+    ]
+    .map(str::to_owned);
+    let mut child = command(program, &args, &workspace.0)
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let stdout = child.stdout.take().ok_or("no output")?;
+    let mut stdin = child.stdin.take().ok_or("no input")?;
+    let asked = async {
+        let hello =
+            json!({"type": "control_request", "request_id": "1", "request": {"subtype": "initialize", "hooks": null}});
+        send(&mut stdin, hello).await?;
+        let mut reader = tokio::io::BufReader::new(stdout).lines();
+        while let Some(line) = reader.next_line().await.map_err(|e| e.to_string())? {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message["type"] == "control_response" {
+                return Ok(claude_models(&message["response"]["response"]));
+            }
+        }
+        Err("it closed without an answer".to_owned())
+    };
+    let models = tokio::time::timeout(std::time::Duration::from_secs(30), asked).await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    models.map_err(|_| "the agent did not answer".to_owned())?
+}
+
+/// Starts an agent only to hear which models it has: no message goes to a provider.
 pub async fn ask_models(agent: &Agent) -> Result<(), String> {
-    let Adapter::Acp(args) = &agent.adapter else {
-        return Ok(());
+    let args = match &agent.adapter {
+        Adapter::Acp(args) => args,
+        Adapter::Claude => {
+            let models = ask_claude(&agent.program).await;
+            keep_models(&agent.program, models.as_ref().cloned().unwrap_or_default());
+            return models.map(|_| ());
+        }
+        Adapter::Codex => return Ok(()),
     };
     let workspace = Workspace::new()?;
     let mut child = command(&agent.program, args, &workspace.0)
@@ -1068,6 +1207,7 @@ pub mod tests {
             events,
             vec![
                 Event::Provider("s1".into()),
+                Event::Sign(Sign::Waiting),
                 Event::Text("Looking.".into()),
                 Event::Tool {
                     call: "t1".into(),
@@ -1088,6 +1228,66 @@ pub mod tests {
             &mut state,
         );
         assert_eq!(failed, vec![Event::Failed("error_max_turns".into())]);
+    }
+
+    #[test]
+    fn an_agent_with_nothing_to_show_still_gives_signs_of_life() {
+        let mut state = Parse::default();
+        let mut signs = Vec::new();
+        for line in [
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5-6"}"#,
+            r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"ToolSearch"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp__streamerz__overlay_save"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"12345"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"678"}}}"#,
+        ] {
+            signs.extend(
+                parse_claude(line, &mut state)
+                    .into_iter()
+                    .filter(|event| !matches!(event, Event::Provider(_))),
+            );
+        }
+        let writing = |size| Event::Sign(Sign::Preparing("overlay_save".into(), size));
+        assert_eq!(
+            signs,
+            [
+                Event::Model("claude-opus-5-6".into()),
+                Event::Sign(Sign::Waiting),
+                Event::Sign(Sign::Retrying(2, 10)),
+                Event::Sign(Sign::Thinking),
+                Event::Sign(Sign::Thinking),
+                writing(0),
+                writing(5),
+                writing(8)
+            ]
+        );
+        let codex = parse_codex(r#"{"type":"item.completed","item":{"type":"reasoning"}}"#, &mut state);
+        let acp = acp_update(&json!({"sessionUpdate": "agent_thought_chunk"}));
+        assert_eq!(
+            (codex, acp),
+            (vec![Event::Sign(Sign::Thinking)], vec![Event::Sign(Sign::Thinking)])
+        );
+    }
+
+    #[test]
+    fn claude_says_its_exact_models_and_which_one_it_uses_itself() {
+        let models = claude_models(&json!({"models": [
+            {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6", "description": "Best",
+                "supportedEffortLevels": ["low", "high"]},
+            {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "overflow": true},
+        ]}));
+        assert_eq!(models.len(), 2, "the default is a mark, not a model");
+        assert_eq!(
+            (&models[0]["name"], &models[0]["own"]),
+            (&json!("Opus 5.6"), &json!(true))
+        );
+        assert_eq!((&models[1]["own"], &models[1]["more"]), (&json!(false), &json!(true)));
+        assert_eq!(models[0]["efforts"], json!(["low", "high"]));
+        assert!(claude_models(&Value::Null).is_empty());
     }
 
     #[test]

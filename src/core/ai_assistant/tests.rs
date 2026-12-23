@@ -732,7 +732,7 @@ fn every_recipe_is_whole_and_names_only_tools_that_exist() {
     let engine = engine(false);
     let settings = Settings::default();
     let listed = recipes::list(&settings);
-    assert_eq!(listed.len(), 14);
+    assert_eq!(listed.len(), 15);
     for recipe in &listed {
         for key in ["label", "about", "categoryLabel", "prompt"] {
             assert!(!recipe[key].as_str().unwrap().is_empty(), "{}: {key}", recipe["id"]);
@@ -793,7 +793,7 @@ fn a_recipe_sends_its_steps_and_the_streamer_keeps_their_own() {
         act(&engine, "recipe_save", &changed, true).unwrap();
         let model = read(&engine, &json!({}));
         assert_eq!(model["recipes"][0]["label"], "Ours");
-        assert_eq!(model["recipes"].as_array().unwrap().len(), 15);
+        assert_eq!(model["recipes"].as_array().unwrap().len(), 16);
         assert_eq!(
             recipes_for_agents(&engine, id.as_str().unwrap()).unwrap()["steps"],
             "1. Do it."
@@ -813,9 +813,105 @@ fn codex_models_come_from_its_own_list() {
             "default_reasoning_level": "medium", "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]},
         {"slug": "hidden", "visibility": "hide"}
     ]});
-    let models = models::codex_models(&cache).unwrap();
+    let models = models::codex_models(&cache, None).unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0]["name"], "GPT A");
     assert_eq!(models[0]["efforts"], json!(["low", "medium"]));
-    assert!(models::codex_models(&json!({"models": []})).is_none());
+    assert!(models::codex_models(&json!({"models": []}), None).is_none());
+}
+
+#[test]
+fn an_exact_model_reads_as_people_say_it() {
+    let known = [json!({"id": "opus", "exact": "claude-opus-5-6", "name": "Opus 5.6"})];
+    for (id, name) in [
+        ("claude-opus-5-6", "Opus 5.6"),
+        ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+        ("claude-sonnet-5-6[1m]", "Sonnet 5.6"),
+        ("gpt-6.3-astra", "gpt-6.3-astra"),
+        ("claude-next", "claude-next"),
+    ] {
+        assert_eq!(models::name_of(&known, id), name);
+    }
+}
+
+#[test]
+fn the_chat_says_what_the_agent_is_doing_and_for_how_long() {
+    crate::engine::tests::run(async {
+        shut_down();
+        let engine = engine(true);
+        fake(&engine, vec![], true);
+        assert!(read(&engine, &json!({}))["activity"]["live"].is_null());
+        send(&engine, &json!({"agentId": "fake", "text": "hi"})).unwrap();
+        let live = || read(&engine, &json!({}))["activity"]["live"].clone();
+        assert_eq!(live()["phase"], "starting");
+        settle().await;
+        assert_eq!(live()["phase"], "writing");
+        let turn = read(&engine, &json!({}))["turnId"].as_str().unwrap().to_owned();
+        let say = |event| turn::on_event(&turn, event);
+        say(Event::Model("claude-opus-5-6".into()));
+        say(Event::Sign(Sign::Preparing("overlay_save".into(), 5_000)));
+        let now = live();
+        assert_eq!(now["phase"], "preparing");
+        assert!(now["text"].as_str().unwrap().ends_with("Overlay save (4 KB)"), "{now}");
+        assert!(now["heard"].as_u64() >= now["since"].as_u64() && now["quietAfter"].as_u64() > Some(0));
+        say(Event::Tool {
+            call: "a".into(),
+            name: "doctor".into(),
+            args: json!({}),
+        });
+        assert_eq!(
+            (&live()["phase"], &live()["text"], &live()["steps"]),
+            (&json!("tool"), &json!("Doctor"), &json!(1))
+        );
+        say(Event::ToolDone {
+            call: "a".into(),
+            ok: false,
+            result: "Failed: /home/you/x.png is gone".into(),
+        });
+        assert_eq!(live()["phase"], "waiting");
+        say(Event::Sign(Sign::Retrying(2, 10)));
+        assert!(live()["text"].as_str().unwrap().contains("10"));
+        let model = read(&engine, &json!({}));
+        assert_eq!(model["modelName"], "Opus 5.6");
+        let tool = model["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "tool")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            tool["resultSummary"],
+            format!("Failed: {} is gone", tr("ai.tool.hidden"))
+        );
+        act(&engine, "stop", &json!({}), true).unwrap();
+        assert_eq!(live()["phase"], "stopping");
+        settle().await;
+        assert!(live().is_null());
+        use_backend(None);
+        shut_down();
+    });
+}
+
+#[test]
+fn a_favorite_model_is_kept_once_and_can_go() {
+    crate::engine::tests::run(async {
+        shut_down();
+        let engine = engine(true);
+        let star = |on: bool| {
+            act(
+                &engine,
+                "favorite",
+                &json!({"agentId": "claude", "model": "opus", "on": on}),
+                true,
+            )
+            .unwrap()
+        };
+        star(true);
+        star(true);
+        assert_eq!(read(&engine, &json!({}))["favorites"], json!(["claude/opus"]));
+        star(false);
+        assert_eq!(read(&engine, &json!({}))["favorites"], json!([]));
+        shut_down();
+    });
 }

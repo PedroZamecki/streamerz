@@ -59,24 +59,80 @@ fn tool_detail(entry: &Value) -> &str {
     }
 }
 
+/// A call that is over and needs no look: it worked, or the agent went on after it failed.
+fn settled(timeline: &[Value], index: usize) -> bool {
+    let entry = &timeline[index];
+    match (entry["kind"].as_str(), entry["state"].as_str()) {
+        (Some("tool"), Some("done")) | (Some("confirmation"), Some("approved")) => true,
+        (Some("tool"), Some("error" | "unknown" | "stopped")) => timeline
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["turnId"] == entry["turnId"])
+            .any(|(i, e)| match e["kind"].as_str() {
+                Some("tool") => i > index,
+                Some("assistant") => e["state"] == "done" && !field(e, "markdown").is_empty(),
+                _ => false,
+            }),
+        _ => false,
+    }
+}
+
+/// What a folded group of calls says: how many, and how many of them didn't work.
+fn group_label(calls: usize, failed: usize) -> String {
+    let used = match calls {
+        1 => tr("ai.tools.used_one").to_owned(),
+        n => trf("ai.tools.used", &[("count", &n.to_string())]),
+    };
+    match failed {
+        0 => used,
+        1 => format!("{used}, {}", tr("ai.tools.failed_one")),
+        n => format!("{used}, {}", trf("ai.tools.failed", &[("count", &n.to_string())])),
+    }
+}
+
 impl AiDrawer {
+    /// A call inside an open group: what it was and how it went, on one line.
+    fn step(&self, index: usize, entry: &Value, cx: &App) -> AnyElement {
+        let state = entry["health"]["state"].as_str().unwrap_or("up");
+        let (name, color) = health::appearance(state, cx);
+        let detail = tool_detail(entry).to_owned();
+        let title = tool_title(entry).to_owned();
+        let tooltip = if detail.is_empty() {
+            title.clone()
+        } else {
+            format!("{title}\n{detail}")
+        };
+        div()
+            .id(("ai-step", index))
+            .flex()
+            .flex_col()
+            .pl(px(SPACE_MD + SPACE_XS))
+            .text_size(px(FONT_CAPTION))
+            .line_height(px(LINE_CAPTION))
+            .tooltip(tip::tip(tooltip, true))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(icon(name).size(px(12.)).text_color(color))
+                    .child(div().flex_1().min_w_0().truncate().child(title)),
+            )
+            .when(state != "up" && !detail.is_empty(), |step| {
+                step.child(
+                    div()
+                        .pl(px(12. + SPACE_SM))
+                        .text_color(crate::theme::quiet(cx))
+                        .line_clamp(2)
+                        .child(detail),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(super) fn tool_entry(&self, id: String, entry: &Value, cx: &mut Context<Self>) -> AnyElement {
         // A tool call or a question about one: what, how it went, and what can be done.
         let title = tool_title(entry).to_owned();
-        if entry["state"] == "running" {
-            let (symbol, tone) = health::appearance("busy", cx);
-            return div()
-                .id(SharedString::from(id))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_SM))
-                .text_size(px(FONT_CAPTION))
-                .text_color(crate::theme::quiet(cx))
-                .tooltip(tip::tip(title.clone(), true))
-                .child(icon(symbol).text_color(tone))
-                .child(div().min_w_0().truncate().child(title))
-                .into_any_element();
-        }
         let health = &entry["health"];
         let state = health["state"].as_str().unwrap_or(match entry["state"].as_str() {
             Some("pending") => "attention",
@@ -133,13 +189,8 @@ impl AiDrawer {
     }
 
     /// One quiet line for finished tool calls in a row; a click shows or hides them.
-    fn tools_line(&self, index: usize, count: usize, key: &str, open: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn tools_line(&self, index: usize, label: String, key: &str, open: bool, cx: &mut Context<Self>) -> AnyElement {
         let key = key.to_owned();
-        let label = if count == 1 {
-            tr("ai.tools.used_one").to_owned()
-        } else {
-            trf("ai.tools.used", &[("count", &count.to_string())])
-        };
         let (icon, color) = health::appearance("up", cx);
         div()
             .id(("ai-tools", index))
@@ -245,45 +296,34 @@ impl AiDrawer {
         }
         let last_answer = timeline.iter().rposition(|entry| entry["kind"] == "assistant");
         let order = reading_order(timeline);
-        let routine = |entry: &Value| {
-            matches!(
-                (entry["kind"].as_str(), entry["state"].as_str()),
-                (Some("tool"), Some("done")) | (Some("confirmation"), Some("approved"))
-            )
-        };
         let mut at = 0;
         while at < order.len() {
-            // Finished calls in a row fold into one line; running, failed and waiting ones stay in view.
-            let run = order[at..].iter().take_while(|&&i| routine(&timeline[i])).count();
+            // Calls that are over fold into one line; a failure that ended things and a question stay in view.
+            let run = order[at..].iter().take_while(|&&i| settled(timeline, i)).count();
             if run > 0 {
                 let first = order[at];
                 let key = timeline[first]["id"].as_str().unwrap_or_default().to_owned();
                 let open = self.open_runs.contains(&key);
-                let calls = order[at..at + run]
-                    .iter()
-                    .filter(|&&i| timeline[i]["kind"] == "tool")
-                    .count();
-                body = body.child(self.tools_line(first, calls.max(1), &key, open, cx));
+                let calls = || order[at..at + run].iter().filter(|&&i| timeline[i]["kind"] == "tool");
+                let failed = calls().filter(|&&i| timeline[i]["state"] != "done").count();
+                let label = group_label(calls().count().max(1), failed);
+                body = body.child(self.tools_line(first, label, &key, open, cx));
                 if open {
-                    for &i in &order[at..at + run] {
-                        body = body.child(self.entry(i, &timeline[i], false, cx));
-                    }
+                    body = body.children(order[at..at + run].iter().map(|&i| self.step(i, &timeline[i], cx)));
                 }
                 at += run;
                 continue;
             }
             let i = order[at];
-            // The approval itself sits on the composer. Suppress its waiting tool and empty answer.
-            let waiting = timeline[i]["state"] == "pending"
-                || (timeline[i]["kind"] == "assistant"
-                    && timeline[i]["state"] == "streaming"
-                    && field(&timeline[i], "markdown").is_empty()
-                    && self.model["state"] == "review");
+            // The approval itself sits on the composer, and what runs now is the live line's to say.
+            let waiting = matches!(timeline[i]["state"].as_str(), Some("pending" | "running"))
+                || (timeline[i]["kind"] == "assistant" && field(&timeline[i], "markdown").is_empty());
             if !waiting {
                 body = body.child(self.entry(i, &timeline[i], Some(i) == last_answer, cx));
             }
             at += 1;
         }
+        body = body.children(self.live(cx));
         if let Some(error) = self.model["error"].as_object() {
             let detail = error
                 .get("detail")
@@ -377,6 +417,25 @@ mod tests {
             json!({"kind":"confirmation","turnId":"b","callId":"1","state":"approved"}),
         ];
         assert_eq!(super::reading_order(&timeline), [0, 2, 4, 5]);
+    }
+
+    #[test]
+    fn a_failure_the_agent_moved_on_from_folds_and_the_last_one_stays() {
+        let mut timeline = vec![
+            json!({"kind":"assistant","turnId":"a","state":"streaming","markdown":""}),
+            json!({"kind":"tool","turnId":"a","state":"error"}),
+            json!({"kind":"tool","turnId":"a","state":"done"}),
+            json!({"kind":"tool","turnId":"a","state":"error"}),
+        ];
+        let folded = |t: &[serde_json::Value]| (1..4).map(|i| super::settled(t, i)).collect::<Vec<_>>();
+        assert_eq!(folded(&timeline), [true, true, false]);
+        timeline[0]["markdown"] = "Done another way".into();
+        timeline[0]["state"] = "error".into();
+        assert!(!super::settled(&timeline, 3), "the turn itself failed there");
+        timeline[0]["state"] = "done".into();
+        assert_eq!(folded(&timeline), [true, true, true]);
+        assert!(super::group_label(11, 2).starts_with(&super::group_label(11, 0)));
+        assert_ne!(super::group_label(3, 1), super::group_label(3, 0));
     }
 
     #[test]

@@ -52,6 +52,63 @@ pub(super) fn of(assistant: &Assistant) -> Value {
     said("working", doing.unwrap_or_default(), turn.since.into())
 }
 
+/// Seconds without a sign of life before the chat says so, and before it says the agent may be stuck.
+/// Codex tells nothing while it thinks, so it gets longer.
+fn patience(agent: &str) -> (u64, u64) {
+    if agent == "codex" {
+        (60, 240)
+    } else {
+        (20, 90)
+    }
+}
+
+/// What the running turn is doing right now, for the line at the end of the chat: null without one.
+/// Times are the clock's, in milliseconds.
+pub(super) fn live(assistant: &Assistant) -> Value {
+    let Some(turn) = &assistant.turn else {
+        return Value::Null;
+    };
+    let chat = assistant.sessions.iter().find(|chat| chat.id == turn.session);
+    let agent = chat.map(|chat| chat.agent.as_str()).unwrap_or_default();
+    let running = chat
+        .into_iter()
+        .flat_map(|chat| chat.entries.iter().rev())
+        .take_while(|entry| entry["turnId"] == turn.id.as_str())
+        .find(|entry| entry["kind"] == "tool" && entry["state"] == "running");
+    let (quiet, stuck) = patience(agent);
+    let (phase, text) = if turn.stopping {
+        ("stopping", tr("ai.live.stopping").to_owned())
+    } else if !turn.pending.is_empty() {
+        ("asking", tr("ai.status.asking").to_owned())
+    } else if let Some(tool) = running {
+        ("tool", tool["title"].as_str().unwrap_or_default().to_owned())
+    } else {
+        match &turn.phase {
+            Phase::Starting => ("starting", tr("ai.live.starting").to_owned()),
+            Phase::Waiting => ("waiting", tr("ai.live.waiting").to_owned()),
+            Phase::Thinking => ("thinking", tr("ai.live.thinking").to_owned()),
+            Phase::Writing => ("writing", tr("ai.live.writing").to_owned()),
+            Phase::Preparing(tool, size) => {
+                let tool = gate::what_it_does(tool, &Value::Null);
+                let text = trf("ai.live.preparing", &[("tool", &tool)]);
+                // A page or an overlay is written for a while: how much there is shows it moves.
+                let size = (*size >= 1024).then(|| format!(" ({} KB)", size / 1024));
+                ("preparing", format!("{text}{}", size.unwrap_or_default()))
+            }
+            Phase::Retrying(attempt, 0) => ("retrying", trf("ai.live.retrying", &[("n", &attempt.to_string())])),
+            Phase::Retrying(attempt, of) => (
+                "retrying",
+                trf(
+                    "ai.live.retrying_of",
+                    &[("n", &attempt.to_string()), ("of", &of.to_string())],
+                ),
+            ),
+        }
+    };
+    json!({"phase": phase, "text": text, "since": turn.since, "phaseSince": turn.phase_since, "heard": turn.heard,
+        "steps": turn.calls.len(), "quietAfter": quiet, "stuckAfter": stuck})
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sound {
     Done,

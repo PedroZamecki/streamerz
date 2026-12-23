@@ -29,13 +29,6 @@ impl AiDrawer {
         });
     }
 
-    fn active_agent(&self) -> Option<&Value> {
-        self.model["agents"]
-            .as_array()?
-            .iter()
-            .find(|agent| agent["id"] == self.model["agentId"])
-    }
-
     fn mode(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let modes = [
             ("confirm", "shield", tr("ai.mode.ask"), tr("ai.mode.confirm_about")),
@@ -91,47 +84,6 @@ impl AiDrawer {
                             let _ = view.update(cx, |d, _| d.act("set_mode", json!({"mode":id})));
                         }),
                     );
-                }
-                menu
-            })
-    }
-
-    fn effort(&self, model: &Value, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = field(&self.model, "effort").to_owned();
-        let options: Vec<_> = std::iter::once("")
-            .chain(items(model, "efforts").iter().filter_map(Value::as_str))
-            .map(str::to_owned)
-            .collect();
-        let view = cx.entity().downgrade();
-        let current = if active.is_empty() {
-            field(model, "defaultEffort")
-        } else {
-            &active
-        };
-        let label = effort_name(current);
-        Button::new("ai-effort")
-            .ghost()
-            .small()
-            .dropdown_caret(true)
-            .label(label.to_owned())
-            .disabled(self.busy() || self.sending)
-            .tooltip(tr("ai.ui.effort"))
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-                for id in &options {
-                    let view = view.clone();
-                    let id = id.clone();
-                    let item = PopupMenuItem::new(effort_name(&id).to_owned()).checked(id == active);
-                    menu = menu.item(item.on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |d, _| {
-                            d.act(
-                                "pick",
-                                json!({
-                                    "sessionId": d.model["sessionId"], "agentId": d.model["agentId"],
-                                    "model": d.model["model"], "effort": id
-                                }),
-                            );
-                        });
-                    }));
                 }
                 menu
             })
@@ -198,25 +150,26 @@ impl AiDrawer {
     }
 
     pub(super) fn composer(&self, cx: &mut Context<Self>) -> Div {
-        let agent = self.active_agent().unwrap_or(&Value::Null);
-        let model = items(agent, "models")
-            .iter()
-            .find(|m| m["id"] == self.model["model"])
-            .unwrap_or(&Value::Null);
-        let label = model["name"].as_str().unwrap_or_else(|| {
-            let name = field(&self.model, "model");
-            if name.is_empty() {
-                field(agent, "name")
-            } else {
-                name
-            }
-        });
+        let agent = self.active_agent();
+        let model = models::current(&self.model, agent);
         let name = field(agent, "name");
-        let model_tip = if label == name {
+        let label = [field(&self.model, "modelName"), field(model, "name"), name]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or_default();
+        let level = match field(&self.model, "effort") {
+            "" => field(model, "defaultEffort"),
+            picked => picked,
+        };
+        let level = (!level.is_empty()).then(|| models::effort_name(level).to_owned());
+        let mut model_tip = if label == name {
             label.to_owned()
         } else {
             format!("{name}\n{label}")
         };
+        if let Some(level) = &level {
+            model_tip = format!("{model_tip}\n{}: {level}", tr("ai.ui.reasoning"));
+        }
         let mut chips = div()
             .flex()
             .items_center()
@@ -309,30 +262,14 @@ impl AiDrawer {
                                 })
                                 .child(picker::logo(agent, cx))
                                 .child(div().truncate().min_w_0().child(label.to_owned()))
+                                .children(level.map(|level| {
+                                    div().flex_shrink_0().text_color(crate::theme::quiet(cx)).child(level)
+                                }))
                                 .child(icon("chevron-down")),
                         ),
                     )
-                    .when(!items(model, "efforts").is_empty(), |el| {
-                        el.child(self.effort(model, cx))
-                    })
                     .child(self.mode(cx))
                     .child(send.w(px(CONTROL_HEIGHT)).h(px(CONTROL_HEIGHT)).px_0().rounded_full()),
             )
-    }
-}
-
-fn effort_name(id: &str) -> &str {
-    match id {
-        "" => tr("ai.ui.default"),
-        "low" => tr("ai.ui.low"),
-        "medium" => tr("ai.ui.medium"),
-        "high" => tr("ai.ui.high"),
-        "xhigh" => tr("ai.ui.xhigh"),
-        "max" => tr("ai.ui.max"),
-        "ultra" => tr("ai.ui.ultra"),
-        "persistent" => tr("ai.ui.persistent"),
-        "minimal" => tr("ai.ui.minimal"),
-        "none" => tr("ai.ui.none"),
-        other => other,
     }
 }
