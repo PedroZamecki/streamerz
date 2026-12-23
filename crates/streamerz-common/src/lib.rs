@@ -3,6 +3,7 @@
 
 pub mod color;
 pub mod fileio;
+pub mod film;
 pub mod fmt;
 pub mod math;
 pub mod picture;

@@ -188,6 +188,12 @@ pub(crate) fn launch(width: u32, height: u32, mute: bool) -> Result<Browser, Str
     launch_with(width, height, mute, drawn_by())
 }
 
+/// The same, not waiting for a screen's next turn between pictures: for one that is asked for hundreds.
+pub(crate) fn launch_quick(width: u32, height: u32) -> Result<Browser, String> {
+    let extra = [drawn_by(), &["--disable-gpu-vsync", "--disable-frame-rate-limit"]].concat();
+    launch_with(width, height, true, &extra)
+}
+
 /// What a browser with no window draws 3D with. Chromium on Linux gives such pages no WebGL unless it is
 /// told: a 3D overlay then drew itself on the processor. Mesa's own software driver answers when there is
 /// no graphics card.

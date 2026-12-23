@@ -2,7 +2,8 @@
 <meta charset="utf-8">
 <script>
 // Turns the frames of a stinger into VP9: the colours as one film, how see-through they are as another.
-let colours, alpha, sound = null, settings, canvas, paint;
+// One that covers everything (`opaque`) is H.264 alone where the browser can write it, which OBS plays cheapest.
+let colours, alpha = null, sound = null, settings, canvas, paint, codec = "vp9", setup = "";
 const film = [], mask = [], failed = [];
 const base64 = (bytes) => {
   let text = "";
@@ -10,7 +11,10 @@ const base64 = (bytes) => {
   return btoa(text);
 };
 const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
-const keep = (list) => (chunk) => {
+const part = (d) => new Uint8Array(d.buffer ?? d, d.byteOffset ?? 0, d.byteLength);
+const keep = (list) => (chunk, meta) => {
+  const about = meta?.decoderConfig?.description;
+  if (about && codec === "h264") setup = base64(part(about));
   const data = new Uint8Array(chunk.byteLength);
   chunk.copyTo(data);
   list.push({ at: chunk.timestamp, key: chunk.type === "key", data: base64(data) });
@@ -22,15 +26,24 @@ async function begin(s) {
   const make = async (list, bitrate) => {
     const config = { codec: "vp09.00.51.08", width: s.width, height: s.height, framerate: s.fps, bitrate,
       latencyMode: "quality", hardwareAcceleration: "prefer-software" };
-    if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("this browser can't write VP9");
+    const can = async (more) => (await VideoEncoder.isConfigSupported(Object.assign(config, more)).catch(() => ({}))).supported;
+    // High, main and baseline H.264, each up to 1080p and past it.
+    const kinds = s.opaque ? ["avc1.640028", "avc1.640033", "avc1.4d0033", "avc1.42e033"] : [];
+    let found = false;
+    for (const kind of kinds) if (!found && (found = await can({ codec: kind, avc: { format: "avc" } }))) codec = "h264";
+    if (!found) {
+      delete config.avc;
+      if (!(await can({ codec: "vp09.00.51.08" }))) throw new Error("this browser can't write VP9");
+    }
     const encoder = new VideoEncoder({ output: keep(list), error: (e) => failed.push(e.message) });
     encoder.configure(config);
     return encoder;
   };
   // About 12 Mbit/s at 1080p60.
-  const rate = Math.max(2e6, s.width * s.height * s.fps * 0.1);
+  const rate = Math.max(2e6, s.width * s.height * s.fps * (s.opaque ? 0.2 : 0.1));
   colours = await make(film, rate);
-  alpha = await make(mask, rate / 3);
+  if (!s.opaque) alpha = await make(mask, rate / 3);
+  return codec;
 }
 // The frame as OBS reads it: HD colours, and the colours beside a see-through edge carried past it so
 // the edge has no dark line.
@@ -61,29 +74,62 @@ function planes(rgba, w, h) {
   }
   return { y, a, covered: covered / size };
 }
-async function add(index, png) {
+// The same for one that covers everything: no see-through part to look after, so much quicker.
+function covering(rgba, w, h) {
+  const cw = w >> 1, size = w * h, y = new Uint8Array(size + 2 * cw * (h >> 1));
+  let u = size, v = size + cw * (h >> 1);
+  for (let row = 0; row < h; row += 2) {
+    let p = row * w * 4, q = p + w * 4, i = row * w;
+    for (let col = 0; col < w; col += 2, i += 2, p += 8, q += 8) {
+      const r0 = rgba[p], g0 = rgba[p + 1], b0 = rgba[p + 2], r1 = rgba[p + 4], g1 = rgba[p + 5], b1 = rgba[p + 6];
+      const r2 = rgba[q], g2 = rgba[q + 1], b2 = rgba[q + 2], r3 = rgba[q + 4], g3 = rgba[q + 5], b3 = rgba[q + 6];
+      y[i] = (1081344 + 11966 * r0 + 40254 * g0 + 4064 * b0) >> 16;
+      y[i + 1] = (1081344 + 11966 * r1 + 40254 * g1 + 4064 * b1) >> 16;
+      y[i + w] = (1081344 + 11966 * r2 + 40254 * g2 + 4064 * b2) >> 16;
+      y[i + w + 1] = (1081344 + 11966 * r3 + 40254 * g3 + 4064 * b3) >> 16;
+      const r = r0 + r1 + r2 + r3, g = g0 + g1 + g2 + g3, b = b0 + b1 + b2 + b3;
+      y[u++] = (33685504 - 6596 * r - 22189 * g + 28784 * b) >> 18;
+      y[v++] = (33685504 + 28784 * r - 26145 * g - 2639 * b) >> 18;
+    }
+  }
+  return y;
+}
+// `over` is a picture drawn over it, `share` of it: how the end of a loop becomes its start.
+async function add(index, png, over = "", share = 0) {
   const { width: w, height: h, fps } = settings;
-  const picture = await createImageBitmap(new Blob([bytes(png)], { type: "image/png" }), { premultiplyAlpha: "none" });
   paint.clearRect(0, 0, w, h);
-  paint.drawImage(picture, 0, 0, w, h);
-  picture.close();
-  const { y, a, covered } = planes(paint.getImageData(0, 0, w, h).data, w, h);
+  for (const [data, much] of over ? [[png, 1], [over, share]] : [[png, 1]]) {
+    const file = await (await fetch("data:image/png;base64," + data)).blob();
+    const picture = await createImageBitmap(file, { premultiplyAlpha: "none" });
+    paint.globalAlpha = much;
+    paint.drawImage(picture, 0, 0, w, h);
+    picture.close();
+  }
+  paint.globalAlpha = 1;
+  const seen = paint.getImageData(0, 0, w, h).data;
+  const { y, a, covered } = alpha ? planes(seen, w, h) : { y: covering(seen, w, h), covered: 1 };
   const timestamp = Math.round(index * 1e6 / fps);
   const colorSpace = { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false };
-  for (const [encoder, data] of [[colours, y], [alpha, a]]) {
+  for (const [encoder, data] of alpha ? [[colours, y], [alpha, a]] : [[colours, y]]) {
     const frame = new VideoFrame(data, { format: "I420", codedWidth: w, codedHeight: h, timestamp, colorSpace });
-    encoder.encode(frame, { keyFrame: index % 30 === 0 });
+    encoder.encode(frame, { keyFrame: index % (alpha ? 30 : fps * 2) === 0 });
     frame.close();
   }
   while (colours.encodeQueueSize > 4) await new Promise((r) => setTimeout(r, 4));
   if (failed.length) throw new Error(failed[0]);
   return covered;
 }
-async function addSound(file, at, volume, ms) {
+// How long a sound is, in milliseconds.
+async function lasts(file) {
+  return (await new OfflineAudioContext(2, 1, 48000).decodeAudioData(bytes(file).buffer)).duration * 1000;
+}
+// With `loop` it plays again until the end, and its end runs into its start.
+async function addSound(file, at, volume, ms, loop = false) {
   const rate = 48000;
   const room = new OfflineAudioContext(2, Math.ceil(rate * ms / 1000), rate);
   const source = room.createBufferSource();
   source.buffer = await room.decodeAudioData(bytes(file).buffer);
+  source.loop = loop;
   const gain = room.createGain();
   gain.gain.value = volume;
   // It ends with the animation instead of being cut.
@@ -96,10 +142,7 @@ async function addSound(file, at, volume, ms) {
   let head = "";
   const encoder = new AudioEncoder({
     output: (chunk, meta) => {
-      if (meta?.decoderConfig?.description) {
-        const d = meta.decoderConfig.description;
-        head = base64(new Uint8Array(d.buffer ?? d, d.byteOffset ?? 0, d.byteLength));
-      }
+      if (meta?.decoderConfig?.description) head = base64(part(meta.decoderConfig.description));
       keep(list)(chunk);
     },
     error: (e) => failed.push(e.message),
@@ -120,8 +163,8 @@ async function addSound(file, at, volume, ms) {
   sound = { head, rate, channels: 2, chunks: list };
 }
 async function finish() {
-  await Promise.all([colours.flush(), alpha.flush()]);
+  await Promise.all([colours.flush(), alpha?.flush()]);
   if (failed.length) throw new Error(failed[0]);
-  return { film, mask, sound };
+  return { film, mask, sound, codec, setup };
 }
 </script>

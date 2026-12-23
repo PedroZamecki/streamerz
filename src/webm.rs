@@ -3,6 +3,7 @@
 //! needs, so nothing has to be installed to make one.
 
 /// One encoded picture or piece of sound, at its time in milliseconds.
+#[derive(Clone)]
 pub struct Chunk {
     pub at_ms: u64,
     pub key: bool,

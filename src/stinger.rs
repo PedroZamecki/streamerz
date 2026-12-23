@@ -20,8 +20,8 @@ const STYLES: [(&str, &str); 4] = [
     ("waves", include_str!("../assets/stingers/waves.html")),
 ];
 const BASE: &str = include_str!("../assets/stingers/base.html");
-const CLOCK: &str = include_str!("../assets/stingers/clock.js");
-const ENCODER: &str = include_str!("../assets/stingers/encoder.html");
+pub(crate) const CLOCK: &str = include_str!("../assets/stingers/clock.js");
+pub(crate) const ENCODER: &str = include_str!("../assets/stingers/encoder.html");
 
 pub fn styles() -> impl Iterator<Item = &'static str> {
     STYLES.iter().map(|(id, _)| *id)
@@ -132,21 +132,47 @@ fn best_cut(covered: &[f64], fps: u32) -> (u64, f64) {
     (middle as u64 * 1000 / u64::from(fps.max(1)), most)
 }
 
+fn gone(e: tokio_tungstenite::tungstenite::Error) -> String {
+    format!("the browser went away: {e}")
+}
+
 /// The browser's debugging socket, with one page's session at a time.
-struct Pages {
+pub(crate) struct Pages {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     next: u64,
-    errors: Vec<String>,
+    /// Answers that came while another was waited for.
+    early: std::collections::HashMap<u64, Value>,
+    pub(crate) errors: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
-enum Page<'a> {
+pub(crate) enum Page<'a> {
     File(&'a Path),
     Stinger(&'a str, (u32, u32)),
+    /// A page by its address, its size, and the scripts that run before its own.
+    Address(&'a str, (u32, u32), &'a [&'a str]),
 }
 
 impl Pages {
-    async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+    /// Talks to a browser `launch` started.
+    pub(crate) async fn connect(profile: &Path) -> Result<Self, String> {
+        let address = crate::overlay_shot::devtools_address(profile).await?;
+        // Frames of a 4K page are larger than the socket's usual limit for a message.
+        let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(None)
+            .max_frame_size(None);
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(address, Some(limits), false)
+            .await
+            .map_err(|e| format!("cannot talk to the browser: {e}"))?;
+        Ok(Self {
+            ws,
+            next: 0,
+            early: Default::default(),
+            errors: Vec::new(),
+        })
+    }
+
+    pub(crate) async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
         // One step that never answers says which it was, long before the whole of it gives up.
         tokio::time::timeout(Duration::from_secs(20), self.answer(session, method, params))
             .await
@@ -154,17 +180,29 @@ impl Pages {
     }
 
     async fn answer(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.post(session, method, params).await?;
+        self.answered(id).await
+    }
+
+    /// Asks for something, and goes on: `answered` waits for it.
+    async fn post(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64, String> {
         self.next += 1;
         let mut request = json!({"id": self.next, "method": method, "params": params});
         if let Some(session) = session {
             request["sessionId"] = session.into();
         }
-        let gone = |e: tokio_tungstenite::tungstenite::Error| format!("the browser went away: {e}");
         self.ws.send(Message::text(request.to_string())).await.map_err(gone)?;
-        loop {
+        Ok(self.next)
+    }
+
+    async fn answered(&mut self, id: u64) -> Result<Value, String> {
+        let mut answer = loop {
+            if let Some(answer) = self.early.remove(&id) {
+                break answer;
+            }
             let message = self.ws.next().await.ok_or("the browser went away")?.map_err(gone)?;
             let Message::Text(text) = message else { continue };
-            let mut message: Value = serde_json::from_str(&text).unwrap_or_default();
+            let message: Value = serde_json::from_str(&text).unwrap_or_default();
             if message["method"] == "Runtime.exceptionThrown" && self.errors.len() < 20 {
                 let details = &message["params"]["exceptionDetails"];
                 let what = details["exception"]["description"]
@@ -173,20 +211,29 @@ impl Pages {
                 self.errors
                     .extend(what.and_then(|what| what.lines().next()).map(str::to_owned));
             }
-            if message["id"] == self.next {
-                if let Some(error) = message["error"]["message"].as_str() {
-                    return Err(format!("{method}: {error}"));
-                }
-                return Ok(message["result"].take());
+            if let Some(id) = message["id"].as_u64() {
+                self.early.insert(id, message);
             }
+        };
+        match answer["error"]["message"].as_str() {
+            Some(error) => Err(error.to_owned()),
+            None => Ok(answer["result"].take()),
         }
     }
 
     /// A picture of the page as it is now. The browser draws only the page in front, and now and then
     /// it loses the request while the page comes up: asked again, it answers.
-    async fn picture(&mut self, session: &str) -> Result<Value, String> {
+    pub(crate) async fn picture(&mut self, session: &str) -> Result<Value, String> {
+        self.pictured(session, Value::Null).await
+    }
+
+    /// The same, of a part of the page or at another scale (`clip`).
+    pub(crate) async fn pictured(&mut self, session: &str, clip: Value) -> Result<Value, String> {
         for wait in [2, 6, 12] {
-            let asked = json!({"format": "png", "optimizeForSpeed": true});
+            let mut asked = json!({"format": "png", "optimizeForSpeed": true});
+            if clip.is_object() {
+                asked["clip"] = clip.clone();
+            }
             let shot = self.answer(Some(session), "Page.captureScreenshot", asked);
             if let Ok(shot) = tokio::time::timeout(Duration::from_secs(wait), shot).await {
                 return shot;
@@ -197,22 +244,28 @@ impl Pages {
     }
 
     /// Runs script in a page and gives what it answers.
-    async fn run(&mut self, session: &str, script: String) -> Result<Value, String> {
+    pub(crate) async fn run(&mut self, session: &str, script: String) -> Result<Value, String> {
         let asked = json!({"expression": script, "awaitPromise": true, "returnByValue": true});
-        let mut answer = self.call(Some(session), "Runtime.evaluate", asked).await?;
-        let failed = &answer["exceptionDetails"];
-        if failed.is_object() {
-            let why = failed["exception"]["description"].as_str().or(failed["text"].as_str());
-            return Err(why.unwrap_or("error").lines().next().unwrap_or_default().to_owned());
-        }
-        Ok(answer["result"]["value"].take())
+        value_of(self.call(Some(session), "Runtime.evaluate", asked).await?)
+    }
+
+    /// The same, not waiting for it: `ran` does. Another page goes on meanwhile.
+    pub(crate) async fn start(&mut self, session: &str, script: String) -> Result<u64, String> {
+        let asked = json!({"expression": script, "awaitPromise": true, "returnByValue": true});
+        self.post(Some(session), "Runtime.evaluate", asked).await
+    }
+
+    pub(crate) async fn ran(&mut self, id: u64) -> Result<Value, String> {
+        let answer = tokio::time::timeout(Duration::from_secs(20), self.answered(id)).await;
+        value_of(answer.map_err(|_| "the browser never answered")??)
     }
 
     /// A page of its own. One with a size is a stinger's: drawn see-through, its clock ours.
-    async fn open(&mut self, page: Page<'_>) -> Result<String, String> {
-        let size = match page {
-            Page::Stinger(_, size) => Some(size),
-            Page::File(_) => None,
+    pub(crate) async fn open(&mut self, page: Page<'_>) -> Result<String, String> {
+        let (size, scripts): (_, &[&str]) = match page {
+            Page::Stinger(_, size) => (Some(size), &[CLOCK]),
+            Page::Address(_, size, scripts) => (Some(size), scripts),
+            Page::File(_) => (None, &[]),
         };
         let target = self
             .call(None, "Target.createTarget", json!({"url": "about:blank"}))
@@ -231,11 +284,14 @@ impl Pages {
             let clear = json!({"color": crate::overlay_shot::backdrop("transparent")});
             self.call(tab, "Emulation.setDefaultBackgroundColorOverride", clear)
                 .await?;
-            let clock = json!({"source": CLOCK});
-            self.call(tab, "Page.addScriptToEvaluateOnNewDocument", clock).await?;
+        }
+        for script in scripts {
+            let script = json!({"source": script});
+            self.call(tab, "Page.addScriptToEvaluateOnNewDocument", script).await?;
         }
         let address = match page {
             Page::File(file) => file_address(file),
+            Page::Address(address, ..) => address.to_owned(),
             Page::Stinger(..) => "about:blank".into(),
         };
         let went = self.call(tab, "Page.navigate", json!({"url": address})).await?;
@@ -246,6 +302,8 @@ impl Pages {
             // Written into the blank page rather than opened as a file: it can't show this computer's files.
             let write = format!("document.open(); document.write({}); document.close();", json!(html));
             self.run(&session, write).await?;
+        }
+        if size.is_some() {
             self.call(tab, "Page.bringToFront", json!({})).await?;
         }
         // Loaded once its pictures and fonts are there too. `complete` alone can still be the blank page.
@@ -259,6 +317,15 @@ impl Pages {
         }
         Err("the page took too long to load".into())
     }
+}
+
+fn value_of(mut answer: Value) -> Result<Value, String> {
+    let failed = &answer["exceptionDetails"];
+    if failed.is_object() {
+        let why = failed["exception"]["description"].as_str().or(failed["text"].as_str());
+        return Err(why.unwrap_or("error").lines().next().unwrap_or_default().to_owned());
+    }
+    Ok(answer["result"]["value"].take())
 }
 
 /// A file as the browser's address of it.
@@ -287,7 +354,7 @@ pub async fn make(ask: Ask) -> Result<Made, String> {
     if !(64..=3840).contains(&ask.width) || !(64..=3840).contains(&ask.height) || ask.width % 2 + ask.height % 2 > 0 {
         return Err("a stinger is 64 to 3840 pixels wide and tall, both even".into());
     }
-    let browser = crate::overlay_shot::launch(ask.width, ask.height, true)?;
+    let browser = crate::overlay_shot::launch_quick(ask.width, ask.height)?;
     let within = Duration::from_secs(60 + frames);
     let made = tokio::time::timeout(within, draw(&browser.profile, &ask, frames))
         .await
@@ -299,19 +366,7 @@ pub async fn make(ask: Ask) -> Result<Made, String> {
 async fn draw(profile: &Path, ask: &Ask, frames: u64) -> Result<Made, String> {
     let encoder: PathBuf = profile.join("encoder.html");
     std::fs::write(&encoder, ENCODER).map_err(|e| e.to_string())?;
-    let address = crate::overlay_shot::devtools_address(profile).await?;
-    // Frames of a 4K page are larger than the socket's usual limit for a message.
-    let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(None)
-        .max_frame_size(None);
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(address, Some(limits), false)
-        .await
-        .map_err(|e| format!("cannot talk to the browser: {e}"))?;
-    let mut pages = Pages {
-        ws,
-        next: 0,
-        errors: Vec::new(),
-    };
+    let mut pages = Pages::connect(profile).await?;
     let encoder = pages.open(Page::File(&encoder)).await?;
     let size = json!({"width": ask.width, "height": ask.height, "fps": ask.fps});
     pages.run(&encoder, format!("begin({size})")).await?;
@@ -319,6 +374,8 @@ async fn draw(profile: &Path, ask: &Ask, frames: u64) -> Result<Made, String> {
     let tile = 420;
     let mut covered = Vec::with_capacity(frames as usize);
     let mut tiles = Vec::new();
+    // While one frame is encoded the next is drawn.
+    let mut encoding = None;
     for index in 0..frames {
         let at = index as f64 * 1000. / f64::from(ask.fps);
         pages.run(&page, format!("__frame({at})")).await?;
@@ -332,8 +389,13 @@ async fn draw(profile: &Path, ask: &Ask, frames: u64) -> Result<Made, String> {
             checkered(&mut rgba, w);
             tiles.push((w, h, rgba));
         }
-        let share = pages.run(&encoder, format!("add({index}, \"{png}\")")).await?;
-        covered.push(share.as_f64().unwrap_or(0.));
+        if let Some(id) = encoding {
+            covered.push(pages.ran(id).await?.as_f64().unwrap_or(0.));
+        }
+        encoding = Some(pages.start(&encoder, format!("add({index}, \"{png}\")")).await?);
+    }
+    if let Some(id) = encoding {
+        covered.push(pages.ran(id).await?.as_f64().unwrap_or(0.));
     }
     if let Some((file, at, volume)) = &ask.sound {
         let sound = format!("addSound(\"{}\", {at}, {volume}, {})", STANDARD.encode(file), ask.ms);
@@ -374,52 +436,58 @@ fn checkered(rgba: &mut [u8], width: u32) {
     }
 }
 
-fn clip_of(ask: &Ask, done: &Value) -> Result<webm::Clip, String> {
-    let list = |value: &Value| -> Result<Vec<webm::Chunk>, String> {
-        value
-            .as_array()
-            .ok_or("the browser encoded nothing")?
-            .iter()
-            .map(|chunk| {
-                Ok(webm::Chunk {
-                    at_ms: (chunk["at"].as_f64().unwrap_or(0.) / 1000.).round().max(0.) as u64,
-                    key: chunk["key"] == true,
-                    data: STANDARD
-                        .decode(chunk["data"].as_str().unwrap_or_default())
-                        .map_err(|e| e.to_string())?,
-                    alpha: Vec::new(),
-                })
+/// What the encoder's page gives back, in order.
+pub(crate) fn chunks(value: &Value) -> Result<Vec<webm::Chunk>, String> {
+    value
+        .as_array()
+        .ok_or("the browser encoded nothing")?
+        .iter()
+        .map(|chunk| {
+            Ok(webm::Chunk {
+                at_ms: (chunk["at"].as_f64().unwrap_or(0.) / 1000.).round().max(0.) as u64,
+                key: chunk["key"] == true,
+                data: bytes(&chunk["data"])?,
+                alpha: Vec::new(),
             })
-            .collect()
-    };
-    let mut video = list(&done["film"])?;
-    let mask = list(&done["mask"])?;
+        })
+        .collect()
+}
+
+pub(crate) fn bytes(text: &Value) -> Result<Vec<u8>, String> {
+    STANDARD
+        .decode(text.as_str().unwrap_or_default())
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn sound_of(done: &Value) -> Result<Option<webm::Sound>, String> {
+    let sound = &done["sound"];
+    if !sound.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(webm::Sound {
+        head: bytes(&sound["head"])?,
+        rate: sound["rate"].as_f64().unwrap_or(48_000.),
+        channels: sound["channels"].as_u64().unwrap_or(2) as u8,
+        chunks: chunks(&sound["chunks"])?,
+    }))
+}
+
+fn clip_of(ask: &Ask, done: &Value) -> Result<webm::Clip, String> {
+    let mut video = chunks(&done["film"])?;
+    let mask = chunks(&done["mask"])?;
     if video.is_empty() || video.len() != mask.len() {
         return Err("the browser encoded nothing".into());
     }
     for (picture, mask) in video.iter_mut().zip(mask) {
         picture.alpha = mask.data;
     }
-    let sound = &done["sound"];
-    let sound = if sound.is_object() {
-        Some(webm::Sound {
-            head: STANDARD
-                .decode(sound["head"].as_str().unwrap_or_default())
-                .map_err(|e| e.to_string())?,
-            rate: sound["rate"].as_f64().unwrap_or(48_000.),
-            channels: sound["channels"].as_u64().unwrap_or(2) as u8,
-            chunks: list(&sound["chunks"])?,
-        })
-    } else {
-        None
-    };
     Ok(webm::Clip {
         width: ask.width,
         height: ask.height,
         fps: ask.fps,
         ms: ask.ms,
         video,
-        sound,
+        sound: sound_of(done)?,
     })
 }
 

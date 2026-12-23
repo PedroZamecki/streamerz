@@ -56,6 +56,10 @@ incremental = true
 [profile.dev.package."*"]
 opt-level = 2
 
+# Pictures are read, scaled and turned into films there: eight times faster, for 6 more seconds when it changes.
+[profile.dev.package.streamerz-common]
+opt-level = 2
+
 # Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized dependencies.
 # Our own code isn't optimized: at opt-level 1 the main crate alone took 1700 s of processor time.
 # Without it all of our crates build in under 2 minutes, and what is heavy at work is a dependency.
@@ -79,6 +83,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Making a film works through hundreds of megabytes of pixels; small code is three times slower at it.
+[profile.release.package.streamerz-common]
+opt-level = 3
 
 # Signals only end the program on Unix (main.rs `ended`); Windows has none to catch.
 [target.'cfg(unix)'.dependencies]

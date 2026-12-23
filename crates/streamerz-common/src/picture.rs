@@ -439,6 +439,22 @@ pub fn downscale_rgba(width: u32, height: u32, rgba: &[u8], max_side: u32) -> (u
     (dw, dh, out)
 }
 
+/// A PNG's size and all its pixels (RGBA).
+pub fn decode_png(bytes: &[u8], max_pixels: u64) -> Result<(u32, u32, Vec<u8>), &'static str> {
+    let Some((Format::Png, width, height)) = size(bytes) else {
+        return Err("not a PNG");
+    };
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err("picture too large");
+    }
+    let mut out = vec![0; width as usize * height as usize * 4];
+    let pixels = out.as_chunks_mut::<4>().0;
+    read_png(bytes, max_pixels, |x, y, rgba| {
+        pixels[y as usize * width as usize + x as usize] = rgba
+    })?;
+    Ok((width, height, out))
+}
+
 /// Decodes a PNG or BMP straight into a downscaled RGBA buffer (at most `max_side` on its longer
 /// edge), never allocating the full-resolution image for large files.
 pub fn decode_scaled(
