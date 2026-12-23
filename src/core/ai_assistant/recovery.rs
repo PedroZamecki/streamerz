@@ -42,7 +42,7 @@ pub(super) struct Parked {
 }
 
 /// The last request, with what went along.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Request {
     pub text: String,
@@ -51,6 +51,11 @@ pub(super) struct Request {
     /// What a page prepared for it (the overlay generator).
     pub brief: Value,
     pub recipe: Option<String>,
+    #[serde(default)]
+    pub files: Vec<files::Attached>,
+    /// The streamer's own things it names with `@`: kind, id and name.
+    #[serde(default)]
+    pub mentions: Value,
 }
 
 /// How often a request was cut off.
@@ -66,6 +71,24 @@ pub(super) struct Luck {
 }
 
 // What the agent said
+
+/// Words of an agent that isn't signed in.
+const SIGN_IN: &[&str] = &[
+    "not logged in",
+    "/login",
+    "log in",
+    "login",
+    "session expired",
+    "authenticat",
+    "unauthorized",
+    "sign in",
+];
+
+/// Whether signing in again is what helps.
+pub(super) fn wants_sign_in(said: &str) -> bool {
+    let said = said.to_lowercase();
+    SIGN_IN.iter().any(|word| said.contains(word)) || said.contains("401")
+}
 
 /// What an agent's own words for a failure mean, and when it can go on (Unix seconds) if they say so.
 pub(super) fn read_failure(said: &str, now: i64) -> (Why, Option<i64>) {
@@ -104,13 +127,6 @@ pub(super) fn read_failure(said: &str, now: i64) -> (Why, Option<i64>) {
         "spend limit",
         "billing",
         "payment",
-        "not logged in",
-        "/login",
-        "log in",
-        "login",
-        "session expired",
-        "authenticat",
-        "unauthorized",
         "forbidden",
         "api key",
         "api_key",
@@ -120,7 +136,8 @@ pub(super) fn read_failure(said: &str, now: i64) -> (Why, Option<i64>) {
         "does not exist",
         "not supported",
         "issue with the selected model",
-    ]) || code(&["401", "402", "403"])
+    ]) || has(SIGN_IN)
+        || code(&["401", "402", "403"])
     {
         return (Why::Person, None);
     }
@@ -391,7 +408,7 @@ pub(super) fn close(chat: &mut Session, answer: &str, call: &str) {
                     health("attention", tr("ai.tool.unknown_state"), "")
                 };
             }
-            (Some("confirmation"), Some("pending")) => entry["state"] = "expired".into(),
+            (Some("confirmation" | "question"), Some("pending")) => entry["state"] = "expired".into(),
             _ => {}
         }
     }
@@ -444,6 +461,12 @@ pub(super) fn schedule(engine: &Rc<Engine>) {
         if assistant.turn.is_some() {
             return;
         }
+        // What the streamer already asked for goes before what waits for a time.
+        if let Some(chat) = queue::next(assistant) {
+            let engine = engine.clone();
+            tokio::task::spawn_local(async move { turn::next_queued(&engine, &chat) });
+            return;
+        }
         let due = assistant
             .sessions
             .iter()
@@ -461,7 +484,14 @@ pub(super) fn schedule(engine: &Rc<Engine>) {
                     // Hours later the streamer may have gone live: changes wait until they are done.
                     crate::core::recover::off_air().await;
                 }
-                with_existing(|assistant| assistant.timer = None);
+                // Another chat is at work: its end comes back here.
+                let busy = with_existing(|assistant| {
+                    assistant.timer = None;
+                    assistant.turn.is_some()
+                });
+                if busy != Some(false) {
+                    return;
+                }
                 if let Err(error) = turn::go_on(&engine, &chat, true) {
                     hold(&engine, &chat, &error);
                 }
@@ -505,9 +535,13 @@ pub fn resume_at_start(engine: &Rc<Engine>) {
 
 /// Lets a waiting chat be: it keeps what it has and does nothing by itself.
 pub(super) fn let_be(assistant: &mut Assistant, id: &str) {
-    if let Some(chat) = assistant.session(id) {
-        chat.parked = None;
+    let waited = assistant.session(id).is_some_and(|chat| {
+        chat.held = !chat.queued.is_empty();
         chat.seq += 1;
+        chat.parked.take().is_some()
+    });
+    if waited {
+        work::close(assistant, id, "", "stopped", "");
     }
 }
 

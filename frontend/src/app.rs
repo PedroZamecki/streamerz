@@ -88,6 +88,8 @@ pub struct Frontend {
     assistant: Option<Entity<AiLauncher>>,
     /// The embedded assistant workspace shown on AI & MCP -> Assistant while enabled.
     assistant_workspace: Option<Entity<AiDrawer>>,
+    /// The row to pick once its table is read.
+    find_row: Option<String>,
     /// The command dialog, only while open.
     palette: Option<WeakEntity<crate::controls::command_palette::CommandPalette>>,
     /// Root focus handle so window-wide shortcuts (Ctrl+K, Ctrl+Shift+A, Ctrl+S) fire on every page.
@@ -208,6 +210,7 @@ impl Frontend {
             sidebar: None,
             assistant: None,
             assistant_workspace: None,
+            find_row: None,
             palette: None,
             focus: None,
             news: true,
@@ -225,6 +228,14 @@ impl Frontend {
             self.assistant_workspace = None;
         }
         cx.notify();
+    }
+
+    /// Whether this window is the one in use: the assistant tells of its news outside it only when not.
+    pub fn in_use(&self, window: &Window) {
+        send(
+            json!({"request": "StreamerzCoreAction", "domain": "ai_assistant", "action": "in_use",
+            "value": {"on": window.is_window_active()}, "id": "in_use"}),
+        );
     }
 
     pub fn assistant_status(&self, status: &Value, cx: &mut Context<Self>) {
@@ -312,16 +323,7 @@ impl Frontend {
         use crate::controls::command_palette::PaletteEvent;
         match event {
             PaletteEvent::Navigate { domain, item } => {
-                let page = self
-                    .navigation
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|section| section["pages"].as_array().into_iter().flatten())
-                    .filter_map(|page| page["id"].as_str())
-                    .find(|id| id.to_lowercase().replace(' ', "_") == *domain)
-                    .map(str::to_owned);
-                if let Some(page) = page {
+                if let Some(page) = self.page_of(domain) {
                     self.navigate_to(&page, true, window, cx);
                     if let Some(item) = item {
                         self.view["tab"] = item.as_str().into();
@@ -336,6 +338,44 @@ impl Frontend {
             }
         }
     }
+    /// The page of a domain, when this window has it.
+    fn page_of(&self, domain: &str) -> Option<String> {
+        self.navigation
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|section| section["pages"].as_array().into_iter().flatten())
+            .filter_map(|page| page["id"].as_str())
+            .find(|id| id.to_lowercase().replace(' ', "_") == *domain)
+            .map(str::to_owned)
+    }
+
+    /// Opens a page where the chat points: the chat stays open beside it.
+    fn open_place(&mut self, place: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let domain = place["domain"].as_str().unwrap_or_default();
+        let page = place["page"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| self.page_of(domain));
+        let Some(page) = page else { return };
+        let whole = self.assistant_workspace.is_some();
+        self.navigate_to(&page, true, window, cx);
+        if let Some(view) = place["view"].as_object() {
+            self.close_overlay();
+            for (key, value) in view {
+                self.view[key] = value.clone();
+            }
+        }
+        self.find_row = place["row"].as_str().map(str::to_owned);
+        self.request_read();
+        if whole {
+            // The chat was the page: it goes on in its own window over the new one.
+            self.assistant_workspace = None;
+            self.open_assistant(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Something the page shows may have changed (the core said so): read now, but under a stream of
     /// changes (a flood of chat moving counters and lists) at most every `CHANGED_EVERY`, the last change
     /// always read.
@@ -646,6 +686,8 @@ impl Frontend {
                 folded: self.folded,
                 small: false,
                 pressed: None,
+                scroll: Default::default(),
+                shown: String::new(),
             })
         });
         let small = sidebar_small(f32::from(window.viewport_size().width));
@@ -909,7 +951,7 @@ impl Frontend {
         // from the core's events.
         if matches!(
             id.as_str(),
-            "retry" | "retry-server" | "dismiss-error" | "undo" | "redo"
+            "retry" | "retry-server" | "dismiss-error" | "undo" | "redo" | "in_use"
         ) {
             if let Some(err) = crate::error::StreamerzError::from_response(&value) {
                 window.push_notification(err.summary_line(), cx);
@@ -1211,8 +1253,15 @@ impl Frontend {
             }
             for model in value["tables"].as_array().into_iter().flatten() {
                 let kind = model["kind"].as_str().unwrap_or_default();
+                let wanted = self.find_row.take_if(|id| {
+                    let rows = model["rows"].as_array();
+                    rows.is_some_and(|rows| rows.iter().any(|row| row["id"] == id.as_str()))
+                });
                 if let Some(list) = self.lists.iter().find(|list| list.read(cx).kind() == kind) {
                     list.update(cx, |list, cx| {
+                        if let Some(id) = wanted {
+                            list.pick(id, window, cx);
+                        }
                         list.update_model(model.clone(), window, cx);
                         list.set_fit(content_width, cx);
                     });
@@ -1220,6 +1269,9 @@ impl Frontend {
                     let route = format!("list:{}:{kind}", self.generation);
                     let list = cx.new(|cx| {
                         let mut list = List::new(model.clone(), route, window, cx);
+                        if let Some(id) = wanted {
+                            list.pick(id, window, cx);
+                        }
                         list.set_fit(content_width, cx);
                         list
                     });
@@ -1631,11 +1683,6 @@ impl Render for Frontend {
                 let origin = self.origin();
                 self.assistant_workspace = Some(cx.new(|cx| AiDrawer::workspace(origin, window, cx)));
             }
-            if let (Some(launcher), Some(ws)) = (&self.assistant, &self.assistant_workspace) {
-                if let Some(text) = launcher.update(cx, |launcher, _| launcher.expand_draft.take()) {
-                    ws.update(cx, |chat, cx| chat.restore(text, window, cx));
-                }
-            }
         } else if self.assistant_workspace.is_some() {
             self.assistant_workspace = None;
         }
@@ -1800,6 +1847,18 @@ impl Render for Frontend {
                     .map(|button| bar_content(button, "log-out", tr("btn.quit"), small, cx))
                     .accessibility_label(tr("btn.quit"))
                     .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
+            )
+            // Room for the Ask AI button, which is drawn over the page so it can be dragged out.
+            .when(
+                self.assistant_workspace.is_none()
+                    && self
+                        .assistant
+                        .as_ref()
+                        .is_some_and(|launcher| launcher.read(cx).docked()),
+                |bar| {
+                    let button = crate::controls::assistant::DOCKED;
+                    bar.child(div().id("ask-ai-room").test_support().w(px(button)).flex_shrink_0())
+                },
             );
         // Every downloaded picture in the window comes from one cache with a budget.
         let pictures = crate::controls::picture::cache(cx);
@@ -1845,15 +1904,12 @@ impl Render for Frontend {
                 send(json!({"request": "StreamerzCoreAction", "domain": "actions", "action": "redo", "id": "redo"}));
             }))
             .on_action(cx.listener(|this, _: &crate::OpenPalette, window, cx| this.open_palette(window, cx)))
+            .on_action(cx.listener(|this, place: &crate::OpenPage, window, cx| this.open_place(&place.0, window, cx)))
             .when(self.assistant.is_some(), |root| {
                 root.on_action(
                     cx.listener(|this, _: &crate::ToggleAssistant, window, cx| this.toggle_assistant(window, cx)),
                 )
                 .on_action(cx.listener(|this, _: &crate::OpenAiSettings, window, cx| {
-                    if let (Some(launcher), Some(chat)) = (&this.assistant, this.drawer(cx)) {
-                        let text = chat.read(cx).message(cx);
-                        launcher.update(cx, |launcher, _| launcher.expand_draft = Some(text));
-                    }
                     this.close_assistant(window, cx);
                     this.navigate_to("MCP", true, window, cx);
                     this.view["tab"] = "assistant".into();
@@ -2098,7 +2154,11 @@ mod tests {
                 frontend.update(cx, |app, cx| app.set_assistant(true, cx));
                 window.render_frame(cx);
                 assert!(frontend.read(cx).drawer(cx).is_none());
-                window.find("ask-ai").bounds().center()
+                // At rest it is in the bottom bar and covers no button of the page or the bar.
+                let button = window.find("ask-ai").bounds();
+                assert_eq!(button.left(), window.find("ask-ai-room").bounds().left());
+                assert!(window.find("quit").bounds().right() < button.left());
+                button.center()
             })
             .unwrap();
         let mut visual = VisualTestContext::from_window(window, cx);
@@ -2113,6 +2173,7 @@ mod tests {
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 assert_eq!(window.find("ask-ai").bounds().center(), target);
+                assert!(window.try_find("ask-ai-room").is_none());
                 assert!(frontend.read(cx).drawer(cx).is_none());
                 frontend.read(cx).content_width(window)
             })
@@ -2295,6 +2356,31 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    // The assistant (or a link) opened a page that a short window's navigation didn't show.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn the_sidebar_scrolls_to_the_page_opened_from_elsewhere(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, test::TestWindowExt, AppContext};
+        let pages: Vec<_> = (0..40)
+            .map(|n| json!({"id": format!("P{n}"), "label": format!("Page {n}"), "icon": "radio"}))
+            .collect();
+        let (window, frontend) = open_with(cx, 1100., json!([{"label": "Live", "pages": pages}]));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("P30").bounds().bottom() > px(600.));
+            frontend.update(cx, |frontend, cx| frontend.select("P30", window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let item = window.find("P30").bounds();
+            assert!(item.top() > px(0.) && item.bottom() < px(600.), "{item:?}");
+        })
+        .unwrap();
     }
 
     // A change spaced out on the page left behind kept the next page from reading its own changes.

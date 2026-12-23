@@ -63,6 +63,7 @@ pub(super) fn choices<'a>(model: &'a Value, query: &str, rail: &Rail) -> (Vec<Ch
                 label: tr("ai.ui.default"),
                 about: "",
                 checked: chosen && field(model, "model").is_empty(),
+                snippet: "",
             });
         }
         for item in list {
@@ -85,6 +86,7 @@ pub(super) fn choices<'a>(model: &'a Value, query: &str, rail: &Rail) -> (Vec<Ch
                     label: field(item, "name"),
                     about: field(item, "about"),
                     checked,
+                    snippet: "",
                 });
             }
         }

@@ -6,6 +6,9 @@ stand in for Python's own module.)
 What it does depends on the words of the request:
   command   writes, makes a chat command, writes again
   delete    makes a chat command, then deletes it
+  build     makes six chat commands, with words in between
+  ask       asks two questions, then answers with what was said
+  plan      looks around, tries a change and writes a plan
   slow      writes for a minute, until it is stopped
   fail      ends with an error that needs a person
   drop      loses the connection after a call, the first two times, then finishes
@@ -125,6 +128,26 @@ def work(number, prompt):
         while not cancelled.is_set() and time.monotonic() < started + 60:
             say("Still **writing** this answer, " + "with words enough to fill a few lines of the chat " * 3 + "in `one` paragraph.\n\n")
             say("- **First** thing it would do\n- Second thing, a little longer than the first\n\n")
+    elif "ask" in request.split():
+        said = Tools(servers[0]).call("ask_streamer", {"questions": [
+            {"question": "Which colour should the alerts have?", "options": [
+                {"label": "Teal", "about": "Calm, and it matches your overlay"}, {"label": "Red", "about": "Hard to miss"}]},
+            {"question": "Which platforms?", "multiple": True, "options": ["Twitch", "YouTube", "Kick"]}]})
+        say(f"Then this is it: `{said}`")
+    elif "plan" in request.split():
+        tools = Tools(servers[0])
+        tools.call("list_actions", {})
+        tools.call("create_chat_command", {"name": "Planned", "aliases": ["!planned"], "reply": "Hi"})
+        say("Here is what I would do:\n\n1. Make a command `!hello`\n2. Show it on your [Commands](streamerz:commands) page\n\n```json\n{\"reply\": \"Hi\"}\n```")
+    elif "build" in request.split():
+        tools = Tools(servers[0])
+        say("I'll look at what you have.")
+        tools.call("list_actions", {})
+        for n in range(1, 7):
+            tools.call("create_chat_command", {"name": f"Built {n}", "aliases": [f"!built{n}"], "reply": "Hello %user%"})
+            if n == 3:
+                say("Half of them are there. Now the others.")
+        say("All six commands are there. See them on [Commands](streamerz:commands).")
     elif "command" in request or "delete" in request:
         tools = Tools(servers[0])
         say("I'll look at your setup first.")

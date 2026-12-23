@@ -1,23 +1,32 @@
 //! Ask AI: a chat beside any page with an agent already installed on this computer. Off by default;
 //! while off nothing of it exists (no state, no child, no task). On, it keeps up to `CHATS` chats in
-//! memory for this run, sends the page the user is on (inspected and redacted by `ai_context`) with a
+//! memory and on disk, sends the page the user is on (inspected and redacted by `ai_context`) with a
 //! message, and runs one turn at a time through `ai_runtime`. The agent's only tools are Streamerz's
 //! own MCP server, scoped to the turn by a secret token: every call it makes passes `gate` first,
 //! which lets reads through, asks the user before changes (as far as the chat's permission says), and
-//! refuses the rest. `turn` sends and follows a turn, `gate` decides on its calls, `models` knows what
-//! each agent can run, `results` makes what a tool answered readable, `recipes` holds ready-made jobs, `starters` the suggestions of each page and
-//! `notify` the status and its sounds.
+//! refuses the rest. `turn` sends and follows a turn, `queue` holds the messages that wait for it, `gate`
+//! decides on its calls, `ask` puts its questions in the chat, `work` keeps what it changed and takes it
+//! back, `files` holds what is attached, `chats` finds and reads what was said, `models` knows what each
+//! agent can run, `results` makes what a tool answered readable, `recipes` holds ready-made jobs, `starters`
+//! the suggestions of each page and `notify` the status, its sounds and its notifications.
 
+mod ask;
+mod chats;
+mod files;
 mod gate;
 mod models;
 mod notify;
+mod queue;
 mod recipes;
 mod recovery;
 mod results;
 mod starters;
 mod store;
 mod turn;
+mod work;
 
+pub use ask::TOOL as ASK_TOOL;
+pub use files::attachment;
 pub use gate::{approved, done, gate};
 pub use notify::status;
 use notify::Outcome;
@@ -39,7 +48,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 /// Chats kept in memory.
-pub const CHATS: usize = 8;
+pub const CHATS: usize = 30;
 /// Entries kept per chat.
 pub const RECORDS: usize = 128;
 /// Text kept over all chats.
@@ -70,6 +79,8 @@ pub struct Settings {
     pub favorites: Vec<String>,
     /// A short sound when it finishes, stops or needs an answer.
     pub sounds: bool,
+    /// A notification of the system for the same, while the window isn't the one in use.
+    pub notify: bool,
     /// The chat's size over a page (width, height), 0 for automatic.
     pub panel: (u32, u32),
     /// Recipes the streamer wrote.
@@ -91,6 +102,7 @@ impl Default for Settings {
             include_context: true,
             favorites: Vec::new(),
             sounds: true,
+            notify: true,
             panel: (0, 0),
             recipes: Vec::new(),
             custom_agents: Vec::new(),
@@ -116,6 +128,8 @@ pub enum Mode {
     Direct,
     /// Never asks.
     Full,
+    /// Changes nothing: it looks, asks and answers with a plan.
+    Plan,
 }
 
 impl Mode {
@@ -124,9 +138,13 @@ impl Mode {
             Mode::Confirm => "confirm",
             Mode::Direct => "direct",
             Mode::Full => "full",
+            Mode::Plan => "plan",
         }
     }
-    pub const ALL: [Mode; 3] = [Mode::Confirm, Mode::Direct, Mode::Full];
+    fn of(id: &str) -> Option<Mode> {
+        Self::ALL.into_iter().find(|mode| mode.id() == id)
+    }
+    pub const ALL: [Mode; 4] = [Mode::Confirm, Mode::Direct, Mode::Full, Mode::Plan];
 }
 
 /// An ACP agent set up by hand: its program and arguments (no shell).
@@ -277,6 +295,29 @@ struct Session {
     /// When a turn of it was last known to run, for the next start: null while none does.
     #[serde(default)]
     running: Option<u64>,
+    /// Messages that wait for the work before them, and whether they wait for the streamer too.
+    #[serde(default)]
+    queued: Vec<queue::Queued>,
+    #[serde(default)]
+    held: bool,
+    /// What the request under way did so far.
+    #[serde(default)]
+    work: work::Work,
+    /// What the agent doesn't know yet: something it did was undone, or the chat was taken back.
+    #[serde(default)]
+    news: Vec<String>,
+    /// What was typed and not sent.
+    #[serde(default)]
+    draft: chats::Typed,
+    /// Why the last request ended with a problem.
+    #[serde(default)]
+    error: Option<String>,
+    /// The permission a plan goes back to when it is carried out.
+    #[serde(default)]
+    before_plan: Mode,
+    /// How much of the conversation fits what the agent can keep: used, of how much.
+    #[serde(default)]
+    room: Option<(u64, u64)>,
 }
 
 impl Session {
@@ -289,11 +330,28 @@ impl Session {
     }
 }
 
+/// Something the turn waits for the streamer to answer.
 struct Pending {
-    prompt: u64,
     entry: String,
     /// What "Always allow" would allow in this chat.
     grant: String,
+    how: How,
+}
+
+enum How {
+    /// A change to allow: the core's own question.
+    Prompt(u64),
+    /// Questions of the agent's (`ask`), and who waits for the answers.
+    Question(Option<tokio::sync::oneshot::Sender<Value>>),
+}
+
+impl Pending {
+    fn prompt(&self) -> Option<u64> {
+        match self.how {
+            How::Prompt(id) => Some(id),
+            How::Question(_) => None,
+        }
+    }
 }
 
 struct Turn {
@@ -305,11 +363,15 @@ struct Turn {
     /// The entry the agent's text goes into.
     answer: String,
     stopping: bool,
+    /// Stopped for a message the streamer sent into it, which goes out next.
+    redirect: bool,
+    /// Why the streamer said no, by question.
+    reasons: Vec<(u64, String)>,
     /// The agent's call ids and broker call ids, by tool card.
     calls: Vec<(String, String)>,
     pending: Vec<Pending>,
-    /// Undo depth before each edit the broker let through, by call.
-    edits: Vec<(String, usize, String)>,
+    /// The setup before each edit the broker let through.
+    edits: Vec<work::Edit>,
     /// Calls let through and not finished yet, with who agreed (see `prompts::Agreed`).
     open: Vec<(String, super::prompts::Agreed)>,
     /// The agent said it can't go on, and what it knows of the usage limit.
@@ -343,25 +405,20 @@ enum Phase {
     Retrying(u64, u64),
 }
 
-struct Change {
-    id: String,
-    target: String,
-    /// The undo depth right after the change: an undo is ours only while it is still that.
-    after: usize,
-}
-
 struct Assistant {
     rev: u64,
     next: u64,
     sessions: Vec<Session>,
     active: Option<String>,
     turn: Option<Turn>,
-    error: Option<String>,
+    /// The chat that worked last.
+    last: Option<String>,
+    /// What was typed for a chat that doesn't exist yet.
+    unsent: chats::Typed,
     /// Inspected packets: what was shown is what is sent.
     pins: Vec<(String, Packet)>,
     /// Test agent results: (agent, passed, detail).
     tests: Vec<(String, bool, String)>,
-    change: Option<Change>,
     /// A message another page prepared (the overlay generator): text and extra context.
     draft: Option<(u64, String, Value)>,
     /// The context strip's last summary, by origin.
@@ -386,10 +443,10 @@ impl Assistant {
             sessions: Vec::new(),
             active: None,
             turn: None,
-            error: None,
+            last: None,
+            unsent: Default::default(),
             pins: Vec::new(),
             tests: Vec::new(),
-            change: None,
             draft: None,
             summary: None,
             outcome: None,
@@ -499,7 +556,12 @@ fn stop_turn(assistant: &mut Assistant) -> Vec<u64> {
     turn.stopping = true;
     turn.leaving.get_or_insert_with(crate::fmt::now_ms);
     turn.stop.notify_one();
-    turn.pending.iter().map(|pending| pending.prompt).collect()
+    asked(std::mem::take(&mut turn.pending))
+}
+
+/// The core's own questions among these. The agent's close as they are let go.
+fn asked(pending: Vec<Pending>) -> Vec<u64> {
+    pending.iter().filter_map(Pending::prompt).collect()
 }
 
 fn decline(prompts: Vec<u64>) {
@@ -576,6 +638,14 @@ fn agent_choices(engine: &Rc<Engine>, assistant: &mut Assistant) -> Vec<Value> {
         .collect()
 }
 
+/// An agent's name, or its id when it is gone.
+fn choices_of(known: &[Choice], id: &str) -> String {
+    known
+        .iter()
+        .find(|choice| choice.id == id)
+        .map_or_else(|| id.to_owned(), |choice| choice.name.clone())
+}
+
 /// The agent a chat goes to: the one asked for, else the default, else the first that can chat.
 fn pick_agent(engine: &Rc<Engine>, agents: &[Value], wanted: &str) -> Option<String> {
     let default = engine.config().ai_assistant.default_agent.clone();
@@ -604,7 +674,7 @@ fn state_name(assistant: &Assistant, has_agent: bool) -> &'static str {
         Some(_) => "streaming",
         None if !has_agent => "no_agent",
         None if assistant.active().is_some_and(|chat| chat.parked.is_some()) => "waiting",
-        None if assistant.error.is_some() => "error",
+        None if assistant.active().is_some_and(|chat| chat.error.is_some()) => "error",
         None => "ready",
     }
 }
@@ -670,6 +740,7 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
             assistant.active = Some(id.to_owned());
         }
         let agents = agent_choices(engine, assistant);
+        let context = context(assistant, origin, settings.include_context, need_summary);
         let active = assistant.active.clone();
         let session = active
             .as_deref()
@@ -706,9 +777,12 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
                     .cloned()
                     .collect();
                 shown.extend(session.entries.iter().skip(skip).cloned());
-                // A tool's full arguments and answer stay here: the window shows their summaries.
-                for entry in shown.iter_mut().filter(|entry| entry["kind"] == "tool") {
-                    if let Some(entry) = entry.as_object_mut() {
+                // A tool's full arguments and answer stay here (`step`): the window shows their summaries.
+                for entry in &mut shown {
+                    if entry["kind"] == "end" {
+                        work::strip(engine, entry);
+                    }
+                    if let Some(entry) = entry.as_object_mut().filter(|entry| entry["kind"] == "tool") {
                         entry.remove("args");
                         entry.remove("result");
                     }
@@ -722,9 +796,20 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
             .iter()
             .rev()
             .map(|session| {
+                let turn = assistant.turn.as_ref().filter(|turn| turn.session == session.id);
+                let state = match turn {
+                    Some(turn) if !turn.pending.is_empty() => "asking",
+                    Some(_) => "working",
+                    None if session.waits() => "waiting",
+                    None if session.parked.is_some() => "held",
+                    None if !session.queued.is_empty() => "queued",
+                    None if session.error.is_some() => "failed",
+                    None if !session.draft.is_empty() => "draft",
+                    None => "",
+                };
                 json!({"id": session.id, "title": session.title, "agentId": session.agent, "updatedAt": session.updated,
-                    "running": assistant.turn.as_ref().is_some_and(|turn| turn.session == session.id),
-                    "waiting": session.waits(),
+                    "running": turn.is_some(), "waiting": session.waits(), "state": state,
+                    "stateText": crate::i18n::lookup(&format!("ai.chat_state.{state}")).unwrap_or_default(),
                     "shownAt": crate::fmt::shown_iso(&session.updated, true)})
             })
             .collect();
@@ -756,22 +841,26 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
                 .to_owned()
         };
         let domain = view["origin"]["domain"].as_str().unwrap_or_default();
-        let context = context(assistant, origin, settings.include_context, need_summary);
-        let change = assistant.change.as_ref().map(|change| {
-            let ours = super::undo::depth() == change.after;
-            json!({"id": change.id, "target": change.target, "undo": ours,
-                "reason": if ours { "" } else { tr("ai.tool.undo_stale") }})
-        });
+        // Only the last word of a chat offers to carry out its plan.
+        let plan = session
+            .and_then(|s| s.entries.back())
+            .is_some_and(|entry| entry["plan"] == true);
+        let typed = session.map_or(&assistant.unsent, |s| &s.draft);
+        // Another chat's work holds this one's messages back: the window says which.
+        let working = assistant.turn.as_ref().map(|turn| turn.session.clone());
         json!({"domain": "ai_assistant", "version": 1, "rev": assistant.rev, "enabled": true, "state": state, "activity": activity,
             "agentId": agent, "model": model, "modelName": model_name, "effort": effort, "favorites": settings.favorites, "agents": agents, "sessionId": active, "sessions": sessions,
             "turnId": assistant.turn.as_ref().map(|turn| turn.id.clone()), "seq": seq, "mode": mode.id(),
             "includeContext": settings.include_context, "context": context,
             "starters": starters(domain), "recipes": recipes::list(&settings), "timeline": timeline, "older": older,
             "waiting": assistant.active().map_or(Value::Null, recovery::shown),
-            "change": change, "draft": assistant.draft.as_ref().map(|(id, text, extra)| json!({"id": id, "text": text, "brief": !extra.is_null()})),
+            "queue": session.map_or(Value::Null, |s| queue::shown(assistant, s)), "workingId": working, "plan": plan,
+            "typed": typed,
+            "room": session.and_then(|s| s.room).map(|(used, of)| json!({"used": used, "of": of})),
+            "draft": assistant.draft.as_ref().map(|(id, text, extra)| json!({"id": id, "text": text, "brief": !extra.is_null()})),
             "panel": {"w": settings.panel.0, "h": settings.panel.1},
             "limits": {"chats": CHATS, "records": RECORDS, "bytes": BUDGET},
-            "actions": [], "error": assistant.error.as_ref().map(|detail| json!({"code": "assistant", "title": tr("ai.error.title"), "detail": detail, "retry": ""}))})
+            "actions": [], "error": session.and_then(|s| s.error.as_ref()).map(|detail| json!({"code": "assistant", "title": tr("ai.error.title"), "detail": detail, "retry": ""}))})
     });
     model.unwrap_or_else(|| json!({"domain": "ai_assistant", "version": 1, "rev": 0, "enabled": false}))
 }
@@ -791,8 +880,8 @@ fn new_session(assistant: &mut Assistant, agent: &str, settings: &Settings) -> S
             .iter()
             .enumerate()
             .filter(|(_, session)| busy.as_deref() != Some(session.id.as_str()))
-            // One that goes on by itself later goes last.
-            .min_by_key(|(_, session)| (session.waits(), session.updated.clone()))
+            // One with something left to do goes last.
+            .min_by_key(|(_, session)| (session.waits() || !session.queued.is_empty(), session.updated.clone()))
             .map(|(index, _)| index)
         else {
             break;
@@ -827,6 +916,14 @@ fn new_session(assistant: &mut Assistant, agent: &str, settings: &Settings) -> S
         parked: None,
         luck: Default::default(),
         running: None,
+        queued: Vec::new(),
+        held: false,
+        work: Default::default(),
+        news: Vec::new(),
+        draft: Default::default(),
+        error: None,
+        before_plan: Mode::Confirm,
+        room: None,
     });
     assistant.active = Some(id.clone());
     id
@@ -864,7 +961,7 @@ pub fn set_enabled(engine: &Rc<Engine>, on: bool) -> Result<Value, String> {
 /// turned off: whoever else reaches the API may be the one asking.
 pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Result<Value, String> {
     let loosens = match action {
-        "allow" => true,
+        "allow" | "answer" | "do_plan" => true,
         "set_mode" => value["mode"] == "full",
         _ => false,
     };
@@ -918,6 +1015,41 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
         "recipe_delete" => return recipes::delete(engine, string(value, "id")),
         "load_models" => return models::load(engine, string(value, "agentId")),
         "send" => return send(engine, value),
+        "send_now" => return queue::send_now(engine, string(value, "sessionId"), string(value, "queuedId")),
+        "undo" => {
+            return work::undo(
+                engine,
+                string(value, "sessionId"),
+                string(value, "entryId"),
+                string(value, "changeId"),
+            )
+        }
+        "find_items" => return Ok(chats::items(engine, string(value, "query"))),
+        "attach" => {
+            if !enabled(engine) {
+                return Err(tr("ai.off").into());
+            }
+            return files::attach(value).map(|file| json!({"state": "done", "file": file}));
+        }
+        "attach_view" => return files::attach_view(value).map(|_| json!({"state": "done"})),
+        "in_use" => {
+            notify::in_use(value["on"] == true);
+            return Ok(json!({"state": "done"}));
+        }
+        // Carries out the plan the chat ends with, asking as it did before.
+        "do_plan" => {
+            let id = string(value, "sessionId").to_owned();
+            with(engine, |assistant| {
+                let chat = assistant.session(&id).filter(|chat| chat.mode == Mode::Plan)?;
+                chat.mode = chat.before_plan;
+                Some(())
+            })
+            .flatten()
+            .ok_or(tr("ai.chat.gone"))?;
+            let mut go = value.clone();
+            go["text"] = tr("ai.plan.go").into();
+            return send(engine, &go);
+        }
         // Goes on with a request that was cut off. One that ended is sent again, as it was typed.
         "retry" => {
             let session_id = string(value, "sessionId").to_owned();
@@ -972,22 +1104,21 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
     let mut prompts = Vec::new();
     let mut allowed = None;
     let mut resume = None;
+    let known_agents = if action == "copy_chat" {
+        choices(engine)
+    } else {
+        Vec::new()
+    };
     let result = with(engine, |assistant| -> Result<Value, String> {
         let done = json!({"state": "done"});
         let result = match action {
             "new_chat" => {
-                if assistant.turn.is_some() {
-                    return Err(tr("ai.send.busy").into());
-                }
                 let agents = agent_choices(engine, assistant);
                 let agent = pick_agent(engine, &agents, string(value, "agentId")).ok_or(tr("ai.empty.agent"))?;
                 let settings = engine.config().ai_assistant.clone();
                 json!({"state": "done", "sessionId": new_session(assistant, &agent, &settings)})
             }
             "pick" => {
-                if assistant.turn.is_some() {
-                    return Err(tr("ai.send.busy").into());
-                }
                 let agents = agent_choices(engine, assistant);
                 let wanted = string(value, "agentId");
                 let agent = pick_agent(engine, &agents, wanted)
@@ -999,9 +1130,13 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
                     .map(str::to_owned)
                     .or_else(|| assistant.active.clone());
                 let picked = id.as_deref();
+                if picked.is_some() && assistant.turn.as_ref().map(|turn| turn.session.as_str()) == picked {
+                    return Err(tr("ai.send.busy").into());
+                }
                 if let Some(chat) = picked.and_then(|id| assistant.session(id)) {
                     if chat.agent != agent || chat.model != model {
                         chat.answered.clear();
+                        chat.room = None;
                     }
                     // Another agent can't resume the conversation: it reads it instead.
                     if chat.agent != agent {
@@ -1065,18 +1200,20 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
                 if assistant.active.as_deref() == Some(id) {
                     assistant.active = assistant.sessions.last().map(|session| session.id.clone());
                 }
+                files::sweep(assistant);
                 done
             }
             "set_mode" => {
-                let mode = match string(value, "mode") {
-                    "confirm" => Mode::Confirm,
-                    "direct" => Mode::Direct,
-                    "full" => Mode::Full,
-                    _ => return Err("mode: confirm, direct or full".into()),
-                };
+                let mode = Mode::of(string(value, "mode")).ok_or("mode: confirm, direct, full or plan")?;
                 // A pending question stays asked: changing the mode approves nothing.
                 match assistant.active.clone() {
-                    Some(id) => assistant.session(&id).ok_or(tr("ai.chat.gone"))?.mode = mode,
+                    Some(id) => {
+                        let chat = assistant.session(&id).ok_or(tr("ai.chat.gone"))?;
+                        if mode == Mode::Plan && chat.mode != Mode::Plan {
+                            chat.before_plan = chat.mode;
+                        }
+                        chat.mode = mode;
+                    }
                     None => engine.change(|config| config.ai_assistant.approval_mode = mode),
                 }
                 done
@@ -1093,16 +1230,42 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
                 }
                 done
             }
+            "take_queued" | "drop_queued" => {
+                queue::take(assistant, string(value, "sessionId"), string(value, "queuedId"))?
+            }
+            "draft" => {
+                // Typing isn't news for the window that typed it.
+                chats::keep_draft(assistant, value);
+                return Ok(done);
+            }
+            "find_chats" => return Ok(chats::find(assistant, string(value, "query"))),
+            "step" => return chats::step(assistant, string(value, "sessionId"), string(value, "entryId")),
+            "copy_chat" => {
+                let chat = assistant
+                    .session(string(value, "sessionId"))
+                    .ok_or(tr("ai.chat.gone"))?;
+                let names = choices_of(&known_agents, &chat.agent);
+                return Ok(json!({"state": "done", "text": chats::text_of(chat, &names)}));
+            }
+            "answer" => {
+                ask::answer(assistant, string(value, "entryId"), &value["answers"])?;
+                done
+            }
             "allow" | "decline" => {
                 let prompt = value["promptId"].as_u64().ok_or("promptId: an integer")?;
                 let turn = assistant.turn.as_ref();
                 let (session, grant) = turn
                     .and_then(|turn| {
-                        let pending = turn.pending.iter().find(|pending| pending.prompt == prompt)?;
+                        let pending = turn.pending.iter().find(|pending| pending.prompt() == Some(prompt))?;
                         Some((turn.session.clone(), pending.grant.clone()))
                     })
                     .ok_or(tr("ai.gate.stale"))?;
                 if action == "decline" {
+                    // What to do instead, in the streamer's words.
+                    let reason: String = string(value, "reason").trim().chars().take(2_000).collect();
+                    if let Some(turn) = assistant.turn.as_mut().filter(|_| !reason.is_empty()) {
+                        turn.reasons.push((prompt, reason));
+                    }
                     prompts.push(prompt);
                 } else {
                     allowed = Some(prompt);
@@ -1122,20 +1285,6 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
                 assistant.draft = assistant.draft.take().map(|(_, _, extra)| (0, String::new(), extra));
                 done
             }
-            "undo" => {
-                let id = string(value, "changeId");
-                let change = assistant
-                    .change
-                    .as_ref()
-                    .filter(|change| change.id == id)
-                    .ok_or(tr("ai.tool.undo_stale"))?;
-                if super::undo::depth() != change.after {
-                    return Err(tr("ai.tool.undo_stale").into());
-                }
-                super::undo::undo(engine)?;
-                assistant.change = None;
-                done
-            }
             "find_agents" => {
                 assistant.agents = None;
                 done
@@ -1144,7 +1293,15 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
         };
         if matches!(
             action,
-            "new_chat" | "pick" | "select_chat" | "rename_chat" | "delete_chat" | "set_mode" | "stop"
+            "new_chat"
+                | "pick"
+                | "select_chat"
+                | "rename_chat"
+                | "delete_chat"
+                | "set_mode"
+                | "stop"
+                | "take_queued"
+                | "drop_queued"
         ) {
             store::save(assistant);
         }

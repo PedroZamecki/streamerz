@@ -614,6 +614,14 @@ impl List {
             cx.notify();
         }
     }
+    /// Picks a row by its id, clearing a search that would hide it.
+    pub fn pick(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &self.search {
+            search.update(cx, |search, cx| search.set_value("", window, cx));
+        }
+        self.selected_id = id;
+        self.refresh(cx);
+    }
     pub fn update_model(&mut self, model: Value, window: &mut Window, cx: &mut Context<Self>) {
         if model["inline"].is_object() {
             match &self.inline {
@@ -2504,7 +2512,11 @@ impl Render for List {
         let detail_side = self.model["detailSide"] == true;
         let detail_card_mode = detail_side || self.model["detailBelow"] == true;
         if truly_empty {
-            let actions = Action::base_actions(&self.model);
+            let mut actions = Action::base_actions(&self.model);
+            // What to do first comes first, and there is nothing to refresh yet where the list follows by itself.
+            let given = |action: &Action, key: &str| matches!(action, Action::Custom(index) if self.model["actions"][index][key] == true);
+            actions.retain(|action| !given(action, "notEmpty"));
+            actions.sort_by_key(|action| !(matches!(action, Action::Add) || given(action, "primary")));
             let mut choices = div()
                 .flex()
                 .flex_wrap()
@@ -2529,7 +2541,10 @@ impl Render for List {
             let model = self.model.clone();
             stack.add(
                 super::notice::empty(
-                    self.model["icon"].as_str().unwrap_or("list"),
+                    self.model["icon"]
+                        .as_str()
+                        .or(self.model["emptyIcon"].as_str())
+                        .unwrap_or("list"),
                     "",
                     self.model["empty"].as_str().unwrap_or_default(),
                     cx,

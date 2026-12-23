@@ -674,6 +674,7 @@ pub fn assistant(engine: &Rc<Engine>) -> Value {
                 tr("mcp.assistant.ask").into(),
                 tr("mcp.assistant.direct").into(),
                 tr("mcp.assistant.full").into(),
+                tr("mcp.assistant.plan").into(),
             ],
         ),
     ));
@@ -688,6 +689,12 @@ pub fn assistant(engine: &Rc<Engine>) -> Value {
         tr("mcp.assistant.sounds"),
         tr("mcp.assistant.sounds_about"),
         switch(settings.sounds),
+    ));
+    rows.push(row(
+        "ai_notify",
+        tr("mcp.assistant.notify"),
+        tr("mcp.assistant.notify_about"),
+        switch(settings.notify),
     ));
     rows.push(json!({"about": tr("mcp.assistant.limits")}));
     json!({"domain": "mcp", "sections": [{"title": "", "icon": "", "flow": true, "rows": rows}]})
@@ -727,8 +734,12 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             let value = need_bool()?;
             engine.change(|config| config.ai_assistant.sounds = value);
         }
+        ("mcp", "ai_notify") => {
+            let value = need_bool()?;
+            engine.change(|config| config.ai_assistant.notify = value);
+        }
         ("mcp", "ai_approval") => {
-            let mode = super::ai_assistant::Mode::ALL[need_index(3)?];
+            let mode = super::ai_assistant::Mode::ALL[need_index(super::ai_assistant::Mode::ALL.len())?];
             engine.change(|config| config.ai_assistant.approval_mode = mode);
             crate::host::assistant();
         }

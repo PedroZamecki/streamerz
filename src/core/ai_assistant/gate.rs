@@ -106,7 +106,7 @@ pub(super) fn tool_entry(assistant: &mut Assistant, turn: &str, call: &str, name
     let (fields, summary) = args_of(args);
     json!({"id": assistant.id("m"), "turnId": turn, "at": crate::engine::globals::iso_now(), "kind": "tool",
         "callId": call, "name": name, "title": what_it_does(name, args), "argsSummary": summary, "resultSummary": "", "args": fields, "result": [],
-        "state": "running", "health": health("busy", tr("ai.tool.running"), ""), "truncated": false, "change": null})
+        "state": "running", "health": health("busy", tr("ai.tool.running"), ""), "truncated": false})
 }
 
 /// What "Always allow" allows: the tool, and the operation it runs when it has several.
@@ -165,7 +165,6 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
         let turn = assistant.turn.as_ref()?;
         let (session, turn_id) = (turn.session.clone(), turn.id.clone());
         let linked: Vec<String> = turn.calls.iter().map(|(_, entry)| entry.clone()).collect();
-        let broker: Vec<String> = turn.edits.iter().map(|(_, _, entry)| entry.clone()).collect();
         let found = assistant.session(&session).and_then(|chat| {
             chat.entries
                 .iter()
@@ -175,7 +174,6 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
                         && e["name"] == name
                         && e["state"] == "running"
                         && linked.iter().any(|l| e["id"] == l.as_str())
-                        && !broker.iter().any(|b| e["id"] == b.as_str())
                         && e["broker"].is_null()
                 })
                 .and_then(|e| e["id"].as_str().map(str::to_owned))
@@ -200,15 +198,29 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
     .flatten()
     .ok_or(tr("ai.gate.stale"))?;
     let (session, entry, call) = card;
+    if name == ask::TOOL {
+        return ask::ask(engine, &session, &entry, args).await;
+    }
+    // While it plans, nothing changes: whatever would is part of the plan instead.
+    let class = match class {
+        Class::Review | Class::Always if mode == Mode::Plan => Class::Refuse(PLANNING),
+        class => class,
+    };
     let allow = |reason: &str| json!({"allow": true, "callId": call, "reason": reason});
     let review = match class {
         Class::Allow => return Ok(allow("")),
         Class::Refuse(reason) => {
             with_existing(|assistant| {
                 if let Some(e) = assistant.entry(&session, &entry) {
-                    e["state"] = "error".into();
-                    e["health"] = health("down", tr("ai.tool.refused"), reason);
-                    e["resultSummary"] = reason.into();
+                    if reason == PLANNING {
+                        e["state"] = "done".into();
+                        e["health"] = health("standby", tr("ai.tool.planned"), "");
+                        e["resultSummary"] = tr("ai.tool.planned").into();
+                    } else {
+                        e["state"] = "error".into();
+                        e["health"] = health("down", tr("ai.tool.refused"), reason);
+                        e["resultSummary"] = reason.into();
+                    }
                 }
                 assistant.changed();
             });
@@ -219,9 +231,7 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
     };
     let reversible = class == Class::Review;
     if !review {
-        if reversible {
-            note_edit(&call, &entry);
-        }
+        note_edit(engine, &call, name, args);
         // "Never asks" covers what the call itself would ask; an operation allowed here covers only itself.
         open(
             &call,
@@ -273,13 +283,12 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
         }
         if let Some(turn) = assistant.turn.as_mut() {
             turn.pending.push(Pending {
-                prompt,
                 entry: id.clone(),
                 grant: asked_for.clone(),
+                how: How::Prompt(prompt),
             });
         }
         assistant.changed();
-        notify::play(engine, notify::Sound::Asks);
         Some(id)
     })
     .flatten();
@@ -287,7 +296,9 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
         let _ = prompts::answer(prompt, json!(false));
         return Ok(json!({"allow": false, "reason": tr("ai.gate.stale")}));
     };
+    notify::tell(engine, notify::Sound::Asks);
     let approved = answer.await.unwrap_or(false);
+    let mut reason = None;
     // Still the same turn and the same token: an answer to a stopped turn does nothing.
     let current = with_existing(|assistant| {
         let current = assistant
@@ -295,11 +306,17 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
             .as_ref()
             .is_some_and(|turn| turn.token == token && !turn.stopping);
         if let Some(turn) = assistant.turn.as_mut() {
-            turn.pending.retain(|pending| pending.prompt != prompt);
+            turn.pending.retain(|pending| pending.prompt() != Some(prompt));
+            reason = turn
+                .reasons
+                .iter()
+                .find(|(id, _)| *id == prompt)
+                .map(|(_, said)| said.clone());
         }
         let approved = approved && current;
         if let Some(e) = assistant.entry(&session, &card) {
             e["state"] = if approved { "approved" } else { "declined" }.into();
+            e["reason"] = reason.clone().into();
         }
         if let Some(e) = assistant.entry(&session, &entry) {
             e["state"] = if approved { "running" } else { "error" }.into();
@@ -314,21 +331,31 @@ pub async fn gate(engine: &Rc<Engine>, token: &str, name: &str, args: &Value) ->
     })
     .unwrap_or(false);
     if !current {
-        return Ok(json!({"allow": false, "reason": "declined by the streamer"}));
+        let reason = match reason {
+            Some(said) => format!("declined by the streamer, who said: {said}"),
+            None => "declined by the streamer".to_owned(),
+        };
+        return Ok(json!({"allow": false, "reason": reason}));
     }
-    if reversible {
-        note_edit(&call, &entry);
-    }
+    note_edit(engine, &call, name, args);
     open(&call, Agreed::ToThis);
     Ok(allow(""))
 }
 
-/// Remembers the undo depth before an edit runs, to tell afterwards whether it can be undone.
-fn note_edit(call: &str, entry: &str) {
-    let depth = crate::core::undo::depth();
+/// Why a change is refused while the chat only plans.
+const PLANNING: &str = "this chat is planning: nothing changes until the streamer has read the plan. Put this \
+step in the plan and go on";
+
+/// Remembers the setup before a call runs, to tell afterwards what it changed.
+fn note_edit(engine: &Rc<Engine>, call: &str, name: &str, args: &Value) {
+    let before = work::before(engine, args);
     with_existing(|assistant| {
         if let Some(turn) = assistant.turn.as_mut() {
-            turn.edits.push((call.to_owned(), depth, entry.to_owned()));
+            turn.edits.push(work::Edit {
+                call: call.to_owned(),
+                tool: name.to_owned(),
+                before,
+            });
         }
     });
 }
@@ -336,48 +363,39 @@ fn note_edit(call: &str, entry: &str) {
 /// The broker says how a call it let through ended.
 pub fn done(engine: &Rc<Engine>, token: &str, call: &str, ok: bool, summary: &str) -> Result<Value, String> {
     with(engine, |assistant| {
-        let turn = assistant.turn.as_mut().filter(|turn| turn.token == token).ok_or(tr("ai.gate.stale"))?;
+        let turn = assistant
+            .turn
+            .as_mut()
+            .filter(|turn| turn.token == token)
+            .ok_or(tr("ai.gate.stale"))?;
         let session = turn.session.clone();
         turn.open.retain(|(id, _)| id != call);
-        let edit = turn.edits.iter().find(|(id, _, _)| id == call).cloned();
+        let edit = turn
+            .edits
+            .iter()
+            .position(|edit| edit.call == call)
+            .map(|at| turn.edits.remove(at));
         let entry = assistant.session(&session).and_then(|chat| {
-            chat.entries
-                .iter()
-                .find(|e| e["broker"] == call)
-                .and_then(|e| e["id"].as_str().map(str::to_owned))
+            chat.entries.iter_mut().find(|e| e["broker"] == call).map(|e| {
+                if e["state"] == "running" {
+                    e["state"] = if ok { "done" } else { "error" }.into();
+                    e["health"] = if ok {
+                        health("up", tr("ai.tool.done"), "")
+                    } else {
+                        health("down", tr("ai.tool.failed"), "")
+                    };
+                }
+                if e["resultSummary"] == "" {
+                    e["resultSummary"] = results::readable(summary).1.into();
+                }
+                e["title"].as_str().unwrap_or_default().to_owned()
+            })
         });
-        let undo = crate::core::undo::depth();
-        // What changed, in the words of the question.
-        let title = entry.as_deref().and_then(|id| assistant.entry(&session, id)?["title"].as_str().map(str::to_owned));
-        let target = title.unwrap_or_else(|| summary.to_owned());
-        let change = match &edit {
-            Some((_, before, _)) if ok && undo > *before => {
-                let id = assistant.id("change");
-                Some(json!({"id": id, "target": target, "afterRev": undo, "undo": {"id": "undo", "label": tr("ai.tool.undo"), "icon": "rotate-ccw", "enabled": true, "reason": ""}, "reason": ""}))
-            }
-            Some(_) if ok => Some(json!({"id": assistant.id("change"), "target": target, "afterRev": undo, "undo": null, "reason": tr("ai.tool.no_undo")})),
-            _ => None,
-        };
-        if let Some(change) = &change {
-            assistant.change = change["undo"].is_object().then(|| Change {
-                id: change["id"].as_str().unwrap_or_default().to_owned(),
-                target,
-                after: undo,
-            });
-        }
-        if let Some(e) = entry.and_then(|id| assistant.entry(&session, &id)) {
-            if e["state"] == "running" {
-                e["state"] = if ok { "done" } else { "error" }.into();
-                e["health"] = if ok {
-                    health("up", tr("ai.tool.done"), "")
-                } else {
-                    health("down", tr("ai.tool.failed"), "")
-                };
-            }
-            if e["resultSummary"] == "" {
-                e["resultSummary"] = results::readable(summary).1.into();
-            }
-            e["change"] = change.unwrap_or(Value::Null);
+        if let Some(edit) = edit.filter(|_| ok) {
+            let title = entry.unwrap_or_else(|| summary.to_owned());
+            work::note(assistant, &engine.config(), &session, &edit, &title);
+            // What it made is on disk before it goes on: a crash still knows how to take it back.
+            store::save(assistant);
         }
         assistant.changed();
         Ok(json!({"recorded": true}))

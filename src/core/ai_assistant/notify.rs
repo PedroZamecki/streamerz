@@ -132,14 +132,47 @@ pub(super) enum Sound {
     Stopped,
 }
 
-/// Plays one on the monitor output (the streamer hears it, the stream doesn't when that is another
-/// device), unless the sounds are off.
-pub(super) fn play(engine: &Rc<Engine>, sound: Sound) {
-    let sounds = engine.config().ai_assistant.sounds;
-    say(sounds, sound);
+thread_local! {
+    /// The window is the one the streamer is using: it shows by itself what a notification would say.
+    static IN_USE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(super) fn say(on: bool, sound: Sound) {
+/// The window says when it becomes the one in use, and when not.
+pub(super) fn in_use(on: bool) {
+    IN_USE.set(on);
+}
+
+/// Tells the streamer of a moment that concerns them: a sound, and a notification while they are elsewhere.
+pub(super) fn tell(engine: &Rc<Engine>, sound: Sound) {
+    let settings = engine.config().ai_assistant.clone();
+    say(settings.sounds, sound);
+    if cfg!(test) || !settings.notify || crate::host::attached() && IN_USE.get() {
+        return;
+    }
+    let about = with_existing(|assistant| {
+        let now = of(assistant);
+        let chat = assistant.last.clone();
+        let title = chat.and_then(|id| assistant.session(&id).map(|chat| chat.title.clone()));
+        (
+            now["text"].as_str().unwrap_or_default().to_owned(),
+            title,
+            now["detail"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
+    if let Some((state, title, detail)) = about {
+        let title = title.unwrap_or_default();
+        let text = if detail.is_empty() {
+            title
+        } else {
+            format!("{title}\n{detail}")
+        };
+        crate::notify::clickable(&format!("Ask AI: {state}"), &text, crate::host::show);
+    }
+}
+
+/// Plays one on the monitor output (the streamer hears it, the stream doesn't when that is another
+/// device), unless the sounds are off.
+fn say(on: bool, sound: Sound) {
     if !on {
         return;
     }

@@ -28,6 +28,8 @@ pub enum Event {
     /// The account's usage limit was reached, and when it ends (Unix seconds) if it said. `waiting`: the
     /// agent sits there until then, and is let go instead.
     Limit { until: Option<u64>, waiting: bool },
+    /// How much of the conversation it keeps in mind, in tokens, and how much it can when it said.
+    Room { used: u64, of: Option<u64> },
     /// The exact model that answers, as its maker names it.
     Model(String),
     /// What it does between its words and calls: it is there and working.
@@ -67,6 +69,8 @@ pub struct Turn {
     /// The model and effort picked, empty for the agent's own choice.
     pub model: String,
     pub effort: String,
+    /// Pictures that go with the message.
+    pub images: Vec<PathBuf>,
 }
 
 impl Turn {
@@ -78,6 +82,35 @@ impl Turn {
             None => format!("{}\n\n{}", self.system, self.prompt),
         }
     }
+}
+
+/// A picture as agents take it in: its type and its bytes as base64. None when it can't be read.
+fn picture(path: &Path) -> Option<(&'static str, String)> {
+    use base64::Engine as _;
+    let bytes = std::fs::read(path).ok()?;
+    // What it is, not what it is called: a provider refuses a PNG that says it is a JPEG.
+    let mime = match bytes.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        _ => return None,
+    };
+    Some((mime, base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+/// A message with its pictures, as Claude Code reads it from `stream-json`.
+fn claude_message(turn: &Turn) -> String {
+    let mut content: Vec<Value> = turn
+        .images
+        .iter()
+        .filter_map(|path| picture(path))
+        .map(|(mime, data)| json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}))
+        .collect();
+    content.push(json!({"type": "text", "text": turn.prompt}));
+    let mut line = json!({"type": "user", "message": {"role": "user", "content": content}}).to_string();
+    line.push('\n');
+    line
 }
 
 pub type Sink = Rc<dyn Fn(Event)>;
@@ -175,6 +208,10 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 args.push("--resume".into());
                 args.push(resume.clone());
             }
+            // Pictures only go in as structured messages.
+            if !turn.images.is_empty() {
+                args.extend(["--input-format".into(), "stream-json".into()]);
+            }
             (args, Some(config))
         }
         Adapter::Codex => {
@@ -203,7 +240,7 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 "mcp_servers.streamerz.default_tools_approval_mode=\"approve\"".into(),
                 // A call can wait for the streamer to allow it: Codex's own minute is too short.
                 "-c".into(),
-                "mcp_servers.streamerz.tool_timeout_sec=3600".into(),
+                "mcp_servers.streamerz.tool_timeout_sec=43200".into(),
                 "-c".into(),
                 format!("mcp_servers.streamerz.command={}", toml_text(&turn.mcp.command)),
                 "-c".into(),
@@ -223,6 +260,9 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 if !value.is_empty() {
                     args.extend(["-c".into(), format!("{key}={}", toml_text(value))]);
                 }
+            }
+            for image in &turn.images {
+                args.push(format!("--image={}", image.display()));
             }
             if let Some(resume) = &turn.resume {
                 args.push(resume.clone());
@@ -350,6 +390,8 @@ pub struct Parse {
     preparing: Option<(String, usize)>,
     /// What went wrong, until the turn's end says whether the agent got past it.
     trouble: Option<String>,
+    /// Tokens of the conversation so far.
+    used: u64,
 }
 
 /// The time a usage limit ends, wherever an agent puts it.
@@ -451,6 +493,20 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
         // Its own words for a failure, not an answer: the result says it again.
         Some("assistant") if value["error"].is_string() => {}
         Some("assistant") => {
+            let usage = &value["message"]["usage"];
+            let used: u64 = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "output_tokens",
+            ]
+            .iter()
+            .filter_map(|key| usage[*key].as_u64())
+            .sum();
+            if used > 0 && value["parent_tool_use_id"].is_null() {
+                state.used = used;
+                out.push(Event::Room { used, of: None });
+            }
             for part in value["message"]["content"].as_array().into_iter().flatten() {
                 match part["type"].as_str() {
                     Some("text") if state.streamed => {}
@@ -480,6 +536,18 @@ pub fn parse_claude(line: &str, state: &mut Parse) -> Vec<Event> {
         Some("result") => {
             if let Some(id) = value["session_id"].as_str() {
                 out.push(Event::Provider(id.to_owned()));
+            }
+            let of = value["modelUsage"].as_object().and_then(|models| {
+                models
+                    .values()
+                    .filter_map(|model| model["contextWindow"].as_u64())
+                    .max()
+            });
+            if let Some(of) = of.filter(|_| state.used > 0) {
+                out.push(Event::Room {
+                    used: state.used,
+                    of: Some(of),
+                });
             }
             if value["is_error"] == true || value["subtype"].as_str().is_some_and(|s| s.starts_with("error")) {
                 let reason = value["result"]
@@ -624,10 +692,10 @@ impl Backend for Agent {
                     } else {
                         parse_codex
                     };
-                    let prompt = if *adapter == Adapter::Claude {
-                        turn.prompt.clone()
-                    } else {
-                        turn.message()
+                    let prompt = match adapter {
+                        Adapter::Claude if turn.images.is_empty() => turn.prompt.clone(),
+                        Adapter::Claude => claude_message(&turn),
+                        _ => turn.message(),
                     };
                     lines(stdout, stdin, &prompt, parse, &sink, &stop).await
                 }
@@ -1036,7 +1104,7 @@ pub async fn acp<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     known: &dyn Fn(&Value),
 ) -> Result<bool, String> {
     let mut reader = reader.lines();
-    acp_hello(&mut reader, &mut writer).await?;
+    let hello = acp_hello(&mut reader, &mut writer).await?;
     let env: Vec<Value> = turn
         .mcp
         .env
@@ -1051,10 +1119,23 @@ pub async fn acp<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         .as_str()
         .ok_or("the agent gave no session")?
         .to_owned();
+    let mut prompt = vec![json!({"type": "text", "text": turn.message()})];
+    if hello["agentCapabilities"]["promptCapabilities"]["image"] == true {
+        prompt.extend(
+            turn.images
+                .iter()
+                .filter_map(|path| picture(path))
+                .map(|(mime, data)| json!({"type": "image", "mimeType": mime, "data": data})),
+        );
+    } else if !turn.images.is_empty() {
+        prompt.push(
+            json!({"type": "text", "text": "You can't be shown the attached pictures here. If they matter, say so."}),
+        );
+    }
     send(
         &mut writer,
-        json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": session,
-            "prompt": [{"type": "text", "text": turn.message()}]}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": session, "prompt": prompt}}),
     )
     .await?;
     tokio::select! {
@@ -1160,7 +1241,48 @@ pub mod tests {
             resume: None,
             model: String::new(),
             effort: String::new(),
+            images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pictures_go_to_each_agent_its_own_way() {
+        let file = std::env::temp_dir().join(format!("streamerz-picture-{}.jpg", std::process::id()));
+        // What it is counts, not what it is called.
+        std::fs::write(&file, b"\x89PNG\r\n").unwrap();
+        let with = Turn {
+            images: vec![file.clone(), "/no/such.png".into()],
+            ..turn()
+        };
+        let (args, _) = arguments(&Adapter::Claude, &with);
+        assert!(args.windows(2).any(|pair| pair == ["--input-format", "stream-json"]));
+        let line: Value = serde_json::from_str(&claude_message(&with)).unwrap();
+        let content = &line["message"]["content"];
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(
+            (content.as_array().unwrap().len(), content[1]["text"].as_str()),
+            (2, Some("hello"))
+        );
+        let (args, _) = arguments(&Adapter::Codex, &with);
+        assert!(args.contains(&format!("--image={}", file.display())) && args.last().unwrap() == "-");
+        let (args, _) = arguments(&Adapter::Claude, &turn());
+        assert!(!args.contains(&"--input-format".to_owned()));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn claude_says_how_full_the_conversation_is() {
+        let mut state = Parse::default();
+        let said = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[],"usage":{"input_tokens":10,"cache_read_input_tokens":90000,"output_tokens":5}}}"#;
+        assert_eq!(parse_claude(said, &mut state), [Event::Room { used: 90015, of: None }]);
+        let end = r#"{"type":"result","subtype":"success","modelUsage":{"claude-x":{"contextWindow":200000}}}"#;
+        assert_eq!(
+            parse_claude(end, &mut state),
+            [Event::Room {
+                used: 90015,
+                of: Some(200_000)
+            }]
+        );
     }
 
     #[test]
@@ -1234,7 +1356,7 @@ pub mod tests {
         assert!(args
             .iter()
             .any(|a| a == "mcp_servers.streamerz.default_tools_approval_mode=\"approve\""));
-        assert!(args.iter().any(|a| a == "mcp_servers.streamerz.tool_timeout_sec=3600"));
+        assert!(args.iter().any(|a| a == "mcp_servers.streamerz.tool_timeout_sec=43200"));
         let mut resumed = turn();
         resumed.resume = Some("01a2-thread".into());
         let (args, _) = arguments(&Adapter::Codex, &resumed);

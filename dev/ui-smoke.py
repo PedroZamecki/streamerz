@@ -407,7 +407,10 @@ def main():
                                 assert model["status"] == "ok", model
                                 options = model["tabs"]["options"]
                                 def select_section(option):
-                                    click(option["label"], role="Tab")
+                                    # Its platform first, then the section, when the platform has several.
+                                    click(next(group["label"] for group in model["tabs"]["groups"] if group["id"] == option["group"]), role="Tab")
+                                    if sum(other["group"] == option["group"] for other in options) > 1:
+                                        click(option["label"], role="Tab")
                                     deadline = time.monotonic() + 10
                                     while ui("pageready") != "true" or ui("visiblelists") != option["id"]:
                                         if time.monotonic() >= deadline:
@@ -595,6 +598,37 @@ def main():
                     assert len([e for e in chat["timeline"] if e["kind"] == "confirmation"]) == asked, "full access still asked"
                     assert len(commands()) == before, "the command it made wasn't deleted"
                     shot("ask-ai-full")
+                    # What it built is on one card, opens on its page and is taken back in one press.
+                    def tell(words):
+                        click(strings["ai.composer.placeholder"], role="TextInput")
+                        subprocess.run(["xdotool", "type", "--clearmodifiers", words], env=env, check=True)
+                        subprocess.run(["xdotool", "key", "Return"], env=env, check=True)
+                    def built():
+                        return [c for c in ws.ask({"request": "GetCommands", "id": "commands"})["commands"] if c["name"].startswith("Built")]
+                    def when(true, what):
+                        deadline = time.monotonic() + 20
+                        while not true():
+                            if time.monotonic() >= deadline:
+                                shot("ask-ai-failure")
+                                raise RuntimeError(f"Ask AI: {what}: {assistant()}")
+                            time.sleep(.05)
+                    tell("build it")
+                    when(lambda: len(built()) == 6 and assistant()["state"] == "ready", "it never built")
+                    time.sleep(.4)
+                    shot("ask-ai-built")
+                    click(strings["ai.end.undo_all"], role="Button")
+                    when(lambda: not built(), "Undo all left something")
+                    # A question of the agent is answered with buttons.
+                    tell("ask me")
+                    when(lambda: assistant()["state"] == "review", "it never asked")
+                    time.sleep(.3)
+                    shot("ask-ai-asks")
+                    click("Teal")
+                    click("Kick")
+                    click(strings["ai.question.send"], role="Button")
+                    when(lambda: assistant()["state"] == "ready", "the answer never arrived")
+                    said = [e for e in assistant()["timeline"] if e["kind"] == "assistant"][-1]["markdown"]
+                    assert "Teal" in said and "Kick" in said, said
                     # The models open above the message box, and picking one closes them.
                     click(strings["ai.ui.models"], role="Button")
                     time.sleep(.3)

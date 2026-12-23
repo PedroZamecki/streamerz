@@ -279,6 +279,16 @@ fn token_rank(token: &str, text: &str) -> Option<(u8, usize, usize)> {
     Some((4, last + 1 - first - token.chars().count(), first))
 }
 
+/// How well `query` finds `text`, lower is closer. None when a word of it isn't there.
+pub(super) fn closeness(query: &str, text: &str) -> Option<(u32, usize)> {
+    let text = text.to_lowercase();
+    query.split_whitespace().try_fold((0, 0), |(score, skipped), word| {
+        let (more, over, _) = token_rank(word, &text)?;
+        // Letters picked from all over are a guess: fine for a command, noise in a sentence.
+        (more < 4).then_some((score + u32::from(more), skipped + over))
+    })
+}
+
 /// The record's rank for all tokens (every token must match), or None.
 fn rank(record: &Record, tokens: &[String]) -> Option<(u32, usize, usize)> {
     let label = record.label.to_lowercase();

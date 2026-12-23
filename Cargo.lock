@@ -6879,6 +6879,7 @@ dependencies = [
 name = "streamerz-frontend"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "gpui-kit",
  "image",
  "log",

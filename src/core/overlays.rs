@@ -526,6 +526,10 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         b["tip"] = tr(text).into();
         b
     };
+    let not_empty = |mut b: Value| {
+        b["notEmpty"] = true.into();
+        b
+    };
     let mut examples = top(button("examples", "overlays.btn.examples", "layout-template", false));
     examples["dialog"] = EXAMPLES.into();
     let new = top(form_button("new", "overlays.btn.new", "plus", false));
@@ -562,7 +566,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         new,
         generate,
         icon(top(button("guide", "overlays.btn.guide", "book-open", false))),
-        icon(top(button("refresh", "btn.refresh", "refresh-cw", false))),
+        not_empty(icon(top(button("refresh", "btn.refresh", "refresh-cw", false)))),
         {"id":"obs_setup", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "form":"overlay:obs_setup:", "hideDisabled":true},
         {"id":"add_to_obs", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "hideDisabled":true},
         {"id": "open_page", "label": tr("overlays.btn.open_page"), "icon": "panel-right-open", "needs": "row", "view": "overlay"},
@@ -2712,8 +2716,21 @@ fn save(config: &mut crate::Config, req: &Value) -> Result<Value, String> {
     let created = !groups::exists(config, &name);
     let mut meta = groups::meta(config, &name);
     let mut fresh: Vec<String> = Vec::new();
-    for (key, encoded) in [("files", false), ("filesBase64", true)] {
-        let Some(files) = req.get(key).filter(|v| !v.is_null()) else {
+    // What the streamer attached to the assistant's chat goes in as any other file.
+    let mut attached = serde_json::Map::new();
+    for (file, id) in req["filesFrom"].as_object().into_iter().flatten() {
+        let bytes = super::ai_assistant::attachment(req, id.as_str().unwrap_or_default())
+            .ok_or_else(|| format!("{file}: no attached file {id}"))?;
+        attached.insert(file.clone(), b64.encode(bytes).into());
+    }
+    let attached = Value::Object(attached);
+    for (key, encoded) in [("files", false), ("filesBase64", true), ("filesFrom", true)] {
+        let given = if key == "filesFrom" {
+            Some(&attached)
+        } else {
+            req.get(key)
+        };
+        let Some(files) = given.filter(|v| !v.is_null()) else {
             continue;
         };
         let files = files

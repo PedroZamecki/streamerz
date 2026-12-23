@@ -14,27 +14,18 @@ fn already_reported(previous: &[Value], entry: &Value) -> bool {
             .any(|e| e["kind"] == "tool" && (e["broker"] == call || e["callId"] == call))
 }
 
-/// The order a chat reads in: a turn's answer after what it did, since the core adds the answer
-/// (to stream into it) when the turn starts.
+/// What the chat shows, in order: all but a question about a call the call itself tells the end of, and the
+/// call that asked the streamer something, which its questions tell.
 fn reading_order(timeline: &[Value]) -> Vec<usize> {
-    let mut order = Vec::with_capacity(timeline.len());
-    let mut held: Option<usize> = None;
-    for (index, entry) in timeline.iter().enumerate() {
-        if entry["kind"] == "assistant" {
-            order.extend(held.replace(index));
-            continue;
-        }
-        if held.is_some_and(|answer| timeline[answer]["turnId"] != entry["turnId"]) {
-            order.extend(held.take());
-        }
-        if entry["kind"] == "confirmation" && entry["state"] != "pending" && already_reported(&timeline[..index], entry)
-        {
-            continue;
-        }
-        order.push(index);
-    }
-    order.extend(held);
-    order
+    (0..timeline.len())
+        .filter(|&at| {
+            let entry = &timeline[at];
+            if entry["kind"] == "tool" && entry["name"] == "ask_streamer" {
+                return false;
+            }
+            entry["kind"] != "confirmation" || entry["state"] == "pending" || !already_reported(&timeline[..at], entry)
+        })
+        .collect()
 }
 
 fn tool_title(entry: &Value) -> &str {
@@ -70,7 +61,7 @@ fn settled(timeline: &[Value], index: usize) -> bool {
             .filter(|(_, e)| e["turnId"] == entry["turnId"])
             .any(|(i, e)| match e["kind"].as_str() {
                 Some("tool") => i > index,
-                Some("assistant") => e["state"] == "done" && !field(e, "markdown").is_empty(),
+                Some("assistant") => i > index && e["state"] == "done" && !field(e, "markdown").is_empty(),
                 _ => false,
             }),
         _ => false,
@@ -91,8 +82,70 @@ fn group_label(calls: usize, failed: usize) -> String {
 }
 
 impl AiDrawer {
-    /// A call inside an open group: what it was and how it went, on one line.
-    fn step(&self, index: usize, entry: &Value, cx: &App) -> AnyElement {
+    /// Opens or closes a step: what it was called with and what it answered are read when asked for.
+    fn toggle_step(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.stay = true;
+        if self.steps.remove(id).is_none() {
+            self.steps.insert(id.to_owned(), Value::Null);
+            self.act("step", json!({"sessionId": self.model["sessionId"], "entryId": id}));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_read(&mut self, step: &Value, cx: &mut Context<Self>) {
+        if let Some(known) = self.steps.get_mut(field(step, "entryId")) {
+            *known = step.clone();
+            self.stay = !self.following;
+            cx.notify();
+        }
+    }
+
+    /// What an open step was called with and what it answered.
+    fn step_details(&self, id: &str, cx: &App) -> Option<AnyElement> {
+        let step = self.steps.get(id)?;
+        let block = |name: &str, label: &'static str, text: &str| {
+            let text = text.trim();
+            (!text.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(notice::note(label, cx))
+                    .child(markdown::code(&format!("ai-step-{id}-{name}"), text, cx))
+            })
+        };
+        if step.is_null() {
+            return Some(notice::note(tr("ai.files.reading"), cx).into_any_element());
+        }
+        let args = match &step["args"] {
+            Value::Object(args) if args.is_empty() => String::new(),
+            Value::Array(args) if args.is_empty() => String::new(),
+            Value::Null => String::new(),
+            args => serde_json::to_string_pretty(args).unwrap_or_default(),
+        };
+        let result = field(step, "result");
+        let pretty = serde_json::from_str::<Value>(result)
+            .ok()
+            .and_then(|value| serde_json::to_string_pretty(&value).ok());
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_XS))
+                .children(block("args", tr("ai.step.sent"), &args))
+                .children(block("result", tr("ai.step.got"), pretty.as_deref().unwrap_or(result)))
+                .when(step["truncated"] == true, |el| {
+                    el.child(notice::note(tr("ai.step.cut"), cx))
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// A call inside an open group: what it was and how it went, on one line. A click opens it.
+    fn step(&self, index: usize, entry: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let id = field(entry, "id").to_owned();
+        let opens = entry["kind"] == "tool" && !id.is_empty();
+        let details = self.step_details(&id, cx);
         let state = entry["health"]["state"].as_str().unwrap_or("up");
         let (name, color) = health::appearance(state, cx);
         let detail = tool_detail(entry).to_owned();
@@ -103,18 +156,31 @@ impl AiDrawer {
             format!("{title}\n{detail}")
         };
         div()
-            .id(("ai-step", index))
             .flex()
             .flex_col()
-            .pl(px(SPACE_MD + SPACE_XS))
+            .gap(px(SPACE_XS))
+            .pl(px(SPACE_MD))
             .text_size(px(FONT_CAPTION))
             .line_height(px(LINE_CAPTION))
-            .tooltip(tip::tip(tooltip, true))
             .child(
                 div()
+                    .id(("ai-step", index))
+                    .test_support()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_SM))
+                    .px(px(SPACE_XS))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .role(Role::Button)
+                    .aria_label(title.clone())
+                    // Open, everything the tip says is right below.
+                    .when(details.is_none(), |row| row.tooltip(tip::tip(tooltip, true)))
+                    .when(opens, |row| {
+                        row.cursor_pointer()
+                            .hover(|row| row.bg(crate::theme::row_surface(cx)))
+                            .on_click(cx.listener(move |drawer, _, _, cx| drawer.toggle_step(&id, cx)))
+                    })
                     .child(icon(name).size(px(12.)).text_color(color))
                     .child(div().flex_1().min_w_0().truncate().child(title)),
             )
@@ -127,10 +193,14 @@ impl AiDrawer {
                         .child(detail),
                 )
             })
+            .children(details.map(|details| div().pl(px(12. + SPACE_SM)).child(details)))
             .into_any_element()
     }
 
-    pub(super) fn tool_entry(&self, id: String, entry: &Value, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn tool_entry(&self, index: usize, id: String, entry: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let step = field(entry, "id").to_owned();
+        let opens = entry["kind"] == "tool" && !step.is_empty();
+        let details = self.step_details(&step, cx);
         // A tool call or a question about one: what, how it went, and what can be done.
         let title = tool_title(entry).to_owned();
         let health = &entry["health"];
@@ -156,9 +226,14 @@ impl AiDrawer {
             .border_color(crate::theme::row_border(cx))
             .child(
                 div()
+                    .id(("ai-call", index))
                     .flex()
                     .items_center()
                     .gap(px(SPACE_SM))
+                    .when(opens, |row| {
+                        row.cursor_pointer()
+                            .on_click(cx.listener(move |drawer, _, _, cx| drawer.toggle_step(&step, cx)))
+                    })
                     .child(Icon::empty().path(format!("icons/{icon}.svg")).text_color(color))
                     .child(
                         div()
@@ -185,6 +260,7 @@ impl AiDrawer {
                         .child(detail.to_owned()),
                 )
             })
+            .children(details)
             .into_any_element()
     }
 
@@ -194,6 +270,7 @@ impl AiDrawer {
         let (icon, color) = health::appearance("up", cx);
         div()
             .id(("ai-tools", index))
+            .test_support()
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
@@ -205,6 +282,7 @@ impl AiDrawer {
             .text_color(crate::theme::quiet(cx))
             .hover(|style| style.bg(crate::theme::row_surface(cx)))
             .on_click(cx.listener(move |drawer, _, _, cx| {
+                drawer.stay = true;
                 if !drawer.open_runs.remove(&key) {
                     drawer.open_runs.insert(key.clone());
                 }
@@ -271,10 +349,10 @@ impl AiDrawer {
     }
 
     /// Goes on with the last request where it was cut off.
-    fn go_on(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
+    pub(super) fn go_on(&self, label: &'static str, primary: bool, cx: &mut Context<Self>) -> Button {
         Button::new("ai-retry")
             .small()
-            .primary()
+            .when(primary, |button| button.primary())
             .icon(Icon::empty().path("icons/rotate-ccw.svg"))
             .label(label)
             .disabled(self.sending)
@@ -336,16 +414,14 @@ impl AiDrawer {
                         .flex()
                         .flex_wrap()
                         .gap(px(SPACE_SM))
-                        .child(self.go_on(tr(if alone { "ai.wait.now" } else { "ai.continue" }), cx))
+                        .child(self.go_on(tr(if alone { "ai.wait.now" } else { "ai.continue" }), true, cx))
                         .when(alone, |row| {
                             row.child(
                                 Button::new("ai-stop-waiting")
                                     .small()
                                     .outline()
                                     .label(tr("ai.wait.stop"))
-                                    .on_click(cx.listener(|drawer, _, _, _| {
-                                        drawer.act("stop", json!({"sessionId": drawer.model["sessionId"]}))
-                                    })),
+                                    .on_click(cx.listener(|drawer, _, _, _| drawer.stop())),
                             )
                         }),
                 )
@@ -353,21 +429,20 @@ impl AiDrawer {
         )
     }
 
+    /// The chat's text keeps a width that reads well, however wide its page is.
+    pub(super) fn column(&self, child: impl IntoElement) -> Div {
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .when(self.workspace, |column| column.max_w(px(780.)).mx_auto())
+            .child(child)
+    }
+
     pub(super) fn timeline(&self, cx: &mut Context<Self>) -> AnyElement {
         let timeline = self.model["timeline"].as_array().map(Vec::as_slice).unwrap_or_default();
         let ready = self.model.is_object();
-        let no_agent = self.model["state"] == "no_agent";
-        let mut body = div()
-            .id(SharedString::from(format!("{}-timeline", self.prefix)))
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_SM))
-            .p(px(SPACE_MD))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll);
-        if no_agent {
+        let mut body = div().flex().flex_col().gap(px(SPACE_SM)).p(px(SPACE_MD));
+        if self.model["state"] == "no_agent" {
             body = body.child(notice::empty(
                 "bot",
                 tr("ai.empty.no_agent"),
@@ -398,71 +473,91 @@ impl AiDrawer {
                 continue;
             }
             let i = order[at];
-            // The approval itself sits on the composer, and what runs now is the live line's to say.
-            let waiting = matches!(timeline[i]["state"].as_str(), Some("pending" | "running"))
-                || (timeline[i]["kind"] == "assistant" && field(&timeline[i], "markdown").is_empty());
-            if !waiting {
-                body = body.child(self.entry(i, &timeline[i], Some(i) == last_answer, cx));
-            }
+            let entry = &timeline[i];
             at += 1;
+            if entry["kind"] == "end" {
+                body = body.child(self.ending(i, entry, at == order.len(), cx));
+                continue;
+            }
+            // The approval itself sits on the composer, and what runs now is the live line's to say.
+            let waiting = matches!(entry["state"].as_str(), Some("pending" | "running"))
+                || (entry["kind"] == "assistant" && field(entry, "markdown").is_empty());
+            if !waiting {
+                body = body.child(self.entry(i, entry, Some(i) == last_answer, cx));
+            }
         }
-        body = body.children(self.live(cx));
-        if let Some(error) = self.model["error"].as_object() {
-            let detail = error
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+        let ended = timeline.last().is_some_and(|entry| entry["kind"] == "end");
+        if let Some(detail) = self.model["error"]["detail"].as_str().filter(|_| !ended) {
             body = body.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_SM))
-                    .child(notice::warn("ai-error", &detail, cx))
-                    .when(!self.busy(), |el| {
-                        el.child(div().flex().child(self.go_on(tr("ai.retry"), cx)))
+                    .child(notice::warn("ai-error", detail, cx))
+                    .when(!self.busy() && !timeline.is_empty(), |el| {
+                        el.child(div().flex().child(self.go_on(tr("ai.retry"), true, cx)))
                     }),
             );
         }
         body = body.children(self.waiting(cx));
-        body = body.when_some(self.model["change"].as_object(), |el, change| {
-            let target = change
-                .get("target")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let undo = change.get("undo") == Some(&Value::Bool(true));
-            let id = change.get("id").cloned().unwrap_or_default();
-            el.child(
+        let reading_back = !self.following && !self.at_end(px(24.));
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
                 div()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .p(px(SPACE_SM))
+                    .id(SharedString::from(format!("{}-timeline", self.prefix)))
+                    .size_full()
                     .flex()
-                    .items_center()
-                    .gap(px(SPACE_SM))
-                    .text_size(px(FONT_CAPTION))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(trf("ai.changed", &[("target", &target)])),
-                    )
-                    .child(
-                        Button::new("ai-undo")
-                            .small()
-                            .label(tr("ai.tool.undo"))
-                            .disabled(!undo)
-                            .on_click(cx.listener(move |drawer, _, _, cx| {
-                                drawer.act("undo", json!({"changeId": id}));
-                                cx.notify();
-                            })),
-                    ),
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    // Words arriving don't take the reader back down.
+                    .on_scroll(cx.listener(|drawer, event: &ScrollEvent, _, cx| {
+                        if drawer.following && event.delta.pixel_delta(px(LINE_BODY)).y > px(0.) {
+                            drawer.stay = true;
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.column(body)),
             )
-        });
-        body.into_any_element()
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.scroll)
+                        .id(SharedString::from(format!("{}-scrollbar", self.prefix)))
+                        .mode(ScrollbarMode::Scrolling)
+                        .viewport_from_layout(),
+                ),
+            )
+            .when(reading_back, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(SPACE_SM))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div().keeps_presses().child(
+                                Button::new("ai-jump")
+                                    .small()
+                                    .outline()
+                                    .rounded(px(16.))
+                                    .bg(cx.theme().background)
+                                    .icon(icon("arrow-down"))
+                                    .label(tr("ai.jump"))
+                                    .on_click(cx.listener(|drawer, _, _, cx| {
+                                        drawer.following = true;
+                                        drawer.scroll.scroll_to_bottom();
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 }
 #[cfg(test)]
@@ -485,17 +580,20 @@ mod tests {
     #[test]
     fn a_failure_the_agent_moved_on_from_folds_and_the_last_one_stays() {
         let mut timeline = vec![
-            json!({"kind":"assistant","turnId":"a","state":"streaming","markdown":""}),
+            json!({"kind":"assistant","turnId":"a","state":"done","markdown":"First I look"}),
             json!({"kind":"tool","turnId":"a","state":"error"}),
             json!({"kind":"tool","turnId":"a","state":"done"}),
             json!({"kind":"tool","turnId":"a","state":"error"}),
         ];
         let folded = |t: &[serde_json::Value]| (1..4).map(|i| super::settled(t, i)).collect::<Vec<_>>();
-        assert_eq!(folded(&timeline), [true, true, false]);
-        timeline[0]["markdown"] = "Done another way".into();
-        timeline[0]["state"] = "error".into();
+        assert_eq!(
+            folded(&timeline),
+            [true, true, false],
+            "words before it don't settle it"
+        );
+        timeline.push(json!({"kind":"assistant","turnId":"a","state":"error","markdown":"Another way"}));
         assert!(!super::settled(&timeline, 3), "the turn itself failed there");
-        timeline[0]["state"] = "done".into();
+        timeline[4]["state"] = "done".into();
         assert_eq!(folded(&timeline), [true, true, true]);
         assert!(super::group_label(11, 2).starts_with(&super::group_label(11, 0)));
         assert_ne!(super::group_label(3, 1), super::group_label(3, 0));
@@ -517,34 +615,16 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_went_on_says_so_before_its_answer() {
+    fn words_and_calls_read_in_the_order_they_came() {
         let e = |kind: &str, turn: &str| serde_json::json!({"kind": kind, "turnId": turn});
         let timeline = [
             e("user", "t1"),
             e("assistant", "t1"),
             e("tool", "t1"),
+            e("assistant", "t1"),
             e("note", "t2"),
-            e("assistant", "t2"),
-            e("tool", "t2"),
         ];
-        assert_eq!(super::reading_order(&timeline), [0, 2, 1, 3, 5, 4]);
-        assert!(!super::settled(&timeline, 3), "a note never folds with the calls");
-    }
-
-    #[test]
-    fn each_answer_reads_after_what_its_turn_did() {
-        let e = |kind: &str, turn: &str| serde_json::json!({"kind": kind, "turnId": turn});
-        let timeline = [
-            e("user", "t1"),
-            e("assistant", "t1"),
-            e("tool", "t1"),
-            e("confirmation", "t1"),
-            e("tool", "t1"),
-            e("user", "t2"),
-            e("assistant", "t2"),
-            e("tool", "t2"),
-        ];
-        assert_eq!(super::reading_order(&timeline), [0, 2, 3, 4, 1, 5, 7, 6]);
-        assert_eq!(super::reading_order(&timeline[..2]), [0, 1]);
+        assert_eq!(super::reading_order(&timeline), [0, 1, 2, 3, 4]);
+        assert!(!super::settled(&timeline, 4), "a note never folds with the calls");
     }
 }

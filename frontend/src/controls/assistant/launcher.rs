@@ -14,11 +14,13 @@ pub(super) const BUTTON: f32 = 44.;
 pub(super) const INSET: f32 = 12.;
 pub(super) const BOTTOM: f32 = 52.;
 pub(super) const GAP: f32 = 8.;
+/// At rest it is in the bottom bar, where it covers nothing of the page.
+pub const DOCKED: f32 = 34.;
+const BAR: f32 = CONTROL_HEIGHT + 2. * SPACE_SM;
 
 #[derive(Default)]
 pub struct AiLauncher {
     pub drawer: Option<Entity<AiDrawer>>,
-    pub expand_draft: Option<(String, Option<String>)>,
     anchor: Option<Point<f32>>,
     press: Option<Press>,
     pub(crate) status: Value,
@@ -56,14 +58,32 @@ fn anchor(position: Point<Pixels>, viewport: Size<Pixels>) -> Point<f32> {
 
 fn button_position(anchor: Option<Point<f32>>, viewport: Size<Pixels>) -> Point<Pixels> {
     let span = travel(viewport);
-    let offset = match anchor {
-        Some(ratio) => point(span.x * ratio.x, span.y * ratio.y),
-        None => point((span.x - 8.).max(0.), (span.y - 4.).max(0.)),
-    };
-    point(px(INSET + offset.x.round()), px(INSET + offset.y.round()))
+    match anchor {
+        Some(ratio) => point(
+            px(INSET + (span.x * ratio.x).round()),
+            px(INSET + (span.y * ratio.y).round()),
+        ),
+        None => point(
+            viewport.width - px(crate::theme::PAGE_PAD_X + DOCKED),
+            viewport.height - px((BAR + DOCKED) / 2.),
+        ),
+    }
+}
+
+/// Where the chat hangs from: the button, or the bottom bar's edge above it.
+fn chat_corner(anchor: Option<Point<f32>>, viewport: Size<Pixels>) -> Point<Pixels> {
+    let at = button_position(anchor, viewport);
+    match anchor {
+        Some(_) => at,
+        None => point(at.x + px(DOCKED - BUTTON), viewport.height - px(BOTTOM)),
+    }
 }
 
 impl AiLauncher {
+    pub fn docked(&self) -> bool {
+        self.anchor.is_none()
+    }
+
     pub fn set_status(&mut self, status: &Value, cx: &mut Context<Self>) {
         if status.is_object() && self.status != *status {
             self.status = status.clone();
@@ -71,10 +91,16 @@ impl AiLauncher {
         }
     }
 
-    fn move_button(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+    fn move_button(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(position) = self.press.as_mut().and_then(|press| press.moved(position)) {
-            let next = Some(anchor(position, window.viewport_size()));
+            let viewport = window.viewport_size();
+            // Let go over the bottom bar, it goes back to its place there.
+            let next = (position.y + px(BUTTON / 2.) < viewport.height - px(BAR)).then(|| anchor(position, viewport));
             if next != self.anchor {
+                if next.is_some() != self.anchor.is_some() {
+                    // The bottom bar keeps room for it, or doesn't.
+                    window.refresh();
+                }
                 self.anchor = next;
                 cx.notify();
             }
@@ -109,7 +135,7 @@ impl Render for AiLauncher {
         };
         let mut layer = div().absolute().inset_0();
         if let Some(drawer) = &self.drawer {
-            let layout = resize::Layout::new(at, viewport, self.panel);
+            let layout = resize::Layout::new(chat_corner(self.anchor, viewport), viewport, self.panel);
             let bounds = layout.bounds;
             // A press outside closes it, but not one on its own menus where they hang past its edge.
             layer = layer
@@ -140,7 +166,7 @@ impl Render for AiLauncher {
             .absolute()
             .left(at.x)
             .top(at.y)
-            .size(px(BUTTON))
+            .size(px(if self.docked() { DOCKED } else { BUTTON }))
             .occlude()
             .cursor_pointer()
             .flex()
@@ -149,7 +175,7 @@ impl Render for AiLauncher {
             .rounded_full()
             .border_1()
             .border_color(if open { accent } else { cx.theme().border })
-            .shadow_md()
+            .when(!self.docked(), |fab| fab.shadow_md())
             .bg(if open { accent } else { surface })
             .text_color(if open {
                 cx.theme().primary_foreground
@@ -162,9 +188,11 @@ impl Render for AiLauncher {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    // Out of the bar it is bigger, around the same middle.
+                    let grows = px(if this.docked() { (BUTTON - DOCKED) / 2. } else { 0. });
                     this.press = Some(Press {
                         pointer: event.position,
-                        button: at,
+                        button: at - point(grows, grows),
                         dragged: false,
                     });
                     cx.notify();
@@ -177,13 +205,17 @@ impl Render for AiLauncher {
                     window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
                 }
             })
-            .child(Icon::empty().path("icons/sparkles.svg").size(px(20.)))
+            .child(
+                Icon::empty()
+                    .path("icons/sparkles.svg")
+                    .size(px(if self.docked() { 16. } else { 20. })),
+            )
             .when_some(state, |fab, state| {
                 fab.child(
                     div()
                         .absolute()
-                        .right(px(4.))
-                        .bottom(px(4.))
+                        .right(px(if self.docked() { 0. } else { 4. }))
+                        .bottom(px(if self.docked() { 0. } else { 4. }))
                         .size(px(12.))
                         .rounded_full()
                         .border_2()
@@ -217,7 +249,7 @@ impl Render for AiLauncher {
 
 #[cfg(test)]
 mod tests {
-    use super::{anchor, button_position, Press, BOTTOM, BUTTON, GAP, INSET};
+    use super::{anchor, button_position, chat_corner, Press, BAR, BOTTOM, BUTTON, DOCKED, GAP, INSET};
     use gpui_kit::{point, px, size};
 
     #[test]
@@ -236,7 +268,15 @@ mod tests {
     fn dragging_outside_the_window_and_resizing_keep_the_button_in_reach() {
         let wide = size(px(1280.), px(820.));
         let narrow = size(px(620.), px(760.));
-        assert_eq!(button_position(None, wide), point(px(1216.), px(720.)));
+        for viewport in [wide, narrow] {
+            // Docked: inside the bottom bar, with the chat right above it.
+            let at = button_position(None, viewport);
+            assert!(at.y >= viewport.height - px(BAR) && at.y + px(DOCKED) <= viewport.height);
+            assert!(at.x + px(DOCKED) <= viewport.width);
+            let chat = super::resize::Layout::new(chat_corner(None, viewport), viewport, Default::default()).bounds;
+            assert_eq!(chat.bottom(), viewport.height - px(BOTTOM + GAP));
+            assert_eq!(chat.right(), at.x + px(DOCKED));
+        }
         let start = point(px(962.), px(318.));
         let relative = anchor(start, wide);
         for viewport in [wide, narrow, wide] {

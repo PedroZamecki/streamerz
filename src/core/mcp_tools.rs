@@ -56,6 +56,7 @@ pub enum Class {
 }
 
 const READ: &[&str] = &[
+    "ask_streamer",
     "setup_overview",
     "doctor",
     "agents",
@@ -255,7 +256,10 @@ pub fn category(name: &str) -> &'static str {
     if name.starts_with("core_") || matches!(name, "prompts" | "answer_prompt" | "connection" | "status" | "log") {
         return "core";
     }
-    if matches!(name, "ai_context" | "catalog" | "agents" | "agent_setup") {
+    if matches!(
+        name,
+        "ai_context" | "catalog" | "agents" | "agent_setup" | "ask_streamer"
+    ) {
         return "assistant";
     }
     if matches!(

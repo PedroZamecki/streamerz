@@ -34,6 +34,12 @@ gpui_kit::actions!(
     ]
 );
 
+/// Opens a page at something of it (`page` or its `domain`, the `view` to read it with, a table's `row`):
+/// what the assistant changed, or a link in its answer.
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = streamerz, no_json)]
+pub struct OpenPage(pub Value);
+
 /// A picture the app is built with, by the path the window loads it from: a platform's logo
 /// (`brands/twitch.svg`), a badge (`badges/kick-vip.svg`) or a Lucide icon (`icons/heart.svg`).
 /// Overlay pages are served the same ones, so they are in the program once.
@@ -177,6 +183,8 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         this.window_bounds_changed(window, cx);
                     })
                     .detach();
+                    cx.observe_window_activation(window, |this: &mut Frontend, window, _| this.in_use(window))
+                        .detach();
                     Frontend::new(
                         ready["navigation"].clone(),
                         ready["title"].as_str().unwrap_or("Streamerz").to_owned(),

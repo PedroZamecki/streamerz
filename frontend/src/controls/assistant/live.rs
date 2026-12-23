@@ -74,7 +74,7 @@ impl AiDrawer {
     pub(super) fn live(&self, cx: &App) -> Option<AnyElement> {
         let live = &self.model["activity"]["live"];
         // A question has its own card, on the message box.
-        if !live.is_object() || live["phase"] == "asking" {
+        if !live.is_object() || live["phase"] == "asking" || !self.busy() {
             return None;
         }
         let now = now_ms();
@@ -143,7 +143,8 @@ impl AiDrawer {
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_XS))
-                .py(px(SPACE_XS))
+                .px(px(SPACE_MD))
+                .pb(px(SPACE_SM))
                 .text_size(px(FONT_CAPTION))
                 .line_height(px(LINE_CAPTION))
                 .tooltip(tip::tip(doing, true))

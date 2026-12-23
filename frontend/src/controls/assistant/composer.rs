@@ -34,6 +34,7 @@ impl AiDrawer {
             ("confirm", "shield", tr("ai.mode.ask"), tr("ai.mode.confirm_about")),
             ("direct", "zap", tr("ai.mode.direct"), tr("ai.mode.direct_about")),
             ("full", "circle-alert", tr("ai.mode.full"), tr("ai.mode.full_about")),
+            ("plan", "list-checks", tr("ai.mode.plan"), tr("ai.mode.plan_about")),
         ];
         let (mode, name, label, about) = modes
             .iter()
@@ -179,6 +180,10 @@ impl AiDrawer {
                 tool("ai-recipes", "book-open", tr("ai.recipes"))
                     .on_click(cx.listener(|d, _, w, cx| d.open(Menu::Recipes, w, cx))),
             )
+            .child(
+                tool("ai-attach", "paperclip", tr("ai.files.attach"))
+                    .on_click(cx.listener(|d, _, w, cx| d.pick_files(w, cx))),
+            )
             .child(self.context_chip(cx));
         if let Some(recipe) = self.selected_recipe() {
             let label = field(recipe, "label").to_owned();
@@ -205,17 +210,69 @@ impl AiDrawer {
                     ),
             );
         }
-        let send = if self.busy() {
-            tool("ai-stop", "square", tr("ai.stop"))
-                .outline()
-                .on_click(cx.listener(|d, _, _, _| d.act("stop", json!({}))))
-        } else {
-            tool("ai-send", "arrow-up", tr("ai.send"))
-                .primary()
-                .disabled(self.sending || !self.model.is_object())
-                .tooltip(tr("ai.composer.hint"))
-                .on_click(cx.listener(|d, _, w, cx| d.send(w, cx)))
-        };
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.files.is_empty();
+        let round = |button: Button| button.w(px(CONTROL_HEIGHT)).h(px(CONTROL_HEIGHT)).px_0().rounded_full();
+        // While it works an empty box can only stop it, and words can also wait or go in.
+        let stop = self.busy().then(|| {
+            round(tool("ai-stop", "square", tr("ai.stop")).outline())
+                .disabled(self.model["state"] == "stopping")
+                .on_click(cx.listener(|d, _, _, _| d.stop()))
+        });
+        let send = (!self.busy() || !empty).then(|| {
+            round(tool("ai-send", "arrow-up", tr("ai.send")).primary())
+                .disabled(self.sending || self.attaching > 0 || !self.model.is_object())
+                .tooltip(tr(if self.busy() {
+                    "ai.composer.queue_hint"
+                } else {
+                    "ai.composer.hint"
+                }))
+                .on_click(cx.listener(|d, _, w, cx| d.send(false, w, cx)))
+        });
+        let view = cx.entity().downgrade();
+        let above: Vec<AnyElement> = [self.elsewhere(cx), self.queue(cx), self.room(cx)]
+            .into_iter()
+            .flatten()
+            .collect();
+        div()
+            .child(
+                div()
+                    .px(px(SPACE_MD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_XS))
+                    .when(!above.is_empty(), |list| list.pb(px(SPACE_SM)))
+                    .children(above),
+            )
+            .child(self.message_box(chips, stop, send, view, agent, label, level, model_tip, cx))
+    }
+
+    /// How full the chat is, once that slows it down.
+    fn room(&self, cx: &App) -> Option<AnyElement> {
+        let used = self.model["room"]["used"].as_f64()?;
+        let of = self.model["room"]["of"].as_f64().filter(|of| *of > 0.)?;
+        let percent = (used / of * 100.).round().min(100.);
+        (percent >= 70.).then(|| {
+            div()
+                .id("ai-room")
+                .test_support()
+                .child(notice::note(&trf("ai.room", &[("percent", &percent.to_string())]), cx))
+                .into_any_element()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn message_box(
+        &self,
+        chips: Div,
+        stop: Option<Button>,
+        send: Option<Button>,
+        view: WeakEntity<Self>,
+        agent: &Value,
+        label: &str,
+        level: Option<String>,
+        model_tip: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .mx(px(SPACE_SM))
             .mb(px(SPACE_SM))
@@ -228,11 +285,35 @@ impl AiDrawer {
             .flex()
             .flex_col()
             .gap(px(SPACE_XS))
+            .children(self.editing_bar(cx))
             .child(chips)
+            .children(self.attached_row(cx))
             .child(
-                Textarea::new(&self.composer)
-                    .aria_label(tr("ai.composer.placeholder"))
-                    .appearance(false),
+                div()
+                    .capture_action(cx.listener(|d, _: &MoveUp, w, cx| d.arrow(true, w, cx)))
+                    .capture_action(cx.listener(|d, _: &MoveDown, w, cx| d.arrow(false, w, cx)))
+                    .capture_action(cx.listener(|d, _: &IndentInline, w, cx| {
+                        if d.picks_name() {
+                            cx.stop_propagation();
+                            d.take_name(None, w, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(|d, _: &MovePageUp, _, cx| {
+                        cx.stop_propagation();
+                        d.scroll_by(-1., cx);
+                    }))
+                    .capture_action(cx.listener(|d, _: &MovePageDown, _, cx| {
+                        cx.stop_propagation();
+                        d.scroll_by(1., cx);
+                    }))
+                    .child(
+                        Textarea::new(&self.composer)
+                            .aria_label(tr("ai.composer.placeholder"))
+                            .appearance(false)
+                            .on_paste(move |item, _, cx| {
+                                view.update(cx, |drawer, cx| drawer.paste(item, cx)).unwrap_or(false)
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -269,7 +350,18 @@ impl AiDrawer {
                         ),
                     )
                     .child(self.mode(cx))
-                    .child(send.w(px(CONTROL_HEIGHT)).h(px(CONTROL_HEIGHT)).px_0().rounded_full()),
+                    .children(stop)
+                    .children(send),
             )
+    }
+
+    /// Up and Down in the message box: through the names while they are listed, else through what was sent.
+    fn arrow(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picks_name() {
+            cx.stop_propagation();
+            self.move_name(!up, cx);
+        } else if self.recall(up, window, cx) {
+            cx.stop_propagation();
+        }
     }
 }

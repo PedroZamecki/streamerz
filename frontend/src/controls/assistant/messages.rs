@@ -73,18 +73,10 @@ pub(super) fn only_words(old: &Value, new: &Value) -> bool {
 }
 
 impl AiDrawer {
-    /// Puts a sent request back in the message box to change it and send it again.
-    fn edit(&mut self, index: usize, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let entry = &self.model["timeline"][index];
-        self.recipe = entry["recipeId"]
-            .as_str()
-            .filter(|_| entry["text"] == text)
-            .map(str::to_owned);
-        cx.notify();
-        self.composer.update(cx, |input, cx| {
-            input.set_value(text.to_owned(), window, cx);
-            input.focus(window, cx);
-        });
+    /// Puts words of the chat in the message box, quoted, to ask about them.
+    fn quote(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let quoted: Vec<String> = words.trim().lines().map(|line| format!("> {line}")).collect();
+        self.draft(&format!("{}\n", quoted.join("\n")), window, cx);
     }
 
     /// Keep actions beside the text so hidden buttons never leave blank lines between turns.
@@ -110,11 +102,10 @@ impl AiDrawer {
             .child(button(0, "copy", tr("ai.copy")).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
             }));
-        if user {
-            let text = text.clone();
+        if user && !self.busy() {
             bar = bar.child(
                 button(1, "pencil", tr("ai.edit"))
-                    .on_click(cx.listener(move |drawer, _, window, cx| drawer.edit(index, &text, window, cx))),
+                    .on_click(cx.listener(move |drawer, _, window, cx| drawer.edit(index, window, cx))),
             );
         } else if last && !self.busy() {
             bar = bar.child(
@@ -137,6 +128,7 @@ impl AiDrawer {
         let bar = self.message_bar(index, &text, user, last, cx);
         let view = cx.entity().downgrade();
         let retry = last && !user && !self.busy();
+        let edits = user && !self.busy();
         div()
             .id(("ai-msg", index))
             .test_support()
@@ -149,18 +141,27 @@ impl AiDrawer {
             .min_w_0()
             .child(body)
             .child(bar)
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, window, cx| {
                 let item = |label: &'static str, icon: &str| {
                     PopupMenuItem::new(label).icon(Icon::empty().path(format!("icons/{icon}.svg")))
                 };
                 let copy = text.clone();
+                // What is selected in the chat can be copied alone, or asked about.
+                let picked = gpui_kit::base::TextSelection::selected_text(window, cx);
+                let mut menu = menu;
+                if !picked.trim().is_empty() {
+                    let view = view.clone();
+                    menu = menu.item(item(tr("ai.ask_about"), "quote").on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |drawer, cx| drawer.quote(&picked, window, cx));
+                    }));
+                }
                 let mut menu = menu.item(item(tr("ai.copy"), "copy").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
                 }));
-                if user {
-                    let (view, text) = (view.clone(), text.clone());
+                if edits {
+                    let view = view.clone();
                     menu = menu.item(item(tr("ai.edit"), "pencil").on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |drawer, cx| drawer.edit(index, &text, window, cx));
+                        let _ = view.update(cx, |drawer, cx| drawer.edit(index, window, cx));
                     }));
                 } else if retry {
                     let view = view.clone();
@@ -178,17 +179,26 @@ impl AiDrawer {
         match entry["kind"].as_str().unwrap_or_default() {
             "user" => {
                 let text = SharedString::from(field(entry, "text").to_owned());
-                let bubble = div()
+                let words = div()
                     .id(SharedString::from(id.clone()))
                     .min_w_0()
-                    .max_w(relative(0.85))
+                    .max_w_full()
                     .px(px(SPACE_MD))
                     .py(px(SPACE_SM))
                     .rounded(px(16.))
                     .bg(crate::theme::badge_bg(cx))
-                    .child(markdown::plain(&id, &text))
+                    .child(markdown::plain(&id, &text));
+                let body = div()
+                    .min_w_0()
+                    .max_w(relative(0.85))
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(SPACE_XS))
+                    .children(self.sent_files(index, items(entry, "files"), cx))
+                    .child(words)
                     .into_any_element();
-                self.with_actions(index, text, true, false, bubble, cx)
+                self.with_actions(index, text, true, false, body, cx)
             }
             "assistant" => {
                 let text = field(entry, "markdown");
@@ -228,7 +238,8 @@ impl AiDrawer {
                 .child(icon("rotate-ccw").size(px(12.)))
                 .child(div().flex_1().min_w_0().child(field(entry, "text").to_owned()))
                 .into_any_element(),
-            _ => self.tool_entry(id, entry, cx),
+            "question" => self.answered(id, entry, cx),
+            _ => self.tool_entry(index, id, entry, cx),
         }
     }
 }

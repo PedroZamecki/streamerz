@@ -132,6 +132,25 @@ pub fn toast(t: Toast, clicked: impl FnOnce(&Toast) + 'static) {
     });
 }
 
+/// A notification that does something when it is clicked.
+pub fn clickable(title: &str, text: &str, clicked: impl FnOnce() + 'static) {
+    if SILENCED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let toast = Toast {
+        title: title.to_owned(),
+        text: text.to_owned(),
+        ..Toast::default()
+    };
+    tokio::task::spawn_local(async move {
+        match show_toast(&toast).await {
+            Ok(true) => clicked(),
+            Ok(false) => {}
+            Err(error) => crate::warn(format!("Notification ({}): {error}", toast.title)),
+        }
+    });
+}
+
 /// How long a toast is listened to for a click (it may wait in the notification list).
 const TOAST_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
 

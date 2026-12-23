@@ -26,13 +26,22 @@ pub(super) struct Choice<'a> {
     pub label: &'a str,
     pub about: &'a str,
     pub checked: bool,
+    /// Where a search found its words in a chat.
+    pub snippet: &'a str,
 }
 
-fn choices<'a>(model: &'a Value, kind: Menu, query: &str, rail: &models::Rail) -> Vec<Choice<'a>> {
+pub(super) fn choices<'a>(
+    model: &'a Value,
+    kind: Menu,
+    query: &str,
+    rail: &models::Rail,
+    found: &'a Value,
+) -> Vec<Choice<'a>> {
     let query = query.trim().to_lowercase();
     let mut choices = Vec::new();
     let mut add = |choice: Choice<'a>| {
         if query.is_empty()
+            || !choice.snippet.is_empty()
             || [choice.group, choice.label, choice.about, field(choice.item, "id")]
                 .iter()
                 .any(|s| s.to_lowercase().contains(&query))
@@ -51,14 +60,25 @@ fn choices<'a>(model: &'a Value, kind: Menu, query: &str, rail: &models::Rail) -
                     label: field(item, "label"),
                     about: field(item, "about"),
                     checked: false,
+                    snippet: "",
                 });
             }
         }
         Menu::Chats => {
+            let snippet = |id: &Value| {
+                let chats = items(found, "chats").iter().filter(|_| query.chars().count() > 1);
+                chats
+                    .into_iter()
+                    .find(|chat| chat["id"] == *id)
+                    .map(|chat| field(chat, "snippet"))
+            };
             for item in items(model, "sessions") {
                 add(Choice {
                     group: "",
-                    agent: None,
+                    snippet: snippet(&item["id"]).unwrap_or_default(),
+                    agent: items(model, "agents")
+                        .iter()
+                        .find(|agent| agent["id"] == item["agentId"]),
                     item,
                     label: field(item, "title"),
                     about: field(item, "shownAt"),
@@ -100,11 +120,21 @@ impl AiDrawer {
                 InputEvent::Change => {
                     picker.selected = 0;
                     picker.scroll.set_offset(Point::default());
+                    if picker.kind == Menu::Chats {
+                        let query = picker.input.read(cx).value();
+                        drawer.find_chats(&query);
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
                     let kind = picker.kind;
-                    let list = choices(&drawer.model, kind, &picker.input.read(cx).value(), &picker.rail);
+                    let list = choices(
+                        &drawer.model,
+                        kind,
+                        &picker.input.read(cx).value(),
+                        &picker.rail,
+                        &drawer.found,
+                    );
                     if let Some(choice) = list.get(picker.selected) {
                         let id = field(choice.item, "id").to_owned();
                         let agent = choice.agent.map(|a| field(a, "id").to_owned());
@@ -154,7 +184,7 @@ impl AiDrawer {
     ) {
         match kind {
             Menu::Models => self.pick_model(agent.unwrap_or_default(), id),
-            Menu::Chats => self.act("select_chat", json!({"sessionId":id})),
+            Menu::Chats => self.go_to(Some(id), window, cx),
             Menu::Recipes => self.use_recipe(id, window, cx),
         }
         self.back(window, cx);
@@ -184,6 +214,9 @@ impl AiDrawer {
                 tr("btn.edit")
             };
             commands.push(json!({"label":edit}));
+            if kind == Menu::Chats {
+                commands.push(json!({"label":tr("ai.copy_chat")}));
+            }
             commands.push(json!({"label":tr("btn.delete")}));
         }
         if kind == Menu::Models && !item.is_null() {
@@ -209,23 +242,47 @@ impl AiDrawer {
                     drawer.editing_recipe = Some(id.clone());
                     drawer.act("recipe_read", json!({"id":id}));
                 }
-                rows::Action::Custom(2) => drawer.confirm_delete(kind, &id, &title, window, cx),
+                rows::Action::Custom(2) if kind == Menu::Chats => drawer.act("copy_chat", json!({"sessionId":id})),
+                rows::Action::Custom(_) => drawer.confirm_delete(kind, &id, &title, window, cx),
                 _ => {}
             });
         });
         (menu_model, handler)
     }
 
-    fn choice_row(&self, index: usize, choice: Choice<'_>, picker: &Picker, cx: &mut Context<Self>) -> AnyElement {
-        let kind = picker.kind;
+    /// A recipe or a chat. `picker`: the list it is in, none for the column of chats.
+    pub(super) fn choice_row(
+        &self,
+        index: usize,
+        choice: Choice<'_>,
+        kind: Menu,
+        picker: Option<&Picker>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (menu_model, handler) = Self::commands(&self.model, kind, choice, cx);
         let click = handler.clone();
+        let chats = kind == Menu::Chats;
+        // The list's row the keys are on; in the column, the chat on screen.
+        let selected = picker.map_or(choice.checked, |picker| index == picker.selected);
+        let tone = if chats { sessions::chat_tone(choice.item) } else { "" };
+        let quiet = crate::theme::quiet(cx);
+        let about = if choice.snippet.is_empty() {
+            // What it is doing matters more than when it was last used, and both don't fit.
+            if tone.is_empty() {
+                choice.about
+            } else {
+                ""
+            }
+        } else {
+            choice.snippet
+        };
         let mut line = div()
-            .id(("ai-choice", index))
+            .id((if picker.is_some() { "ai-choice" } else { "ai-chat" }, index))
             .test_support()
+            .group("ai-choice")
             .role(Role::ListBoxOption)
             .aria_label(choice.label.to_owned())
-            .aria_selected(index == picker.selected)
+            .aria_selected(selected)
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
@@ -236,29 +293,74 @@ impl AiDrawer {
             .py(px(SPACE_XS))
             .rounded(cx.theme().radius)
             .cursor_pointer()
-            .when(index == picker.selected, |r| r.bg(crate::theme::nav_selected_bg(cx)))
+            .when(selected, |r| r.bg(crate::theme::nav_selected_bg(cx)))
             .hover(|r| r.bg(crate::theme::row_surface_hover(cx)))
             .on_click(move |_, window, cx| click(rows::Action::Custom(0), 0, window, cx))
-            .child(icon(choice.item["icon"].as_str().unwrap_or("history")).text_color(crate::theme::icon_tone(cx)))
+            .child(match choice.agent.filter(|_| chats) {
+                Some(agent) => div().flex_shrink_0().child(logo(agent, cx)).into_any_element(),
+                None => icon(choice.item["icon"].as_str().unwrap_or("history"))
+                    .text_color(crate::theme::icon_tone(cx))
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().child(choice.label.to_owned()))
-                    .when(!choice.about.is_empty(), |el| el.child(notice::note(choice.about, cx))),
+                    .child(
+                        div()
+                            .when(chats, |title| title.truncate())
+                            .child(choice.label.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(SPACE_XS))
+                            .text_size(px(FONT_CAPTION))
+                            .line_height(px(LINE_CAPTION))
+                            .text_color(quiet)
+                            .when(!tone.is_empty(), |line| {
+                                line.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(crate::theme::health(tone, cx))
+                                        .child(field(choice.item, "stateText").to_owned()),
+                                )
+                            })
+                            .when(!about.is_empty(), |line| {
+                                line.child(
+                                    div()
+                                        .min_w_0()
+                                        .map(|text| match (chats, choice.snippet.is_empty()) {
+                                            (true, true) => text.truncate(),
+                                            (true, false) => text.line_clamp(2),
+                                            _ => text,
+                                        })
+                                        .child(about.to_owned()),
+                                )
+                            }),
+                    ),
             )
-            .when(choice.checked, |r| r.child(icon("check")));
-        if index == picker.selected {
+            .when(choice.checked && picker.is_some(), |r| r.child(icon("check")));
+        if let Some(picker) = picker.filter(|_| selected) {
             line = line.children(picker.key_menu.element());
         }
-        if kind == Menu::Chats || choice.item["custom"] == true {
+        if chats || choice.item["custom"] == true {
             let model = menu_model.clone();
             let more = handler.clone();
             line = line.child(
-                div().occlude().child(
-                    tool(("ai-more", index), "ellipsis", tr("ai.ui.more"))
+                div()
+                    .keeps_presses()
+                    .when(picker.is_none(), |more| {
+                        more.invisible().group_hover("ai-choice", |style| style.visible())
+                    })
+                    .child(
+                        tool(
+                            (if picker.is_some() { "ai-more" } else { "ai-chat-more" }, index),
+                            "ellipsis",
+                            tr("ai.ui.more"),
+                        )
                         .dropdown_menu(move |menu, window, cx| rows::row_menu(&model, &more, 0, menu, window, cx)),
-                ),
+                    ),
             );
         }
         line.context_menu(move |menu, window, cx| rows::row_menu(&menu_model, &handler, 0, menu, window, cx))
@@ -271,7 +373,13 @@ impl AiDrawer {
             Menu::Chats => tr("ai.sessions"),
             Menu::Recipes => tr("ai.recipes"),
         };
-        let list = choices(&self.model, picker.kind, &picker.input.read(cx).value(), &picker.rail);
+        let list = choices(
+            &self.model,
+            picker.kind,
+            &picker.input.read(cx).value(),
+            &picker.rail,
+            &self.found,
+        );
         let count = list.len();
         let models = picker.kind == Menu::Models;
         let body = if models {
@@ -285,18 +393,16 @@ impl AiDrawer {
             .test_support()
             .absolute()
             .left(px(SPACE_SM))
+            .right(px(SPACE_SM))
             .map(|el| {
-                if models {
+                if picker.kind == Menu::Chats {
+                    // Under the button that opened it, as tall as its chats.
+                    el.top(px(40.)).max_h((host.height - px(60.)).clamp(px(240.), px(460.)))
+                } else {
                     // Its parent is the message box, which stays in sight.
                     el.bottom(relative(1.))
-                        .right(px(SPACE_SM))
-                        .max_w(px(520.))
-                        .h((host.height - px(150.)).clamp(px(240.), px(340.)))
-                } else {
-                    el.top(px(SPACE_SM))
-                        .bottom(px(SPACE_SM))
-                        .w(relative(0.94))
-                        .max_w(px(440.))
+                        .max_w(px(if models { 520. } else { 440. }))
+                        .h((host.height - px(150.)).clamp(px(240.), px(if models { 340. } else { 420. })))
                 }
             })
             .occlude()
@@ -312,7 +418,7 @@ impl AiDrawer {
             .capture_key_down(cx.listener(move |drawer, event: &KeyDownEvent, window, cx| {
                 if let Some(p) = &mut drawer.picker {
                     if rows::KeyMenu::wanted(&event.keystroke) {
-                        let list = choices(&drawer.model, p.kind, &p.input.read(cx).value(), &p.rail);
+                        let list = choices(&drawer.model, p.kind, &p.input.read(cx).value(), &p.rail, &drawer.found);
                         if let Some(&choice) = list.get(p.selected) {
                             let (model, handler) = Self::commands(&drawer.model, p.kind, choice, cx);
                             p.key_menu.open(
@@ -333,7 +439,7 @@ impl AiDrawer {
                             .parse::<usize>()
                             .ok()
                             .filter(|n| (1..=9).contains(n));
-                        let list = choices(&drawer.model, p.kind, &p.input.read(cx).value(), &p.rail);
+                        let list = choices(&drawer.model, p.kind, &p.input.read(cx).value(), &p.rail, &drawer.found);
                         if let Some(choice) = place.and_then(|n| list.get(n - 1)) {
                             let id = field(choice.item, "id").to_owned();
                             let agent = choice.agent.map(|a| field(a, "id").to_owned());
@@ -412,7 +518,7 @@ impl AiDrawer {
                         .child(group.to_owned()),
                 );
             }
-            body = body.child(row.child(self.choice_row(index, choice, picker, cx)));
+            body = body.child(row.child(self.choice_row(index, choice, picker.kind, Some(picker), cx)));
         }
         body.into_any_element()
     }

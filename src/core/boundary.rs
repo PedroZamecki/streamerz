@@ -86,7 +86,7 @@ fn whatever_can_drop_goes_through_what_recovers() {
         for entry in std::fs::read_dir(folder).unwrap().flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() {
+            if path.is_dir() && name != "tests" {
                 check(&path, found);
             }
             let tests = ["boundary.rs", "tests.rs", "mock.rs", "fakes.rs"];

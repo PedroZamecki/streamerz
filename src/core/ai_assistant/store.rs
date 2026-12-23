@@ -16,6 +16,7 @@ struct Saving<'a> {
     going: bool,
     next: u64,
     active: &'a Option<String>,
+    unsent: &'a chats::Typed,
     sessions: &'a [Session],
 }
 
@@ -23,6 +24,8 @@ struct Saving<'a> {
 struct Saved {
     next: u64,
     active: Option<String>,
+    #[serde(default)]
+    unsent: chats::Typed,
     sessions: Vec<Session>,
 }
 
@@ -74,11 +77,12 @@ pub(super) fn save(assistant: &mut Assistant) {
     let going = assistant
         .sessions
         .iter()
-        .any(|chat| chat.running.is_some() || chat.waits());
+        .any(|chat| chat.running.is_some() || chat.waits() || !chat.queued.is_empty() && !chat.held);
     let saving = Saving {
         going,
         next: assistant.next,
         active: &assistant.active,
+        unsent: &assistant.unsent,
         sessions: &assistant.sessions,
     };
     if let Ok(bytes) = serde_json::to_vec(&saving) {
@@ -128,17 +132,20 @@ pub(super) fn load() -> Assistant {
         Ok(saved) => {
             assistant.next = saved.next;
             assistant.active = saved.active;
+            assistant.unsent = saved.unsent;
             assistant.sessions = saved.sessions;
             // One opened and never used isn't worth finding again.
             let active = assistant.active.clone();
-            assistant
-                .sessions
-                .retain(|chat| !chat.entries.is_empty() || Some(&chat.id) == active.as_ref());
+            assistant.sessions.retain(|chat| {
+                let used = !chat.entries.is_empty() || !chat.queued.is_empty() || !chat.draft.is_empty();
+                used || Some(&chat.id) == active.as_ref()
+            });
             let now = crate::fmt::now_ms();
             assistant
                 .sessions
                 .iter_mut()
                 .for_each(|chat| recovery::after_restart(chat, now));
+            files::sweep(&assistant);
         }
         Err(error) => {
             let aside = path.with_extension("json.damaged");

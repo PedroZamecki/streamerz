@@ -2,6 +2,8 @@ use super::*;
 use notify::{Sound, PLAYED};
 use std::cell::Cell;
 
+mod talk;
+
 #[test]
 fn a_question_names_the_change_not_only_the_tool() {
     assert_eq!(
@@ -154,8 +156,9 @@ fn a_turn_streams_into_one_ordered_timeline_with_the_page_attached() {
             .iter()
             .map(|e| e["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(kinds, ["user", "assistant", "tool"]);
-        assert_eq!(model["timeline"][1]["markdown"], "Hello there");
+        assert_eq!(kinds, ["user", "assistant", "tool", "assistant", "end"]);
+        assert_eq!(model["timeline"][1]["markdown"], "Hello");
+        assert_eq!(model["timeline"][3]["markdown"], "there");
         assert_eq!(model["timeline"][1]["state"], "done");
         assert_eq!(model["timeline"][2]["state"], "done");
         assert!(model["timeline"][0]["contextSummary"]
@@ -191,7 +194,7 @@ fn a_long_build_keeps_its_question_and_answer_in_view() {
             .map(|e| e["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds[..2], ["user", "assistant"], "{kinds:?}");
-        assert_eq!(model["timeline"][1]["markdown"], "Hello there");
+        assert_eq!(model["timeline"][1]["markdown"], "Hello");
         use_backend(None);
         shut_down();
     });
@@ -369,7 +372,10 @@ fn stop_and_disable_cancel_the_turn_close_questions_and_let_everything_go() {
         settle().await;
         let model = read(&engine, &json!({}));
         assert_eq!(model["state"], "ready", "{model}");
-        assert_eq!(model["timeline"][1]["state"], "stopped");
+        assert_eq!(
+            model["timeline"].as_array().unwrap().last().unwrap()["state"],
+            "stopped"
+        );
         assert!(
             super::super::prompts::list().is_empty(),
             "the question went with the turn"
@@ -924,6 +930,9 @@ struct Troubled {
 
 type Part = (Vec<Event>, Result<(), String>);
 
+/// The model of a turn that stays until it is told to end.
+const STAYS: &str = "stays";
+
 impl Backend for Troubled {
     fn run(
         &self,
@@ -939,9 +948,9 @@ impl Backend for Troubled {
                 stop.notified().await;
                 return std::future::pending().await;
             };
-            let waits = events
-                .iter()
-                .any(|event| matches!(event, Event::Limit { waiting: true, .. }));
+            let waits = events.iter().any(|event| {
+                matches!(event, Event::Limit { waiting: true, .. }) || *event == Event::Model(STAYS.into())
+            });
             events.into_iter().for_each(|event| sink(event));
             if waits {
                 stop.notified().await;
@@ -1042,7 +1051,11 @@ fn a_lost_connection_goes_on_by_itself_and_repeats_nothing() {
             .filter_map(|e| e["kind"].as_str())
             .collect();
         // The request shows once, and going on says so once.
-        assert_eq!(kinds, ["user", "assistant", "tool", "note", "assistant"], "{model}");
+        assert_eq!(
+            kinds,
+            ["user", "assistant", "tool", "note", "assistant", "end"],
+            "{model}"
+        );
         let turns = turns.borrow();
         assert_eq!(turns.len(), 3);
         // The agent goes on with its own conversation, and knows which call nobody knows the end of.
