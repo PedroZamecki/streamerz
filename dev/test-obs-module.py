@@ -159,6 +159,37 @@ def view(obs):
     check(obs.module("view_open", sceneUuid=scene, maxEdge=64)["state"] == "busy", "views are limited")
 
 
+def textures(obs, folder):
+    """Handing the picture over on the graphics card, where this one can."""
+    scene = obs.request("GetSceneList")["scenes"][0]["sceneUuid"]
+    (folder / "file").write_text("")
+    opened = obs.module("view_open", sceneUuid=scene, maxEdge=160, socket=str(folder / "file"))
+    check(opened["state"] == "ready" and "slots" not in opened, "what isn't a socket gets nothing, and the view still opens")
+    obs.module("view_close", name=opened["name"])
+    path = folder / "door"
+    with socket.socket(socket.AF_UNIX) as door:
+        door.bind(str(path))
+        door.listen()
+        door.settimeout(2)
+        opened = obs.module("view_open", sceneUuid=scene, maxEdge=160, socket=str(path))
+        check(opened["state"] == "ready", "a view opens with a socket")
+        if "slots" not in opened:
+            print("   --  this graphics card shares no textures: through memory")
+        else:
+            line, _ = door.accept()
+            mark, files, _, _ = socket.recv_fds(line, 1, 8)
+            alike = len({os.fstat(f).st_ino for f in files}) == opened["slots"] == 3
+            check(mark == b"S" and alike and opened["rowBytes"] >= 640, "three textures arrive")
+            for file in files:
+                os.close(file)
+            line.close()
+    picture = Picture(opened)
+    picture.next()
+    picture.next()
+    check(picture.seq() >= 2, "and pictures come")
+    obs.module("view_close", name=opened["name"])
+
+
 def transitions(obs):
     def names():
         return sorted(t["name"] for t in obs.module("transitions")["transitions"])
@@ -230,6 +261,7 @@ def main():
             check(version["version"] >= 3 and version["view"] and version["transitions"], f"the module answers {version}")
             aitum(obs, case)
             if case == "stock":
+                textures(obs, Path(scratch))
                 view(obs)
                 transitions(obs)
         except BaseException:

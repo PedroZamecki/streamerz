@@ -44,12 +44,13 @@ pub(super) fn offered(conn: Option<&Conn>) -> Offer {
     offer(&module::model(Some(conn)))
 }
 
-/// The view the Stream page shows: OBS's own picture unless the user picked another, when it's offered.
-pub(super) fn mode(view: &crate::StudioView, offer: Offer) -> &'static str {
-    match offer {
-        Offer::No if !view.raw => "drawn",
-        _ if view.drawn => "drawn",
-        _ => "raw",
+/// The view the Stream page shows: OBS's own picture, shared or as screenshots, unless the user picked the
+/// drawn one. Drawing the layers here can cost more than OBS itself, so that is never chosen for them.
+pub(super) fn mode(view: &crate::StudioView) -> &'static str {
+    if view.drawn {
+        "drawn"
+    } else {
+        "raw"
     }
 }
 
@@ -67,6 +68,7 @@ pub(super) async fn open(
     canvas: &str,
     scene: &str,
     edge: Option<u64>,
+    socket: Option<&str>,
     view: &crate::StudioView,
 ) -> Option<Value> {
     let before = OPEN.with_borrow_mut(|o| o.remove(canvas));
@@ -75,9 +77,12 @@ pub(super) async fn open(
     }
     let most = EDGE[usize::from(view.quality.min(2))];
     let edge = edge.unwrap_or(most).clamp(64, most);
-    let mut got = module::call(port, conn, "view_open", json!({"sceneUuid":scene,"maxEdge":edge}))
-        .await
-        .ok()?;
+    let mut ask = json!({"sceneUuid":scene,"maxEdge":edge});
+    // Where the window waits for textures. A module that doesn't know them ignores it.
+    if let Some(socket) = socket {
+        ask["socket"] = socket.into();
+    }
+    let mut got = module::call(port, conn, "view_open", ask).await.ok()?;
     if got["state"] != "ready" {
         return None;
     }
@@ -93,21 +98,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn obs_own_picture_is_shown_when_offered_unless_another_view_was_picked() {
-        let view = |raw, drawn| crate::StudioView {
-            raw,
-            drawn,
-            ..Default::default()
-        };
-        for (offer, raw, drawn, expected) in [
-            (Offer::Yes, false, false, "raw"),
-            (Offer::Yes, false, true, "drawn"),
-            (Offer::Soon, false, false, "raw"),
-            (Offer::No, false, false, "drawn"),
-            (Offer::No, true, false, "raw"),
-        ] {
-            assert_eq!(mode(&view(raw, drawn), offer), expected, "{offer:?} {raw} {drawn}");
-        }
+    fn obs_own_picture_is_shown_unless_the_drawn_view_was_picked() {
+        let mut view = crate::StudioView::default();
+        assert_eq!(mode(&view), "raw");
+        view.drawn = true;
+        assert_eq!(mode(&view), "drawn");
         assert_eq!(offer(&json!({"state":"ready","view":false})), Offer::No);
         assert_eq!(offer(&json!({"state":"checking"})), Offer::Soon);
         assert_eq!(offered(None), Offer::No);
@@ -120,21 +115,25 @@ mod tests {
             let ready = json!({"responseData":{"state":"ready","name":"/streamerz-view-1","width":1280,"height":720,"stride":5120}});
             obs.answer("CallVendorRequest#streamerz/view_open", ready);
             let view = crate::StudioView::default();
-            let got = open(&obs, "c", "feed-main", "game", Some(4000), &view).await.unwrap();
+            let got = open(&obs, "c", "feed-main", "game", Some(4000), None, &view)
+                .await
+                .unwrap();
             assert_eq!((got["edge"].as_u64(), got["fps"].as_u64()), (Some(1280), Some(30)));
-            open(&obs, "c", "feed-main", "chat", Some(500), &view).await.unwrap();
+            open(&obs, "c", "feed-main", "chat", Some(500), Some("/run/s"), &view)
+                .await
+                .unwrap();
             let asked: Vec<_> = obs
                 .requests("CallVendorRequest")
                 .iter()
                 .map(|r| (r["requestType"].as_str().unwrap().to_owned(), r["requestData"].clone()))
                 .collect();
             assert_eq!(asked[1], ("view_close".into(), json!({"name":"/streamerz-view-1"})));
-            assert_eq!(asked[2].1, json!({"sceneUuid":"chat","maxEdge":500}));
+            assert_eq!(asked[2].1, json!({"sceneUuid":"chat","maxEdge":500,"socket":"/run/s"}));
             obs.answer(
                 "CallVendorRequest#streamerz/view_open",
                 json!({"responseData":{"state":"no_scene"}}),
             );
-            assert!(open(&obs, "c", "feed-main", "gone", None, &view).await.is_none());
+            assert!(open(&obs, "c", "feed-main", "gone", None, None, &view).await.is_none());
         });
     }
 }

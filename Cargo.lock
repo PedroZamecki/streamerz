@@ -3121,6 +3121,7 @@ name = "gpui-pre-wgpu"
 version = "0.3.11"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "cosmic-text",
  "etagere",
@@ -6881,7 +6882,9 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "gpui-kit",
+ "gpui-pre-wgpu",
  "image",
+ "libc",
  "log",
  "raw-window-handle",
  "serde_json",

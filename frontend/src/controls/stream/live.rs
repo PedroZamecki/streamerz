@@ -103,7 +103,7 @@ impl Sections {
     #[cfg(test)]
     pub(crate) fn test_picture(&mut self, canvas: &str, scene: &str, cx: &mut Context<Self>) {
         let image = RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(2, 2))]);
-        self.show_picture(canvas, Arc::new(image), scene.into(), cx);
+        self.show_picture(canvas, Arc::new(image), scene.into(), &[], cx);
     }
 
     /// How many places the page left under and over it.

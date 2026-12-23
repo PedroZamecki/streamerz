@@ -1,6 +1,7 @@
-//! OBS's own picture of a scene, read from the memory the Streamerz module shares (docs/PROTOCOL.md of
-//! streamerz-obs). Asking for a picture is one number written there, and nothing is encoded, sent or
-//! decoded on the way: the page shows what OBS drew.
+//! OBS's own picture of a scene, as the Streamerz module shares it (docs/PROTOCOL.md of streamerz-obs).
+//! Asking for a picture is one number written in shared memory. On Linux the picture is a texture both
+//! programs hold: it never leaves the graphics card. Elsewhere, or where the card can't, it is copied
+//! through that memory. Nothing is encoded, sent or decoded on the way: the page shows what OBS drew.
 use super::*;
 use image::{Frame, RgbaImage};
 
@@ -20,12 +21,10 @@ impl Memory {
     // Shared memory is a file there: read and written as one, it needs no mapping.
     fn open(name: &str) -> Option<Self> {
         let path = std::path::Path::new("/dev/shm").join(name.strip_prefix('/')?);
-        std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(path)
-            .ok()
-            .map(Self)
+        let file = std::fs::File::options().read(true).write(true).open(&path).ok()?;
+        // Both programs hold it now. Without its name it goes with them, even when OBS crashes.
+        let _ = std::fs::remove_file(path);
+        Some(Self(file))
     }
     fn read(&self, at: u64, to: &mut [u8]) -> bool {
         std::os::unix::fs::FileExt::read_exact_at(&self.0, to, at).is_ok()
@@ -95,9 +94,143 @@ impl Drop for Memory {
     }
 }
 
+/// Where OBS leaves its textures: a socket of this user, there only while a view is being opened.
+#[cfg(target_os = "linux")]
+pub(super) struct Door {
+    listener: std::os::unix::net::UnixListener,
+    path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Door {
+    pub fn open() -> Option<Self> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        let path = folder.join(format!("streamerz-view-{}-{n}.sock", std::process::id()));
+        // One of a program that crashed, with the same number.
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).ok()?;
+        listener.set_nonblocking(true).ok()?;
+        Some(Self { listener, path })
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.path.to_str()
+    }
+
+    /// The files OBS sent before it answered.
+    fn take(&self, most: usize) -> Option<Vec<std::os::fd::OwnedFd>> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        const ROOM: usize = 256;
+        let (line, _) = self.listener.accept().ok()?;
+        line.set_nonblocking(true).ok()?;
+        let mut mark = [0u8; 1];
+        let mut room = [0u64; ROOM / 8];
+        let mut files = vec![];
+        // SAFETY: every pointer is to a buffer above, with its size, and each file received is owned once.
+        unsafe {
+            let mut text = libc::iovec {
+                iov_base: mark.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &mut text;
+            message.msg_iovlen = 1;
+            message.msg_control = room.as_mut_ptr().cast();
+            message.msg_controllen = ROOM as _;
+            if libc::recvmsg(line.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) != 1 {
+                return None;
+            }
+            let mut head = libc::CMSG_FIRSTHDR(&message);
+            while !head.is_null() {
+                if (*head).cmsg_level == libc::SOL_SOCKET && (*head).cmsg_type == libc::SCM_RIGHTS {
+                    let bytes = (*head).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    let from = libc::CMSG_DATA(head).cast::<i32>();
+                    for i in 0..bytes / size_of::<i32>() {
+                        files.push(OwnedFd::from_raw_fd(from.add(i).read_unaligned()));
+                    }
+                }
+                head = libc::CMSG_NXTHDR(&message, head);
+            }
+        }
+        (files.len() == most).then_some(files)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Door {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The textures of a view, each as a picture the page can draw. Picture `seq` is in `seq % len`.
+struct Textures(Vec<Arc<RenderImage>>);
+
+#[cfg(target_os = "linux")]
+impl Textures {
+    fn open(shared: &Value, (width, height): (u32, u32), door: Option<&Door>) -> Option<Self> {
+        use gpui_wgpu::external::{offer, External};
+        let slots = shared["slots"].as_u64().filter(|n| (2..=8).contains(n))? as usize;
+        let number = |key: &str| shared[key].as_u64().and_then(|n| u32::try_from(n).ok());
+        let (format, stride, offset) = (number("format")?, number("rowBytes")?, number("offset")?);
+        let modifier = shared["modifier"].as_str()?.parse().ok()?;
+        let pictures = door?.take(slots)?.into_iter().map(|file| {
+            // The pixels are never read, so this room is never really taken.
+            let blank = RgbaImage::new(width, height);
+            let image = Arc::new(RenderImage::new(vec![Frame::new(blank)]));
+            offer(
+                image.id,
+                External {
+                    file,
+                    width,
+                    height,
+                    format,
+                    modifier,
+                    stride,
+                    offset,
+                },
+            );
+            image
+        });
+        Some(Self(pictures.collect()))
+    }
+
+    /// The card refused one of them.
+    fn refused(&self) -> bool {
+        use gpui_wgpu::external::{shown, Shown};
+        self.0.iter().any(|image| shown(image.id) == Some(Shown::No))
+    }
+}
+
+/// Frees pictures no longer shown, and OBS's memory behind them. Later, as a window being drawn can't.
+pub(super) fn let_go(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+    if images.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for image in images {
+            #[cfg(target_os = "linux")]
+            gpui_wgpu::external::withdraw(image.id);
+            cx.drop_image(image, None);
+        }
+    });
+}
+
+/// Why a view ended.
+#[derive(Debug, PartialEq)]
+pub(super) enum Lost {
+    /// OBS closed, or changed its scenes: another view may be opened.
+    Gone,
+    /// This card can't show OBS's textures: a view through memory can.
+    Textures,
+}
+
 /// One canvas's view.
 pub(super) struct Feed {
     memory: Memory,
+    textures: Option<Textures>,
     width: u32,
     height: u32,
     /// What it shows: the scene, at up to this size. Another needs a view of its own.
@@ -110,7 +243,7 @@ pub(super) struct Feed {
 }
 
 impl Feed {
-    pub fn open(v: &Value) -> Option<Self> {
+    pub fn open(v: &Value, #[cfg(target_os = "linux")] door: Option<&Door>) -> Option<Self> {
         let shared = &v["shared"];
         let name = text(&shared["name"]);
         let own = name
@@ -129,8 +262,16 @@ impl Feed {
         if magic != MAGIC || !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || stride != width * 4 {
             return None;
         }
+        #[cfg(target_os = "linux")]
+        let textures = Textures::open(shared, (width, height), door);
+        #[cfg(not(target_os = "linux"))]
+        let textures = None;
+        if shared["slots"].is_u64() && textures.is_none() {
+            return None;
+        }
         let mut feed = Self {
             memory,
+            textures,
             width,
             height,
             scene: text(&v["sceneId"]).to_owned(),
@@ -154,14 +295,32 @@ impl Feed {
         self.memory.read(SEQ, &mut seq).then(|| u64::from_ne_bytes(seq))
     }
 
-    /// The newest picture, unless it is the one shown (`last`), and asks for the next. An error means the
-    /// view is gone: OBS closed, or changed its scenes.
-    pub fn next(&mut self, last: Option<&RenderImage>) -> Result<Option<Arc<RenderImage>>, ()> {
-        let mut seq = self.seq().ok_or(())?;
+    /// The view's own pictures, drawn over and over: they go with the view, not with the next picture.
+    pub fn pictures(&self) -> &[Arc<RenderImage>] {
+        self.textures.as_ref().map_or(&[], |t| &t.0)
+    }
+
+    /// The newest picture, unless it is the one shown (`last`), and asks for the next.
+    pub fn next(&mut self, last: Option<&RenderImage>) -> Result<Option<Arc<RenderImage>>, Lost> {
+        let mut seq = self.seq().ok_or(Lost::Gone)?;
         if seq == self.seen {
-            return if self.at.elapsed() > SILENT { Err(()) } else { Ok(None) };
+            return if self.at.elapsed() > SILENT {
+                Err(Lost::Gone)
+            } else {
+                Ok(None)
+            };
         }
         self.at = Instant::now();
+        if let Some(textures) = &self.textures {
+            #[cfg(target_os = "linux")]
+            if textures.refused() {
+                return Err(Lost::Textures);
+            }
+            let image = textures.0[(seq % textures.0.len() as u64) as usize].clone();
+            self.seen = seq;
+            self.ask();
+            return Ok(Some(image));
+        }
         let size = self.width as usize * self.height as usize * 4;
         let mut pixels = vec![0; size];
         // Asked before copying: OBS writes the other half meanwhile, so no frame is lost. A copy that took
@@ -172,9 +331,9 @@ impl Feed {
                 .memory
                 .read((PIXELS + (seq % 2) as usize * size) as u64, &mut pixels)
             {
-                return Err(());
+                return Err(Lost::Gone);
             }
-            let now = self.seq().ok_or(())?;
+            let now = self.seq().ok_or(Lost::Gone)?;
             if now <= seq + 1 {
                 break;
             }
@@ -184,7 +343,7 @@ impl Feed {
         if last.and_then(|l| l.as_bytes(0)) == Some(&pixels[..]) {
             return Ok(None);
         }
-        let image = RgbaImage::from_raw(self.width, self.height, pixels).ok_or(())?;
+        let image = RgbaImage::from_raw(self.width, self.height, pixels).ok_or(Lost::Gone)?;
         Ok(Some(Arc::new(RenderImage::new(vec![Frame::new(image)]))))
     }
 }
@@ -192,8 +351,14 @@ impl Feed {
 impl Sections {
     /// Starts showing a view the core opened. False when its memory can't be read here.
     pub(super) fn follow_feed(&mut self, cid: &str, v: &Value, cx: &mut Context<Self>) -> bool {
-        let Some(feed) = Feed::open(v) else { return false };
-        self.studio.feeds.insert(cid.to_owned(), feed);
+        #[cfg(target_os = "linux")]
+        let feed = Feed::open(v, self.studio.doors.remove(cid).as_ref());
+        #[cfg(not(target_os = "linux"))]
+        let feed = Feed::open(v);
+        let Some(feed) = feed else { return false };
+        if let Some(before) = self.studio.feeds.insert(cid.to_owned(), feed) {
+            self.end_feed(cid, &before, cx);
+        }
         if !std::mem::replace(&mut self.studio.feeding, true) {
             cx.spawn(async move |this, cx| loop {
                 let every = this.update(cx, |p, cx| p.take_feeds(cx)).ok().flatten();
@@ -205,23 +370,45 @@ impl Sections {
         true
     }
 
+    /// Frees a view's textures, but the one still on the stage: that goes when the next picture comes.
+    fn end_feed(&self, cid: &str, feed: &Feed, cx: &mut Context<Self>) {
+        let shown = self
+            .studio
+            .pictures
+            .get(cid)
+            .and_then(|p| p.read(cx).image.clone())
+            .map(|i| i.id);
+        let old = feed.pictures().iter().filter(|i| Some(i.id) != shown);
+        let_go(old.cloned().collect(), cx);
+    }
+
+    /// Ends every view.
+    pub(super) fn end_feeds(&mut self, cx: &mut Context<Self>) {
+        for (cid, feed) in std::mem::take(&mut self.studio.feeds) {
+            self.end_feed(&cid, &feed, cx);
+        }
+    }
+
     /// The next picture of every view on the stage. None when there is nothing left to show.
     fn take_feeds(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
-        let mut lost = false;
+        let (mut lost, mut refused) = (false, false);
         let mut feeds = std::mem::take(&mut self.studio.feeds);
         feeds.retain(|cid, feed| {
             let shown = self.studio.pictures.get(cid).and_then(|p| p.read(cx).image.clone());
             match feed.next(shown.as_deref()) {
-                Ok(Some(image)) => self.show_picture(cid, image, feed.scene.clone(), cx),
+                Ok(Some(image)) => self.show_picture(cid, image, feed.scene.clone(), feed.pictures(), cx),
                 Ok(None) => {}
-                Err(()) => {
+                Err(why) => {
+                    self.end_feed(cid, feed, cx);
                     lost = true;
+                    refused |= why == Lost::Textures;
                     return false;
                 }
             }
             true
         });
         self.studio.feeds = feeds;
+        self.studio.no_textures |= refused;
         if std::mem::take(&mut self.studio.levels_moved) {
             self.redraw_layer(true, cx);
         }
@@ -237,7 +424,7 @@ impl Sections {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{json, Feed, MAGIC, SEQ, SILENT};
+    use super::{json, Feed, Lost, MAGIC, SEQ, SILENT};
     use std::os::unix::fs::FileExt;
 
     #[test]
@@ -250,9 +437,9 @@ mod tests {
             file.write_all_at(&n.to_ne_bytes(), at).unwrap();
         }
         let answer = |name: &str| json!({"shared":{"name":name,"fps":20,"edge":64},"sceneId":"s1"});
-        assert!(Feed::open(&answer("/../etc/passwd")).is_none());
-        assert!(Feed::open(&answer("/streamerz-view-0")).is_none());
-        let mut feed = Feed::open(&answer(&format!("/{id}"))).unwrap();
+        assert!(Feed::open(&answer("/../etc/passwd"), None).is_none());
+        assert!(Feed::open(&answer("/streamerz-view-0"), None).is_none());
+        let mut feed = Feed::open(&answer(&format!("/{id}")), None).unwrap();
         assert_eq!((feed.width, feed.every.as_millis(), feed.scene.as_str()), (2, 50, "s1"));
         assert_eq!(feed.next(None), Ok(None));
         let draw = |seq: u64, colour: u8| {
@@ -268,7 +455,10 @@ mod tests {
         draw(3, 9);
         assert_eq!(feed.next(Some(&first)).unwrap().unwrap().as_bytes(0).unwrap(), [9; 16]);
         feed.at -= SILENT * 2;
-        assert_eq!(feed.next(None), Err(()));
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(feed.next(None), Err(Lost::Gone));
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "an OBS that crashes leaves nothing behind"
+        );
     }
 }

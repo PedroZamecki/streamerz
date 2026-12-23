@@ -77,6 +77,11 @@ pub(super) struct Studio {
     /// The views read from OBS's shared memory, by canvas, and whether the reader runs.
     feeds: HashMap<String, feed::Feed>,
     feeding: bool,
+    /// Where OBS leaves a view's textures while it is being opened, by canvas.
+    #[cfg(target_os = "linux")]
+    doors: HashMap<String, feed::Door>,
+    /// This graphics card couldn't show them: views go through memory.
+    no_textures: bool,
     /// New sound levels wait for the reader's next turn.
     levels_moved: bool,
     /// Canvases with a picture on its way.
@@ -104,7 +109,7 @@ const FILE_BUDGET: usize = 16 << 20;
 /// What a change of the preview settings touches: None when it changes how every layer is shown,
 /// else the sources whose own rate or preview picture changed.
 fn preview_change(new: &Value, was: &Value) -> Option<Vec<String>> {
-    let global = ["mode", "fps", "quality", "layerFps", "localMedia", "webPages"];
+    let global = ["mode", "fps", "pace", "quality", "layerFps", "localMedia", "webPages"];
     if global.iter().any(|k| new[*k] != was[*k]) {
         return None;
     }
@@ -152,7 +157,7 @@ fn stage_picture(image: Arc<RenderImage>, scene: String, cx: &mut App) -> Entity
     cx.new(|cx: &mut Context<StagePicture>| {
         cx.on_release(|p, cx| {
             if let Some(image) = p.image.take() {
-                cx.drop_image(image, None);
+                feed::let_go(vec![image], cx);
             }
         })
         .detach();
@@ -628,7 +633,7 @@ impl Sections {
                 self.studio.source_sig.retain(|(n, _)| !names.contains(n));
             } else {
                 self.reset_layers();
-                self.studio.feeds.clear();
+                self.end_feeds(cx);
                 self.studio.frame_failed.clear();
                 self.studio.layer_failed.clear();
             }
@@ -1491,16 +1496,27 @@ impl Sections {
         {
             return;
         }
-        self.studio.frame_pending.insert(cid.to_owned());
-        send(
-            json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:pic-{cid}",self.route),
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut ask = json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:pic-{cid}",self.route),
             "connectionId":st["connectionId"],"generation":st["generation"],"canvasId":cid,
-            "sceneId":c["inspectedId"],"maxEdge":edge}),
-        );
+            "sceneId":c["inspectedId"],"maxEdge":edge});
+        #[cfg(target_os = "linux")]
+        if st["preview"]["shared"] == true && !self.studio.no_textures {
+            if let Some(door) = feed::Door::open() {
+                ask["socket"] = door.path().into();
+                self.studio.doors.insert(cid.to_owned(), door);
+            }
+        }
+        self.studio.frame_pending.insert(cid.to_owned());
+        send(ask);
     }
 
     fn take_picture(&mut self, cid: &str, v: Value, cx: &mut Context<Self>) {
         self.studio.frame_pending.remove(cid);
+        #[cfg(target_os = "linux")]
+        if !v["shared"].is_object() {
+            self.studio.doors.remove(cid);
+        }
         let edge = self.studio.on_stage.iter().find(|(c, _)| c == cid).map(|(_, e)| *e);
         if crate::error::StreamerzError::from_response(&v).is_some() {
             let st = &self.model["studio"];
@@ -1530,7 +1546,11 @@ impl Sections {
             return;
         }
         if v["shared"].is_object() {
-            if !self.follow_feed(cid, &v, cx) {
+            let textures = v["shared"]["slots"].is_u64();
+            if !self.follow_feed(cid, &v, cx) && textures {
+                self.studio.no_textures = true;
+                cx.notify();
+            } else if !self.studio.feeds.contains_key(cid) {
                 // An OBS in a sandbox keeps its memory to itself: the core falls back to the other views.
                 let st = &self.model["studio"];
                 send(
@@ -1541,14 +1561,21 @@ impl Sections {
             return;
         }
         let Some(image) = frame_image(&v, cx) else { return };
-        self.show_picture(cid, image, text(&v["sceneId"]).to_owned(), cx);
+        self.show_picture(cid, image, text(&v["sceneId"]).to_owned(), &[], cx);
         if let Some(edge) = edge {
             self.request_frame(cid, edge);
         }
     }
 
-    /// Puts a canvas's new picture on the stage, letting the one before go.
-    fn show_picture(&mut self, cid: &str, image: Arc<RenderImage>, scene: String, cx: &mut Context<Self>) {
+    /// Puts a canvas's new picture on the stage, letting the one before go unless it comes back (is in `kept`).
+    fn show_picture(
+        &mut self,
+        cid: &str,
+        image: Arc<RenderImage>,
+        scene: String,
+        kept: &[Arc<RenderImage>],
+        cx: &mut Context<Self>,
+    ) {
         let old = match self.studio.pictures.get(cid) {
             Some(picture) => {
                 let (old, other) = picture.update(cx, |p, _| {
@@ -1570,8 +1597,8 @@ impl Sections {
                 None
             }
         };
-        if let Some(old) = old {
-            cx.drop_image(old, None);
+        if let Some(old) = old.filter(|old| !kept.contains(old)) {
+            feed::let_go(vec![old], cx);
         }
     }
 
@@ -1613,11 +1640,14 @@ impl Sections {
     fn drop_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (_, picture) in self.studio.pictures.drain().chain(self.studio.layer_pics.drain()) {
             if let Some(old) = picture.update(cx, |p, _| p.image.take()) {
-                let _ = window.drop_image(old);
+                let _ = window.drop_image(old.clone());
+                feed::let_go(vec![old], cx);
             }
         }
         self.studio.on_stage.clear();
-        self.studio.feeds.clear();
+        self.end_feeds(cx);
+        // Nothing on screen costs OBS now, so it isn't watched either.
+        send(json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:ended",self.route),"ended":true}));
         // The core keeps the layers' pages (paused, as nothing asks): back on the stage, each
         // shows its last picture at once and keeps what it showed.
         self.studio.layer_epoch += 1;
@@ -3702,6 +3732,65 @@ impl Sections {
         bar.child(div().flex_1()).child(view)
     }
 
+    /// What the page has to say about its picture: OBS falling behind, or its module. One line, over the stage.
+    fn page_notice(&self, n: &Value, cx: &Context<Self>) -> Div {
+        let message = text(&n["text"]).to_owned();
+        let mut line = row()
+            .flex_nowrap()
+            .flex_shrink_0()
+            .h(px(CONTROL_HEIGHT))
+            .gap(px(SPACE_SM))
+            .child(
+                div()
+                    .text_color(cx.theme().warning)
+                    .child(Icon::empty().path("icons/triangle-alert.svg").small()),
+            )
+            .child(
+                div()
+                    .id("studio-notice")
+                    .test_support()
+                    .role(Role::Alert)
+                    .aria_label(message.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(crate::controls::tip::tip(message.clone(), true))
+                    .child(message),
+            );
+        match text(&n["go"]) {
+            "install" => {
+                let mut b = local("doctor.install", "module.update", "download");
+                if self.model["studio"]["module"]["update"] != true {
+                    b["label"] = tr("module.install").into();
+                }
+                line = line.child(button(b, false, cx));
+            }
+            "performance" => {
+                line = line.child(button(
+                    local("local.performance", "studio.strain_look", "gauge"),
+                    false,
+                    cx,
+                ));
+            }
+            _ => {}
+        }
+        // What the user can live with is closed for good; OBS falling behind goes away by itself.
+        if !text(&n["about"]).is_empty() {
+            line = line.child(button(
+                command(
+                    "studio.preview",
+                    tr("btn.hide"),
+                    "x",
+                    "",
+                    json!({"moduleNote": n["about"]}),
+                ),
+                true,
+                cx,
+            ));
+        }
+        line
+    }
+
     pub(super) fn render_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.clear_places(cx);
         let model = self.model.clone();
@@ -3783,6 +3872,8 @@ impl Sections {
         } else {
             CONTROL_HEIGHT + SPACE_SM
         };
+        let said = st["notice"].is_object();
+        let footer = footer + if said { CONTROL_HEIGHT + SPACE_SM } else { 0. };
         let height =
             (f32::from(window.viewport_size().height) - 400. - stacked - footer).max(if dual && width < 824. {
                 140.
@@ -3867,6 +3958,8 @@ impl Sections {
         let zoom = 1.25_f32.powi(self.studio.zoom.into());
         let density = window.scale_factor();
         let raw = st["preview"]["mode"] == "raw";
+        // OBS can't spare the pictures.
+        let paused = st["preview"]["pace"] == 0;
         let most = [640., 1280., 1920.][(st["preview"]["quality"].as_u64().unwrap_or(1) as usize).min(2)];
         self.studio.away = away;
         let mut on_stage = Vec::with_capacity(shown.len());
@@ -3875,7 +3968,7 @@ impl Sections {
             mat = mat.child(self.surface(c, w, height, cx));
             let (sw, sh, _) = fitted(&c["size"], w * zoom, height * zoom);
             let edge = ((sw.max(sh) * density / 64.).ceil() * 64.).clamp(320., most) as u64;
-            if raw && !away {
+            if raw && !away && !paused {
                 on_stage.push((text(&c["id"]).to_owned(), edge));
             }
             if !raw {
@@ -3886,7 +3979,7 @@ impl Sections {
         }
         // The drawn view: picture files are decoded here (kept while the window is away), and the
         // layers it can't draw ask OBS for their own pictures (none while it's away).
-        if away {
+        if away || paused {
             layers.clear();
         } else {
             self.studio.files.retain(|path, _| files.iter().any(|(f, _)| f == path));
@@ -3913,7 +4006,7 @@ impl Sections {
         for (key, edge) in layers {
             self.request_layer(&key, edge);
         }
-        if away {
+        if away || paused {
             mat = mat.child(
                 div()
                     .absolute()
@@ -3925,12 +4018,13 @@ impl Sections {
                     .text_size(px(FONT_CAPTION))
                     .line_height(px(LINE_CAPTION))
                     .text_color(theme::quiet(cx))
-                    .child(tr("studio.paused")),
+                    .child(tr(if away { "studio.paused" } else { "studio.strain_stage" })),
             );
         }
+        // Paused, the last picture stays.
         self.studio
             .pictures
-            .retain(|cid, _| on_stage.iter().any(|(c, _)| c == cid));
+            .retain(|cid, _| paused || on_stage.iter().any(|(c, _)| c == cid));
         self.studio
             .feeds
             .retain(|cid, _| on_stage.iter().any(|(c, _)| c == cid));
@@ -3938,7 +4032,8 @@ impl Sections {
         for (cid, edge) in on_stage {
             self.request_frame(&cid, edge);
         }
-        page.child(mat)
+        page.when(said, |page| page.child(self.page_notice(&st["notice"], cx)))
+            .child(mat)
             .child(self.context_bar(st, active, width, cx))
             .on_mouse_move(cx.listener(|p, e: &MouseMoveEvent, _, cx| p.drag_move(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|p, _, _, cx| p.finish_drag(false, cx)))

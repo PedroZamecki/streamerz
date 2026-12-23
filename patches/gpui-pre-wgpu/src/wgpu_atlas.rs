@@ -37,6 +37,9 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: Vec<PendingUpload>,
     next_texture_generation: u64,
+    /// The image being inserted, which may be one another program drew.
+    #[cfg(target_os = "linux")]
+    external: Option<gpui::ImageId>,
 }
 
 pub struct WgpuTextureInfo {
@@ -60,6 +63,8 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: Vec::new(),
             next_texture_generation: 0,
+            #[cfg(target_os = "linux")]
+            external: None,
         })))
     }
 
@@ -117,7 +122,18 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        let mut state = self.0.lock();
+        #[cfg(target_os = "linux")]
+        if let AtlasKey::Image(image) = &key {
+            // Taken by the insertion below: it knows the size only.
+            state.backend.external = Some(image.image_id);
+        }
+        let tile = state.get_or_insert_with(key, build);
+        #[cfg(target_os = "linux")]
+        {
+            state.backend.external = None;
+        }
+        tile
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -132,6 +148,14 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
+        #[cfg(target_os = "linux")]
+        if let Some(texture) = self
+            .external
+            .take()
+            .and_then(|id| crate::external::texture(&self.device, id))
+        {
+            return Ok(self.push_external(texture, size, kind));
+        }
         let tile = self.allocate(size, kind).context("failed to allocate")?;
         self.upload_texture(tile.texture_id, tile.bounds, bytes);
         Ok(tile)
@@ -144,7 +168,9 @@ impl AtlasBackend for WgpuAtlasTextures {
         };
 
         if let Some(mut texture) = texture_slot.take() {
-            texture.allocator.deallocate(tile.tile_id.into());
+            if !texture.external {
+                texture.allocator.deallocate(tile.tile_id.into());
+            }
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 self.pending_uploads
@@ -217,6 +243,38 @@ impl WgpuAtlasTextures {
             view_formats: &[],
         });
 
+        self.keep(texture, size, kind, false)
+    }
+
+    /// A texture that is one image, drawn by another program.
+    #[cfg(target_os = "linux")]
+    fn push_external(
+        &mut self,
+        texture: wgpu::Texture,
+        size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+    ) -> AtlasTile {
+        let kept = self.keep(texture, size, kind, true);
+        kept.live_atlas_keys = 1;
+        AtlasTile {
+            texture_id: kept.id,
+            tile_id: etagere::AllocId::deserialize(0).into(),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point::default(),
+                size,
+            },
+        }
+    }
+
+    fn keep(
+        &mut self,
+        texture: wgpu::Texture,
+        size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+        external: bool,
+    ) -> &mut WgpuAtlasTexture {
+        let format = texture.format();
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let texture_list = &mut self.storage[kind];
@@ -235,6 +293,7 @@ impl WgpuAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            external,
         };
 
         if let Some(ix) = index {
@@ -344,10 +403,15 @@ struct WgpuAtlasTexture {
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
     live_atlas_keys: u32,
+    /// One image fills it, and it isn't ours to write.
+    external: bool,
 }
 
 impl WgpuAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        if self.external {
+            return None;
+        }
         let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
         let tile = AtlasTile {
             texture_id: self.id,

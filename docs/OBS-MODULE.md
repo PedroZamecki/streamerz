@@ -2,17 +2,20 @@
 
 An optional OBS module that answers a few requests on the OBS connection Streamerz
 already has (the `streamerz` vendor of obs-websocket). It opens no port and runs
-nothing until Streamerz asks. It does four things:
+nothing until Streamerz asks. It does five things:
 
 - **Scene links that OBS switches itself.** With Aitum Vertical, linking a main
   scene to a vertical one writes Aitum's own link (the same as its Link box), so
   OBS switches the vertical canvas the moment the main scene changes, with no wait,
   even with Streamerz closed. Without the module, Streamerz keeps the link and
   switches Aitum on OBS's event, which takes a request and only works while it runs.
-- **OBS's own picture on the Stream page.** OBS draws the scene small on the graphics card it already uses and
-  shares it in memory. Nothing is encoded, sent or drawn a second time, so what you see is what OBS makes, 3D
-  overlays included. It stops when the page isn't on screen. Without the module (or with OBS on another
-  computer) Streamerz draws the scene itself or asks for screenshots.
+- **OBS's own picture on the Stream page.** OBS copies the picture it just made, small, on the graphics card it
+  already uses, and Streamerz shows that same copy: on Linux it never leaves the card, elsewhere it goes through
+  shared memory. Nothing is encoded, sent or drawn a second time, so what you see is what OBS makes, 3D overlays
+  included. It stops when the page isn't on screen. Without the module (or with OBS on another computer) Streamerz
+  asks for 5 screenshots a second.
+- **Aitum's lists, up to date.** Vertical scenes made in Streamerz show in Aitum's dock at once. With module 1.0.0
+  they needed an OBS restart.
 - **Transitions.** Adding, changing and removing them, which OBS's own connection can't do.
 - **Finding expensive sources.** A one-second profile of what OBS spends on each
   source and filter.
@@ -43,6 +46,12 @@ installed, running and latest versions, and can undo an update.
   Open OBS once so it can save its version. For a remote connection, use Streamerz
   on the OBS computer. Multiple installations, portable mode and sandboxes need
   manual setup. The doctor still checks live capabilities over WebSocket.
+
+## Development builds
+
+A development build of Streamerz never takes the released module. It uses the newest build in the `streamerz-obs`
+folder beside this repository, unsigned, and the **Add-ons** page says so. **Build again** there builds it. See
+"Add-ons in development" in [DEVELOPING.md](../DEVELOPING.md).
 
 ## Its own repository
 

@@ -23,6 +23,11 @@ image = { version = "0.25", default-features = false, features = ["gif", "webp",
 # Already used by GPUI; direct access is needed only for app-window development captures.
 raw-window-handle = { version = "0.6", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already used by GPUI: the picture OBS shares, taken from OBS and shown from the graphics card.
+gpui-pre-wgpu = "=0.3.11"
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # Already compiled by GPUI. Memory: the picture OBS shares. The others: app-window development captures.
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }

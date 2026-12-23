@@ -6,7 +6,12 @@ use serde_json::{json, Value};
 
 pub(super) const VENDOR: &str = "streamerz";
 
-/// One module request: its answer, or "missing" (no module in this OBS) or "failed".
+/// Whether OBS has no module, or one from before this request (obs-websocket's words for it).
+fn missing(error: &str) -> bool {
+    vendor_missing(error) || error.to_ascii_lowercase().contains("no request was found")
+}
+
+/// One module request: its answer, or "missing" (no module in this OBS, or too old a one) or "failed".
 pub(super) async fn call(port: &dyn ObsPort, conn: &str, kind: &str, params: Value) -> Result<Value, &'static str> {
     let mut response = ask(
         port,
@@ -15,7 +20,7 @@ pub(super) async fn call(port: &dyn ObsPort, conn: &str, kind: &str, params: Val
         json!({"vendorName":VENDOR, "requestType":kind, "requestData":params}),
     )
     .await
-    .map_err(|e| if vendor_missing(&e) { "missing" } else { "failed" })?;
+    .map_err(|e| if missing(&e) { "missing" } else { "failed" })?;
     response.get_mut("responseData").map(Value::take).ok_or("failed")
 }
 
@@ -51,10 +56,13 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     let package = plan.and_then(|p| p.package.as_ref());
     let same = info.is_some_and(|v| package.is_some_and(|p| v["build"] == p.manifest.build));
     let release = info.and_then(|v| v["release"].as_str());
+    // OBS runs one from before what the Stream page needs, and no newer one was looked for yet.
+    let old = plan.is_some() && version.is_some_and(|v| v < NEWEST);
     let can_install = plan.is_some_and(|p| p.needed() && !p.older(release)) && version.is_none_or(|v| v <= NEWEST);
     let (state, key) = match local {
         _ if can_install && plan.is_some_and(Plan::update) => ("update", "module.update_hint"),
         _ if can_install && !ready => ("missing", "module.missing"),
+        _ if old && (same || plan.is_none_or(|p| !p.current)) => ("old", "module.old"),
         _ if ready && (same || plan.is_none_or(|p| !p.current) || version > Some(NEWEST)) => ("ready", "module.ready"),
         Some(Ok(p)) if p.disabled => ("disabled", "module.disabled"),
         Some(Ok(_)) if !connected => ("installed", "module.installed"),
@@ -71,6 +79,7 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     };
     let indicator = match state {
         "ready" => super::status("up", "doctor.ready", None),
+        "old" => super::status("attention", "module.old_label", None),
         "restart" => super::status("attention", "module.restart_label", None),
         "installed" => super::status("off", "module.installed_label", None),
         "checking" => super::status("busy", "doctor.checking", None),
@@ -80,13 +89,33 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     json!({"state":state,"status":indicator,"message":message,"local":local.is_some(),"loadedVersion":version,
         "installed":plan.is_some_and(|p|p.current),"legacy":plan.is_some_and(Plan::legacy),
         "minimumObs":disk::minimum(package),
-        "installedVersion":plan.and_then(Plan::version),"release":release,"canInstall":can_install && state!="ready",
-        "update":state=="update","restartRequired":state=="restart",
+        "installedVersion":plan.and_then(Plan::version),"release":release,"canInstall":(can_install || old) && !matches!(state, "ready" | "restart"),
+        "update":matches!(state, "update" | "old"),"restartRequired":state=="restart",
         "adopt":info.is_some_and(|v|v["adopt"]==true),
         "links":info.is_some_and(|v|v["links"]==true),
         "view":info.is_some_and(|v|v["view"]==true),
         "transitions":info.is_some_and(|v|v["transitions"]==true),
         "profiling":info.is_some_and(|v|v["profiling"]==true || v["version"]==2)})
+}
+
+/// What the Stream page says about the module, until `hidden` (the user closed this one). Only for an OBS
+/// here that answered: the page costs OBS much more without it, and scenes and transitions made here don't
+/// all show in OBS.
+pub(super) fn notice(module: &Value, hidden: Option<&str>) -> Option<Value> {
+    if module["local"] != true || module["view"] == true {
+        return None;
+    }
+    let state = module["state"].as_str()?;
+    let (key, go) = match state {
+        "missing" if module["installed"] != true => ("module.page_missing", "install"),
+        "update" | "old" => ("module.page_old", "install"),
+        "restart" => ("module.page_restart", ""),
+        "disabled" => ("module.disabled", ""),
+        _ => return None,
+    };
+    // Closed for the module there was: another one asks again.
+    let about = format!("{state} {}", module["release"].as_str().unwrap_or_default());
+    (hidden != Some(about.trim())).then(|| json!({"text": tr(key), "go": go, "about": about.trim()}))
 }
 
 pub(super) fn model(conn: Option<&Conn>) -> Value {
@@ -138,7 +167,13 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> R
     let plan = disk::plan(Some(package)).map_err(|k| tr(k).to_owned())?;
     if !plan.needed() || !restore && plan.older(state["release"].as_str()) {
         crate::host::changed();
-        return Ok(model(selected.as_ref()));
+        let state = model(selected.as_ref());
+        // Asked for a newer one than there is.
+        return if state["state"] == "old" {
+            Err(tr("module.no_newer").into())
+        } else {
+            Ok(state)
+        };
     }
     let (title, yes) = if restore {
         ("module.restore_title", "module.restore")
@@ -200,6 +235,16 @@ pub(super) async fn setup(engine: &Rc<Engine>, value: &Value, setup: Setup) -> R
 mod tests {
     use super::*;
     #[test]
+    fn a_module_too_old_for_a_request_is_missing_not_broken() {
+        // What obs-websocket 5.7 answers.
+        assert!(missing(
+            "CallVendorRequest failed: No request was found by that name. (600)"
+        ));
+        assert!(missing("No vendor was found by that name."));
+        assert!(!missing("the connection closed"));
+    }
+
+    #[test]
     fn installation_and_loaded_build_are_independent() {
         let root = std::env::temp_dir().join(crate::engine::uuid());
         let mut plan = disk::fixture(&root);
@@ -211,19 +256,52 @@ mod tests {
         assert_eq!(offline["state"], "installed");
         assert_eq!(offline["update"], false);
         assert_eq!(offline["canInstall"], false);
-        let stale = Ok(json!({"version":2,"build":"other"}));
+        let stale = Ok(json!({"version":3,"build":"other"}));
         assert_eq!(
             status(Some(&Ok(plan.clone())), Some(&stale), true)["restartRequired"],
             true
         );
         plan.package = Some(addons::fixture("1.0.0", "this-build"));
-        let loaded = Ok(json!({"version":2,"build":"this-build","adopt":true,"release":"1.0.0"}));
+        let loaded = Ok(json!({"version":3,"build":"this-build","adopt":true,"release":"1.0.0"}));
         let result = status(Some(&Ok(plan.clone())), Some(&loaded), true);
         assert_eq!(result["state"], "ready");
         assert_eq!(result["adopt"], true);
         assert_eq!(result["installedVersion"], "1.0.0");
         plan.disabled = true;
         assert_eq!(status(Some(&Ok(plan)), Some(&Err(true)), true)["state"], "disabled");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_older_module_in_obs_is_said_and_can_be_updated() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let mut plan = disk::fixture(&root);
+        std::fs::create_dir_all(plan.target.parent().unwrap()).unwrap();
+        std::fs::write(&plan.target, b"fixture").unwrap();
+        plan = disk::fixture(&root);
+        plan.package = Some(addons::fixture("1.0.0", "b"));
+        let old = Ok(json!({"version":2,"build":"b","release":"1.0.0"}));
+        let result = status(Some(&Ok(plan.clone())), Some(&old), true);
+        assert_eq!(
+            (result["state"].as_str(), result["canInstall"].as_bool()),
+            (Some("old"), Some(true))
+        );
+        let said = notice(&result, None).unwrap();
+        assert_eq!(
+            (said["text"].as_str(), said["go"].as_str()),
+            (Some(tr("module.page_old")), Some("install"))
+        );
+        // Closed, it stays closed for this one only.
+        assert!(notice(&result, said["about"].as_str()).is_none());
+        assert!(notice(&result, Some("old 0.9.0")).is_some());
+        let new = Ok(json!({"version":3,"build":"b","release":"1.1.0","view":true}));
+        let result = status(Some(&Ok(plan)), Some(&new), true);
+        assert_eq!(result["state"], "ready");
+        assert!(notice(&result, None).is_none());
+        let missing = status(Some(&Ok(disk::fixture(&root.join("none")))), Some(&Err(true)), true);
+        assert_eq!(notice(&missing, None).unwrap()["text"], tr("module.page_missing"));
+        // Another computer's OBS can't share its picture anyway.
+        assert!(notice(&status(None, Some(&Err(true)), true), None).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

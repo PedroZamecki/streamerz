@@ -1,6 +1,8 @@
 Make an animated transition (a stinger) and put it in OBS.
 
-1. `obs_transitions` with op `list`: what is there, the one in use, and `canAdd`. When `canAdd` is false, say that the Streamerz module in OBS is needed (Stream > OBS Plugin Doctor) and go on only if the streamer wants the file alone.
+1. `obs_transitions` with op `list`: what is there, the one in use, and `canAdd`. When `canAdd` is false, stop and say that OBS needs the newest Streamerz module. Offer it with `stream_action` `doctor.install` (or the notice on the Stream page), and go on without it only if the streamer wants the file alone.
+   - A transition is always OBS's own, in OBS's list. Never imitate one with an overlay or a browser source over the scenes: it doesn't show among OBS's transitions, runs all the time and can't cover the change.
+   - If the scenes already have such an overlay, say so and offer to make a real one from its page (`html`), then to take the overlay out of the scenes.
 2. Take the colours, the words and the picture from what the streamer already has: `overlays`, then `overlay_palette` on their main one. A picture is named `overlay/file`.
 3. Choose. A plain request fits one of the styles (slats, circles, blocks, waves) with three colours. For a style of its own, write `html`:
    - one page with everything inside it, the size of the canvas (use `vw`, `vh` and `vmin`, never fixed pixels), no libraries, no network;

@@ -578,11 +578,18 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   to their aspect ratios. A scene name inspects that scene on its own canvas. The play button switches the output. Keep the active canvas for edits. At narrow widths shorten ratio labels
   and stack the mixer below the lists. Keep Add visible. Filters offers a preset even on a layer
   without filters, and warns that the change applies to the source in every scene.
-  The drawn view (the default) draws each layer itself where OBS puts it (crop and
+  OBS's own picture is the default: shared by the Streamerz module, and never leaving the graphics card where it
+  can (Linux), else screenshots at 5 a second. Nothing that can cost OBS more is ever chosen for the user.
+  One line over the stage says when the module is missing or older than the page needs, with its button and an X
+  that hides it for good. While pictures show, OBS's own count of late frames is read every 3 seconds
+  (`core/obs_studio/strain.rs`): when OBS falls behind they slow down in steps, then pause on the last one, the
+  same line says so, and they come back once OBS kept up.
+  The drawn view draws each layer itself where OBS puts it (crop and
   bounds included): picture files on this computer (PNG, JPEG, GIF and WebP, animated ones played on the
   shared picture clock) decoded at the size they are drawn within 16 MB each, texts with their font, size,
-  colours and alignment, colour sources as fills. Local videos, local HTML pages and Streamerz overlays are drawn by one
-  muted, hidden browser shared by the visible layers (other websites only when turned on in the menu).
+  colours and alignment, colour sources as fills. Local videos, local HTML pages and Streamerz overlays can be drawn
+  by one muted, hidden browser shared by the visible layers: off until picked in the menu, which says what it costs
+  (other websites are another choice there).
   The layers it still can't draw (cameras, nested scenes) show one OBS still by default, and game,
   window and screen captures a placeholder card; the rate is set for all of them in the menu, or per
   layer from its More and right-click menus (One still, a rate, or Placeholder), and any layer can show a

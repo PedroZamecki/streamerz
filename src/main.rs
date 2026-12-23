@@ -496,21 +496,21 @@ pub enum LayerRate {
     Fps(u8),
 }
 
-/// The Stream page's preview: OBS's own picture when the Streamerz module shares it, else drawn by
-/// Streamerz from the layout and the sources' own files, or screenshots of the whole canvas.
+/// The Stream page's preview: OBS's own picture, shared by the Streamerz module or else as a few screenshots
+/// a second. Streamerz can also draw it from the layout and the sources' own files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StudioView {
     /// Connection and main scene UUID to Aitum canvas and scene UUIDs.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub scene_links: std::collections::BTreeMap<String, (String, String)>,
-    /// OBS's picture of the whole canvas even when that means screenshots.
-    pub raw: bool,
-    /// Always the drawn view, even when OBS shares its own picture.
+    /// The drawn view, picked over OBS's own picture.
     pub drawn: bool,
     /// Pictures a second read from OBS's shared picture.
     pub feed_fps: u8,
-    /// Raw feed: pictures a second.
+    /// Screenshots a second, without the module. Named apart from the `fps` of before 1.16, whose default
+    /// was saved with everything else and cost OBS too much.
+    #[serde(rename = "screenshotFps")]
     pub fps: u8,
     /// Raw feed: 0 low, 1 normal, 2 high (size and JPEG quality).
     pub quality: u8,
@@ -518,7 +518,13 @@ pub struct StudioView {
     pub layer_fps: LayerRate,
     /// Allow a second copy of third-party websites in the muted preview browser.
     pub web_pages: bool,
+    /// Drawn view: play videos and overlays in a hidden browser. Costly, so only when asked for (and named
+    /// apart from the `localMedia` of before 1.16, which was on by itself).
+    #[serde(rename = "playMedia")]
     pub local_media: bool,
+    /// The note about the OBS module the user closed: what it was about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_note: Option<String>,
     /// Private image paths, never sent in a public studio model.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub placeholders: std::collections::BTreeMap<String, String>,
@@ -531,14 +537,14 @@ impl Default for StudioView {
     fn default() -> Self {
         Self {
             scene_links: Default::default(),
-            raw: false,
             drawn: false,
             feed_fps: 30,
-            fps: 10,
+            fps: 5,
             quality: 1,
             layer_fps: LayerRate::Still,
             web_pages: false,
-            local_media: true,
+            local_media: false,
+            module_note: None,
             placeholders: Default::default(),
             layers: Default::default(),
         }

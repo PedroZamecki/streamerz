@@ -20,6 +20,7 @@ mod module;
 mod profiler;
 pub(crate) use links::program_changed;
 mod render;
+mod strain;
 mod transitions;
 use super::obs_masks as masks;
 use crate::LayerRate;
@@ -747,6 +748,7 @@ pub(crate) fn meter_event(conn: &str, inputs: &serde_json::value::RawValue) {
 pub fn visible(on: bool) {
     ACTIVE.set(on.then(crate::host::windows_closed));
     if !on {
+        strain::end();
         render::close();
         HIDDEN.with(|hidden| hidden.notify_waiters());
         stop_meters();
@@ -1074,6 +1076,11 @@ struct Conn {
     id: String,
     name: String,
     local: bool,
+}
+
+/// Another module may be the one to install now: it is looked at again.
+pub(super) fn module_moved() {
+    module::invalidate();
 }
 
 /// The Streamerz module on this computer's OBS and in the connected one. `None` with no OBS set up.
@@ -2216,7 +2223,13 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         chosen.is_none().then_some("doctor.offline"),
     );
     let module = module::model(chosen.as_ref());
+    let strain = strain::step(conn_id.as_deref());
+    let notice = strain::notice(strain).or_else(|| {
+        let config = engine.config();
+        snap.and_then(|_| module::notice(&module, config.window.studio_view.module_note.as_deref()))
+    });
     json!({
+        "notice": notice,
         "transitions": snap.zip(chosen.as_ref()).map(|(s, c)| transitions::model(engine, c, s, &module)),
         "sceneLinks":snap.zip(conn_id.as_deref()).map(|(s,c)|links::model(engine,c,s)).unwrap_or_default(),
         "module":module,
@@ -2232,7 +2245,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "feed": "chat", "cutout": draft, "profiles": profiles, "receipts": receipts,
         "filterPresets":create::presets(),
         "create": chosen.as_ref().map(|c|create::choices(&engine.config(),c.local)),
-        "preview": preview_json(&engine.config().window.studio_view, feed::offered(chosen.as_ref())),
+        "preview": preview_json(&engine.config().window.studio_view, feed::offered(chosen.as_ref()), strain),
         "actions": [
             action("studio.refresh", copy("btn.refresh"), "refresh-cw", chosen.is_none().then_some("doctor.offline")),
             doctor_action,
@@ -2247,9 +2260,11 @@ const FEED_RATES: [u8; 7] = [1, 2, 5, 10, 15, 20, 30];
 const LAYER_RATES: [u8; 7] = [0, 1, 2, 5, 10, 15, 30];
 
 /// How the Stream page shows the canvases, as the window and assistants read it.
-fn preview_json(v: &crate::StudioView, offer: feed::Offer) -> Value {
+/// `pace` is the `fps` picked, or less while OBS falls behind (`strain`, up to 3: no pictures).
+fn preview_json(v: &crate::StudioView, offer: feed::Offer, strain: u8) -> Value {
     let shared = offer != feed::Offer::No;
-    json!({"mode": feed::mode(v, offer), "shared": shared, "fps": if shared { v.feed_fps } else { v.fps }, "quality": v.quality,
+    let fps = if shared { v.feed_fps } else { v.fps };
+    json!({"mode": feed::mode(v), "shared": shared, "fps": fps, "pace": strain::pace(fps, strain), "strain": strain, "quality": v.quality,
         "placeholders":v.placeholders.keys().collect::<Vec<_>>(),
         "webPages":v.web_pages, "localMedia":v.local_media, "layerFps": v.layer_fps, "layers": v.layers, "feedRates": FEED_RATES, "layerRates": LAYER_RATES})
 }
@@ -2261,11 +2276,15 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
     let mut next = engine.config().window.studio_view.clone();
     let offer = feed::offered(chosen(engine).as_ref());
     if let Some(mode) = value["mode"].as_str() {
-        (next.raw, next.drawn) = match mode {
-            "raw" => (true, false),
-            "drawn" => (false, true),
+        next.drawn = match mode {
+            "raw" => false,
+            "drawn" => true,
             _ => return Err(format!("unknown preview mode {mode}")),
         };
+    }
+    // The page's note about the module, closed for good (or null: shown again).
+    if let Some(note) = value.get("moduleNote") {
+        next.module_note = note.as_str().map(|n| n.chars().take(64).collect());
     }
     let rate = |v: &Value, rates: &[u8]| -> Result<u8, String> {
         v.as_u64()
@@ -2330,7 +2349,11 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
             .filter(|q| *q <= 2)
             .ok_or("quality is 0, 1 or 2")? as u8;
     }
-    let shown = preview_json(&next, offer);
+    let shown = preview_json(
+        &next,
+        offer,
+        strain::step(chosen(engine).as_ref().map(|c| c.id.as_str())),
+    );
     let old = engine.config().window.studio_view.clone();
     if old != next {
         // Only what the change touches closes: every page for a new kind of rendering, else the
@@ -4207,6 +4230,10 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         render::clear();
         return Ok(json!({}));
     }
+    if req["ended"] == true {
+        strain::end();
+        return Ok(json!({}));
+    }
     // The layers the stage still shows: the others close, these keep running untouched.
     if let Some(names) = req["keepLayers"].as_array() {
         render::retain(&names.iter().filter_map(Value::as_str).collect::<Vec<_>>());
@@ -4283,6 +4310,8 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     if size.0 == 0 || size.1 == 0 {
         return skipped();
     }
+    strain::watch(&conn, connected(engine, &conn)?);
+    let step = strain::step(Some(&conn));
     let chosen = chosen(engine);
     let offer = feed::offered(chosen.as_ref().filter(|c| c.id == conn));
     if source.is_none() && offer != feed::Offer::No {
@@ -4294,8 +4323,13 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             return skipped();
         };
         let port = connected(engine, &conn)?;
-        let view = engine.config().window.studio_view.clone();
-        let got = feed::open(port.as_ref(), &conn, &canvas, &id, req["maxEdge"].as_u64(), &view).await;
+        let mut view = engine.config().window.studio_view.clone();
+        view.feed_fps = strain::pace(view.feed_fps, step);
+        if view.feed_fps == 0 {
+            return Ok(json!({"off": true}));
+        }
+        let (edge, socket) = (req["maxEdge"].as_u64(), req["socket"].as_str());
+        let got = feed::open(port.as_ref(), &conn, &canvas, &id, edge, socket, &view).await;
         if !active() || generation(&conn) != before {
             return skipped();
         }
@@ -4306,26 +4340,29 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         };
         return Ok(json!({"shared":got,"sceneId":req["sceneId"],"canvasId":canvas}));
     }
-    let (raw, view_fps, quality, rate, fallback, local_media, has_placeholder) = {
+    let (drawn, view_fps, quality, rate, fallback, local_media, has_placeholder) = {
         let cfg = engine.config();
         let view = &cfg.window.studio_view;
         let quality = usize::from(view.quality.min(2));
         let rate = source.as_deref().and_then(|n| view.layers.get(n)).copied();
-        let fallback = rate.unwrap_or(if matches!(category.as_str(), "game" | "window" | "screen") {
+        let fallback = match rate.unwrap_or(if matches!(category.as_str(), "game" | "window" | "screen") {
             LayerRate::Fps(0)
         } else {
             view.layer_fps
-        });
+        }) {
+            LayerRate::Fps(n) => LayerRate::Fps(strain::pace(n, step)),
+            still => still,
+        };
         let has_placeholder = source
             .as_deref()
             .is_some_and(|name| view.placeholders.contains_key(name));
         (
-            view.raw,
-            view.fps,
+            view.drawn,
+            strain::pace(view.fps, step),
             quality,
             rate,
             fallback,
-            view.local_media,
+            view.local_media && step == 0,
             has_placeholder,
         )
     };
@@ -4334,7 +4371,7 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     }
     let still = source.is_some() && fallback == LayerRate::Still;
     if let Some(name) = &source {
-        if !raw && local_media && rate.is_none() && matches!(category.as_str(), "browser" | "overlay" | "media") {
+        if drawn && local_media && rate.is_none() && matches!(category.as_str(), "browser" | "overlay" | "media") {
             let edge = req["maxEdge"].as_u64().unwrap_or(LAYER_EDGE).clamp(64, 1920) as u32;
             if let Some(frame) = render::picture(engine, &conn, name, size, edge, req["have"] == true).await {
                 return Ok(frame);
@@ -5849,7 +5886,7 @@ mod tests {
             assert!(set_preview(&e, &json!({"fps": 7})).is_ok());
             assert!(set_preview(&e, &json!({"fps": 31})).is_err());
             assert_eq!(
-                preview_json(&crate::StudioView::default(), feed::Offer::No)["layerFps"],
+                preview_json(&crate::StudioView::default(), feed::Offer::No, 0)["layerFps"],
                 "still"
             );
             let old: crate::StudioView = serde_json::from_value(json!({"layerFps":2,"layers":{"Cam":0}})).unwrap();
@@ -5870,7 +5907,7 @@ mod tests {
             set_preview(&e, &json!({"layer": "Cam", "fps": null})).unwrap();
             let v = e.config().window.studio_view.clone();
             assert!(v.layers.is_empty());
-            assert_eq!((v.raw, v.fps, v.layer_fps), (true, 30, LayerRate::Fps(0)));
+            assert_eq!((v.drawn, v.fps, v.layer_fps), (false, 30, LayerRate::Fps(0)));
         });
     }
 
