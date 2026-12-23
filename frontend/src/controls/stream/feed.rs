@@ -275,6 +275,7 @@ impl Drop for Door {
 /// The textures of a view, as one image that shows them in turn. Picture `seq` is in `seq % slots`.
 struct Textures {
     image: Arc<RenderImage>,
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux shares textures"))]
     slots: u64,
 }
 

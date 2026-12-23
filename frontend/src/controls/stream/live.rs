@@ -22,6 +22,7 @@ struct Place {
 }
 
 /// The height of a meter: a bar for each side, and the gap between them.
+#[cfg(target_os = "linux")]
 const METER: f32 = 14.;
 
 fn level_colours(cx: &App) -> [Hsla; 3] {
