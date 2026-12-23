@@ -177,7 +177,7 @@ fn stale(drawn: Instant, used: Instant) -> bool {
 
 /// A picture last drawn at `used` is off screen: drawn before the last page was left, or not lately.
 fn off_screen(left: Option<Instant>, drawn: Instant, used: Instant) -> bool {
-    left.is_some_and(|left| used < left) || stale(drawn, used)
+    KEPT.get().is_none() && (left.is_some_and(|left| used < left) || stale(drawn, used))
 }
 
 impl PictureCache {
@@ -406,6 +406,31 @@ impl ImageCache for PictureCache {
     }
 }
 
+/// Whether the page is shown as last drawn from now on (called while the window draws). What was on screen
+/// when that began still counts as just drawn when it ends.
+pub fn keep_page(kept: bool, cx: &mut App) {
+    if kept {
+        KEPT.set(KEPT.get().or_else(|| Some(Instant::now())));
+        return;
+    }
+    let Some(since) = KEPT.take() else { return };
+    if LEFT.get().is_some() {
+        return;
+    }
+    let Some(shared) = cx.try_global::<Shared>() else {
+        return;
+    };
+    shared.0.clone().update(cx, |cache, _| {
+        let now = Instant::now();
+        let used = cache.items.values_mut().map(|entry| &mut entry.used);
+        for used in used.chain(cache.modified.values_mut().map(|entry| &mut entry.used)) {
+            if !stale(since, *used) {
+                *used = now;
+            }
+        }
+    });
+}
+
 /// The page shown was left: its pictures go first once the cache is over its budget.
 pub fn page_left() {
     LEFT.set(Some(Instant::now()));
@@ -429,6 +454,8 @@ pub fn trim_after_page_left(window: &mut Window, cx: &mut App) {
 thread_local! {
     /// A page was left since the window last drew.
     static LEFT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Since when the page is shown as last drawn: its pictures are on screen without being drawn.
+    static KEPT: Cell<Option<Instant>> = const { Cell::new(None) };
     /// When the window has already been asked to draw again for an animation.
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The views that drew a moving picture since the last wake: only they draw again (a cached view
@@ -1043,6 +1070,20 @@ mod tests {
         let br = red.as_bytes(0).unwrap();
         // Former green pixel (0,255,0) becomes strongly red-shifted (r > b and r > g).
         assert!(br[6] > br[4] && br[6] > br[5]);
+    }
+
+    /// A page shown as last drawn doesn't draw its pictures, yet they are on screen.
+    #[gpui_kit::test]
+    fn a_kept_page_keeps_its_pictures(cx: &mut gpui_kit::TestAppContext) {
+        let now = Instant::now();
+        let long_ago = now.checked_sub(Duration::from_secs(60)).unwrap();
+        cx.update(|cx| {
+            assert!(off_screen(None, now, long_ago));
+            super::keep_page(true, cx);
+            assert!(!off_screen(None, now, long_ago) && !off_screen(Some(now), now, long_ago));
+            super::keep_page(false, cx);
+            assert!(off_screen(None, now, long_ago));
+        });
     }
 
     #[test]

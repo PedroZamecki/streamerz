@@ -23,7 +23,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 fn workspace(page: &str) -> (&str, Value) {
     match page {
@@ -92,6 +92,42 @@ pub struct Frontend {
     palette: Option<WeakEntity<crate::controls::command_palette::CommandPalette>>,
     /// Root focus handle so window-wide shortcuts (Ctrl+K, Ctrl+Shift+A, Ctrl+S) fire on every page.
     focus: Option<FocusHandle>,
+    /// The window itself has something new to show, not only a view in it (see `page_body`).
+    news: bool,
+    news_subscription: Option<Subscription>,
+    /// A page as tall as its content tells of its own news too: its height may change with it.
+    sections_news: Option<Subscription>,
+    page_height: Rc<Cell<Option<Pixels>>>,
+}
+
+/// A page's own view, filling the body. While the assistant writes over it, `kept` shows it as last drawn:
+/// GPUI draws it again by itself when it or anything in it changes.
+fn page_body<T: Render>(view: &Entity<T>, kept: bool) -> AnyElement {
+    if kept {
+        view.clone()
+            .cached(StyleRefinement::default().size_full())
+            .into_any_element()
+    } else {
+        view.clone().into_any_element()
+    }
+}
+
+/// The same for a page as tall as what it shows: kept, it takes the height it last had.
+fn tall_page<T: Render>(view: &Entity<T>, kept: bool, height: &Rc<Cell<Option<Pixels>>>) -> Div {
+    let page = div().relative().w_full();
+    if let Some(height) = height.get().filter(|_| kept) {
+        return page.h(height).child(page_body(view, true));
+    }
+    let measured = height.clone();
+    page.child(
+        canvas(
+            move |bounds, _, _| measured.set(Some(bounds.size.height)),
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .size_full(),
+    )
+    .child(view.clone())
 }
 
 /// Reads for changes the core tells of come at most this often (see `page_changed`).
@@ -174,6 +210,10 @@ impl Frontend {
             assistant_workspace: None,
             palette: None,
             focus: None,
+            news: true,
+            news_subscription: None,
+            sections_news: None,
+            page_height: Default::default(),
         }
     }
     pub fn set_assistant(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -717,6 +757,7 @@ impl Frontend {
         self.list_subscriptions.clear();
         self.sections = None;
         self.sections_subscription = None;
+        self.sections_news = None;
         self.query_subscription = None;
         self.overlay = None;
         self.overlay_subscription = None;
@@ -1155,6 +1196,7 @@ impl Frontend {
                                 },
                             ));
                         }
+                        self.sections_news = Some(cx.observe(&sections, |this, _, _| this.news = true));
                         self.sections = Some(sections);
                     }
                 }
@@ -1305,6 +1347,11 @@ impl Render for Frontend {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The toolkit sets the rem to the 13px text size; sizes are designed for 16px.
         window.set_rem_size(px(16.));
+        self.news_subscription
+            .get_or_insert_with(|| cx.observe_self(|this, _| this.news = true));
+        let kept = !std::mem::take(&mut self.news)
+            && (self.drawer(cx).is_some() || self.sections.as_ref().is_some_and(|s| s.read(cx).is_live()));
+        crate::controls::picture::keep_page(kept, cx);
         crate::controls::picture::trim_after_page_left(window, cx);
         let small = f32::from(window.viewport_size().width) < 700.;
         let (title, page_icon) = page_title(&self.navigation, &self.selected);
@@ -1594,31 +1641,42 @@ impl Render for Frontend {
         }
         let mut body_view = None;
         if let Some(generator) = &self.overlay_generator {
-            body_view = Some(body().child(generator.clone()).into_any_element());
+            body_view = Some(body().child(page_body(generator, kept)).into_any_element());
         } else if let Some(overlay) = &self.overlay {
-            body_view = Some(body().child(overlay.clone()).into_any_element());
+            body_view = Some(body().child(page_body(overlay, kept)).into_any_element());
         } else if let Some(log) = &self.log {
-            body_view = Some(body().child(log.clone()).into_any_element());
+            body_view = Some(body().child(page_body(log, kept)).into_any_element());
         } else if let Some(chat) = &self.chat {
-            body_view = Some(body().child(chat.clone()).into_any_element());
+            body_view = Some(body().child(page_body(chat, kept)).into_any_element());
         } else if let Some(actions) = &self.actions {
-            body_view = Some(body().child(actions.clone()).into_any_element());
+            body_view = Some(body().child(page_body(actions, kept)).into_any_element());
         } else if let Some(sections) = &self.sections {
-            body_view = Some(
-                body()
-                    .id(SharedString::from(format!(
-                        "page-scroll-{}",
-                        self.data["tabs"]["selected"].as_str().unwrap_or_default()
-                    )))
-                    .overflow_y_scrollbar()
-                    .when(
-                        !self.data["tabs"].is_object()
-                            || (self.view["tab"] == self.data["tabs"]["selected"]
-                                && self.view["query"] == self.data["query"]),
-                        |body| body.child(sections.clone()),
-                    )
+            let shown = !self.data["tabs"].is_object()
+                || (self.view["tab"] == self.data["tabs"]["selected"] && self.view["query"] == self.data["query"]);
+            let layers = sections.update(cx, |sections, cx| sections.layers(cx));
+            let (scroll, layers) = match layers {
+                // The layers take the body's place and the page scrolls between them.
+                Some(layers) => (div().size_full().pr(px(theme::PAGE_PAD_X)), Some(layers)),
+                None => (body(), None),
+            };
+            let scroll = scroll
+                .id(SharedString::from(format!(
+                    "page-scroll-{}",
+                    self.data["tabs"]["selected"].as_str().unwrap_or_default()
+                )))
+                .overflow_y_scrollbar()
+                .when(shown, |body| body.child(tall_page(sections, kept, &self.page_height)));
+            body_view = Some(match layers {
+                Some([under, over]) => div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(under)
+                    .child(scroll)
+                    .child(over)
                     .into_any_element(),
-            );
+                None => scroll.into_any_element(),
+            });
         } else if let Some(ws) = &self.assistant_workspace {
             let host = size(px(self.content_width(window)), window.viewport_size().height);
             body_view = Some(
@@ -1629,7 +1687,7 @@ impl Render for Frontend {
                     .into_any_element(),
             );
         } else if visible.len() == 1 {
-            body_view = Some(body().child(visible[0].clone()).into_any_element());
+            body_view = Some(body().child(page_body(&visible[0], kept)).into_any_element());
         } else if !visible.is_empty() {
             let mut sections = body()
                 .id("page-sections")
@@ -1963,6 +2021,67 @@ mod tests {
         });
         let frontend = slot.borrow().clone().expect("frontend created");
         (window, frontend)
+    }
+
+    /// Words arriving in the chat drew the whole page behind it again each time.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn a_page_behind_the_chat_is_drawn_again_only_when_it_changes(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{div, prelude::*, test::TestWindowExt, AnyWindowHandle, Context, Entity, Window, WindowOptions};
+        struct Page(usize);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                div().size_full()
+            }
+        }
+        struct Host(Entity<Page>, bool);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(super::page_body(&self.0, self.1))
+            }
+        }
+        cx.update(gpui_kit::init);
+        let page = cx.update(|cx| cx.new(|_| Page(0)));
+        let host = cx.update(|cx| cx.new(|_| Host(page.clone(), true)));
+        let shown = host.clone();
+        let window: AnyWindowHandle = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| shown)
+                .expect("open test window")
+                .0
+        });
+        let mut drawn = |change: &dyn Fn(&mut gpui_kit::App)| {
+            let before = page.read_with(cx, |page, _| page.0);
+            cx.update(|cx| change(cx));
+            // Not `render_frame`: it draws everything again.
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            page.read_with(cx, |page, _| page.0) > before
+        };
+        drawn(&|_| {});
+        assert!(
+            !drawn(&|cx| host.update(cx, |_, cx| cx.notify())),
+            "something else changed"
+        );
+        assert!(drawn(&|cx| page.update(cx, |_, cx| cx.notify())), "the page changed");
+        assert!(
+            drawn(&|cx| host.update(cx, |host, cx| {
+                host.1 = false;
+                cx.notify();
+            })),
+            "the window has news"
+        );
+        // The window's own news is told apart from a view's.
+        let (window, frontend) = open_wide(cx, 1280.);
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(!frontend.read_with(cx, |app, _| app.news));
+        let told = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = told.clone();
+        let _watch = cx.update(|cx| cx.observe(&frontend, move |app, cx| seen.set(app.read(cx).news)));
+        frontend.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(told.get(), "its next frame draws the page");
     }
 
     #[cfg(feature = "test-support")]

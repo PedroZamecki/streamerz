@@ -3,6 +3,8 @@
 mod dock;
 #[path = "stream/feed.rs"]
 mod feed;
+#[path = "stream/live.rs"]
+pub(crate) mod live;
 #[path = "stream/performance.rs"]
 mod performance;
 #[path = "stream/transitions.rs"]
@@ -70,9 +72,13 @@ pub(super) struct Studio {
     focus: Option<FocusHandle>,
     /// What OBS shows on each canvas, live while the stage is on screen.
     pictures: HashMap<String, Entity<StagePicture>>,
+    /// Where those and the sound levels are painted, under and over the page.
+    layers: Option<[Entity<live::Live>; 2]>,
     /// The views read from OBS's shared memory, by canvas, and whether the reader runs.
     feeds: HashMap<String, feed::Feed>,
     feeding: bool,
+    /// New sound levels wait for the reader's next turn.
+    levels_moved: bool,
     /// Canvases with a picture on its way.
     frame_pending: HashSet<String>,
     /// Canvases whose picture failed, by connection generation and scene: not asked again until those change.
@@ -180,39 +186,29 @@ struct Fader {
 }
 
 struct Vu([u8; 4]);
-impl Render for Vu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = [
-            theme::health("up", cx),
-            theme::health("attention", cx),
-            theme::health("down", cx),
-        ];
-        let levels = self.0;
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let w = f32::from(bounds.size.width);
-                for (i, [mag, peak]) in levels.as_chunks::<2>().0.iter().enumerate() {
-                    let y = bounds.origin.y + px(i as f32 * 8.);
-                    let bar = |a: f32, b: f32| Bounds::new(point(bounds.origin.x + px(a), y), size(px(b - a), px(6.)));
-                    let end = w * f32::from(*mag) / 255.;
-                    let marker = w * f32::from(*peak) / 255.;
-                    for ((lo, hi), color) in [(0., 0.67), (0.67, 0.85), (0.85, 1.)].into_iter().zip(colors) {
-                        let (x, r) = (lo * w, hi * w);
-                        window.paint_quad(fill(bar(x, r), color.opacity(0.22)));
-                        if end > x {
-                            window.paint_quad(fill(bar(x, end.min(r)), color));
-                        }
-                        if marker > x && marker <= r {
-                            window.paint_quad(fill(bar((marker - 2.).max(0.), marker), color));
-                        }
-                    }
-                }
-            },
-        )
-        .w_full()
-        .h(px(14.))
-        .flex_shrink_0()
+
+fn paint_levels(levels: [u8; 4], bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
+    let colors = [
+        theme::health("up", cx),
+        theme::health("attention", cx),
+        theme::health("down", cx),
+    ];
+    let w = f32::from(bounds.size.width);
+    for (i, [mag, peak]) in levels.as_chunks::<2>().0.iter().enumerate() {
+        let y = bounds.origin.y + px(i as f32 * 8.);
+        let bar = |a: f32, b: f32| Bounds::new(point(bounds.origin.x + px(a), y), size(px(b - a), px(6.)));
+        let end = w * f32::from(*mag) / 255.;
+        let marker = w * f32::from(*peak) / 255.;
+        for ((lo, hi), color) in [(0., 0.67), (0.67, 0.85), (0.85, 1.)].into_iter().zip(colors) {
+            let (x, r) = (lo * w, hi * w);
+            window.paint_quad(fill(bar(x, r), color.opacity(0.22)));
+            if end > x {
+                window.paint_quad(fill(bar(x, end.min(r)), color));
+            }
+            if marker > x && marker <= r {
+                window.paint_quad(fill(bar((marker - 2.).max(0.), marker), color));
+            }
+        }
     }
 }
 
@@ -1554,11 +1550,18 @@ impl Sections {
     /// Puts a canvas's new picture on the stage, letting the one before go.
     fn show_picture(&mut self, cid: &str, image: Arc<RenderImage>, scene: String, cx: &mut Context<Self>) {
         let old = match self.studio.pictures.get(cid) {
-            Some(picture) => picture.update(cx, |p, cx| {
-                p.scene = scene;
-                cx.notify();
-                p.image.replace(image)
-            }),
+            Some(picture) => {
+                let (old, other) = picture.update(cx, |p, _| {
+                    let other = p.scene != scene;
+                    p.scene = scene;
+                    (p.image.replace(image), other)
+                });
+                if other {
+                    cx.notify();
+                }
+                self.redraw_layer(false, cx);
+                old
+            }
             None => {
                 let picture = stage_picture(image, scene, cx);
                 self.studio.pictures.insert(cid.to_owned(), picture);
@@ -1837,6 +1840,7 @@ impl Sections {
         } else if self.studio.meter_ticket.as_deref() == Some(ticket) {
             self.studio.meter_ticket = None;
             let Some(levels) = v["levels"].as_str() else { return };
+            let mut moved = false;
             for (input, bytes) in list(&self.model["studio"]["mixer"])
                 .iter()
                 .zip(levels.as_bytes().as_chunks::<8>().0)
@@ -1849,11 +1853,14 @@ impl Sections {
                 };
                 let next = raw.to_be_bytes();
                 if next != fader.meter.read(cx).0 {
-                    fader.meter.update(cx, |v, cx| {
-                        v.0 = next;
-                        cx.notify();
-                    });
+                    fader.meter.update(cx, |v, _| v.0 = next);
+                    moved = true;
                 }
+            }
+            // The next picture is near: one redraw shows both.
+            self.studio.levels_moved |= moved && self.studio.feeding;
+            if moved && !self.studio.feeding {
+                self.redraw_layer(true, cx);
             }
             self.request_meters(true);
         }
@@ -1861,6 +1868,7 @@ impl Sections {
 
     fn mixer(&mut self, st: &Value, width: f32, cx: &mut Context<Self>) -> Div {
         let inputs = list(&st["mixer"]);
+        let over = self.studio.layers.as_ref().map(|l| l[1].clone());
         let mut out = stack_col()
             .w(px(width))
             .gap(px(SPACE_XS))
@@ -1962,7 +1970,12 @@ impl Sections {
                                 .child(trf("studio.db", &[("value", &format!("{db:.1}"))])),
                         ),
                 )
-                .child(fader.meter.clone())
+                .child(
+                    div().relative().w_full().h(px(14.)).flex_shrink_0().children(
+                        over.as_ref()
+                            .map(|l| l.read(cx).place(live::Show::Meter(fader.meter.clone()))),
+                    ),
+                )
                 .child(
                     div()
                         .h(px(CONTROL_HEIGHT))
@@ -2791,6 +2804,7 @@ impl Sections {
             .cloned();
         let drawn = !raw && !self.studio.away;
         let live = picture.is_some() || drawn;
+        let under = self.studio.layers.as_ref().map(|l| l[0].read(cx));
         let mut stage = div()
             .id(SharedString::from(format!("stage-{id}")))
             .relative()
@@ -2798,13 +2812,19 @@ impl Sections {
             .flex_shrink_0()
             .w(px(w))
             .h(px(h))
-            .bg(if live { black() } else { cx.theme().background })
+            .when(picture.is_none(), |d| {
+                d.bg(if live { black() } else { cx.theme().background })
+            })
             .child(
                 canvas(move |b, _, _| measured.set(b.origin), |_, _, _, _| ())
                     .absolute()
                     .size_full(),
             )
-            .when_some(picture, |d, picture| d.child(picture));
+            .children(
+                under
+                    .zip(picture)
+                    .map(|(l, picture)| l.place(live::Show::Picture(picture))),
+            );
         let mut labels = vec![];
         let mut selected = None;
         let mut hovered = None;
@@ -3683,6 +3703,7 @@ impl Sections {
     }
 
     pub(super) fn render_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.clear_places(cx);
         let model = self.model.clone();
         let st = &model["studio"];
         let width = self.fit.max(200.);
@@ -3702,12 +3723,7 @@ impl Sections {
             self.request_meters(show_meters);
             if !show_meters {
                 for fader in self.studio.faders.values() {
-                    fader.meter.update(cx, |v, cx| {
-                        if v.0 != [0; 4] {
-                            v.0 = [0; 4];
-                            cx.notify();
-                        }
-                    });
+                    fader.meter.update(cx, |v, _| v.0 = [0; 4]);
                 }
             }
         }
@@ -3783,9 +3799,13 @@ impl Sections {
             .h(px(height + SPACE_LG))
             .p(px(SPACE_SM))
             .gap(px(SPACE_SM))
-            .rounded(px(SPACE_SM))
-            .bg(cx.theme().sidebar)
             .overflow_hidden()
+            .children(
+                self.studio
+                    .layers
+                    .as_ref()
+                    .map(|l| l[0].read(cx).place(live::Show::Mat(cx.theme().sidebar))),
+            )
             .track_focus(&focus)
             .on_key_down(cx.listener(|p, ev: &KeyDownEvent, window, cx| {
                 if window.has_active_dialog(cx) {

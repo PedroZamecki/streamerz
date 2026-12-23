@@ -222,6 +222,9 @@ impl Sections {
             true
         });
         self.studio.feeds = feeds;
+        if std::mem::take(&mut self.studio.levels_moved) {
+            self.redraw_layer(true, cx);
+        }
         if lost {
             // Drawn again: it asks for a new view.
             cx.notify();

@@ -2118,6 +2118,61 @@ mod tests {
             assert!(asked[0]["maxEdge"].as_u64().is_some_and(|e| (320..=1280).contains(&e)));
         }
 
+        /// OBS's picture redrew the whole page around it, 30 times a second.
+        #[gpui_kit::test]
+        fn a_new_obs_picture_leaves_the_page_alone(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let model = json!({"domain": "stream", "sections": [], "studio": {
+                "connectionId": "c1", "generation": 4, "revision": 1, "state": "ready",
+                "canvases": [{"id": "main", "name": "main", "size": {"width": 1920, "height": 1080}, "inspectedId": "s1",
+                    "canSample": true, "scenes": [{"id": "s1", "name": "Scene", "items": []}]}],
+                "preview": {"mode": "raw", "quality": 1}, "connections": [], "transport": {},
+                "mixer": [{"id": "m1", "name": "Mic", "volumeDb": 0, "actions": [{}, {}, {}]}]}});
+            let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SectionsHost>>>> = Default::default();
+            let keep = slot.clone();
+            let window = cx.update(|cx| {
+                let (window, _) = gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                    let host = cx.new(|_| SectionsHost(None));
+                    *keep.borrow_mut() = Some(host.clone());
+                    host
+                })
+                .expect("open test window");
+                window
+            });
+            let page = cx
+                .update_window(window, |_, window, cx| {
+                    window.activate_window();
+                    let page = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                    page.update(cx, |page, cx| page.layers(cx));
+                    slot.borrow().as_ref().unwrap().update(cx, |host, cx| {
+                        host.0 = Some(page.clone());
+                        cx.notify();
+                    });
+                    page
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let told = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = told.clone();
+            let _watch = cx.update(|cx| cx.observe(&page, move |_, _| count.set(count.get() + 1)));
+            let mut picture = |scene: &str| {
+                told.set(0);
+                page.update(cx, |page, cx| page.test_picture("main", scene, cx));
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                (told.get() > 0, page.read_with(cx, |page, cx| page.test_places(cx)))
+            };
+            // The mat, then the mat and the picture; the levels' place is over the page.
+            assert_eq!(picture("s0"), (true, [1, 1]), "a picture of another scene waits");
+            assert_eq!(picture("s1"), (true, [2, 1]), "the first of this scene");
+            assert_eq!(picture("s1"), (false, [2, 1]), "the next ones redraw only their layer");
+            assert!(page.read_with(cx, |page, _| page.is_live()));
+        }
+
         #[gpui_kit::test]
         fn the_drawn_view_asks_obs_only_for_the_layers_it_cannot_draw(cx: &mut TestAppContext) {
             cx.update(|cx| {
