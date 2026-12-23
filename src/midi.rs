@@ -219,16 +219,55 @@ pub struct Device {
 
 pub use imp::{inputs, outputs, read, send};
 
+/// Tells when devices may have come or gone: the system does on Linux, elsewhere it is a look now and then
+/// (only while an action uses MIDI).
+pub struct Changes {
+    #[cfg(target_os = "linux")]
+    heard: tokio::sync::mpsc::UnboundedReceiver<crate::fswatch::Change>,
+    #[cfg(target_os = "linux")]
+    _watch: tokio::task::JoinSet<()>,
+}
+
+pub fn changes() -> Changes {
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
+        let mut watch = tokio::task::JoinSet::new();
+        let folder = crate::fswatch::Follow::Folder { recursive: false };
+        watch.spawn_local(crate::fswatch::follow(imp::dir(), folder, tx, |_| {}));
+        Changes { heard, _watch: watch }
+    }
+    #[cfg(not(target_os = "linux"))]
+    Changes {}
+}
+
+impl Changes {
+    pub async fn next(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.heard.recv().await;
+            // Several files come with one device, and the right to open them a moment later.
+            let quiet = std::time::Duration::from_secs(1);
+            while tokio::time::timeout(quiet, self.heard.recv())
+                .await
+                .is_ok_and(|change| change.is_some())
+            {}
+        }
+        #[cfg(not(target_os = "linux"))]
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{Device, Msg, Parser};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use tokio::io::unix::AsyncFd;
     use tokio::sync::mpsc::UnboundedSender;
 
     /// Where the raw MIDI devices are (a test points it elsewhere).
-    fn dir() -> std::path::PathBuf {
+    pub(super) fn dir() -> std::path::PathBuf {
         std::env::var_os("STREAMERZ_MIDI_DIR").map_or_else(|| "/dev/snd".into(), Into::into)
     }
 
@@ -292,6 +331,12 @@ mod imp {
                 // A FIFO with no writer (tests) or unplugged device: pause briefly instead of spinning.
                 g.clear_ready();
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                // Gone, or another took its place: this one has nothing more to say.
+                let now = std::fs::metadata(&d.id)?;
+                let open = fd.get_ref().metadata()?;
+                if (now.dev(), now.ino()) != (open.dev(), open.ino()) {
+                    return Ok(());
+                }
                 continue;
             }
             for b in &buf[..n as usize] {

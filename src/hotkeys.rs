@@ -425,8 +425,11 @@ async fn linux(e: Rc<Engine>, combos: Vec<(i64, i64)>, mouse: bool) {
     }
     let _mice =
         mouse.then(|| crate::emote_events::Abort(tokio::task::spawn_local(devices(e.clone(), true, Vec::new()))));
-    if !combos.is_empty() {
-        match portal_run(&e, &combos).await {
+    let mut tries = 0;
+    while !combos.is_empty() {
+        let started = std::time::Instant::now();
+        match portal_run(&e, &combos, tries == 0).await {
+            // The portal (or the desktop) started again and forgot the shortcuts: given to it anew.
             Ok(()) => {}
             Err(Portal::Missing(why)) => {
                 PORTAL.store(2, Ordering::Relaxed);
@@ -442,10 +445,20 @@ async fn linux(e: Rc<Engine>, combos: Vec<(i64, i64)>, mouse: bool) {
                     ));
                 }
                 // Starts reading as soon as it's allowed.
-                devices(e.clone(), false, combos).await;
+                return devices(e.clone(), false, combos).await;
             }
-            Err(Portal::Failed(err)) => crate::error(format!("Hotkeys: {err}")),
+            // Only the person can change that: asking again would only bother them.
+            Err(Portal::Refused(err)) => {
+                crate::error(format!("Hotkeys: {err}"));
+                break;
+            }
+            Err(Portal::Failed(err)) if tries == 0 => crate::error(format!("Hotkeys: {err}. Trying again.")),
+            Err(Portal::Failed(_)) => {}
         }
+        if started.elapsed().as_secs() > 60 {
+            tries = 0;
+        }
+        tokio::time::sleep(crate::http::reconnect_delay(&mut tries, 300)).await;
     }
     std::future::pending::<()>().await;
 }
@@ -502,6 +515,8 @@ use std::sync::atomic::Ordering;
 #[cfg(not(windows))]
 enum Portal {
     Missing(String),
+    /// The person or the desktop said no.
+    Refused(String),
     Failed(String),
 }
 
@@ -541,6 +556,44 @@ fn hyprland(cmd: &str) -> Option<String> {
     let mut out = String::new();
     s.read_to_string(&mut out).ok()?;
     Some(out)
+}
+
+/// Hyprland's word that it loaded its settings again, from the socket where it tells what happens.
+#[cfg(not(windows))]
+struct HyprlandReloads(Option<tokio::io::BufReader<tokio::net::UnixStream>>, Vec<u8>);
+
+#[cfg(not(windows))]
+impl HyprlandReloads {
+    async fn listen() -> Self {
+        let events = hyprland_socket().map(|control| control.with_file_name(".socket2.sock"));
+        Self::from(events).await
+    }
+
+    async fn from(events: Option<std::path::PathBuf>) -> Self {
+        let stream = match events {
+            Some(path) => tokio::net::UnixStream::connect(path).await.ok(),
+            None => None,
+        };
+        Self(stream.map(tokio::io::BufReader::new), Vec::new())
+    }
+
+    /// Waits for the next one; forever when there is no Hyprland, or no longer.
+    async fn next(&mut self) {
+        use tokio::io::AsyncBufReadExt;
+        while let Some(events) = &mut self.0 {
+            // What was read of a line stays when another event comes first.
+            match events.read_until(b'\n', &mut self.1).await {
+                Ok(n) if n > 0 => {
+                    let line = std::mem::take(&mut self.1);
+                    if line.starts_with(b"configreloaded>>") {
+                        return;
+                    }
+                }
+                _ => self.0 = None,
+            }
+        }
+        std::future::pending().await
+    }
 }
 
 /// Where the pointer is, from Hyprland (other Wayland desktops don't tell).
@@ -683,9 +736,10 @@ impl Drop for HyprlandBinds {
 }
 
 /// Bind the combinations through the Global Shortcuts portal, then fire them as they're pressed.
-/// The session ends when this stops (the D-Bus connection closes).
+/// The session ends when this stops (the D-Bus connection closes). It returns when the portal is gone or
+/// another took its place, which knows nothing of the shortcuts.
 #[cfg(not(windows))]
-async fn portal_run(e: &Rc<Engine>, combos: &[(i64, i64)]) -> Result<(), Portal> {
+async fn portal_run(e: &Rc<Engine>, combos: &[(i64, i64)], first: bool) -> Result<(), Portal> {
     use futures_util::StreamExt;
     use std::collections::HashMap;
     use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -735,13 +789,13 @@ async fn portal_run(e: &Rc<Engine>, combos: &[(i64, i64)]) -> Result<(), Portal>
             p.receive_signal("Response").await.map_err(err)
         }
     };
-    let answer = |m: Option<zbus::Message>| -> Result<HashMap<String, OwnedValue>, String> {
+    let answer = |m: Option<zbus::Message>| -> Result<HashMap<String, OwnedValue>, Portal> {
         let m = m.ok_or("the portal went away")?;
         let (code, results): (u32, HashMap<String, OwnedValue>) = m.body().deserialize().map_err(err)?;
         match code {
             0 => Ok(results),
-            1 => Err("the shortcuts weren't allowed".into()),
-            _ => Err("the desktop refused the shortcuts".into()),
+            1 => Err(Portal::Refused("the shortcuts weren't allowed".into())),
+            _ => Err(Portal::Refused("the desktop refused the shortcuts".into())),
         }
     };
 
@@ -755,6 +809,7 @@ async fn portal_run(e: &Rc<Engine>, combos: &[(i64, i64)]) -> Result<(), Portal>
         .map_err(|x| Portal::Missing(x.to_string()))?;
     PORTAL.store(1, Ordering::Relaxed);
     let got = answer(r.next().await)?;
+    let mut owners = gs.receive_owner_changed().await.map_err(err)?;
     let session: String = got
         .get("session_handle")
         .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
@@ -780,19 +835,35 @@ async fn portal_run(e: &Rc<Engine>, combos: &[(i64, i64)]) -> Result<(), Portal>
     let got = answer(r.next().await)?;
     let bound = got.get("shortcuts").map(|v| format!("{v:?}")).unwrap_or_default();
     // Hyprland's portal takes the shortcuts but doesn't bind keys to them: Streamerz does, while it runs.
-    let _binds = hyprland_socket().map(|_| HyprlandBinds::add(combos));
-    crate::say(format!(
-        "Hotkeys: {} shortcut(s) given to the desktop{}",
-        combos.len(),
-        if _binds.is_some() {
-            " (bound in Hyprland)"
-        } else if bound.contains("trigger_description") {
-            ""
-        } else {
-            " (bind them in the desktop's settings)"
-        }
-    ));
-    while let Some(m) = activated.next().await {
+    let mut binds = hyprland_socket().map(|_| HyprlandBinds::add(combos));
+    let mut reloads = HyprlandReloads::listen().await;
+    if first {
+        crate::say(format!(
+            "Hotkeys: {} shortcut(s) given to the desktop{}",
+            combos.len(),
+            if binds.is_some() {
+                " (bound in Hyprland)"
+            } else if bound.contains("trigger_description") {
+                ""
+            } else {
+                " (bind them in the desktop's settings)"
+            }
+        ));
+    }
+    loop {
+        let m = tokio::select! {
+            m = activated.next() => match m {
+                Some(m) => m,
+                None => return Ok(()),
+            },
+            _ = owners.next() => return Ok(()),
+            // Hyprland forgets what was bound while it ran each time its settings load (a theme does it).
+            () = reloads.next() => {
+                drop(binds.take());
+                binds = Some(HyprlandBinds::add(combos));
+                continue;
+            }
+        };
         let Ok((_, which, _, _)) = m
             .body()
             .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
@@ -803,7 +874,6 @@ async fn portal_run(e: &Rc<Engine>, combos: &[(i64, i64)]) -> Result<(), Portal>
             e.fire_hotkey(k, mask);
         }
     }
-    Ok(())
 }
 
 /// `~/.local/share/applications/streamerz.desktop`, the portal's app id: written (hidden from menus)
@@ -1026,6 +1096,34 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn hyprland_loading_its_settings_again_is_heard() {
+        use tokio::io::AsyncWriteExt;
+        let path = std::env::temp_dir().join(format!("streamerz-hypr-{}.sock", crate::engine::uuid()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let hyprland = tokio::net::UnixListener::bind(&path).unwrap();
+            let mut reloads = HyprlandReloads::from(Some(path.clone())).await;
+            let (mut says, _) = hyprland.accept().await.unwrap();
+            let soon = std::time::Duration::from_millis(50);
+            says.write_all(b"activewindow>>kitty,configreloaded>>\nconfigrel")
+                .await
+                .unwrap();
+            assert!(tokio::time::timeout(soon, reloads.next()).await.is_err());
+            // The rest of a line the wait was cut in is not lost.
+            says.write_all(b"oaded>>\n").await.unwrap();
+            assert!(tokio::time::timeout(soon * 20, reloads.next()).await.is_ok());
+            // Hyprland gone: nothing more to hear, and no spinning.
+            drop(says);
+            assert!(tokio::time::timeout(soon, reloads.next()).await.is_err());
+        });
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn keys_names_and_ids() {

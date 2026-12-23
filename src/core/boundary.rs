@@ -1,4 +1,5 @@
-//! Guard the dependency direction while presentation adapters are replaced.
+//! Guard the dependency direction while presentation adapters are replaced, and the rules of recovery
+//! (`docs/RECOVERY.md`).
 
 #[test]
 fn backend_modules_do_not_import_a_frontend_toolkit() {
@@ -28,4 +29,87 @@ fn backend_modules_do_not_import_a_frontend_toolkit() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     check(&root.join("src"));
     check(&root.join("crates"));
+}
+
+/// What a program must not do by itself, what to use instead, and the files that may: the one that does it for
+/// all, and those where nothing is lost (`docs/RECOVERY.md`).
+const BY_HAND: [(&str, &str, &[&str]); 5] = [
+    (
+        "TcpListener::bind",
+        "listen::until_bound",
+        // The port of a sign-in, for as long as it is open, and what only development uses.
+        &["main.rs", "oauth.rs", "scenario.rs"],
+    ),
+    (".accept().await", "listen::accept", &["listen.rs", "oauth.rs"]),
+    (
+        "connect_async",
+        "http::ws_connect",
+        // A browser on this computer that Streamerz started, each within a time limit of its own.
+        &[
+            "http.rs",
+            "overlay_shot.rs",
+            "stinger.rs",
+            "session.rs",
+            "browser_feed.rs",
+        ],
+    ),
+    ("fswatch::watch", "fswatch::follow", &[]),
+    (
+        "fs::write(",
+        "fileio::replace",
+        // Reports, exports, downloads and what is made again when it's missing. Never a person's work.
+        &[
+            "addons.rs",
+            "agents.rs",
+            "backup.rs",
+            "comeback.rs",
+            "ai_runtime.rs",
+            "images.rs",
+            "obs_masks.rs",
+            "transitions.rs",
+            "crash.rs",
+            "speech.rs",
+            "hotkeys.rs",
+            "main.rs",
+            "notify.rs",
+            "overlay_shot.rs",
+            "scenario.rs",
+            "pack.rs",
+            "stinger.rs",
+        ],
+    ),
+];
+
+#[test]
+fn whatever_can_drop_goes_through_what_recovers() {
+    fn check(folder: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                check(&path, found);
+            }
+            let tests = ["boundary.rs", "tests.rs", "mock.rs", "fakes.rs"];
+            if !name.ends_with(".rs") || tests.contains(&name.as_str()) {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            // Tests come last in a file, and may do as they like.
+            let end = source.find("\n#[cfg(test)]").unwrap_or(source.len());
+            for (number, line) in source[..end].lines().enumerate() {
+                for (call, instead, files) in BY_HAND {
+                    let retried = instead == "listen::until_bound" && source.contains(instead);
+                    if line.contains(call) && !retried && !files.contains(&name.as_str()) {
+                        found.push(format!("{}:{}: use {instead}, not {call}", path.display(), number + 1));
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    check(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(found.is_empty(), "see docs/RECOVERY.md:\n{}", found.join("\n"));
 }

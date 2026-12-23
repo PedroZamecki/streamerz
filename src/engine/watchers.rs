@@ -71,7 +71,12 @@ impl Engine {
             (folder.clone(), s(&w, "filter").to_string())
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let watch = fswatch::watch(dir.clone(), on(&w, "includeSubdirectories"), tx);
+        let what = fswatch::Follow::Folder {
+            recursive: on(&w, "includeSubdirectories"),
+        };
+        let watch = fswatch::follow(dir.clone(), what, tx, |why| {
+            crate::warn(format!("File watcher {}: {} ({why})", s(&w, "name"), dir.display()));
+        });
         tokio::pin!(watch);
         crate::say(format!("File watcher {}: watching {}", s(&w, "name"), dir.display()));
         let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
@@ -79,12 +84,7 @@ impl Engine {
         loop {
             let next = pending.values().min().copied();
             tokio::select! {
-                r = &mut watch => {
-                    if let Err(e) = r {
-                        crate::warn(format!("File watcher {}: {} ({e})", s(&w, "name"), dir.display()));
-                    }
-                    return;
-                }
+                () = &mut watch => return,
                 c = rx.recv() => match c {
                     None => return,
                     Some(Change::Modified(p)) if wanted(&p) && !p.is_dir() => {
@@ -160,20 +160,28 @@ impl Engine {
         #[cfg(target_os = "linux")]
         let mut replacing = false;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let watch = fswatch::watch_tail(dir.clone(), tx);
+        let watch = fswatch::follow(dir.clone(), fswatch::Follow::Tail, tx, |why| {
+            crate::warn(format!("File tail {}: {} ({why})", s(&t, "name"), dir.display()));
+        });
         tokio::pin!(watch);
         crate::say(format!("File tail {}: following {}", s(&t, "name"), path.display()));
         loop {
             let c = tokio::select! {
-                r = &mut watch => {
-                    if let Err(e) = r {
-                        crate::warn(format!("File tail {}: {} ({e})", s(&t, "name"), dir.display()));
-                    }
-                    return;
-                }
+                () = &mut watch => return,
                 c = rx.recv() => match c { Some(c) => c, None => return },
             };
             let this = |p: &Path| fswatch::name_of(p) == name;
+            // Back after its folder was gone: the lines written meanwhile are read as any new ones.
+            let c = match c {
+                Change::Back => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        replacing = false;
+                    }
+                    Change::Modified(path.clone())
+                }
+                c => c,
+            };
             match c {
                 Change::Deleted(p) if this(&p) => {
                     at = 0;

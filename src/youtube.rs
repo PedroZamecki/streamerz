@@ -2044,6 +2044,8 @@ pub async fn read_chat_with_standby(
     let mut recent = RecentChatActions::default();
     // The OBS stream to YouTube already warned about, so it's said once.
     let mut warned_for: Option<Instant> = None;
+    // The live picked among several: a reconnect goes on with it, it doesn't ask again.
+    let mut picked = String::new();
 
     loop {
         let (video_cfg, channel, label) = {
@@ -2067,12 +2069,15 @@ pub async fn read_chat_with_standby(
             Ok(video_cfg.clone())
         } else {
             let lives = discover_channel_lives(web, &channel, run_once).await;
-            if lives.len() > 1 {
+            if lives.iter().any(|(id, _)| *id == picked) {
+                Ok(picked.clone())
+            } else if lives.len() > 1 {
                 let rx = crate::host::ask_youtube_stream(lives.clone());
-                match rx.await {
-                    Ok(Some(chosen)) => Ok(chosen),
-                    _ => Ok(lives[0].0.clone()),
-                }
+                picked = match rx.await {
+                    Ok(Some(chosen)) => chosen,
+                    _ => lives[0].0.clone(),
+                };
+                Ok(picked.clone())
             } else if let Some((id, _)) = lives.into_iter().next() {
                 Ok(id)
             } else {

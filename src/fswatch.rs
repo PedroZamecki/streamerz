@@ -15,6 +15,40 @@ pub enum Change {
     WriteClosed(PathBuf),
     Deleted(PathBuf),
     Renamed(PathBuf, PathBuf),
+    /// The folder was gone and is watched again: what happened meanwhile wasn't seen.
+    Back,
+}
+
+/// Watches `dir` for as long as it is polled, also when it isn't there yet or goes away (a drive that was
+/// unplugged, a network folder): looked for again, less and less often. `gone` hears why the first time.
+pub async fn follow(dir: PathBuf, what: Follow, tx: UnboundedSender<Change>, mut gone: impl FnMut(&str)) {
+    let mut tries = 0;
+    loop {
+        let started = tokio::time::Instant::now();
+        let ended = match what {
+            Follow::Folder { recursive } => watch(dir.clone(), recursive, tx.clone()).await,
+            Follow::Tail => watch_tail(dir.clone(), tx.clone()).await,
+        };
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            tries = 0;
+        }
+        if tries == 0 {
+            gone(&ended.map_or_else(|error| error.to_string(), |()| "the folder went away".into()));
+        }
+        loop {
+            tokio::time::sleep(crate::http::reconnect_delay(&mut tries, 30)).await;
+            if dir.is_dir() {
+                break;
+            }
+        }
+        let _ = tx.send(Change::Back);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Follow {
+    Folder { recursive: bool },
+    Tail,
 }
 
 /// Watches `dir` (and the folders in it, `recursive`), sending each change until dropped. An error:
@@ -713,6 +747,45 @@ mod tests {
                 assert!(got.contains(&x), "{x:?} missing from {got:?}");
             }
             let _ = std::fs::remove_dir_all(&d);
+        });
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_folder_that_goes_away_is_watched_again_once_it_is_back() {
+        let dir = std::env::temp_dir().join(format!("streamerz-follow-{}", crate::engine::uuid()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let told = std::cell::Cell::new(0);
+            // Not there yet at start, as a drive that isn't plugged in.
+            let what = Follow::Folder { recursive: false };
+            let watch = follow(dir.clone(), what, tx, |_| told.set(told.get() + 1));
+            let come_and_go = async {
+                for _ in 0..2 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    std::fs::create_dir_all(&dir).unwrap();
+                    while rx.recv().await != Some(Change::Back) {}
+                    // The watch starts right after it says so.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    std::fs::write(dir.join("new.txt"), "x").unwrap();
+                    while rx.recv().await != Some(Change::Created(dir.join("new.txt"))) {}
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            };
+            tokio::select! {
+                () = watch => unreachable!(),
+                done = tokio::time::timeout(Duration::from_secs(30), come_and_go) => done.unwrap(),
+            }
+            assert_eq!(told.get(), 1, "said once, not at every try");
         });
     }
 }

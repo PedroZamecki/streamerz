@@ -129,6 +129,33 @@ pub async fn request(method: &str, url: &str, headers: &[(String, String)], body
     Err(format!("{}: too many redirects", site(&url)))
 }
 
+/// The most times a message is sent when the service says to slow down, and the longest wait for it: past
+/// that, a reply would come long after its question.
+const ATTEMPTS: u64 = 3;
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `request`, sent again after the wait the service asks for when it says to slow down (429: it did nothing).
+pub async fn request_patiently(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Response, String> {
+    let mut attempt = 1;
+    loop {
+        let answer = request(method, url, headers, body).await?;
+        if answer.status != 429 || attempt == ATTEMPTS {
+            return Ok(answer);
+        }
+        let wait = retry_after(&answer.headers).unwrap_or(std::time::Duration::from_secs(attempt));
+        if wait > LONGEST_WAIT {
+            return Ok(answer);
+        }
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+    }
+}
+
 /// One request to a trusted origin, with no redirects for credentials in headers or body.
 pub async fn request_once(
     method: &str,
@@ -439,19 +466,33 @@ pub fn tls_connector() -> Result<native_tls::TlsConnector, String> {
 
 pub type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
-/// `tokio_tungstenite::connect_async` with the shared TLS setup (a URL, or a request with headers).
+/// The longest a WebSocket may take to open, TLS and handshake included.
+const WS_OPEN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `tokio_tungstenite::connect_async` with the shared TLS setup (a URL, or a request with headers), a time
+/// limit, and a system that notices when the other side is gone (`listen::keep_alive`).
 #[allow(clippy::result_large_err)] // the same error type connect_async returns
 pub async fn ws_connect(
     url: impl tokio_tungstenite::tungstenite::client::IntoClientRequest + Unpin,
 ) -> Result<(Ws, tokio_tungstenite::tungstenite::handshake::client::Response), tokio_tungstenite::tungstenite::Error> {
     let tls = tls_connector().map_err(|e| tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other(e)))?;
-    tokio_tungstenite::connect_async_tls_with_config(
+    let opening = tokio_tungstenite::connect_async_tls_with_config(
         url,
         None,
         false,
         Some(tokio_tungstenite::Connector::NativeTls(tls)),
-    )
-    .await
+    );
+    let (ws, answer) = tokio::time::timeout(WS_OPEN, opening)
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    match ws.get_ref() {
+        tokio_tungstenite::MaybeTlsStream::Plain(tcp) => crate::listen::keep_alive(tcp),
+        tokio_tungstenite::MaybeTlsStream::NativeTls(tls) => {
+            crate::listen::keep_alive(tls.get_ref().get_ref().get_ref())
+        }
+        _ => {}
+    }
+    Ok((ws, answer))
 }
 
 /// A response whose head was read: the body is still to come, from `io` after `rest`.
@@ -512,12 +553,34 @@ fn request_head(
     Ok(req)
 }
 
+/// Whether a service that can't be reached may be there a moment later: not one on this computer, which
+/// answers at once whether it runs, nor one that said no.
+fn worth_another_try(host: &str, error: &std::io::Error) -> bool {
+    let here = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    !here && error.kind() != std::io::ErrorKind::ConnectionRefused
+}
+
+/// Connects, over a short loss of the network too. Nothing was sent yet, so any request can wait for it.
+async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    for wait in [500, 1_500] {
+        match TcpStream::connect((host, port)).await {
+            Err(error) if worth_another_try(host, &error) => {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            }
+            done => return done,
+        }
+    }
+    TcpStream::connect((host, port)).await
+}
+
 /// Sends the request and reads the response's head.
 async fn open(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Open, String> {
     let (tls, host, port, path) = parse(url)?;
-    let tcp = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|e| format!("{host}:{port}: {e}"))?;
+    let tcp = reach(&host, port).await.map_err(|e| format!("{host}:{port}: {e}"))?;
     let mut io: Box<dyn Io> = if tls {
         let c = tokio_native_tls::TlsConnector::from(tls_connector()?);
         Box::new(c.connect(&host, tcp).await.map_err(|e| format!("{host}: {e}"))?)
@@ -694,6 +757,21 @@ async fn read_more(io: &mut Box<dyn Io>, buf: &mut Vec<u8>) -> Result<usize, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_network_that_may_come_back_is_tried_again() {
+        use std::io::{Error, ErrorKind};
+        let away = || Error::from(ErrorKind::NetworkUnreachable);
+        assert!(worth_another_try("api.twitch.tv", &away()));
+        assert!(worth_another_try("192.168.0.9", &away()));
+        for here in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(!worth_another_try(here, &away()), "{here}");
+        }
+        assert!(!worth_another_try(
+            "api.twitch.tv",
+            &ErrorKind::ConnectionRefused.into()
+        ));
+    }
 
     #[test]
     fn retries_wait_longer_up_to_a_cap() {

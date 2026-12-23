@@ -441,16 +441,14 @@ async fn custom_server(e: Rc<Engine>, s: Obj) {
     let port = s.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
     let name = field(&s, "name").to_string();
     let err_key = format!("server.custom:{name}");
-    let l = match TcpListener::bind((addr.as_str(), port)).await {
-        Ok(l) => l,
-        Err(err) => {
-            crate::error::record_active(
-                err_key,
-                crate::error::StreamerzError::custom_server_start(&name, &addr, port, &err.to_string()),
-            );
-            return;
-        }
-    };
+    let l = crate::listen::until_bound(
+        async || TcpListener::bind((addr.as_str(), port)).await,
+        |err| {
+            let error = crate::error::StreamerzError::custom_server_start(&name, &addr, port, &err.to_string());
+            crate::error::record_active(err_key.clone(), error);
+        },
+    )
+    .await;
     crate::error::clear_active(&err_key);
     crate::say(format!(
         "custom server {name} on ws://{addr}:{port}{}",
@@ -459,8 +457,7 @@ async fn custom_server(e: Rc<Engine>, s: Obj) {
     let mut open = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept(), if open.len() < MAX_WEBSOCKET_CLIENTS => {
-                let Ok((tcp, peer)) = accepted else { continue };
+            (tcp, peer) = crate::listen::accept(&l), if open.len() < MAX_WEBSOCKET_CLIENTS => {
                 let (e, s) = (e.clone(), s.clone());
                 open.spawn_local(async move {
                     let allowed = e.config().websockets.allowed_origins.clone();
@@ -2145,25 +2142,17 @@ pub(crate) fn obs_quickstart(e: &Rc<Engine>, req: &Value, private_pipe: bool) ->
 }
 
 async fn websocket(e: Rc<Engine>, s: WsSettings) {
-    let reserved = if crate::brand::IS_DEV {
-        crate::take_dev_listener(s.port)
-    } else {
-        None
-    };
-    let listener = match reserved {
+    let bind = async || match crate::take_dev_listener(s.port).filter(|_| crate::brand::IS_DEV) {
         Some(reserved) => TcpListener::from_std(reserved),
         None => TcpListener::bind((s.address.as_str(), s.port)).await,
     };
-    let l = match listener {
-        Ok(l) => l,
-        Err(err) => {
-            crate::error::record_active(
-                "server.websocket",
-                crate::error::StreamerzError::websocket_server_start(&s.address, s.port, &err.to_string()),
-            );
-            return;
-        }
-    };
+    let l = crate::listen::until_bound(bind, |err| {
+        crate::error::record_active(
+            "server.websocket",
+            crate::error::StreamerzError::websocket_server_start(&s.address, s.port, &err.to_string()),
+        );
+    })
+    .await;
     crate::error::clear_active("server.websocket");
     crate::say(format!(
         "WebSocket server on ws://{}:{}{}",
@@ -2174,8 +2163,7 @@ async fn websocket(e: Rc<Engine>, s: WsSettings) {
     let mut open = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept(), if open.len() < MAX_WEBSOCKET_CLIENTS => {
-                let Ok((tcp, _)) = accepted else { continue };
+            (tcp, _) = crate::listen::accept(&l), if open.len() < MAX_WEBSOCKET_CLIENTS => {
                 let (e, s, id) = (e.clone(), s.clone(), next_websocket_id());
                 open.spawn_local(async move {
                     if let Err(err) = connection(&e, &s, tcp, id).await {
@@ -2929,18 +2917,18 @@ impl Drop for HttpBound {
 }
 
 async fn http_server(e: Rc<Engine>, s: HttpSettings) {
-    let l = match TcpListener::bind((s.address.as_str(), s.port)).await {
-        Ok(l) => l,
-        Err(err) => {
+    let l = crate::listen::until_bound(
+        async || TcpListener::bind((s.address.as_str(), s.port)).await,
+        |err| {
             crate::core::status::record_failure("http", crate::core::status::Failure::Bind);
             http_waiters(&s.address, s.port, false);
             crate::error::record_active(
                 "server.http",
                 crate::error::StreamerzError::http_server_start(&s.address, s.port, &err.to_string()),
             );
-            return;
-        }
-    };
+        },
+    )
+    .await;
     let _bound = HttpBound::new(&s.address, s.port);
     crate::core::status::clear_failure("http");
     crate::error::clear_active("server.http");
@@ -2963,8 +2951,7 @@ async fn http_accept(e: &Rc<Engine>, l: TcpListener, most: usize) {
     let mut refusing = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept() => {
-                let Ok((mut tcp, _)) = accepted else { continue };
+            (mut tcp, _) = crate::listen::accept(&l) => {
                 if open.len() >= most {
                     if refusing.len() >= REFUSING {
                         continue;
@@ -3317,21 +3304,21 @@ async fn http_json_response(
 
 async fn udp_server(e: Rc<Engine>, s: UdpSettings) {
     // All interfaces, like Streamer.bot (devices on the network send these).
-    let sock = match UdpSocket::bind(("0.0.0.0", s.port)).await {
-        Ok(x) => x,
-        Err(err) => {
-            crate::error::record_active(
-                "server.udp",
-                crate::error::StreamerzError::udp_server_start(s.port, &err.to_string()),
-            );
-            return;
-        }
-    };
+    let sock = crate::listen::until_bound(
+        async || UdpSocket::bind(("0.0.0.0", s.port)).await,
+        |err| {
+            let error = crate::error::StreamerzError::udp_server_start(s.port, &err.to_string());
+            crate::error::record_active("server.udp", error);
+        },
+    )
+    .await;
     crate::error::clear_active("server.udp");
     crate::say(format!("UDP server on port {}", s.port));
     let mut buf = vec![0u8; 65536];
     loop {
         let Ok((n, _)) = sock.recv_from(&mut buf).await else {
+            // An error that stays would come again at once.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         };
         let Ok(req) = serde_json::from_slice::<Value>(&buf[..n]) else {
@@ -5449,16 +5436,15 @@ mod tests {
             let occupied_ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ws_port = occupied_ws.local_addr().unwrap().port();
 
-            super::http_server(
+            let http = tokio::task::spawn_local(super::http_server(
                 engine.clone(),
                 super::HttpSettings {
                     auto_start: true,
                     address: "127.0.0.1".into(),
                     port: http_port,
                 },
-            )
-            .await;
-            super::websocket(
+            ));
+            let ws = tokio::task::spawn_local(super::websocket(
                 engine.clone(),
                 super::WsSettings {
                     auto_start: true,
@@ -5466,8 +5452,8 @@ mod tests {
                     port: ws_port,
                     ..Default::default()
                 },
-            )
-            .await;
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
             let active = crate::error::active_list();
             let http_err = active
@@ -5485,6 +5471,18 @@ mod tests {
                 .expect("ws bind error");
             assert_eq!(ws_err.error.code, "server.websocket.bind");
             assert!(ws_err.error.description.contains(&ws_port.to_string()));
+
+            // The other program closes: the server takes its port, and the error goes away by itself.
+            drop(occupied_http);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while crate::error::active_list().iter().any(|e| e.key == "server.http") {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
 
             let dismiss = super::answer(
                 &engine,
@@ -5514,8 +5512,6 @@ mod tests {
             assert_eq!(retry_ok["status"], "ok");
             assert_eq!(retry_ok["restarted"], "http");
 
-            // Dropping occupied listener allows http_server to bind and clear server.http.
-            drop(occupied_http);
             let handle = tokio::task::spawn_local(super::http_server(
                 engine.clone(),
                 super::HttpSettings {

@@ -1291,12 +1291,7 @@ pub(crate) fn validate_chat_message(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// How often a rate limited chat message is tried, and the longest wait Kick may ask for.
-const CHAT_ATTEMPTS: u64 = 3;
-const CHAT_MAX_WAIT: Duration = Duration::from_secs(5);
-
-/// Send one chat message. On 429 it waits what Kick asks (a little more each time when it says
-/// nothing) and tries again; a longer wait fails at once.
+/// Send one chat message.
 async fn post_chat(url: &str, token: &str, body: &Value) -> Result<(), String> {
     let headers = vec![
         ("Authorization".to_string(), format!("Bearer {token}")),
@@ -1304,22 +1299,11 @@ async fn post_chat(url: &str, token: &str, body: &Value) -> Result<(), String> {
         ("Content-Type".to_string(), "application/json".to_string()),
     ];
     let body = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-    let mut attempt = 1;
-    loop {
-        let r = crate::http::request("POST", url, &headers, &body).await?;
-        if r.status == 429 && attempt < CHAT_ATTEMPTS {
-            let wait = crate::http::retry_after(&r.headers).unwrap_or(Duration::from_secs(attempt));
-            if wait <= CHAT_MAX_WAIT {
-                tokio::time::sleep(wait).await;
-                attempt += 1;
-                continue;
-            }
-        }
-        let reply = api_answer("POST", "/chat", &r)?;
-        return match reply["data"]["is_sent"] == false {
-            true => Err("Kick did not send the chat message".into()),
-            false => Ok(()),
-        };
+    let r = crate::http::request_patiently("POST", url, &headers, &body).await?;
+    let reply = api_answer("POST", "/chat", &r)?;
+    match reply["data"]["is_sent"] == false {
+        true => Err("Kick did not send the chat message".into()),
+        false => Ok(()),
     }
 }
 

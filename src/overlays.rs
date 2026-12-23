@@ -497,6 +497,8 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 fn saved(change: &crate::fswatch::Change) -> bool {
     use crate::fswatch::Change;
     let path = match change {
+        // Anything may have been saved while the folder was away.
+        Change::Back => return true,
         #[cfg(target_os = "linux")]
         Change::WriteClosed(_) => return false,
         Change::Created(p) | Change::Modified(p) | Change::Deleted(p) | Change::Renamed(_, p) => p,
@@ -550,12 +552,13 @@ fn watch_folder(e: &Rc<Engine>, group: &str) {
     let (engine, name) = (e.clone(), group.to_string());
     let task = tokio::task::spawn_local(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let watch = crate::fswatch::watch(dir, true, tx);
+        let what = crate::fswatch::Follow::Folder { recursive: true };
+        let watch = crate::fswatch::follow(dir, what, tx, |_| {});
         tokio::pin!(watch);
         let mut due: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
-                _ = &mut watch => break,
+                () = &mut watch => break,
                 change = rx.recv() => match change {
                     None => break,
                     Some(change) if saved(&change) => due = Some(tokio::time::Instant::now() + SETTLE),
@@ -2196,6 +2199,7 @@ mod tests {
         ] {
             assert_eq!(saved(&Change::Modified(name.into())), counts, "{name}");
         }
+        assert!(saved(&Change::Back));
         run(async {
             let e = engine(json!({"actions": []}));
             e.change(|c| {
