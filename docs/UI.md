@@ -141,6 +141,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square; `filled` for a button that may be primary, whose icon then takes the button's text colour) | an icon and text placed by hand, or a quiet grey icon on a primary button (it vanishes) |
 | Loading remote pictures in batches | `images.rs` (`Pictures`: bounded cache, queue or computed set, `"images"` requests) | a per-control image map and request loop |
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
+| A picture that changes by itself, many times a second (OBS's picture, sound levels, the ring of a working assistant) | `moving.rs` (`Sprite` for one we draw, `blank` and `paint` for one another program draws) | `with_animation`, or a `notify` for each step: both draw the window |
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
 | A tooltip on a page's row, line or cell | `tip.rs` (`tip(text, on_page)`, with `on_page` read once per render): hidden when a dialog opened while it waited (a double-click that opens an editor) | `Tooltip::new(..).build` in a closure, which GPUI shows over the dialog |
 | Something over or inside another thing that takes clicks (a hover bar, a button in a row), or a floating panel that closes on a press outside | `layer.rs` (`keeps_presses`, `dismiss_layer`), or `occlude` for what is always shown | a press that reaches two things, or an outside check by rectangle |
@@ -202,6 +203,20 @@ toggles and a dropdown's current choice), dividing lines between groups, greyed 
 They take the mouse and the keyboard: arrows, Home, End, Enter, Space, Escape, and first letters. From the
 keyboard they open on the focused control; a dropdown opens under its control (above it when there is no
 room) and lines up with its right edge when it would leave the window.
+
+### What moves by itself
+
+GPUI draws the whole window for any change in it, which costs milliseconds of processor and of the graphics card.
+So what changes many times a second isn't drawn by the window (`controls/moving.rs`, `gpui_wgpu::external`):
+
+- On Wayland its image is a surface of its own that the desktop puts under the window, seen through a hole in it.
+  A new picture is one message to the desktop. The window draws nothing, and menus and dialogs stay over it.
+- On X11 the image's texture changes in place, and the window presents the scene it already has.
+- On Windows it is still drawn by the window, so there it moves less often.
+
+Rules: paint it once and change it with `Sprite::show`. Make the next picture only once the last was `seen`: a
+hidden window sees none, so it costs nothing there. Cover every pixel, as the desktop is behind it. With reduced
+motion it stands still. `STREAMERZ_NO_PLANES=1` turns the surfaces off, to compare.
 
 ## Lists and actions
 
@@ -616,9 +631,8 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   with its toggles and buttons. OBS's picture and the sound levels are painted in layers
   of their own, under and over the page (`stream/live.rs`), and the page is shown as last drawn meanwhile
   (`page_body` in `app.rs`, also behind an open Ask AI chat): anything new that moves by itself goes there,
-  since a redraw inside the page draws all of it again. On Linux what moves is an image whose texture changes in
-  place (`gpui_wgpu::external`), and the window presents the scene it has: use it for whatever changes many times a
-  second. One picture is asked per canvas or layer at a time, only while the stage is on screen. The
+  since a redraw inside the page draws all of it again. What moves is an image of `moving.rs` (see "What moves by
+  itself"). One picture is asked per canvas or layer at a time, only while the stage is on screen. The
   layers sit on it as outlines: the hovered one thin, the selected one with its 8 handles (drag, resize,
   Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until a picture comes (or when OBS can't
   give one, or a layer is rotated) a layer is drawn from the layout. Under the stage one

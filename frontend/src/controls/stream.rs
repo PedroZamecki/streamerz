@@ -166,7 +166,7 @@ fn stage_picture(image: Arc<RenderImage>, scene: String, cx: &mut App) -> Entity
     cx.new(|cx: &mut Context<StagePicture>| {
         cx.on_release(|p, cx| {
             if let Some(image) = p.image.take() {
-                feed::let_go(vec![image], cx);
+                crate::controls::moving::let_go(vec![image], cx);
             }
         })
         .detach();
@@ -1605,7 +1605,7 @@ impl Sections {
             }
         };
         if let Some(old) = old.filter(|old| Some(old) != kept) {
-            feed::let_go(vec![old], cx);
+            crate::controls::moving::let_go(vec![old], cx);
         }
     }
 
@@ -1648,7 +1648,7 @@ impl Sections {
         for (_, picture) in self.studio.pictures.drain().chain(self.studio.layer_pics.drain()) {
             if let Some(old) = picture.update(cx, |p, _| p.image.take()) {
                 let _ = window.drop_image(old.clone());
-                feed::let_go(vec![old], cx);
+                crate::controls::moving::let_go(vec![old], cx);
             }
         }
         self.studio.on_stage.clear();
@@ -1908,7 +1908,7 @@ impl Sections {
             // The next picture is near: one redraw shows both.
             self.studio.levels_moved |= moved && self.studio.feeding;
             if moved && !self.studio.feeding && self.show_levels(cx) {
-                feed::present_again(cx);
+                crate::controls::moving::present_again(cx);
             }
             self.request_meters(true);
         }

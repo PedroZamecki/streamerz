@@ -157,6 +157,23 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
             window.dispatch_event(event, cx);
             "ok".into()
         }
+        // The wheel over a place, by this many points: 300 goes down a page.
+        "wheel" => {
+            let mut parts = argument.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
+            let (Some(x), Some(y), Some(down)) = (parts.next(), parts.next(), parts.next()) else {
+                return "usage: wheel X Y DOWN".into();
+            };
+            let origin = window.bounds().origin;
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(x) - origin.x, px(y) - origin.y),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-down))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            "ok".into()
+        }
         // The picture cache: how many decoded pictures it holds and their bytes.
         "pictures" => {
             let cache = crate::controls::picture::cache(cx);

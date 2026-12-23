@@ -105,6 +105,24 @@ impl WgpuAtlas {
         })
     }
 
+    /// The images shown on planes of their own, with the texture that stands for each in the scene.
+    #[cfg(target_os = "linux")]
+    pub fn planes(&self) -> Vec<(AtlasTextureId, gpui::ImageId)> {
+        let lock = self.0.lock();
+        let textures = lock.backend.storage.polychrome_textures.textures.iter().flatten();
+        textures
+            .filter_map(|texture| Some((texture.id, texture.live.as_ref()?.id)))
+            .filter(|(_, id)| crate::external::hole(*id).is_some())
+            .collect()
+    }
+
+    /// Whether this texture stands for a plane, and whether to cut the window open for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hole(&self, id: AtlasTextureId) -> Option<bool> {
+        let lock = self.0.lock();
+        crate::external::hole(lock.backend.storage.get(id)?.live.as_ref()?.id)
+    }
+
     /// Clears all cached textures and tiles, forcing them to be recreated.
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {

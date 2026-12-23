@@ -16,7 +16,7 @@ use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
     Proxy,
-    protocol::{wl_callback, wl_output, wl_seat, wl_surface},
+    protocol::{wl_callback, wl_output, wl_region, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
@@ -143,6 +143,7 @@ pub struct WaylandWindowState {
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    planes: super::planes::Planes,
 }
 
 pub enum WaylandSurfaceState {
@@ -645,6 +646,7 @@ impl WaylandWindowState {
             client_inset: None,
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
+            planes: Default::default(),
         })
     }
 
@@ -2058,7 +2060,16 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        // Images on surfaces of their own move with this frame (Streamerz patch, planes.rs).
+        let atlas = renderer.sprite_atlas().clone();
+        let holes = state.planes.place(&state.globals, &state.surface, &atlas, scene, state.scale);
+        if holes {
+            set_opaque_region(state).destroy();
+        }
+        let Some(renderer) = &mut state.renderer else { return };
+        let drawn = renderer.draw(scene);
+        state.planes.follow();
+        if drawn {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
@@ -2438,21 +2449,9 @@ mod rounded_rect_tests {
     }
 }
 
-fn update_window(mut state: RefMut<WaylandWindowState>) {
-    let opaque = !state.is_transparent();
-
-    if let Some(renderer) = &mut state.renderer {
-        renderer.update_transparency(!opaque);
-    }
-
-    let area = inset_by_tiling(
-        state.bounds.map_origin(|_| px(0.0)),
-        state.inset(),
-        state.tiling,
-    )
-    .map(|value| value.to_i32())
-    .map_size(|value| value.max(0));
-
+/// Tells the compositor which part of the window has nothing to see behind it.
+fn set_opaque_region(state: &WaylandWindowState) -> wl_region::WlRegion {
+    let area = opaque_area(state);
     let region = state
         .globals
         .compositor
@@ -2469,6 +2468,9 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
             area.size.width,
             area.size.height,
         );
+        for [x, y, width, height] in &state.planes.holes {
+            region.subtract(*x, *y, *width, *height);
+        }
 
         // Promise the compositor that this region of the window surface
         // contains no transparent pixels. This allows the compositor to skip
@@ -2477,6 +2479,30 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     } else {
         state.surface.set_opaque_region(None);
     }
+    region
+}
+
+fn opaque_area(state: &WaylandWindowState) -> Bounds<i32> {
+    inset_by_tiling(
+        state.bounds.map_origin(|_| px(0.0)),
+        state.inset(),
+        state.tiling,
+    )
+    .map(|value| value.to_i32())
+    .map_size(|value| value.max(0))
+}
+
+fn update_window(mut state: RefMut<WaylandWindowState>) {
+    let opaque = !state.is_transparent();
+
+    // An opaque window may be cut open for a plane later.
+    let planes = state.globals.subcompositor.is_some();
+    if let Some(renderer) = &mut state.renderer {
+        renderer.update_transparency(!opaque || planes);
+    }
+
+    let area = opaque_area(&state);
+    let region = set_opaque_region(&state);
 
     // Prefer the ext-background-effect protocol, as it is DE agnostic and
     // replaces the deprecated kde-blur protocol, which is no longer supported

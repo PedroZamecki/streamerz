@@ -2,6 +2,11 @@
 use super::*;
 use gpui_kit::{canvas, ease_out_quint, Animation, AnimationExt, PathBuilder};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use {
+    crate::controls::moving::{paint, present_again, seen, Sprite, Takes},
+    std::{sync::Arc, time::Instant},
+};
 
 pub(super) fn status_color(status: &Value) -> Option<&'static str> {
     match field(status, "state") {
@@ -24,9 +29,88 @@ fn status_icon(state: &str) -> Option<&'static str> {
     }
 }
 
-/// How often the ring moves while the assistant works: smooth to the eye, and nothing for the computer.
+/// How often the ring moves where each step draws the window.
 const RING_FPS: f32 = 10.;
 const RING: f32 = 2.;
+/// How long a turn takes, and how much of the button's edge it fills.
+const TURN: Duration = Duration::from_secs(2);
+const PART: f32 = 0.3;
+
+/// The ring as a picture that changes by itself (`controls::moving`), with the button's own fill inside it: the
+/// window draws nothing while it turns.
+#[cfg(target_os = "linux")]
+struct Ring {
+    sprite: Sprite,
+    /// The state's, the button's border and its fill.
+    colours: [Hsla; 3],
+    /// The button with no ring.
+    base: Vec<u8>,
+    /// Each pixel of the edge: where it is, how much of it the ring covers, and how far around.
+    edge: Vec<(usize, f32, f32)>,
+    began: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl Ring {
+    /// A step of it, and how often one is made when nobody sees it.
+    const STEP: Duration = Duration::from_millis(50);
+    const HIDDEN: Duration = Duration::from_millis(500);
+
+    /// `size` pixels wide, `scale` to a point.
+    fn new(size: u32, scale: f32, colours: [Hsla; 3]) -> Self {
+        let [_, border, fill] = [colours[0], colours[2].blend(colours[1]), colours[2]].map(Self::tone);
+        let (mut base, mut edge) = (vec![], vec![]);
+        let radius = size as f32 / 2.;
+        for at in 0..size * size {
+            let (x, y) = ((at % size) as f32 + 0.5 - radius, (at / size) as f32 + 0.5 - radius);
+            let depth = radius - x.hypot(y);
+            // How much of the pixel is on this side of a circle `line` deep.
+            let past = |line: f32| (depth - line + 0.5).clamp(0., 1.);
+            // The round corners are cut where it is painted: it covers everything.
+            base.extend(Self::mix(border, fill, past(scale)));
+            let ring = 1. - past(RING * scale);
+            if past(0.) > 0. && ring > 0. {
+                edge.push((at as usize * 4, ring, x.atan2(-y) / std::f32::consts::TAU));
+            }
+        }
+        Self {
+            sprite: Sprite::new(size, size),
+            colours,
+            base,
+            edge,
+            began: Instant::now(),
+        }
+    }
+
+    fn tone(colour: Hsla) -> [u8; 4] {
+        let c = Rgba::from(colour);
+        [c.b, c.g, c.r, 1.].map(|part| (part * 255.).round() as u8)
+    }
+
+    fn mix(from: [u8; 4], to: [u8; 4], much: f32) -> [u8; 4] {
+        std::array::from_fn(|i| (f32::from(from[i]) + (f32::from(to[i]) - f32::from(from[i])) * much).round() as u8)
+    }
+
+    /// The button with the ring `turn` (0 to 1) of the way around, brightest where it is going.
+    fn pixels(&self, turn: f32) -> Vec<u8> {
+        let tone = Self::tone(self.colours[0]);
+        let mut out = self.base.clone();
+        for (at, much, angle) in &self.edge {
+            let along = (angle - turn).rem_euclid(1.);
+            if along < PART {
+                let pixel = &mut out[*at..*at + 4];
+                let before = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                pixel.copy_from_slice(&Self::mix(before, tone, much * along / PART));
+            }
+        }
+        out
+    }
+
+    fn step(&self) -> Takes {
+        let turn = self.began.elapsed().as_secs_f32() / TURN.as_secs_f32();
+        self.sprite.show(self.pixels(turn.fract()))
+    }
+}
 
 /// A part of the button's edge in the state's colour, `turn` (0 to 1) of the way around.
 fn ring(turn: f32, colour: Hsla) -> impl IntoElement {
@@ -41,7 +125,7 @@ fn ring(turn: f32, colour: Hsla) -> impl IntoElement {
             };
             let mut path = PathBuilder::stroke(px(RING));
             path.move_to(at(0.));
-            path.arc_to(point(px(radius), px(radius)), px(0.), false, true, at(0.3));
+            path.arc_to(point(px(radius), px(radius)), px(0.), false, true, at(PART));
             if let Ok(path) = path.build() {
                 window.paint_path(path, colour);
             }
@@ -68,6 +152,8 @@ pub struct AiLauncher {
     pub(crate) status: Value,
     pub(super) panel: Size<f32>,
     pub(super) resize: Option<resize::Resize>,
+    #[cfg(target_os = "linux")]
+    ring: Option<Ring>,
 }
 
 struct Press {
@@ -138,6 +224,50 @@ impl AiLauncher {
         }
     }
 
+    /// The ring's picture, which turns by itself from here until the work ends.
+    #[cfg(target_os = "linux")]
+    fn turning(&mut self, size: u32, scale: f32, colours: [Hsla; 3], cx: &mut Context<Self>) -> Arc<RenderImage> {
+        let old = self
+            .ring
+            .take_if(|ring| (ring.sprite.width, ring.colours) != (size, colours));
+        let turns = old.is_some() || self.ring.is_some();
+        let began = old.map(|old| {
+            old.sprite.let_go(cx);
+            old.began
+        });
+        let ring = self.ring.get_or_insert_with(|| Ring::new(size, scale, colours));
+        ring.began = began.unwrap_or(ring.began);
+        ring.step();
+        let image = ring.sprite.image.clone();
+        if !turns {
+            cx.spawn(async move |this, cx| {
+                while let Ok(Some(wait)) = this.update(cx, |this, cx| this.turn(cx)) {
+                    cx.background_executor().timer(wait).await;
+                }
+            })
+            .detach();
+        }
+        image
+    }
+
+    /// The ring's next step, and how long until the one after it.
+    #[cfg(target_os = "linux")]
+    fn turn(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        if !self.moves() || cx.reduce_motion() {
+            self.ring.take()?.sprite.let_go(cx);
+            cx.notify();
+            return None;
+        }
+        let ring = self.ring.as_ref()?;
+        if !seen(&ring.sprite.image, 0) {
+            return Some(Ring::HIDDEN);
+        }
+        if ring.step() == Takes::Present {
+            present_again(cx);
+        }
+        Some(Ring::STEP)
+    }
+
     fn move_button(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(position) = self.press.as_mut().and_then(|press| press.moved(position)) {
             let viewport = window.viewport_size();
@@ -180,6 +310,29 @@ impl Render for AiLauncher {
         } else {
             tr("ai.ask_tooltip").to_owned()
         };
+        // The ring that turns by itself, where it can.
+        #[cfg(target_os = "linux")]
+        let ring_picture = colour.filter(|_| self.moves() && !cx.reduce_motion()).map(|colour| {
+            let scale = window.scale_factor();
+            let size = (if self.docked() { DOCKED } else { BUTTON } * scale).round() as u32;
+            let fill = if open { accent } else { surface };
+            self.turning(size, scale, [colour, cx.theme().border, fill], cx)
+        });
+        #[cfg(not(target_os = "linux"))]
+        let ring_picture = None::<()>;
+        let turns = ring_picture.is_some();
+        // Under the icon, over the button's own fill and border.
+        #[cfg(target_os = "linux")]
+        let ring_layer = ring_picture.map(|image| {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| paint(&image, bounds, Corners::all(bounds.size.width / 2.), window),
+            )
+            .absolute()
+            .inset(px(-1.))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let ring_layer = ring_picture.map(|_| div());
         let mut layer = div().absolute().inset_0();
         if let Some(drawer) = &self.drawer {
             let layout = resize::Layout::new(chat_corner(self.anchor, viewport), viewport, self.panel);
@@ -256,6 +409,7 @@ impl Render for AiLauncher {
                     window.dispatch_action(Box::new(crate::ToggleAssistant), cx);
                 }
             })
+            .children(ring_layer)
             .child({
                 let state = field(&self.status, "state").to_owned();
                 let size = px(if self.docked() { 16. } else { 20. });
@@ -277,10 +431,10 @@ impl Render for AiLauncher {
                     None => icon.path("icons/sparkles.svg").into_any_element(),
                 }
             })
-            .when_some(colour.filter(|_| self.moves()), |fab, colour| {
+            .when_some(colour.filter(|_| self.moves() && !turns), |fab, colour| {
                 fab.child(div().absolute().inset_0().with_animation(
                     "ask-ai-ring",
-                    Animation::new(Duration::from_secs(2)).repeat().with_max_fps(RING_FPS),
+                    Animation::new(TURN).repeat().with_max_fps(RING_FPS),
                     move |edge, turn| edge.child(ring(turn, colour)),
                 ))
             });
@@ -328,6 +482,30 @@ mod tests {
         }
         assert!(states.iter().all(|s| !launcher(s).moves()) && !launcher("idle").moves());
         assert!(super::status_icon("idle").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_ring_goes_around_the_edge_and_covers_everything() {
+        let [tone, border, fill] = [gpui_kit::red(), gpui_kit::blue(), gpui_kit::black()];
+        let ring = super::Ring::new(40, 1., [tone, border, fill]);
+        // How red the edge is at the top, right, bottom and left.
+        let around = |turn: f32| {
+            let pixels = ring.pixels(turn);
+            assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+            assert_eq!(
+                pixels[(20 * 40 + 20) * 4..][..4],
+                [0, 0, 0, 255],
+                "the middle is the button's"
+            );
+            [(20, 0), (39, 20), (20, 39), (0, 20)].map(|(x, y)| pixels[(y * 40 + x) * 4 + 2])
+        };
+        let [top, right, bottom, left] = around(0.);
+        assert!(
+            right > 150 && [top, bottom, left].iter().all(|side| *side < 50),
+            "{top} {right} {bottom} {left}"
+        );
+        assert!(around(0.25)[2] > 150 && around(0.5)[3] > 150 && around(0.75)[0] > 150);
     }
 
     #[test]

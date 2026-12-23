@@ -3,6 +3,10 @@
 //! programs hold: it never leaves the graphics card. Elsewhere, or where the card can't, it is copied
 //! through that memory. Nothing is encoded, sent or decoded on the way: the page shows what OBS drew.
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::controls::moving::{blank, seen};
+use crate::controls::moving::{let_go, present_again, Takes};
+#[cfg(not(target_os = "linux"))]
 use image::{Frame, RgbaImage};
 
 const MAGIC: u32 = 0x5756_5A53;
@@ -11,6 +15,8 @@ const WANT: u64 = 16;
 const SEQ: u64 = 24;
 /// OBS draws a picture within two frames. This long without one means its view is gone.
 const SILENT: Duration = Duration::from_secs(2);
+/// How often a view nobody sees is looked at.
+const HIDDEN: Duration = Duration::from_millis(250);
 /// The same for the sound levels, which say each second that they are there.
 const GONE: Duration = Duration::from_secs(4);
 
@@ -311,39 +317,11 @@ impl Textures {
     }
 }
 
-/// An image whose texture comes from elsewhere (`gpui_wgpu::external`): its own pixels are never read, so
-/// their room is never really taken.
-#[cfg(target_os = "linux")]
-pub(super) fn blank(width: u32, height: u32) -> Arc<RenderImage> {
-    Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::new(width, height))]))
-}
-
-/// A picture to show, and whether the window only has to present it: it is in the image on screen already.
+/// A picture to show.
 #[derive(Debug, PartialEq)]
 pub(super) struct Next {
     pub image: Arc<RenderImage>,
-    pub live: bool,
-}
-
-/// Frees pictures no longer shown, and OBS's memory behind them. Later, as a window being drawn can't.
-pub(super) fn let_go(images: Vec<Arc<RenderImage>>, cx: &mut App) {
-    if images.is_empty() {
-        return;
-    }
-    cx.defer(move |cx| {
-        for image in images {
-            #[cfg(target_os = "linux")]
-            gpui_wgpu::external::withdraw(image.id);
-            cx.drop_image(image, None);
-        }
-    });
-}
-
-/// Has the window present the scene it already has: an image of it changed by itself.
-pub(super) fn present_again(cx: &mut App) {
-    for window in cx.windows() {
-        let _ = window.update(cx, |_, window, _| window.on_next_frame(|_, _| ()));
-    }
+    pub takes: Takes,
 }
 
 /// Why a view ended.
@@ -371,6 +349,8 @@ pub(super) struct Feed {
     asked: u64,
     seen: u64,
     at: Instant,
+    /// The last picture wasn't seen yet: the next is asked for when it was.
+    owed: bool,
 }
 
 impl Feed {
@@ -413,6 +393,7 @@ impl Feed {
             asked: 0,
             seen: 0,
             at: Instant::now(),
+            owed: false,
         };
         feed.ask();
         Some(feed)
@@ -421,6 +402,29 @@ impl Feed {
     fn ask(&mut self) {
         self.asked += 1;
         self.memory.write(WANT, self.asked);
+        (self.at, self.owed) = (Instant::now(), false);
+    }
+
+    /// Asks for the next picture once the last one was seen. A window nobody sees asks for none.
+    fn ask_when_free(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(image) = self.image() {
+            let next = self.textures.as_ref().map_or(0, |t| (self.seen + 1) % t.slots);
+            self.owed = !seen(image, next as usize);
+            if self.owed {
+                return;
+            }
+        }
+        self.ask();
+    }
+
+    /// How long until it is looked at again. Nobody sees its pictures: not often.
+    fn pace(&self) -> Duration {
+        if self.owed && self.at.elapsed() > SILENT {
+            HIDDEN
+        } else {
+            self.every
+        }
     }
 
     fn seq(&self) -> Option<u64> {
@@ -440,6 +444,10 @@ impl Feed {
     /// The newest picture, unless it is the one shown (`last`), and asks for the next.
     pub fn next(&mut self, last: Option<&RenderImage>) -> Result<Option<Next>, Lost> {
         let mut seq = self.seq().ok_or(Lost::Gone)?;
+        if self.owed {
+            self.ask_when_free();
+            return Ok(None);
+        }
         if seq == self.seen {
             return if self.at.elapsed() > SILENT {
                 Err(Lost::Gone)
@@ -447,17 +455,21 @@ impl Feed {
                 Ok(None)
             };
         }
-        self.at = Instant::now();
         #[cfg(target_os = "linux")]
         if let Some(textures) = &self.textures {
             if textures.refused() {
                 return Err(Lost::Textures);
             }
             let image = textures.image.clone();
-            let live = gpui_wgpu::external::turn(image.id, (seq % textures.slots) as usize);
+            let takes = gpui_wgpu::external::turn(image.id, (seq % textures.slots) as usize).into();
             self.seen = seq;
-            self.ask();
-            return Ok(Some(Next { image, live }));
+            self.ask_when_free();
+            return Ok(Some(Next { image, takes }));
+        }
+        #[cfg(target_os = "linux")]
+        if self.copied.as_ref().is_some_and(|image| !seen(image, 0)) {
+            // The last one wasn't seen yet: this one waits where it is.
+            return Ok(None);
         }
         let size = self.width as usize * self.height as usize * 4;
         let mut pixels = vec![0; size];
@@ -491,7 +503,7 @@ impl Feed {
             let known = last.is_some_and(|last| last.id == image.id);
             Ok((drawn != Drawn::Same || !known).then(|| Next {
                 image: image.clone(),
-                live: drawn == Drawn::Live,
+                takes: drawn.into(),
             }))
         }
         #[cfg(not(target_os = "linux"))]
@@ -501,7 +513,10 @@ impl Feed {
             }
             let image = RgbaImage::from_raw(self.width, self.height, pixels).ok_or(Lost::Gone)?;
             let image = Arc::new(RenderImage::new(vec![Frame::new(image)]));
-            Ok(Some(Next { image, live: false }))
+            Ok(Some(Next {
+                image,
+                takes: Takes::Draw,
+            }))
         }
     }
 }
@@ -568,7 +583,9 @@ impl Sections {
         feeds.retain(|cid, feed| {
             let shown = self.studio.pictures.get(cid).and_then(|p| p.read(cx).image.clone());
             match feed.next(shown.as_deref()) {
-                Ok(Some(next)) if next.live && shown.is_some_and(|shown| shown.id == next.image.id) => present = true,
+                Ok(Some(next)) if next.takes != Takes::Draw && shown.is_some_and(|s| s.id == next.image.id) => {
+                    present |= next.takes == Takes::Present;
+                }
                 Ok(Some(next)) => self.show_picture(cid, next.image, feed.scene.clone(), feed.image(), cx),
                 Ok(None) => {}
                 Err(why) => {
@@ -607,7 +624,7 @@ impl Sections {
             cx.notify();
         }
         let levels = self.studio.levels.as_ref().map(|_| TURN);
-        let every = self.studio.feeds.values().map(|f| f.every).chain(levels).min();
+        let every = self.studio.feeds.values().map(Feed::pace).chain(levels).min();
         self.studio.feeding = every.is_some();
         every
     }
@@ -616,6 +633,7 @@ impl Sections {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{json, meter_byte, Feed, Levels, Lost, GONE, LEVELS, MAGIC, QUIET, SEQ, SILENT, TURN, WANT};
+    use crate::controls::moving::Takes;
     use std::os::unix::fs::FileExt;
 
     #[test]
@@ -639,7 +657,7 @@ mod tests {
         };
         draw(1, 7);
         let first = feed.next(None).unwrap().unwrap();
-        assert!(!first.live, "the window has to be drawn with it once");
+        assert_eq!(first.takes, Takes::Draw, "the window has to be drawn with it once");
         assert_eq!(feed.asked, 2, "the next picture was asked for");
         draw(2, 7);
         assert_eq!(
@@ -665,11 +683,11 @@ mod tests {
     #[test]
     fn an_image_that_changes_is_presented_once_by_the_window_that_has_it() {
         use gpui_wgpu::external::*;
-        let [ours, other] = [0, 1].map(|_| super::blank(1, 1).id);
+        let [ours, other] = [0, 1].map(|_| crate::controls::moving::blank(1, 1).id);
         offer_pixels(ours, 1, 1);
         offer(other, vec![]);
         assert_eq!(draw(ours, vec![1; 4]), Drawn::Waiting, "it isn't on screen yet");
-        assert!(!turn(other, 1));
+        assert_eq!(turn(other, 1), Drawn::Waiting);
         painted(ours, Shown::Yes);
         painted(other, Shown::Yes);
         assert_eq!(
@@ -684,7 +702,7 @@ mod tests {
             "pixels of another size are refused"
         );
         assert_eq!(draw(ours, vec![2; 4]), Drawn::Live);
-        assert!(turn(other, 2) && turned());
+        assert_eq!((turn(other, 2), turned()), (Drawn::Live, true));
         assert_eq!((frame(other), slot(other)), (None, 2));
         assert!(turned(), "another window's frame doesn't take this one's");
         assert_eq!((frame(ours), frame(ours)), (Some(vec![2; 4]), None));

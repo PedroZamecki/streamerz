@@ -53,6 +53,8 @@ happens twice?
 | OBS during a stream | it falls behind while the Stream page or the overlay editor shows a picture | the picture slows down in steps, then pauses, and the page says so. It speeds up again once OBS kept up, waiting longer each time that was too soon |
 | OBS's picture on the Stream page | OBS closes, or crashes with a view open | the view ends within seconds and another opens when OBS is back. The shared memory has no name once opened, so nothing is left behind |
 | | the graphics card can't show OBS's textures | the view goes through memory instead, and if that can't be read either, screenshots |
+| | the desktop doesn't take OBS's textures, or knows no surfaces under a window | the window draws them itself, and if it can't either, the view goes through memory |
+| | the window is hidden, on another workspace or covered | the desktop asks for no more pictures, so none is asked of OBS. The next one comes when it is seen again |
 | | OBS never sends the textures | the socket is ours and is only read, never waited for: the view opens again through memory |
 | sound levels on the Stream page | OBS closes, or lets the shared memory go | they stand still for three seconds, then are asked for again. Without the module, or when it can't be opened, they come through the connection |
 | a transition for the vertical canvas | Aitum Vertical isn't there, is live, or refuses it | OBS's own transition is set all the same, and the vertical one says why. "Use there too" does only what's missing |

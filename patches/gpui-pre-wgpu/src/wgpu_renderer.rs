@@ -133,6 +133,8 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
+    /// Cuts the window open where a plane shows (`external.rs`).
+    holes: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
 }
@@ -955,6 +957,28 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let cut = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let holes = create_pipeline(
+            "holes",
+            "vs_poly_sprite",
+            "fs_poly_sprite",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: Some(wgpu::BlendState { color: cut, alpha: cut }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            1,
+            &shader_module,
+        );
+
         let surfaces = create_pipeline(
             "surfaces",
             "vs_surface",
@@ -977,6 +1001,7 @@ impl WgpuRendererCore {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            holes,
             surfaces,
         }
     }
@@ -1639,10 +1664,20 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        let pipelines = &self.resources().pipelines;
+                        #[cfg(target_os = "linux")]
+                        let pipeline = match self.atlas.hole(texture_id) {
+                            None => &pipelines.poly_sprites,
+                            Some(true) => &pipelines.holes,
+                            // Its plane has nothing to show yet: what is under it stays.
+                            Some(false) => continue,
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let pipeline = &pipelines.poly_sprites;
                         self.draw_sprites(
                             &instance_bindings.polychrome_sprites,
                             texture_id,
-                            &self.resources().pipelines.poly_sprites,
+                            pipeline,
                             instance_range(range),
                             &mut pass,
                         )?;

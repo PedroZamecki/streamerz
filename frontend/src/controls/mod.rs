@@ -16,6 +16,7 @@ pub mod layer;
 pub mod list;
 pub mod log;
 pub mod markdown;
+pub mod moving;
 pub mod notice;
 pub mod overlay;
 pub mod overlay_generator;

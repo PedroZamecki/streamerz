@@ -148,14 +148,15 @@ gpui-pre-windows = { path = "patches/gpui-pre-windows" }
 # wakeups on Wayland): a one-character fix lets them end after half a second of no work.
 blocking = { path = "patches/blocking" }
 # An idle X11 window drew 60 frames a second (a refresh timer that never stopped): it parks the timer
-# when nothing changes and GPUI wakes it, as on Wayland. On both, an image that changes by itself
-# (gpui-pre-wgpu) is presented without drawing the window again.
+# when nothing changes and GPUI wakes it, as on Wayland. An image that changes by itself (gpui-pre-wgpu) is
+# presented without drawing the window again, and on Wayland it is a surface of its own under the window
+# (src/linux/wayland/planes.rs): the window doesn't even present.
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 # The window asked for Vulkan and OpenGL at once, and opening OpenGL loads its whole driver (EGL, Mesa's
 # gallium and LLVM: about 25 MB) even when Vulkan draws: OpenGL is asked for only when Vulkan can't.
 # It also shows a picture another program made (OBS's, src/external.rs) from the graphics card's own
 # memory, which GPUI has no way to do on Linux: copying each one took a fifth of a core. Such an image changes in
-# place: drawing the whole window anew for each new picture took another fifth.
+# place, or on a surface of its own: drawing the whole window anew for each new picture took another fifth.
 gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }
 # A JSON object hashes its keys with foldhash (random per process), as the crate itself does without std:
 # SipHash was a fifth of a busy chat's CPU.

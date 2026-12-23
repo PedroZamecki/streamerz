@@ -16,12 +16,14 @@ with the same feature): a page is opened through them. Compare builds of one pro
 import argparse
 import importlib.util
 import json
+import math
 import os
 import re
 from pathlib import Path
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 
 ROOT = Path(__file__).resolve().parent.parent
 CONNECTION = "c0000000-0000-4000-8000-000000000001"
@@ -110,7 +113,7 @@ class Desktop:
 
 
 class Obs:
-    def __init__(self, folder, desktop, module, page_url, pages):
+    def __init__(self, folder, desktop, module, page_url, pages, sounds=0):
         port = free_port()
         vertical = (fixtures.PLUGINS / "vertical-canvas").is_dir()
         fixtures.settings(folder, "vertical" if vertical else "stock", port)
@@ -142,13 +145,13 @@ class Obs:
                                         env=env, stdout=self.log, stderr=self.log)
         self.port = port
         try:
-            self.fill(page_url, pages, vertical)
+            self.fill(page_url, pages, vertical, sounds)
         except BaseException:
             # Nobody else knows of it yet: it would stay open.
             self.stop()
             raise
 
-    def fill(self, page_url, pages, vertical):
+    def fill(self, page_url, pages, vertical, sounds):
         self.ws = connect(self.port)
         self.ws.ask({"op": 1, "d": {"rpcVersion": 1, "eventSubscriptions": 0}})
         scenes = [(None, "Overlay scene", 1920, 1080)]
@@ -167,6 +170,15 @@ class Obs:
             for name in pages:
                 self.ask("CreateInput", sceneName=scene, inputName=f"{Path(name).stem} {scene}", inputKind="browser_source",
                          inputSettings={"url": f"{page_url}/{name}", "width": width, "height": height}, **where)
+        for n in range(sounds):
+            # Louder and softer all the time, each in its own way: every meter moves.
+            tone = Path(self.log.name).with_name(f"tone-{n}.wav")
+            with wave.open(str(tone), "wb") as out:
+                out.setparams((2, 2, 48000, 0, "NONE", ""))
+                out.writeframes(b"".join(struct.pack("<hh", *[int(30000 * abs(math.sin(i / (3000 + 700 * n))) * math.sin(i / 20))] * 2)
+                                         for i in range(96000)))
+            self.ask("CreateInput", sceneName="Overlay scene", inputName=f"Tone {n}", inputKind="ffmpeg_source",
+                     inputSettings={"local_file": str(tone), "looping": True})
         self.ask("SetCurrentProgramScene", sceneName="Overlay scene")
         if vertical:
             self.vendor("aitum-vertical-canvas", "switch_scene", scene="Vertical overlay scene")
@@ -210,6 +222,7 @@ class App:
         program = shutil.copy2(binary, folder / "Streamerz")
         env = dict(desktop.env, XDG_CONFIG_HOME=str(folder), XDG_CACHE_HOME=str(folder / "app-cache"),
                    XDG_DATA_HOME=str(folder / "data"), STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(port))
+        self.desktop = desktop
         self.log = (folder / "app.log").open("w")
         self.process = subprocess.Popen([program, "--config", str(home / "fixture.json")], env=env,
                                         stdout=self.log, stderr=self.log)
@@ -334,6 +347,7 @@ def measure(app, obs, seconds):
     known = set(groups["program"] + groups["window"])
     groups["helpers"] = [p for p in tree(app.process.pid) if p not in known]
     groups["OBS"] = tree(obs.process.pid)
+    groups["desktop"] = [app.desktop.process.pid]
     before = {name: [used(p) for p in pids] for name, pids in groups.items()}
     late, start = obs.ask("GetStats"), time.monotonic()
     time.sleep(seconds)
@@ -365,7 +379,7 @@ def run(label, binary, options):
         obs = app = None
         rows = []
         try:
-            obs = Obs(folder, desktop, options.module, f"http://127.0.0.1:{http}/overlays/Cost", pages)
+            obs = Obs(folder, desktop, options.module, f"http://127.0.0.1:{http}/overlays/Cost", pages, options.sounds)
             app = App(folder, desktop, binary, obs.port, http, group)
             app.open("Accounts")
             app.connect(http)
@@ -420,18 +434,19 @@ def main():
     parser.add_argument("--show", default="Accounts,Stream", help="the pages of Streamerz measured, each with words to double-click there, or click once with a !: Overlays:sky!>Open!")
     parser.add_argument("--chat", type=float, help="this many chat messages a second meanwhile")
     parser.add_argument("--view", help='the preview settings, as {"mode": "raw", "fps": 5}')
+    parser.add_argument("--sounds", type=int, default=0, help="this many sounds in the mixer")
     parser.add_argument("--hitch", action="store_true", help="hold OBS up again and again, so it is late and the page has to notice")
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--settle", type=float, default=4)
     parser.add_argument("--pictures", help="a folder for a picture of each page")
     options = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    columns = ["program", "window", "helpers", "OBS", "window GPU", "helpers GPU", "OBS GPU", "frame", "late", "dropped"]
+    columns = ["program", "window", "helpers", "OBS", "window GPU", "helpers GPU", "OBS GPU", "desktop", "desktop GPU", "frame", "late", "dropped"]
     print("| Build | Page | " + " | ".join(columns) + " |\n|" + "---|" * (len(columns) + 2), flush=True)
     for build in options.builds:
         label, _, binary = build.partition("=")
         for _, page, row in run(label, Path(binary), options):
-            cells = [f"{row[c]:.1f} ms" if c == "frame" else f"{row[c]}" if c in ("late", "dropped") else f"{row[c]:.0f}%"
+            cells = [f"{row[c]:.1f} ms" if c == "frame" else f"{row[c]}" if c in ("late", "dropped") else f"{row[c]:.1f}%"
                      for c in columns]
             print(f"| {label} | {page} | " + " | ".join(cells) + " |", flush=True)
 
