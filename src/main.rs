@@ -1582,8 +1582,70 @@ pub(crate) fn cleanup_dev() {
         if let Ok(mut lock) = DEV_LOCK.lock() {
             drop(lock.take());
         }
+        if let Some(source) = DEV_SOURCE.get() {
+            let stamp = fmt::now_secs().to_string();
+            match keep_dev_work(dir, source, &stamp) {
+                Ok(Some(kept)) => eprintln!("Kept what this development run made: {}", kept.display()),
+                Ok(None) => {}
+                // Better a folder left in the temporary directory than work lost.
+                Err(e) => {
+                    eprintln!(
+                        "Could not keep what this development run made ({e}): it stays in {}",
+                        dir.display()
+                    );
+                    return;
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// How many development runs' work is kept.
+const DEV_KEPT: usize = 5;
+
+/// A development run works on a copy that goes when it ends. The overlays and files it made or changed
+/// are kept beside the settings it came from (`dev-kept/<time>/groups`), so nothing made in one is lost.
+fn keep_dev_work(dir: &Path, source: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    fn changed(now: &Path, before: &Path, out: &Path) -> std::io::Result<bool> {
+        if !now.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Ok(false);
+        }
+        let mut any = false;
+        for entry in std::fs::read_dir(now)? {
+            let entry = entry?;
+            let (name, kind) = (entry.file_name(), entry.file_type()?);
+            let (path, old, to) = (entry.path(), before.join(&name), out.join(&name));
+            if kind.is_dir() {
+                any |= changed(&path, &old, &to)?;
+            } else if kind.is_file() {
+                let same = std::fs::metadata(&old)
+                    .is_ok_and(|meta| meta.len() == entry.metadata().map_or(0, |m| m.len()))
+                    && std::fs::read(&old)? == std::fs::read(&path)?;
+                if !same {
+                    std::fs::create_dir_all(out)?;
+                    std::fs::copy(&path, &to)?;
+                    any = true;
+                }
+            }
+        }
+        Ok(any)
+    }
+    let all = source.with_file_name("dev-kept");
+    let kept = all.join(stamp);
+    if !changed(
+        &dir.join("groups"),
+        &source.with_file_name("groups"),
+        &kept.join("groups"),
+    )? {
+        return Ok(None);
+    }
+    let mut runs: Vec<PathBuf> = std::fs::read_dir(&all)?.flatten().map(|entry| entry.path()).collect();
+    runs.sort();
+    for old in runs.iter().rev().skip(DEV_KEPT) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    Ok(Some(kept))
 }
 
 #[cfg(windows)]
@@ -2049,6 +2111,34 @@ mod tests {
         assert_eq!(std::fs::read(first.join("community.json")).unwrap(), b"community");
         std::fs::remove_dir_all(first).unwrap();
         std::fs::remove_dir_all(second).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_development_run_made_is_kept_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("streamerz-kept-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, run) = (root.join("home"), root.join("run"));
+        for dir in [&home, &run] {
+            std::fs::create_dir_all(dir.join("groups/Look")).unwrap();
+            std::fs::write(dir.join("groups/Look/old.html"), b"same").unwrap();
+        }
+        let source = home.join("streamerz.json");
+        assert!(
+            keep_dev_work(&run, &source, "1").unwrap().is_none(),
+            "nothing new, nothing written"
+        );
+        assert!(!home.join("dev-kept").exists());
+        std::fs::create_dir_all(run.join("groups/Mare Alta")).unwrap();
+        std::fs::write(run.join("groups/Mare Alta/brb.html"), b"waves").unwrap();
+        std::fs::write(run.join("streamerz.json"), b"{}").unwrap();
+        for stamp in ["1", "2", "3", "4", "5", "6", "7"] {
+            let kept = keep_dev_work(&run, &source, stamp).unwrap().unwrap();
+            assert_eq!(std::fs::read(kept.join("groups/Mare Alta/brb.html")).unwrap(), b"waves");
+            assert!(!kept.join("groups/Look").exists() && !kept.join("streamerz.json").exists());
+        }
+        assert_eq!(std::fs::read_dir(home.join("dev-kept")).unwrap().count(), DEV_KEPT);
+        assert!(!home.join("dev-kept/1").exists() && home.join("dev-kept/7").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

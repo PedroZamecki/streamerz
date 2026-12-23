@@ -77,6 +77,9 @@ asleep (at most 2 renderer wakeups a second and 0.5% CPU). Run it after `cargo b
 
 ### 5. Live checks (`dev/live.py`)
 
+A run with `STREAMERZ_DEV=1` works on a copy of the settings that goes when it ends. Overlays and files made in it
+are kept in `dev-kept/<time>/groups` beside the settings it came from, for the last five runs.
+
 Against the real services, with `STREAMERZ_DEV=1` (chat is kept, not sent) and through the MCP tools:
 OBS (scenes, sources, filters, recording, screenshots), Twitch, Kick, YouTube and TikTok channels that are
 live (chat, events, user cards, emotes), Spotify. What changes a channel (ads, raids, bans, polls,
