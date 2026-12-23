@@ -19,6 +19,7 @@ static STARTUP_LOCALE: OnceLock<String> = OnceLock::new();
 
 pub const DOMAINS: &[&str] = &[
     "settings",
+    "addons",
     "notifications",
     "donations",
     "integrations",
@@ -68,6 +69,7 @@ fn button(id: &str, label: &str, icon: &str) -> Value {
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     let sections = match domain {
         "settings" => settings(engine),
+        "addons" => super::addons::sections(engine),
         "notifications" => notifications(engine),
         "chat_options" => super::chat::options(engine),
         "donations" => donations(engine),
@@ -99,6 +101,25 @@ fn notifications(engine: &Rc<Engine>) -> Vec<Value> {
             item("automation", "notifications.automation", current.automation),
         ],
     )]
+}
+
+/// Streamerz's own version, and what it does about newer ones (add-ons follow it too).
+pub(super) fn updates(config: &crate::Config) -> Value {
+    let update_about = match (crate::update::install(), crate::update::found()) {
+        // The system updates these; Check now says what's out.
+        (crate::update::Install::Flatpak, _) => trf("settings.new_versions.flatpak", &[("version", &crate::version())]),
+        (crate::update::Install::Package, _) => trf("settings.new_versions.package", &[("version", &crate::version())]),
+        (_, Some(tag)) => trf("settings.new_versions.found", &[("version", &tag)]),
+        (_, None) => trf("settings.new_versions.about", &[("version", &crate::version())]),
+    };
+    row(
+        "updates",
+        tr("settings.new_versions"),
+        &update_about,
+        json!({"type": "select", "value": UPDATES.iter().position(|mode| *mode == config.updates).unwrap_or(0),
+            "options": [tr("settings.updates.ask"), tr("settings.updates.background"), tr("settings.updates.ignore")],
+            "button": {"id": "check_now", "label": tr("settings.check_now"), "icon": "refresh-cw"}}),
+    )
 }
 
 fn settings(engine: &Rc<Engine>) -> Vec<Value> {
@@ -138,13 +159,6 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
         })
         .collect();
     let path = crate::config_path();
-    let update_about = match (crate::update::install(), crate::update::found()) {
-        // The system updates these; Check now says what's out.
-        (crate::update::Install::Flatpak, _) => trf("settings.new_versions.flatpak", &[("version", &crate::version())]),
-        (crate::update::Install::Package, _) => trf("settings.new_versions.package", &[("version", &crate::version())]),
-        (_, Some(tag)) => trf("settings.new_versions.found", &[("version", &tag)]),
-        (_, None) => trf("settings.new_versions.about", &[("version", &crate::version())]),
-    };
     let mut memory = switch(config.memory_saver);
     if config.memory_saver != crate::memory_saver() {
         memory["button"] = json!({"id": "restart", "label": tr("update.restart"), "icon": "rotate-cw", "tooltip": tr("settings.restart_required")});
@@ -159,14 +173,6 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
     if startup_locale != &config.locale {
         language["button"] = json!({"id": "restart", "label": tr("update.restart"), "icon": "rotate-cw", "tooltip": tr("settings.restart_required")});
     }
-    let updates = row(
-        "updates",
-        tr("settings.new_versions"),
-        &update_about,
-        json!({"type": "select", "value": UPDATES.iter().position(|mode| *mode == config.updates).unwrap_or(0),
-            "options": [tr("settings.updates.ask"), tr("settings.updates.background"), tr("settings.updates.ignore")],
-            "button": {"id": "check_now", "label": tr("settings.check_now"), "icon": "refresh-cw"}}),
-    );
     let mut about = row(
         "about",
         &trf("settings.about.version", &[("version", crate::brand::VERSION)]),
@@ -174,7 +180,7 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
         button("open_github", tr("btn.open_github"), "external-link"),
     );
     about["logo"] = true.into();
-    let mut first = vec![about, updates];
+    let mut first = vec![about, updates(&config), super::addons::settings_row()];
     // Quick Configure, found by searching Settings too.
     if config.workspace.is_automation() {
         let mut open = button("quick_configure", tr("setup.open"), "sliders-horizontal");
@@ -340,7 +346,6 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
             )],
         ),
         super::modules::section(engine),
-        super::addons::section(engine),
         section(
             tr("settings.tools"),
             "plug",
@@ -833,7 +838,7 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             engine.change(|config| config.time_format = pattern.into());
             crate::fmt::set_shown_as(&engine.config().date_format, pattern);
         }
-        ("settings", "updates") => {
+        ("settings" | "addons", "updates") => {
             let mode = UPDATES[need_index(UPDATES.len())?];
             engine.change(|config| config.updates = mode);
         }
@@ -977,8 +982,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             crate::host::restart();
             accepted
         }
-        ("settings", addon) if addon.starts_with("addon:") => super::addons::act(engine, addon),
-        ("settings", "check_now") => {
+        ("settings" | "addons", "check_now") => {
             let cfg = engine.config_sender();
             tokio::task::spawn_local(crate::update::check(cfg, true));
             accepted
@@ -997,6 +1001,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             crate::say(tr("settings.path_copied").into());
             accepted
         }
+        ("addons", _) => super::addons::act(engine, action),
         _ => Err(format!("{domain} has no action {action}")),
     }
 }

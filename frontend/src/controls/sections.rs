@@ -874,7 +874,7 @@ impl Sections {
 
     fn control(&self, row: &Value, key: &str, cx: &mut Context<Self>) -> AnyElement {
         let control = &row["control"];
-        let roomy = self.domain == "settings";
+        let roomy = matches!(self.domain.as_str(), "settings" | "addons");
         let compact = roomy && self.compact;
         // A narrow window folds the long buttons of an account's lines to their icon.
         let workspace = self.model["tabs"].is_object();
@@ -1295,7 +1295,7 @@ impl Render for Sections {
             return self.render_studio(window, cx);
         }
         // Settings is laid out roomier than the other pages.
-        let roomy = self.domain == "settings";
+        let roomy = matches!(self.domain.as_str(), "settings" | "addons");
         let mut parts: Vec<(Part, AnyElement)> = Vec::new();
         let mut sections = self.model["sections"].as_array().cloned().unwrap_or_default();
         if let Some(search) = self.search.as_ref().filter(|_| self.model["coreSearch"] != true) {
@@ -1898,6 +1898,15 @@ impl Render for Sections {
                     text = text.child(
                         quiet_lines(&about, FONT_CAPTION, LINE_CAPTION, cx)
                             .when(!about_only, |about| about.mt(px(SPACE_XS))),
+                    );
+                }
+                if let Some(percent) = row["progress"].as_f64() {
+                    text = text.child(
+                        div()
+                            .id(SharedString::from(format!("progress-{key}")))
+                            .test_support()
+                            .mt(px(SPACE_XS))
+                            .child(super::health::bar(percent as f32, cx)),
                     );
                 }
                 let mut line = div()

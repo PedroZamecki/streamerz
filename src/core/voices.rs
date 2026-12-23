@@ -62,6 +62,24 @@ fn listed(engine: &Rc<Engine>, refresh: bool) -> Result<Vec<crate::voice::Voice>
     }
 }
 
+thread_local! {
+    /// The voice whose download failed last, and why, until it is tried again.
+    static FAILED: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn failed() -> Option<(String, String)> {
+    FAILED.with_borrow(Clone::clone)
+}
+
+pub(super) fn fail(id: &str, why: &str) {
+    FAILED.set(Some((id.to_owned(), why.to_owned())));
+    crate::host::changed();
+}
+
+pub(super) fn forget_failure() {
+    FAILED.set(None);
+}
+
 fn mb(bytes: u64) -> String {
     format!("{} MB", (bytes as f64 / (1024.0 * 1024.0)).round().max(1.0) as u64)
 }
@@ -556,10 +574,12 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Option<Result<Value, 
                 return Some(Err(tr("voices.download_busy").into()));
             }
             let model = id.to_string();
+            forget_failure();
             tokio::task::spawn_local(async move {
                 if let Err(e) = neural::install_model(&model).await {
                     if e != "cancelled" {
                         crate::warn(format!("Download voice {model}: {e}"));
+                        fail(&model, &e);
                     }
                 }
             });

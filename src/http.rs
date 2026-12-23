@@ -254,6 +254,7 @@ pub async fn download(
             if let Err(e) = file.write_all(piece) {
                 failed.get_or_insert(e);
             }
+            failed.is_none()
         })
         .await?;
         if let Some(e) = failed.or_else(|| file.flush().err()) {
@@ -348,17 +349,15 @@ pub async fn download_resumable(
             return Err("cancelled".into());
         }
         let (_, complete) = body(&mut open, "GET", limit, &mut |piece: &[u8]| {
-            if cancelled || failed.is_some() {
-                return;
-            }
             if let Err(e) = file.write_all(piece) {
                 failed = Some(e);
-                return;
+                return false;
             }
             written += piece.len() as u64;
             if !on_progress(written, total) {
                 cancelled = true;
             }
+            !cancelled
         })
         .await?;
         let flush_err = file.flush().err();
@@ -467,7 +466,8 @@ async fn once(method: &str, url: &str, headers: &[(String, String)], body_bytes:
     let mut open = open(method, url, headers, body_bytes).await?;
     let mut out = Vec::new();
     let (_, complete) = body(&mut open, method, MAX_BODY, &mut |piece: &[u8]| {
-        out.extend_from_slice(piece)
+        out.extend_from_slice(piece);
+        true
     })
     .await?;
     // Half an answer would pass for the whole one (a JSON cut short, a file missing its end).
@@ -580,7 +580,7 @@ async fn body(
     open: &mut Open,
     method: &str,
     limit: usize,
-    sink: &mut dyn FnMut(&[u8]),
+    sink: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(usize, bool), String> {
     let get = |name: &str| {
         open.headers
@@ -629,7 +629,9 @@ async fn body(
                     return Ok((total, false));
                 }
                 let take = buf.len().min(left);
-                sink(&buf[..take]);
+                if !sink(&buf[..take]) {
+                    return Ok((total + take, false));
+                }
                 buf.drain(..take);
                 total += take;
                 left -= take;
@@ -646,8 +648,10 @@ async fn body(
     loop {
         let take = buf.len().min(want - total).min(limit - total);
         if take > 0 {
-            sink(&buf[..take]);
             total += take;
+            if !sink(&buf[..take]) {
+                return Ok((total, false));
+            }
         }
         buf.clear();
         if total == want {
@@ -869,7 +873,11 @@ mod tests {
                 rest: wire[len..].to_vec(),
             };
             let mut out = Vec::new();
-            let (n, complete) = body(&mut open, method, limit, &mut |p: &[u8]| out.extend_from_slice(p)).await?;
+            let (n, complete) = body(&mut open, method, limit, &mut |p: &[u8]| {
+                out.extend_from_slice(p);
+                true
+            })
+            .await?;
             assert_eq!(n, out.len());
             Ok((out, complete))
         })
@@ -1079,6 +1087,45 @@ mod tests {
             let got = download(&url, &[], &dir.join("cut"), 64 << 20).await.unwrap();
             assert!(!got.complete);
             assert_eq!(got.len, 1000);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cancelling closes the connection: the rest of the file is never downloaded.
+    #[test]
+    fn a_cancelled_download_stops_at_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("streamerz-cancel-{}", crate::engine::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            // Sends some of a large file, then nothing: only a client that hangs up lets it end.
+            let server = tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await.unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                    .await
+                    .unwrap();
+                s.write_all(&[7; 20_000]).await.unwrap();
+                while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+            let url = format!("http://127.0.0.1:{port}/voice");
+            let stop = |done: u64, _| done == 0;
+            let to = dir.join("part");
+            let got = download_resumable(&url, &[], &to, 1 << 20, stop);
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), got)
+                .await
+                .expect("it went on");
+            assert_eq!(got.err().as_deref(), Some("cancelled"));
+            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                .await
+                .expect("still connected")
+                .unwrap();
         });
         std::fs::remove_dir_all(dir).unwrap();
     }

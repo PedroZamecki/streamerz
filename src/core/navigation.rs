@@ -57,6 +57,7 @@ pub const NAV: &[Section] = &[
         &[
             ("Quick Configure", "nav.page.quick_configure", "sliders-horizontal"),
             ("Settings", "nav.page.settings", "settings"),
+            ("Addons", "nav.page.addons", "download"),
             ("MCP", "nav.page.mcp", "bot"),
             ("Log", "nav.page.log", "scroll-text"),
             ("Crashes", "nav.page.crashes", "bug"),
@@ -81,7 +82,8 @@ impl Workspace {
 }
 
 /// The pages the moderation workspace keeps: the rest are for building and running a stream.
-const MODERATION: &[&str] = &["Chat", "Moderation", "Accounts", "Community", "Settings"];
+/// Add-ons has the browser extension that moderates TikTok.
+const MODERATION: &[&str] = &["Chat", "Moderation", "Accounts", "Community", "Settings", "Addons"];
 
 /// Whether `page` is in the window's navigation in this workspace.
 pub fn shows(workspace: Workspace, page: &str) -> bool {
@@ -154,7 +156,10 @@ mod tests {
             .flat_map(|section| section["pages"].as_array().unwrap())
             .map(|page| page["id"].as_str().unwrap())
             .collect();
-        assert_eq!(pages, ["Chat", "Accounts", "Community", "Moderation", "Settings"]);
+        assert_eq!(
+            pages,
+            ["Chat", "Accounts", "Community", "Moderation", "Settings", "Addons"]
+        );
         let sections: Vec<&str> = moderation
             .as_array()
             .unwrap()

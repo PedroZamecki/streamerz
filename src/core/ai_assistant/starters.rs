@@ -71,7 +71,7 @@ fn starter_set(domain: &str) -> &'static str {
         "integrations" | "servers" | "plugins" | "sounds" => "integrations",
         "moderation" => "moderation",
         "chat" | "polls" | "rewards" => "chat",
-        "settings" | "quick_configure" | "mcp" => "settings",
+        "settings" | "addons" | "quick_configure" | "mcp" => "settings",
         "backups" => "backups",
         _ => "default",
     }

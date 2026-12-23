@@ -279,6 +279,8 @@ pub enum Failure {
     Disk,
     /// No release fits this Streamerz.
     None,
+    /// The person stopped it.
+    Cancelled,
 }
 
 impl Failure {
@@ -290,6 +292,7 @@ impl Failure {
             Self::Mismatch => "mismatch",
             Self::Disk => "disk",
             Self::None => "none",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -301,6 +304,7 @@ impl Failure {
             Self::Mismatch => "addons.failed.mismatch",
             Self::Disk => "addons.failed.disk",
             Self::None => "addons.failed.none",
+            Self::Cancelled => "addons.failed.cancelled",
         })
     }
 }
@@ -325,6 +329,8 @@ pub struct State {
     pub latest: Option<String>,
     /// A newer one that needs a newer Streamerz: (its version, the Streamerz it needs).
     pub needs: Option<(String, String)>,
+    /// Its download was asked to stop.
+    stop: bool,
 }
 
 thread_local! {
@@ -338,6 +344,15 @@ pub fn state(addon: &Addon) -> State {
 fn update(addon: &Addon, change: impl FnOnce(&mut State)) {
     STATES.with_borrow_mut(|states| change(states.entry(addon.id).or_default()));
     crate::host::changed();
+}
+
+/// Stops the download of `addon`. False when there is none.
+pub fn cancel(addon: &Addon) -> bool {
+    let running = matches!(state(addon).work, Work::Downloading { .. });
+    if running {
+        update(addon, |state| state.stop = true);
+    }
+    running
 }
 
 fn root() -> PathBuf {
@@ -451,8 +466,14 @@ async fn newest(
     Ok((None, needs))
 }
 
-/// Downloads what this computer needs of `offer` and keeps it, all or nothing.
-async fn keep(root: &Path, addon: &Addon, offer: &Offer, mut progress: impl FnMut(u64, u64)) -> Result<(), Failure> {
+/// Downloads what this computer needs of `offer` and keeps it, all or nothing. It stops when `progress`
+/// answers false.
+async fn keep(
+    root: &Path,
+    addon: &Addon,
+    offer: &Offer,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<(), Failure> {
     let home = root.join(addon.id);
     let part = home.join(format!(".{}", crate::engine::uuid()));
     fs::create_dir_all(&part).map_err(|_| Failure::Disk)?;
@@ -464,14 +485,15 @@ async fn keep(root: &Path, addon: &Addon, offer: &Offer, mut progress: impl FnMu
         for file in files {
             let url = offer.urls.get(&file.name).ok_or(Failure::Download)?;
             let to = part.join(&file.name);
-            let mut tries = 0;
+            let (mut tries, mut go_on) = (0, true);
             let got = loop {
                 let got = crate::http::download_resumable(url, &headers(), &to, LARGE, |done, _| {
-                    progress(before + done, total);
-                    true
+                    go_on = progress(before + done, total);
+                    go_on
                 })
                 .await;
                 match got {
+                    _ if !go_on => return Err(Failure::Cancelled),
                     Ok(got) if got.complete && matches!(got.status, 200 | 206) => break got,
                     _ if tries < RETRY.len() => tokio::time::sleep(Duration::from_secs(RETRY[tries])).await,
                     _ => return Err(Failure::Download),
@@ -560,17 +582,22 @@ pub async fn get(addon: &'static Addon) -> Result<Package, Failure> {
         (Err(failure), _) => return Err(failure),
     };
     let mut shown = 0;
+    update(addon, |state| state.stop = false);
     let kept = keep(&root(), addon, &offer, |done, total| {
         if worth_showing(shown, done, total) {
             shown = done;
             update(addon, |state| state.work = Work::Downloading { done, total });
         }
+        !state(addon).stop
     })
     .await;
     prune(&root(), addon, KEYS);
     let package = kept.and_then(|()| stored(addon).ok_or(Failure::Mismatch));
     update(addon, |state| {
-        state.work = package.as_ref().err().map_or(Work::Idle, |why| Work::Failed(*why));
+        state.work = match package.as_ref().err() {
+            Some(Failure::Cancelled) | None => Work::Idle,
+            Some(why) => Work::Failed(*why),
+        };
     });
     if let Ok(package) = &package {
         crate::say(format!("Add-ons: {} {} downloaded", addon.id, package.manifest.version));
@@ -749,9 +776,12 @@ mod tests {
             assert_eq!(needs.unwrap().0, "3.0.0", "and what a newer Streamerz would get");
             let folder = Folder::new();
             let mut last = (0, 0);
-            keep(&folder.0, &ADDON, &offer, |done, total| last = (done, total))
-                .await
-                .unwrap();
+            keep(&folder.0, &ADDON, &offer, |done, total| {
+                last = (done, total);
+                true
+            })
+            .await
+            .unwrap();
             assert_eq!(last, (13, 13));
             let package = kept(&folder.0, &ADDON, &keys).remove(0);
             assert_eq!(package.file(None).unwrap(), b"module 1.10.0");
@@ -760,7 +790,7 @@ mod tests {
             fs::write(package.dir.join("part.bin"), b"something else").unwrap();
             assert!(package.file(None).is_none());
             assert!(kept(&folder.0, &ADDON, &keys).is_empty());
-            keep(&folder.0, &ADDON, &offer, |_, _| {}).await.unwrap();
+            keep(&folder.0, &ADDON, &offer, |_, _| true).await.unwrap();
             assert_eq!(kept(&folder.0, &ADDON, &keys)[0].file(None).unwrap(), b"module 1.10.0");
             fs::write(package.dir.join(SUMS), b"").unwrap();
             assert!(kept(&folder.0, &ADDON, &keys).is_empty());
@@ -794,7 +824,7 @@ mod tests {
             let offer = newest(&api, &ADDON, &keys, "").await.unwrap().0.unwrap();
             let folder = Folder::new();
             assert_eq!(
-                keep(&folder.0, &ADDON, &offer, |_, _| {}).await.err(),
+                keep(&folder.0, &ADDON, &offer, |_, _| true).await.err(),
                 Some(Failure::Mismatch)
             );
             assert_eq!(fs::read_dir(folder.0.join(ADDON.id)).unwrap().count(), 0);
@@ -820,7 +850,7 @@ mod tests {
             let api = serve(vec![("1.1.0", files)], "", 0).await;
             let offer = newest(&api, &ADDON, &keys, "").await.unwrap().0.unwrap();
             let folder = Folder::new();
-            keep(&folder.0, &ADDON, &offer, |_, _| {}).await.unwrap();
+            keep(&folder.0, &ADDON, &offer, |_, _| true).await.unwrap();
             let package = kept(&folder.0, &ADDON, &keys).remove(0);
             let at = |name: &str| format!("{api}/1.1.0/{name}");
             let got = package
@@ -862,7 +892,7 @@ mod tests {
             for version in ["1.0.0", "1.1.0", "1.2.0"] {
                 let api = serve(vec![(version, release(&key, version, |_| {}))], "", 0).await;
                 let offer = newest(&api, &ADDON, &keys, "").await.unwrap().0.unwrap();
-                keep(&folder.0, &ADDON, &offer, |_, _| {}).await.unwrap();
+                keep(&folder.0, &ADDON, &offer, |_, _| true).await.unwrap();
             }
             prune(&folder.0, &ADDON, &keys);
             let left: Vec<String> = kept(&folder.0, &ADDON, &keys)

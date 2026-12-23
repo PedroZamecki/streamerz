@@ -1,11 +1,12 @@
-//! Settings' Add-ons: what is known of the parts of Streamerz that run in OBS and in the browser, and
-//! the ways to update them. `crate::addons` finds and checks their releases.
+//! The Add-ons page: everything Streamerz downloads. The parts that run in OBS and in the browser, whose
+//! releases `crate::addons` finds and checks, the voices (`crate::voice::neural`) and Streamerz itself.
 
 use crate::{
     addons::{self, Addon, Work, BROWSER, OBS},
     engine::Engine,
     i18n::{tr, trf},
     tiktok_bridge,
+    voice::neural,
 };
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -118,11 +119,13 @@ fn describe(engine: &Rc<Engine>, addon: &'static Addon) -> Option<Value> {
     // Looked for in this run, or downloaded before it.
     let latest = state.latest.clone().or(kept);
     let update = newer(&place, latest.as_deref());
+    let mut progress = None;
     let (health, text) = match state.work {
         Work::Checking => ("busy", tr("addons.checking").to_owned()),
         Work::Downloading { done, total } => {
-            let percent = (done * 100).checked_div(total).unwrap_or(0).to_string();
-            ("busy", trf("addons.downloading", &[("percent", &percent)]))
+            let percent = (done * 100).checked_div(total).unwrap_or(0);
+            progress = Some(percent);
+            ("busy", trf("addons.downloading", &[("percent", &percent.to_string())]))
         }
         Work::Failed(addons::Failure::Offline) => ("off", tr("addons.offline").to_owned()),
         Work::Failed(_) => ("down", tr("addons.failed").to_owned()),
@@ -171,7 +174,7 @@ fn describe(engine: &Rc<Engine>, addon: &'static Addon) -> Option<Value> {
         "work": match state.work { Work::Failed(why) => why.id(), Work::Idle => "", _ => "working" },
         "installed": place.installed, "installedVersion": place.version, "runningVersion": place.running,
         "latestVersion": latest, "updateAvailable": update, "restartNeeded": place.restart,
-        "canCheck": !working, "canInstall": can_install, "canRestore": can_restore,
+        "progress": progress, "canCheck": !working, "canInstall": can_install, "canRestore": can_restore,
     }))
 }
 
@@ -180,41 +183,133 @@ pub fn model(engine: &Rc<Engine>) -> Vec<Value> {
     addons::ALL.iter().filter_map(|addon| describe(engine, addon)).collect()
 }
 
-pub fn section(engine: &Rc<Engine>) -> Value {
-    let mut rows: Vec<Value> = model(engine)
-        .iter()
-        .map(|addon| {
-            let id = addon["id"].as_str().unwrap_or_default();
-            let mut buttons = Vec::new();
-            let mut button = |op: &str, label: &'static str, icon: &str| {
-                buttons.push(json!({"id": format!("addon:{id}:{op}"), "label": tr(label), "icon": icon}));
-            };
-            if addon["canInstall"] == true {
-                let update = addon["updateAvailable"] == true;
-                button(
-                    "install",
-                    if update { "addons.update" } else { "addons.install" },
-                    if update { "arrow-up" } else { "download" },
-                );
-            } else if addon["canCheck"] == true {
-                button("check", "addons.check", "refresh-cw");
-            }
-            if addon["canRestore"] == true {
-                button("restore", "addons.undo", "rotate-ccw");
-            }
-            let name = tr(if id == OBS.id { "addons.obs" } else { "addons.browser" });
-            json!({"key": format!("addon.{id}"), "label": name, "about": addon["about"],
-                "status": {"health": addon["health"], "text": addon["state"]},
-                "control": {"type": "buttons", "buttons": buttons}})
-        })
-        .collect();
-    if rows.is_empty() {
-        rows.push(
-            json!({"key": "addons", "label": tr("addons.none"), "about": tr("addons.none.about"),
-            "control": {"type": "buttons", "buttons": []}}),
+/// A row's button: `op` is the action, the rest how it looks.
+fn button(op: &str, label: &'static str, icon: &str) -> Value {
+    json!({"id": op, "label": tr(label), "icon": icon})
+}
+
+fn row(key: &str, label: &str, about: &str, (health, state): (&str, &str), buttons: Vec<Value>) -> Value {
+    json!({"key": key, "label": label, "about": about, "status": {"health": health, "text": state},
+        "control": {"type": "buttons", "buttons": buttons}})
+}
+
+/// One that runs in another program: its state when that is set up here, else where to set it up.
+fn program(engine: &Rc<Engine>, addon: &'static Addon) -> Value {
+    let id = addon.id;
+    let (name, about, page) = if id == OBS.id {
+        ("addons.obs", "addons.obs.about", "Stream Apps")
+    } else {
+        ("addons.browser", "addons.browser.about", "Accounts")
+    };
+    let Some(known) = describe(engine, addon) else {
+        let mut set_up = button("set_up", "addons.set_up", "arrow-right");
+        set_up["go"] = page.into();
+        return row(
+            &format!("addon.{id}"),
+            tr(name),
+            tr(about),
+            ("unset", tr("addons.not_set_up")),
+            vec![set_up],
         );
+    };
+    let act = |op: &str| format!("addon:{id}:{op}");
+    let mut buttons = Vec::new();
+    if known["progress"].is_number() {
+        buttons.push(button(&act("cancel"), "dialogs.cancel", "x"));
+    } else if known["canInstall"] == true {
+        buttons.push(if known["updateAvailable"] == true {
+            button(&act("install"), "addons.update", "arrow-up")
+        } else {
+            button(&act("install"), "addons.install", "download")
+        });
+    } else if known["canCheck"] == true {
+        buttons.push(button(&act("check"), "addons.check", "refresh-cw"));
     }
-    json!({"title": tr("addons.title"), "icon": "download", "rows": rows})
+    if known["canRestore"] == true {
+        buttons.push(button(&act("restore"), "addons.undo", "rotate-ccw"));
+    }
+    let text = |key: &str| known[key].as_str().unwrap_or_default();
+    let mut row = row(
+        &format!("addon.{id}"),
+        tr(name),
+        text("about"),
+        (text("health"), text("state")),
+        buttons,
+    );
+    row["progress"] = known["progress"].clone();
+    row
+}
+
+/// The voices that were downloaded, the program that speaks them, and the one on its way.
+fn voices() -> Vec<Value> {
+    let running = neural::active_download();
+    let failed = super::voices::failed();
+    let mut rows = Vec::new();
+    let installed = ("up", tr("addons.installed"));
+    let mut known: Vec<(&str, &str, String)> = vec![("engine", tr("addons.voice_engine"), String::new())];
+    known.extend(neural::catalog().iter().map(|voice| {
+        let language = if voice.language == "multi" { "" } else { &voice.language };
+        let about = [language, &super::pages::size(voice.disk_bytes)];
+        (
+            voice.id.as_str(),
+            voice.name.as_str(),
+            about.join(" ").trim().to_owned(),
+        )
+    }));
+    for (id, name, about) in known {
+        let engine = id == "engine";
+        let about = if engine {
+            tr("addons.voice_engine.about")
+        } else {
+            about.as_str()
+        };
+        let key = format!("voice.{id}");
+        if let Some(download) = running.as_ref().filter(|download| download.id == id) {
+            let state = match download.phase.as_str() {
+                "verifying" => tr("addons.checking").to_owned(),
+                "unpacking" => tr("addons.unpacking").to_owned(),
+                _ => trf("addons.downloading", &[("percent", &download.percent.to_string())]),
+            };
+            let stop = vec![button("voice:cancel", "dialogs.cancel", "x")];
+            let mut row = row(&key, name, about, ("busy", &state), stop);
+            row["progress"] = download.percent.into();
+            rows.push(row);
+        } else if let Some((_, why)) = failed.as_ref().filter(|(failed, _)| failed == id) {
+            let again = vec![button(&format!("voice:install:{id}"), "ai.retry", "refresh-cw")];
+            rows.push(row(&key, name, why, ("down", tr("addons.voice_failed")), again));
+        } else if engine && neural::engine_installed() {
+            let remove = vec![button("voice:remove:engine", "btn.delete", "trash-2")];
+            rows.push(row(&key, name, about, installed, remove));
+        } else if !engine && neural::is_model_installed(id) {
+            let remove = vec![button(&format!("voice:remove:{id}"), "btn.delete", "trash-2")];
+            rows.push(row(&key, name, about, installed, remove));
+        }
+    }
+    let mut find = button("find_voices", "sounds.show.find_voices", "search");
+    find["go"] = "Sounds".into();
+    rows.push(
+        json!({"key": "find_voices", "label": tr("addons.more_voices"), "about": tr("addons.more_voices.about"),
+        "control": {"type": "buttons", "buttons": [find]}}),
+    );
+    rows
+}
+
+/// The Add-ons page: everything Streamerz downloads, with what is running now and how to stop it.
+pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
+    let programs: Vec<Value> = addons::ALL.iter().map(|addon| program(engine, addon)).collect();
+    vec![
+        json!({"title": "Streamerz", "icon": "app-window", "rows": [super::sections::updates(&engine.config())]}),
+        json!({"title": tr("addons.programs"), "icon": "puzzle", "rows": programs}),
+        json!({"title": tr("addons.voices"), "icon": "mic", "rows": voices()}),
+    ]
+}
+
+/// The page's row in Settings, so searching Settings finds it too.
+pub fn settings_row() -> Value {
+    let mut open = button("addons", "addons.open", "download");
+    open["go"] = "Addons".into();
+    json!({"key": "addons", "label": tr("addons.title"), "about": tr("addons.settings_about"),
+        "control": {"type": "buttons", "buttons": [open]}})
 }
 
 /// Runs one operation and says what is there afterwards. `install` also updates.
@@ -227,6 +322,9 @@ pub async fn run(engine: &Rc<Engine>, id: &str, op: &str) -> Result<Value, Strin
         return Err(tr("addons.none.about").into());
     }
     match op {
+        "cancel" => {
+            addons::cancel(addon);
+        }
         "check" => addons::check(addon).await.map_err(|why| why.message().to_owned())?,
         "install" if addon.id == BROWSER.id => {
             if tiktok_bridge::placed_version().is_none() {
@@ -246,19 +344,50 @@ pub async fn run(engine: &Rc<Engine>, id: &str, op: &str) -> Result<Value, Strin
     Ok(describe(engine, addon).unwrap_or(Value::Null))
 }
 
-/// A button of the section: `addon:<id>:<operation>`. What went wrong shows in the row, and in a notice
-/// when it is about something else.
+/// A button of the page: `addon:<id>:<operation>`, `voice:cancel`, `voice:install:<id>` or
+/// `voice:remove:<id>`. What went wrong shows in the row, and in a notice when it is about something else.
 pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
-    let mut parts = action.split(':').skip(1);
-    let (Some(id), Some(op)) = (parts.next(), parts.next()) else {
-        return Err(format!("settings has no action {action}"));
-    };
-    let (engine, id, op) = (engine.clone(), id.to_owned(), op.to_owned());
+    let (kind, rest) = action.split_once(':').unwrap_or_default();
+    let (first, second) = rest.split_once(':').unwrap_or((rest, ""));
+    match (kind, first) {
+        ("voice", "cancel") => return super::voices::act(engine, "voice_dl_cancel", "").unwrap_or(Ok(Value::Null)),
+        ("voice", "install") if second != "engine" => {
+            return super::voices::act(engine, "voice_download", second).unwrap_or(Ok(Value::Null))
+        }
+        ("voice", "remove") => {
+            let engine = engine.clone();
+            let (id, program) = (second.to_owned(), second == "engine");
+            let name = neural::catalog_entry(&id).map_or("", |voice| voice.name.as_str());
+            let question = if program {
+                tr("voices.engine_remove_confirm").to_owned()
+            } else {
+                trf("voices.remove_named_confirm", &[("name", name)])
+            };
+            tokio::task::spawn_local(async move {
+                let agreed = super::prompts::confirm(question, tr("dialogs.cancel"), tr("btn.delete")).await;
+                if agreed.unwrap_or(false) {
+                    let act = if program {
+                        "voice_engine_remove"
+                    } else {
+                        "voice_catalog_remove"
+                    };
+                    if let Some(Err(why)) = super::voices::act(&engine, act, &id) {
+                        super::prompts::notice(tr("addons.title").into(), why);
+                    }
+                }
+            });
+            return Ok(json!({"accepted": true}));
+        }
+        ("addon", _) if !second.is_empty() => {}
+        _ => return Err(format!("addons has no action {action}")),
+    }
+    let (engine, id, op) = (engine.clone(), first.to_owned(), second.to_owned());
     tokio::task::spawn_local(async move {
         if let Err(why) = run(&engine, &id, &op).await {
-            let shown = addons::ALL
-                .iter()
-                .any(|addon| addon.id == id && matches!(addons::state(addon).work, Work::Failed(_)));
+            let shown = why == addons::Failure::Cancelled.message()
+                || addons::ALL
+                    .iter()
+                    .any(|addon| addon.id == id && matches!(addons::state(addon).work, Work::Failed(_)));
             if !shown {
                 super::prompts::notice(tr("addons.title").into(), why);
             }
@@ -293,5 +422,57 @@ pub async fn automatic(engine: &Rc<Engine>) {
         {
             tiktok_bridge::place(engine);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(sections: &[Value]) -> Vec<&Value> {
+        sections
+            .iter()
+            .flat_map(|section| section["rows"].as_array().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_page_offers_every_add_on_before_anything_is_set_up() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let page = sections(&engine);
+            let rows = rows(&page);
+            let find = |key: &str| *rows.iter().find(|row| row["key"] == key).unwrap();
+            for (key, page) in [
+                ("addon.obs-module", "Stream Apps"),
+                ("addon.browser-extension", "Accounts"),
+                ("find_voices", "Sounds"),
+            ] {
+                assert_eq!(find(key)["control"]["buttons"][0]["go"], page, "{key}");
+            }
+            assert_eq!(find("addon.obs-module")["status"]["health"], "unset");
+            assert_eq!(find("updates")["control"]["button"]["id"], "check_now");
+            assert!(act(&engine, "voice:install:engine").is_err());
+            assert!(act(&engine, "voice:install:piper:none").is_err());
+            assert!(act(&engine, "addon:obs-module").is_err());
+        });
+    }
+
+    #[test]
+    fn a_voice_that_failed_says_why_and_offers_another_try() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let id = &neural::catalog()[0].id;
+        super::super::voices::fail(id, "HTTP 503");
+        let rows = voices();
+        let key = format!("voice.{id}");
+        let row = rows.iter().find(|row| row["key"] == key.as_str()).unwrap();
+        assert_eq!(
+            (&row["status"]["health"], &row["about"]),
+            (&json!("down"), &json!("HTTP 503"))
+        );
+        assert_eq!(row["control"]["buttons"][0]["id"], format!("voice:install:{id}"));
+        super::super::voices::forget_failure();
+        assert!(voices().iter().all(|row| row["status"]["health"] != "down"));
     }
 }

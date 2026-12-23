@@ -422,21 +422,7 @@ impl List {
                                 .child(pct_text),
                         ),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(cx.theme().muted)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(percent / 100.))
-                                .rounded(px(3.))
-                                .bg(cx.theme().primary),
-                        ),
-                )
+                .child(super::health::bar(percent, cx))
                 .into_any_element(),
         )
     }
