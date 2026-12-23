@@ -172,10 +172,39 @@ pub fn decorate(engine: &Rc<Engine>, model: &mut Value, table: &str, groups: Opt
             .filter(|id| groups.iter().any(|group| &group.id == *id))
             .cloned()
             .collect();
+        if mode == "grouped" {
+            short_names(model, &groups);
+        }
         model["grouping"] = json!({"column": "group", "defaultMode": default,
             "groups": groups.iter().map(Group::to_json).collect::<Vec<_>>()});
     }
     model["layout"] = json!({"mode": mode, "collapsed": collapsed, "order": order});
+}
+
+/// Under its group's band a row doesn't say the group again: "Song requests: skip" shows as "skip". The
+/// row's own name, which questions and searches of the core use, stays whole.
+fn short_names(model: &mut Value, groups: &[Group]) {
+    let Some(name) = model["columns"]
+        .as_array()
+        .and_then(|columns| columns.iter().position(|column| column["key"] == "name"))
+    else {
+        return;
+    };
+    for row in model["rows"].as_array_mut().into_iter().flatten() {
+        let Some(group) = groups.iter().find(|group| row["groupId"] == group.id.as_str()) else {
+            continue;
+        };
+        let cell = &mut row["cells"][name];
+        let short = cell
+            .as_str()
+            .and_then(|text| text.strip_prefix(group.label.as_str())?.strip_prefix(": "))
+            .map(str::trim)
+            .filter(|short| !short.is_empty())
+            .map(str::to_owned);
+        if let Some(short) = short {
+            *cell = short.into();
+        }
+    }
 }
 
 /// Groups of rows by category (commands and timers): named ones by name, then Ungrouped when some
@@ -882,6 +911,29 @@ mod tests {
 
     fn table_of(engine: &Rc<Engine>, domain: &str) -> Value {
         super::super::view::read(engine, domain).unwrap()["tables"][0].clone()
+    }
+
+    #[test]
+    fn a_grouped_row_does_not_repeat_its_group() {
+        let group = |label: &str| Group {
+            id: category_id(label),
+            label: label.into(),
+            icon: "folder",
+            total: 1,
+            on: None,
+            badge: None,
+            image: None,
+            pill: None,
+            buttons: vec![],
+        };
+        let row = |label: &str, name: &str| json!({"groupId": category_id(label), "name": name, "cells": [true, name]});
+        let mut model = json!({"columns": [{"key": "enabled"}, {"key": "name"}], "rows": [
+            row("Songs", "Songs: skip"), row("Songs", "Songs"), row("Songs", "Songs: "), row("Other", "Songs: skip"),
+        ]});
+        short_names(&mut model, &[group("Songs"), group("Other")]);
+        let shown: Vec<_> = (0..4).map(|i| model["rows"][i]["cells"][1].as_str().unwrap()).collect();
+        assert_eq!(shown, ["skip", "Songs", "Songs: ", "Songs: skip"]);
+        assert_eq!(model["rows"][0]["name"], "Songs: skip");
     }
 
     #[test]

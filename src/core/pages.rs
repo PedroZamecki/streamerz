@@ -29,6 +29,12 @@ pub fn supports(domain: &str) -> bool {
     DOMAINS.contains(&domain)
 }
 
+/// Goes to Accounts: the one thing to do on a page that needs a login first.
+pub(super) fn accounts_button() -> Value {
+    json!({"id": "accounts", "label": tr("nav.page.accounts"), "icon": "user", "top": true, "primary": true,
+        "navigate": "Accounts", "needs": "none"})
+}
+
 pub(super) fn button(id: &str, label: &'static str, icon: &str, needs_row: bool) -> Value {
     json!({"id": id, "label": tr(label), "icon": icon, "needs": if needs_row { "row" } else { "none" }})
 }

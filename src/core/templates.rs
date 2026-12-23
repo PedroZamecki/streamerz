@@ -235,6 +235,7 @@ fn installed_table(engine: &Rc<Engine>) -> Value {
     model["searchHint"] = tr("templates.search").into();
     model["detailBelow"] = true.into();
     model["headerTop"] = true.into();
+    model["strip"] = true.into();
     model["detail"] = tr("templates.pick").into();
     model["what"] = tr("templates.template").into();
     model
@@ -375,6 +376,7 @@ fn library_table(engine: &Rc<Engine>, view: &Value) -> Value {
     model["searchHint"] = tr("templates.search").into();
     model["detailBelow"] = true.into();
     model["headerTop"] = true.into();
+    model["strip"] = true.into();
     model["detail"] = tr("templates.pick").into();
     model["filter"] = json!({"options": groups::CATEGORIES.iter().map(|category| json!({
         "id": category, "label": tr(category_key(category)), "icon": category_icon(category),

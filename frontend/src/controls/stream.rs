@@ -3846,14 +3846,30 @@ impl Sections {
                 .into_any_element();
         }
         if list(&st["canvases"]).is_empty() {
-            let msg = tr(match text(&st["state"]) {
+            let state = text(&st["state"]);
+            let connect = !matches!(state, "loading" | "partial");
+            let message = tr(match state {
                 "loading" => "stream.checking",
                 "partial" => "studio.failed",
                 _ => "stream.obs_disconnected_notice",
             });
-            return page.child(notice::info(msg,cx)).child(row().child(button(json!({"id":"stream_apps","go":"Stream Apps","icon":"settings","label":tr("studio.connect")}),false,cx))
-                .child(button(local("studio.refresh","btn.refresh","refresh-cw"),false,cx))
-                .child(button(command("local.doctor",tr("doctor.title"),"puzzle","setup",json!({})),false,cx))).into_any_element();
+            let mut choices = row().justify_center();
+            if connect {
+                let mut setup =
+                    json!({"id":"stream_apps","go":"Stream Apps","icon":"plug","label":tr("studio.connect")});
+                setup["primary"] = true.into();
+                choices = choices.child(button(setup, false, cx));
+            } else {
+                choices = choices.child(button(local("studio.refresh", "btn.refresh", "refresh-cw"), false, cx));
+            }
+            choices = choices.child(button(
+                command("local.doctor", tr("doctor.title"), "puzzle", "setup", json!({})),
+                false,
+                cx,
+            ));
+            return page
+                .child(notice::empty("video", "", message, cx).child(choices))
+                .into_any_element();
         }
         let active = find(&st["canvases"], &self.studio.canvas);
         let vertical = find(&st["canvases"], text(&st["secondaryCanvasId"]));

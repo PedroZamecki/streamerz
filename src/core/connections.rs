@@ -323,6 +323,15 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
             ],
         )
     };
+    let mut actions = vec![json!("add"), json!("connect"), json!("edit"), json!("delete")];
+    if obs && configured == 0 {
+        // Its address and password are read from OBS's own settings, so nothing has to be typed.
+        actions.insert(
+            0,
+            json!({"id": "connect_obs", "domain": "quick_configure", "label": tr("setup.obs.connect"), "icon": "plug",
+                "primary": true, "needs": "none"}),
+        );
+    }
     Ok(json!({
         "kind": kind,
         "presentation": "connections",
@@ -333,7 +342,7 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
         "columns": columns,
         "rows": rows,
         "empty": tr(if obs { "lists.obs.empty" } else { "lists.slobs.empty" }),
-        "actions": ["add", "connect", "edit", "delete"],
+        "actions": actions,
         "headerAdd": true,
         "switchToggle": true,
         "connection": {

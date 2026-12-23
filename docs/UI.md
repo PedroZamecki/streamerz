@@ -137,7 +137,7 @@ new that others could use, add it to the right module (or a new one) first, then
 | A page action that failed | `notice::raise` (a red notification: title, what happened, what to try) | a card on the page |
 | A hint or a scope warning under a heading, a toolbar or a button row | `notice::note` (12/16, quiet); a page's own guide: `page::guide` | a text styled by hand |
 | A small tag in a row (a lock, a retry time, the default star) | `pill` in `list.rs` (11/14, quiet, 4px padding) | a box drawn by hand |
-| A page's "Show" selector | `tabs.rs` (`bar`) | buttons of its own |
+| A page's "Show" selector, one bordered tray on every page | `tabs.rs` (`bar`) | buttons of its own |
 | The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square; `filled` for a button that may be primary, whose icon then takes the button's text colour) | an icon and text placed by hand, or a quiet grey icon on a primary button (it vanishes) |
 | Loading remote pictures in batches | `images.rs` (`Pictures`: bounded cache, queue or computed set, `"images"` requests) | a per-control image map and request loop |
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
@@ -232,10 +232,12 @@ unavailable. Related actions in the same grid need distinct icons when their mea
 Every cell of a grid is as wide as the others, on every row.
 A list with more actions than two rows hold (Overlays) splits them instead of stacking rows: what starts or
 brings something in (New, Import, Examples) goes on the line above the list, at the right of the search,
-with its words (`"top": true`; `"iconOnly": true` for the ones every page has, such as Guide and Refresh;
-`"primary": true` for the one main action), and what is done with the selected row is a strip of equal
-icon buttons under the list (`"strip": true`), each named on hover and in the right-click menu, with what
-deletes standing apart at the right. Merge buttons that are the same step for different rows into one.
+with its words, as many as fit, the main one first (`"top": true`, `"headerTop": true` beside the page's
+title when the search needs the line; `"iconOnly": true` for the ones every page has, such as Guide and Refresh;
+`"primary": true` for the one main action), and what is done with the selected row is a strip on one
+line under the list (`"strip": true`), with what deletes standing apart at the right. A strip names its
+buttons from the first on, as many as fit, and shows the rest as icons, each named on hover and in the
+right-click menu: put what is done most first. Merge buttons that are the same step for different rows into one.
 An action on a selection must operate on that selection; make unavailable actions clearly unavailable.
 Every actionable list or tree must offer the same actions in its right-click menu: `Rows` and `TreePane`
 build it from the same action list as their buttons. The Menu key and Shift+F10 open the same menu from the
@@ -248,7 +250,9 @@ results and inline notices in place. Empty Chat keeps Options, moderator setup a
 Show the view picker when there are channels, Message all when connected and Clear when there are lines.
 
 A truly empty list or tree shows its explanation beside enabled creation actions, without table headers,
-an empty frame or disabled selection buttons. A filtered-empty list retains its structure and Clear
+an empty frame or disabled selection buttons. A section with a plus in its heading (Stream Apps, Files,
+Servers) shows Add with its words in the middle instead while it is empty. A page or section that needs a
+login first says so and offers Accounts alone (`pages::accounts_button`), never a Refresh that can't work. A filtered-empty list retains its structure and Clear
 search route. Actions hides the inactive editor until an action is selected. New, Templates and Import
 remain visible in the empty state. Common operations retain words by wrapping before folding to icons.
 

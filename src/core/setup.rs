@@ -868,6 +868,9 @@ fn connect_obs(engine: &Rc<Engine>, item_id: &str) -> Result<Value, String> {
         return super::connections::apply(engine, "obs_connection", item_id, "connect");
     }
     let local = super::doctor::obs_local(&Places::here());
+    if !local.installed {
+        return Err(tr("setup.obs.missing").into());
+    }
     if local.websocket_enabled == Some(false) {
         return Err(tr("setup.obs.enable").into());
     }

@@ -87,6 +87,22 @@ const FEWEST_ROWS: usize = 3;
 const MOST_ROWS: usize = 8;
 /// The table's width when its detail is beside it.
 const DETAIL_SIDE_TABLE_WIDTH: f32 = 260.;
+/// How wide a strip's button is when it shows only its icon.
+const STRIP_ICON_WIDTH: f32 = 40.;
+
+/// How many of a strip's buttons, from the first, show their words: as many as leave room for the
+/// icons of the rest.
+fn strip_words(widths: &[f32], room: f32) -> usize {
+    let mut used = widths.len() as f32 * (STRIP_ICON_WIDTH + SPACE_SM) - SPACE_SM;
+    widths
+        .iter()
+        .take_while(|width| {
+            used += (**width - STRIP_ICON_WIDTH).max(0.);
+            used <= room
+        })
+        .count()
+}
+
 /// Whether a list `width` wide shows its detail beside the table rather than under it.
 fn detail_beside(detail_side: bool, width: f32) -> bool {
     detail_side && width >= 600.
@@ -833,7 +849,10 @@ impl List {
                     );
                     return;
                 }
-                let request = json!({"request": "StreamerzCoreAction", "domain": self.model["domain"], "table": kind,
+                let domain = [&spec["domain"], &self.model["domain"]]
+                    .into_iter()
+                    .find(|domain| domain.is_string());
+                let request = json!({"request": "StreamerzCoreAction", "domain": domain, "table": kind,
                     "action": spec["id"], "itemId": id, "id": format!("{route}:act")});
                 // A row may ask its own question (the last page of an overlay, one with actions).
                 match Self::confirm_prompt(&spec, record.as_ref()) {
@@ -1017,6 +1036,7 @@ impl List {
                 window.open_dialog(cx, move |dialog, window, cx| {
                     let owner_cancel = owner.clone();
                     let owner_close = owner.clone();
+                    let picked = nested.clone();
                     let max_body = crate::controls::dialog::fit_height(180., 180., 680., window);
                     crate::controls::dialog::shell(dialog, title.clone(), width, window, cx)
                         .child(crate::controls::dialog::body(
@@ -1025,6 +1045,13 @@ impl List {
                                 .w_full()
                                 .max_h(px(max_body))
                                 .overflow_y_scroll()
+                                // A table takes Escape to drop its selection: here it closes the dialog,
+                                // as in every other one.
+                                .capture_action(move |_: &gpui_kit::base::actions::Cancel, _, cx| {
+                                    if let Some(table) = picked.read(cx).table.clone() {
+                                        table.update(cx, |table, cx| table.clear_selection(cx));
+                                    }
+                                })
                                 .child(nested.clone()),
                         ))
                         .footer(crate::controls::dialog::close_footer(cx))
@@ -1199,42 +1226,31 @@ impl List {
     fn top_buttons(&self, reserved: f32, window: &mut Window, cx: &mut Context<Self>) -> Vec<Button> {
         let actions = self.top_actions();
         let icon_only = |action: Action| matches!(action, Action::Custom(index) if self.model["actions"][index]["iconOnly"] == true);
-        let wanted: f32 = actions
-            .iter()
-            .map(|action| {
-                if icon_only(*action) {
-                    40.
-                } else {
-                    label_width(&action.label(&self.model))
-                }
-            })
-            .sum();
-        let room = self.available_width(window, cx) - reserved;
-        // The search keeps room to type in; when secondary buttons fold to icons, keep the primary CTA label visible if it fits.
-        let fold = wanted + 8. * actions.len() as f32 + 180. > room;
         let is_primary = |action: Action| {
             matches!(action, Action::Custom(index) if self.model["actions"][index]["primary"] == true)
                 || (matches!(action, Action::Add) && self.model["addTop"] == true && self.model["addPrimary"] != false)
         };
-        let keep_primary_label = fold && {
-            let folded_with_primary: f32 = actions
-                .iter()
-                .map(|action| {
-                    if is_primary(*action) && !icon_only(*action) {
-                        label_width(&action.label(&self.model))
-                    } else {
-                        40.
-                    }
-                })
-                .sum();
-            folded_with_primary + 8. * actions.len() as f32 + 180. <= room
-        };
+        // The search (or, in the page's header, the title) keeps its room. What is left names the main
+        // button first, then the others in their order.
+        let beside = if self.top_in_header(cx) { 120. } else { 180. };
+        let icons = actions.iter().filter(|action| icon_only(**action)).count() as f32;
+        let room = self.available_width(window, cx) - reserved - beside - icons * (STRIP_ICON_WIDTH + SPACE_SM);
+        let mut named: Vec<Action> = actions.iter().copied().filter(|action| !icon_only(*action)).collect();
+        named.sort_by_key(|action| !is_primary(*action));
+        let widths: Vec<f32> = named
+            .iter()
+            .map(|action| label_width(&action.label(&self.model)))
+            .collect();
+        let named: Vec<String> = named[..strip_words(&widths, room)]
+            .iter()
+            .map(|action| action.id(&self.model))
+            .collect();
         actions
             .into_iter()
             .map(|action| {
                 let label = action.label(&self.model);
                 let primary = is_primary(action);
-                let words = (!fold || (primary && keep_primary_label)) && !icon_only(action);
+                let words = named.contains(&action.id(&self.model));
                 let tip = action.tip(&self.model);
                 let button = Button::new(SharedString::from(format!("top-{}", action.id(&self.model))))
                     .small()
@@ -1247,6 +1263,34 @@ impl List {
             })
             .collect()
     }
+    /// What to do first, with its words, in the middle of a section that has nothing yet (its heading
+    /// then has no plus).
+    fn first_choices(&self, cx: &mut Context<Self>) -> Div {
+        let choices = Action::base_actions(&self.model)
+            .into_iter()
+            .filter(|action| matches!(action, Action::Add | Action::Custom(_)) && action.enabled(&self.model, None));
+        let mut line = div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .items_center()
+            .gap(px(SPACE_SM));
+        for action in choices {
+            let label = action.label(&self.model);
+            let primary = matches!(action, Action::Custom(index) if self.model["actions"][index]["primary"] == true);
+            line = line.child(
+                Button::new(SharedString::from(format!("empty-{}", action.id(&self.model))))
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .label(label.clone())
+                    .accessibility_label(label)
+                    .icon(action.icon(&self.model))
+                    .when(primary, |button| button.primary())
+                    .on_click(cx.listener(move |list, _, window, cx| list.action(action, None, window, cx))),
+            );
+        }
+        line
+    }
     /// The buttons at the right of a heading or of the page's header: Add (with Connect all on a
     /// connection list) when the model puts it there, else the top buttons given.
     fn heading_actions(&self, header_add: bool, top: Vec<Button>, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1255,6 +1299,9 @@ impl List {
         if header_add {
             let add_label = Action::Add.label(&self.model);
             if self.is_connections() || self.is_cards() {
+                if self.model["rows"].as_array().is_none_or(Vec::is_empty) {
+                    return None;
+                }
                 let mut actions = div().flex().items_center().gap(gap).flex_shrink_0();
                 if self.is_connections() && self.model["rows"].as_array().map_or(0, Vec::len) > 1 {
                     let can_connect = self.model["connection"]["canConnect"] == true;
@@ -1362,17 +1409,23 @@ impl List {
             }
             return (!actions.is_empty()).then_some(buttons.child(line));
         }
-        // A strip: what is done with the selected row, as equal icon buttons on one line (their names
-        // on hover and in the right-click menu). What would undo work (Delete) stands apart, last.
+        // A strip: what is done with the selected row, on one line. The first ones show their words, as
+        // many as fit; the rest are icons (named on hover and in the right-click menu). What would undo
+        // work (Delete) stands apart, last.
         if self.model["strip"] == true {
             let visible: Vec<Action> = actions
                 .into_iter()
                 .filter(|action| !self.hide_disabled(*action) || action.enabled(&self.model, selected))
                 .collect();
+            let widths: Vec<f32> = visible
+                .iter()
+                .map(|action| label_width(&action.label(&self.model)))
+                .collect();
+            let worded = strip_words(&widths, self.available_width(window, cx));
             // More buttons than fit on a narrow window go on a second line instead of past its edge.
             let mut line = div().flex().flex_wrap().items_center().gap(px(SPACE_SM)).w_full();
             let mut apart = false;
-            for action in visible.iter().copied() {
+            for (index, action) in visible.iter().copied().enumerate() {
                 let danger = matches!(action, Action::Delete)
                     || matches!(action, Action::Custom(index) if self.model["actions"][index]["danger"] == true);
                 if danger && !apart {
@@ -1380,14 +1433,13 @@ impl List {
                     line = line.child(div().flex_1());
                 }
                 let label = action.label(&self.model);
+                let button = Button::new(SharedString::from(format!("strip-{}", action.id(&self.model))))
+                    .small()
+                    .h(px(CONTROL_HEIGHT));
+                let words = index < worded;
                 line = line.child(
-                    Button::new(SharedString::from(format!("strip-{}", action.id(&self.model))))
-                        .small()
-                        .w(px(40.))
-                        .h(px(CONTROL_HEIGHT))
-                        .flex_shrink_0()
-                        .tooltip(action.tip(&self.model).unwrap_or_else(|| label.clone()))
-                        .accessibility_label(label)
+                    foldable(button, label, action.tip(&self.model), words)
+                        .when(!words, |button| button.w(px(STRIP_ICON_WIDTH)))
                         .icon(action.icon(&self.model))
                         .disabled(!action.enabled(&self.model, selected))
                         .on_click(cx.listener(move |list, _, window, cx| list.action(action, None, window, cx))),
@@ -1807,12 +1859,10 @@ impl Render for List {
             body = body.child(stack.column());
             let rows = self.model["rows"].as_array().cloned().unwrap_or_default();
             if rows.is_empty() {
-                body = body.child(super::notice::empty(
-                    "plug",
-                    "",
-                    self.model["empty"].as_str().unwrap_or_default(),
-                    cx,
-                ));
+                body = body.child(
+                    super::notice::empty("plug", "", self.model["empty"].as_str().unwrap_or_default(), cx)
+                        .child(self.first_choices(cx)),
+                );
                 return body.into_any_element();
             }
             for (index, row) in rows.iter().enumerate() {
@@ -2076,6 +2126,7 @@ impl Render for List {
                 let empty_owner = cx.entity().downgrade();
                 body = body.child(
                     super::notice::empty(empty_icon, "", self.model["empty"].as_str().unwrap_or_default(), cx)
+                        .when(self.header_add(), |el| el.child(self.first_choices(cx)))
                         .id("cards-empty")
                         .context_menu(move |menu, _, _| {
                             Action::actions(&empty_model).into_iter().fold(menu, |menu, action| {
@@ -3116,6 +3167,16 @@ mod tests {
     }
 
     #[test]
+    fn a_strip_names_as_many_buttons_as_fit_beside_the_icons_of_the_rest() {
+        let widths = [100., 120., 90.];
+        assert_eq!(super::strip_words(&widths, 1000.), 3);
+        // Three buttons with 8 between them: all icons take 136, the first word 60 more, the second 80 more.
+        assert_eq!(super::strip_words(&widths, 276.), 2);
+        assert_eq!(super::strip_words(&widths, 275.), 1);
+        assert_eq!(super::strip_words(&widths, 136.), 0);
+        assert_eq!(super::strip_words(&[], 100.), 0);
+    }
+    #[test]
     fn a_table_sized_to_its_rows_keeps_a_few_and_stops_at_its_most() {
         // Header 24, rows of 28, one line for the box's bottom edge.
         assert_eq!(table_height(0, 8), 24. + 3. * 28. + 1.);
@@ -3636,6 +3697,36 @@ mod tests {
                 let span = header_span(window);
                 assert!((span - 900.).abs() <= 2., "table stays full width ({span}), not 260");
                 assert!(window.try_find("detail").is_some(), "rich detail card renders below");
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn escape_closes_a_dialog_with_a_list_whatever_row_is_picked(cx: &mut TestAppContext) {
+            use gpui_kit::component::WindowExt;
+            use gpui_kit::{test::TestEventExt, Focusable};
+            let (window, _host, list) = open_list(800., Some(800.), cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                list.update(cx, |list, cx| {
+                    list.apply("dialog-view", json!({"tables": [commands_model()]}), window, cx);
+                });
+                window.render_frame(cx);
+                let table = list
+                    .read(cx)
+                    .dialog_list
+                    .clone()
+                    .unwrap()
+                    .read(cx)
+                    .table
+                    .clone()
+                    .unwrap();
+                table.update(cx, |table, cx| table.set_selected_row(0, cx));
+                table.read(cx).focus_handle(cx).focus(window, cx);
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                window.key_down("escape", false, cx);
+                window.key_up("escape", cx);
+                assert!(!window.has_active_dialog(cx), "one Escape is enough");
             })
             .unwrap();
         }

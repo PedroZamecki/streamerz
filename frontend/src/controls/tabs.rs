@@ -1,9 +1,6 @@
 //! A page's "Show" selector: the core lists the tables a page can show (`tabs`), one is drawn at a time.
 use crate::theme;
-use gpui_kit::component::{
-    tab::{Tab, TabBar},
-    ActiveTheme, Sizable,
-};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::Value;
@@ -165,31 +162,7 @@ fn row(
         }
     }
     let ranges = wrap_ranges(&widths, room);
-    let control = if ranges.len() <= 1 && !workspace && brands == 0 {
-        let callback = select.clone();
-        let kinds = kinds.clone();
-        div()
-            .h(px(theme::CONTROL_HEIGHT))
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .child(
-                TabBar::new("page-tabs-0")
-                    .segmented()
-                    .small()
-                    .selected_index(if selected < options.len() { selected } else { usize::MAX })
-                    .children(options.iter().map(|option| {
-                        let label = option["label"].as_str().unwrap_or_default().to_owned();
-                        Tab::new().aria_label(label.clone()).label(label)
-                    }))
-                    .on_click(move |index, window, cx| {
-                        if let Some(kind) = kinds.get(*index).filter(|kind| !kind.is_empty()) {
-                            callback(kind.clone(), window, cx);
-                        }
-                    }),
-            )
-            .into_any_element()
-    } else {
+    let control = {
         let mut tray = div()
             .flex()
             .flex_wrap()

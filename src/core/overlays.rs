@@ -567,9 +567,9 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         generate,
         icon(top(button("guide", "overlays.btn.guide", "book-open", false))),
         not_empty(icon(top(button("refresh", "btn.refresh", "refresh-cw", false)))),
+        {"id": "open_page", "label": tr("overlays.btn.open_page"), "icon": "panel-right-open", "needs": "row", "view": "overlay"},
         {"id":"obs_setup", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "form":"overlay:obs_setup:", "hideDisabled":true},
         {"id":"add_to_obs", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "hideDisabled":true},
-        {"id": "open_page", "label": tr("overlays.btn.open_page"), "icon": "panel-right-open", "needs": "row", "view": "overlay"},
         button("copy_url", "overlays.btn.copy_url", "copy", true),
         form_button("duplicate", "overlays.duplicate", "copy-plus", true),
         button("open", "overlays.btn.open", "external-link", true),
@@ -588,6 +588,8 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         form_button("export", "btn.export", "upload", true),
         danger(confirm(button("delete", "btn.delete", "trash-2", true), tr("overlays.delete_confirm").into(), "btn.delete")),
     ]});
+    // Beside the title they have room for their words; the search keeps its line.
+    table["headerTop"] = true.into();
     table["strip"] = true.into();
     table["open"] = "open_page".into();
     table["detail"] = "".into();
@@ -1057,12 +1059,12 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             Ok(json!({"accepted": true, "live": on}))
         }
         "frame" => {
-            let mut out = crate::overlay_preview::frame(request["have"].as_u64().unwrap_or(0));
-            if let (Some(out), Value::Object(scene)) = (
             // The preview is a browser's work beside OBS's: it waits when OBS falls behind, as the Stream page.
             let strain = super::obs_studio::spare(engine);
             let edge = request["edge"].as_u64().unwrap_or(0).min(8192) as u32;
             crate::overlay_preview::fit(edge, request["away"] == true, strain);
+            let mut out = crate::overlay_preview::frame(request["have"].as_u64().unwrap_or(0));
+            if let (Some(out), Value::Object(scene)) = (
                 out.as_object_mut(),
                 crate::overlay_preview::scene(request["haveScene"].as_u64().unwrap_or(0)),
             ) {
@@ -1070,9 +1072,9 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             }
             if let Some(out) = out.as_object_mut() {
                 out.insert("scenePending".into(), SCENE_PENDING.get().into());
+                out.insert("strain".into(), strain.into());
             }
             Ok(out)
-                out.insert("strain".into(), strain.into());
         }
         // Your scene: one still of what OBS shows now, taken when asked (no timer, one at a time).
         "scene" => {
@@ -1970,20 +1972,19 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let (group, file) = row(engine, &id)?;
             let page = overlays::page_of(&config, &group, &file);
             let granted = groups::meta(&config, &group).permissions;
+            // Empty takes the shown default: the file's own name, a full HD page.
+            let sized = |key: &str, label: &'static str, size: u32, default: &str| {
+                let text = if size == 0 { String::new() } else { size.to_string() };
+                let mut field = field(key, tr(label), "text", text.into());
+                field["placeholder"] = default.into();
+                field
+            };
+            let mut title = field("title", tr("overlays.page.title"), "text", page.title.clone().into());
+            title["placeholder"] = overlays::page_name(&page).into();
             let mut fields = vec![
-                field("title", tr("overlays.page.title"), "text", page.title.clone().into()),
-                field(
-                    "width",
-                    tr("overlays.page.width"),
-                    "text",
-                    page.width.to_string().into(),
-                ),
-                field(
-                    "height",
-                    tr("overlays.page.height"),
-                    "text",
-                    page.height.to_string().into(),
-                ),
+                title,
+                sized("width", "overlays.page.width", page.width, "1920"),
+                sized("height", "overlays.page.height", page.height, "1080"),
                 field("dock", tr("overlays.page.dock"), "bool", page.dock.into()),
             ];
             // What the group's pages may ask Streamerz to do, each one a tick.
