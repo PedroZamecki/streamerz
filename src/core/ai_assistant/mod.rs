@@ -931,8 +931,12 @@ fn new_session(assistant: &mut Assistant, agent: &str, settings: &Settings) -> S
 
 /// Another page hands the assistant a prepared request (the overlay generator's "Customize with AI"):
 /// the text goes into the composer, editable, and `extra` goes with the next message as its draft
-/// context when page context is on. Nothing is sent.
+/// context when page context is on. Nothing is sent. While the assistant is off, the user is asked to
+/// turn it on first.
 pub fn open_with_context(engine: &Rc<Engine>, prompt: &str, extra: Value) -> Result<Value, String> {
+    if !enabled(engine) {
+        return Ok(offer(engine, Some((prompt.to_owned(), extra))));
+    }
     let mut extra = extra;
     let mut withheld = 0;
     ai_context::redact(&mut extra, &mut withheld);
@@ -944,6 +948,58 @@ pub fn open_with_context(engine: &Rc<Engine>, prompt: &str, extra: Value) -> Res
         json!({"state": "done", "draftId": id, "intent": {"op": "ask"}})
     })
     .ok_or(tr("ai.off").into())
+}
+
+type Prepared = Option<(String, Value)>;
+thread_local! {
+    /// The question whether to turn the assistant on is on screen, with what to ask after a yes.
+    static OFFERED: RefCell<Option<Prepared>> = const { RefCell::new(None) };
+}
+
+/// Asks, on the page the user is on, whether to turn the assistant on. After a yes its chat opens there
+/// with `then` ready to send. Only the window can say yes.
+fn offer(engine: &Rc<Engine>, then: Prepared) -> Value {
+    let asking = json!({"state": "asking"});
+    // Pressed again while the question waits: the newest request is the one that opens.
+    if OFFERED.replace(Some(then)).is_some() {
+        return asking;
+    }
+    let agents: Vec<Value> = choices(engine)
+        .iter()
+        .filter(|choice| choice.agent.is_some())
+        .map(|choice| json!({"label": choice.name, "health": "up"}))
+        .collect();
+    let none = agents.is_empty();
+    let (_, answer) = super::prompts::report_private(super::prompts::Report {
+        title: tr("ai.offer.title").into(),
+        text: tr(if none {
+            "mcp.assistant.no_agents"
+        } else {
+            "ai.offer.text"
+        })
+        .into(),
+        groups: if none {
+            vec![]
+        } else {
+            vec![json!({"title": tr("ai.offer.agents"), "rows": agents})]
+        },
+        yes: tr("ai.offer.yes").into(),
+        blocked: false,
+    });
+    let engine = engine.clone();
+    tokio::task::spawn_local(async move {
+        let yes = answer.await.unwrap_or(false);
+        let then = OFFERED.take().flatten();
+        if !yes {
+            return;
+        }
+        let _ = set_enabled(&engine, true);
+        if let Some((prompt, extra)) = then {
+            let _ = open_with_context(&engine, &prompt, extra);
+        }
+        crate::host::ask();
+    });
+    asking
 }
 
 /// Turns the assistant on or off. Off stops what runs and lets go of every chat.
@@ -972,6 +1028,9 @@ pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Re
     }
     match action {
         "set_enabled" => return set_enabled(engine, value["enabled"].as_bool().ok_or("enabled: true or false")?),
+        // Its shortcut, pressed while it is off.
+        "offer" if enabled(engine) => return Ok(json!({"state": "done", "intent": {"op": "ask"}})),
+        "offer" => return Ok(offer(engine, None)),
         "context" => {
             let include = value["include"].as_bool().ok_or("include: true or false")?;
             engine.change(|config| config.ai_assistant.include_context = include);

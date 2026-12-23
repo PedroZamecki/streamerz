@@ -211,6 +211,7 @@ impl Changes {
             Event::Show => 128,
             Event::Preview => 256,
             Event::Assistant => 512,
+            Event::Ask => 1024,
             Event::Toggle | Event::Reopen | Event::Restart | Event::Quit => return,
         };
         self.topics.fetch_or(bit, Ordering::Release);
@@ -252,6 +253,7 @@ fn topic_names(topics: u32, tab: &str) -> Vec<&'static str> {
         (128, "raise"),
         (256, "preview"),
         (512, "assistant"),
+        (1024, "ask"),
     ]
     .into_iter()
     .filter_map(|(bit, name)| (topics & bit != 0).then_some(name))

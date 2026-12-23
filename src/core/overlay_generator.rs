@@ -1525,7 +1525,9 @@ pub fn customize_overlay_with_ai(engine: &Rc<Engine>, id: &str) -> Result<Value,
     out["obsLayoutAvailable"] = false.into();
     out["assistantDraftId"] = handoff["draftId"].clone();
     out["intent"] = handoff["intent"].clone();
-    out["message"] = tr("overlays.generate.handoff_ready").into();
+    if handoff["draftId"].is_u64() {
+        out["message"] = tr("overlays.generate.handoff_ready").into();
+    }
     Ok(out)
 }
 
@@ -2936,13 +2938,12 @@ mod tests {
             let undone = read(&e, &json!({"draftId": draft_id})).unwrap();
             assert_eq!(undone["colors"]["primary"], orig_primary);
 
-            // Handoff action is omitted and refused while the assistant is disabled.
+            // Handoff action is omitted while the assistant is disabled.
             assert!(!undone["actions"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|action| action["id"] == "prepare_ai"));
-            assert!(act(&e, &json!({"action": "prepare_ai", "itemId": draft_id, "value": {}})).is_err());
 
             // Enabling the assistant exposes prepare_ai and populates the assistant draft context.
             e.change(|config| config.ai_assistant.enabled = true);

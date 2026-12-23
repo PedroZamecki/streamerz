@@ -269,6 +269,13 @@ impl Frontend {
             ws.update(cx, |drawer, cx| drawer.focus(window, cx));
             return;
         }
+        if self.assistant.is_none() {
+            // Off: the core asks whether to turn it on, on this page.
+            send(
+                json!({"request": "StreamerzCoreAction", "domain": "ai_assistant", "action": "offer", "id": "assistant:offer"}),
+            );
+            return;
+        }
         if self.drawer(cx).is_some() {
             self.close_assistant(window, cx);
         } else {
@@ -852,7 +859,7 @@ impl Frontend {
         }
     }
     /// The core prepared a draft. An existing chat needs a fresh read to pick it up.
-    fn ask_with_context(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_with_context(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drawer) = self.drawer(cx) {
             drawer.update(cx, |drawer, cx| {
                 drawer.focus(window, cx);
@@ -1402,7 +1409,9 @@ impl Render for Frontend {
         self.news_subscription
             .get_or_insert_with(|| cx.observe_self(|this, _| this.news = true));
         let kept = !std::mem::take(&mut self.news)
-            && (self.drawer(cx).is_some() || self.sections.as_ref().is_some_and(|s| s.read(cx).is_live()));
+            && (self.drawer(cx).is_some()
+                || self.assistant.as_ref().is_some_and(|a| a.read(cx).moves())
+                || self.sections.as_ref().is_some_and(|s| s.read(cx).is_live()));
         crate::controls::picture::keep_page(kept, cx);
         crate::controls::picture::trim_after_page_left(window, cx);
         let small = f32::from(window.viewport_size().width) < 700.;
@@ -2195,7 +2204,10 @@ mod tests {
                 app.toggle_assistant(window, cx);
                 assert!(app.drawer(cx).is_some());
                 app.set_assistant(false, cx);
+                crate::SENT.with_borrow_mut(Vec::clear);
                 app.toggle_assistant(window, cx);
+                // Its shortcut asks whether to turn it on.
+                assert!(crate::SENT.with_borrow(|sent| sent.iter().any(|r| r["action"] == "offer")));
                 assert!(app.assistant.is_none() && app.drawer(cx).is_none() && app.assistant_workspace.is_none());
             });
             window.render_frame(cx);

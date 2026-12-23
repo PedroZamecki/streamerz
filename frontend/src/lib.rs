@@ -285,6 +285,12 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "assistant")) {
                             view.update(cx, |view, cx| view.assistant_changed(cx));
                         }
+                        // Turned on from a page: its chat opens there.
+                        if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "ask")) {
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.ask_with_context(window, cx))
+                            });
+                        }
                         if value["navigation"].is_array() {
                             let navigation = value["navigation"].clone();
                             let _ = window_handle.update(cx, |_, window, cx| {

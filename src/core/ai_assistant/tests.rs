@@ -477,9 +477,42 @@ fn a_prepared_request_waits_in_the_composer() {
         settle().await;
         let prompt = &prompts.borrow()[0];
         assert!(prompt.contains("draft-context") && prompt.contains("d1") && !prompt.contains("x.test"));
-        assert!(open_with_context(&self::engine(false), "x", Value::Null).is_err());
         use_backend(None);
         shut_down();
+    });
+}
+
+#[test]
+fn asking_while_it_is_off_offers_to_turn_it_on_right_there() {
+    let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::engine::tests::run(async {
+        use super::super::prompts;
+        shut_down();
+        prompts::clear_for_tests();
+        let engine = engine(false);
+        let ask = |text: &str| open_with_context(&engine, text, json!({"draftRef": "d1"})).unwrap();
+        let offered = || prompts::list().into_iter().map(|p| p.id).collect::<Vec<_>>();
+        // No leaves it off, and asks again the next time.
+        assert_eq!(ask("First")["state"], "asking");
+        let first = offered();
+        assert_eq!(first.len(), 1);
+        // Nobody but the window turns it on.
+        assert!(prompts::answer_from(first[0], true.into(), false).is_err());
+        prompts::answer_from(first[0], false.into(), true).unwrap();
+        settle().await;
+        assert!(!enabled(&engine) && !allocated());
+        // Asked twice before the answer: one question, and the newest request opens.
+        ask("Second");
+        ask("Third");
+        assert_eq!(offered().len(), 1);
+        prompts::answer_from(offered()[0], true.into(), true).unwrap();
+        settle().await;
+        assert!(enabled(&engine));
+        assert_eq!(read(&engine, &json!({}))["draft"]["text"], "Third");
+        // Its shortcut only opens it now.
+        assert_eq!(act(&engine, "offer", &json!({}), true).unwrap()["intent"]["op"], "ask");
+        shut_down();
+        prompts::clear_for_tests();
     });
 }
 

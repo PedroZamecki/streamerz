@@ -35,6 +35,8 @@ pub enum Event {
     Preview,
     /// The assistant's chat moved on (a reply, a tool call, a finished turn).
     Assistant,
+    /// The assistant was turned on from a page: its chat opens there.
+    Ask,
     Theme,
     Input,
     Toggle,
@@ -113,6 +115,11 @@ pub fn chat() {
 
 pub fn assistant() {
     emit(Event::Assistant);
+}
+
+/// Opens the assistant's chat in the window.
+pub fn ask() {
+    emit(Event::Ask);
 }
 
 pub fn logged() {
