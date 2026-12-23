@@ -19,6 +19,7 @@ pub const REASONS: &[&str] = &[
     "addons.failed.mismatch",
     "addons.failed.disk",
     "addons.failed.none",
+    "addons.failed.build",
     "addons.none.about",
     "addons.browser.setup",
     "module.open",
@@ -45,6 +46,8 @@ struct Place {
     /// Why it can't be put in place, or what to do next.
     note: String,
     blocked: bool,
+    /// Another build than the one made here is in place.
+    behind: bool,
 }
 
 fn obs(engine: &Rc<Engine>) -> Option<Place> {
@@ -59,7 +62,8 @@ fn obs(engine: &Rc<Engine>) -> Option<Place> {
         version: text("installedVersion"),
         running: text("release"),
         restart: state == "restart",
-        ready: state == "ready",
+        ready: matches!(state, "ready" | "old"),
+        behind: state == "update",
         blocked: matches!(state, "unavailable" | "remote"),
         note: if matches!(state, "ready" | "missing" | "update") {
             String::new()
@@ -88,6 +92,7 @@ fn browser(engine: &Rc<Engine>) -> Option<Place> {
         },
         // The browser's store updates a copy that isn't loaded from our folder.
         blocked: version.is_none(),
+        behind: version.is_some() && addons::local::folder(&BROWSER).is_some() && tiktok_bridge::behind(),
         version,
         running,
         restart,
@@ -118,10 +123,16 @@ fn describe(engine: &Rc<Engine>, addon: &'static Addon) -> Option<Value> {
     let kept = addons::stored(addon).map(|package| package.manifest.version);
     // Looked for in this run, or downloaded before it.
     let latest = state.latest.clone().or(kept);
-    let update = newer(&place, latest.as_deref());
+    let local = addons::local::folder(addon);
+    let update = if local.is_some() {
+        place.behind
+    } else {
+        newer(&place, latest.as_deref())
+    };
     let mut progress = None;
     let (health, text) = match state.work {
         Work::Checking => ("busy", tr("addons.checking").to_owned()),
+        Work::Building => ("busy", tr("addons.building").to_owned()),
         Work::Downloading { done, total } => {
             let percent = (done * 100).checked_div(total).unwrap_or(0);
             progress = Some(percent);
@@ -141,17 +152,20 @@ fn describe(engine: &Rc<Engine>, addon: &'static Addon) -> Option<Value> {
         "addons.browser.about"
     })
     .to_owned()];
-    if let Some(version) = &place.version {
+    if let Some(folder) = &local {
+        about.push(trf("addons.local", &[("folder", &folder.display().to_string())]));
+    }
+    if let Some(version) = place.version.as_ref().filter(|_| local.is_none()) {
         about.push(trf("addons.version", &[("version", version)]));
     }
     if let Some(running) = place
         .running
         .as_ref()
-        .filter(|running| Some(*running) != place.version.as_ref())
+        .filter(|running| local.is_none() && Some(*running) != place.version.as_ref())
     {
         about.push(trf("addons.running", &[("version", running)]));
     }
-    if let (true, Some(latest)) = (update || !place.installed, &latest) {
+    if let (true, Some(latest)) = (local.is_none() && (update || !place.installed), &latest) {
         about.push(trf("addons.latest", &[("version", latest)]));
     }
     match (&state.work, &state.needs) {
@@ -162,7 +176,7 @@ fn describe(engine: &Rc<Engine>, addon: &'static Addon) -> Option<Value> {
         _ if !place.note.is_empty() => about.push(place.note.clone()),
         _ => {}
     }
-    let working = matches!(state.work, Work::Checking | Work::Downloading { .. });
+    let working = matches!(state.work, Work::Checking | Work::Building | Work::Downloading { .. });
     let can_install = !working && !place.blocked && (update || !place.installed);
     let can_restore = !working
         && !place.blocked
@@ -173,7 +187,7 @@ fn describe(engine: &Rc<Engine>, addon: &'static Addon) -> Option<Value> {
         "id": addon.id, "health": health, "state": text, "about": about.join(" "),
         "work": match state.work { Work::Failed(why) => why.id(), Work::Idle => "", _ => "working" },
         "installed": place.installed, "installedVersion": place.version, "runningVersion": place.running,
-        "latestVersion": latest, "updateAvailable": update, "restartNeeded": place.restart,
+        "latestVersion": latest, "development": local.is_some(), "updateAvailable": update, "restartNeeded": place.restart,
         "progress": progress, "canCheck": !working, "canInstall": can_install, "canRestore": can_restore,
     }))
 }
@@ -224,6 +238,11 @@ fn program(engine: &Rc<Engine>, addon: &'static Addon) -> Value {
         });
     } else if known["canCheck"] == true {
         buttons.push(button(&act("check"), "addons.check", "refresh-cw"));
+    }
+    if known["development"] == true && known["canCheck"] == true {
+        // What was changed there is built first, then put in place.
+        buttons.retain(|button| button["label"] != tr("addons.check"));
+        buttons.push(button(&act("check"), "addons.build", "wrench"));
     }
     if known["canRestore"] == true {
         buttons.push(button(&act("restore"), "addons.undo", "rotate-ccw"));
@@ -294,9 +313,44 @@ fn voices() -> Vec<Value> {
     rows
 }
 
+/// Where a development build takes the add-ons from. A release has no choice: its own, signed.
+fn source() -> Option<Value> {
+    if !crate::brand::IS_DEV {
+        return None;
+    }
+    let local = addons::ALL.iter().any(|addon| addons::local::folder(addon).is_some());
+    let about = if addons::local::told() {
+        "addons.source.told"
+    } else {
+        "addons.source.about"
+    };
+    let (state, op, label) = if local {
+        (
+            "addons.source.local",
+            "source:released:pick",
+            "addons.source.use_released",
+        )
+    } else {
+        ("addons.source.released", "source:local:pick", "addons.source.use_local")
+    };
+    let buttons = if addons::local::told() {
+        vec![]
+    } else {
+        vec![button(op, label, "git-branch")]
+    };
+    Some(row(
+        "addons.source",
+        tr("addons.source"),
+        tr(about),
+        ("standby", tr(state)),
+        buttons,
+    ))
+}
+
 /// The Add-ons page: everything Streamerz downloads, with what is running now and how to stop it.
 pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
-    let programs: Vec<Value> = addons::ALL.iter().map(|addon| program(engine, addon)).collect();
+    let mut programs: Vec<Value> = addons::ALL.iter().map(|addon| program(engine, addon)).collect();
+    programs.extend(source());
     vec![
         json!({"title": "Streamerz", "icon": "app-window", "rows": [super::sections::updates(&engine.config())]}),
         json!({"title": tr("addons.programs"), "icon": "puzzle", "rows": programs}),
@@ -325,7 +379,10 @@ pub async fn run(engine: &Rc<Engine>, id: &str, op: &str) -> Result<Value, Strin
         "cancel" => {
             addons::cancel(addon);
         }
-        "check" => addons::check(addon).await.map_err(|why| why.message().to_owned())?,
+        "check" => {
+            addons::check(addon).await.map_err(|why| why.message().to_owned())?;
+            super::obs_studio::module_moved();
+        }
         "install" if addon.id == BROWSER.id => {
             if tiktok_bridge::placed_version().is_none() {
                 return Err(tr("addons.browser.setup").into());
@@ -378,6 +435,12 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
             });
             return Ok(json!({"accepted": true}));
         }
+        ("source", from @ ("released" | "local")) if crate::brand::IS_DEV => {
+            addons::local::pick_released(from == "released").map_err(|why| why.to_string())?;
+            super::obs_studio::module_moved();
+            crate::host::changed();
+            return Ok(json!({"accepted": true}));
+        }
         ("addon", _) if !second.is_empty() => {}
         _ => return Err(format!("addons has no action {action}")),
     }
@@ -409,7 +472,10 @@ pub async fn automatic(engine: &Rc<Engine>) {
         if super::recover::on_air() {
             return;
         }
-        if !place(engine, addon).is_some_and(|place| place.installed && !place.blocked) {
+        // One built here changes when it is built, not by the hour.
+        if addons::local::folder(addon).is_some()
+            || !place(engine, addon).is_some_and(|place| place.installed && !place.blocked)
+        {
             continue;
         }
         // A failure waits for the next hour: it is in Settings, and nobody is told.

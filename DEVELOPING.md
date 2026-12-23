@@ -49,6 +49,23 @@ The temporary copy is deleted on normal exit. A later development start tries to
 copies older than a day when their instance lock is free. As with other temporary files, an abrupt
 termination can leave a copy behind until then. Treat the copy as sensitive: it can contain logins.
 
+### Add-ons in development
+
+A development build takes the OBS module and the browser extension from the repositories beside this one, never from
+the released ones, so what you are changing is what runs:
+
+| Add-on | Taken from | Built with |
+|---|---|---|
+| OBS module | the newest `../streamerz-obs/build*/streamerz-obs.so` (or `.dll`) | `cmake --build` of that folder; a new `build` folder uses the headers releases use |
+| Browser extension | `../streamerz-extension/dist` | `node scripts/build.mjs` |
+
+**Add-ons** marks them as development builds, **Build again** builds one, and **Update** puts it in place (the OBS
+module still asks first, and keeps a backup). Nothing signs these files, so a release never takes them. Without the
+folder beside it, an add-on comes from its releases.
+
+To test the released ones, use **Use the released ones** on that page, or start with `STREAMERZ_ADDONS=released`.
+`STREAMERZ_ADDONS=/some/folder` looks for the repositories in another folder.
+
 Rust links with its own lld by default. `dev/build-env.sh` prints the settings for the faster tools
 it finds (mold or wild with clang, sccache) and a shared target folder for several worktrees; use them
 for the whole shell, so plain `cargo` and `dev/check.py` build alike:

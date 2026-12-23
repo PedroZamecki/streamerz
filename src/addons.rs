@@ -16,6 +16,8 @@ use std::{
     time::Duration,
 };
 
+pub mod local;
+
 pub struct Addon {
     pub id: &'static str,
     repo: &'static str,
@@ -170,6 +172,8 @@ impl Manifest {
 pub struct Package {
     pub manifest: Manifest,
     dir: PathBuf,
+    /// Built here, not released: whichever is in place, this one is what is wanted.
+    pub local: bool,
 }
 
 impl Package {
@@ -251,7 +255,8 @@ pub fn version_of(addon: &Addon, digest: &[u8; 32]) -> Option<String> {
 
 /// Firefox's own copy of the browser extension: signed by Mozilla, and in our signed list.
 pub async fn firefox() -> Result<PathBuf, Failure> {
-    let package = get(&BROWSER).await?;
+    // Firefox only keeps what Mozilla signed, so this one is always the released one.
+    let package = released(&BROWSER).await?;
     let version = &package.manifest.version;
     if crate::tiktok_bridge::older(version, crate::tiktok_bridge::EXTENSION_VERSION) {
         return Err(Failure::None);
@@ -281,6 +286,8 @@ pub enum Failure {
     None,
     /// The person stopped it.
     Cancelled,
+    /// The one made here (`local`) didn't build.
+    Build,
 }
 
 impl Failure {
@@ -293,6 +300,7 @@ impl Failure {
             Self::Disk => "disk",
             Self::None => "none",
             Self::Cancelled => "cancelled",
+            Self::Build => "build",
         }
     }
 
@@ -305,6 +313,7 @@ impl Failure {
             Self::Disk => "addons.failed.disk",
             Self::None => "addons.failed.none",
             Self::Cancelled => "addons.failed.cancelled",
+            Self::Build => "addons.failed.build",
         })
     }
 }
@@ -314,6 +323,7 @@ pub enum Work {
     #[default]
     Idle,
     Checking,
+    Building,
     Downloading {
         done: u64,
         total: u64,
@@ -373,7 +383,11 @@ fn kept(root: &Path, addon: &Addon, keys: &str) -> Vec<Package> {
             let read = |name: &str| fs::read(dir.join(name)).ok().filter(|data| data.len() <= SMALL);
             let manifest = Manifest::signed(addon, &read(MANIFEST)?, &read(SUMS)?, &read(SIGNATURE)?, keys)?;
             let named = entry.file_name().to_str() == Some(&manifest.version);
-            let package = Package { manifest, dir };
+            let package = Package {
+                manifest,
+                dir,
+                local: false,
+            };
             (named && package.manifest.fits(addon, crate::brand::VERSION) && package.whole()).then_some(package)
         })
         .collect();
@@ -381,14 +395,15 @@ fn kept(root: &Path, addon: &Addon, keys: &str) -> Vec<Package> {
     found
 }
 
-/// The newest release of `addon` on this computer.
+/// The newest release of `addon` on this computer, or in development the one built here.
 pub fn stored(addon: &Addon) -> Option<Package> {
-    kept(&root(), addon, KEYS).into_iter().next()
+    local::package(addon).or_else(|| kept(&root(), addon, KEYS).into_iter().next())
 }
 
 /// The one before it, for going back.
 pub fn previous(addon: &Addon) -> Option<Package> {
-    kept(&root(), addon, KEYS).into_iter().nth(1)
+    let before = usize::from(local::package(addon).is_none());
+    kept(&root(), addon, KEYS).into_iter().nth(before)
 }
 
 /// A release that can be downloaded.
@@ -546,8 +561,14 @@ fn worth_showing(shown: u64, done: u64, total: u64) -> bool {
     done == 0 || done == total || done < shown || (done - shown).saturating_mul(100) >= total
 }
 
-/// Looks for a newer release. Nothing is downloaded.
+/// Looks for a newer release. Nothing is downloaded. In development, builds the one here again.
 pub async fn check(addon: &'static Addon) -> Result<(), Failure> {
+    if local::folder(addon).is_some() {
+        update(addon, |state| state.work = Work::Building);
+        let built = local::build(addon).await;
+        update(addon, |state| state.work = built.err().map_or(Work::Idle, Work::Failed));
+        return built;
+    }
     look(addon).await.map(|_| ())
 }
 
@@ -568,10 +589,21 @@ async fn look(addon: &'static Addon) -> Result<Option<Offer>, Failure> {
 /// The newest release that fits, downloaded when it isn't here yet. One already here is good enough when
 /// the release server can't be reached.
 pub async fn get(addon: &'static Addon) -> Result<Package, Failure> {
-    if matches!(state(addon).work, Work::Checking | Work::Downloading { .. }) {
-        return stored(addon).ok_or(Failure::Download);
+    if local::folder(addon).is_some() {
+        if local::package(addon).is_none() {
+            check(addon).await?;
+        }
+        return local::package(addon).ok_or(Failure::Build);
     }
-    let have = stored(addon);
+    released(addon).await
+}
+
+async fn released(addon: &'static Addon) -> Result<Package, Failure> {
+    let newest = || kept(&root(), addon, KEYS).into_iter().next();
+    if matches!(state(addon).work, Work::Checking | Work::Downloading { .. }) {
+        return newest().ok_or(Failure::Download);
+    }
+    let have = newest();
     let offer = match (look(addon).await, have) {
         (Ok(Some(offer)), Some(have)) if version(&have.manifest.version) >= version(&offer.manifest.version) => {
             return Ok(have)
@@ -592,7 +624,7 @@ pub async fn get(addon: &'static Addon) -> Result<Package, Failure> {
     })
     .await;
     prune(&root(), addon, KEYS);
-    let package = kept.and_then(|()| stored(addon).ok_or(Failure::Mismatch));
+    let package = kept.and_then(|()| newest().ok_or(Failure::Mismatch));
     update(addon, |state| {
         state.work = match package.as_ref().err() {
             Some(Failure::Cancelled) | None => Work::Idle,
@@ -620,6 +652,7 @@ pub(crate) fn fixture(version: &str, build: &str) -> Package {
             files: Vec::new(),
         },
         dir: PathBuf::new(),
+        local: false,
     }
 }
 

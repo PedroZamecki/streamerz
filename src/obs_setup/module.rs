@@ -178,10 +178,13 @@ impl Plan {
     /// The module in place, or the one OBS is `running`, is newer than the release: only going back on
     /// purpose may replace it.
     pub fn older(&self, running: Option<&str>) -> bool {
-        self.package.as_ref().is_some_and(|package| {
-            let than = |there: &str| crate::tiktok_bridge::older(&package.manifest.version, there);
-            self.version().is_some_and(than) || running.is_some_and(than)
-        })
+        self.package
+            .as_ref()
+            .filter(|package| !package.local)
+            .is_some_and(|package| {
+                let than = |there: &str| crate::tiktok_bridge::older(&package.manifest.version, there);
+                self.version().is_some_and(than) || running.is_some_and(than)
+            })
     }
 
     /// Puts the release in place, while OBS is closed (`open` says whether it is).

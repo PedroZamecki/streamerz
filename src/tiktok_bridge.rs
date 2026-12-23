@@ -498,7 +498,7 @@ type Files = Vec<(String, std::borrow::Cow<'static, [u8]>)>;
 /// `addons`, or the one built into this Streamerz. An update of Streamerz never puts an older one back.
 fn files(browser: &str) -> Files {
     let newer = crate::addons::stored(&crate::addons::BROWSER)
-        .filter(|package| older(EXTENSION_VERSION, &package.manifest.version));
+        .filter(|package| package.local || older(EXTENSION_VERSION, &package.manifest.version));
     if let Some(files) = newer.and_then(|package| unpacked(&package.file(Some(browser))?)) {
         return files;
     }
@@ -549,11 +549,25 @@ pub fn placed_version() -> Option<String> {
 /// Puts the newest extension in its folder. One running from there restarts itself with the new files
 /// when it connects again, so its connection is ended for it to do that now.
 pub fn place(e: &Rc<Engine>) {
+    let before = placed_build(&folder());
     refresh(&e.config());
     let running = e.tiktok_bridge.version();
-    if e.tiktok_bridge.is_connected() && placed_version().is_some_and(|placed| older(&running, &placed)) {
+    // The same version built again here has other files.
+    let other = placed_build(&folder()) != before;
+    if e.tiktok_bridge.is_connected() && (other || placed_version().is_some_and(|placed| older(&running, &placed))) {
         e.tiktok_bridge.restart();
     }
+}
+
+/// Which files were written to `dir` last.
+fn placed_build(dir: &std::path::Path) -> Option<String> {
+    let settings: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    settings["build"].as_str().map(str::to_owned)
+}
+
+/// Whether the files in place aren't the ones there are now (built again here with the same version).
+pub fn behind() -> bool {
+    placed_build(&folder()).is_some_and(|placed| placed != build(&files("chromium")))
 }
 
 fn version_in(dir: &std::path::Path) -> Option<String> {
@@ -578,13 +592,10 @@ fn write_files_to(dir: &std::path::Path, c: &crate::Config, mut files: Files) ->
         .and_then(|manifest| manifest["version"].as_str().map(str::to_owned));
     let mut made = build(&files);
     // A newer extension there stays (its download may be gone): only its settings are written.
-    if matches!((&version, &version_in(dir)), (Some(ours), Some(there)) if older(ours, there)) {
+    let local = crate::addons::local::folder(&crate::addons::BROWSER).is_some();
+    if !local && matches!((&version, &version_in(dir)), (Some(ours), Some(there)) if older(ours, there)) {
         files.clear();
-        let old = std::fs::read(dir.join("config.json")).unwrap_or_default();
-        let old = serde_json::from_slice::<Value>(&old).unwrap_or_default();
-        if let Some(build) = old["build"].as_str() {
-            build.clone_into(&mut made);
-        }
+        made = placed_build(dir).unwrap_or(made);
     }
     let settings = json!({"url": server_url(c), "token": c.tiktok.bridge_token, "build": made});
     // Last: the new build in it is what tells the extension that every other file is there.
