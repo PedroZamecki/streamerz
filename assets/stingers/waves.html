@@ -1,0 +1,38 @@
+<style>
+svg { position: fixed; left: 0; top: 0; }
+</style>
+<svg id="sea"></svg>
+<script>
+// Three layers of water that rise, cover the scene and drain away upwards.
+const NS = "http://www.w3.org/2000/svg", sea = document.getElementById("sea");
+sea.setAttribute("width", W);
+sea.setAttribute("height", H);
+const layers = ["--c", "--b", "--a"].map((colour) => {
+  const path = document.createElementNS(NS, "path");
+  path.style.fill = `var(${colour})`;
+  sea.append(path);
+  return path;
+});
+const ease = (t) => (t = Math.min(1, Math.max(0, t)), t < .5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2);
+const tall = H * .09;
+function edge(level, t, i, back) {
+  const points = [];
+  for (let n = 0; n <= 48; n++) {
+    const x = n / 48;
+    const lift = Math.sin(x * 9 + t * 11 + i * 1.7) * .6 + Math.sin(x * 17 - t * 8 + i) * .4;
+    points.push(`${(x * W).toFixed(1)} ${(level + lift * tall).toFixed(1)}`);
+  }
+  return (back ? points.reverse() : points).join(" L ");
+}
+function draw(now) {
+  const t = now / MS;
+  layers.forEach((path, i) => {
+    const late = i * .05;
+    const top = H + tall * 1.2 - ease((t - late) / .42) * (H + tall * 2.6);
+    const bottom = H + tall * 1.4 - ease((t - .5 - (2 - i) * .05) / .4) * (H + tall * 2.8);
+    path.setAttribute("d", `M ${edge(top, t, i)} L ${edge(bottom, t, i + 3, true)} Z`);
+  });
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>

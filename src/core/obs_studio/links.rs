@@ -40,6 +40,49 @@ pub(super) async fn native(port: &dyn ObsPort, conn: &str, size: masks::Size) ->
     Some(links.collect())
 }
 
+thread_local! {
+    // The vertical scenes Aitum's own lists were last brought up to, by connection.
+    static SHOWN: RefCell<HashMap<String, (u64, Vec<String>)>> = RefCell::new(HashMap::new());
+}
+
+/// Aitum Vertical lists only the scenes it made or loaded itself: after a change from outside, the
+/// module brings its lists in OBS up to date. Nothing is asked while they already are.
+pub(super) async fn show_in_obs(port: &dyn ObsPort, conn: &str) {
+    let now = SNAP.with_borrow(|all| {
+        let s = all.get(conn).filter(|s| s.native_links.is_some())?;
+        Some((s.generation, s.portrait.as_deref()?.scenes.clone()))
+    });
+    let Some(now) = now else { return };
+    if SHOWN.with_borrow(|s| s.get(conn) == Some(&now)) {
+        return;
+    }
+    // An older module doesn't know the request: asked once for these scenes all the same.
+    let _ = module::call(port, conn, "aitum_refresh", json!({})).await;
+    SHOWN.with_borrow_mut(|s| s.insert(conn.to_owned(), now));
+}
+
+/// Aitum keeps its links by name and doesn't hear of a name changed from outside: they follow it here.
+pub(super) async fn renamed(port: &dyn ObsPort, conn: &str, old: &str, new: &str) {
+    let (mains, size) = SNAP.with_borrow(|all| {
+        let links = all
+            .get(conn)
+            .and_then(|s| Some((s.native_links.as_ref()?, s.portrait.as_deref()?.base?)));
+        links.map_or((vec![], None), |(links, size)| {
+            let mains = links
+                .iter()
+                .filter(|(_, v)| *v == old)
+                .map(|(m, _)| m.clone())
+                .collect();
+            (mains, Some(size))
+        })
+    });
+    let Some(size) = size else { return };
+    for main in mains {
+        let link = json!({"sceneUuid":main,"width":size.width,"height":size.height,"scene":new});
+        let _ = module::call(port, conn, "scene_link", link).await;
+    }
+}
+
 pub(super) fn model(engine: &Engine, conn: &str, snap: &Snap) -> Vec<Value> {
     let Some(v) = snap.portrait.as_deref() else {
         return vec![];

@@ -14,11 +14,13 @@
 
 mod build;
 mod create;
+mod feed;
 mod links;
 mod module;
 mod profiler;
 pub(crate) use links::program_changed;
 mod render;
+mod transitions;
 use super::obs_masks as masks;
 use crate::LayerRate;
 use crate::{
@@ -877,7 +879,16 @@ pub fn observe(conn: &str, event: &str, data: &Value) {
                 s.transitioning = Some(false);
                 s.pending.retain(|p| p != "studio.transition");
             }
-            "CurrentSceneTransitionChanged" => s.transition = Some(text("transitionName")),
+            "CurrentSceneTransitionChanged" => {
+                s.transition = Some(text("transitionName"));
+                // Its time comes with the next reading; a stinger's own is the only one that is fixed.
+                let kind = s
+                    .transitions
+                    .iter()
+                    .find(|(name, _)| Some(name) == s.transition.as_ref());
+                s.timing.fixed = kind.is_some_and(|(_, kind)| kind.contains("stinger") || kind.starts_with("cut"));
+            }
+            "CurrentSceneTransitionDurationChanged" => s.timing.ms = data["transitionDuration"].as_u64(),
             "SceneItemEnableStateChanged" | "SceneItemLockStateChanged" => {
                 let (scene, id) = (text("sceneName"), data["sceneItemId"].as_i64());
                 let key = if event == "SceneItemEnableStateChanged" {
@@ -1106,7 +1117,7 @@ fn connections(engine: &Engine) -> Vec<Conn> {
 fn connected(engine: &Engine, conn: &str) -> Result<Rc<dyn ObsPort>, String> {
     match engine.obs() {
         Some(port) if port.is_connected(Some(conn)) => Ok(port),
-        _ => Err(tr("doctor.offline").into()),
+        _ => Err(tr("studio.offline").into()),
     }
 }
 
@@ -1167,6 +1178,7 @@ struct Snap {
     transitioning: Option<bool>,
     transition: Option<String>,
     transitions: Vec<(String, String)>,
+    timing: transitions::Timing,
     profile: Option<String>,
     collection: Option<String>,
     pending: Vec<String>,
@@ -1433,20 +1445,7 @@ async fn read_snap(
     if let Ok(v) = ask(port, conn, "GetVirtualCamStatus", json!({})).await {
         s.virtual_cam = v["outputActive"].as_bool();
     }
-    if let Ok(v) = ask(port, conn, "GetSceneTransitionList", json!({})).await {
-        s.transition = v["currentSceneTransitionName"].as_str().map(str::to_owned);
-        s.transitions = v["transitions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|t| {
-                Some((
-                    t["transitionName"].as_str()?.to_owned(),
-                    t["transitionKind"].as_str().unwrap_or_default().to_owned(),
-                ))
-            })
-            .collect();
-    }
+    transitions::read(port, conn, &mut s).await;
     if let Ok(v) = ask(port, conn, "GetProfileList", json!({})).await {
         s.profile = v["currentProfileName"].as_str().map(str::to_owned);
     }
@@ -1585,6 +1584,7 @@ pub async fn refresh(engine: &Rc<Engine>) {
             snap.pending = old.map(|o| o.pending.clone()).unwrap_or_default();
             all.insert(conn.id.clone(), snap);
         });
+        links::show_in_obs(port.as_ref(), &conn.id).await;
     }
     // The Doctor checks once per generation by itself; after that only when asked.
     let unchecked = DOCTOR.with_borrow(|d| d.get(&conn.id).is_none_or(|s| s.generation != generation(&conn.id)));
@@ -2215,9 +2215,11 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "puzzle",
         chosen.is_none().then_some("doctor.offline"),
     );
+    let module = module::model(chosen.as_ref());
     json!({
+        "transitions": snap.zip(chosen.as_ref()).map(|(s, c)| transitions::model(engine, c, s, &module)),
         "sceneLinks":snap.zip(conn_id.as_deref()).map(|(s,c)|links::model(engine,c,s)).unwrap_or_default(),
-        "module":module::model(chosen.as_ref()),
+        "module":module,
         "nativeLinks":snap.is_some_and(|s| s.native_links.is_some()),
         "profile":profiler::latest(conn_id.as_deref()),
         "version": 1, "revision": snap.as_ref().map_or(0, |s| s.revision), "state": state,
@@ -2230,7 +2232,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "feed": "chat", "cutout": draft, "profiles": profiles, "receipts": receipts,
         "filterPresets":create::presets(),
         "create": chosen.as_ref().map(|c|create::choices(&engine.config(),c.local)),
-        "preview": preview_json(&engine.config().window.studio_view),
+        "preview": preview_json(&engine.config().window.studio_view, feed::offered(chosen.as_ref())),
         "actions": [
             action("studio.refresh", copy("btn.refresh"), "refresh-cw", chosen.is_none().then_some("doctor.offline")),
             doctor_action,
@@ -2245,8 +2247,9 @@ const FEED_RATES: [u8; 7] = [1, 2, 5, 10, 15, 20, 30];
 const LAYER_RATES: [u8; 7] = [0, 1, 2, 5, 10, 15, 30];
 
 /// How the Stream page shows the canvases, as the window and assistants read it.
-fn preview_json(v: &crate::StudioView) -> Value {
-    json!({"mode": if v.raw { "raw" } else { "drawn" }, "fps": v.fps, "quality": v.quality,
+fn preview_json(v: &crate::StudioView, offer: feed::Offer) -> Value {
+    let shared = offer != feed::Offer::No;
+    json!({"mode": feed::mode(v, offer), "shared": shared, "fps": if shared { v.feed_fps } else { v.fps }, "quality": v.quality,
         "placeholders":v.placeholders.keys().collect::<Vec<_>>(),
         "webPages":v.web_pages, "localMedia":v.local_media, "layerFps": v.layer_fps, "layers": v.layers, "feedRates": FEED_RATES, "layerRates": LAYER_RATES})
 }
@@ -2256,10 +2259,11 @@ fn preview_json(v: &crate::StudioView) -> Value {
 /// to the default).
 fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
     let mut next = engine.config().window.studio_view.clone();
+    let offer = feed::offered(chosen(engine).as_ref());
     if let Some(mode) = value["mode"].as_str() {
-        next.raw = match mode {
-            "raw" => true,
-            "drawn" => false,
+        (next.raw, next.drawn) = match mode {
+            "raw" => (true, false),
+            "drawn" => (false, true),
             _ => return Err(format!("unknown preview mode {mode}")),
         };
     }
@@ -2307,10 +2311,15 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
             next.layers.remove(&first);
         }
     } else if !value["fps"].is_null() {
-        next.fps = value["fps"]
+        let fps = value["fps"]
             .as_u64()
             .filter(|n| (1..=30).contains(n))
             .ok_or("fps must be between 1 and 30")? as u8;
+        *if offer == feed::Offer::No {
+            &mut next.fps
+        } else {
+            &mut next.feed_fps
+        } = fps;
     }
     if !value["layerFps"].is_null() {
         next.layer_fps = layer_rate(&value["layerFps"])?;
@@ -2321,7 +2330,7 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
             .filter(|q| *q <= 2)
             .ok_or("quality is 0, 1 or 2")? as u8;
     }
-    let shown = preview_json(&next);
+    let shown = preview_json(&next, offer);
     let old = engine.config().window.studio_view.clone();
     if old != next {
         // Only what the change touches closes: every page for a new kind of rendering, else the
@@ -2894,9 +2903,18 @@ fn filters_in(items: &Value) -> Vec<(String, String)> {
 
 /// Whether this action is the studio's (the Stream page routes it here).
 pub fn handles(action: &str) -> bool {
-    ["studio.", "scene.", "layer.", "mixer.", "filter.", "doctor.", "cutout."]
-        .iter()
-        .any(|p| action.starts_with(p))
+    [
+        "studio.",
+        "scene.",
+        "layer.",
+        "mixer.",
+        "filter.",
+        "doctor.",
+        "cutout.",
+        "transition.",
+    ]
+    .iter()
+    .any(|p| action.starts_with(p))
 }
 
 thread_local! {
@@ -2921,6 +2939,8 @@ fn side_effect(action: &str) -> bool {
             | "studio.pick"
             | "studio.preview"
             | "cutout.reconcile"
+            | "transition.list"
+            | "transition.preview"
     )
 }
 
@@ -3059,7 +3079,7 @@ fn scope(engine: &Engine, value: &Value) -> Result<String, String> {
         Some(c) => c.to_owned(),
         None => chosen(engine)
             .map(|c| c.id)
-            .ok_or_else(|| tr("doctor.offline").to_owned())?,
+            .ok_or_else(|| tr("studio.offline").to_owned())?,
     };
     if let Some(g) = value["generation"].as_u64() {
         if g != generation(&conn) {
@@ -3196,6 +3216,7 @@ async fn run_inner(
         "doctor.install" => return module::setup(engine, value, module::Setup::Install).await,
         "doctor.open" => return doctor_open(item_id, value["page"].as_str().unwrap_or("official")),
         "studio.preview" => return set_preview(engine, value),
+        "transition.preview" => return Box::pin(transitions::preview(engine, item_id, value)).await,
         _ => {}
     }
     let conn = scope(engine, value)?;
@@ -3234,6 +3255,7 @@ async fn run_inner(
             return super::overlays::test_opening(engine, &group).await;
         }
         "studio.refresh" => {
+            transitions::forget(&conn);
             SNAP.with_borrow_mut(|s| {
                 if let Some(s) = s.get_mut(&conn) {
                     s.stale = true;
@@ -3249,6 +3271,9 @@ async fn run_inner(
         }
         "studio.profile" => return profiler::sample(engine, &conn).await,
         "scene.link" => return links::set(engine, &conn, item_id, value).await,
+        _ if action.starts_with("transition.") => {
+            return Box::pin(transitions::run(engine, &conn, action, item_id, value)).await
+        }
         "studio.build" => return Box::pin(build::build(engine, &conn, value, origin)).await,
         "scene.inspect" => {
             let canvas = value["canvasId"].as_str().unwrap_or("main");
@@ -3445,6 +3470,15 @@ async fn run_inner(
             })
         })
         .flatten();
+    let renamed = requests
+        .iter()
+        .find(|(kind, data)| *kind == "SetSceneName" && data["canvasUuid"].is_string())
+        .and_then(|(_, d)| {
+            Some((
+                d["sceneName"].as_str()?.to_owned(),
+                d["newSceneName"].as_str()?.to_owned(),
+            ))
+        });
     let mut sent = Vec::new();
     for (kind, mut data) in requests {
         if kind == "CreateInput" && matches!(value["kind"].as_str(), Some("text" | "color")) {
@@ -3477,6 +3511,9 @@ async fn run_inner(
             return Err(tr("studio.failed").into());
         }
         sent.push(kind);
+    }
+    if let Some((old, new)) = &renamed {
+        links::renamed(port.as_ref(), &conn, old, new).await;
     }
     if origin == "window" && value["intermediate"] == true && matches!(action, "layer.transform" | "mixer.volume") {
         return Ok(json!({"accepted":true}));
@@ -4203,6 +4240,10 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         return skipped();
     }
     let conn = scope(engine, req)?;
+    if req["refuseShared"] == true {
+        feed::refuse(&conn);
+        return skipped();
+    }
     let canvas = req["canvasId"].as_str().unwrap_or("main").to_owned();
     let source = req["source"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     // A snapshot being read again, or another scene shown: the window asks again with the new model.
@@ -4241,6 +4282,29 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     };
     if size.0 == 0 || size.1 == 0 {
         return skipped();
+    }
+    let chosen = chosen(engine);
+    let offer = feed::offered(chosen.as_ref().filter(|c| c.id == conn));
+    if source.is_none() && offer != feed::Offer::No {
+        let id = SNAP.with_borrow(|s| {
+            let snap = target_canvas(s.get(&conn)?, &canvas).ok()?;
+            snap.layout["sceneUuids"][&shot].as_str().map(str::to_owned)
+        });
+        let (Some(id), feed::Offer::Yes) = (id, offer) else {
+            return skipped();
+        };
+        let port = connected(engine, &conn)?;
+        let view = engine.config().window.studio_view.clone();
+        let got = feed::open(port.as_ref(), &conn, &canvas, &id, req["maxEdge"].as_u64(), &view).await;
+        if !active() || generation(&conn) != before {
+            return skipped();
+        }
+        let Some(got) = got else {
+            // This OBS can't share it after all: the other views take over.
+            feed::refuse(&conn);
+            return skipped();
+        };
+        return Ok(json!({"shared":got,"sceneId":req["sceneId"],"canvasId":canvas}));
     }
     let (raw, view_fps, quality, rate, fallback, local_media, has_placeholder) = {
         let cfg = engine.config();
@@ -4522,6 +4586,8 @@ fn picture_file(kind: &str, s: &Value) -> Value {
 /// A window request for one preview picture of the test snapshot's scene.
 #[cfg(test)]
 pub(crate) fn test_frame_request(conn: &str) -> Value {
+    // An OBS without the module, whatever this computer has installed.
+    feed::refuse(conn);
     json!({"request": "StreamerzStudioFrame", "connectionId": conn, "generation": generation(conn),
         "canvasId": "main", "sceneId": oid("s", &["Game"]), "maxEdge": 320})
 }
@@ -5033,6 +5099,36 @@ mod tests {
             assert_eq!(links::set(&e, conn, &main, &data).await.unwrap()["native"], true);
             assert!(e.config().window.studio_view.scene_links.is_empty());
             assert!(links::set(&e, conn, &main, &data).await.is_err());
+            SNAP.with_borrow_mut(|m| m.remove(conn));
+        });
+    }
+
+    #[test]
+    fn a_new_or_renamed_vertical_scene_shows_in_obs_with_its_links() {
+        crate::engine::tests::run(async {
+            let obs = crate::ports::fakes::FakeObs::default();
+            let conn = "test-aitum";
+            let asked = || obs.requests("CallVendorRequest").len();
+            linked_studio(conn, None);
+            links::show_in_obs(&obs, conn).await;
+            assert_eq!(asked(), 0, "without the module nothing is asked");
+            linked_studio(conn, Some(&[("wide-id", "Vertical"), ("other-id", "Other")]));
+            links::show_in_obs(&obs, conn).await;
+            links::show_in_obs(&obs, conn).await;
+            assert_eq!(asked(), 1, "asked once for the same scenes");
+            SNAP.with_borrow_mut(|m| {
+                let v = m.get_mut(conn).unwrap().portrait.as_mut().unwrap();
+                v.scenes.push("Vertical New".into());
+            });
+            links::show_in_obs(&obs, conn).await;
+            assert_eq!(obs.requests("CallVendorRequest")[1]["requestType"], "aitum_refresh");
+            links::renamed(&obs, conn, "Vertical", "Tall").await;
+            let last = obs.requests("CallVendorRequest");
+            assert_eq!(last.len(), 3, "only the links to the renamed scene change");
+            assert_eq!(
+                last[2]["requestData"],
+                json!({"sceneUuid":"wide-id","width":1080,"height":1920,"scene":"Tall"})
+            );
             SNAP.with_borrow_mut(|m| m.remove(conn));
         });
     }
@@ -5752,7 +5848,10 @@ mod tests {
             let e = crate::engine::tests::engine(json!({}));
             assert!(set_preview(&e, &json!({"fps": 7})).is_ok());
             assert!(set_preview(&e, &json!({"fps": 31})).is_err());
-            assert_eq!(preview_json(&crate::StudioView::default())["layerFps"], "still");
+            assert_eq!(
+                preview_json(&crate::StudioView::default(), feed::Offer::No)["layerFps"],
+                "still"
+            );
             let old: crate::StudioView = serde_json::from_value(json!({"layerFps":2,"layers":{"Cam":0}})).unwrap();
             assert_eq!(old.layer_fps, LayerRate::Fps(2));
             let still = set_preview(&e, &json!({"layer":"Cam","fps":"still"})).unwrap();

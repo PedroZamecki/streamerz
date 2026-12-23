@@ -260,11 +260,11 @@ impl AiDrawer {
             line = line.child(
                 div().occlude().child(
                     tool(("ai-more", index), "ellipsis", tr("ai.ui.more"))
-                        .dropdown_menu(move |menu, _, _| rows::row_menu(&model, &more, 0, menu)),
+                        .dropdown_menu(move |menu, window, cx| rows::row_menu(&model, &more, 0, menu, window, cx)),
                 ),
             );
         }
-        line.context_menu(move |menu, _, _| rows::row_menu(&menu_model, &handler, 0, menu))
+        line.context_menu(move |menu, window, cx| rows::row_menu(&menu_model, &handler, 0, menu, window, cx))
             .into_any_element()
     }
 
@@ -341,8 +341,11 @@ impl AiDrawer {
                         let list = choices(&drawer.model, p.kind, &p.input.read(cx).value());
                         if let Some(&choice) = list.get(p.selected) {
                             let (model, handler) = Self::commands(p.kind, choice, cx);
-                            p.key_menu
-                                .open(|menu, _, _| rows::row_menu(&model, &handler, 0, menu), window, cx);
+                            p.key_menu.open(
+                                |menu, window, cx| rows::row_menu(&model, &handler, 0, menu, window, cx),
+                                window,
+                                cx,
+                            );
                             cx.stop_propagation();
                             cx.notify();
                         }

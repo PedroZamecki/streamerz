@@ -1,8 +1,12 @@
 //! The Stream page shares its forms, cards, replies and navigation with Sections.
 #[path = "stream/dock.rs"]
 mod dock;
+#[path = "stream/feed.rs"]
+mod feed;
 #[path = "stream/performance.rs"]
 mod performance;
+#[path = "stream/transitions.rs"]
+mod transitions;
 use super::*;
 use crate::controls::{body, dialog, health, notice, rows::Action, tabs};
 use crate::i18n::{tr, trf};
@@ -36,6 +40,7 @@ pub(super) struct Studio {
     dock_layout: Option<(String, f32)>,
     tables: HashMap<&'static str, Entity<TableState<Rows>>>,
     forms: HashMap<String, Entity<Form>>,
+    stinger: transitions::Stinger,
     faders: HashMap<String, Fader>,
     meter_ticket: Option<String>,
     moving: bool,
@@ -65,6 +70,9 @@ pub(super) struct Studio {
     focus: Option<FocusHandle>,
     /// What OBS shows on each canvas, live while the stage is on screen.
     pictures: HashMap<String, Entity<StagePicture>>,
+    /// The views read from OBS's shared memory, by canvas, and whether the reader runs.
+    feeds: HashMap<String, feed::Feed>,
+    feeding: bool,
     /// Canvases with a picture on its way.
     frame_pending: HashSet<String>,
     /// Canvases whose picture failed, by connection generation and scene: not asked again until those change.
@@ -258,6 +266,15 @@ fn rate_label(n: u64) -> String {
     }
 }
 
+/// OBS's own picture is live with the Streamerz module, and a series of screenshots without it.
+fn view_name(p: &Value, raw: bool) -> &'static str {
+    match (raw, p["shared"] == true) {
+        (true, true) => "studio.view_obs",
+        (true, false) => "studio.view_raw",
+        (false, _) => "studio.view_drawn",
+    }
+}
+
 /// The preview's own menu: drawn view or raw feed, the raw feed's speed and quality, and how often
 /// the layers Streamerz can't draw are shown.
 fn preview_commands(p: &Value) -> Vec<Value> {
@@ -292,24 +309,29 @@ fn preview_commands(p: &Value) -> Vec<Value> {
             p["layerFps"] == "still",
         ),
     );
-    vec![
-        choice(tr("studio.view_drawn").to_owned(), json!({"mode": "drawn"}), !raw),
-        choice(tr("studio.view_raw").to_owned(), json!({"mode": "raw"}), raw),
+    let mut items = vec![
+        choice(tr(view_name(p, true)).to_owned(), json!({"mode": "raw"}), raw),
+        choice(tr(view_name(p, false)).to_owned(), json!({"mode": "drawn"}), !raw),
         json!({"separator": true}),
-        choice(
-            tr("studio.local_media").into(),
-            json!({"localMedia":p["localMedia"]!=true}),
-            p["localMedia"] == true,
-        ),
-        choice(
-            tr("studio.web_pages").into(),
-            json!({"webPages":p["webPages"]!=true}),
-            p["webPages"] == true,
-        ),
-        json!({"label": tr("studio.layer_rates"), "icon": "layers", "items": layers}),
-        json!({"label": tr("studio.feed_rate"), "icon": "gauge", "items": feed}),
-        json!({"label": tr("studio.feed_quality"), "icon": "image", "items": quality}),
-    ]
+    ];
+    // Only what the view in use listens to.
+    if raw {
+        items.push(json!({"label": tr("studio.feed_rate"), "icon": "gauge", "items": feed}));
+        items.push(json!({"label": tr("studio.feed_quality"), "icon": "image", "items": quality}));
+        return items;
+    }
+    items.push(choice(
+        tr("studio.local_media").into(),
+        json!({"localMedia":p["localMedia"]!=true}),
+        p["localMedia"] == true,
+    ));
+    items.push(choice(
+        tr("studio.web_pages").into(),
+        json!({"webPages":p["webPages"]!=true}),
+        p["webPages"] == true,
+    ));
+    items.push(json!({"label": tr("studio.layer_rates"), "icon": "layers", "items": layers}));
+    items
 }
 
 /// How often one layer the drawn view can't draw shows OBS's picture of it: its own rate, or back to
@@ -610,6 +632,7 @@ impl Sections {
                 self.studio.source_sig.retain(|(n, _)| !names.contains(n));
             } else {
                 self.reset_layers();
+                self.studio.feeds.clear();
                 self.studio.frame_failed.clear();
                 self.studio.layer_failed.clear();
             }
@@ -667,8 +690,14 @@ impl Sections {
         match id {
             "local.performance" => self.performance_dialog(window, cx),
             "local.links" => self.links_dialog(&b, window, cx),
-            "scene.remove" | "layer.remove" | "filter.remove" => {
+            "local.transitions" => self.transitions_dialog(window, cx),
+            "local.stinger" => {
+                let fields = transitions::filled(&self.model["studio"]["transitions"]["fields"], &v["look"]);
+                self.stinger_dialog(item, tr("transitions.edit"), fields, window, cx);
+            }
+            "scene.remove" | "layer.remove" | "filter.remove" | "transition.remove" => {
                 let key = match id {
+                    "transition.remove" => "transitions.remove_ask",
                     "scene.remove" => "studio.remove_scene_confirm",
                     "filter.remove" => "studio.remove_filter_confirm",
                     _ => "studio.remove_confirm",
@@ -1457,6 +1486,15 @@ impl Sections {
         if self.studio.frame_failed.get(cid) == Some(&key) {
             return;
         }
+        // OBS shares this scene already, at this size or close to it.
+        if self
+            .studio
+            .feeds
+            .get(cid)
+            .is_some_and(|f| f.scene == text(&c["inspectedId"]) && edge <= f.edge + f.edge / 4 && f.edge <= edge * 2)
+        {
+            return;
+        }
         self.studio.frame_pending.insert(cid.to_owned());
         send(
             json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:pic-{cid}",self.route),
@@ -1465,7 +1503,7 @@ impl Sections {
         );
     }
 
-    fn take_picture(&mut self, cid: &str, v: Value, window: &mut Window, cx: &mut Context<Self>) {
+    fn take_picture(&mut self, cid: &str, v: Value, cx: &mut Context<Self>) {
         self.studio.frame_pending.remove(cid);
         let edge = self.studio.on_stage.iter().find(|(c, _)| c == cid).map(|(_, e)| *e);
         if crate::error::StreamerzError::from_response(&v).is_some() {
@@ -1495,8 +1533,26 @@ impl Sections {
         if edge.is_none() {
             return;
         }
+        if v["shared"].is_object() {
+            if !self.follow_feed(cid, &v, cx) {
+                // An OBS in a sandbox keeps its memory to itself: the core falls back to the other views.
+                let st = &self.model["studio"];
+                send(
+                    json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:refuse",self.route),
+                    "connectionId":st["connectionId"],"generation":st["generation"],"refuseShared":true}),
+                );
+            }
+            return;
+        }
         let Some(image) = frame_image(&v, cx) else { return };
-        let scene = text(&v["sceneId"]).to_owned();
+        self.show_picture(cid, image, text(&v["sceneId"]).to_owned(), cx);
+        if let Some(edge) = edge {
+            self.request_frame(cid, edge);
+        }
+    }
+
+    /// Puts a canvas's new picture on the stage, letting the one before go.
+    fn show_picture(&mut self, cid: &str, image: Arc<RenderImage>, scene: String, cx: &mut Context<Self>) {
         let old = match self.studio.pictures.get(cid) {
             Some(picture) => picture.update(cx, |p, cx| {
                 p.scene = scene;
@@ -1512,10 +1568,7 @@ impl Sections {
             }
         };
         if let Some(old) = old {
-            let _ = window.drop_image(old);
-        }
-        if let Some(edge) = edge {
-            self.request_frame(cid, edge);
+            cx.drop_image(old, None);
         }
     }
 
@@ -1561,6 +1614,7 @@ impl Sections {
             }
         }
         self.studio.on_stage.clear();
+        self.studio.feeds.clear();
         // The core keeps the layers' pages (paused, as nothing asks): back on the stage, each
         // shows its last picture at once and keeps what it showed.
         self.studio.layer_epoch += 1;
@@ -1731,7 +1785,7 @@ impl Sections {
 
     pub(super) fn studio_frame(&mut self, ticket: &str, v: Value, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cid) = ticket.strip_prefix("pic-") {
-            self.take_picture(cid, v, window, cx);
+            self.take_picture(cid, v, cx);
         } else if ticket == "properties" {
             if v["properties"].is_object() && !window.has_active_dialog(cx) {
                 self.studio_press(v["properties"].clone(), window, cx);
@@ -1743,6 +1797,8 @@ impl Sections {
                 // Opting out of the assistant is normal. Keep the mixer visible.
                 window.push_notification(err.description, cx);
             }
+        } else if let Some(action) = ticket.strip_prefix("stinger-") {
+            self.stinger_answer(action, &v, window, cx);
         } else if ticket == "motion" {
             self.studio.moving = false;
         } else if ticket == "nudge" {
@@ -3437,6 +3493,9 @@ impl Sections {
             &self.studio.selected,
             json!({"canvasId":self.studio.canvas}),
         ));
+        if !manager && st["transitions"].is_object() {
+            commands.push(local("local.transitions", "transitions.title", "film"));
+        }
         if st["connectionId"].is_string() {
             commands.push(local("local.performance", "studio.profile", "gauge"));
         }
@@ -3595,7 +3654,7 @@ impl Sections {
             .gap(px(SPACE_XS))
             .child(menu_button(
                 "studio-preview",
-                if raw { "studio.view_raw" } else { "studio.view_drawn" },
+                view_name(&st["preview"], raw),
                 if raw { "video" } else { "layers" },
                 preview_commands(&st["preview"]),
                 cx,
@@ -3851,6 +3910,9 @@ impl Sections {
         }
         self.studio
             .pictures
+            .retain(|cid, _| on_stage.iter().any(|(c, _)| c == cid));
+        self.studio
+            .feeds
             .retain(|cid, _| on_stage.iter().any(|(c, _)| c == cid));
         self.studio.on_stage.clone_from(&on_stage);
         for (cid, edge) in on_stage {

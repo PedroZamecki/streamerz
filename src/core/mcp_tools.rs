@@ -34,6 +34,14 @@ impl Effect {
     }
 }
 
+/// A file named by its path on this computer rather than as one of Streamerz's.
+fn outside(path: &Value) -> bool {
+    path.as_str().is_some_and(|path| {
+        let path = path.trim();
+        path.starts_with(['/', '\\', '~']) || path.contains(':') || path.contains("..")
+    })
+}
+
 /// How the assistant's broker treats one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -183,6 +191,7 @@ const MIXED: &[&str] = &[
     "overlay_preview",
     "overlay_generate",
     "overlay_history",
+    "obs_transitions",
 ];
 
 /// The tools the Tool explorer may run as a Test call: reads of local state that start nothing,
@@ -317,6 +326,12 @@ pub fn classify(name: &str, args: &Value) -> Class {
         {
             return Class::Refuse("local image files are not available to the assistant")
         }
+        // Its frames come back as a picture.
+        "obs_transitions" if ["logo", "path"].iter().any(|key| outside(&args[*key])) => {
+            return Class::Refuse(
+                "files outside Streamerz are not available to the assistant: use one of an overlay's, as overlay/file",
+            )
+        }
         "core_setting"
             if args["key"]
                 .as_str()
@@ -360,6 +375,7 @@ pub fn classify(name: &str, args: &Value) -> Class {
                 "obs_preflight" => matches!(op(args), "" | "check"),
                 "kick_follows" => matches!(op(args), "" | "status"),
                 "overlay_preview" => op(args) == "status",
+                "obs_transitions" => matches!(op(args), "list" | "preview"),
                 _ => false,
             };
             // Anything but a read of a mixed tool may change something outside: asked every time.

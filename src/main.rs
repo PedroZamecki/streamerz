@@ -70,6 +70,7 @@ mod slobs;
 mod songrequests;
 mod sound;
 mod spotify;
+mod stinger;
 mod storage;
 mod streamdeck;
 mod templates;
@@ -82,6 +83,7 @@ mod usergroups;
 mod vars;
 mod voice;
 mod webcast;
+mod webm;
 #[cfg(not(windows))]
 mod x11input;
 pub mod youtube;
@@ -491,16 +493,20 @@ pub enum LayerRate {
     Fps(u8),
 }
 
-/// The Stream page's preview: drawn by Streamerz from the layout and the sources' own files (the
-/// default), or OBS's raw picture of the whole canvas.
+/// The Stream page's preview: OBS's own picture when the Streamerz module shares it, else drawn by
+/// Streamerz from the layout and the sources' own files, or screenshots of the whole canvas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StudioView {
     /// Connection and main scene UUID to Aitum canvas and scene UUIDs.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub scene_links: std::collections::BTreeMap<String, (String, String)>,
-    /// OBS's picture of the whole canvas instead of the drawn view.
+    /// OBS's picture of the whole canvas even when that means screenshots.
     pub raw: bool,
+    /// Always the drawn view, even when OBS shares its own picture.
+    pub drawn: bool,
+    /// Pictures a second read from OBS's shared picture.
+    pub feed_fps: u8,
     /// Raw feed: pictures a second.
     pub fps: u8,
     /// Raw feed: 0 low, 1 normal, 2 high (size and JPEG quality).
@@ -523,6 +529,8 @@ impl Default for StudioView {
         Self {
             scene_links: Default::default(),
             raw: false,
+            drawn: false,
+            feed_fps: 30,
             fps: 10,
             quality: 1,
             layer_fps: LayerRate::Still,
@@ -1425,21 +1433,28 @@ static DEV_SOURCE: OnceLock<PathBuf> = OnceLock::new();
 /// cache instead, one folder per settings it cloned: stable across its restarts, apart from a test's
 /// scratch settings, and never next to the production settings.
 pub(crate) fn extension_folder() -> PathBuf {
-    extension_folder_for(
+    lasting_folder("tiktok-extension")
+}
+
+/// Where files another program keeps the path of go, as OBS does with a stinger: next to the settings,
+/// or in the cache for a development build (see `extension_folder`).
+pub(crate) fn lasting_folder(name: &str) -> PathBuf {
+    lasting_folder_for(
+        name,
         &config_path(),
         DEV_SOURCE.get().map(PathBuf::as_path),
         dev_cache_dir().as_deref(),
     )
 }
 
-fn extension_folder_for(config: &Path, source: Option<&Path>, cache: Option<&Path>) -> PathBuf {
+fn lasting_folder_for(name: &str, config: &Path, source: Option<&Path>, cache: Option<&Path>) -> PathBuf {
     match (source, cache) {
         (Some(source), Some(cache)) => {
             use sha2::Digest;
             let id = sha2::Sha256::digest(source.to_string_lossy().as_bytes());
-            cache.join(fmt::hex(&id[..6])).join("tiktok-extension")
+            cache.join(fmt::hex(&id[..6])).join(name)
         }
-        _ => config.with_file_name("tiktok-extension"),
+        _ => config.with_file_name(name),
     }
 }
 
@@ -1979,18 +1994,31 @@ mod tests {
             Path::new("/settings/streamerz.json"),
             Some(Path::new("/cache/streamerz-dev")),
         );
-        let a = super::extension_folder_for(Path::new("/scratch/run-a/streamerz.json"), Some(source), cache);
-        let b = super::extension_folder_for(Path::new("/scratch/run-b/streamerz.json"), Some(source), cache);
+        let a = super::lasting_folder_for(
+            "tiktok-extension",
+            Path::new("/scratch/run-a/streamerz.json"),
+            Some(source),
+            cache,
+        );
+        let b = super::lasting_folder_for(
+            "tiktok-extension",
+            Path::new("/scratch/run-b/streamerz.json"),
+            Some(source),
+            cache,
+        );
         // Every run of the same settings: one folder, in the cache, never beside the production settings.
         assert_eq!(a, b);
         assert!(a.starts_with("/cache/streamerz-dev") && a.ends_with("tiktok-extension"));
         assert!(!a.starts_with("/settings"));
         // A test's scratch settings get another.
         let scratch = Path::new("/tmp/scratch/streamerz.json");
-        assert_ne!(a, super::extension_folder_for(scratch, Some(scratch), cache));
+        assert_ne!(
+            a,
+            super::lasting_folder_for("tiktok-extension", scratch, Some(scratch), cache)
+        );
         // A release build: beside its settings.
         assert_eq!(
-            super::extension_folder_for(source, None, cache),
+            super::lasting_folder_for("tiktok-extension", source, None, cache),
             Path::new("/settings/tiktok-extension")
         );
     }

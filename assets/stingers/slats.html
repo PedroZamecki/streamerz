@@ -1,0 +1,20 @@
+<style>
+.slat { position: fixed; height: calc(var(--n) * 1px); left: -30vw; width: 160vw; transform: translateX(-165vw) skewX(-24deg); animation: slat var(--ms) both; }
+@keyframes slat {
+  0% { transform: translateX(-165vw) skewX(-24deg); animation-timing-function: cubic-bezier(.7, 0, .15, 1); }
+  42%, 56% { transform: translateX(0) skewX(-24deg); animation-timing-function: cubic-bezier(.85, 0, .3, 1); }
+  98%, 100% { transform: translateX(165vw) skewX(-24deg); }
+}
+</style>
+<script>
+const rows = Math.max(5, Math.round(H / 180));
+for (const [colour, delay] of [["--b", 0], ["--c", .035], ["--a", .07]]) {
+  for (let i = 0; i < rows; i++) {
+    const slat = document.createElement("div");
+    slat.className = "slat";
+    slat.style.cssText = `top:${i * H / rows - 1}px;--n:${H / rows + 2};background:var(${colour});` +
+      `animation-duration:${MS * .86}ms;animation-delay:${MS * (delay + .07 * (i % 2 ? 1 - i / rows : i / rows))}ms`;
+    document.body.insertBefore(slat, document.getElementById("badge"));
+  }
+}
+</script>

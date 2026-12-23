@@ -2599,7 +2599,7 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
         {
             match crate::core::stream::act_async(e, req, private_pipe).await {
                 Ok(fields) => ok(&id, fields),
-                Err(message) => error(&id, &message),
+                Err(message) => crate::error::StreamerzError::refused(&message).to_json_response(&id),
             }
         }
         "StreamerzPreflight" => match crate::core::preflight::request(e, req).await {

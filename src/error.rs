@@ -468,6 +468,20 @@ impl StreamerzError {
         None
     }
 
+    /// A request the core answered no to, in its own words: nothing is broken, so nothing says to restart.
+    pub fn refused(message: &str) -> Self {
+        let told = Self::from_message(message);
+        if told.code != "unexpected" {
+            return told;
+        }
+        Self::new(
+            "refused",
+            tr("error.refused.title"),
+            told.description,
+            tr("error.refused.recommendation"),
+        )
+    }
+
     pub fn network(description: impl Into<String>) -> Self {
         Self::new(
             "network",
@@ -841,6 +855,17 @@ mod tests {
         assert!(http.description.contains("127.0.0.1:7474"));
         assert!(http.recommendation.contains("Restart the HTTP server"));
         assert_eq!(http.action.as_ref().unwrap().target, "http");
+    }
+
+    #[test]
+    fn a_no_from_the_core_never_says_to_restart() {
+        let no = StreamerzError::refused(tr("transitions.bad_time"));
+        assert_eq!(
+            (no.code.as_str(), no.title.as_str()),
+            ("refused", tr("error.refused.title"))
+        );
+        assert!(!no.recommendation.contains("Restart"));
+        assert_eq!(StreamerzError::refused("OBS isn't connected").code, "network");
     }
 
     #[test]

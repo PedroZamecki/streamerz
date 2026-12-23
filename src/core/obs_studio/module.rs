@@ -40,6 +40,9 @@ pub(super) fn invalidate() {
     LOCAL.with_borrow_mut(|s| *s = None);
 }
 
+/// The newest module version this Streamerz knows. One newer than that is left as it is.
+const NEWEST: u64 = 3;
+
 fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value, bool>>, connected: bool) -> Value {
     let info = live.and_then(|r| r.as_ref().ok());
     let version = info.and_then(|v| v["version"].as_u64()).filter(|n| *n > 0);
@@ -48,11 +51,11 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
     let package = plan.and_then(|p| p.package.as_ref());
     let same = info.is_some_and(|v| package.is_some_and(|p| v["build"] == p.manifest.build));
     let release = info.and_then(|v| v["release"].as_str());
-    let can_install = plan.is_some_and(|p| p.needed() && !p.older(release)) && version.is_none_or(|v| v <= 2);
+    let can_install = plan.is_some_and(|p| p.needed() && !p.older(release)) && version.is_none_or(|v| v <= NEWEST);
     let (state, key) = match local {
         _ if can_install && plan.is_some_and(Plan::update) => ("update", "module.update_hint"),
         _ if can_install && !ready => ("missing", "module.missing"),
-        _ if ready && (same || plan.is_none_or(|p| !p.current) || version > Some(2)) => ("ready", "module.ready"),
+        _ if ready && (same || plan.is_none_or(|p| !p.current) || version > Some(NEWEST)) => ("ready", "module.ready"),
         Some(Ok(p)) if p.disabled => ("disabled", "module.disabled"),
         Some(Ok(_)) if !connected => ("installed", "module.installed"),
         Some(Ok(_)) if live.is_none() => ("checking", "module.checking"),
@@ -81,6 +84,8 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
         "update":state=="update","restartRequired":state=="restart",
         "adopt":info.is_some_and(|v|v["adopt"]==true),
         "links":info.is_some_and(|v|v["links"]==true),
+        "view":info.is_some_and(|v|v["view"]==true),
+        "transitions":info.is_some_and(|v|v["transitions"]==true),
         "profiling":info.is_some_and(|v|v["profiling"]==true || v["version"]==2)})
 }
 

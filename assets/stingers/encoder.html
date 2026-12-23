@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<script>
+// Turns the frames of a stinger into VP9: the colours as one film, how see-through they are as another.
+let colours, alpha, sound = null, settings, canvas, paint;
+const film = [], mask = [], failed = [];
+const base64 = (bytes) => {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 32768) text += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(text);
+};
+const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+const keep = (list) => (chunk) => {
+  const data = new Uint8Array(chunk.byteLength);
+  chunk.copyTo(data);
+  list.push({ at: chunk.timestamp, key: chunk.type === "key", data: base64(data) });
+};
+async function begin(s) {
+  settings = s;
+  canvas = new OffscreenCanvas(s.width, s.height);
+  paint = canvas.getContext("2d", { willReadFrequently: true });
+  const make = async (list, bitrate) => {
+    const config = { codec: "vp09.00.51.08", width: s.width, height: s.height, framerate: s.fps, bitrate,
+      latencyMode: "quality", hardwareAcceleration: "prefer-software" };
+    if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("this browser can't write VP9");
+    const encoder = new VideoEncoder({ output: keep(list), error: (e) => failed.push(e.message) });
+    encoder.configure(config);
+    return encoder;
+  };
+  // About 12 Mbit/s at 1080p60.
+  const rate = Math.max(2e6, s.width * s.height * s.fps * 0.1);
+  colours = await make(film, rate);
+  alpha = await make(mask, rate / 3);
+}
+// The frame as OBS reads it: HD colours, and the colours beside a see-through edge carried past it so
+// the edge has no dark line.
+function planes(rgba, w, h) {
+  const cw = w >> 1, ch = h >> 1, size = w * h;
+  const y = new Uint8Array(size + 2 * cw * ch), a = new Uint8Array(size + 2 * cw * ch);
+  a.fill(128, size);
+  let covered = 0;
+  const sr = new Float32Array(cw * ch), sg = new Float32Array(cw * ch), sb = new Float32Array(cw * ch);
+  const sn = new Float32Array(cw * ch);
+  for (let row = 0, i = 0, p = 0; row < h; row++) {
+    let r = 0, g = 0, b = 0;
+    for (let col = 0; col < w; col++, i++, p += 4) {
+      const seen = rgba[p + 3];
+      if (seen) { r = rgba[p]; g = rgba[p + 1]; b = rgba[p + 2]; }
+      if (seen > 250) covered++;
+      a[i] = seen;
+      y[i] = 16.5 + 0.1826 * r + 0.6142 * g + 0.062 * b;
+      const c = (row >> 1) * cw + (col >> 1);
+      const share = seen + 1;
+      sr[c] += r * share; sg[c] += g * share; sb[c] += b * share; sn[c] += share;
+    }
+  }
+  for (let c = 0; c < cw * ch; c++) {
+    const r = sr[c] / sn[c], g = sg[c] / sn[c], b = sb[c] / sn[c];
+    y[size + c] = 128.5 - 0.1006 * r - 0.3386 * g + 0.4392 * b;
+    y[size + cw * ch + c] = 128.5 + 0.4392 * r - 0.3989 * g - 0.0403 * b;
+  }
+  return { y, a, covered: covered / size };
+}
+async function add(index, png) {
+  const { width: w, height: h, fps } = settings;
+  const picture = await createImageBitmap(new Blob([bytes(png)], { type: "image/png" }), { premultiplyAlpha: "none" });
+  paint.clearRect(0, 0, w, h);
+  paint.drawImage(picture, 0, 0, w, h);
+  picture.close();
+  const { y, a, covered } = planes(paint.getImageData(0, 0, w, h).data, w, h);
+  const timestamp = Math.round(index * 1e6 / fps);
+  const colorSpace = { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false };
+  for (const [encoder, data] of [[colours, y], [alpha, a]]) {
+    const frame = new VideoFrame(data, { format: "I420", codedWidth: w, codedHeight: h, timestamp, colorSpace });
+    encoder.encode(frame, { keyFrame: index % 30 === 0 });
+    frame.close();
+  }
+  while (colours.encodeQueueSize > 4) await new Promise((r) => setTimeout(r, 4));
+  if (failed.length) throw new Error(failed[0]);
+  return covered;
+}
+async function addSound(file, at, volume, ms) {
+  const rate = 48000;
+  const room = new OfflineAudioContext(2, Math.ceil(rate * ms / 1000), rate);
+  const source = room.createBufferSource();
+  source.buffer = await room.decodeAudioData(bytes(file).buffer);
+  const gain = room.createGain();
+  gain.gain.value = volume;
+  // It ends with the animation instead of being cut.
+  gain.gain.setValueAtTime(volume, Math.max(0, ms / 1000 - 0.08));
+  gain.gain.linearRampToValueAtTime(0, ms / 1000);
+  source.connect(gain).connect(room.destination);
+  source.start(at / 1000);
+  const mixed = await room.startRendering();
+  const list = [];
+  let head = "";
+  const encoder = new AudioEncoder({
+    output: (chunk, meta) => {
+      if (meta?.decoderConfig?.description) {
+        const d = meta.decoderConfig.description;
+        head = base64(new Uint8Array(d.buffer ?? d, d.byteOffset ?? 0, d.byteLength));
+      }
+      keep(list)(chunk);
+    },
+    error: (e) => failed.push(e.message),
+  });
+  encoder.configure({ codec: "opus", sampleRate: rate, numberOfChannels: 2, bitrate: 160000 });
+  const step = 4800;
+  for (let from = 0; from < mixed.length; from += step) {
+    const count = Math.min(step, mixed.length - from);
+    const data = new Float32Array(count * 2);
+    data.set(mixed.getChannelData(0).subarray(from, from + count), 0);
+    data.set(mixed.getChannelData(1).subarray(from, from + count), count);
+    const piece = new AudioData({ format: "f32-planar", sampleRate: rate, numberOfFrames: count,
+      numberOfChannels: 2, timestamp: Math.round(from * 1e6 / rate), data });
+    encoder.encode(piece);
+    piece.close();
+  }
+  await encoder.flush();
+  sound = { head, rate, channels: 2, chunks: list };
+}
+async function finish() {
+  await Promise.all([colours.flush(), alpha.flush()]);
+  if (failed.length) throw new Error(failed[0]);
+  return { film, mask, sound };
+}
+</script>

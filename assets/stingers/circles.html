@@ -1,0 +1,19 @@
+<style>
+@property --in { syntax: "<number>"; inherits: false; initial-value: 0; }
+@property --out { syntax: "<number>"; inherits: false; initial-value: 0; }
+.ring { position: fixed; inset: 0; clip-path: circle(calc(var(--in) * 1vmax)); -webkit-mask: radial-gradient(circle at center, transparent calc(var(--out) * 1vmax - 1px), #000 calc(var(--out) * 1vmax)); animation: ring var(--ms) both; }
+@keyframes ring {
+  0% { --in: 0; --out: 0; animation-timing-function: cubic-bezier(.6, 0, .2, 1); }
+  44% { --in: 64; --out: 0; }
+  56% { --in: 64; --out: 0; animation-timing-function: cubic-bezier(.7, 0, .3, 1); }
+  100% { --in: 64; --out: 66; }
+}
+</style>
+<script>
+["--b", "--c", "--a"].forEach((colour, i) => {
+  const ring = document.createElement("div");
+  ring.className = "ring";
+  ring.style.cssText = `background:var(${colour});animation-duration:${MS * .88}ms;animation-delay:${MS * .05 * i}ms`;
+  document.body.insertBefore(ring, document.getElementById("badge"));
+});
+</script>

@@ -1,0 +1,24 @@
+<style>
+#grid { position: fixed; inset: 0; display: grid; }
+#grid i { background: var(--a); transform: scale(0); animation: block var(--ms) both; }
+@keyframes block {
+  0% { transform: scale(0) rotate(45deg); animation-timing-function: cubic-bezier(.3, 1.3, .5, 1); }
+  42%, 58% { transform: scale(1.03); animation-timing-function: cubic-bezier(.6, 0, .8, .2); }
+  100% { transform: scale(0) rotate(-45deg); }
+}
+</style>
+<div id="grid"></div>
+<script>
+const across = Math.round(W / 160), down = Math.round(H / 160), grid = document.getElementById("grid");
+grid.style.gridTemplate = `repeat(${down}, 1fr) / repeat(${across}, 1fr)`;
+for (let y = 0; y < down; y++) for (let x = 0; x < across; x++) {
+  const block = document.createElement("i");
+  const far = (x / across + y / down) / 2;
+  // The light ones stay clear of the words in the middle.
+  const middle = Math.abs((y + .5) / down - .5) < .16 && Math.abs((x + .5) / across - .5) < .4;
+  const pick = middle ? -1 : (x * 7 + y * 13) % 11;
+  block.style.cssText = `animation-duration:${MS * .74}ms;animation-delay:${MS * .26 * far}ms;` +
+    (pick === 0 ? "background:var(--b)" : pick === 5 ? "background:var(--c)" : "");
+  grid.append(block);
+}
+</script>
