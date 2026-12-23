@@ -73,7 +73,7 @@ late rather than never, and speak up only when a person has to do something.
 - [x] **Performance pass** with measured before and after numbers, trade-offs written down (`docs/PERFORMANCE-1.16.md`).
 - [x] **Outside reviews**: design and architecture, performance, and a last code review.
 
-Each repository releases by itself. `release/1.16.0` here goes with `feat/release-1.16` in `streamerz-web`, TikTok extension 1.7.0 and OBS module 1.0.0; the desktop works with older ones too.
+Each repository releases by itself. `release/1.16.0` here goes with `feat/release-1.16` in `streamerz-web`, TikTok extension 1.7.0 and OBS module 1.1.0; the desktop works with older ones too.
 
 ### Faster local builds and test harnesses
 

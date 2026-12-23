@@ -590,8 +590,10 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   and backups in the window. Distinguish installed files from a verified running module.
   Keep FPS and per-source measurements inside Source performance. Measure on demand.
   A Streamerz overlay layer has Settings, Controls and a Quick controls menu
-  with its toggles and buttons. Each picture is its own entity, so a new one redraws
-  nothing else, and one is asked per canvas or layer at a time, only while the stage is on screen. The
+  with its toggles and buttons. OBS's picture and the sound levels are painted in layers
+  of their own, under and over the page (`stream/live.rs`), and the page is shown as last drawn meanwhile
+  (`page_body` in `app.rs`, also behind an open Ask AI chat): anything new that moves by itself goes there,
+  since a redraw inside the page draws all of it again. One picture is asked per canvas or layer at a time, only while the stage is on screen. The
   layers sit on it as outlines: the hovered one thin, the selected one with its 8 handles (drag, resize,
   Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until a picture comes (or when OBS can't
   give one, or a layer is rotated) a layer is drawn from the layout. Under the stage one
