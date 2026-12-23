@@ -696,6 +696,10 @@ fn attached_files_go_along_and_only_what_was_attached() {
             json!(disk.0.join("horn.mp3")),
             "a sound stays where it is"
         );
+        // A program connected to Streamerz can't have a file of this computer read into the chat.
+        let notes_path = json!({"path": disk.0.join("notes.txt")});
+        assert!(act(&engine, "attach", &notes_path, false).is_err());
+        assert!(act(&engine, "attach", &json!({"name": "a.txt", "base64": "aGk="}), false).is_ok());
         assert!(file(json!({"path": disk.0})).is_err() && file(json!({"path": "/no/such/file.png"})).is_err());
         let sent = |files: Value| {
             send(

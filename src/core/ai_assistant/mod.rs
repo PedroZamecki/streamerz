@@ -957,12 +957,14 @@ pub fn set_enabled(engine: &Rc<Engine>, on: bool) -> Result<Value, String> {
 }
 
 /// One of the assistant's operations (`value` holds its arguments).
-/// `window`: it comes from Streamerz's own window. Only there can a change be allowed, or asking be
-/// turned off: whoever else reaches the API may be the one asking.
+/// `window`: it comes from Streamerz's own window. Only there can a change be allowed, a file of this
+/// computer be read, or asking be turned off: whoever else reaches the API may be the one asking.
 pub fn act(engine: &Rc<Engine>, action: &str, value: &Value, window: bool) -> Result<Value, String> {
     let loosens = match action {
         "allow" | "answer" | "do_plan" => true,
         "set_mode" => value["mode"] == "full",
+        // By its place, anyone could have any file of this computer read into the chat.
+        "attach" => value["path"].is_string(),
         _ => false,
     };
     if loosens && !window {
