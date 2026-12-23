@@ -41,7 +41,13 @@ Decided 2026-12-22 with the user.
   progress and Cancel.
 - [x] **It goes on by itself** (decided 2026-12-23): after a lost connection, a usage limit, a crash or an agent that
   went silent. Chats are on disk now, so closing Streamerz keeps them (before, they were in memory only).
-- [ ] Later: split the main crate (1.17), undo for more than actions, tool names in Portuguese.
+- [x] **Compared with T3 Code's chat** (decided 2026-12-23): messages in line and into the work, questions with answers to
+  pick, plan first, one card at the end with undo for each change, `@`, attachments, drafts, going back to a message,
+  step details, a column of chats with search, and notifications. Left out: several agents at once, git, terminals,
+  schedules, titles made by a model (they cost quota), voice, more MCP servers.
+- [x] **Usability audit of every page** (2026-12-23): the Ask AI button docks in the bottom bar, Moderation by platform,
+  spans in minutes and hours, no empty columns, the sidebar follows the page, a warning before a template's second copy.
+- [ ] Later: split the main crate (1.17), tool names in Portuguese.
 
 ### Final run: recover by itself, parts kept up to date, only what you use
 

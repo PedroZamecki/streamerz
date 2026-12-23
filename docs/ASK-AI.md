@@ -18,18 +18,38 @@ The pick stays for new chats. Changing the agent in the middle of a chat keeps t
 what was said. The models listed are the agent's own. Agents that keep no list on disk are asked for it the
 first time you open them, which takes a few seconds.
 
+## Asking
+
+- **Name your own things** with `@`: type it and pick an action, command, timer, queue, overlay, or an OBS scene or source. The agent gets exactly
+  that one, not a guess from its name.
+- **Attach** pictures, texts, sounds and videos with the paperclip, by dropping them on the chat, or by pasting a
+  screenshot. Up to 10 files of 20 MB for each message. The agent sees the pictures and reads the texts. Of a sound
+  or a video it gets only the path, to use in an overlay or an action.
+- **Keep typing while it works**. Enter puts the message in line, and it goes out when the work ends. Ctrl+Enter
+  sends it into the work right away, for when the agent is going the wrong way. The line can be changed or emptied.
+- **Go back** with **Edit and resend** on one of your messages: what came after it is forgotten, and what
+  changed in your setup stays. The up arrow in an empty box brings back what you sent before.
+- Select words in an answer and choose **Ask about this** to quote them.
+- What you typed and didn't send stays in its chat, also after Streamerz closes.
+
+When something is yours to decide (a colour, which platforms), the agent asks with buttons to pick from and room for
+your own words, and waits.
+
 ## Permissions
 
-Each chat has one of three, and Settings has the one new chats start with:
+Each chat has one of four, and Settings has the one new chats start with:
 
 | Permission | Its own changes to Streamerz | Deleting, OBS, your stream |
 | --- | --- | --- |
+| Plan first | Doesn't change anything: says what it would do | The same |
 | Confirm changes | Asks | Asks |
-| Apply directly | Runs (edits to actions have an undo) | Asks |
+| Apply directly | Runs, and each change can be undone | Asks |
 | Full access | Runs | Runs |
 
+A plan ends with **Do it** and **Change the plan**. Doing it goes back to the permission the chat had before.
+
 **Always allow in this chat** on a question allows that same operation for the rest of the chat. Reading
-never asks. Passwords, raw OBS requests and the like stay out of reach with every permission.
+never asks. Instead of only refusing, you can write what to do instead. Passwords, raw OBS requests and the like stay out of reach with every permission.
 
 Only the Streamerz window can allow something or give full access. A program connected through MCP can't
 answer for you.
@@ -41,8 +61,25 @@ tool by its name), how many steps it took and for how long. When nothing comes f
 so, and after 90 it says that it may be stuck. A tool at work or a question to you doesn't count as silence.
 
 A call that failed and that the agent got past is folded with the finished ones, which say how many failed.
+Click a step to see what it was called with and what it answered.
+
 Tools that can't work on this computer (the ones for development, a camera that isn't there) aren't offered to
 the agent, so it doesn't try them.
+
+## What it changed
+
+When it ends, a card says how long it took and lists each thing it made, changed or deleted. Click one to open it on
+its page. **Undo** takes back one, **Undo all** takes back the whole request. If you changed the same thing since, it
+says so instead of losing your change. What happened outside your setup (a message sent, a scene in OBS) isn't on
+the list and can't be taken back from here.
+
+## Your chats
+
+On the whole page (**Open full workspace**) your chats are in a column at the left. In the small panel they are under
+the clock. The search looks at everything that was said. You can start a second chat or read an old one while one
+works, and a line says where the work is. One request runs at a time. **Copy the whole chat** copies it as text.
+
+If Streamerz is behind another window when the work ends or needs you, the system shows a notification.
 
 ## When something goes wrong
 
@@ -61,7 +98,8 @@ add credit, or when a limit ends in more than a day. Every case is in [RECOVERY.
 
 ## Status and sounds
 
-The button shows what the assistant is doing by colour: working, waiting for your answer, finished, or
+The button is at the right end of the bottom bar. Drag it out to have it float over the page, and drop it on the bar
+to put it back. It shows what the assistant is doing by colour: working, waiting for your answer, finished, or
 stopped with a problem. A short sound plays when it finishes and another when it needs you or fails. They
 play on the monitor output (**Sounds**, Output), so with a separate device your viewers don't hear them.
 Turn them off in **AI & MCP**.

@@ -80,7 +80,11 @@ happens twice?
 | The agent crashes | started again where it was |
 | Its own memory of the chat is lost | gets what was said from Streamerz |
 | Streamerz closes or crashes | chats are on disk. One cut off less than 15 minutes ago goes on by itself, twice at most |
-| Not signed in, not installed, no credit | says so once, with what to do |
+| Not signed in, not installed, no credit | says so once, with what to do. Messages in line are held until then |
+| Streamerz crashes with messages in line, files attached or words typed | all of them are on disk. Each message in line is sent once |
+| It crashes while the agent waits for an answer or a permission | the request goes on and asks again. Nothing is taken as a yes |
+| It crashes in the middle of its changes | the list of what it changed, and how to undo it, is saved as it works |
+| An attached file was moved or deleted | pictures and texts are copied when attached. For a sound or a video the agent is told the path, and says it isn't there |
 
 The agent is told which of its calls finished and which may have, so it looks before it does one again.
 **Stop** ends the wait too. When a limit ends in the middle of a stream that started after you asked, it goes on
