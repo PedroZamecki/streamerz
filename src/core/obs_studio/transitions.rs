@@ -8,6 +8,9 @@ use crate::stinger;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[path = "transitions/vertical.rs"]
+pub(super) mod vertical;
+
 /// The kind of a stinger, in OBS.
 const STINGER: &str = "obs_stinger_transition";
 /// Transitions as a person names them, and OBS's ids of them.
@@ -132,6 +135,7 @@ pub(super) fn model(engine: &Engine, conn: &Conn, snap: &Snap, module: &Value) -
         .collect();
     json!({"list": list, "ms": snap.timing.ms, "fixed": snap.timing.fixed, "scenes": own,
         "canAdd": module["transitions"] == true && conn.local, "local": conn.local,
+        "vertical": vertical::model(engine, snap),
         "fields": if conn.local { fields(engine) } else { json!([]) },
         "fileFields": [
             {"key":"name","label":tr("studio.new_name"),"value":"","widget":{"kind":"text"}},
@@ -287,7 +291,8 @@ fn milliseconds(v: &Value) -> Result<Option<u64>, String> {
         .ok_or_else(|| tr("transitions.bad_time").into())
 }
 
-/// `transition.*`: `list`, `use`, `duration`, `scene`, `set`, `remove`, `preview` and `stinger`.
+/// `transition.*`: `list`, `use`, `duration`, `scene`, `set`, `remove`, `preview` and `stinger`. With
+/// `canvas` "vertical", `use` and `remove` are for the vertical canvas alone.
 pub(super) async fn run(
     engine: &Rc<Engine>,
     conn: &str,
@@ -308,11 +313,27 @@ pub(super) async fn run(
         .into_iter()
         .find(|w| !w.is_empty())
         .unwrap_or_default();
+    let follows = vertical::follows(engine, &snap);
+    let alone = value["canvas"] == "vertical";
     match action {
-        "transition.list" => return list(port, conn, &snap).await,
+        "transition.list" => return list(engine, port, conn, &snap).await,
+        "transition.use" if alone => {
+            // One of the vertical list, or one of OBS's that goes there now.
+            let there = snap.tall.iter().flat_map(|t| &t.names);
+            let name = there
+                .clone()
+                .find(|n| *n == wanted || oid("t", &[n]) == wanted)
+                .cloned()
+                .or_else(|| transition(&snap, wanted).map(|(name, _)| name))
+                .ok_or_else(|| unknown(wanted))?;
+            vertical::share(engine, port, conn, &snap, &name, true).await?;
+        }
         "transition.use" => {
             let (name, _) = transition(&snap, wanted).ok_or_else(|| unknown(wanted))?;
             pick(port, conn, &name).await?;
+            if follows {
+                vertical::also(vertical::share(engine, port, conn, &snap, &name, true).await);
+            }
         }
         "transition.duration" => {
             if snap.timing.fixed {
@@ -326,9 +347,21 @@ pub(super) async fn run(
         }
         "transition.scene" => {
             let wanted = value["scene"].as_str().unwrap_or(item);
-            let scene = scene(&snap, wanted).ok_or(tr("studio.link_no_scene"))?;
+            // One of the main canvas, else one of the vertical canvas by OBS's id.
+            let main = scene(&snap, wanted);
+            let tall = match (&main, snap.portrait.as_deref()) {
+                (None, Some(p)) => scene(p, wanted).and_then(|name| links::uuid(p, &name).map(str::to_owned)),
+                _ => None,
+            };
+            if main.is_none() && tall.is_none() {
+                return Err(tr("studio.link_no_scene").into());
+            }
             // What isn't said stays as it is.
-            let now = snap.timing.own.get(&scene).cloned().unwrap_or_default();
+            let now = match (&main, &tall) {
+                (Some(scene), _) => snap.timing.own.get(scene),
+                (_, tall) => tall.as_ref().and_then(|id| snap.tall.as_ref()?.own.get(id)),
+            };
+            let now = now.cloned().unwrap_or_default();
             let chosen = ["transitionId", "transition", "name"]
                 .iter()
                 .find_map(|key| value.get(*key));
@@ -344,11 +377,21 @@ pub(super) async fn run(
                 None if name.is_none() => None,
                 None => now.1,
             };
-            let data = json!({"sceneName": scene, "transitionName": name, "transitionDuration": ms});
-            ask(port, conn, "SetSceneSceneTransitionOverride", data)
-                .await
-                .map_err(failed)?;
-            forget(conn);
+            let own = (name, ms);
+            match (main, tall) {
+                (_, Some(uuid)) => vertical::scene(engine, port, conn, &snap, &uuid, &own).await?,
+                (scene, None) => {
+                    let data = json!({"sceneName": scene, "transitionName": own.0, "transitionDuration": own.1});
+                    ask(port, conn, "SetSceneSceneTransitionOverride", data)
+                        .await
+                        .map_err(failed)?;
+                    forget(conn);
+                    let linked = scene.filter(|_| follows).and_then(|s| vertical::linked(&snap, &s));
+                    if let Some(uuid) = linked {
+                        vertical::also(vertical::scene(engine, port, conn, &snap, &uuid, &own).await);
+                    }
+                }
+            }
         }
         "transition.set" => {
             let name = named(value, item, &snap)?;
@@ -374,15 +417,27 @@ pub(super) async fn run(
             } else {
                 kind
             };
-            set(port, conn, &snap, &name, kind, settings).await?;
-            if value["use"] == true {
+            set(port, conn, &snap, &name, kind, settings.clone()).await?;
+            let picked = value["use"] == true;
+            if picked {
                 pick(port, conn, &name).await?;
+            }
+            if follows {
+                vertical::also(vertical::set(port, conn, &snap, &name, &settings, picked).await);
             }
         }
         "transition.remove" => {
             require_confirmation(value)?;
-            let (name, _) = transition(&snap, wanted).ok_or_else(|| unknown(wanted))?;
-            told(module::call(port, conn, "transition_remove", json!({"name": name})).await)?;
+            if alone {
+                vertical::remove(port, conn, &snap, wanted).await?;
+            } else {
+                let (name, _) = transition(&snap, wanted).ok_or_else(|| unknown(wanted))?;
+                told(module::call(port, conn, "transition_remove", json!({"name": name})).await)?;
+                let there = snap.tall.iter().any(|t| t.names.contains(&name));
+                if follows && there {
+                    vertical::also(vertical::remove(port, conn, &snap, &name).await);
+                }
+            }
         }
         "transition.stinger" => {
             let local = connections(engine).iter().any(|c| c.id == conn && c.local);
@@ -489,7 +544,7 @@ async fn set(
 }
 
 /// The list with each one's settings, which only the module can read.
-async fn list(port: &dyn ObsPort, conn: &str, snap: &Snap) -> Result<Value, String> {
+async fn list(engine: &Engine, port: &dyn ObsPort, conn: &str, snap: &Snap) -> Result<Value, String> {
     let told = module::call(port, conn, "transitions", json!({}))
         .await
         .unwrap_or_default();
@@ -524,7 +579,7 @@ async fn list(port: &dyn ObsPort, conn: &str, snap: &Snap) -> Result<Value, Stri
         .collect();
     let can_add = told["state"] == "ready";
     let mut out = json!({"transitions": list, "current": snap.transition, "ms": snap.timing.ms, "fixed": snap.timing.fixed,
-        "scenes": scenes, "canAdd": can_add, "styles": stinger::styles().collect::<Vec<_>>(),
+        "scenes": scenes, "vertical": vertical::model(engine, snap), "canAdd": can_add, "styles": stinger::styles().collect::<Vec<_>>(),
         "sounds": crate::sound::pack::choices().collect::<Vec<_>>()});
     if !can_add {
         out["note"] = tr("transitions.needs_module").into();
@@ -705,7 +760,16 @@ pub(super) async fn preview(engine: &Rc<Engine>, item: &str, value: &Value) -> R
     let html = page_of(&name, &look, value)?;
     let mut silent = look.clone();
     silent["sound"] = Value::Null;
-    let made = draw(engine, &silent, html.as_deref(), drawn_size(snap.base, 640), 30).await?;
+    let base = if value["canvas"] == "vertical" {
+        let portrait = snap.portrait.as_deref().and_then(|p| p.base);
+        portrait.or(Some(masks::Size {
+            width: 1080,
+            height: 1920,
+        }))
+    } else {
+        snap.base
+    };
+    let made = draw(engine, &silent, html.as_deref(), drawn_size(base, 640), 30).await?;
     Ok(report(&made))
 }
 
@@ -730,6 +794,8 @@ async fn make(
     let html = page_of(&name, &look, value)?;
     let drawn = draw(engine, &look, html.as_deref(), drawn_size(snap.base, SIDE), 60).await?;
     look["name"] = name.clone().into();
+    // The film for the vertical canvas is of the look before.
+    look["tall"] = Value::Null;
     if html.is_some() {
         look["html"] = true.into();
     }
@@ -742,8 +808,12 @@ async fn make(
     match set(port, conn, snap, &name, STINGER, settings).await {
         Ok(()) => {
             out["added"] = true.into();
-            if value["use"] == true {
+            let wanted = value["use"] == true;
+            if wanted {
                 out["used"] = pick(port, conn, &name).await.is_ok().into();
+            }
+            if vertical::follows(engine, snap) {
+                out["vertical"] = tall(engine, port, conn, snap, &name, &drawn, wanted).await;
             }
         }
         Err(why) => {
@@ -759,8 +829,68 @@ async fn make(
     Ok(out)
 }
 
-/// Keeps a stinger and what it was made with. OBS may be playing the one before: it is replaced in one
-/// step, and where a file in use can't be (Windows), the new one goes beside it.
+/// The same stinger for the vertical canvas, as tall as it. The main one stays when this fails.
+async fn tall(
+    engine: &Engine,
+    port: &dyn ObsPort,
+    conn: &str,
+    snap: &Snap,
+    name: &str,
+    main: &stinger::Made,
+    pick: bool,
+) -> Value {
+    let made = async {
+        let (path, drawn) = vertical::film(engine, snap, name, Some(main.cut_ms)).await?;
+        let settings =
+            json!({"path": path, "tp_type": 0, "transition_point": main.cut_ms, "preload": true, "hw_decode": false});
+        vertical::set(port, conn, snap, name, &settings, pick).await?;
+        Ok::<_, String>(drawn)
+    };
+    match made.await {
+        Ok(drawn) => {
+            let mut out = json!({"added": true});
+            if let Some(drawn) = drawn {
+                out["coveredAtCut"] = ((drawn.covered * 1000.).round() / 1000.).into();
+                if drawn.covered < 0.99 {
+                    out["warning"] = tr("transitions.not_covered").into();
+                }
+            }
+            out
+        }
+        Err(why) => {
+            vertical::also(Err(why.clone()));
+            json!({"added": false, "why": why})
+        }
+    }
+}
+
+/// Keeps a film. OBS may be playing the one before: it is replaced in one step, and where a file in use
+/// can't be (Windows), the new one goes beside it.
+fn keep_film(dir: &Path, stem: &str, webm: &[u8]) -> Result<PathBuf, String> {
+    let failed = |why: &str| trf("transitions.not_saved", &[("why", why)]);
+    let new = dir.join(format!("{stem}.tmp"));
+    std::fs::write(&new, webm).map_err(|e| failed(&e.to_string()))?;
+    ["", "-2", "-3"]
+        .iter()
+        .map(|n| dir.join(format!("{stem}{n}.webm")))
+        .find(|path| std::fs::rename(&new, path).is_ok())
+        .ok_or_else(|| failed(&format!("{stem}.webm")))
+}
+
+/// Keeps what a stinger was made with.
+fn remember(name: &str, look: &Value) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(look).unwrap_or_default();
+    std::fs::write(folder_of(name).join("stinger.json"), text)
+        .map_err(|e| trf("transitions.not_saved", &[("why", &e.to_string())]))?;
+    MADE.with_borrow_mut(|made| {
+        if let Some(made) = made {
+            made.insert(name.to_owned(), look.clone());
+        }
+    });
+    Ok(())
+}
+
+/// Keeps a stinger and what it was made with.
 fn keep(name: &str, look: &Value, html: Option<&str>, webm: &[u8]) -> Result<PathBuf, String> {
     let dir = folder_of(name);
     let failed = |e: std::io::Error| trf("transitions.not_saved", &[("why", &e.to_string())]);
@@ -768,21 +898,8 @@ fn keep(name: &str, look: &Value, html: Option<&str>, webm: &[u8]) -> Result<Pat
     if let Some(html) = html {
         std::fs::write(dir.join("page.html"), html).map_err(failed)?;
     }
-    let new = dir.join("new.tmp");
-    std::fs::write(&new, webm).map_err(failed)?;
-    let places = ["stinger.webm", "stinger-2.webm", "stinger-3.webm"];
-    let path = places
-        .iter()
-        .map(|file| dir.join(file))
-        .find(|path| std::fs::rename(&new, path).is_ok());
-    let path = path.ok_or_else(|| trf("transitions.not_saved", &[("why", "stinger.webm")]))?;
-    let text = serde_json::to_vec_pretty(look).unwrap_or_default();
-    std::fs::write(dir.join("stinger.json"), text).map_err(failed)?;
-    MADE.with_borrow_mut(|made| {
-        if let Some(made) = made {
-            made.insert(name.to_owned(), look.clone());
-        }
-    });
+    let path = keep_film(&dir, "stinger", webm)?;
+    remember(name, look)?;
     Ok(path)
 }
 

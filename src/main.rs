@@ -525,6 +525,9 @@ pub struct StudioView {
     /// The note about the OBS module the user closed: what it was about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub module_note: Option<String>,
+    /// The vertical canvas keeps its own transitions, apart from the main one's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vertical_alone: bool,
     /// Private image paths, never sent in a public studio model.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub placeholders: std::collections::BTreeMap<String, String>,
@@ -545,6 +548,7 @@ impl Default for StudioView {
             web_pages: false,
             local_media: false,
             module_note: None,
+            vertical_alone: false,
             placeholders: Default::default(),
             layers: Default::default(),
         }

@@ -82,6 +82,11 @@ pub(super) struct Studio {
     doors: HashMap<String, feed::Door>,
     /// This graphics card couldn't show them: views go through memory.
     no_textures: bool,
+    /// The sound levels read from OBS's memory, and what they were asked for: the connection and its inputs.
+    levels: Option<feed::Levels>,
+    levels_for: Option<String>,
+    /// What there is no memory for: OBS sends those instead.
+    levels_sent: Option<String>,
     /// New sound levels wait for the reader's next turn.
     levels_moved: bool,
     /// Canvases with a picture on its way.
@@ -1443,14 +1448,34 @@ impl Sections {
         if !on && self.studio.meter_ticket.is_none() {
             return;
         }
+        self.studio.levels = None;
+        let shared = self.levels_key();
         let st = &self.model["studio"];
         self.studio.serial += 1;
         let ticket = format!("meters-{}", self.studio.serial);
         send(
             json!({"request":"StreamerzStudioFrame","id":format!("{}:studio-frame:{ticket}",self.route),
-            "connectionId":st["connectionId"],"generation":st["generation"],"meters":on}),
+            "connectionId":st["connectionId"],"generation":st["generation"],"meters":on,"shared":shared.is_some()}),
         );
         self.studio.meter_ticket = on.then_some(ticket);
+        self.studio.levels_for = shared.filter(|_| on);
+    }
+
+    /// What the levels in OBS's memory would be asked for. None when this OBS has none.
+    fn levels_key(&self) -> Option<String> {
+        let st = &self.model["studio"];
+        let key = (st["module"]["levels"] == true).then(|| {
+            let ids = list(&st["mixer"]).iter().map(|input| text(&input["id"]));
+            let ids = ids.collect::<Vec<_>>().join(" ");
+            format!("{} {} {ids}", st["connectionId"], st["generation"])
+        });
+        key.filter(|key| self.studio.levels_sent.as_ref() != Some(key))
+    }
+
+    /// OBS let the levels go, as after the computer slept: the page asks for them again.
+    fn levels_lost(&mut self, cx: &mut Context<Self>) {
+        self.studio.levels_for = None;
+        cx.notify();
     }
 
     /// Asks for the next picture of a canvas on screen, one at a time (the core keeps the pace).
@@ -1845,7 +1870,18 @@ impl Sections {
             self.studio.sources = Rc::new(sources);
             cx.notify();
         } else if self.studio.meter_ticket.as_deref() == Some(ticket) {
+            if self.follow_levels(&v["memory"], cx) {
+                return;
+            }
+            // Asked for in memory and not there: from here on OBS sends them.
+            if let Some(asked) = self.studio.levels_for.take() {
+                self.studio.levels_sent = Some(asked);
+            }
             self.studio.meter_ticket = None;
+            if v["memory"].is_object() {
+                self.request_meters(true);
+                return;
+            }
             let Some(levels) = v["levels"].as_str() else { return };
             let mut moved = false;
             for (input, bytes) in list(&self.model["studio"]["mixer"])
@@ -3785,7 +3821,11 @@ impl Sections {
             && !st["cutout"].is_object()
             && !ew["reviewId"].is_string()
             && !list(&st["mixer"]).is_empty();
-        if show_meters != self.studio.meter_ticket.is_some() {
+        let other = show_meters
+            && self
+                .levels_key()
+                .is_some_and(|key| self.studio.levels_for.as_ref() != Some(&key));
+        if other || show_meters != self.studio.meter_ticket.is_some() {
             self.request_meters(show_meters);
             if !show_meters {
                 for fader in self.studio.faders.values() {

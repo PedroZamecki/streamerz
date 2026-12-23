@@ -1,6 +1,7 @@
 //! OBS's transitions: the one in use, its time, the stingers made here, and the one a scene has of its
 //! own. A stinger is drawn by the core; its frames come back as one picture to look at first.
 use super::*;
+use gpui_kit::component::switch::Switch;
 
 /// The times offered for a transition, in milliseconds.
 const TIMES: [u64; 7] = [150, 300, 500, 750, 1000, 1500, 2000];
@@ -16,8 +17,13 @@ pub(in super::super) struct Stinger {
 
 /// The transition of a scene, for its row's menu: the one in use, or one of its own.
 pub(super) fn scene_commands(st: &Value, c: &Value, s: &Value) -> Vec<Value> {
-    let all = &st["transitions"];
-    if c["id"] != "main" || list(&all["list"]).len() < 2 || s["id"].is_null() {
+    // The vertical canvas has a list of its own.
+    let all = if c["vertical"] == true {
+        &st["transitions"]["vertical"]
+    } else {
+        &st["transitions"]
+    };
+    if c["id"] != "main" && c["vertical"] != true || list(&all["list"]).len() < 2 || s["id"].is_null() {
         return vec![];
     }
     let own = &all["scenes"][text(&s["id"])]["transitionId"];
@@ -37,13 +43,31 @@ pub(super) fn scene_commands(st: &Value, c: &Value, s: &Value) -> Vec<Value> {
     commands
 }
 
+/// Whether the vertical canvas has this one (`Some`), and uses it.
+fn on_vertical(all: &Value, t: &Value) -> Option<bool> {
+    let there = list(&all["vertical"]["list"]).iter().find(|v| v["id"] == t["id"])?;
+    Some(there["current"] == true)
+}
+
 /// A transition's row: what can be done with it, the first on a double click.
-fn commands(t: &Value, can_change: bool) -> Vec<Value> {
+fn commands(all: &Value, t: &Value, can_change: bool) -> Vec<Value> {
     let name = text(&t["name"]);
     let id = text(&t["id"]);
     let mut choose = command("transition.use", tr("transitions.use"), "check", id, json!({}));
     choose["enabled"] = (t["current"] != true).into();
     let mut out = vec![choose];
+    if all["vertical"].is_object() && (all["vertical"]["follows"] != true || t["current"] == true) {
+        let value = json!({"canvas": "vertical", "name": name});
+        let mut there = command(
+            "transition.use",
+            tr("transitions.vertical_use"),
+            "smartphone",
+            id,
+            value,
+        );
+        there["enabled"] = (on_vertical(all, t) != Some(true)).into();
+        out.push(there);
+    }
     if t["made"] == true && can_change {
         let value = json!({"look": t["look"], "name": name});
         out.push(command("local.stinger", tr("transitions.edit"), "pencil", id, value));
@@ -78,6 +102,7 @@ impl Sections {
     fn transitions_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let all = self.model["studio"]["transitions"].clone();
         let can_change = all["canAdd"] == true;
+        let tall = &all["vertical"];
         let width = dialog::fit_width(560., window) - 2. * SPACE_LG;
         let rows = list(&all["list"])
             .iter()
@@ -89,7 +114,13 @@ impl Sections {
                     "replace"
                 };
                 let status = json!({"health": if on { "up" } else { "off" }});
-                let mut r = table_row(text(&t["id"]), text(&t["name"]), icon, &status, commands(t, can_change));
+                let mut r = table_row(
+                    text(&t["id"]),
+                    text(&t["name"]),
+                    icon,
+                    &status,
+                    commands(&all, t, can_change),
+                );
                 let kind = if on {
                     format!("{} ({})", text(&t["kindLabel"]), tr("transitions.used").to_lowercase())
                 } else {
@@ -97,15 +128,34 @@ impl Sections {
                 };
                 if let Some(cells) = r["cells"].as_array_mut() {
                     cells.push(json!({"text": kind}));
+                    if tall.is_object() {
+                        let there = match on_vertical(&all, t) {
+                            Some(true) => tr("transitions.used"),
+                            Some(false) => tr("transitions.vertical_ready"),
+                            None => "",
+                        };
+                        cells.push(json!({"text": there}));
+                    }
                 }
                 r["selected"] = on.into();
                 r
             })
             .collect::<Vec<_>>();
-        let columns = vec![
-            json!({"key":"name","label":tr("studio.new_name"),"width":(width * 0.56).floor()}),
-            json!({"key":"kind","label":tr("field.type"),"width":(width * 0.44).floor()}),
+        let parts: &[f32] = if tall.is_object() {
+            &[0.42, 0.33, 0.25]
+        } else {
+            &[0.56, 0.44]
+        };
+        let columns = [
+            ("name", tr("studio.new_name")),
+            ("kind", tr("field.type")),
+            ("vertical", tr("transitions.vertical")),
         ];
+        let columns = columns
+            .into_iter()
+            .zip(parts)
+            .map(|((key, label), part)| json!({"key":key,"label":label,"width":(width * part).floor()}))
+            .collect();
         let mut body = stack_col().child(notice::note(tr("transitions.about"), cx));
         body = body.child(self.studio_columns_table("transitions", columns, rows, (width, 8), window, cx));
         let time = if all["fixed"] == true {
@@ -139,10 +189,40 @@ impl Sections {
                 .into_any_element()
         };
         body = body.child(row().child(tr("transitions.duration")).child(time));
+        if tall.is_object() {
+            body = body.child(self.vertical_part(&all, cx));
+        }
         if !can_change && all["local"] == true {
             body = body.child(self.module_setup(cx));
         }
         body
+    }
+
+    /// Whether the vertical canvas goes along, and what it uses when that is another one.
+    fn vertical_part(&mut self, all: &Value, cx: &mut Context<Self>) -> Div {
+        let tall = &all["vertical"];
+        let follows = tall["follows"] == true;
+        let now = list(&all["list"]).iter().find(|t| t["current"] == true);
+        let mut part = stack_col().child(
+            Switch::new("transitions-vertical")
+                .checked(follows)
+                .label(tr("transitions.vertical_follow"))
+                .on_click(cx.listener(|p, on: &bool, _, _| {
+                    p.studio_send("studio.preview", "", json!({"verticalTransitions": on}));
+                })),
+        );
+        if let Some(now) = now.filter(|now| follows && on_vertical(all, now) != Some(true)) {
+            let same = command(
+                "transition.use",
+                &trf("transitions.vertical_same", &[("name", text(&now["name"]))]),
+                "smartphone",
+                text(&now["id"]),
+                json!({"canvas": "vertical", "name": now["name"]}),
+            );
+            let other = trf("transitions.vertical_other", &[("name", text(&tall["current"]))]);
+            part = part.child(row().child(notice::note(&other, cx)).child(button(same, false, cx)));
+        }
+        part
     }
 
     pub(super) fn transitions_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -335,24 +415,28 @@ impl Sections {
 
 #[cfg(test)]
 mod tests {
-    use super::{commands, filled, json, scene_commands};
+    use super::{commands, filled, json, on_vertical, scene_commands};
 
     #[test]
-    fn a_scene_shows_its_own_transition_and_only_the_main_canvas_has_one() {
+    fn a_scene_shows_its_own_transition_from_the_list_of_its_canvas() {
         let st = json!({"transitions":{"list":[{"id":"f","name":"Fade"},{"id":"s","name":"Swoosh"}],
-            "scenes":{"game":{"transitionId":"s","ms":null}}}});
+            "scenes":{"game":{"transitionId":"s","ms":null}},
+            "vertical":{"list":[{"id":"c","name":"Cut"},{"id":"f","name":"Fade"}],"scenes":{"tall":{"transitionId":"f"}}}}});
         let shown = |scene: &str| {
             let menu = scene_commands(&st, &json!({"id":"main"}), &json!({"id":scene}));
             menu.iter().position(|c| c["checked"] == true)
         };
         assert_eq!((shown("game"), shown("chat")), (Some(2), Some(0)));
         assert!(scene_commands(&st, &json!({"id":"v"}), &json!({"id":"game"})).is_empty());
+        let tall = scene_commands(&st, &json!({"id":"v","vertical":true}), &json!({"id":"tall"}));
+        assert_eq!(tall.iter().position(|c| c["checked"] == true), Some(2));
+        assert_eq!(tall[1]["label"], "Cut");
     }
 
     #[test]
     fn only_stingers_made_here_are_edited_and_nothing_changes_without_the_module() {
         let ids = |t: &serde_json::Value, can: bool| -> Vec<String> {
-            commands(t, can)
+            commands(&json!({}), t, can)
                 .iter()
                 .map(|c| c["id"].as_str().unwrap().to_owned())
                 .collect()
@@ -381,5 +465,17 @@ mod tests {
             ids(&json!({"id":"f","made":false}), true),
             ["transition.use", "transition.remove"]
         );
+        // The vertical canvas goes along, or has a choice of its own.
+        let all = |follows: bool| json!({"vertical":{"follows":follows,"list":[{"id":"s","current":true},{"id":"f"}]}});
+        let there = |all: serde_json::Value, t: serde_json::Value| {
+            let found = commands(&all, &t, true)
+                .into_iter()
+                .find(|c| c["value"]["canvas"] == "vertical");
+            found.map(|c| c["enabled"] == true)
+        };
+        assert_eq!(there(all(true), json!({"id":"f"})), None);
+        assert_eq!(there(all(true), json!({"id":"f","current":true})), Some(true));
+        assert_eq!(there(all(false), json!({"id":"s"})), Some(false));
+        assert_eq!(on_vertical(&all(false), &json!({"id":"other"})), None);
     }
 }

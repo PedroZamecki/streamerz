@@ -46,7 +46,7 @@ pub(super) fn invalidate() {
 }
 
 /// The newest module version this Streamerz knows. One newer than that is left as it is.
-const NEWEST: u64 = 3;
+const NEWEST: u64 = 4;
 
 fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value, bool>>, connected: bool) -> Value {
     let info = live.and_then(|r| r.as_ref().ok());
@@ -95,6 +95,8 @@ fn status(local: Option<&Result<Plan, &'static str>>, live: Option<&Result<Value
         "links":info.is_some_and(|v|v["links"]==true),
         "view":info.is_some_and(|v|v["view"]==true),
         "transitions":info.is_some_and(|v|v["transitions"]==true),
+        "verticalTransitions":info.is_some_and(|v|v["verticalTransitions"]==true),
+        "levels":info.is_some_and(|v|v["levels"]==true),
         "profiling":info.is_some_and(|v|v["profiling"]==true || v["version"]==2)})
 }
 
@@ -262,7 +264,7 @@ mod tests {
             true
         );
         plan.package = Some(addons::fixture("1.0.0", "this-build"));
-        let loaded = Ok(json!({"version":3,"build":"this-build","adopt":true,"release":"1.0.0"}));
+        let loaded = Ok(json!({"version":4,"build":"this-build","adopt":true,"release":"1.0.0"}));
         let result = status(Some(&Ok(plan.clone())), Some(&loaded), true);
         assert_eq!(result["state"], "ready");
         assert_eq!(result["adopt"], true);
@@ -294,7 +296,7 @@ mod tests {
         // Closed, it stays closed for this one only.
         assert!(notice(&result, said["about"].as_str()).is_none());
         assert!(notice(&result, Some("old 0.9.0")).is_some());
-        let new = Ok(json!({"version":3,"build":"b","release":"1.1.0","view":true}));
+        let new = Ok(json!({"version":4,"build":"b","release":"1.1.0","view":true}));
         let result = status(Some(&Ok(plan)), Some(&new), true);
         assert_eq!(result["state"], "ready");
         assert!(notice(&result, None).is_none());

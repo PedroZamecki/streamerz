@@ -10,7 +10,7 @@ fn key(conn: &str, uuid: &str) -> String {
     format!("{conn}/{uuid}")
 }
 
-fn uuid<'a>(snap: &'a Snap, name: &str) -> Option<&'a str> {
+pub(super) fn uuid<'a>(snap: &'a Snap, name: &str) -> Option<&'a str> {
     snap.layout["sceneUuids"][name].as_str().filter(|s| !s.is_empty())
 }
 
@@ -212,6 +212,9 @@ pub(super) async fn set(engine: &Rc<Engine>, conn: &str, id: &str, value: &Value
                     }
                 }
             });
+            if linked {
+                transitions::vertical::scene_linked(engine, port.as_ref(), conn, &change.main).await;
+            }
             crate::host::changed();
             return Ok(json!({"linked":linked,"native":true}));
         }

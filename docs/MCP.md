@@ -263,7 +263,9 @@ form on the current sections page, allowing offline layout checks without connec
   style with colours, words, a picture and a sound, or from a page of your own in `html`. `preview` answers with
   its frames as a picture and `coveredAtCut`, and needs no OBS. `set`, `remove` and `stinger` need the Streamerz
   module to add or remove a transition; without it a stinger's file is made and an existing stinger takes it.
-  The recipe `transitions` has the steps.
+  With a vertical canvas `list` has `vertical`, and all of these keep it in step while its `follows` is true
+  (`stream_action` `studio.preview` with `verticalTransitions` false keeps the two apart); `canvas` `vertical` is
+  for that one alone. The recipe `transitions` has the steps.
 - `stream_action`: executes validated Stream Studio mutations (scene switch, layer visibility/lock/order,
   audio mute/volume, output start/stop, cutout wizard steps) using idempotent `requestId` tokens.
   Read `stream_studio` first. Use its connectionId, generation and revision. Inspect the target

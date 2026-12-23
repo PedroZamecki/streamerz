@@ -1159,6 +1159,8 @@ fn chosen(engine: &Engine) -> Option<Conn> {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Channel {
     name: String,
+    /// OBS's id of the input. Empty when it didn't say.
+    uuid: String,
     kind: String,
     muted: Option<bool>,
     volume_db: Option<f64>,
@@ -1197,6 +1199,8 @@ struct Snap {
     transition: Option<String>,
     transitions: Vec<(String, String)>,
     timing: transitions::Timing,
+    /// The vertical canvas's own, as the Streamerz module reads them.
+    tall: Option<transitions::vertical::Tall>,
     profile: Option<String>,
     collection: Option<String>,
     pending: Vec<String>,
@@ -1427,8 +1431,12 @@ async fn read_snap(
     // never asked for its volume.
     let mut shared_sources = HashMap::new();
     let mut silent = std::collections::HashSet::new();
+    let mut uuids = HashMap::new();
     if let Ok(v) = inputs {
         for i in v["inputs"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(uuid)) = (i["inputName"].as_str(), i["inputUuid"].as_str()) {
+                uuids.insert(name.to_owned(), uuid.to_owned());
+            }
             if let (Some(name), Some(kind), Some(uuid)) = (
                 i["inputName"].as_str(),
                 i["inputKind"].as_str(),
@@ -1502,6 +1510,9 @@ async fn read_snap(
     let vertical = read_vertical(port, conn, &canvases, vendors, ours.clone());
     let (mixer, vertical, ()) = tokio::join!(mixer, vertical, transitions::read(port, conn, &mut s));
     s.mixer = mixer.into_iter().flatten().collect();
+    for input in &mut s.mixer {
+        input.uuid = uuids.remove(&input.name).unwrap_or_default();
+    }
     if let Some(mut vertical) = vertical {
         s.scenes.retain(|n| !vertical.scenes.contains(n));
         vertical.shared_sources = shared_sources;
@@ -1511,7 +1522,10 @@ async fn read_snap(
     s.canvas_id = "main".into();
     if let Some(size) = s.portrait.as_deref().and_then(|v| v.base) {
         if has(&s, "CallVendorRequest") {
-            s.native_links = links::native(port, conn, size).await;
+            (s.native_links, s.tall) = tokio::join!(
+                links::native(port, conn, size),
+                transitions::vertical::read(port, conn, size)
+            );
         }
     }
     s.observed_at_ms = now_ms();
@@ -2347,6 +2361,9 @@ fn set_preview(engine: &Rc<Engine>, value: &Value) -> Result<Value, String> {
             rate(v, &LAYER_RATES).map(LayerRate::Fps)
         }
     };
+    if value.get("verticalTransitions").is_some() {
+        next.vertical_alone = !flag(value, "verticalTransitions")?;
+    }
     if value.get("webPages").is_some() {
         next.web_pages = flag(value, "webPages")?;
     }
@@ -4294,6 +4311,7 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         }
         if let Some(conn) = req["connectionId"]
             .as_str()
+            .filter(|_| req["shared"] != true)
             .filter(|c| METERS.with_borrow(|m| m.conn == *c) && req["generation"] == generation(c))
         {
             return next_meter(conn.into()).await;
@@ -4301,6 +4319,12 @@ pub async fn frame(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         let conn = scope(engine, req)?;
         if selected_connection(engine).as_ref() != Some(&conn) {
             return Err(tr("studio.changed").into());
+        }
+        if req["shared"] == true {
+            if let Some(memory) = feed::levels(engine, &conn).await {
+                stop_meters();
+                return Ok(json!({"memory": memory}));
+            }
         }
         return next_meter(conn).await;
     }
@@ -4871,6 +4895,7 @@ mod tests {
         s.layout = layout();
         s.mixer = vec![Channel {
             name: "Mic".into(),
+            uuid: "mic-uuid".into(),
             kind: "pulse_input_capture".into(),
             muted: Some(false),
             volume_db: Some(-3.0),

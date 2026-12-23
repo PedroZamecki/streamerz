@@ -3,10 +3,11 @@
 
 Run with env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/test-obs-module.py MODULE.so
 It starts its own OBS (own settings, nothing of the streamer's) with Aitum Vertical when it is installed,
-and checks the picture in shared memory, Aitum's scene list and the transitions.
+and checks the picture and the sound levels in shared memory, Aitum's lists and the transitions.
 """
 import importlib.util
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 
 HERE = Path(__file__).parent
 
@@ -190,6 +192,50 @@ def textures(obs, folder):
     obs.module("view_close", name=opened["name"])
 
 
+def levels(obs, folder):
+    """The sound levels in shared memory."""
+    with wave.open(str(folder / "tone.wav"), "wb") as tone:
+        tone.setparams((1, 2, 48000, 0, "NONE", ""))
+        tone.writeframes(b"".join(struct.pack("<h", int(16000 * math.sin(i / 20))) for i in range(48000)))
+    obs.request("CreateInput", sceneName="Scene", inputName="Tone", inputKind="ffmpeg_source",
+                inputSettings={"local_file": str(folder / "tone.wav"), "looping": True})
+    uuid = next(i["inputUuid"] for i in obs.request("GetInputList")["inputs"] if i["inputName"] == "Tone")
+    check(obs.module("levels_open", inputs=[])["state"] == "invalid", "levels of nothing are refused")
+    check(obs.module("levels_open", inputs=[{"uuid": "gone"}])["state"] == "no_input", "an input that is gone is told")
+    for _ in range(5):
+        opened = obs.module("levels_open", inputs=[{"uuid": uuid}, {"uuid": "gone"}])
+    check(opened["state"] == "ready" and opened["count"] == 2, f"levels open, the newest in place of the oldest {opened}")
+    path = Path("/dev/shm") / opened["name"].lstrip("/")
+    with path.open("r+b") as file:
+        memory = mmap.mmap(file.fileno(), 0)
+    check(struct.unpack_from("<2I", memory) == (0x4C565A53, 2) and len(list(Path("/dev/shm").glob("streamerz-levels-*"))) >= 4,
+          "each reader has its own")
+
+    def read(n=0):
+        struct.pack_into("<Q", memory, 16, struct.unpack_from("<Q", memory, 16)[0] + 1)
+        return struct.unpack_from("<I4f", memory, 64 + 32 * n)
+
+    time.sleep(1)
+    first = read()
+    check(-14 < first[1] < -4 and first[1:3] == first[1:3] and first[3] > -9, f"a tone has its level {first}")
+    check(first[1] == first[2] and first[3] == first[4], "one channel fills both sides")
+    check(read(1)[0] == 0 and read(1)[1] < -200, "a missing input is silent")
+    time.sleep(0.5)
+    check(read()[0] > first[0] + 3, "and it keeps moving")
+    obs.request("SetInputMute", inputName="Tone", inputMuted=True)
+    time.sleep(0.5)
+    check(read()[1] < -60, f"a muted one is silent {read()}")
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        read()
+        time.sleep(0.05)
+    check(path.exists(), "they stay while they are read")
+    check(len(list(Path("/dev/shm").glob("streamerz-levels-*"))) == 1, "and those nobody reads are gone")
+    time.sleep(5.5)
+    check(not path.exists(), "then these too")
+    obs.request("RemoveInput", inputName="Tone")
+
+
 def transitions(obs):
     def names():
         return sorted(t["name"] for t in obs.module("transitions")["transitions"])
@@ -234,12 +280,55 @@ def aitum(obs, case):
     obs.request("RemoveScene", sceneName="Vertical Talk", canvasUuid=canvas["canvasUuid"])
     time.sleep(0.3)
     check(obs.module("aitum_refresh")["changed"] == 0, "Aitum follows a removed one by itself")
+    vertical_transitions(obs, canvas)
+
+
+def vertical_transitions(obs, canvas):
+    size = {"width": canvas["canvasVideoSettings"]["baseWidth"], "height": canvas["canvasVideoSettings"]["baseHeight"]}
+
+    def ask(kind="", /, **data):
+        return obs.module("vertical_transition" + (kind or "s"), **size, **data)
+
+    def names(answer):
+        return [t["name"] for t in answer["transitions"]]
+
+    wide = {"path": "/tmp/wide.webm", "transition_point": 700, "tp_type": 0}
+    obs.module("transition_set", name="Ocean stinger", kind="obs_stinger_transition", settings=wide)
+    first = ask()
+    before, current = names(first), first["current"]
+    check(first["state"] == "ready" and "Ocean stinger" not in before and current, f"Aitum's list is read {first}")
+    added = ask("_set", name="Ocean stinger", settings={"path": "/tmp/tall.webm"})
+    check(added["state"] == "ready" and names(added) == before + ["Ocean stinger"], f"OBS's stinger is added to it {added}")
+    check(added["current"] == current, "the vertical pick stays")
+    main = next(t for t in obs.module("transitions")["transitions"] if t["name"] == "Ocean stinger")
+    check(main["settings"]["path"] == wide["path"], "OBS's own keeps its film")
+    used = ask("_set", name="Ocean stinger", use=True)
+    check(used["state"] == "ready" and used["current"] == "Ocean stinger" and len(names(used)) == len(before) + 1,
+          "it is picked, and not added twice")
+    scene = next(s for s in obs.request("GetSceneList", canvasUuid=canvas["canvasUuid"])["scenes"]
+                 if s["sceneName"] == "Vertical Game")["sceneUuid"]
+    own = ask("_scene", sceneUuid=scene, name="Ocean stinger", ms=900)
+    check(own["scenes"] == [{"sceneUuid": scene, "transition": "Ocean stinger", "ms": 900}], f"a vertical scene has its own {own}")
+    check(ask("_scene", sceneUuid=scene, name="")["scenes"] == [], "and lets it go")
+    check(ask("_scene", sceneUuid=scene, name="Nowhere")["state"] == "no_transition", "an unknown one is refused")
+    check(ask("_scene", sceneUuid=obs.request("GetSceneList")["scenes"][0]["sceneUuid"], name="")["state"] == "no_scene",
+          "a scene of OBS's own canvas is refused")
+    alone = ask("_set", name="Tall only", kind="obs_stinger_transition", settings={"path": "/tmp/tall.webm"})
+    check(alone["state"] == "ready" and alone["current"] == "Ocean stinger", f"one OBS doesn't have is made by its kind {alone}")
+    check(ask("_set", name="Tall only", kind="slide_transition", settings={})["state"] == "conflict", "its kind stays")
+    ask("_remove", name="Tall only")
+    ask("_set", name=current, use=True)
+    check(ask("_set", name="Nowhere", use=True)["state"] == "no_transition", "one OBS doesn't have is refused")
+    check(ask("_remove", name=current)["state"] == "conflict", "Aitum's own are kept")
+    gone = ask("_remove", name="Ocean stinger")
+    check(gone["state"] == "ready" and names(gone) == before, f"it is removed {gone}")
+    check(obs.module("vertical_transitions", width=7, height=9)["state"] == "no_canvas", "another size has no canvas")
 
 
 def main():
     module = Path(sys.argv[1]).resolve()
     fixtures, harness = load("fixtures", "test-obs-outputs.py"), load("harness", "harness.py")
-    cases = ["stock"] + [c for c in ("vertical",) if (fixtures.PLUGINS / "vertical-canvas").is_dir()]
+    cases = ["stock", "levels"] + [c for c in ("vertical",) if (fixtures.PLUGINS / "vertical-canvas").is_dir()]
     if len(sys.argv) > 2:
         cases = sys.argv[2:]
     else:
@@ -255,11 +344,14 @@ def main():
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        obs = Obs(Path(scratch), module, case, fixtures, harness, port)
+        obs = Obs(Path(scratch), module, "stock" if case == "levels" else case, fixtures, harness, port)
         try:
             version = obs.module("version")
-            check(version["version"] >= 3 and version["view"] and version["transitions"], f"the module answers {version}")
-            aitum(obs, case)
+            check(version["version"] >= 4 and version["view"] and version["transitions"], f"the module answers {version}")
+            if case == "levels":
+                levels(obs, Path(scratch))
+            else:
+                aitum(obs, case)
             if case == "stock":
                 textures(obs, Path(scratch))
                 view(obs)

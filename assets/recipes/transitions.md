@@ -10,7 +10,10 @@ Make an animated transition (a stinger) and put it in OBS.
    - moved by CSS animations, the Web Animations API or `requestAnimationFrame`. 0.8 to 1.6 seconds is right for most; a logo needs about 1.5;
    - `{{logo}}` where the picture's address goes.
 4. op `preview` with the same values. Look at the frames: the words are readable, nothing is cut off, no gap at the cut (`coveredAtCut` at least 0.99) and no errors. Fix and preview again until it is right.
+   - When `list` gave a `vertical` part, preview it again with `canvas` `vertical`: the same page has to look right and cover the screen when it is taller than wide.
 5. op `stinger` with a short name, a `sound` (`sounds/whoosh.wav` fits most, or none) and `use` true. To change it later, send the same name with only what changes.
-6. If only some scenes should have it, use op `scene` for each instead of `use`.
-7. Say its name, how long it takes, which scenes use it, and that changing scene in OBS shows it.
+   - With `vertical.follows` true the vertical canvas gets it by itself, drawn as tall as it. Look at `vertical` in the answer: when `added` is false, say why.
+   - One made before the vertical canvas was there: op `use` with its name and `canvas` `vertical` draws it tall and picks it there.
+6. If only some scenes should have it, use op `scene` for each instead of `use`. The vertical scene linked to each one gets it too.
+7. Say its name, how long it takes, which scenes use it, on the vertical canvas too, and that changing scene in OBS shows it.
 8. Finish with `doctor`.
