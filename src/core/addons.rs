@@ -438,6 +438,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
         ("source", from @ ("released" | "local")) if crate::brand::IS_DEV => {
             addons::local::pick_released(from == "released").map_err(|why| why.to_string())?;
             super::obs_studio::module_moved();
+            super::obs_studio::module_follow();
             crate::host::changed();
             return Ok(json!({"accepted": true}));
         }
@@ -459,6 +460,38 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     Ok(json!({"accepted": true}))
 }
 
+/// How long a build is still for before it is taken.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A development build puts each new build of OBS's module in place by itself, as soon as it is there.
+pub async fn follow_builds(engine: Rc<Engine>) {
+    use crate::fswatch::{follow, Follow};
+    use tokio::time::{sleep_until, Instant};
+    let Some(repo) = addons::local::folder(&OBS) else {
+        return;
+    };
+    let dir = addons::local::package(&OBS).map_or(repo, |package| package.dir);
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let watch = follow(dir, Follow::Folder { recursive: false }, tx, |_| {});
+    tokio::pin!(watch);
+    let mut due = Some(Instant::now() + SETTLE);
+    loop {
+        tokio::select! {
+            () = &mut watch => return,
+            change = changes.recv() => match change {
+                Some(_) => due = Some(Instant::now() + SETTLE),
+                None => return,
+            },
+            () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                due = None;
+                if place(&engine, &OBS).is_some() {
+                    super::obs_studio::module_follow();
+                }
+            }
+        }
+    }
+}
+
 /// The hourly check, as the updates setting says: `Ask` only looks, `Background` also downloads. The
 /// browser's copy is put in place then, except while a live is read through it. OBS's always asks.
 pub async fn automatic(engine: &Rc<Engine>) {
@@ -472,7 +505,7 @@ pub async fn automatic(engine: &Rc<Engine>) {
         if super::recover::on_air() {
             return;
         }
-        // One built here changes when it is built, not by the hour.
+        // One built here changes when it is built, not by the hour (`follow_builds`).
         if addons::local::folder(addon).is_some()
             || !place(engine, addon).is_some_and(|place| place.installed && !place.blocked)
         {

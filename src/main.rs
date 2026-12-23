@@ -1925,6 +1925,8 @@ fn main() {
             if !brand::IS_DEV {
                 tokio::task::spawn_local(update::watch(e.clone()));
                 e.timers();
+            } else {
+                tokio::task::spawn_local(core::addons::follow_builds(e.clone()));
             }
             #[cfg(unix)]
             tokio::task::spawn_local(ended(e.clone()));

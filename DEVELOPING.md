@@ -59,8 +59,9 @@ the released ones, so what you are changing is what runs:
 | OBS module | the newest `../streamerz-obs/build*/streamerz-obs.so` (or `.dll`) | `cmake --build` of that folder; a new `build` folder uses the headers releases use |
 | Browser extension | `../streamerz-extension/dist` | `node scripts/build.mjs` |
 
-**Add-ons** marks them as development builds, **Build again** builds one, and **Update** puts it in place (the OBS
-module still asks first, and keeps a backup). Nothing signs these files, so a release never takes them. Without the
+**Add-ons** marks them as development builds, **Build again** builds one, and **Update** puts it in place. A
+new build of the OBS module goes over the one in OBS by itself, a few seconds after it is built and with a backup:
+OBS runs it the next time it opens (Windows locks the file while OBS is open, so there close OBS before you build). Only its first installation asks. Nothing signs these files, so a release never takes them. Without the
 folder beside it, an add-on comes from its releases.
 
 To test the released ones, use **Use the released ones** on that page, or start with `STREAMERZ_ADDONS=released`.

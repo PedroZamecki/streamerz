@@ -171,7 +171,7 @@ impl Manifest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Package {
     pub manifest: Manifest,
-    dir: PathBuf,
+    pub dir: PathBuf,
     /// Built here, not released: whichever is in place, this one is what is wanted.
     pub local: bool,
 }

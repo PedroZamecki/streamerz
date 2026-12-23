@@ -187,6 +187,17 @@ impl Plan {
             })
     }
 
+    /// A module built here goes over the one in place by itself: whoever builds it wants to run it. The first
+    /// one is still asked for. On Linux an open OBS goes on with the file it has, on Windows it locks it.
+    pub fn follow(&self, open: impl Fn() -> bool) -> Result<bool, String> {
+        let built = self.package.as_ref().is_some_and(|package| package.local);
+        let open = || cfg!(windows) && open();
+        if !built || self.previous.is_none() || self.current || open() {
+            return Ok(false);
+        }
+        self.install(open).map(|()| true)
+    }
+
     /// Puts the release in place, while OBS is closed (`open` says whether it is).
     pub fn install(&self, open: impl FnOnce() -> bool) -> Result<(), String> {
         if open() {
@@ -301,6 +312,34 @@ mod tests {
         plan.package = Some(addons::fixture("1.1.0", "b"));
         assert_eq!(plan.install(|| true), Err(tr("module.open").to_owned()));
         assert!(!root.exists());
+    }
+
+    // A module built here waited for a press and for OBS to close, so the old one went on being tested.
+    #[test]
+    fn only_one_built_here_goes_in_by_itself_and_only_over_another() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let plan = |local: bool| {
+            let mut plan = inspect(&root, None, Some(b"built"), false).unwrap();
+            let mut package = addons::fixture("1.1.0", "b");
+            package.local = local;
+            plan.package = Some(package);
+            plan
+        };
+        assert_eq!(plan(true).follow(|| false), Ok(false), "the first one is asked for");
+        let target = plan(true).target;
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "before").unwrap();
+        assert_eq!(plan(false).follow(|| false), Ok(false), "a release is asked for");
+        // It got as far as putting it in place: here there is no OBS to put it in.
+        assert_eq!(plan(true).follow(|| false), Err(tr("module.changed").into()));
+        assert_eq!(
+            plan(true).follow(|| true).is_ok(),
+            cfg!(windows),
+            "an open OBS stops it on Windows only"
+        );
+        fs::write(&target, "built").unwrap();
+        assert_eq!(plan(true).follow(|| false), Ok(false), "it is there already");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

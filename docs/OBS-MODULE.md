@@ -50,7 +50,8 @@ installed, running and latest versions, and can undo an update.
 ## Development builds
 
 A development build of Streamerz never takes the released module. It uses the newest build in the `streamerz-obs`
-folder beside this repository, unsigned, and the **Add-ons** page says so. **Build again** there builds it. See
+folder beside this repository, unsigned, and the **Add-ons** page says so. **Build again** there builds it. A new
+build replaces the module in OBS by itself, with a backup, and runs the next time OBS opens. See
 "Add-ons in development" in [DEVELOPING.md](../DEVELOPING.md).
 
 ## Its own repository

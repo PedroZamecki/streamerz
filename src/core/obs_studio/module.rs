@@ -132,6 +132,28 @@ pub(super) fn model(conn: Option<&Conn>) -> Value {
     })
 }
 
+/// A development build puts the module built beside it over the one in OBS, at once and with a backup. True
+/// when it did: OBS runs it the next time it opens.
+pub(super) fn follow_build() -> Result<bool, String> {
+    let Some(package) = addons::local::package(&addons::OBS) else {
+        return Ok(false);
+    };
+    let version = package.manifest.version.clone();
+    // No OBS it can go in: the page says so.
+    let Ok(plan) = disk::plan(Some(package)) else {
+        return Ok(false);
+    };
+    let done = plan.follow(|| !obs_processes().is_empty())?;
+    if done {
+        invalidate();
+        crate::host::changed();
+        crate::say(format!(
+            "OBS module: the {version} built here is in place. OBS runs it the next time it opens."
+        ));
+    }
+    Ok(done)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Setup {
     Check,

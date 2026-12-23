@@ -1095,6 +1095,15 @@ pub(super) fn module_moved() {
     module::invalidate();
 }
 
+/// Keeps OBS's module the newest one built beside a development build (`module::follow_build`).
+pub(super) fn module_follow() {
+    if let Err(why) = module::follow_build() {
+        crate::warn(format!(
+            "OBS module: the one built here could not be put in place ({why})"
+        ));
+    }
+}
+
 /// The Streamerz module on this computer's OBS and in the connected one. `None` with no OBS set up.
 pub fn module_state(engine: &Engine) -> Option<Value> {
     (!connections(engine).is_empty()).then(|| module::model(chosen(engine).as_ref()))
