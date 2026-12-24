@@ -256,6 +256,16 @@ def main():
                 def footer_close():
                     close = strings["dialogs.close"]
                     return [e for e in json.loads(ui("bounds " + close)) if e["label"] == close and e["w"] > 30]
+                def close_dialog(name):
+                    # It centres itself again as its content comes: its button is clicked once it stands still.
+                    deadline, before = time.monotonic() + 10, None
+                    while (now := footer_close()) and time.monotonic() < deadline:
+                        if now == before:
+                            entry = now[0]
+                            subprocess.run(["xdotool", "mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1"], env=env, check=True)
+                        before = None if now == before else now
+                        time.sleep(.2)
+                    assert not footer_close(), f"Close left {name} open"
                 def layout_pass():
                     for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
@@ -486,12 +496,7 @@ def main():
                         time.sleep(.4)
                         no_overflow(f"tiktok-dialog-{attempt}-toggled")
                         shot(f"tiktok-dialog-{attempt}-toggled")
-                        entry = footer_close()[0]
-                        subprocess.run(["xdotool", "mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1"], env=env, check=True)
-                        deadline = time.monotonic() + 10
-                        while footer_close() and time.monotonic() < deadline:
-                            time.sleep(.05)
-                        assert not footer_close(), "Close left the TikTok dialog open"
+                        close_dialog("the TikTok dialog")
                     # A dialog whose model has no title takes its button's (Chat settings once had an empty header).
                     load_page("Chat")
                     label = strings["chat.options"]
@@ -501,8 +506,7 @@ def main():
                         time.sleep(.05)
                     titles = [e for e in json.loads(ui("bounds " + label)) if e["label"] == label and "dialog-title" in e.get("path", "")]
                     assert titles, "the Chat settings dialog has no title"
-                    entry = footer_close()[0]
-                    subprocess.run(["xdotool", "mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1"], env=env, check=True)
+                    close_dialog("the Chat settings dialog")
                     action = ws.ask({"request": "StreamerzSave", "what": "action", "id": "chat-quick-fixture",
                                      "item": {"id": "chat-quick-fixture", "name": "Quick action fixture", "enabled": True, "chatQuickGlobal": True}})
                     assert action["status"] == "ok", action
@@ -510,7 +514,12 @@ def main():
                         resize(width, height)
                         load_page("Chat")
                         click(strings["chat.quick_actions"])
-                        assert "Quick action fixture" in ui("tree")
+                        deadline = time.monotonic() + 5
+                        while "Quick action fixture" not in ui("tree"):
+                            if time.monotonic() > deadline:
+                                shot("chat-quick-actions-missing")
+                                raise AssertionError("the quick actions did not open")
+                            time.sleep(.05)
                         assert shot(f"chat-quick-actions-{width}") == (width, height)
                         subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
                     gone = ws.ask({"request": "StreamerzDelete", "what": "action", "itemId": "chat-quick-fixture", "id": "quick-fixture-delete"})
