@@ -973,6 +973,7 @@ mod tests {
         assert_eq!(!drawn_by().is_empty(), cfg!(target_os = "linux"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_killed_streamerz_leaves_no_browser_folder_behind_but_a_running_ones_stay() {
         let dir = std::env::temp_dir().join(format!("streamerz-sweep-test-{}", std::process::id()));
