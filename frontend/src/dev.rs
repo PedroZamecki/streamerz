@@ -163,6 +163,77 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
             window.dispatch_event(event, cx);
             "ok".into()
         }
+        // A whole click: 1 is the left button, 3 the right one, 4 and 5 the wheel up and down.
+        "click" => {
+            let mut parts = argument.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
+            let (Some(x), Some(y)) = (parts.next(), parts.next()) else {
+                return "usage: click X Y [BUTTON [COUNT]]".into();
+            };
+            let (button, count) = (
+                parts.next().unwrap_or(1.) as usize,
+                parts.next().unwrap_or(1.).clamp(1., 100.) as usize,
+            );
+            let origin = window.bounds().origin;
+            let position = point(px(x) - origin.x, px(y) - origin.y);
+            let modifiers = Modifiers::default();
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }),
+                cx,
+            );
+            for click_count in 1..=count {
+                if button > 3 {
+                    let delta = ScrollDelta::Lines(point(0., if button == 4 { 3. } else { -3. }));
+                    let turn = ScrollEvent {
+                        position,
+                        delta,
+                        ..Default::default()
+                    };
+                    window.dispatch_event(PlatformInput::Scroll(turn), cx);
+                    continue;
+                }
+                let button = [MouseButton::Left, MouseButton::Middle, MouseButton::Right][button.max(1) - 1];
+                let down = MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                let up = MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            }
+            "ok".into()
+        }
+        // A key as GPUI writes it: enter, escape, f2, ctrl-a.
+        "key" => {
+            let Ok(key) = Keystroke::parse_with_os(argument.trim(), cx.platform_info().os) else {
+                return "no such key".into();
+            };
+            window.dispatch_keystroke(key, cx);
+            "ok".into()
+        }
+        // Words into the field that has the focus, a letter at a time.
+        "type" => {
+            for letter in argument.chars() {
+                let key = Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: letter.to_lowercase().to_string(),
+                    key_char: Some(letter.to_string()),
+                };
+                window.dispatch_keystroke(key, cx);
+            }
+            "ok".into()
+        }
         // The wheel over a place, by this many points: 300 goes down a page.
         "wheel" => {
             let mut parts = argument.split_whitespace().filter_map(|v| v.parse::<f32>().ok());

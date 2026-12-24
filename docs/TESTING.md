@@ -61,6 +61,10 @@ Every page, narrow and wide, right-click menus, the user card, with screenshots 
 
 - Linux: the `dev-ui` build (`cargo build --profile fast --features dev-ui`) on Xvfb (`DISPLAY=:99`);
 - Windows: `Streamerz.exe` under Wine on the same display (`dev/ui-smoke.py EXE --wine`, or `dev/windows.sh smoke`).
+- Windows itself: `python -X utf8 dev/ui-smoke.py target\fast\Streamerz.exe` (needs Pillow). Clicks and keys go through
+  the window's own input (`--own-input` does the same on Linux), so the mouse stays with whoever uses the computer.
+  `dev/windows-cost.py` measures the window there, and `dev/windows-crash.py` crashes a release build and checks that it
+  comes back. Both keep their settings in a temporary folder.
 
 The smoke fixtures turn Desktop colours off, so screenshots show Streamerz's own colours whatever the
 desktop's theme is.
@@ -163,8 +167,8 @@ The smoke sets `GPUI_DISABLE_DIRECT_COMPOSITION` for Wine (upstream stubs the co
 resizes through the app's `resize` dev command, since a bare Xvfb never tells Wine about X resizes. Compare its
 captures with the Linux run's: same sizes, text differs only by font face (Wine has no Segoe UI).
 
-`dev/windows.sh` cross-builds `Streamerz.exe` as the Windows CI job does (cargo-xwin, MSVC, static
-runtime, release), then runs it under Wine on the hidden display:
+`dev/windows.sh` cross-builds `Streamerz.exe` (cargo-xwin, MSVC, static runtime, the `fast` profile), then runs it
+under Wine on the hidden display. A release build needs Windows' own shader compiler: only Windows or the CI makes one.
 
 - `dev/windows.sh tests`: every unit test, built for Windows (Windows-only ones included: DPAPI, the Run key,
   Toolhelp, error texts), in a prefix of its own (`/tmp/szwinetest`);

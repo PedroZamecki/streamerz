@@ -59,6 +59,30 @@ class Ws:
         return self.read()
 
 
+def windows_use(pid):
+    """A process on Windows: the seconds of processor it took so far, and the memory it is in, in KiB."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Memory(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD), *((name, ctypes.c_size_t) for name in (
+            "peak", "working", "peak_paged", "paged", "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile"))]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    process = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, pid))
+    if not process:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        times, memory = [wintypes.FILETIME() for _ in range(4)], Memory(size=ctypes.sizeof(Memory))
+        if not kernel.GetProcessTimes(process, *map(ctypes.byref, times)) or not kernel.K32GetProcessMemoryInfo(
+                process, ctypes.byref(memory), memory.size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in times[2:]) / 1e7, memory.working // 1024
+    finally:
+        kernel.CloseHandle(process)
+
+
 def require_free_port(port):
     with socket.socket() as probe:
         if os.name != "nt":
