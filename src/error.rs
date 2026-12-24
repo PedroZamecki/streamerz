@@ -680,6 +680,10 @@ impl StreamerzError {
     }
 
     pub fn format_mcp(&self) -> String {
+        // An answer of ours that has no kind says what to do by itself: an assistant shouldn't restart anything.
+        if self.unexpected && !self.description.is_empty() {
+            return self.description.clone();
+        }
         let mut lines = vec![format!("{}: {}", self.title, self.description)];
         if !self.recommendation.is_empty() {
             lines.push(format!("{}{}", tr("error.recommended_prefix"), self.recommendation));
@@ -874,6 +878,7 @@ mod tests {
         assert!(unknown.unexpected);
         assert_eq!(unknown.code, "unexpected");
         assert_eq!(unknown.title, "Unexpected error");
+        assert_eq!(unknown.format_mcp(), unknown.description);
         assert_eq!(
             unknown.description,
             "something completely bizarre broke inside module X"

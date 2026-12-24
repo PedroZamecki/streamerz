@@ -277,6 +277,12 @@ def check_overlays(call, scratch, http_port):
 
     palette = call('overlay_palette', source='preset', preset='poster', solidBackground=True)
     assert palette['contrast'] and all(pair['state'] == 'pass' for pair in palette['contrast']), palette
+    look = call('overlay_look', set={'name': 'Smoke', 'main': '#e2453a'})
+    assert look['look'] == {'name': 'Smoke', 'main': '#e2453a'} and len(look['fonts']) >= 30, look
+    assert call('overlay_look', set={'name': None, 'main': None})['look'] == {}
+    # Searching needs the internet, so this only checks what it says when asked for nothing.
+    refused = call('overlay_art', expected_error='query to search pictures')
+    assert 'Restart' not in str(refused), refused
     gen = call('overlay_generate', type='alerts', preset='poster', name='MCP Generated', aspect='9:16')
     assert gen['created'] is True and gen['overlay'] == 'MCP Generated', gen
     dup = call('overlay_duplicate', overlay='MCP Generated', name='MCP Generated Copy')
