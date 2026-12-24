@@ -64,7 +64,8 @@ Every page, narrow and wide, right-click menus, the user card, with screenshots 
 - Windows itself: `python -X utf8 dev/ui-smoke.py target\fast\Streamerz.exe` (needs Pillow). Clicks and keys go through
   the window's own input (`--own-input` does the same on Linux), so the mouse stays with whoever uses the computer.
   `dev/windows-cost.py` measures the window there, and `dev/windows-crash.py` crashes a release build and checks that it
-  comes back. Both keep their settings in a temporary folder.
+  comes back. `dev/windows-stream.py` opens the Stream page beside a private OBS, with the OBS module and without it, and
+  measures both. All three keep their settings in a temporary folder.
 
 The smoke fixtures turn Desktop colours off, so screenshots show Streamerz's own colours whatever the
 desktop's theme is.
