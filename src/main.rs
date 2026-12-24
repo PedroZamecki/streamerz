@@ -167,8 +167,14 @@ fn idle_ranges(maps: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn release_code_pages() {}
+/// The same on Windows, for everything it is in memory with: what is touched again comes back from memory
+/// Windows holds as free, not from the disk.
+#[cfg(windows)]
+pub fn release_code_pages() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: our own process; both limits at their largest mean "give back what you can".
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
 
 #[cfg(not(target_os = "linux"))]
 pub fn wake_code_pages() {}
