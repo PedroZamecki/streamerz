@@ -118,8 +118,43 @@ layer that shows them. Release builds on the real GPU, two canvases that move, O
 
 - Sound levels are read from memory the module shares, not from 20 messages a second, and several questions to OBS go in
   one message.
-- The ring that turns around the Ask AI button while it works takes about 2% of a core, on any page, and nothing at rest.
 - Building the drawing crates for speed (`opt-level = 3`) made no difference worth its 9.5 MB.
+
+## Moving images without drawing the window
+
+An image that moves by itself (an emote, the ring of the Ask AI button, OBS's picture) no longer makes the window draw.
+`crates/streamerz-live` changes only its pixels: on Wayland in a small surface over the window, on X11 and Windows
+in the texture the window already has. Release builds before and after this change, percent of one core.
+
+Linux, on the real GPU (headless sway, Hyprland for the third row):
+
+| What is open | Window before | Window after | GPU before | GPU after |
+|---|---:|---:|---:|---:|
+| Chat, 12 messages with moving emotes | 43.8% | 2.8% | 20.7% | 0% |
+| Chat, 20 messages a second with emotes | 44.2% | 12.2% | 10.0% | 2.1% |
+| Chat, 5 messages a second with emotes, Hyprland | 62.3% | 11.0% | 19.9% | 2.4% |
+| Stream page, two moving canvases with sound, OBS module | 4.7% | 1.0% | 12.4% | 0% |
+| Ask AI, an answer 5 seconds in | 21.5% | 14.0% | | |
+| Ask AI, an answer 25 seconds in | 27.2% | 18.5% | | |
+| Settings, nothing moving | 0.7% | 0% | | |
+| A caret blinking in a field | 2.2% | 1.0% | | |
+
+Windows 11, a laptop with a Ryzen 5 5500U and its own graphics (`dev/windows-cost.py`, test builds of the `fast`
+profile, two runs each in turns):
+
+| What is open | Window before | Window after | GPU before | GPU after | Draws a second |
+|---|---:|---:|---:|---:|---|
+| Chat, 12 messages with moving emotes | 27 to 32% | 3.4 to 3.6% | 6.1 to 6.4% | 4.9 to 5.1% | 34 to 39, now 0 |
+| Chat, 20 messages a second with emotes | 41 to 42% | 9.6 to 11.7% | 6.1 to 6.5% | 5.1 to 5.2% | 36, now 5.5 |
+| Settings or Chat, nothing moving | 0 to 0.7% | 0 to 0.2% | 0% | 0% | 0 |
+
+- The desktop pays for part of it: Hyprland went from 5.0 to 6.3% with emotes on screen. On Windows its process went
+  from about 6 to 7% with emotes, and from 4 to 6% down to 0% with nothing moving, since the window no longer
+  waits for every refresh of the screen.
+- What is left in a busy chat is the new messages themselves. An answer being written draws 12 times a second, spread
+  over laying out and painting text, with nothing in it that stands out.
+- Fitting an image to its place went from 292 to 36 microseconds, and painting 11 of them from 145 to 4.6, by
+  building that small crate for speed.
 
 ## Overlay pages in OBS
 
@@ -194,7 +229,7 @@ were later dropped.
 ## Not measured
 
 - The budget with a real Twitch login and a real OBS (the table above uses `dev/fake_obs.py`).
-- Windows, and real chats.
+- Real chats.
 
 ## Tried and dropped
 
