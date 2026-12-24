@@ -1423,3 +1423,16 @@ the numbers are rough.
 - `dev/pretend-agent.py` fails on purpose when the request says `drop`, `limit`, `stuck` or `die`. Everything about
   Ask AI's recovery can be tried with it, with no provider and no cost.
 - `core/boundary.rs` fails when code connects, listens, watches or writes a file without the shared parts that recover.
+
+### Overlays that look made by a person (2026-12-24)
+
+- `node dev/test-examples.mjs` takes `PART=sets` or `PART=widgets`, so two private instances can do both halves at once
+  (`STREAMERZ_TEST_WS`, `STREAMERZ_TEST_HTTP`). 1,255 checks: 833 for the seven sets, both shapes, and 422 for the rest.
+  Every set is checked to follow My look and to use only fonts that come with Streamerz.
+- `node dev/styles.mjs` photographs the generator's six styles, and draws the pictures of its list with `--list`.
+- `dev/fonts.py` makes the fonts again from Google Fonts at one commit. A test compares its list with the program's.
+- `overlay_art` was tried on the real sites: a search shows a numbered sheet, a print is cut out of its paper in about a
+  second, and a font comes with its `@font-face`. Openverse answers only some ten searches a day for each connection, so
+  every search asks the open collection of the Cleveland Museum of Art too, and says when Openverse is out.
+- What each picture is, who made it and its licence are in the set's `CREDITS.txt`; the fonts' are in
+  `assets/overlays/fonts/LICENSES.txt`.

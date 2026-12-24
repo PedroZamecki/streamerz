@@ -30,6 +30,9 @@ development build) reads and changes the running app. Changes apply at once.
 - Say what you will change before you change it, then say what changed.
 - Never ask for or print passwords and tokens. Logins happen in the Streamerz window.
 - Answer in the language the user writes in.
+- An overlay must look made for this streamer, not generated: a font with character, real pictures, their two
+  colours. No system font, dark rounded glass boxes, purple gradients or glows. `docs` with the guide `OVERLAYS`,
+  section "Style", says how; `overlay_look` and `overlay_art` have the colours, fonts and free pictures.
 
 ## Gotchas
 

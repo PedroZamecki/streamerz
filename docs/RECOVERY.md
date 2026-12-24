@@ -59,6 +59,8 @@ happens twice?
 | animated emotes, the overlay editor's preview | something covers them, the desktop holds every buffer, or won't make their surface | the window draws them itself, and they go back over it once they can. The newest picture is shown when a buffer is free |
 | sound levels on the Stream page | OBS closes, or lets the shared memory go | they stand still for three seconds, then are asked for again. Without the module, or when it can't be opened, they come through the connection |
 | a transition for the vertical canvas | Aitum Vertical isn't there, is live, or refuses it | OBS's own transition is set all the same, and the vertical one says why. "Use there too" does only what's missing |
+| `overlay_art` (pictures and fonts from the internet) | the site drops, refuses or sends half a file | it says so and nothing is added: a file goes in whole with its credit or not at all. Asking again starts anew, and a page never waits for the site while live |
+| an alert of a set (`examples/kit`) | its animation never ends, or its picture is missing | the next one comes after 20 seconds at most, and the log says why |
 | an overlay page made a film (Make OBS lighter) | Streamerz or OBS ends halfway, or OBS refuses a step | what is done is on disk before OBS hears of it: a swap that fails is put back at once, or later with "Put it back". A film that was never finished is deleted |
 | | its overlay changes | OBS shows the older look, and the Stream page says so with a button that makes it again |
 | the OBS module, in a development build | a build stops halfway, or is still being written | it is taken once nothing changed for 3 seconds, checked after it is copied, and put in place in one step. The one before stays as a backup |

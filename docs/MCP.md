@@ -306,6 +306,8 @@ form on the current sections page, allowing offline layout checks without connec
   and its declared style in `layer.create`. Reuse each input across layouts when the content matches.
   Check long names, overlapping alerts, face clearance, contrast and HUD visibility at both sizes.
   A schematic preview alone cannot tell whether a real game element is covered.
+- `overlay_look`: My look, the streamer's name, socials, colours and fonts that every overlay follows, and the fonts that come with Streamerz.
+- `overlay_art`: searches free pictures (public domain and CC0, from Openverse and the Cleveland Museum of Art, on one numbered picture), puts one into an overlay, cut out of its paper if asked, and brings any font of Google Fonts, with their credits.
 - `overlay_palette`: extracts dominant brand colors from an image or returns WCAG 2.2 contrast ratios and
   built-in palette presets.
 - `overlay_generate`: creates a new overlay from one of the 8 built-in templates (16:9 or 9:16) with

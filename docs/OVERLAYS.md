@@ -22,7 +22,14 @@ changed port, `localhost`), and a page saved to disk with **Save as page** by th
 address without the mark still counts on this computer, for an overlay you have. A known overlay layer
 gets **Settings**, **Controls** (its live controls), **Test** and **Edit** on the Stream page.
 
-**Generate overlay** makes one from your colours in three steps: a style, a kind, then the details.
+**My look** holds your name, socials, two colours and fonts, once. Every overlay whose settings follow it
+changes with it, until you change that setting in the overlay itself; **Also where I changed them** makes them all
+follow again. See "Style".
+
+**Generate overlay** makes one in three steps: a style, a kind, then the details. The six styles are made of
+different things, not only of different colours: **Poster** (flat ink, heavy type), **Comic** (thick outlines,
+printed dots), **Arcade** (pixels), **Scrapbook** (torn paper, tape, handwriting), **Film** (a title card over
+the picture) and **Art deco** (gold lines, a cinema of the thirties). Each brings its fonts and colours.
 **Full page** is the whole canvas (16:9 or 9:16) in one style, as one browser source: pick its widgets
 (camera frame, chat, alerts, goal, now playing, poll). Each sits in its own box: its settings have
 Left, Top, Width and Height (canvas pixels) next to its own options, and a live control with its name
@@ -109,9 +116,17 @@ page. Each one is short and commented, made to be read:
 | Read chat aloud | The chat spoken in the browser source, one message after another, with a caption of who is read | `streamerz.chat`, `streamerz.speak` (`voice.speak`), live controls Reading and Skip |
 | Studio layers | Chat, event alerts and a camera frame as separate OBS sources, or one full layout | A shared Style setting, per-source URL options, clear chat and skip alert controls |
 | Countdown to | Counts down to a day and time, then says so with a sound; Try the end shows it now | `datetime`, `textStyle`, `position`, `animation`, `gradient`, `percent`, `sound` and `button` settings, `streamerz.css`, `streamerz.place`, `streamerz.animate` |
+| Doodles | Drawn by hand with a marker: a cat that waves, holds a mug and hugs a heart, windows, stickers, bubble letters | Six scenes in both orientations, chat, sound alerts and saved supporter names; follows My look |
+| Naturalist | Cut-out engravings of flowers, birds and butterflies that flap; the waiting screen is a postcard whose postmark counts down | the same |
+| Arcana | A tarot table: cards of 1909 that turn over for each alert, a sky wheel, a candle that burns down with the countdown, a raven | the same |
+| Tiny Town | A pixel village: your viewers walk in it when they chat, a raid marches in, day, dusk or night | the same, and a page of the villagers alone |
 | Matrix | Green code rain, a terminal countdown and a camera with rotating socials | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Afterglow | Shooting stars over a neon sunset, a striped sun and electric blue frames | Six scenes in both orientations, chat, sound alerts and saved supporter names |
 | Meadow | A hillside cottage, drifting petals and cream paper name plates | Six scenes in both orientations, chat, sound alerts and saved supporter names |
+
+Doodles, Naturalist, Arcana and Tiny Town are **sets**: they share `assets/examples/kit` (the countdown, names,
+alert queue, chat and scenes) and each brings only its drawing in `theme.js` and `theme.css`. Their pictures are in
+the public domain or CC0, credited in each one's `CREDITS.txt`.
 
 Their source is in `assets/examples/<name>`: a `template.json` and a `files` folder, exactly what a
 `.streamerz` file holds when unpacked. `dev/test-examples.mjs` opens each one in a browser.
@@ -309,6 +324,7 @@ Streamerz adds `window.streamerz` to the top of the page:
 | `streamerz.set(name, value)`, `streamerz.get(name)` | A value of the overlay, kept across restarts and read by actions as `%group.name%`. Writing needs `values.write`. |
 | `streamerz.publish(topic, value)` | Sets a topic for every page listening with `on()`. |
 | `streamerz.log(text)` | A line in Streamerz's log (OBS has no console to look at). |
+| `streamerz.lang` | The language Streamerz is in (`en-US`, `pt-BR`), for a page that writes its own words. |
 | `streamerz.testing` | True while the page handles what **Test** sent: a page that keeps a count (the Goal bar) shows it but does not keep it. |
 | `streamerz.preview` | True on a page opened as a preview (its address ends in `?preview=1`): it shows the settings being changed before they are saved, and loads again by itself when it doesn't follow `onSettings`. OBS's pages keep the saved ones. |
 
@@ -365,8 +381,37 @@ A page may use the pictures Streamerz is drawn with, at `/overlays/-/...`:
 | `emotes/tiktok/<name>.png` | a TikTok chat smiley (`[laughcry]`, `[heart]`...), which TikTok sends as a word |
 | `icons/<name>.svg` | a [Lucide](https://lucide.dev) icon in white; `icons/<rrggbb>/<name>.svg` in that color |
 | `cover` | the cover of the song, where the player hands it over as a picture (Windows) |
+| `fonts.css`, `fonts/<name>.woff2` | the fonts that come with Streamerz. Every page has them already: write the name in `font-family` |
 | `guide` | this guide, as a page |
 | `streamerz.d.ts` | the types of `window.streamerz`, for an editor (a new overlay gets a copy in its folder) |
+
+## Style
+
+An overlay should look like somebody made it for this streamer. What makes one look generated is always the same:
+the system's font, dark rounded boxes with a thin border and a blur, a purple to blue gradient, a glow, small
+capitals with wide spacing, an icon in every corner. Take those out first. Then:
+
+- **Start from a thing, not from a colour.** A postcard, a cinema ticket, a cassette, a shop sign, a recipe card, a
+  comic page. The countdown is a postmark or a candle, the name is a luggage tag, an alert is a card that turns over.
+- **Lettering carries the style.** One font with character for titles, a readable one for chat, a handwritten one for
+  names at most. 32 come with Streamerz, by name, with nothing to install (`overlay_look` lists them with what each
+  looks like); `overlay_art` brings any other of Google Fonts into the overlay's files.
+- **Use real pictures.** Old prints, engravings, photos of paper, wood and cloth. `overlay_art` searches those in the
+  public domain or CC0, cuts a drawing out of its paper, and writes `CREDITS.txt`. Never take one with a licence you
+  don't know, and never load one from the internet while live.
+- **Few colours, always the same.** Two from the streamer (My look), the ink and the paper of the style. A setting
+  follows My look with `"look"` in its declaration: `name`, `socials`, `main`, `second`, `display`, `text` or `hand`.
+- **Be uneven.** Turn a card by one degree, let a flower come over the frame, cut the paper badly. Not everything
+  centred, not everything the same size.
+- **Let it move as the thing would.** Paper drops and settles, a card turns, pixels move in steps, ink fades in. When
+  nothing happens, nothing moves but the background.
+- **Leave the game alone.** Over a game: the camera, a name and passing alerts. The rows of names are for the scenes
+  where the streamer talks.
+- **Read it from far away.** Chat at 24 px or more (40 px on a tall canvas), 4.5:1 of contrast, nothing over the face.
+
+```json
+{"name": "main", "label": "Main colour", "kind": "color", "default": "#f2674f", "look": "main"}
+```
 
 ## Topics
 
@@ -399,6 +444,8 @@ An assistant builds, tries and shares an overlay with no window at all:
    already open; `overlay_inspect` says what the open pages listen to, got and logged.
    `overlay_draft` changes settings without saving them: only pages opened as a preview (`?preview=1`)
    show the draft, until it is saved (every page, OBS too) or reverted.
+   `overlay_look` reads and sets My look; `overlay_art` finds free pictures and fonts and puts them into an overlay
+   (see "Style").
 4. `overlay_add_to_obs` makes the browser source in OBS; `overlay_connect` connects a group of actions
    (or disconnects it); `overlay_rename` renames an overlay (and its connected group); `overlay_delete` deletes a file or the whole overlay.
 5. Actions are built with `describe`, `new_action` and `save` (their `group` is the overlay's name), and
@@ -424,7 +471,8 @@ vertical, linked, with alerts and a camera frame" is one job, done in this order
    `alerts`, `chat`, and the same with `-vertical`) and a `scenes.json` saying which pages each scene
    has. Add the closest with `add`, set its settings (the streamer's name, socials, colours,
    countdown minutes) with `overlay_save`, and change its files there when the look asked differs.
-   A look with no close theme is written the same way: one page per element, its own `scenes.json`.
+   A look with no close theme is written the same way: one page per element, its own `scenes.json`. Read "Style"
+   first, and find its pictures and fonts with `overlay_art` before writing any CSS.
 3. If `setup_overview` shows the HTTP server off, turn it on with `core_action` (domain
    `integrations`, action `http.enable`): OBS loads the pages from it.
 4. `stream_action` `studio.build` with `value: {overlay, camera}` makes every scene of the plan on the

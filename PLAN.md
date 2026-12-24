@@ -100,6 +100,7 @@ late rather than never, and speak up only when a person has to do something.
 - [x] **Development builds use the add-ons built beside them** (`src/addons/local.rs`), labelled as such, with a switch
   and `STREAMERZ_ADDONS` for the released ones.
 - [x] **Performance pass** with measured before and after numbers, trade-offs written down (`docs/PERFORMANCE-1.16.md`).
+- [x] **Overlays that look made by a person** (2026-12-24, after "our overlays are really AI-like"): 32 fonts with character come with Streamerz (`core/fonts.rs`, 1 MB, by name on every page); four new sets over one shared kit, two of them made of free old prints (Doodles, Naturalist, Arcana, Tiny Town); new lettering for Matrix, Afterglow and Meadow; **My look**, the streamer's name, socials, two colours and fonts followed by every overlay until one is changed there (`core/look.rs`); the generator's six rounded cards became six materials (poster, comic, arcade, scrapbook, film, deco), the old names still work; `overlay_art` finds free pictures and fonts, cuts them out and credits them; the guide's "Style" and the recipes tell assistants what makes a look generated and what to do instead.
 - [x] **Outside reviews**: design and architecture, performance, and a last code review.
 
 Each repository releases by itself. `release/1.16.0` here goes with `feat/release-1.16` in `streamerz-web`, TikTok extension 1.7.0 and OBS module 1.1.0; the desktop works with older ones too.
