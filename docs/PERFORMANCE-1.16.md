@@ -46,6 +46,11 @@ Earlier numbers of this pass (17 to 25 MB) were wrong: the script ran several co
 the system never takes back pages that two running programs share. The same happens when an assistant keeps
 `Streamerz --mcp` running beside it: those pages are counted for both.
 
+On Windows 11 (`dev/windows-crash.py`, Ryzen 5 5500U, a pretend OBS connected), the release build holds 4.3 MB of its
+own. It is in 28 MB when it has just started, gives that back once hidden, and settles at about 3 MB, with no
+processor time in a minute and a half. After a crash it is back in 0.4 s and has OBS again after 1.4 s. It took 3.5 to
+4 s while Windows' error reporter was waited for.
+
 ## Open window
 
 On the real GPU (headless sway), two runs each. Nothing changed by more than the runs differ:
@@ -147,6 +152,13 @@ profile, two runs each in turns):
 | Chat, 12 messages with moving emotes | 27 to 32% | 3.4 to 3.6% | 6.1 to 6.4% | 4.9 to 5.1% | 34 to 39, now 0 |
 | Chat, 20 messages a second with emotes | 41 to 42% | 9.6 to 11.7% | 6.1 to 6.5% | 5.1 to 5.2% | 36, now 5.5 |
 | Settings or Chat, nothing moving | 0 to 0.7% | 0 to 0.2% | 0% | 0% | 0 |
+
+The Stream page on the same laptop, with two moving canvases of a private OBS (`dev/windows-stream.py`):
+
+| OBS module | Window | Its GPU | Streamerz | OBS (its cost with the page closed) | Draws a second | Late frames in OBS |
+|---|---:|---:|---:|---:|---:|---:|
+| With it | 7.6% | 2.8% | 0% | 22.4% (22.5%) | 0 | 0 |
+| Without it, by screenshots | 10.7% | | 4.4% | 32.5% (23.3%) | 6.9 | 0 |
 
 - The desktop pays for part of it: Hyprland went from 5.0 to 6.3% with emotes on screen. On Windows its process went
   from about 6 to 7% with emotes, and from 4 to 6% down to 0% with nothing moving, since the window no longer
