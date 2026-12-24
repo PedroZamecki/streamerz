@@ -2,7 +2,7 @@
   "format": 1,
   "name": "Studio layers",
   "meta": {
-    "description": "Chat, event alerts and a camera frame as separate browser sources. Choose League or Minecraft, then move or reuse each source in OBS.",
+    "description": "Chat, event alerts and a camera frame as separate browser sources. League has a carved gilt frame, velvet and gold coins; Minecraft has logs, flowers and hanging signs.",
     "variables": [
       {
         "name": "style",
@@ -33,12 +33,30 @@
       {"name": "frame.html"},
       {"name": "index.html"},
       {"name": "studio.js"},
-      {"name": "style.css"}
+      {"name": "style.css"},
+      {"name": "CREDITS.txt"},
+      {"name": "gilt.webp"},
+      {"name": "velvet.webp"},
+      {"name": "beading.webp"},
+      {"name": "athena.webp"},
+      {"name": "apollo.webp"},
+      {"name": "lion.webp"},
+      {"name": "brass.webp"},
+      {"name": "logs.png"},
+      {"name": "plants.png"},
+      {"name": "plants-right.png"},
+      {"name": "planks.png"},
+      {"name": "chain.png"},
+      {"name": "flower.png"},
+      {"name": "gem.png"},
+      {"name": "cake.png"},
+      {"name": "sword.png"},
+      {"name": "coin.png"}
     ],
     "permissions": ["chat.read", "alerts.read"],
     "template": {
       "id": "streamerz.example.studio",
-      "version": "1.1.0",
+      "version": "2.0.0",
       "author": "Streamerz",
       "pages": [
         {"file": "chat.html", "title": "Chat", "width": 520, "height": 352},

@@ -1512,12 +1512,13 @@ test("Studio frames keep samples out of live chat and play alerts in order", () 
     h.streamerz.testing = true;
     h.emitTopic("studio.sample", "raid");
     h.streamerz.testing = false;
-    assert.deepEqual(chat.children.map(row => row.firstChild.textContent), ["UmaNanaAi", "PedroZamecki", "ZameckiCode"]);
+    assert.deepEqual(chat.children.map(row => row.firstChild.textContent), ["mossy_toad", "kiwi.exe", "soupdragon"]);
     for (const row of [...chat.children]) row.dispatch("animationend", { animationName: "dismiss" });
     assert.equal(chat.children.length, 0);
     const kinds = ["follow", "sub", "gift", "cheer", "donation"];
     for (const kind of kinds) h.emitAlert({ kind, user: kind });
-    for (const name of ["UmaNanaAi", ...kinds]) {
+    for (const [name, item] of [["pixelpaula", "sword"], ["follow", "flower"], ["sub", "gem"], ["gift", "cake"], ["cheer", "coin"], ["donation", "coin"]]) {
+      assert.equal(card.dataset.item, item);
       assert.equal(main.querySelector("b").textContent, name);
       card.dispatch("animationend", { animationName: "signal" });
     }
@@ -1550,10 +1551,10 @@ test("Studio style and camera placement follow Settings unless pinned by the sou
   const h = studio("frame.html", "?style=unrecognized");
   h.emitSettings({ style: "Minecraft", channel: "<b>safe</b>", plate: "Bottom" });
   assert.equal(h.main.querySelector("strong").textContent, "<b>safe</b>");
-  assert.equal(h.main.querySelector("span").textContent, "Overworld");
+  assert.ok(h.main.classList.contains("world"));
   assert.ok(h.main.classList.contains("bottom"));
   h.emitSettings({ style: "League", plate: "Top" });
-  assert.equal(h.main.querySelector("span").textContent, "The Rift");
+  assert.ok(!h.main.classList.contains("world"));
   assert.ok(!h.main.classList.contains("bottom"));
   for (const style of ["Minecraft", "overworld", "League", "RIFT"]) {
     const world = ["Minecraft", "overworld"].includes(style);

@@ -511,7 +511,8 @@ Older event names such as `ObsStudio.SceneChanged`, `Inputs.KeyPress`, `Inputs.M
 ## Reusable Studio layers
 
 In **Overlays**, open **Examples**, add **Studio layers** and choose **Settings**.
-Set **Camera name** to your channel and **Style** to **League** or **Minecraft**.
+Set **Camera name** to your channel and **Style** to **League** (a carved gilt frame, velvet and gold coins)
+or **Minecraft** (logs, flowers and hanging signs).
 Use **Add to OBS** on the individual pages, then move and resize them independently.
 Each source listens for just the events it draws. **Clear chat overlay** removes messages
 from this overlay. **Skip alert** advances its queue. Neither control moderates a channel.
@@ -520,7 +521,7 @@ from this overlay. **Skip alert** advances its queue. Neither control moderates 
 | --- | --- | --- |
 | `chat.html` | 520x352 | Align the bottom edge above the HUD. Three messages fit. |
 | `alerts.html` | 720x160 | Center it above the action. In portrait, put it below the camera plate. |
-| `frame.html` | 480x336 | Place it over a 480x278 camera with its name above. For portrait, set 1080x680 over a 1080x608 camera with the name below. |
+| `frame.html` | 480x336 | Place it over a 480x278 camera, bottom edges together. The frame covers the camera's edges. For portrait, set 1080x680 over a 1080x608 camera with the name below, top edges together. |
 | `index.html` | 1920x1080 or 1080x1920 | Optional full layout for a single source. Leave it out when using the separate layers. |
 
 Use **Existing source** in the second scene to share the same feed, queue and style.
@@ -565,7 +566,7 @@ An unrecognized style follows Settings. The example files live in `assets/exampl
 To rehearse off air, call `overlay_test` with
 `{"overlay":"Studio layers","topics":{"studio.sample":"raid"}}`.
 All open pages of this group receive the test. The chat page shows three temporary
-lines from UmaNanaAi, PedroZamecki and ZameckiCode. The alert page shows the raid.
+lines from made-up viewers. The alert page shows the raid.
 Try `follow`, `sub`, `gift`, `cheer` or `donation` for another alert. An ordinary
 topic publication cannot trigger the sample.
 

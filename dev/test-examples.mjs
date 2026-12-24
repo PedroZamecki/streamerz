@@ -676,17 +676,17 @@ try {
   for (const [file, w, h] of [["chat", 520, 352], ["alerts", 720, 160], ["frame", 480, 336], ["index", 1080, 1920]]) {
     t = await open("Studio layers", w, h, file + ".html");
     check(t.used, file + " is listening");
-    await values("Studio layers", { style: "Minecraft", channel: "PedroZamecki" });
+    await values("Studio layers", { style: "Minecraft", channel: "juniperbean" });
     check(await t.until("document.querySelector('main.world') !== null"), file + " follows the style");
     await ask({ request: "StreamerzOverlay", op: "test", overlay: "Studio layers", topics: { "studio.sample": "raid" } });
     if (file === "chat" || file === "index")
       check(await t.until("document.querySelectorAll('aside p').length === 3"), file + " draws three messages");
     if (file === "alerts" || file === "index")
-      check(await t.until("document.querySelector('section:not([hidden]) b')?.textContent === 'UmaNanaAi'"), file + " draws an alert");
+      check(await t.until("document.querySelector('section:not([hidden]) b')?.textContent === 'pixelpaula'"), file + " draws an alert");
     if (file === "frame" || file === "index")
-      check(await t.until("document.querySelector('strong')?.textContent === 'PedroZamecki'"), file + " follows the camera name");
+      check(await t.until("document.querySelector('strong')?.textContent === 'juniperbean'"), file + " follows the camera name");
     if (file === "index")
-      check(await t.js("document.querySelector('section').getBoundingClientRect().top > document.querySelector('header').getBoundingClientRect().bottom"), "the portrait alert clears the camera and nameplate");
+      check(await t.until("document.querySelector('section').getBoundingClientRect().top > document.querySelector('header').getBoundingClientRect().bottom"), "the portrait alert clears the camera and nameplate");
     await done(t, "studio-" + file);
   }
 

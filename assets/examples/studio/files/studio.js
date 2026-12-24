@@ -16,7 +16,6 @@ streamerz.onSettings(settings => {
     const bottom = plate === "bottom" || (plate !== "top" && settings.plate === "Bottom");
     main.classList.toggle("bottom", bottom);
     nameplate.textContent = settings.channel || "Your channel";
-    select("span").textContent = world ? "Overworld" : "The Rift";
   }
 });
 
@@ -59,9 +58,9 @@ if (chat) {
   streamerz.control("clearChat", () => chat.replaceChildren());
   streamerz.on("studio.sample", () => {
     if (!streamerz.testing) return;
-    message({user:"UmaNanaAi", text:world ? "Check the next cave!" : "That flash!!"});
-    message({user:"PedroZamecki", text:world ? "Bring a torch" : "We win this"});
-    message({user:"ZameckiCode", text:world ? "Diamond run?" : "Clean combo!"});
+    message({user:"mossy_toad", text:world ? "bring a torch this time" : "THAT FLASH"});
+    message({user:"kiwi.exe", text:world ? "what was that noise" : "ok who taught you that"});
+    message({user:"soupdragon", text:world ? "diamonds or we riot" : "baron next pls"});
   });
 }
 
@@ -73,10 +72,14 @@ if (card) {
     ["superchat", "Super Chat"], ["supersticker", "Super Sticker"],
     ["donation", "Donation"], ["tip", "New tip"]
   ]);
+  // What comes with the alert: a pixel item in Minecraft, one of three gold pieces in League.
+  const items = { follow: "flower", giftsub: "cake", giftbomb: "cake", gift: "cake", raid: "sword",
+    cheer: "coin", donation: "coin", tip: "coin", superchat: "coin", supersticker: "coin" };
   const pending = [];
   function next() {
     if (!pending.length || !card.hidden) return;
-    const { title, user } = pending.shift();
+    const { kind, title, user } = pending.shift();
+    card.dataset.item = items[kind] || "gem";
     select("small").textContent = title;
     select("b").textContent = user;
     card.hidden = false;
@@ -87,19 +90,19 @@ if (card) {
     if (pending.length) requestAnimationFrame(() => requestAnimationFrame(next));
   }
   card.addEventListener("animationend", event => {
-    if (event.animationName === "signal") dismiss();
+    if (event.animationName === "signal" || event.animationName === "drop") dismiss();
   });
   function alertLine({ kind, user, args = {}, cost }) {
     const title = labels.get(kind);
     if (!title || pending.length >= 12 || (Number(args.giftType) === 1 && !args.repeatEnd)) return;
     const detail = kind === "raid" && args.viewers ? args.viewers + " viewers" :
       kind === "cheer" && args.bits ? args.bits + " bits" : cost || args.amount;
-    pending.push({ title: detail ? title + " / " + detail : title, user: user || "Anonymous" });
+    pending.push({ kind, title: detail ? title + ", " + detail : title, user: user || "Anonymous" });
     if (pending.length === 1) next();
   }
   streamerz.alerts(alertLine);
   streamerz.control("skipAlert", dismiss);
   streamerz.on("studio.sample", kind => {
-    if (streamerz.testing) alertLine({kind, user:"UmaNanaAi", args:{viewers:128, bits:500}});
+    if (streamerz.testing) alertLine({kind, user:"pixelpaula", args:{viewers:128, bits:500}});
   });
 }
