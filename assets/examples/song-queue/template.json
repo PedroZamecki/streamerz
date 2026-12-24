@@ -39,25 +39,27 @@
         "name": "color",
         "label": "Text color",
         "kind": "color",
-        "default": "#ffffff"
+        "default": "#1d1a16"
       },
       {
         "name": "accent",
         "label": "Accent",
         "kind": "color",
-        "default": "#a78bfa"
+        "default": "#d9402a",
+        "look": "main"
       },
       {
         "name": "background",
         "label": "Background",
         "kind": "color",
-        "default": "#18181be6"
+        "default": "#f6efe0"
       },
       {
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": ""
+        "default": "Gabarito",
+        "look": "text"
       }
     ],
     "files": [
@@ -68,7 +70,7 @@
     "permissions": [],
     "template": {
       "id": "streamerz.example.song-queue",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

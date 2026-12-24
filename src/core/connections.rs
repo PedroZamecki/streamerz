@@ -144,6 +144,14 @@ pub fn apply(engine: &Rc<Engine>, kind: &str, id: &str, action: &str) -> Result<
     };
     drop(config);
     let prefix = if kind == "obs_connection" { "obs" } else { "slobs" };
+    if action == "connect" && !engine.uses(prefix) {
+        let name = if prefix == "obs" {
+            "OBS Studio"
+        } else {
+            "Streamlabs Desktop"
+        };
+        return Err(crate::i18n::trf("modules.is_off", &[("name", name)]));
+    }
     for clear_id in &clear_ids {
         super::status::clear_failure(&format!("{prefix}:{clear_id}"));
     }
@@ -166,15 +174,23 @@ pub fn apply(engine: &Rc<Engine>, kind: &str, id: &str, action: &str) -> Result<
 /// Apply a saved or deleted Stream Apps connection (`id`) to the running ones without starting
 /// inactive ones. Its old failure goes now: it was about settings that are no longer there.
 pub(crate) fn config_changed(engine: &Rc<Engine>, kind: &str, id: &str) {
+    // One saved for an app that was off (an assistant sets it up) is one to use.
+    let use_it = |app: &str, saved: &[Obj]| {
+        if !engine.uses(app) && saved.iter().any(|item| text(item, "id") == id) {
+            engine.change(|config| config.modules_off.retain(|off| off != app));
+        }
+    };
     match kind {
         "obs_connection" => {
             super::status::clear_failure(&format!("obs:{id}"));
+            use_it("obs", &engine.config().obs.connections);
             if let Some(obs) = engine.obs() {
                 obs.reload();
             }
         }
         "slobs_connection" => {
             super::status::clear_failure(&format!("slobs:{id}"));
+            use_it("slobs", &engine.config().slobs.connections);
             engine.slobs_sync(false);
         }
         _ => {}
@@ -213,20 +229,31 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
             } else {
                 engine.slobs_up(&info.id)
             };
-            let failure = if !connected {
-                super::status::failure(&format!("{}:{}", if obs { "obs" } else { "slobs" }, info.id))
+            let key = format!("{}:{}", if obs { "obs" } else { "slobs" }, info.id);
+            let failure = if !connected { super::status::failure(&key) } else { None };
+            let passing = !connected && super::status::passing(&engine.config(), &key);
+            let state = if passing {
+                tr("conns.reconnecting")
             } else {
-                None
+                failure.as_ref().and_then(|f| f["text"].as_str()).unwrap_or_else(|| {
+                    tr(if connected {
+                        "lists.live.connected"
+                    } else {
+                        "lists.live.disconnected"
+                    })
+                })
             };
-            let state = failure
-                .as_ref()
-                .and_then(|f| f["text"].as_str())
-                .unwrap_or_else(|| tr(if connected { "lists.live.connected" } else { "lists.live.disconnected" }));
+            let health = match (connected, passing, failure.is_some()) {
+                (true, _, _) => "up",
+                (_, true, _) => "busy",
+                (_, _, true) => "attention",
+                _ => "off",
+            };
             let brand = if obs { "obsstudio" } else { "streamlabs" };
             let mut cells = vec![
                 json!(info.auto_connect),
                 json!({"text": info.name, "showTitle": true, "brand": brand}),
-                json!({"health": if connected { "up" } else if failure.is_some() { "attention" } else { "off" }, "text": state}),
+                json!({"health": health, "text": state}),
                 json!(info.address),
             ];
             if obs {
@@ -241,7 +268,11 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
             }
             cells.push(note(
                 if info.secret { "lock" } else { "lock-open" },
-                tr(if info.secret { "lists.secret_set" } else { "lists.secret_none" }),
+                tr(if info.secret {
+                    "lists.secret_set"
+                } else {
+                    "lists.secret_none"
+                }),
             ));
             if !obs {
                 cells.push(json!(if info.is_default { tr("lists.default_badge") } else { "" }));
@@ -252,6 +283,7 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
                 "brand": brand,
                 "connected": connected,
                 "failure": failure,
+                "health": health,
                 "detail": state,
                 "detailOk": connected,
                 "autoConnect": info.auto_connect,
@@ -267,8 +299,19 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
         .collect::<Vec<_>>();
     let configured = rows.len();
     let connected = rows.iter().filter(|row| row["connected"] == true).count();
+    // One that needs a person is said before one that comes back by itself.
+    let any = |health: &str| rows.iter().any(|row| row["health"] == health);
+    let health = match connected {
+        0 if any("attention") => "attention",
+        0 if any("busy") => "busy",
+        0 => "off",
+        _ if connected == configured => "up",
+        _ => "standby",
+    };
     let status = if configured == 0 {
         tr("lists.stream_apps.not_configured").to_owned()
+    } else if health == "busy" {
+        tr("conns.reconnecting").to_owned()
     } else if connected == 0 {
         tr("lists.stream_apps.disconnected").to_owned()
     } else {
@@ -280,6 +323,15 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
             ],
         )
     };
+    let mut actions = vec![json!("add"), json!("connect"), json!("edit"), json!("delete")];
+    if obs && configured == 0 {
+        // Its address and password are read from OBS's own settings, so nothing has to be typed.
+        actions.insert(
+            0,
+            json!({"id": "connect_obs", "domain": "quick_configure", "label": tr("setup.obs.connect"), "icon": "plug",
+                "primary": true, "needs": "none"}),
+        );
+    }
     Ok(json!({
         "kind": kind,
         "presentation": "connections",
@@ -290,11 +342,11 @@ pub(super) fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
         "columns": columns,
         "rows": rows,
         "empty": tr(if obs { "lists.obs.empty" } else { "lists.slobs.empty" }),
-        "actions": ["add", "connect", "edit", "delete"],
+        "actions": actions,
         "headerAdd": true,
         "switchToggle": true,
         "connection": {
-            "health": if connected == 0 { "off" } else if connected == configured { "up" } else { "standby" },
+            "health": health,
             "text": status,
             "canConnect": connected < configured,
             "canDisconnect": configured > 0

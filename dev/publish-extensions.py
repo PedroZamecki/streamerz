@@ -28,15 +28,10 @@ EXT_DIR = REPO_ROOT / "assets" / "tiktok-extension"
 CACHE_FILE = REPO_ROOT / ".cache" / "tiktok-extension-cache.json"
 DIST_DIR = REPO_ROOT / "dist"
 
-WATCH_FILES = [
-    "bridge.js",
-    "frame.js",
-    "manifest.json",
-    "manifest.firefox.json",
-    "offscreen.html",
-    "offscreen.js",
-    "icon.png",
-]
+
+def watch_files() -> list[str]:
+    """Every bundled file of the extension, by path under assets/tiktok-extension."""
+    return sorted(p.relative_to(EXT_DIR).as_posix() for p in EXT_DIR.rglob("*") if p.is_file())
 
 
 # Every store call gives up after this long instead of hanging the job.
@@ -84,7 +79,7 @@ def summary(*lines: str):
 def compute_hash() -> tuple[str, dict[str, str]]:
     hasher = hashlib.sha256()
     file_hashes = {}
-    for name in sorted(WATCH_FILES):
+    for name in watch_files():
         p = EXT_DIR / name
         if p.exists():
             data = p.read_bytes()

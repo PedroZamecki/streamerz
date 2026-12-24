@@ -1,0 +1,108 @@
+/* Everything is made of the same square: 6 pixels here are one in the tiles. No round corner and no soft shadow. */
+main {
+  --main:#bd6c4a; --second:#fdbe53; --display:"Jersey 10"; --text:"Jersey 10";
+  --dark:#3f2631; --light:color-mix(in oklab,var(--main) 62%,#ffd9a0); --shade:color-mix(in oklab,var(--main) 72%,var(--dark)); --paper:#fff1d2; --ink:var(--dark);
+  --c0:#fdbe53; --c1:#e84537; --c2:#84c669; --c3:#fff1d2; font-weight:500;
+}
+.tile { display:block; flex:none; background-image:url(tiles.png); image-rendering:pixelated }
+.pixel { font-family:var(--display); font-weight:400; color:var(--paper); line-height:.8;
+  text-shadow:6px 0 var(--dark),-6px 0 var(--dark),0 6px var(--dark),0 -6px var(--dark),6px 6px var(--dark),-6px 6px var(--dark),6px -6px var(--dark),-6px -6px var(--dark),0 12px var(--dark),6px 12px var(--dark),-6px 12px var(--dark) }
+/* A board of planks, with the corners cut by one pixel and a nail in each. */
+.board { position:absolute; margin:6px; background:repeating-linear-gradient(var(--light) 0 6px,var(--main) 6px 78px,var(--shade) 78px 84px); box-shadow:0 -6px var(--dark),0 6px var(--dark),-6px 0 var(--dark),6px 0 var(--dark),0 12px var(--dark) }
+.board u { position:absolute; width:12px; height:12px; background:var(--dark); box-shadow:inset 6px 6px #c0cbdc }
+.board .tl { left:12px; top:12px } .board .tr { right:12px; top:12px } .board .bl { left:12px; bottom:12px } .board .br { right:12px; bottom:12px }
+address { font-style:normal; display:flex; align-items:center; gap:12px; min-width:0; font-size:46px; color:var(--dark) }
+address img { width:36px; height:36px }
+strong { font-weight:400 }
+
+.sign { position:absolute; left:320px; top:78px; width:1280px; height:500px }
+.sign .main { inset:0 }
+.sign h1 { position:absolute; inset:34px 60px 84px; display:flex; align-items:center; justify-content:center; text-align:center }
+.post { position:absolute; top:100%; width:48px; height:256px; left:120px; background:linear-gradient(90deg,var(--dark) 6px,var(--light) 6px 12px,var(--main) 12px 36px,var(--shade) 36px 42px,var(--dark) 42px); box-shadow:0 6px var(--dark) }
+.post + .post { left:auto; right:120px }
+.names { left:50%; bottom:-46px; transform:translateX(-50%); height:102px; padding:0 48px; display:flex; align-items:center; gap:28px; white-space:nowrap; max-width:88% }
+.names, .clock { background:repeating-linear-gradient(#fff 0 6px,var(--paper) 6px 96px,#eaa56c 96px 102px) }
+.names strong { font-size:66px; line-height:1 }
+.sign .names { left:58px; bottom:-52px; transform:none; max-width:860px }
+.sign .clock { right:58px; bottom:-76px; padding:0 44px; height:150px; background:var(--second); box-shadow:0 -6px var(--dark),0 6px var(--dark),-6px 0 var(--dark),6px 0 var(--dark),0 12px var(--dark),inset 0 6px #fff6,inset 0 -6px #0002 }
+.clock time { font-size:166px; line-height:142px; display:block; font-variant-numeric:tabular-nums }
+.crowd { position:absolute; left:380px; right:380px; bottom:156px; display:flex; justify-content:space-evenly }
+.someone { position:relative; flex:none }
+.someone::before { content:""; position:absolute; left:18%; right:18%; bottom:-6px; height:14%; background:#3f263144 }
+.someone .tile { position:relative }
+/* Steps, not curves: a hop has two drawings. */
+.hop .tile { animation:hop .6s steps(1) infinite; animation-delay:calc(var(--i,0)*-170ms) }
+.crowd .hop .tile { animation-duration:1.4s }
+@keyframes hop { 0% { transform:none } 50% { transform:translateY(-9px) } }
+.rest .tile { animation:rest 2.4s steps(1) infinite; animation-delay:calc(var(--i,0)*-500ms); transform-origin:50% 100% }
+@keyframes rest { 50% { transform:scale(1.04,.94) } }
+.bubble { position:absolute; left:50%; bottom:calc(100% + 26px); transform:translateX(-50%); width:max-content; max-width:860px; padding:10px 28px 16px; background:var(--paper); font-size:52px; line-height:.95; box-shadow:0 -6px var(--dark),0 6px var(--dark),-6px 0 var(--dark),6px 0 var(--dark) }
+.bubble::after { content:""; position:absolute; left:50%; top:100%; width:12px; height:12px; margin-left:-6px; background:var(--paper); box-shadow:-6px 0 var(--dark),6px 0 var(--dark),0 6px var(--dark),0 -6px var(--paper) }
+
+.planks { position:absolute; inset:-24px; border:24px solid var(--main); box-shadow:0 0 0 6px var(--dark),inset 0 0 0 6px var(--dark),0 12px 0 6px var(--dark) }
+.planks::before { content:""; position:absolute; inset:-24px; border:6px solid; border-color:var(--light) var(--shade) var(--shade) var(--light) }
+.plant { position:absolute; bottom:-36px }
+.hen { position:absolute; left:80px; bottom:calc(100% + 22px); animation:stroll 24s steps(80) infinite }
+.hen .tile { animation:hop .4s steps(1) infinite }
+@keyframes stroll { 0% { transform:none } 44% { transform:translateX(var(--way)) } 50% { transform:translateX(var(--way)) scaleX(-1) } 94% { transform:scaleX(-1) } }
+.corner .planks { inset:-12px; border-width:12px }
+.corner .planks::before { inset:-12px }
+.corner .names { bottom:-48px; height:60px; padding:0 28px; gap:14px; max-width:112% }
+.corner .names strong { font-size:42px }
+.corner address { font-size:30px; gap:8px }
+.corner address img { width:24px; height:24px }
+.corner u { display:none }
+
+.row { position:absolute; left:76px; right:76px; bottom:26px; height:104px; display:grid; grid-template-columns:repeat(4,1fr); gap:28px }
+.row .board { position:relative; min-width:0; padding:8px 28px 0 118px; margin:0 }
+.row .tile { position:absolute; left:14px; bottom:12px }
+.row small { display:block; font-size:31px; line-height:1; color:var(--paper) }
+.row b { display:block; font-size:50px; line-height:1; font-weight:400; color:#fff; text-shadow:0 4px var(--dark) }
+
+/* On the right, so it never lands on the face in the camera. */
+.news { position:absolute; left:830px; top:40px; width:1120px; height:420px; animation:come .9s steps(18) both,leave .9s 6.2s steps(18) forwards }
+.banner { left:140px; right:140px; top:0; height:270px; padding:34px 50px 0; text-align:center }
+.banner small { display:block; font-size:50px; line-height:.9; color:var(--second); text-shadow:0 4px var(--dark) }
+.user { height:112px; display:flex; align-items:center; justify-content:center; padding:0 12px }
+.banner p { font-size:42px; line-height:.9; max-height:72px; overflow:hidden; color:var(--paper) }
+.bearer { position:absolute; top:176px }
+.bearer.left { left:62px } .bearer.right { right:62px }
+.march { position:absolute; left:-980px; opacity:0; animation:march 4.6s linear }
+.march .tile { animation:hop .3s steps(1) infinite }
+.news s { position:absolute; left:50%; top:130px; width:12px; height:12px; opacity:0; z-index:-1; animation:bits 1.2s .85s steps(14) }
+@keyframes come { from { transform:translateX(-1580px) } }
+@keyframes leave { to { transform:translateX(1580px) } }
+@keyframes march { 0%,100% { opacity:1 } from { transform:none } to { transform:translateX(2260px) } }
+@keyframes bits { 0% { opacity:1 } 45% { transform:translate(var(--x),var(--y)); opacity:1 } to { transform:translate(var(--x),360px); opacity:0 } }
+
+.talk { right:70px; top:122px; width:476px; height:728px; padding:22px 24px 24px; display:flex; flex-direction:column }
+.talk h2 { flex:none; font-size:72px; text-align:center; margin-bottom:20px }
+.lines { flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column; padding:14px 6px; gap:18px }
+.said { position:relative; margin-left:72px; padding:8px 16px 11px; font-size:35px; line-height:.95; background:var(--paper); box-shadow:0 -6px var(--dark),0 6px var(--dark),-6px 0 var(--dark),6px 0 var(--dark); overflow:visible; display:block; animation:say .25s steps(3) both }
+.said .face { position:absolute; left:-78px; bottom:-8px }
+.sz-name { font-weight:400; color:var(--shade) !important }
+@keyframes say { from { transform:translateX(-36px); opacity:0 } }
+
+.ground { position:absolute; inset:0 }
+.walker { position:absolute; bottom:34px; left:var(--from); animation:pace var(--time) linear infinite alternate }
+.walker b { display:block; max-width:190px; margin:6px auto 0; padding:0 10px 3px; background:var(--dark); color:var(--paper); font-size:30px; line-height:1; text-align:center }
+.walker .someone { width:120px; margin:auto }
+.walker .bubble { bottom:calc(100% + 14px); max-width:320px; font-size:36px }
+@keyframes pace { to { transform:translateX(100px) } }
+
+.vertical .sign { left:70px; top:330px; width:940px; height:640px }
+.vertical .sign h1 { inset:50px 50px 60px }
+.vertical .sign .names { left:44px; right:44px; bottom:-150px; max-width:none; justify-content:center }
+.vertical .sign .clock { left:50%; right:auto; transform:translateX(-50%); bottom:-330px }
+.vertical .post { height:420px }
+.vertical .bubble { max-width:700px }
+.vertical .crowd { left:60px; right:60px; bottom:356px }
+.vertical .row { left:52px; right:52px; bottom:104px; height:280px; grid-template-columns:repeat(2,1fr); gap:32px 28px }
+.vertical .news { top:560px; left:0; width:1080px }
+.vertical .banner { left:110px; right:110px }
+.vertical .bearer.left { left:22px } .vertical .bearer.right { right:22px }
+.vertical .talk { left:46px; right:auto; top:876px; width:976px; height:610px }
+.vertical .row small { font-size:40px }
+.vertical .row b { font-size:60px }
+.vertical .said { margin-left:92px; font-size:46px }
+.vertical .said .face { left:-98px }

@@ -42,6 +42,8 @@ None set.
 
 Pins a comment to the top of the TikTok LIVE chat.
 
+Note: TikTok's web client does not expose comment pinning (pinning is only supported in the TikTok app). This sub-action calls an unverified unofficial endpoint and TikTok may reject it.
+
 ### Fields
 
 | Field | Key | What it holds |
@@ -61,6 +63,8 @@ Pins a comment to the top of the TikTok LIVE chat.
 - Needs: TikTok sending set up (browser extension connected) and an active live room
 
 Unpins the current pinned comment in TikTok LIVE chat.
+
+Note: TikTok's web client does not expose comment unpinning (pinning is only supported in the TikTok app). This sub-action calls an unverified unofficial endpoint and TikTok may reject it.
 
 ### Fields
 

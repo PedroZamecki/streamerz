@@ -458,6 +458,10 @@ pub fn file_refs(json: &Value) -> Vec<FileRef> {
             if meta.is_none() && known.is_none() {
                 return;
             }
+            // A camera or capture card (`/dev/video0`) is a path too, but nothing to copy.
+            if meta.as_ref().is_some_and(|m| !m.is_file() && !m.is_dir()) {
+                return;
+            }
             out.push(FileRef {
                 source: name.clone(),
                 kind: kind.into(),
@@ -969,6 +973,19 @@ pub(crate) mod tests {
         assert_eq!(i.scenes(), elsewhere.join("obs-studio/basic/scenes"));
         assert_eq!(i.profiles(), flatpak.join("basic/profiles"));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A capture card's setting is a path that exists, but reading it as a file fails the whole copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_camera_is_not_a_file_to_copy() {
+        let here = std::env::current_exe().unwrap();
+        let collection = json!({"sources": [
+            {"name": "Camera", "id": "v4l2_input", "settings": {"device_id": "/dev/null"}},
+            {"name": "Logo", "id": "image_source", "settings": {"file": here}},
+        ]});
+        let found: Vec<String> = file_refs(&collection).into_iter().map(|f| f.source).collect();
+        assert_eq!(found, ["Logo"]);
     }
 
     #[test]

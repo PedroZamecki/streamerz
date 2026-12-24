@@ -1,0 +1,441 @@
+{
+  "appName": {
+    "message": "Streamerz Bridge"
+  },
+  "status_checking": {
+    "message": "Checking status"
+  },
+  "status_connected": {
+    "message": "Connected"
+  },
+  "status_connecting": {
+    "message": "Connecting"
+  },
+  "status_disconnected": {
+    "message": "Disconnected"
+  },
+  "status_mismatch": {
+    "message": "Version Mismatch"
+  },
+  "desktop_heading": {
+    "message": "Desktop"
+  },
+  "desktop_endpoint": {
+    "message": "Endpoint"
+  },
+  "desktop_fullAddress": {
+    "message": "Full address"
+  },
+  "desktop_pairing": {
+    "message": "Pairing"
+  },
+  "desktop_heartbeat": {
+    "message": "Last heartbeat"
+  },
+  "desktop_reconnect": {
+    "message": "Reconnect"
+  },
+  "desktop_repair": {
+    "message": "Re-pair"
+  },
+  "port_edit": {
+    "message": "Edit port"
+  },
+  "port_label": {
+    "message": "Port"
+  },
+  "port_apply": {
+    "message": "Apply"
+  },
+  "port_cancel": {
+    "message": "Cancel"
+  },
+  "port_invalid": {
+    "message": "Enter a port from 1 to 65535."
+  },
+  "pairing_paired": {
+    "message": "Paired"
+  },
+  "pairing_notPaired": {
+    "message": "Not paired"
+  },
+  "pairing_saved": {
+    "message": "Pairing saved"
+  },
+  "pairing_refused": {
+    "message": "Pairing refused"
+  },
+  "pairing_unavailable": {
+    "message": "Status unavailable"
+  },
+  "pairing_instructions": {
+    "message": "In Streamerz, open Accounts > TikTok > Browser account > Set up. Choose this browser."
+  },
+  "pairing_check": {
+    "message": "Check pairing in Streamerz"
+  },
+  "pairing_pending": {
+    "message": "To use port $P1$, open Accounts > TikTok > Browser account > Set up in Streamerz and choose this browser. The current connection stays until then.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "heartbeat_unavailable": {
+    "message": "Unavailable"
+  },
+  "heartbeat_value": {
+    "message": "$P1$ ms",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "heartbeat_stale": {
+    "message": "$P1$ ms, outdated",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "mismatch_updateStreamerz": {
+    "message": "Update Streamerz"
+  },
+  "mismatch_updateExtension": {
+    "message": "Update the extension"
+  },
+  "mismatch_checkVersions": {
+    "message": "Check the versions of Streamerz and the extension"
+  },
+  "mismatch_range": {
+    "message": "The extension speaks protocol $P1$. Streamerz supports $P2$ to $P3$.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      },
+      "p3": {
+        "content": "$3"
+      }
+    }
+  },
+  "mismatch_running": {
+    "message": "The extension speaks protocol $P1$.",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "tiktok_heading": {
+    "message": "TikTok LIVE"
+  },
+  "tiktok_open": {
+    "message": "Open TikTok LIVE"
+  },
+  "account_ready": {
+    "message": "Ready"
+  },
+  "account_loginRequired": {
+    "message": "Login Needed"
+  },
+  "account_loading": {
+    "message": "Offscreen Loading"
+  },
+  "account_notActive": {
+    "message": "Not Active"
+  },
+  "account_reasonIdle": {
+    "message": "TikTok is loaded only when Streamerz asks for it."
+  },
+  "account_reasonDisconnected": {
+    "message": "Streamerz is not connected."
+  },
+  "account_reasonLoadFailed": {
+    "message": "TikTok did not load."
+  },
+  "account_reasonSessionChanged": {
+    "message": "The TikTok session changed."
+  },
+  "account_handle": {
+    "message": "Account @$P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "account_login": {
+    "message": "Log in"
+  },
+  "account_retry": {
+    "message": "Retry"
+  },
+  "room_active": {
+    "message": "Room @$P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "room_none": {
+    "message": "No active room"
+  },
+  "room_unknown": {
+    "message": "Room not reported"
+  },
+  "queue_ofLimit": {
+    "message": "Queue $P1$ of $P2$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "queue_depth": {
+    "message": "Queue $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "queue_ready": {
+    "message": "Ready"
+  },
+  "queue_paced": {
+    "message": "Waiting"
+  },
+  "queue_limited": {
+    "message": "Rate limited"
+  },
+  "queue_full": {
+    "message": "Queue full"
+  },
+  "queue_unavailable": {
+    "message": "Unavailable"
+  },
+  "queue_next": {
+    "message": "Next send at $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "moderation_heading": {
+    "message": "Moderation bridge"
+  },
+  "moderation_count": {
+    "message": "$P1$ $P2$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "moderation_countUnavailable": {
+    "message": "$P1$ unavailable",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "moderation_connecting": {
+    "message": "Connecting $P1$",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      }
+    }
+  },
+  "moderation_manage": {
+    "message": "Manage in Streamerz"
+  },
+  "moderation_explain": {
+    "message": "Turning this on lets Streamerz read raid highlights and held messages in the Twitch and YouTube moderator chats you attach."
+  },
+  "moderation_failed": {
+    "message": "Unavailable. Run browser moderation setup in Streamerz."
+  },
+  "moderation_unsupported": {
+    "message": "Open a Twitch moderator view or stream manager, or a YouTube live chat popout."
+  },
+  "moderation_attachHint": {
+    "message": "Only the tabs you attach are read."
+  },
+  "moderation_attach": {
+    "message": "Attach this tab"
+  },
+  "moderation_detach": {
+    "message": "Detach this tab"
+  },
+  "moderation_actionConnect": {
+    "message": "Connect this moderator chat to Streamerz"
+  },
+  "moderation_actionDisconnect": {
+    "message": "Disconnect this moderator chat from Streamerz"
+  },
+  "moderation_actionWaiting": {
+    "message": "Waiting for this tab's moderator feed"
+  },
+  "moderation_actionUnsupported": {
+    "message": "Open Twitch chat or a YouTube live chat popout first."
+  },
+  "moderation_actionSetup": {
+    "message": "Could not connect. Run browser moderation setup in Streamerz."
+  },
+  "diagnostics_heading": {
+    "message": "Diagnostics"
+  },
+  "diagnostics_empty": {
+    "message": "No recent events"
+  },
+  "diagnostics_copy": {
+    "message": "Copy diagnostics"
+  },
+  "diagnostics_copied": {
+    "message": "Diagnostics copied"
+  },
+  "diagnostics_copyBlocked": {
+    "message": "The browser blocked copying. Select the report below and copy it."
+  },
+  "diagnostics_report": {
+    "message": "Diagnostics report"
+  },
+  "diagnostics_repeated": {
+    "message": "$P1$ ($P2$ times)",
+    "placeholders": {
+      "p1": {
+        "content": "$1"
+      },
+      "p2": {
+        "content": "$2"
+      }
+    }
+  },
+  "component_desktop": {
+    "message": "Desktop"
+  },
+  "component_pairing": {
+    "message": "Pairing"
+  },
+  "component_protocol": {
+    "message": "Protocol"
+  },
+  "component_heartbeat": {
+    "message": "Heartbeat"
+  },
+  "component_account": {
+    "message": "Account"
+  },
+  "component_queue": {
+    "message": "Queue"
+  },
+  "component_moderation": {
+    "message": "Moderation"
+  },
+  "component_unknown": {
+    "message": "Other"
+  },
+  "event_desktop_connected": {
+    "message": "Connected to Streamerz"
+  },
+  "event_desktop_disconnected": {
+    "message": "Connection lost"
+  },
+  "event_desktop_reconnect": {
+    "message": "Reconnect requested"
+  },
+  "event_pairing_saved": {
+    "message": "New pairing saved"
+  },
+  "event_pairing_refused": {
+    "message": "Pairing refused"
+  },
+  "event_protocol_updateDesktop": {
+    "message": "Streamerz needs an update"
+  },
+  "event_protocol_updateExtension": {
+    "message": "The extension needs an update"
+  },
+  "event_heartbeat_missed": {
+    "message": "A heartbeat was missed"
+  },
+  "event_account_ready": {
+    "message": "TikTok account ready"
+  },
+  "event_account_loginRequired": {
+    "message": "TikTok login needed"
+  },
+  "event_account_loadFailed": {
+    "message": "TikTok did not load"
+  },
+  "event_account_sessionChanged": {
+    "message": "TikTok session changed"
+  },
+  "event_queue_limited": {
+    "message": "Sending is rate limited"
+  },
+  "event_queue_full": {
+    "message": "The send queue is full"
+  },
+  "event_moderation_enabled": {
+    "message": "Moderation bridge turned on"
+  },
+  "event_moderation_disabled": {
+    "message": "Moderation bridge turned off"
+  },
+  "event_moderation_attached": {
+    "message": "Moderator tab attached"
+  },
+  "event_moderation_detached": {
+    "message": "Moderator tab detached"
+  },
+  "event_moderation_failed": {
+    "message": "Moderator tab could not connect"
+  },
+  "event_unknown": {
+    "message": "Unknown event"
+  },
+  "result_started": {
+    "message": "Request sent"
+  },
+  "result_failed": {
+    "message": "That did not work. Try again."
+  },
+  "result_refused": {
+    "message": "Access was not granted"
+  },
+  "result_unsupportedTab": {
+    "message": "This tab is not a supported moderator chat"
+  },
+  "result_notConfigured": {
+    "message": "Run browser moderation setup in Streamerz"
+  },
+  "result_notPaired": {
+    "message": "Pair with Streamerz first"
+  },
+  "result_notConnected": {
+    "message": "Connect to Streamerz first"
+  },
+  "result_invalidPort": {
+    "message": "Enter a port from 1 to 65535."
+  },
+  "result_unavailable": {
+    "message": "Not available"
+  }
+}

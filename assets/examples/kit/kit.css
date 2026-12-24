@@ -1,0 +1,21 @@
+/* What every page of the set needs. The look itself is in theme.css. */
+* { box-sizing:border-box }
+body { margin:0; overflow:hidden }
+[hidden] { display:none !important }
+main {
+  position:absolute; width:1920px; height:1080px; transform-origin:0 0; overflow:hidden;
+  font:500 26px/1.3 var(--text),sans-serif; color:var(--ink);
+}
+.vertical main { width:1080px; height:1920px }
+canvas, .cover { position:absolute; inset:0; width:100%; height:100% }
+h1, h2, p { margin:0; font-weight:inherit; font-size:inherit }
+.one { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.display { font-family:var(--display),var(--text),sans-serif }
+/* A chat line, as streamerz.line() draws it. */
+.sz-line { overflow-wrap:anywhere; flex:none; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:5; overflow:hidden }
+.sz-line:first-child { margin-top:auto }
+.sz-platform, .sz-icon { width:.9em; height:.9em; object-fit:contain; margin-right:.35em; vertical-align:-.08em }
+.sz-head { margin-right:.4em }
+.sz-emote { height:1.3em; vertical-align:-.3em }
+.sz-picture { max-height:3em; max-width:100% }
+.sz-reply { font-size:.8em; opacity:.72 }

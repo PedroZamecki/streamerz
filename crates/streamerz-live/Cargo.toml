@@ -1,0 +1,15 @@
+[package]
+name = "streamerz-live"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Images that change by themselves, and the cheapest way to show them. The window says what they are, and GPUI's
+# renderers (`patches/gpui-pre-*`) ask here how to show them.
+[lib]
+doctest = false
+
+[dependencies]
+# The versions GPUI has.
+gpui = { package = "gpui-pre", version = "=0.3.11", default-features = false }
+parking_lot = "0.12"

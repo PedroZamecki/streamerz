@@ -215,10 +215,8 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
     // Nothing to show without a login: say where to get one.
     if !logged_in {
         if let Some(actions) = table["actions"].as_array_mut() {
-            actions.push(
-                json!({"id": "accounts", "label": tr("nav.page.accounts"), "icon": "user", "top": true,
-                "navigate": "Accounts", "needs": "none"}),
-            );
+            actions.retain(|action| action["id"] != "refresh");
+            actions.push(super::pages::accounts_button());
         }
     }
     table["guide"] = tr("rewards.guide").into();

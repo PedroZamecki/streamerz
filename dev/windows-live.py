@@ -14,7 +14,7 @@ Use a scratch prefix (WINEPREFIX=/tmp/szwine): it sets the registry.
 import base64, glob, json, os, re, shutil, socket, struct, subprocess, sys, time
 
 ONLINE = dict(x.split(":", 1) for x in os.environ.get("SZ_ONLINE", "").split())
-EXE = sys.argv[1] if len(sys.argv) > 1 else "target/xwin/x86_64-pc-windows-msvc/release/Streamerz.exe"
+EXE = sys.argv[1] if len(sys.argv) > 1 else "target/xwin/x86_64-pc-windows-msvc/fast/Streamerz.exe"
 PORT = int(os.environ.get("SZ_LIVE_PORT", "8097"))
 env = dict(os.environ, DISPLAY=":99", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(PORT), WINEDEBUG="-all")
 env.pop("WAYLAND_DISPLAY", None)

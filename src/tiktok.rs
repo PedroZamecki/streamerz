@@ -3,6 +3,7 @@
 //! A live is read up to three ways at once (see feeds.rs), each message once.
 
 use crate::commands::Chat;
+use crate::core::status::{record_failure, Failure};
 use crate::engine::chatlog::{local_hhmm, normalize_line_emotes, Line};
 use crate::engine::Engine;
 use crate::model::Obj;
@@ -248,8 +249,12 @@ pub struct Shared {
     connected: Arc<AtomicBool>,
     status: Arc<Mutex<TikTokStatus>>,
     room_id: Arc<Mutex<Option<String>>>,
+    /// The room of a live that was lost and is being connected to again: what is written now is for it.
+    lost_room: Arc<Mutex<Option<String>>>,
     /// Each way of reading the live (`feeds::ALL` order).
     feeds: Arc<Mutex<[FeedState; 3]>>,
+    /// When a live being read was lost, until it is read again or known to be over.
+    lost: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl AsRef<AtomicBool> for Shared {
@@ -260,12 +265,45 @@ impl AsRef<AtomicBool> for Shared {
 
 impl Shared {
     fn set(&self, s: TikTokStatus) {
-        self.connected
-            .store(matches!(s, TikTokStatus::Connected(_)), Ordering::Relaxed);
+        let was = self
+            .connected
+            .swap(matches!(s, TikTokStatus::Connected(_)), Ordering::Relaxed);
+        match s {
+            TikTokStatus::Error(_) | TikTokStatus::Connecting(_) => self.note_lost(was),
+            _ => {
+                self.over();
+                crate::core::status::clear_failure("tiktok");
+            }
+        }
         if let Ok(mut m) = self.status.lock() {
             *m = s;
         }
         crate::host::changed();
+    }
+
+    fn note_lost(&self, was_connected: bool) {
+        if let Ok(mut lost) = self.lost.lock() {
+            if was_connected && lost.is_none() {
+                *lost = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// The live is no longer read: its room is remembered while it may come back.
+    fn drop_room(&self) {
+        let room = self.room_id.lock().ok().and_then(|mut room| room.take());
+        if let (Some(room), Ok(mut lost)) = (room, self.lost_room.lock()) {
+            *lost = Some(room);
+        }
+    }
+
+    fn over(&self) {
+        if let Ok(mut room) = self.lost_room.lock() {
+            *room = None;
+        }
+        if let Ok(mut lost) = self.lost.lock() {
+            *lost = None;
+        }
     }
 }
 
@@ -276,10 +314,22 @@ impl TikTokHandle {
         self.state.room_id.lock().ok().and_then(|r| r.clone())
     }
 
+    /// The room a message written now is for: the live's, or the one that is coming back.
+    pub fn room_written_to(&self) -> Option<String> {
+        let lost = || self.state.lost_room.lock().ok().and_then(|room| room.clone());
+        self.room_id().or_else(|| self.is_recovering().then(lost).flatten())
+    }
+
     /// Each way of reading the live and where it is.
     pub fn feeds(&self) -> [(Feed, FeedState); 3] {
         let states = self.state.feeds.lock().map(|s| *s).unwrap_or_default();
         feeds::ALL.map(|feed| (feed, states[feed as usize]))
+    }
+
+    /// Whether a live that was being read is being connected to again.
+    pub fn is_recovering(&self) -> bool {
+        let lost = self.state.lost.lock().ok().and_then(|lost| *lost);
+        lost.is_some_and(|at| at.elapsed() < crate::engine::outbox::KEEP)
     }
 
     pub fn is_standby(&self) -> bool {
@@ -290,9 +340,28 @@ impl TikTokHandle {
         self.state.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    /// A live being read, with nothing behind it.
+    #[cfg(test)]
+    pub(crate) fn test_live(room: &str) -> Self {
+        let handle = Self::new(mpsc::unbounded_channel().0, Shared::default());
+        handle.set_status(TikTokStatus::Connected("live".into()));
+        handle.set_room(Some(room));
+        handle
+    }
+
     #[cfg(test)]
     pub(crate) fn set_status(&self, s: TikTokStatus) {
         self.state.set(s);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_room(&self) {
+        self.state.drop_room();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_room(&self, room: Option<&str>) {
+        *self.state.room_id.lock().unwrap() = room.map(str::to_owned);
     }
 }
 
@@ -326,7 +395,10 @@ enum LiveEnd {
 
 impl Runner {
     async fn run(mut self) {
-        if !self.cfg.borrow().tiktok.manual_connect && !self.cfg.borrow().tiktok.channel.trim().is_empty() {
+        if self.engine.uses("tiktok")
+            && !self.cfg.borrow().tiktok.manual_connect
+            && !self.cfg.borrow().tiktok.channel.trim().is_empty()
+        {
             self.connect();
         }
         let mut queued = None;
@@ -341,6 +413,7 @@ impl Runner {
                         gifts::invalidate();
                     }
                 }
+                TikTokCmd::Connect if !self.engine.uses("tiktok") => {}
                 TikTokCmd::Connect => self.connect(),
                 TikTokCmd::Disconnect => {
                     if let Some(task) = self.read_task.take() {
@@ -364,11 +437,10 @@ impl Runner {
 
     fn connect(&mut self) {
         gifts::invalidate();
-        self.shared.connected.store(false, Ordering::Relaxed);
+        let was = self.shared.connected.swap(false, Ordering::Relaxed);
+        self.shared.note_lost(was);
         self.engine.set_chat_viewers("tiktok", None);
-        if let Ok(mut room) = self.shared.room_id.lock() {
-            *room = None;
-        }
+        self.shared.drop_room();
         if let Some(task) = self.read_task.take() {
             task.abort();
         }
@@ -451,6 +523,7 @@ impl Runner {
                             standby_logged = false;
                         }
                         shared.set(TikTokStatus::Error(msg));
+                        record_failure("tiktok", Failure::NotFound);
                         180
                     }
                     Err(LiveEnd::Error(e, base_wait)) => {
@@ -462,9 +535,7 @@ impl Runner {
                                 said.clear();
                             }
                         }
-                        if let Ok(mut room) = shared.room_id.lock() {
-                            *room = None;
-                        }
+                        shared.drop_room();
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         let mut wait = reconnect_wait(base_wait, consecutive_errors);
                         // OBS sends to TikTok: keep trying often until the chat connects.
@@ -477,6 +548,12 @@ impl Runner {
                             standby_logged = false;
                         }
                         shared.set(TikTokStatus::Error(format!("{e}, retrying in {wait}s")));
+                        let reason = if was_connected {
+                            Failure::Closed
+                        } else {
+                            Failure::Connect
+                        };
+                        record_failure("tiktok", reason);
                         wait
                     }
                 };

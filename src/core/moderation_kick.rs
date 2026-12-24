@@ -155,13 +155,18 @@ pub fn ban_event(engine: &Rc<Engine>, channel: &str, data: &Value) {
         if s.rows.len() >= MAX_OBSERVED {
             s.rows.remove(0);
         }
+        let moderator = if crate::kick::is_anonymous_moderator(&data["banned_by"]) {
+            ""
+        } else {
+            data["banned_by"]["username"].as_str().unwrap_or_default().trim()
+        };
         s.rows.push(json!({
             "id": id,
             "generation": s.generation,
             "name": data["user"]["username"],
             "permanent": data["permanent"],
             "reason": data["reason"],
-            "moderator": data["banned_by"]["username"],
+            "moderator": moderator,
             "expires": data["expires_at"]
         }));
     });
@@ -170,7 +175,11 @@ pub fn ban_event(engine: &Rc<Engine>, channel: &str, data: &Value) {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| id.to_string());
-    let moderator = data["banned_by"]["username"].as_str().unwrap_or_default();
+    let moderator = if crate::kick::is_anonymous_moderator(&data["banned_by"]) {
+        ""
+    } else {
+        data["banned_by"]["username"].as_str().unwrap_or_default().trim()
+    };
     let reason = data["reason"].as_str().unwrap_or_default().trim();
     let is_permanent = data["permanent"].as_bool() != Some(false);
     let (kind, detail) = if is_permanent {
@@ -202,12 +211,23 @@ pub fn message_deleted_event(engine: &Rc<Engine>, channel: &str, data: &Value) {
     if msg_id.is_empty() {
         return;
     }
+    let ai_moderated = data["aiModerated"]
+        .as_bool()
+        .or_else(|| data["ai_moderated"].as_bool())
+        .unwrap_or(false);
     let moderator = data
-        .pointer("/deleted_by/username")
-        .or_else(|| data.pointer("/moderator/username"))
-        .and_then(Value::as_str)
+        .get("deleted_by")
+        .or_else(|| data.get("moderator"))
+        .filter(|by| !crate::kick::is_anonymous_moderator(by))
+        .and_then(|by| by["username"].as_str())
+        .map(str::trim)
         .unwrap_or_default();
-    push_activity(engine, "delete_message", msg_id, moderator, msg_id, "observed_live");
+    let detail = if ai_moderated {
+        format!("{} ({msg_id})", tr("moderation.kick_ai_moderated"))
+    } else {
+        msg_id.to_owned()
+    };
+    push_activity(engine, "delete_message", msg_id, moderator, &detail, "observed_live");
     crate::host::changed();
 }
 

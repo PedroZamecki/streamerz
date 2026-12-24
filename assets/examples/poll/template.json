@@ -61,25 +61,26 @@
         "name": "background",
         "label": "Background",
         "kind": "color",
-        "default": "#1f1f23e6"
+        "default": "#f6efe0"
       },
       {
         "name": "textColor",
         "label": "Text color",
         "kind": "color",
-        "default": "#ffffff"
+        "default": "#1d1a16"
       },
       {
         "name": "accent",
         "label": "Winner's color",
         "kind": "color",
-        "default": "#a78bfa"
+        "default": "#f2b632",
+        "look": "main"
       },
       {
         "name": "radius",
         "label": "Rounded corners",
         "kind": "slider",
-        "default": 14,
+        "default": 6,
         "min": 0,
         "max": 40,
         "step": 1
@@ -97,8 +98,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Gabarito",
+        "description": "A font installed on this computer",
+        "look": "text"
       }
     ],
     "files": [
@@ -115,7 +117,7 @@
     ],
     "template": {
       "id": "streamerz.example.poll",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

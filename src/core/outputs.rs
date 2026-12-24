@@ -55,6 +55,27 @@ thread_local! {
     static STREAMING: RefCell<HashMap<String, Vec<(String, std::time::Instant)>>> = RefCell::default();
 }
 
+/// Whether OBS is streaming anywhere now, to a service Streamerz knows or not.
+pub fn streaming() -> bool {
+    STREAMING.with_borrow(|all| !all.is_empty())
+}
+
+/// Woken when OBS stops streaming everywhere.
+static OVER: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Waits until OBS streams nowhere.
+pub async fn streaming_over() {
+    loop {
+        let over = OVER.notified();
+        tokio::pin!(over);
+        over.as_mut().enable();
+        if !streaming() {
+            return;
+        }
+        over.await;
+    }
+}
+
 /// Since when OBS has been streaming to this platform (the earliest connection that does), if it is.
 pub fn streaming_to(platform: &str) -> Option<std::time::Instant> {
     STREAMING.with_borrow(|all| {
@@ -73,7 +94,8 @@ fn set_streaming(connection: &str, inventory: &Inventory, now: std::time::Instan
         .outputs
         .iter()
         .filter(|o| o.active == Some(true))
-        .filter_map(|o| o.platform.clone())
+        // A service it doesn't know has no name, and still counts as streaming.
+        .map(|o| o.platform.clone().unwrap_or_default())
         .collect();
     live.sort();
     live.dedup();
@@ -92,6 +114,8 @@ fn set_streaming(connection: &str, inventory: &Inventory, now: std::time::Instan
             .collect();
         if !next.is_empty() {
             all.insert(connection.into(), next);
+        } else if all.is_empty() {
+            OVER.notify_waiters();
         }
         began
     })
@@ -100,7 +124,9 @@ fn set_streaming(connection: &str, inventory: &Inventory, now: std::time::Instan
 /// A connection that closed streams nothing as far as we can tell.
 pub(crate) fn forget_streaming(connection: &str) {
     STREAMING.with_borrow_mut(|all| {
-        all.remove(connection);
+        if all.remove(connection).is_some() && all.is_empty() {
+            OVER.notify_waiters();
+        }
     });
 }
 
@@ -691,6 +717,31 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn what_waits_for_the_stream_to_end_goes_on_then() {
+        crate::engine::tests::run(async {
+            // Nothing is streamed: nobody waits.
+            streaming_over().await;
+            let inventory = Inventory {
+                connection_id: "over".into(),
+                outputs: vec![Output {
+                    active: Some(true),
+                    ..output("over", "obs", "Main", "Main")
+                }],
+                canvases: Vec::new(),
+                capabilities: Vec::new(),
+            };
+            set_streaming("over", &inventory, std::time::Instant::now());
+            let waiting = tokio::task::spawn_local(streaming_over());
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!waiting.is_finished());
+            forget_streaming("over");
+            waiting.await.unwrap();
+        });
+    }
+
+    #[test]
     fn what_obs_streams_to_keeps_its_start_and_ends_with_the_stream() {
         let conn = "streaming-test";
         let inv = |outs: &[(&str, Option<bool>)]| Inventory {
@@ -718,6 +769,7 @@ mod tests {
             &inv(&[("TikTok", Some(true)), ("Main stream", Some(true))]),
             t0
         ));
+        assert!(streaming());
         assert_eq!(streaming_to("tiktok"), Some(t0));
         assert_eq!(streaming_to("youtube"), None);
         // Read again later: TikTok keeps its start, YouTube begins now.
@@ -739,6 +791,7 @@ mod tests {
         assert_eq!(streaming_to("tiktok"), None);
         set_streaming(conn, &inv(&[("YouTube", Some(true))]), t1);
         forget_streaming(conn);
+        assert!(!streaming());
         assert_eq!(streaming_to("youtube"), None);
     }
 

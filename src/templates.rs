@@ -4,6 +4,7 @@
 
 mod automation;
 pub mod clock;
+pub mod nice;
 pub mod pear_songs;
 pub mod songs;
 pub mod speech;
@@ -78,6 +79,7 @@ impl Template {
             pear_songs::NAME => "automation.recipe_pear",
             "Song requests (Spotify)" => "automation.recipe_songs",
             "Read chat aloud" => "automation.recipe_tts",
+            "Nice or naughty (AI)" => "automation.recipe_nice",
             "Welcome first chatters" => "automation.recipe_welcome",
             "Thank follows" => "automation.recipe_follows",
             "Thank subscriptions" => "automation.recipe_subscriptions",
@@ -239,6 +241,11 @@ pub const TEMPLATES: &[Template] = &[
         name: "Read chat aloud",
         about: "automation.recipe_tts_about",
         make: speech::made,
+    },
+    Template {
+        name: "Nice or naughty (AI)",
+        about: "automation.recipe_nice_about",
+        make: nice::made,
     },
     Template {
         name: "Welcome first chatters",

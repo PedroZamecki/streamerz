@@ -138,6 +138,16 @@ pub struct KickConfig {
     /// Sealed with the other secrets.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub session_token: String,
+    /// Canonical HTTPS origin of the user's self-hosted Kick webhook relay (`FollowSource::CustomVps`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub relay_url: String,
+    /// Shared secret for `relay_url`. Automatically sealed by `secrets.rs` (ends with `Secret`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub relay_secret: String,
+    /// Requested event group IDs for `FollowSource::CustomVps` (`follows`, `live`, `subscriptions`,
+    /// `moderation`, `kicks`, `chat`). Defaults to `["follows"]` when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relay_events: Vec<String>,
     pub client_id: String,
     pub client_secret: String,
     pub broadcaster: Option<KickAccount>,
@@ -153,13 +163,41 @@ impl KickConfig {
         }
     }
 
+    /// Enabled Custom VPS relay event groups (defaults to `["follows"]` for a new custom config).
+    pub fn effective_relay_events(&self) -> Vec<String> {
+        let valid: Vec<String> = self
+            .relay_events
+            .iter()
+            .filter(|g| follows::RELAY_EVENT_GROUPS.iter().any(|(id, _, _)| id == g))
+            .cloned()
+            .collect();
+        if valid.is_empty() {
+            vec!["follows".to_owned()]
+        } else {
+            valid
+        }
+    }
+
+    /// Whether the Custom VPS relay includes the `follows` group.
+    pub fn relay_wants_follows(&self) -> bool {
+        self.effective_relay_events().iter().any(|g| g == "follows")
+    }
+
+    /// Kick v1 webhook event names requested by the active Custom VPS relay groups.
+    pub fn relay_kick_event_names(&self) -> Vec<&'static str> {
+        follows::expand_relay_event_groups(&self.effective_relay_events())
+    }
+
     /// The fallback for follows, when it is a source other than the main one (none for Automatic,
-    /// which has its own order, and for Off).
+    /// which has its own order, for Off, or for Custom VPS when Follows is unchecked).
     pub fn follow_fallback(&self) -> Option<follows::FollowSource> {
-        use follows::FollowSource::{Auto, Off};
+        use follows::FollowSource::{Auto, CustomVps, Off};
         let main = self.follow_source();
+        if main == CustomVps && !self.relay_wants_follows() {
+            return None;
+        }
         self.follows_fallback
-            .filter(|f| !matches!(main, Auto | Off) && !matches!(f, Auto | Off) && *f != main)
+            .filter(|f| !matches!(main, Auto | Off) && !matches!(f, Auto | Off | CustomVps) && *f != main)
     }
 
     fn refresh_target(&mut self, bot: bool, login: &KickAccount, credentials: (&str, &str)) -> Option<&mut KickToken> {
@@ -192,6 +230,22 @@ pub struct KickToken {
     /// secret. Tokens from the user's own app refresh directly with Kick.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub managed: bool,
+    /// What Kick says the login was granted, space separated. Empty while unknown.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub scopes: String,
+}
+
+/// Permissions added after the first Kick login: a login without them is asked to log in again.
+const KICK_NEW_SCOPES: [&str; 3] = ["ads:read", "ads:write", "kicks:read"];
+
+impl KickToken {
+    /// The login is known to lack a permission ads or KICKs need.
+    pub fn lacks_new_scopes(&self) -> bool {
+        !self.scopes.is_empty()
+            && KICK_NEW_SCOPES
+                .iter()
+                .any(|want| !self.scopes.split_whitespace().any(|got| got == *want))
+    }
 }
 
 pub enum KickCmd {
@@ -539,12 +593,16 @@ struct Runner {
 
 impl Runner {
     async fn run(mut self) {
-        if !self.cfg.borrow().kick.manual_connect && !self.cfg.borrow().kick.channel.trim().is_empty() {
+        if self.engine.uses("kick")
+            && !self.cfg.borrow().kick.manual_connect
+            && !self.cfg.borrow().kick.channel.trim().is_empty()
+        {
             self.connect_pusher();
         }
 
         while let Some(cmd) = self.rx.recv().await {
             match cmd {
+                KickCmd::Connect if !self.engine.uses("kick") => {}
                 KickCmd::Connect => {
                     self.connect_pusher();
                 }
@@ -736,6 +794,7 @@ impl Runner {
         use_bot: bool,
         fallback: bool,
     ) -> Result<(), String> {
+        validate_chat_message(text)?;
         let token = token(&self.engine, &self.cfg, use_bot, fallback).await?;
         // "user" with the channel's id: sent by whoever the token is (bot or broadcaster) into the
         // broadcaster's chat. ("bot" would send to the token's own channel.)
@@ -747,11 +806,7 @@ impl Runner {
         if let Some(r) = reply_id.filter(|r| !r.is_empty()) {
             body["reply_to_message_id"] = json!(r);
         }
-        let reply = api(&token, "POST", "/chat", Some(body)).await?;
-        if reply["data"]["is_sent"] == false {
-            return Err("Kick did not send the chat message".into());
-        }
-        Ok(())
+        post_chat(&api_url("/chat")?, &token, &body).await
     }
 
     async fn set_channel_title_api(&self, title: &str) -> Result<(), String> {
@@ -922,6 +977,7 @@ pub async fn delete_message(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>
 
 pub const KICK_REDIRECT: &str = "http://127.0.0.1:45563/callback";
 const KICK_TOKEN_URL: &str = "https://id.kick.com/oauth/token";
+const KICK_INTROSPECT_URL: &str = "https://id.kick.com/oauth/token/introspect";
 const KICK_SCOPES: &str =
     "user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage events:subscribe channel:rewards:read channel:rewards:write ads:read ads:write kicks:read";
 /// The bot only chats.
@@ -939,6 +995,7 @@ pub async fn token(
     bot: bool,
     fallback: bool,
 ) -> Result<String, String> {
+    crate::core::modules::require(engine, "kick")?;
     token_with(
         engine,
         cfg,
@@ -1103,6 +1160,7 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>, bot: bool) -> Result<KickAc
             user_id,
             username,
             token: KickToken {
+                scopes: granted_scopes(KICK_INTROSPECT_URL, &t.access).await.unwrap_or_default(),
                 access_token: t.access,
                 refresh_token: t.refresh,
                 expires_at: t.expires_at,
@@ -1128,12 +1186,53 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>, bot: bool) -> Result<KickAc
         user_id,
         username,
         token: KickToken {
+            scopes: granted_scopes(KICK_INTROSPECT_URL, &t.access).await.unwrap_or_default(),
             access_token: t.access,
             refresh_token: t.refresh,
             expires_at: t.expires_at,
             managed: false,
         },
     })
+}
+
+/// The permissions a token carries, from Kick's introspection.
+async fn granted_scopes(url: &str, token: &str) -> Result<String, String> {
+    let headers = vec![("Authorization".to_string(), format!("Bearer {token}"))];
+    let r = crate::http::request("POST", url, &headers, b"").await?;
+    let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+    match v["data"]["scope"].as_str() {
+        Some(scope) if (200..300).contains(&r.status) && v["data"]["active"] == true => Ok(scope.to_owned()),
+        _ => Err(format!("Kick token introspection: HTTP {}", r.status)),
+    }
+}
+
+/// Ask once what a login saved without its permissions was granted, and say so when it lacks some.
+pub async fn learn_scopes(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) {
+    let unknown = cfg
+        .borrow()
+        .kick
+        .broadcaster
+        .as_ref()
+        .is_some_and(|a| a.token.scopes.is_empty());
+    if !unknown {
+        return;
+    }
+    let Ok(access) = token(engine, cfg, false, false).await else {
+        return;
+    };
+    let Ok(scopes) = granted_scopes(KICK_INTROSPECT_URL, &access).await else {
+        return;
+    };
+    let mut lacking = false;
+    engine.change(|c| {
+        if let Some(a) = c.kick.broadcaster.as_mut().filter(|a| a.token.access_token == access) {
+            a.token.scopes = scopes;
+            lacking = a.token.lacks_new_scopes();
+        }
+    });
+    if lacking {
+        crate::notify::permissions_needed("Kick", false);
+    }
 }
 
 fn api_url(path: &str) -> Result<String, String> {
@@ -1161,12 +1260,50 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
     };
     let url = api_url(path)?;
     let r = crate::http::request(method, &url, &headers, &body).await?;
+    api_answer(method, path, &r)
+}
+
+fn api_answer(method: &str, path: &str, r: &crate::http::Response) -> Result<Value, String> {
     let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
     if (200..300).contains(&r.status) {
         Ok(v)
     } else {
         let msg = v["message"].as_str().map_or_else(|| r.text(), String::from);
         Err(format!("Kick {method} {path}: HTTP {} {msg}", r.status))
+    }
+}
+
+/// Kick chat limits: 500 characters and 2048 UTF-8 bytes.
+pub const MAX_CHAT_CHARS: usize = 500;
+pub const MAX_CHAT_BYTES: usize = 2048;
+
+/// Validate a Kick chat message before calling `POST /public/v1/chat`.
+pub(crate) fn validate_chat_message(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("Kick: message is empty".into());
+    }
+    if text.chars().count() > MAX_CHAT_CHARS {
+        return Err(format!("Kick: message exceeds {MAX_CHAT_CHARS} characters"));
+    }
+    if text.len() > MAX_CHAT_BYTES {
+        return Err(format!("Kick: message exceeds {MAX_CHAT_BYTES} bytes"));
+    }
+    Ok(())
+}
+
+/// Send one chat message.
+async fn post_chat(url: &str, token: &str, body: &Value) -> Result<(), String> {
+    let headers = vec![
+        ("Authorization".to_string(), format!("Bearer {token}")),
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ];
+    let body = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let r = crate::http::request_patiently("POST", url, &headers, &body).await?;
+    let reply = api_answer("POST", "/chat", &r)?;
+    match reply["data"]["is_sent"] == false {
+        true => Err("Kick did not send the chat message".into()),
+        false => Ok(()),
     }
 }
 
@@ -1915,6 +2052,22 @@ fn kick_chat_modes(value: &Value) -> Option<crate::engine::ChatModes> {
     })
 }
 
+/// A custom relay is the chosen route and asked for chat events.
+fn relay_carries_chat(engine: &Engine) -> bool {
+    let c = engine.config();
+    c.kick.follow_source() == follows::FollowSource::CustomVps
+        && c.kick.effective_relay_events().iter().any(|g| g == "chat")
+}
+
+/// Kick's public chat feed hides who banned or deleted a message by sending
+/// `{"id": 0, "username": "moderator"}`. Never present that placeholder as a real username.
+pub(crate) fn is_anonymous_moderator(by: &Value) -> bool {
+    by["id"].as_u64() == Some(0)
+        && by["username"]
+            .as_str()
+            .is_some_and(|u| u.trim().eq_ignore_ascii_case("moderator"))
+}
+
 pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_val: &Value) {
     let data = pusher_data(data_val);
     let data = data.as_ref();
@@ -1962,6 +2115,13 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
         "ChatMessageEvent" => {
             let content = data["content"].as_str().unwrap_or("").to_string();
             let msg_id = data["id"].as_str().unwrap_or("").to_string();
+            // Only when the relay carries chat too, a line can arrive twice.
+            if !msg_id.is_empty()
+                && relay_carries_chat(engine)
+                && !engine.kick_follows.fresh(&format!("chat:{channel}:{msg_id}"))
+            {
+                return;
+            }
             let emotes = kick_emotes(&content);
             let sender = &data["sender"];
             kick_user(&mut args, sender);
@@ -2284,11 +2444,18 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
             let msg_id = data.pointer("/message/id").and_then(Value::as_str).unwrap_or("");
             engine.chat_remove("kick", msg_id, "");
             args.insert("messageId".into(), msg_id.into());
-            if let Some(deleted_by) = data
-                .pointer("/deleted_by/username")
-                .or_else(|| data.pointer("/moderator/username"))
-                .and_then(Value::as_str)
-            {
+            let ai_moderated = data["aiModerated"]
+                .as_bool()
+                .or_else(|| data["ai_moderated"].as_bool())
+                .unwrap_or(false);
+            args.insert("aiModerated".into(), ai_moderated.into());
+            let deleter = data
+                .get("deleted_by")
+                .or_else(|| data.get("moderator"))
+                .filter(|by| !is_anonymous_moderator(by))
+                .and_then(|by| by["username"].as_str())
+                .filter(|s| !s.is_empty());
+            if let Some(deleted_by) = deleter {
                 args.insert("deletedBy".into(), deleted_by.into());
             }
             kick(
@@ -2310,10 +2477,17 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
             );
             kick_user(&mut args, &data["user"]);
             let by = &data["banned_by"];
-            args.insert("createdById".into(), by["id"].clone());
-            args.insert("createdByUsername".into(), by["slug"].clone());
-            args.insert("createdByDisplayName".into(), by["username"].clone());
-            args.insert("bannedBy".into(), by["username"].clone());
+            if is_anonymous_moderator(by) {
+                args.insert("createdById".into(), Value::Null);
+                args.insert("createdByUsername".into(), "".into());
+                args.insert("createdByDisplayName".into(), "".into());
+                args.insert("bannedBy".into(), "".into());
+            } else {
+                args.insert("createdById".into(), by["id"].clone());
+                args.insert("createdByUsername".into(), by["slug"].clone());
+                args.insert("createdByDisplayName".into(), by["username"].clone());
+                args.insert("bannedBy".into(), by["username"].clone());
+            }
             args.insert("createdAt".into(), now().into());
             args.insert("reason".into(), data["reason"].clone());
             args.insert("expiresAt".into(), data["expires_at"].clone());
@@ -2694,6 +2868,7 @@ mod tests {
                         refresh_token: "managed-refresh".into(),
                         expires_at: 1,
                         managed: true,
+                        ..Default::default()
                     },
                     ..Default::default()
                 });
@@ -2763,6 +2938,7 @@ mod tests {
                         expires_at: u64::MAX,
                         refresh_token: "unused".into(),
                         managed: false,
+                        ..Default::default()
                     },
                     ..Default::default()
                 });
@@ -2794,6 +2970,7 @@ mod tests {
                         refresh_token: "original".into(),
                         expires_at: 1,
                         managed: false,
+                        ..Default::default()
                     },
                     ..Default::default()
                 });
@@ -3416,6 +3593,7 @@ mod tests {
                     refresh_token: String::new(),
                     expires_at: 0,
                     managed: false,
+                    ..Default::default()
                 },
             }),
             ..Default::default()
@@ -3437,6 +3615,7 @@ mod tests {
                 refresh_token: String::new(),
                 expires_at: 0,
                 managed: false,
+                ..Default::default()
             },
         });
         let token_bot2 = cfg.bot.as_ref().map(|b| b.token.access_token.clone());
@@ -3548,6 +3727,80 @@ mod tests {
         assert!(edited_tags(&json!({"data":[{"tags":vec!["a";10]}]}), "b", true).is_err());
     }
 
+    /// Answers each request in turn with the next raw response; returns what it was sent.
+    async fn http_replies(replies: &[&'static str]) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let replies = replies.to_vec();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (base, server)
+    }
+
+    #[test]
+    fn rate_limited_chat_is_retried_and_a_refused_message_is_an_error() {
+        crate::engine::tests::run(async {
+            const BUSY: &str =
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const SENT: &str =
+                "HTTP/1.1 200 OK\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"data\":{\"is_sent\":true}}";
+            const DROPPED: &str =
+                "HTTP/1.1 200 OK\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"data\":{\"is_sent\":false}}";
+            const LATER: &str =
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let body = json!({"content": "hi"});
+            let (base, server) = http_replies(&[BUSY, SENT]).await;
+            assert_eq!(super::post_chat(&base, "t", &body).await, Ok(()));
+            assert_eq!(server.await.unwrap().len(), 2);
+            // Three tries, then the refusal.
+            let (base, server) = http_replies(&[BUSY, BUSY, BUSY]).await;
+            assert!(super::post_chat(&base, "t", &body).await.unwrap_err().contains("429"));
+            assert_eq!(server.await.unwrap().len(), 3);
+            // A long wait fails at once.
+            let (base, server) = http_replies(&[LATER]).await;
+            assert!(super::post_chat(&base, "t", &body).await.unwrap_err().contains("429"));
+            server.await.unwrap();
+            let (base, server) = http_replies(&[DROPPED]).await;
+            assert_eq!(
+                super::post_chat(&base, "t", &body).await,
+                Err("Kick did not send the chat message".into())
+            );
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn introspection_reports_granted_scopes_and_missing_ones_are_noticed() {
+        use super::*;
+        crate::engine::tests::run(async {
+            const ACTIVE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 53\r\nConnection: close\r\n\r\n{\"data\":{\"active\":true,\"scope\":\"user:read ads:read\"}}";
+            const DEAD: &str =
+                "HTTP/1.1 200 OK\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"data\":{\"active\":false}}";
+            let (base, server) = http_replies(&[ACTIVE, DEAD]).await;
+            assert_eq!(granted_scopes(&base, "secret").await, Ok("user:read ads:read".into()));
+            assert!(granted_scopes(&base, "secret").await.is_err());
+            let seen = server.await.unwrap();
+            assert!(seen[0].starts_with("POST ") && seen[0].contains("Authorization: Bearer secret"));
+        });
+        let token = |scopes: &str| KickToken {
+            scopes: scopes.into(),
+            ..Default::default()
+        };
+        assert!(!token("").lacks_new_scopes(), "unknown is not missing");
+        assert!(token("user:read ads:read").lacks_new_scopes());
+        assert!(!token(KICK_SCOPES).lacks_new_scopes());
+    }
+
     #[test]
     fn kick_ads_and_tags_metadata() {
         assert!(super::KICK_SCOPES.contains("ads:read"));
@@ -3600,5 +3853,56 @@ mod tests {
         assert_eq!(0u64.clamp(7, 90), 7);
         assert_eq!(30u64.clamp(7, 90), 30);
         assert_eq!(120u64.clamp(7, 90), 90);
+    }
+
+    #[test]
+    fn anonymous_kick_moderator_is_hidden_and_ai_moderated_is_recorded() {
+        crate::engine::tests::run(async {
+            let mut del_action = crate::engine::tests::action("del", "Del", json!([]));
+            del_action["triggers"] = json!([{"type": T_KICK_MESSAGE_DELETED}]);
+            let mut ban_action = crate::engine::tests::action("ban", "Ban", json!([]));
+            ban_action["triggers"] = json!([{"type": T_KICK_USER_TIMED_OUT}]);
+            let engine = crate::engine::tests::engine(json!({"actions": [del_action, ban_action]}));
+            engine.change(|c| c.kick.channel = "chan".into());
+            handle_kick_event(
+                &engine,
+                "chan",
+                "App\\Events\\MessageDeletedEvent",
+                &json!({"message": {"id": "m-ai"}, "aiModerated": true}),
+            );
+            handle_kick_event(
+                &engine,
+                "chan",
+                "App\\Events\\UserBannedEvent",
+                &json!({
+                    "user": {"id": 55, "username": "troll", "slug": "troll"},
+                    "banned_by": {"id": 0, "username": "moderator", "slug": "moderator"},
+                    "permanent": false,
+                    "duration": 5,
+                    "reason": "spam"
+                }),
+            );
+            crate::engine::tests::settle().await;
+            let history = engine.history();
+            assert_eq!(history.len(), 2);
+            let del = history.iter().find(|h| h.name == "Del").unwrap();
+            assert_eq!(del.args["aiModerated"], true);
+            assert!(del.args.get("deletedBy").is_none());
+            let ban = history.iter().find(|h| h.name == "Ban").unwrap();
+            assert_eq!(ban.args["bannedBy"], "");
+            assert_eq!(ban.args["createdByDisplayName"], "");
+            assert_eq!(ban.args["createdById"], Value::Null);
+        });
+    }
+
+    #[test]
+    fn kick_chat_message_limits_are_checked_before_sending() {
+        assert!(validate_chat_message("hello").is_ok());
+        assert!(validate_chat_message("   ").is_err());
+        assert!(validate_chat_message(&"a".repeat(MAX_CHAT_CHARS)).is_ok());
+        assert!(validate_chat_message(&"a".repeat(MAX_CHAT_CHARS + 1)).is_err());
+        // 500 4-byte emoji = 2000 bytes (ok), 513 4-byte emoji exceeds both chars and bytes;
+        // 500 4-byte emoji stays under 2048 bytes.
+        assert!(validate_chat_message(&"😀".repeat(500)).is_ok());
     }
 }

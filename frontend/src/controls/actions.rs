@@ -44,7 +44,6 @@ pub struct ActionsPage {
     /// The button that asked for a picker, and its row.
     asked: Option<(Value, Option<Node>)>,
     select_after: Option<String>,
-    error: Option<crate::error::StreamerzError>,
     _subscriptions: Vec<Subscription>,
     /// The open action's panes' subscriptions, dropped with the panes.
     editor_subscriptions: Vec<Subscription>,
@@ -83,7 +82,6 @@ impl ActionsPage {
             picker_choice: String::new(),
             asked: None,
             select_after: None,
-            error: None,
             _subscriptions: vec![subscription],
             editor_subscriptions: Vec::new(),
         };
@@ -276,7 +274,6 @@ impl ActionsPage {
                 "actionId": action, "code": code, "id": format!("{}:act", self.route)}),
             );
         }
-        self.error = None;
         cx.notify();
     }
 
@@ -419,7 +416,7 @@ impl ActionsPage {
                     });
                 }
             } else {
-                self.error = Some(err);
+                super::notice::raise(&err, window, cx);
             }
             cx.notify();
             return false;
@@ -450,7 +447,6 @@ impl ActionsPage {
                         window.push_notification(message.to_owned(), cx);
                     }
                 }
-                self.error = None;
                 self.select_after = value["saved"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                 // Back to Templates, and any other operation that leads to another page.
                 if let Some(page) = value["navigate"].as_str() {
@@ -474,6 +470,9 @@ impl Render for ActionsPage {
                 SIDEBAR_WIDTH
             };
         let stacked = content < 760.;
+        // Stacked, the sub-actions take the room the rest of the page leaves, and never less than a few rows
+        // under their search box and buttons.
+        let subs_height = (f32::from(window.viewport_size().height) - 640.).max(340.);
         let idle = !self.model["actions"]["editor"].is_object();
         // The frame's left and right padding is outside the page: widths follow from it.
         let inner = content - 2. * PAGE_PAD_X;
@@ -495,7 +494,7 @@ impl Render for ActionsPage {
                 cx,
             )
         });
-        let mut column = div()
+        let column = div()
             .absolute()
             .top_0()
             .left_0()
@@ -507,9 +506,6 @@ impl Render for ActionsPage {
             .text_size(px(FONT_BODY))
             .line_height(px(LINE_BODY))
             .gap(px(SPACE_SM));
-        if let Some(err) = &self.error {
-            column = column.child(super::notice::error(err, cx));
-        }
         if idle {
             return div()
                 .relative()
@@ -636,8 +632,13 @@ impl Render for ActionsPage {
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_h(px(if stacked { 100. } else { 200. }))
+                        .map(|subs| {
+                            if stacked {
+                                subs.h(px(subs_height)).flex_shrink_0()
+                            } else {
+                                subs.flex_1().min_h(px(200.))
+                            }
+                        })
                         .child(subs.clone()),
                 )
                 .when(!idle, |right| {
@@ -711,6 +712,7 @@ impl Render for ActionsPage {
 mod tests {
     use super::ActionsPage;
     use crate::controls::tree::tests::{is_visible_empty, matching_ids, search_input};
+    use gpui_kit::component::WindowExt;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use gpui_kit::{
         div, px, size, AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
@@ -781,8 +783,8 @@ mod tests {
             page.update(cx, |page, cx| page.apply("picker-form:101", reply, window, cx));
             window.render_frame(cx);
             assert!(
-                page.read(cx).error.is_none(),
-                "not on the page, hidden under the dialog"
+                window.notifications(cx).is_empty(),
+                "not raised on the page, hidden under the dialog"
             );
             let (inside, error) = (window.find("picker").bounds(), window.find("validation-error").bounds());
             assert!(
@@ -846,9 +848,14 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(
+                window.notifications(cx).len(),
+                1,
+                "the error is raised with no action open"
+            );
             assert!(
-                window.try_find("validation-error").is_some(),
-                "the error shows with no action open"
+                window.try_find("validation-error").is_none(),
+                "never a card on the page"
             );
             // The tree knows its width: four buttons don't fit on one line here, so they wrap.
             let (first, last) = (
@@ -969,5 +976,62 @@ mod tests {
             assert_eq!(matching_ids(triggers_pane.read(cx), cx), vec!["t:1"]);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn in_a_narrow_window_the_sub_actions_are_still_seen(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let buttons: Vec<_> = ["add", "edit", "toggle", "delete", "undo", "redo", "help", "test"]
+            .map(|id| json!({"id": format!("sub-{id}"), "label": id}))
+            .into();
+        let model = json!({"actions": {
+            "tree": {"title": "Actions", "nodes": [{"id": "a:1", "kind": "action", "label": "Shoutout"}], "buttons": []},
+            "editor": {
+                "actionId": "1",
+                "title": "Shoutout",
+                "detail": {"title": "Shoutout", "text": "1 sub-action"},
+                "triggers": {"title": "Triggers", "nodes": [], "buttons": []},
+                "subs": {
+                    "title": "Sub-actions",
+                    "searchHint": "Search sub-actions…",
+                    "nodes": [{"id": "s:1", "kind": "sub", "label": "Send Message"}],
+                    "buttons": buttons
+                }
+            }
+        }});
+        for (width, height) in [(540., 700.), (900., 1000.)] {
+            let model = model.clone();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(width), px(height)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let page = cx.new(|cx| ActionsPage::new(model, "actions".into(), window, cx));
+                        cx.new(|_| ActionsHost(page))
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                // A row is only drawn when the list has room for it; a few more fit before the buttons.
+                let row = window.find("subs-row-0").bounds();
+                let button = window.find("subs-sub-add-0").bounds();
+                assert!(button.top() - row.top() > px(140.), "{width}: {row:?}, {button:?}");
+            })
+            .unwrap();
+        }
     }
 }

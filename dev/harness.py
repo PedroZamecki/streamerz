@@ -3,6 +3,9 @@ port and instance checks that keep a test from driving an instance that is not i
 import base64, json, os, socket, struct
 
 PORT = int(os.environ.get("STREAMERZ_SMOKE_PORT", "8095"))
+# A test window never opens on the desktop someone is using: under a Wayland session it goes to the hidden display.
+if os.environ.get("WAYLAND_DISPLAY"):
+    os.environ["DISPLAY"] = ":99"
 env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(PORT))
 env.pop("WAYLAND_DISPLAY", None)
 
@@ -57,6 +60,31 @@ class Ws:
             hdr = bytes([0x81, 0x80 | 127]) + struct.pack(">Q", size)
         self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
         return self.read()
+
+
+def windows_use(pid):
+    """A process on Windows: the seconds of processor it took so far, the memory it is in and the memory of its
+    own, in KiB. Windows takes the first back from an idle program, so only the second says what it holds."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Memory(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD), *((name, ctypes.c_size_t) for name in (
+            "peak", "working", "peak_paged", "paged", "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile"))]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    process = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, pid))
+    if not process:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        times, memory = [wintypes.FILETIME() for _ in range(4)], Memory(size=ctypes.sizeof(Memory))
+        if not kernel.GetProcessTimes(process, *map(ctypes.byref, times)) or not kernel.K32GetProcessMemoryInfo(
+                process, ctypes.byref(memory), memory.size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in times[2:]) / 1e7, memory.working // 1024, memory.pagefile // 1024
+    finally:
+        kernel.CloseHandle(process)
 
 
 def require_free_port(port):

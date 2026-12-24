@@ -238,6 +238,7 @@ fn run_engine(s: &Value, name: String, http: Option<std::net::TcpListener>) -> O
         e.watchers();
         e.processes_sync();
         e.midi_sync();
+        e.recent_chat_sync();
         let mut failures = Vec::new();
         let mut sent: Vec<Value> = Vec::new();
         for (i, step) in s["steps"].as_array().into_iter().flatten().enumerate() {
@@ -568,6 +569,7 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Value>, String> {
 
 /// `Streamerz --scenario PATH...`: runs them all, prints each result; the exit code is how many failed.
 pub fn cli(paths: &[String]) -> i32 {
+    crate::fmt::read_alike();
     crate::set_quiet(true);
     let mut failed = 0;
     let mut total = 0;
@@ -639,13 +641,71 @@ mod tests {
         crate::set_quiet(false);
     }
 
-    /// Every file in tests/scenarios passes.
+    /// Every file in tests/scenarios passes. A scenario mostly waits on its timers and the engine's
+    /// state is global, so each file runs in a process of its own (this test binary, running
+    /// `scenario_file`), all at once: the whole suite took as long as the files one after another.
     #[test]
     fn scenarios() {
-        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scenarios");
-        let all = load(&dir).unwrap();
-        assert!(!all.is_empty(), "no scenarios in {}", dir.display());
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "no scenarios in {}", dir.display());
+        let me = std::env::current_exe().unwrap();
+        let children: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let child = std::process::Command::new(&me)
+                    .args([
+                        "--exact",
+                        "scenario::tests::scenario_file",
+                        "--ignored",
+                        "--test-threads",
+                        "1",
+                    ])
+                    .env(SCENARIO_FILE, file)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                (file, child)
+            })
+            .collect();
+        let mut bad = Vec::new();
+        for (file, child) in children {
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || !text.contains("1 passed") {
+                let err = String::from_utf8_lossy(&out.stderr);
+                bad.push(format!("{}:\n{text}{err}", file.display()));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} of {} scenario files failed:\n{}",
+            bad.len(),
+            files.len(),
+            bad.join("\n")
+        );
+    }
+
+    /// The file `scenarios` names in this variable.
+    const SCENARIO_FILE: &str = "STREAMERZ_SCENARIO_FILE";
+
+    /// One file's scenarios pass, in a process `scenarios` starts; with no file named it passes untried.
+    #[test]
+    #[ignore = "run by `scenarios`, one process per file"]
+    fn scenario_file() {
+        let Some(file) = std::env::var_os(SCENARIO_FILE) else {
+            return;
+        };
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let all = load(std::path::Path::new(&file)).unwrap();
+        assert!(!all.is_empty(), "no scenarios in {}", file.to_string_lossy());
         let mut bad = Vec::new();
         for s in &all {
             let o = run(s);

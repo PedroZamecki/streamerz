@@ -243,16 +243,19 @@ mod tests {
             assert!(catalog(0).get(key).is_some(), "tr(\"{key}\") is not in en_US.json");
         }
         for (key, _) in catalog(0).iter() {
-            // A key looked up as `format!("pear.type.{code}")` counts as used by its prefix.
-            let formatted = key
-                .rsplit_once('.')
-                .is_some_and(|(prefix, _)| code.contains(&format!("\"{prefix}.{{")));
-            if key != "locale.name" && !formatted {
-                assert!(
-                    code.contains(&format!("\"{key}\"")),
-                    "\"{key}\" is in en_US.json but unused"
-                );
+            if key == "locale.name" || code.contains(&format!("\"{key}\"")) {
+                continue;
             }
+            // A key looked up as `format!("pear.type.{code}")` counts as used by its prefix, and one of a
+            // family (`format!("ai.recipe.{id}.{part}")`) by the prefix of the family.
+            let formatted = key.match_indices('.').any(|(at, _)| {
+                let whole = !key[at + 1..].contains('.');
+                let start = format!("\"{}.{{", &key[..at]);
+                code.split(&start)
+                    .skip(1)
+                    .any(|rest| whole || rest.split_once('}').is_some_and(|(_, after)| after.starts_with('.')))
+            });
+            assert!(formatted, "\"{key}\" is in en_US.json but unused");
         }
     }
 

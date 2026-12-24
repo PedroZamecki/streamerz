@@ -125,7 +125,7 @@ def main():
     # A settings file or a database must never be tracked, whatever its content.
     names = git(*scope, "--name-only", "--diff-filter=ACMRT", "-z", *(("--format=",) if history else ()))
     for name in sorted(set(names.split("\0"))):
-        if Path(name).name in {"streamerz.json", "streamerz.json.bak", "community.json", ".env"}:
+        if Path(name).name in {"streamerz.json", "streamerz.json.bak", "community.json", "community.changes", ".env"}:
             found.append((repr(name), "A private file"))
     for where, rule in found:
         print(f"{rule}: {where}")

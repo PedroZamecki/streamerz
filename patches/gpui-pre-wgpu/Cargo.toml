@@ -130,6 +130,11 @@ features = [
     "const_new",
 ]
 
+# Images that change by themselves (Streamerz patch).
+[target.'cfg(target_os = "linux")'.dependencies.streamerz-live]
+version = "0.0.0"
+path = "../../crates/streamerz-live"
+
 [dependencies.swash]
 version = "0.2.6"
 
@@ -140,6 +145,11 @@ default-features = false
 
 [dependencies.unicode-segmentation]
 version = "1.10"
+
+# Already in the build through wgpu (same version): `external` asks the driver what it can open.
+[target.'cfg(target_os = "linux")'.dependencies.ash]
+version = "0.38"
+default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.wgpu]
 version = "30.0.1"

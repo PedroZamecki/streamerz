@@ -139,3 +139,32 @@ None beyond the ones every trigger gets: `triggerId`, `triggerName`, `triggerCat
 ### When
 
 When the connection signs in, or an `authenticated` event arrives on the webhook. It fires together with Connected.
+
+## Redemption
+
+- Kind: trigger
+- Code: 1206
+- Type: StreamElementsRedemption
+- Category: Donations & Shops/StreamElements
+- Needs: a StreamElements token on the Donations page, or the HTTP server for webhooks
+
+Starts an action when a viewer redeems a StreamElements loyalty store item.
+
+### Fields
+
+None.
+
+### Arguments
+
+- `redemptionUsername`: the name of the viewer who redeemed the item.
+- `redemptionAvatar`: the viewer's avatar URL, if supplied.
+- `redemptionItem`: the redeemed store item name.
+- `redemptionAmount`: the points cost of the redemption.
+- `redemptionMessage`: the viewer's input or message, if any.
+- `redemptionId`: the redemption event ID, if supplied.
+- `isTest`: true for test alerts and emulated events.
+- Plus `triggerId`, `triggerName`, `triggerCategory` and `eventSource`.
+
+### When
+
+Each loyalty store `redemption` event from StreamElements.

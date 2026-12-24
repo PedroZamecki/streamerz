@@ -5,7 +5,7 @@
 <title>Alert box</title>
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; color: var(--text, #fff); }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: var(--text, #fff); }
 
   /* Where alerts show: one of nine places, moved by the offsets. */
   #stage { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 1em; padding: 2em;
@@ -19,8 +19,8 @@
 
   .alert { position: relative; display: flex; align-items: center; gap: 1em; max-width: min(36em, 100%);
     box-sizing: border-box; text-align: center; flex-direction: column; }
-  .alert.card { padding: 1em 1.4em; border-radius: var(--radius, 18px); background: var(--card, #18181bd9);
-    box-shadow: 0 .4em 1.4em rgba(0, 0, 0, .45); }
+  .alert.card { padding: 1em 1.4em; border-radius: var(--radius, 8px); background: var(--card, #18181bd9);
+    box-shadow: 0 .22em 0 rgba(0, 0, 0, .38); }
   .alert.beside-left { flex-direction: row; text-align: left; }
   .alert.beside-right { flex-direction: row-reverse; text-align: right; }
   .alert.behind { display: grid; place-items: center; }
@@ -31,12 +31,12 @@
   .words { min-width: 0; }
   .beside-left .words, .beside-right .words { flex: 1 1 auto; min-width: min(14em, 60vw); }
   .title { font-size: 1.6em; font-weight: 800; line-height: 1.2; overflow-wrap: break-word; }
-  .title .hl { color: var(--accent, #a78bfa); }
-  .said { margin-top: .35em; font-size: 1em; line-height: 1.35; opacity: .9; overflow-wrap: break-word; }
+  .title .hl { color: var(--accent, #d9402a); }
+  .said { margin-top: .35em; font-family: Gabarito, sans-serif; font-weight: 500; font-size: 1em; line-height: 1.35; opacity: .9; overflow-wrap: break-word; }
   .sz-emote { height: 1.5em; vertical-align: -.4em; }
   .outline .title, .outline .said { -webkit-text-stroke: .06em var(--stroke, #000); paint-order: stroke fill;
     text-shadow: 0 .08em .25em rgba(0, 0, 0, .6); }
-  .count { display: inline-block; margin-left: .3em; color: var(--accent, #a78bfa); }
+  .count { display: inline-block; margin-left: .3em; color: var(--accent, #d9402a); }
   .count.bump { animation: bump .3s ease; }
   [hidden] { display: none !important; }
 
@@ -407,7 +407,7 @@ function look(s) {
   root.setProperty("--radius", (Number(s.radius) || 0) + "px");
   root.setProperty("--media", (Number(s.mediaSize) || 12) + "em");
   root.setProperty("--ms", (Number(s.animMs) || 600) + "ms");
-  root.setProperty("--accent", s.accentColor || "#a78bfa");
+  root.setProperty("--accent", s.accentColor || "#d9402a");
   extra.textContent = s.extraCss || "";
 }
 

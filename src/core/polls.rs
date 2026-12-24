@@ -535,10 +535,10 @@ fn model(seen: &Seen) -> Vec<Value> {
     );
     poll_table["intro"] = tr("polls.hint").into();
     if !seen.ready.iter().any(|ready| *ready) {
-        poll_table["actions"].as_array_mut().unwrap().push(json!({
-            "id": "accounts", "label": tr("nav.page.accounts"), "icon": "user", "top": true,
-            "navigate": "Accounts", "needs": "none"
-        }));
+        if let Some(actions) = poll_table["actions"].as_array_mut() {
+            actions.retain(|action| action["id"] != "refresh");
+            actions.push(super::pages::accounts_button());
+        }
     }
     poll_table["status"] = json!({"health": health, "text": text});
     let prediction_table = table(

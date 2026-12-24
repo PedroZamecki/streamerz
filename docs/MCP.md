@@ -113,6 +113,14 @@ browser setup. `tiktok_gifts` reads
 the connected TikTok room's discovered gift catalog (and refreshes it through the
 browser account when `refresh: true` is passed).
 
+## Modules and add-ons
+
+`modules` lists the platforms, stream apps and services with whether each is on, connected and used by an action;
+with `module` and `on` it turns one on or off. Turning off one in use asks the user in the window first.
+`addons` lists the parts with a release of their own (the browser extension, the OBS module), checks for new
+versions and installs them. `cancel` stops a download. Placing files in OBS always asks the user. The Add-ons page
+is the `addons` domain of `core_view`, with the voices too.
+
 ## Development and failures
 
 Start the app with `STREAMERZ_DEV=1` for `status`, `log`, `fire_trigger`,
@@ -237,3 +245,78 @@ options through `entity_form` and `edit_entity`. YouTube category and privacy al
 `stream_info`. Use the field indexes and choices returned by the form. Twitch content labels are
 booleans; omitted fields keep their current values. The dev `ui` command `form KIND` opens a real core
 form on the current sections page, allowing offline layout checks without connecting an account.
+
+## Stream Studio, Overlay Studio and Assistant context (1.16.0)
+
+- `catalog`: searches pages, actions, commands, connections, overlays and quick tools (the same index
+  as the `Ctrl+K` Command Palette).
+- `recipes`: ready-made jobs with their steps (a whole look, alerts, a chat box, a command, song requests, a
+  check before going live...). Without arguments it lists them; with `id` it gives one with its steps.
+  When one matches the request, follow it. See [ASK-AI.md](ASK-AI.md).
+- `ai_context`: returns the redacted page/app summary prepared for [Ask AI](ASK-AI.md). Secrets,
+  credentials, file paths and OBS captures are excluded by design.
+- `stream_studio`: reads the connected OBS Studio state for Stream Studio (horizontal and Aitum Vertical
+  canvases, scenes, layers, audio mixer, multistream destinations, Plugin Doctor checks and cutout wizard
+  state) without capturing OBS frames.
+- `obs_lighter`: `check` (what can make OBS lighter: overlay pages nothing changes as a looping film or a
+  picture, and settings that cost for nothing), `list`, `apply` and `undo` with `ids`, `again` (a film whose
+  overlay changed since) and `stop`. `check` changes nothing in OBS. A film can have a `sound`. Refused while OBS
+  is live or recording. The recipe `lighter` has the steps.
+- `obs_transitions`: `list` (the transitions, the one in use, its time and each scene's own), `use`, `duration`,
+  `scene` (one scene's own), `set` (settings of one), `remove`, `preview` and `stinger`. A stinger comes from a
+  style with colours, words, a picture and a sound, or from a page of your own in `html`. `preview` answers with
+  its frames as a picture and `coveredAtCut`, and needs no OBS. `set`, `remove` and `stinger` need the Streamerz
+  module to add or remove a transition; without it a stinger's file is made and an existing stinger takes it.
+  With a vertical canvas `list` has `vertical`, and all of these keep it in step while its `follows` is true
+  (`stream_action` `studio.preview` with `verticalTransitions` false keeps the two apart); `canvas` `vertical` is
+  for that one alone. The recipe `transitions` has the steps.
+- `stream_action`: executes validated Stream Studio mutations (scene switch, layer visibility/lock/order,
+  audio mute/volume, output start/stop, cutout wizard steps) using idempotent `requestId` tokens.
+  Read `stream_studio` first. Use its connectionId, generation and revision. Inspect the target
+  canvasId and sceneId before writing. `scene.create` inspects a new scene on that canvas.
+  `scene.inspect` takes the scene itemId and canvasId, leaving the other canvas and both outputs alone.
+  Reuse an input with `layer.create` and kind `existing`, then crop the copy with `layer.transform`
+  using op `patch` and cropLeft, cropTop, cropRight and cropBottom in source pixels. `layer.create`
+  accepts the options under `studio.create`. For `filter.create`, pass the layer ID as itemId
+  and include name and a preset ID from `studio.filterPresets` in value. Refresh before toggling
+  `filter.enabled` with the new filter ID. A source filter affects all scenes sharing that source.
+  `layer.edit` updates source content by kind. `layer.rename` renames the shared input.
+  `layer.duplicate` adds an item referencing that input. `scene.rename` takes a new name.
+  Ask before using `confirm: true` for `layer.remove`, `scene.remove` or `filter.remove`.
+  Removing the last item can remove the input. Filters take a sourceId and a filter itemId.
+  `scene.link` takes a main scene itemId, vertical canvasId and verticalId. Pass null for
+  verticalId to unlink. Links follow program changes while connected, even with Stream closed.
+  With the module and Aitum Vertical, OBS stores the link and switches independently.
+  Otherwise Streamerz stores it by UUID. To transfer a local pair, check `studio.module.adopt`
+  and use `scene.link` with that pair and `adopt: true`. A conflict keeps the local pair.
+- Inspect `studio.module` for setup and loaded capabilities. Use `doctor.module` to check disk
+  even offline. After consent, `doctor.install` opens a private review in the Streamerz window.
+  Leave restarting OBS to the user when outputs are idle. Verify with `doctor.check` on reconnect.
+- For a live HUD, inspect the scene containing the master to obtain its size. Call
+  `cutout.begin` with sourceId, canvasId and sceneId. Use the draftId as itemId and its revision
+  for `cutout.update` with changes.regionPreset set to `champion`, `abilities` or `hotbar`.
+  Adjust the region to the actual HUD scale. Check the carrier, mask, warnings and live state from
+  `cutout.plan`. Only after review, use the returned revision and planId for `cutout.apply`.
+  Keep the receiptId for undo. Source Clone and Advanced Masks let the user adjust a live copy in OBS.
+- `studio.profile` in `stream_action` samples OBS sources and filters on request.
+  See [the Streamerz module for OBS](OBS-MODULE.md) for installation and timing limits.
+- `overlay_add_to_obs` accepts connectionId, scene name and the vertical canvasUuid where applicable.
+  A missing explicit destination fails. Omitting all destination fields targets the program scene.
+  For independent chat, alerts and frame sources, install the `studio` example and select a page
+  and its declared style in `layer.create`. Reuse each input across layouts when the content matches.
+  Check long names, overlapping alerts, face clearance, contrast and HUD visibility at both sizes.
+  A schematic preview alone cannot tell whether a real game element is covered.
+- `overlay_look`: My look, the streamer's name, socials, colours and fonts that every overlay follows, and the fonts that come with Streamerz.
+- `overlay_art`: searches free pictures (public domain and CC0, from Openverse and the Cleveland Museum of Art, on one numbered picture), puts one into an overlay, cut out of its paper if asked, and brings any font of Google Fonts, with their credits.
+- `overlay_palette`: extracts dominant brand colors from an image or returns WCAG 2.2 contrast ratios and
+  built-in palette presets.
+- `overlay_generate`: creates a new overlay from one of the 8 built-in templates (16:9 or 9:16) with
+  chosen palette colors and settings.
+- `overlay_duplicate`: clones an existing overlay (including unsaved inline code drafts) under a new name.
+- `overlay_history`: lists, previews or restores bounded per-overlay checkpoints (up to 10 checkpoints per
+  overlay within a shared 4 MiB undo+redo memory cap).
+- `overlay_frames`: renders a timed contact sheet of overlay frames in headless Chromium to check animations,
+  text overflow and runtime errors.
+- `kick_follows` adds `test_relay` and `forget_relay_secret` for the Custom VPS relay, and `core_action`
+  on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
+  `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.

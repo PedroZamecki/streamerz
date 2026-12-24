@@ -27,6 +27,11 @@ pub const DOMAINS: &[&str] = &[
     "crashes",
     "backups",
     "mcp",
+    "stream",
+    "moderation",
+    "rewards",
+    "overlays",
+    "sounds",
 ];
 
 /// The address a local MCP client uses to reach the configured WebSocket listener.
@@ -44,6 +49,18 @@ pub(crate) fn mcp_url(host: &str, port: u64, path: &str) -> String {
 }
 
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
+    // These are read as their pages show them (nothing is fetched to read them).
+    let page = match domain {
+        "stream" => Some(super::stream::read(engine, false)),
+        "moderation" => Some(super::moderation::read(engine)),
+        "rewards" => Some(super::rewards::read(engine)),
+        "overlays" => Some(super::overlays::read(engine, "overlays")),
+        "sounds" => Some(super::sounds::read(engine)),
+        _ => None,
+    };
+    if let Some(page) = page {
+        return Ok(json!({"domain": domain, "data": page?}));
+    }
     let config = engine.config();
     let data = match domain {
         // A protected template's actions are read as what anyone may see of them.
@@ -73,7 +90,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             json!({"generation": generation, "reset": reset, "lines": lines})
         }
         "polls" => json!(engine.chat_polls().iter().map(|poll| json!({"platform": poll.platform, "id": poll.id, "title": poll.title, "prediction": poll.prediction, "choices": poll.choices, "ends": poll.ends, "over": poll.over})).collect::<Vec<_>>()),
-        "accounts" => json!(crate::engine::chatlog::PLATFORMS.iter().map(|platform| json!({
+        "accounts" => json!(super::modules::platforms(&config).iter().map(|platform| json!({
             "platform": platform, "channel": engine.broadcaster(platform), "connected": engine.chat_connected(platform),
         })).collect::<Vec<_>>()),
         "servers" => json!({

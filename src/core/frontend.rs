@@ -210,6 +210,8 @@ impl Changes {
             // Another copy was started: the window comes to the front.
             Event::Show => 128,
             Event::Preview => 256,
+            Event::Assistant => 512,
+            Event::Ask => 1024,
             Event::Toggle | Event::Reopen | Event::Restart | Event::Quit => return,
         };
         self.topics.fetch_or(bit, Ordering::Release);
@@ -250,6 +252,8 @@ fn topic_names(topics: u32, tab: &str) -> Vec<&'static str> {
         (32, "prompts"),
         (128, "raise"),
         (256, "preview"),
+        (512, "assistant"),
+        (1024, "ask"),
     ]
     .into_iter()
     .filter_map(|(bit, name)| (topics & bit != 0).then_some(name))
@@ -484,6 +488,9 @@ impl Frontend {
             "event": "core.ready",
             "protocol": 1,
             "navigation": crate::core::navigation::snapshot(engine.config().workspace),
+            // The Ask AI button and its shortcuts exist only while the assistant is on.
+            "assistant": engine.config().ai_assistant.enabled,
+            "assistantStatus": super::ai_assistant::status(&engine),
             "title": crate::version(),
             "appearance": crate::host::appearance(&engine.config()),
             // The window reads the texts from the same program file: only the language goes.
@@ -507,6 +514,8 @@ impl Frontend {
         let mut opened = false;
         // The navigation goes again only when the workspace changes.
         let mut workspace = engine.config().workspace;
+        let mut assistant = engine.config().ai_assistant.enabled;
+        let mut status = super::ai_assistant::status(&engine);
         let result = async {
             send_frame(&mut self.input, &ready, "sending UI handshake").await?;
             let mut pending = std::collections::HashMap::<u64, tokio::sync::oneshot::Sender<String>>::new();
@@ -560,6 +569,18 @@ impl Frontend {
                             if topics & 1 != 0 && now != workspace {
                                 workspace = now;
                                 notification["navigation"] = crate::core::navigation::snapshot(now);
+                            }
+                            let on = engine.config().ai_assistant.enabled;
+                            if on != assistant {
+                                assistant = on;
+                                notification["assistant"] = on.into();
+                            }
+                            if topics & 512 != 0 || notification["assistant"].is_boolean() {
+                                let now = super::ai_assistant::status(&engine);
+                                if now != status {
+                                    notification["assistantStatus"] = now.clone();
+                                    status = now;
+                                }
                             }
                             send_frame(&mut self.input, &notification, "sending UI update").await?;
                         }

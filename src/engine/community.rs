@@ -1,6 +1,7 @@
 //! Quotes, credits, users and first words: Streamer.bot's quotes.dat (kept in the config), credits.cache
-//! and users.dat (kept in community.json next to it).
+//! and users.dat (kept in community.json next to it, with the latest changes in community.changes).
 
+mod journal;
 mod speakers;
 mod users;
 
@@ -65,13 +66,26 @@ pub struct Credits {
     redeems: BTreeMap<String, u64>,
     /// Unix seconds.
     last_write: u64,
+    /// Added since the last save, for the journal.
+    #[serde(skip)]
+    added: Vec<journal::Entry>,
+    /// Emptied since the last save: the journal can't say that.
+    #[serde(skip)]
+    replaced: bool,
 }
 
 impl Credits {
     fn add(&mut self, list: &str, name: &str, users: bool) {
         let to = if users { &mut self.users } else { &mut self.events };
-        let l = to.entry(list.into()).or_default();
-        l.add(name);
+        if !to.entry(list.into()).or_default().add(name) {
+            return;
+        }
+        let (list, name) = (list.to_string(), name.to_string());
+        self.note(if users {
+            journal::Entry::Spoke(list, name)
+        } else {
+            journal::Entry::Event(list, name)
+        });
     }
 
     /// Streamer.bot's GetCredits shape.
@@ -107,6 +121,10 @@ pub struct Community {
     /// previousActive, lastActive, exempt.
     users: Users,
     pub credits: Credits,
+    /// Names this very file, for the journal that follows it.
+    saved: String,
+    #[serde(skip)]
+    journal: journal::Journal,
     /// First Words: "platform:id" of who spoke since the last reset.
     #[serde(skip)]
     speakers: HashSet<String>,
@@ -258,6 +276,7 @@ impl Serialize for SavedUser<'_> {
 struct Snapshot<'a> {
     users: &'a Users,
     credits: &'a Credits,
+    saved: &'a str,
 }
 
 fn write_snapshot(path: &std::path::Path, value: &impl Serialize) -> std::io::Result<()> {
@@ -303,12 +322,6 @@ fn due(unsaved: u32, saved_at: u64, now: u64) -> bool {
     unsaved == 0 || now.saturating_sub(saved_at) >= 60
 }
 
-// Development-only ablation switch; production always uses borrowed serialization.
-fn legacy_save() -> bool {
-    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LEGACY.get_or_init(|| crate::brand::IS_DEV && std::env::var("STREAMERZ_MEMORY_SAVE").as_deref() == Ok("legacy"))
-}
-
 impl Engine {
     pub fn load_community(&self) {
         if self.memory_saver {
@@ -318,28 +331,49 @@ impl Engine {
     }
 
     fn load_community_from(&self, path: &std::path::Path) {
-        let loaded = std::fs::File::open(path).and_then(|input| {
-            serde_json::from_reader::<_, Community>(std::io::BufReader::new(input)).map_err(std::io::Error::from)
+        // Read whole: each record is kept as it is in the file, so this only copies them once.
+        let loaded = std::fs::read(path).and_then(|bytes| {
+            let community = serde_json::from_slice::<Community>(&bytes).map_err(std::io::Error::from)?;
+            Ok((community, bytes.len() as u64))
         });
         let mut c = match loaded {
-            Ok(c) => c,
+            Ok((mut c, len)) => {
+                c.replay(path, len);
+                c
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(error) => {
-                self.st.borrow_mut().community.read_failed = true;
-                crate::error(format!(
-                    "Cannot load community.json: {error}. Community saves are paused until restart."
-                ));
+                use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+                // Damaged: kept aside, and counted anew. One that can't be read may be fine, so it is
+                // left alone and nothing is saved over it.
+                let kept = if matches!(error.kind(), InvalidData | UnexpectedEof) {
+                    crate::keep_damaged(&journal::beside(path)).and_then(|()| crate::keep_damaged(path))
+                } else {
+                    Err(error)
+                };
+                self.st.borrow_mut().community.read_failed = kept.is_err();
+                crate::error(match kept {
+                    Ok(()) => "community.json is damaged: it is kept beside it as .damaged, and the community \
+                               is counted anew."
+                        .to_owned(),
+                    Err(error) => {
+                        format!(
+                            "Can't read community.json: {error}. The community isn't saved until Streamerz restarts."
+                        )
+                    }
+                });
                 return;
             }
         };
-        if unix().saturating_sub(c.credits.last_write) > STALE {
-            c.credits = Credits::default();
+        if c.credits.last_write != 0 && unix().saturating_sub(c.credits.last_write) > STALE {
+            c.credits.clear();
         }
-        c.saved_at = unix();
         self.st.borrow_mut().community = c;
+        // The file's text is gone, but the allocator keeps its room for later: 3.6 MB with 20,000 people.
+        crate::trim_memory();
     }
 
-    /// Write community.json now.
+    /// Write community.json now, whole.
     pub fn flush_community(&self) -> std::io::Result<()> {
         self.flush_community_to(&file())
     }
@@ -348,65 +382,50 @@ impl Engine {
         if self.memory_saver || self.st.borrow().community.read_failed {
             return Ok(());
         }
-        let result = {
+        let saved = super::uuid();
+        {
             let c = &self.st.borrow().community;
             write_snapshot(
                 path,
                 &Snapshot {
                     users: &c.users,
                     credits: &c.credits,
+                    saved: &saved,
                 },
-            )
-        };
-        if result.is_ok() {
-            let c = &mut self.st.borrow_mut().community;
-            c.saved_at = unix();
-            c.unsaved = 0;
+            )?;
         }
-        result
+        let c = &mut self.st.borrow_mut().community;
+        c.journal.written(path, saved);
+        c.saved_pending();
+        Ok(())
     }
 
-    /// Save according to the configured policy; explicit backups use the synchronous checked flush.
+    /// Everything in community.json itself, as on quit; nothing is written when it already is.
     pub fn save_community(&self) {
-        if self.memory_saver || self.st.borrow().community.read_failed {
-            return;
-        }
-        // Streaming bounds temporary storage to the writer buffer and avoids out-of-order writers.
-        // The buffered development path is retained only for reproducible memory experiments.
-        let buffered = crate::brand::IS_DEV && std::env::var("STREAMERZ_MEMORY_WRITE").as_deref() == Ok("buffered");
-        if !buffered && !legacy_save() {
-            let result = self.flush_community();
-            if result.is_err() {
-                crate::error(format!("can't save {}", file().display()));
-            }
-            return;
-        }
-        let text = {
-            let c = &mut self.st.borrow_mut().community;
-            c.saved_at = unix();
-            c.unsaved = 0;
-            if legacy_save() {
-                let mut users: Vec<Obj> = c.users.iter().collect();
-                users.iter_mut().for_each(shrink);
-                serde_json::to_vec(&json!({"users":users,"credits":c.credits})).unwrap_or_default()
-            } else {
-                serde_json::to_vec(&Snapshot {
-                    users: &c.users,
-                    credits: &c.credits,
-                })
-                .unwrap_or_default()
-            }
-        };
         let path = file();
-        std::thread::Builder::new()
-            .name("save-community".into())
-            .spawn(move || {
-                let Ok(_guard) = crate::dev_write_guard() else { return };
-                if crate::fileio::write_atomic(&path, &text).is_err() {
-                    crate::error(format!("can't save {}", path.display()));
-                }
-            })
-            .ok();
+        {
+            let c = &self.st.borrow().community;
+            if c.is_on_disk() && path.exists() {
+                return;
+            }
+        }
+        if self.flush_community_to(&path).is_err() {
+            crate::error(format!("can't save {}", path.display()));
+        }
+    }
+
+    /// Saves what changed: added to the journal, or everything when that can't tell it.
+    fn save_community_changes(&self, path: &std::path::Path) -> std::io::Result<()> {
+        {
+            let c = &mut self.st.borrow_mut().community;
+            if c.read_failed {
+                return Ok(());
+            }
+            if c.can_append() && c.append(path).is_ok() {
+                return Ok(());
+            }
+        }
+        self.flush_community_to(path)
     }
 
     /// Saved every 50 changes, on the first change a minute after the last save, on quit, and on a
@@ -422,7 +441,10 @@ impl Engine {
             due(c.unsaved, c.saved_at, unix())
         };
         if due && !cfg!(test) {
-            self.save_community();
+            let path = file();
+            if self.save_community_changes(&path).is_err() {
+                crate::error(format!("can't save {}", path.display()));
+            }
         }
     }
 
@@ -489,7 +511,7 @@ impl Engine {
     }
 
     pub fn reset_credits(self: &Rc<Self>) {
-        self.st.borrow_mut().community.credits = Credits::default();
+        self.st.borrow_mut().community.credits.clear();
         self.community_changed();
         crate::host::changed();
     }
@@ -623,7 +645,7 @@ impl Engine {
                 Leftover::Keep => c.users.edit_matching(of_old, archive),
                 Leftover::Delete => {
                     c.users.retain(|u| !of_old(u));
-                    c.credits = Credits::default();
+                    c.credits.clear();
                 }
                 Leftover::Move => {
                     let moved: Vec<Obj> = c.users.iter().filter(|u| of_old(u)).collect();
@@ -697,7 +719,7 @@ impl Engine {
             112 | 35024 => {
                 self.credit("rewardredemptions", &who);
                 if !who.is_empty() {
-                    *self.st.borrow_mut().community.credits.redeems.entry(who).or_default() += 1;
+                    self.st.borrow_mut().community.credits.redeemed(who);
                 }
             }
             _ => {
@@ -1181,23 +1203,224 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_community_survives_a_flush_and_a_repair_can_be_loaded() {
-        let dir = std::env::temp_dir().join(format!("streamerz-community-load-{}", crate::engine::uuid()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("community.json");
-        let damaged = b"{bad";
-        std::fs::write(&path, damaged).unwrap();
+    fn a_damaged_community_is_kept_aside_and_counting_goes_on() {
+        let (dir, path, _) = scratch();
+        std::fs::write(&path, b"{bad").unwrap();
+        let e = engine();
+        e.load_community_from(&path);
+        assert!(!e.st.borrow().community.read_failed);
+        assert_eq!(std::fs::read(dir.join("community.json.damaged")).unwrap(), b"{bad");
+        e.flush_community_to(&path).unwrap();
+        assert!(serde_json::from_reader::<_, Community>(std::fs::File::open(&path).unwrap()).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A folder where the file should be stands in for one the system won't let us read.
+    #[test]
+    fn a_community_that_cant_be_read_is_never_written_over() {
+        let (dir, path, _) = scratch();
+        std::fs::create_dir(&path).unwrap();
         let e = engine();
         e.load_community_from(&path);
         assert!(e.st.borrow().community.read_failed);
         e.flush_community_to(&path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), damaged);
-
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, br#"{"users":[],"credits":{}}"#).unwrap();
         e.load_community_from(&path);
         assert!(!e.st.borrow().community.read_failed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A folder of its own, with the paths of the file and of its journal.
+    fn scratch() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("streamerz-community-{}", crate::engine::uuid()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("community.json");
+        let changes = journal::beside(&path);
+        (dir, path, changes)
+    }
+
+    fn says(e: &Engine, id: &str) {
+        e.spoke(&Chat {
+            platform: "twitch".into(),
+            user_id: id.into(),
+            user: format!("Viewer{id}"),
+            ..Default::default()
+        });
+    }
+
+    fn counts(e: &Engine) -> Vec<(String, u64)> {
+        e.users()
+            .iter()
+            .map(|u| (s(u, "id").to_string(), n(u, "messages") as u64))
+            .collect()
+    }
+
+    fn loaded(path: &std::path::Path) -> Rc<Engine> {
+        let e = engine();
+        e.load_community_from(path);
+        e
+    }
+
+    #[test]
+    fn a_save_adds_only_what_changed_and_a_crash_loses_none_of_it() {
+        let (dir, path, changes) = scratch();
+        let e = engine();
+        for i in 0..300 {
+            says(&e, &i.to_string());
+        }
+        e.save_community_changes(&path).unwrap();
+        assert!(!changes.exists(), "nothing on disk to add to yet: written whole");
+        let whole = std::fs::read(&path).unwrap();
+
+        says(&e, "7");
+        says(&e, "7");
+        says(&e, "new");
+        e.record(112, &json!({"user": "Bo"}).as_object().cloned().unwrap());
+        e.record(101, &json!({"user": "Ana"}).as_object().cloned().unwrap());
+        e.save_community_changes(&path).unwrap();
+        e.record(112, &json!({"user": "Bo"}).as_object().cloned().unwrap());
+        says(&e, "7");
+        e.save_community_changes(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), whole, "the file itself is left alone");
+        let added = std::fs::read_to_string(&changes).unwrap();
+        assert_eq!(added.matches("\"user\":").count(), 3, "{added}");
+
+        // No quit: what a start after a crash finds.
+        let back = loaded(&path);
+        assert_eq!(counts(&back), counts(&e));
+        assert_eq!(back.credits(), e.credits());
+        assert_eq!(back.st.borrow().community.credits.redeems["Bo"], 2);
+        // The next save puts it all in the one file again.
+        says(&back, "8");
+        back.save_community_changes(&path).unwrap();
+        assert!(!changes.exists());
+        assert_eq!(counts(&loaded(&path)), counts(&back));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changes_never_go_on_a_file_they_do_not_follow() {
+        let (dir, path, changes) = scratch();
+        let e = engine();
+        says(&e, "1");
         e.flush_community_to(&path).unwrap();
-        assert!(serde_json::from_reader::<_, Community>(std::fs::File::open(&path).unwrap()).is_ok());
+        let first = std::fs::read(&path).unwrap();
+        says(&e, "1");
+        e.save_community_changes(&path).unwrap();
+        let old_changes = std::fs::read(&changes).unwrap();
+        // The program ended between writing the file and removing the changes already in it.
+        says(&e, "1");
+        e.flush_community_to(&path).unwrap();
+        assert!(!changes.exists());
+        std::fs::write(&changes, &old_changes).unwrap();
+        assert_eq!(counts(&loaded(&path)), [("1".into(), 3)]);
+        // A file an older version wrote has no name to follow.
+        std::fs::write(
+            &path,
+            br#"{"users":[{"id":"1","type":"twitch","messages":9}],"credits":{}}"#,
+        )
+        .unwrap();
+        let old = loaded(&path);
+        assert_eq!(counts(&old), [("1".into(), 9)]);
+        says(&old, "1");
+        old.save_community_changes(&path).unwrap();
+        assert!(!changes.exists());
+        // The very file they follow, put back.
+        std::fs::write(&path, first).unwrap();
+        std::fs::write(&changes, &old_changes).unwrap();
+        assert_eq!(counts(&loaded(&path)), [("1".into(), 2)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn half_written_changes_are_read_up_to_the_break() {
+        let (dir, path, changes) = scratch();
+        let e = engine();
+        says(&e, "1");
+        e.flush_community_to(&path).unwrap();
+        for id in ["1", "2", "3"] {
+            says(&e, id);
+            e.save_community_changes(&path).unwrap();
+        }
+        let whole = std::fs::read(&changes).unwrap();
+        for lost in [1, 20, 60] {
+            std::fs::write(&changes, &whole[..whole.len() - lost]).unwrap();
+            let back = loaded(&path);
+            assert_eq!(counts(&back)[..2], [("1".into(), 2), ("2".into(), 1)]);
+            // Nothing is added after the break, where it would never be read.
+            assert!(!back.st.borrow().community.can_append());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_changes_cannot_tell_is_saved_whole() {
+        let (dir, path, changes) = scratch();
+        let e = engine();
+        e.cfg.send_modify(|c| c.twitch.channel = "ana".into());
+        says(&e, "1");
+        e.record(101, &json!({"user": "Ana"}).as_object().cloned().unwrap());
+        e.flush_community_to(&path).unwrap();
+        // Credits emptied.
+        e.st.borrow_mut().community.credits.clear();
+        e.save_community_changes(&path).unwrap();
+        assert!(!changes.exists());
+        assert_eq!(loaded(&path).credits()["events"]["follows"], json!([]));
+        // The people of a channel deleted.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            e.cfg.send_modify(|c| c.twitch.channel = "bia".into());
+            e.channel_changed("twitch", "ana", Leftover::Delete);
+        });
+        e.save_community_changes(&path).unwrap();
+        assert!(!changes.exists() && !std::fs::read_to_string(&path).unwrap().contains("Viewer1"));
+        // More people than are worth telling one by one.
+        for i in 0..users::MANY + 5 {
+            says(&e, &format!("x{i}"));
+        }
+        assert!(e.st.borrow().community.credits.added.is_empty());
+        e.save_community_changes(&path).unwrap();
+        assert!(!changes.exists());
+        assert_eq!(loaded(&path).st.borrow().community.users.len(), users::MANY + 5);
+        // The changes grown past the file they follow.
+        for _ in 0..3000 {
+            for i in 0..5 {
+                says(&e, &format!("x{i}"));
+            }
+            e.save_community_changes(&path).unwrap();
+        }
+        assert!(std::fs::metadata(&changes).map_or(0, |m| m.len()) < 600 * 1024);
+        let back = loaded(&path);
+        assert_eq!(back.st.borrow().community.users.len(), users::MANY + 5);
+        let messages = |e: &Engine| {
+            e.st.borrow()
+                .community
+                .users
+                .iter()
+                .map(|u| n(&u, "messages") as u64)
+                .sum::<u64>()
+        };
+        assert_eq!(messages(&back), (users::MANY + 5 + 3000 * 5) as u64);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changes_that_cannot_be_written_are_kept_for_a_whole_save() {
+        let (dir, path, changes) = scratch();
+        let e = engine();
+        says(&e, "1");
+        e.flush_community_to(&path).unwrap();
+        // A folder in the journal's place.
+        std::fs::create_dir(&changes).unwrap();
+        says(&e, "2");
+        assert!(e.st.borrow_mut().community.append(&path).is_err());
+        e.save_community_changes(&path).unwrap();
+        assert_eq!(counts(&loaded(&path)), [("1".into(), 1), ("2".into(), 1)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

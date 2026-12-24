@@ -1,7 +1,7 @@
 # Testing
 
 How Streamerz is tested: every trigger, sub-action and request, on Linux and Windows. The goal is simple:
-nothing in `src/types.rs` ships without a test that runs it, or a written reason why it can't.
+nothing in `crates/streamerz-schema/src/types.rs` ships without a test that runs it, or a written reason why it can't.
 
 ## What "tested" means
 
@@ -61,6 +61,11 @@ Every page, narrow and wide, right-click menus, the user card, with screenshots 
 
 - Linux: the `dev-ui` build (`cargo build --profile fast --features dev-ui`) on Xvfb (`DISPLAY=:99`);
 - Windows: `Streamerz.exe` under Wine on the same display (`dev/ui-smoke.py EXE --wine`, or `dev/windows.sh smoke`).
+- Windows itself: `python -X utf8 dev/ui-smoke.py target\fast\Streamerz.exe` (needs Pillow). Clicks and keys go through
+  the window's own input (`--own-input` does the same on Linux), so the mouse stays with whoever uses the computer.
+  `dev/windows-cost.py` measures the window there, and `dev/windows-crash.py` crashes a release build and checks that it
+  comes back. `dev/windows-stream.py` opens the Stream page beside a private OBS, with the OBS module and without it, and
+  measures both. All three keep their settings in a temporary folder.
 
 The smoke fixtures turn Desktop colours off, so screenshots show Streamerz's own colours whatever the
 desktop's theme is.
@@ -77,15 +82,24 @@ asleep (at most 2 renderer wakeups a second and 0.5% CPU). Run it after `cargo b
 
 ### 5. Live checks (`dev/live.py`)
 
+A run with `STREAMERZ_DEV=1` works on a copy of the settings that goes when it ends. Overlays and files made in it
+are kept in `dev-kept/<time>/groups` beside the settings it came from, for the last five runs.
+
 Against the real services, with `STREAMERZ_DEV=1` (chat is kept, not sent) and through the MCP tools:
 OBS (scenes, sources, filters, recording, screenshots), Twitch, Kick, YouTube and TikTok channels that are
 live (chat, events, user cards, emotes), Spotify. What changes a channel (ads, raids, bans, polls,
 predictions, title) runs only on the test account, by hand, from a checklist in the script's output.
 
-### 6. Budget (`dev/memory.py`, `dev/stress.py`)
+### 6. Budget (`dev/hidden.py`, `dev/busy.py`, `dev/memory.py`, `dev/stress.py`)
 
-Hidden RSS and idle CPU before and after, in the PR. Fakes and scenarios are never part of a normal start:
+Hidden RSS and idle CPU before and after, in the PR: `dev/hidden.py` measures the last release and this one
+side by side (alone, with OBS connected, with only Kick on) and prints the table. The build under test needs
+`STREAMERZ_VERSION` set: `STREAMERZ_VERSION=v1.16.0 cargo build --release`. Fakes and scenarios are never part of a normal start:
 they cost nothing when the app runs.
+
+`dev/busy.py` compares the same two builds at work: the start, the CPU and the longest wait of a message, and
+what reaches the disk, in a new chat and with 20,000 people saved. Compare release builds only: a test build
+is optimised differently, and its gains can be gone in the real one.
 
 `dev/torture.py BINARY` (a release build with `--features dev-ui`) runs everything at once in cycles of load and a quiet minute: chat on the four
 platforms with emotes and a growing community, 200 commands, timers, queues, events, clients that subscribe
@@ -154,8 +168,8 @@ The smoke sets `GPUI_DISABLE_DIRECT_COMPOSITION` for Wine (upstream stubs the co
 resizes through the app's `resize` dev command, since a bare Xvfb never tells Wine about X resizes. Compare its
 captures with the Linux run's: same sizes, text differs only by font face (Wine has no Segoe UI).
 
-`dev/windows.sh` cross-builds `Streamerz.exe` as the Windows CI job does (cargo-xwin, MSVC, static
-runtime, release), then runs it under Wine on the hidden display:
+`dev/windows.sh` cross-builds `Streamerz.exe` (cargo-xwin, MSVC, static runtime, the `fast` profile), then runs it
+under Wine on the hidden display. A release build needs Windows' own shader compiler: only Windows or the CI makes one.
 
 - `dev/windows.sh tests`: every unit test, built for Windows (Windows-only ones included: DPAPI, the Run key,
   Toolhelp, error texts), in a prefix of its own (`/tmp/szwinetest`);
@@ -194,7 +208,8 @@ A scenario is JSON (see the top of `src/scenario.rs` for every key). What it can
   an OS hook does: started, test, addGroup, removeGroup, setGlobal, deleteGlobal, watchers, hotkey, mouse,
   midi, speech, clipboard, toastClicked, webhook), `wait`;
   a step can say how many actions it starts (`ran`) or that it must fail (`error`);
-- `fakes`: twitch, kick, youtube, obs, streamlabsDesktop, spotify and http, answered from a table
+- `fakes`: twitch, kick, youtube, obs, streamlabsDesktop, spotify, http and ai (`"ask"`, what an agent would
+  answer Ask AI), answered from a table
   (`{"$seq": [a, b]}` for answers that change, `{"error": "..."}` for a failure);
 - placeholders: `{tmp}` (a folder of its own), `{http}` (the local web server); `"only": "linux"` or
   `"windows"`;
@@ -1202,3 +1217,223 @@ separators for known media references. The original two failing tests are unchan
   Local code exchange and refresh used a simulated upstream. No live OAuth grant
   was tested. Both public helpers remain disabled. Native Windows execution,
   artifact reuse, signing and store publication require the release workflows.
+
+### Faster builds and tests (2026-12-14)
+
+Measured on 12 cores shared with other builds (load 5 to 25), so cold numbers are rough; the
+edit loops repeat within a few seconds. An edit is a comment added to `src/core/stream.rs`.
+
+| Step | Before | After |
+| --- | --- | --- |
+| `cargo check --bin Streamerz` after an edit | 7.3 s | 3.8 to 5.7 s |
+| `cargo build --profile fast` after an edit | 33.6 s | 18.3 to 25.6 s |
+| `cargo test --profile ci-test --no-run` after an edit | 5 min 53 s | 23.8 to 25.9 s |
+| Running the unit tests | 75.0 s | 33.6 s |
+| Cold `cargo check` / fast build / test build | 8 min 26 s / 14 min / 15 min 19 s | dependencies unchanged |
+
+- The test build is incremental locally (CI keeps `CARGO_INCREMENTAL=0`). The two leaf crates alone
+  took the non-incremental test build after an edit from 353 s to 247 s.
+- `scenario::tests::scenarios` ran the 23 files one after another for 41 s, holding the test lock
+  everyone else waited on. Each file now runs in a process of its own, all at once (8.6 s).
+- `fmt::locale()` keeps tests in en-US with `cfg!(test)`, which is off for a dependency: the program's
+  tests turn on `streamerz-common`'s `test-support` (a dev-dependency feature, off in normal builds),
+  and a test checks it.
+- Linux debug info stays in `.dwo` files: the fast binary went from 564 MB to 315 MB and the linker
+  from 9 s to a fraction of that. Backtraces still show files and lines.
+- Release builds with the same flags and `STREAMERZ_VERSION=v1.15.0`: 38,201,296 bytes before and
+  38,221,368 after (+0.05%, cross-crate inlining). Hidden, no integrations, isolated config, second
+  start: 13.89 to 14.01 MB RSS before and 13.87 to 13.91 MB after, 0 CPU ticks in 30 s for both.
+  The published v1.15.0 (linked by mold in CI) measured 13.5 to 13.6 MB the same way.
+- Passed: `cargo fmt --all --check`, `cargo test --profile ci-test --workspace --exclude
+  streamerz-frontend --locked` (1,566 + 39 + 10 tests, with a decimal comma locale), `cargo test --profile ci-test -p
+  streamerz-frontend --features test-support --locked` (199), `cargo clippy --profile ci-test
+  --workspace --all-targets --locked -- -D warnings`, `cargo build --release --locked` with all 192
+  scenarios, `cargo xwin check --locked --target x86_64-pc-windows-msvc --target-dir target/xwin`,
+  actionlint, and the release workflow and check script unit tests.
+- Not tested here: CI itself (it runs when the version's pull request is pushed), native Windows
+  tests (the leaf crates' Windows-only tests now run there with `--lib`), and mold or sccache through
+  `dev/build-env.sh`, as neither is installed on this machine.
+
+### Version 1.16.0 local verification (2026-12-15)
+
+- Formatting, lint and unit tests (verified on `release/1.16.0`):
+  - `cargo fmt --all --check`: passed.
+  - `cargo clippy --profile ci-test --workspace --all-targets --locked -- -D warnings`: passed.
+  - `cargo test --profile ci-test --workspace --exclude streamerz-frontend --locked`: 1,667 core tests passed (17 ignored), 45 `streamerz-common` passed, 10 `streamerz-schema` passed (0 failed).
+  - `cargo test --profile ci-test -p streamerz-frontend --features test-support --locked`: 212 passed, 0 failed.
+  - `cargo xwin check --locked --features dev-ui --target x86_64-pc-windows-msvc --target-dir target/xwin`: passed.
+- Scripts, contracts, locales and secrets:
+  - `python3 -P dev/locale.py check`: passed (4,584 keys).
+  - `python3 -P dev/verify-contracts.py --strict`: 3/3 passed (`extension-protocol`, `kick-vps-relay`, `studio-format1`).
+  - `python3 -P dev/sync-extension.py --strict-missing`: passed against `streamerz-extension`.
+  - `python3 -P dev/test-suite.py --suite js,python,contracts,obs`: 172/172 passed in 3.29 s (75 JS, 87 Python, 3 contracts, 7 OBS).
+  - `node dev/test-subathon-overlay.cjs`: passed.
+  - `python3 -P dev/package-extensions.py`: built Chrome (50.1 KB), Edge (50.1 KB) and Firefox (49.2 KB) packages.
+  - `python3 -P dev/scan_secrets.py`: no secrets in staged changes; history scan of `release/1.16.0` had 0 findings (local findings existed only on unpushed temporary `t3/*` worktree branches).
+  - Conventional commit check: all commits on `origin/main..HEAD` and `streamerz-web` `main..HEAD` matched single-line `<= 72` char rules.
+- Hidden-display UI and MCP smokes (`cargo build --profile fast --features dev-ui --locked`, Xvfb 1920x1080):
+  - `dev/ui-smoke.py target/fast/Streamerz` (English, including `Ctrl+K` Command Palette, floating Ask AI bubble and 3-tab MCP page): passed; post-hide RSS 9,260 KiB, idle CPU 0.00%.
+  - `dev/ui-smoke.py target/fast/Streamerz --locale pt_BR`: passed with zero horizontal overflow.
+  - `dev/mcp_smoke.py target/fast/Streamerz`: passed all 124 MCP tools.
+  - `dev/mcp_smoke.py target/fast/Streamerz --setup-only`: passed.
+  - Hidden-display screenshot pass across 19 v1.16.0 states (OBS Studio 1280 px and 620 px, Live Manager, Plugin Doctor, Cutout Wizard Steps 1 to 3, AI & MCP all 3 tabs, floating Ask AI bubble chat, Command Palette, Overlay Generator Steps 1 to 2, Overlay Code tab, Donations and Kick VPS relay): 19/19 passed with `overflow=[]`.
+- Release build, conformance scenarios and hidden budget (`STREAMERZ_VERSION=1.16.0 cargo build --release --locked`):
+  - Release binary size: `40,408,320` bytes (38.54 MiB) vs `38,221,368` bytes on v1.15.0 (+5.72%).
+  - `LC_ALL=C target/release/Streamerz --scenario tests/scenarios`: 193 of 193 scenarios passed. Running without `LC_ALL=C` on a `LC_NUMERIC=pt_BR.UTF-8` host formats `0.3` as `0,3` in the `Play Sound` log assertion, matching OS locale formatting behavior.
+  - Hidden release measurements (`--hidden`, `setup_completed: true`, isolated config, 24 s warmup, 30 s sample at 5 s intervals, 2 runs each):
+
+| Scenario | RSS (KiB) | PSS (MiB) | USS (MiB) | Threads | Idle CPU (30 s) |
+| --- | --- | --- | --- | --- | --- |
+| Clean hidden (`--hidden`, no integrations) | 6,848 to 6,992 (6.69 to 6.83 MiB) | 2.20 to 2.25 | 2.06 to 2.07 | 2 | 0 ticks (0.00%) |
+| Hidden + live `dev/fake_obs.py --plugins all` connected | 17,204 to 17,388 (16.80 to 16.98 MiB) | 12.09 to 12.21 | 11.81 to 11.92 | 2 | 0 ticks (0.00%) |
+
+- Companion repositories:
+  - `streamerz-web` (`feat/release-1.16`, `2f94b64`): unit/copy/icon/VPS-relay tests, Astro build (425 pages), Playwright 375 px + 1280 px (`21/21` site + `7/7` studio), `legacy-scan` (0 findings), Wrangler dry-run, real Postgres 17 pgTAP (66/66), `supabase:check`, integration and Mailpit E2E (`3/3`) passed.
+  - `streamerz-extension` (`main`, `d4ce346`): `npm run check` passed (lint clean, 4 store ZIPs built, 103/103 tests passed, Chromium and Firefox smoke tested).
+- Unavailable or not tested locally:
+  - `actionlint` and `cargo-audit` were not installed on PATH.
+  - Live OBS Studio with real third-party plugins, live Twitch/Kick/YouTube/TikTok/Streamlabs/StreamElements accounts, real Kick webhook deliveries, native Windows execution, Linux distro packaging for 1.16.0, release signing, and GitHub Actions CI or extension store publication.
+
+### Stream Studio local verification (2026-12-17)
+
+- Built on Linux with `cargo build --profile fast --features dev-ui`. Ran `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` for the root and frontend manifests. Both passed.
+- `cargo test --manifest-path frontend/Cargo.toml --features test-support` passed 220 tests. `python3 -P dev/locale.py check` passed. `python3 -P -m unittest discover -s dev -p test_fake_obs.py` passed eight tests, including cross-canvas reuse by UUID.
+- On the hidden display, `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py target/fast/Streamerz --page Stream --layout-only` passed in English and with `--locale pt_BR`. The filter dialog created a black and white filter against the simulator. `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz` passed 124 tools. Restore correctly stopped because OBS was running.
+- OBS 33.0.3 with Aitum Vertical, two pairs of new off-air scenes using still images. Inspected both canvases via the core API and compared the drawn view to OBS screenshots. The League pair at 1280x800 and Minecraft pair at 800x680 had no horizontal overflow. Both program scenes stayed unchanged. No streaming, recording or live game capture.
+- In the website repository, `STREAMERZ_DOCS_DIR=../streamerz npm run check` passed, including 30 browser tests, the Worker dry run and local Supabase and Mailpit suites. No production webhook, DNS, deployment, signing or release checks in this pass.
+- `cargo test --bin Streamerz` passed 1,692 tests, with 17 ignored. `python3 -P dev/scan_secrets.py` found no secrets in the staged changes.
+
+## 1.16.0 local Stream Studio checks, 2026-12-17
+
+Test with a private OBS collection and private Streamerz settings on Xvfb. Only use the
+user's collection for the agreed off-air test scenes, reads and inspection. Check that both
+program IDs stay unchanged during inspection. Do not start an output.
+
+- `cargo fbuild --features dev-ui` built the Linux desktop app. The window's own
+  `StreamerzUi` screenshots at 800x680, 1280x800 and 1640x980 showed both scene lists,
+  both source lists and their creation buttons. The small layout stacks the pairs.
+- Connected to OBS 33.0.3 with Aitum Vertical, Source Clone and Advanced Masks.
+  The searchable Add to OBS picker showed the five main and five Aitum destinations.
+  Studio layers offered Chat, Event alerts, Camera frame and Full layout.
+- In isolated OBS, created and inspected main and portrait scenes. Edited a text source
+  using Enter and verified its content. Delete asked to remove the selected item.
+  Linking a main scene left both outputs alone until a program change, then Aitum followed.
+  Adding an existing source reused the input UUID across canvases.
+- Ran `cutout.begin`, `cutout.update`, `cutout.plan`, `cutout.apply` and `cutout.undo`
+  against isolated OBS. A champion cutout used Source Clone, Crop and Advanced Masks v2.
+  Undo preserved the unrelated source. Inspected the two separate off-air test scenes with
+  the supplied stills. The original game inputs had no filters.
+- `cmake -S plugins/obs -B target/obs -DCMAKE_BUILD_TYPE=Release -DSTREAMERZ_OBS_TEST=ON`,
+  `cmake --build target/obs -j2` and, each with
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1`, `target/obs/profiler-test` and `target/obs/links-test`
+  passed. The fixture reported 2.27 ms for the source and 1.13 ms for its filter.
+  The desktop dialog also read a sample over OBS WebSocket. Linux OpenGL had no GPU timings.
+- `node --test dev/overlays-examples.test.mjs` passed 35 tests.
+- `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz`
+  passed all 124 tools. Backup restore was correctly refused with OBS running.
+- `cargo test --locked --bin Streamerz -- --test-threads=4` passed 1,708 tests with 17 ignored.
+  A previous run at default concurrency saw the parent executable in the Linux process-list
+  test immediately after spawning sleep. The rerun passed without changing that test.
+- `cargo test --locked -p streamerz-frontend --features test-support` passed 224 tests.
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py --layout-only --page Stream`
+  passed for the English dark layout.
+- Retested in the final desktop build. Text changes appeared in the drawn preview after saving.
+  The abilities cutout applied and rolled back using the planId and receiptId from command replies.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `python3 -P dev/scan_secrets.py` and `git diff --cached --check` passed.
+- The release stays open. This pass does not certify Windows, packaging, signing, stores,
+  GitHub jobs, live broadcasting or release performance budgets.
+
+### OBS module setup, 2026-12-18
+
+- Built the native module with `cmake -S plugins/obs -B target/obs -DSTREAMERZ_OBS_TEST=ON -DCMAKE_BUILD_TYPE=Release`
+  and `cmake --build target/obs`. Both `profiler-test` and `links-test` passed under
+  `env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a`. The link test covers
+  a conflicting change to an existing Aitum link.
+- Built a second Linux module with `-DSTREAMERZ_OBS_SDK=ON` and the pinned headers.
+  Tested both builds in a separate OBS 33.0.3 profile with obs-websocket 5.7.6.
+  Verified cancellation, first install while OBS was running, a same-protocol upgrade,
+  backups, restart advice, build verification after reconnect and source measurements.
+  With Aitum Vertical 1.6.7, saved a Streamerz link in OBS, checked the saved canvas entry
+  and confirmed it was still native after restarting the test instance. No output started.
+  The OBS doctor reported zero blockers. Both fixture outputs lacked platform assignments.
+- Verified the older profiler migration offline. The backup matched its original SHA-256
+  and the new binary matched the embedded module. A second request made no changes.
+- `cargo fbuild --features dev-ui` passed. Inspected the Stream window with the dev UI
+  on display :99 at 1370x900 and 760x650. The loaded module reported Ready with no restart
+  instruction. `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/ui-smoke.py --layout-only --page Stream`
+  passed the English dark layout checks.
+- `cargo test --locked --bin Streamerz -- --test-threads=4` passed 1,727 tests with 17 ignored.
+  An earlier run used catalogs compiled before the last locale edits. Both affected tests
+  passed after the rebuild. `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
+  `python3 -P dev/scan_secrets.py` and `git diff --cached --check` passed.
+- `cargo test --locked -p streamerz-frontend --features test-support` passed 229 tests.
+  `env -u WAYLAND_DISPLAY DISPLAY=:99 python3 -P dev/mcp_smoke.py target/fast/Streamerz`
+  passed all 124 tools including offline module discovery. Backup restore was refused
+  while the test OBS was running.
+- `python3 -P dev/locale.py check` passed and reported 89 unchanged English strings in
+  Portuguese. `actionlint .github/workflows/build.yml` passed.
+- Cross-compiled and linked a Windows x64 DLL with clang-cl, llvm-lib and lld-link using
+  the pinned headers, cached Windows SDK and a test-only declaration of the MSVC
+  intrinsic `_udiv128` missing in Clang. Verified the OBS entry points. Native Windows
+  builds, loading, installation permissions, signing, distribution packages, GitHub jobs
+  and broadcasts were not tested. Version 1.16 stays open.
+
+### Builds without optimization (2026-12-22)
+
+The main crate alone took about 1,700 s of processor time at `opt-level = 1`. The `fast` and `ci-test` profiles now
+leave our own crates at 0 and keep the dependencies at 2. Measured on 12 cores with other work running, so
+the numbers are rough.
+
+| Step | Before | After |
+| --- | --- | --- |
+| Our crates, test build from nothing | 395 s | 163 s |
+| Our crates, `fast` build from nothing | not measured alone | 107 s |
+| `fast` build after a one-line edit | not measured again | 28 s |
+| Test build after an edit | not measured again | 42 s |
+| Running the core tests | 53 s | 53 s |
+
+- Don't measure CPU or memory with these builds: only a release build counts.
+- A test program run by hand needs `RUST_MIN_STACK=8388608`. Cargo sets it from `.cargo/config.toml`.
+- `sccache` helps with the dependencies: a second folder, worktree or a clean takes them from the cache.
+  Our own crates are incremental, which it can't keep. Set `rustc-wrapper` in `~/.cargo/config.toml`, never in
+  the repository.
+- An editor or assistant that runs `cargo check` on save needs its own target folder, or it makes every build wait.
+
+### Ask AI (2026-12-22)
+
+- Core 1,793 tests, window 246, the other crates 56, clippy with warnings as errors, and the Windows type check.
+- `dev/ui-smoke.py` in English and Portuguese, and the light layout. It asks a pretend agent
+  (`dev/pretend-agent.py`, the real broker and tools, no provider) for a command: another client can't allow
+  it, Allow runs it, and with Full access a command is made and deleted with no question.
+- `dev/mcp_smoke.py`: 127 tools. `dev/test-examples.mjs`: every check passed, with the new sounds.
+- Real agents, one short question that uses a tool, then a second one in the same chat:
+
+| Agent | First text | Whole answer | Second answer |
+| --- | --- | --- | --- |
+| Claude Haiku | 5.0 s | 5.9 s | 2.4 s |
+| Codex, GPT-5.6-Luna, low | 9.9 s | 10.9 s | 3.1 s |
+
+- Tokens at the start of a Claude chat: 109,216 before, 20,352 after.
+- Not tested: OpenCode and Gemini answering for real, and the sounds on Windows and macOS.
+
+### Recovery
+
+- `python3 -P dev/crash.py target/release/Streamerz` crashes a release build in its own folder and checks that it comes
+  back hidden with OBS connected, stays closed after too many crashes, and stays closed when asked to quit.
+- `dev/pretend-agent.py` fails on purpose when the request says `drop`, `limit`, `stuck` or `die`. Everything about
+  Ask AI's recovery can be tried with it, with no provider and no cost.
+- `core/boundary.rs` fails when code connects, listens, watches or writes a file without the shared parts that recover.
+
+### Overlays that look made by a person (2026-12-24)
+
+- `node dev/test-examples.mjs` takes `PART=sets` or `PART=widgets`, so two private instances can do both halves at once
+  (`STREAMERZ_TEST_WS`, `STREAMERZ_TEST_HTTP`). 1,255 checks: 833 for the seven sets, both shapes, and 422 for the rest.
+  Every set is checked to follow My look and to use only fonts that come with Streamerz.
+- `node dev/styles.mjs` photographs the generator's six styles, and draws the pictures of its list with `--list`.
+- `dev/fonts.py` makes the fonts again from Google Fonts at one commit. A test compares its list with the program's.
+- `overlay_art` was tried on the real sites: a search shows a numbered sheet, a print is cut out of its paper in about a
+  second, and a font comes with its `@font-face`. Openverse answers only some ten searches a day for each connection, so
+  every search asks the open collection of the Cleveland Museum of Art too, and says when Openverse is out.
+- What each picture is, who made it and its licence are in the set's `CREDITS.txt`; the fonts' are in
+  `assets/overlays/fonts/LICENSES.txt`.

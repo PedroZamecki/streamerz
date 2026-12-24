@@ -131,6 +131,16 @@ pub struct ActiveError {
 
 static ACTIVE_ERRORS: Mutex<Vec<ActiveError>> = Mutex::new(Vec::new());
 
+/// Why an OBS setup backup or restore didn't go on: each says what to do.
+const OBS_BACKUP: &[&str] = &[
+    "obs_setup.close_obs_first",
+    "obs_setup.no_obs",
+    "obs_setup.choose_categories",
+    "obs_setup.media_not_in_plan",
+    "obs_setup.passphrase_mismatch",
+    "obs_setup.invalid_passphrase",
+];
+
 impl StreamerzError {
     pub fn new(
         code: impl Into<String>,
@@ -394,6 +404,43 @@ impl StreamerzError {
                 tr("error.obs_setup.recommendation"),
             ));
         }
+        // "{name} is off. Turn it on in Settings.", whatever the service.
+        let off = ["modules.is_off", "modules.step_off", "modules.trigger_off"];
+        if off.iter().any(|key| {
+            let said = tr(key);
+            clean.ends_with(said.split("{name}").last().unwrap_or(said))
+        }) {
+            return Some(
+                Self::new(
+                    "module.off",
+                    tr("error.module_off.title"),
+                    clean,
+                    tr("error.module_off.recommendation"),
+                )
+                .with_action(ErrorAction {
+                    id: "open-settings".into(),
+                    kind: "navigate".into(),
+                    target: "Settings".into(),
+                    label: tr("error.action.open_settings").into(),
+                }),
+            );
+        }
+        if crate::core::addons::REASONS.iter().any(|key| clean == tr(key)) {
+            return Some(Self::new(
+                "addon",
+                tr("error.addon.title"),
+                clean,
+                tr("error.addon.recommendation"),
+            ));
+        }
+        if OBS_BACKUP.iter().any(|key| clean == tr(key)) {
+            return Some(Self::new(
+                "obs.backup",
+                tr("error.obs_backup.title"),
+                clean,
+                tr("error.obs_backup.recommendation"),
+            ));
+        }
         if clean == tr("overlays.test.closed") {
             return Some(Self::new(
                 "overlay.closed",
@@ -419,6 +466,20 @@ impl StreamerzError {
             );
         }
         None
+    }
+
+    /// A request the core answered no to, in its own words: nothing is broken, so nothing says to restart.
+    pub fn refused(message: &str) -> Self {
+        let told = Self::from_message(message);
+        if told.code != "unexpected" {
+            return told;
+        }
+        Self::new(
+            "refused",
+            tr("error.refused.title"),
+            told.description,
+            tr("error.refused.recommendation"),
+        )
     }
 
     pub fn network(description: impl Into<String>) -> Self {
@@ -619,6 +680,10 @@ impl StreamerzError {
     }
 
     pub fn format_mcp(&self) -> String {
+        // An answer of ours that has no kind says what to do by itself: an assistant shouldn't restart anything.
+        if self.unexpected && !self.description.is_empty() {
+            return self.description.clone();
+        }
         let mut lines = vec![format!("{}: {}", self.title, self.description)];
         if !self.recommendation.is_empty() {
             lines.push(format!("{}{}", tr("error.recommended_prefix"), self.recommendation));
@@ -797,11 +862,23 @@ mod tests {
     }
 
     #[test]
+    fn a_no_from_the_core_never_says_to_restart() {
+        let no = StreamerzError::refused(tr("transitions.bad_time"));
+        assert_eq!(
+            (no.code.as_str(), no.title.as_str()),
+            ("refused", tr("error.refused.title"))
+        );
+        assert!(!no.recommendation.contains("Restart"));
+        assert_eq!(StreamerzError::refused("OBS isn't connected").code, "network");
+    }
+
+    #[test]
     fn unexpected_errors_never_drop_context_and_roundtrip_wire_json() {
         let unknown = StreamerzError::from_message("something completely bizarre broke inside module X");
         assert!(unknown.unexpected);
         assert_eq!(unknown.code, "unexpected");
         assert_eq!(unknown.title, "Unexpected error");
+        assert_eq!(unknown.format_mcp(), unknown.description);
         assert_eq!(
             unknown.description,
             "something completely bizarre broke inside module X"
@@ -882,6 +959,23 @@ mod tests {
             StreamerzError::not_found("action not found").recommendation,
             tr("error.not_found.action_recommendation")
         );
+    }
+
+    #[test]
+    fn a_service_that_is_off_and_an_add_on_left_as_it_was_say_what_to_do() {
+        for key in ["modules.is_off", "modules.step_off", "modules.trigger_off"] {
+            let error = StreamerzError::from_message(&trf(key, &[("name", "Kick")]));
+            assert_eq!(error.code, "module.off", "{key}");
+            assert_eq!(error.recommendation, tr("error.module_off.recommendation"));
+        }
+        for key in crate::core::addons::REASONS {
+            let error = StreamerzError::from_message(tr(key));
+            assert_eq!(error.code, "addon", "{key}");
+        }
+        for key in super::OBS_BACKUP {
+            let error = StreamerzError::from_message(tr(key));
+            assert_eq!(error.code, "obs.backup", "{key}");
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@
         "name": "buttonColor",
         "label": "Button color",
         "kind": "color",
-        "default": "#7c3aed"
+        "default": "#d9402a"
       },
       {
         "name": "confirm",
@@ -45,7 +45,7 @@
         "name": "bannerColor",
         "label": "Banner color",
         "kind": "color",
-        "default": "#7c3aed"
+        "default": "#d9402a"
       },
       {
         "name": "bannerText",
@@ -83,7 +83,7 @@
     ],
     "template": {
       "id": "streamerz.example.control-dock",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

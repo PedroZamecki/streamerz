@@ -37,7 +37,8 @@ def settings(folder, case, port):
     config = folder / "obs-studio"
     profile = config / "basic/profiles/Untitled"
     profile.mkdir(parents=True)
-    (config / "plugins").symlink_to(PLUGINS, target_is_directory=True)
+    if os.name != "nt":
+        (config / "plugins").symlink_to(PLUGINS, target_is_directory=True)
     def write(path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value, indent=2) + "\n")

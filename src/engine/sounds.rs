@@ -302,15 +302,24 @@ impl Engine {
 /// by `servers::run` as the actions change).
 pub async fn follow_devices(e: Rc<Engine>) {
     let mut known = sound::outputs();
-    let mut events = match sound::DeviceEvents::start() {
-        Ok(events) => events,
-        Err(error) => {
-            crate::warn(format!("Sound Device Changed: {error}"));
-            return;
+    let mut tries = 0;
+    loop {
+        match sound::DeviceEvents::start() {
+            Ok(mut events) => {
+                // The sound server may have come back with other outputs.
+                if tries > 0 {
+                    e.sound_devices_changed(&mut known);
+                }
+                while events.next().await {
+                    tries = 0;
+                    e.sound_devices_changed(&mut known);
+                }
+            }
+            Err(error) if tries == 0 => crate::warn(format!("Sound Device Changed: {error}")),
+            Err(_) => {}
         }
-    };
-    while events.next().await {
-        e.sound_devices_changed(&mut known);
+        // The sound server ended (or isn't up yet): asked again, less and less often.
+        tokio::time::sleep(crate::http::reconnect_delay(&mut tries, 60)).await;
     }
 }
 

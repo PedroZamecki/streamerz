@@ -71,6 +71,11 @@ fn windows_resources() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // A page is laid out by functions that call themselves, and Windows gives the main thread 1 MB for them, where
+    // Linux gives 8. Only what is used takes memory.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
     let version = std::env::var("STREAMERZ_VERSION").unwrap_or_default();
     let parts: Vec<u16> = version
         .strip_prefix('v')
@@ -140,6 +145,7 @@ fn docs() {
         ("README.md", "README.md"),
         ("CHAT.md", "CHAT.md"),
         ("PLUGINS.md", "PLUGINS.md"),
+        ("ASK-AI.md", "docs/ASK-AI.md"),
         ("AUTOMATION.md", "docs/AUTOMATION.md"),
         ("docs/CHAT.md", "docs/CHAT.md"),
         ("COMMANDS.md", "docs/COMMANDS.md"),

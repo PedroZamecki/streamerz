@@ -78,10 +78,15 @@ impl FontItem {
     }
 }
 
-/// The font list: the system's first, then the installed fonts by name, and where the chosen one is.
-fn font_items(mut names: Vec<String>, chosen: &str, system: &str) -> (Vec<FontItem>, usize) {
+/// The font list: the system's first, then those that come with Streamerz (`own`) and the installed ones,
+/// each by name, and where the chosen one is.
+fn font_items(own: Vec<&str>, mut names: Vec<String>, chosen: &str, system: &str) -> (Vec<FontItem>, usize) {
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup();
+    // One that comes with Streamerz is drawn in its own face only when it is installed too.
+    let installed: Vec<bool> = own.iter().map(|own| names.iter().any(|name| name == own)).collect();
+    names.retain(|name| !own.contains(&name.as_str()));
+    names.splice(0..0, own.iter().map(|own| own.to_string()));
     // A dot at the start marks a font the system keeps for itself.
     names.retain(|name| !name.starts_with('.'));
     // One typed by hand before (in the JSON) that is not installed stays in the list,
@@ -93,8 +98,12 @@ fn font_items(mut names: Vec<String>, chosen: &str, system: &str) -> (Vec<FontIt
     let at = names.iter().position(|name| name == chosen).map_or(0, |at| at + 1);
     let mut items: Vec<FontItem> = names
         .into_iter()
-        .map(|name| FontItem {
-            own: !(missing && name == chosen),
+        .enumerate()
+        .map(|(at, name)| FontItem {
+            own: match at.checked_sub(usize::from(missing)) {
+                None => false,
+                Some(at) => installed.get(at).copied().unwrap_or(true),
+            },
             name,
         })
         .collect();
@@ -353,7 +362,7 @@ impl Form {
                     let current = value.as_str().unwrap_or_default();
                     let mut ids: Vec<String> = Vec::new();
                     let mut names: Vec<String> = Vec::new();
-                    if strict {
+                    if strict && field["allowEmpty"] != false {
                         ids.push(String::new());
                         names.push(tr("forms.none").to_owned());
                     }
@@ -476,8 +485,13 @@ impl Form {
                     },
                     "button" => Field::Button(field["press"].clone()),
                     "font" => {
-                        let system = tr("forms.font.system").to_owned();
+                        let system = field["widget"]["empty"]
+                            .as_str()
+                            .unwrap_or(tr("forms.font.system"))
+                            .to_owned();
+                        let own = field["widget"]["own"].as_array().into_iter().flatten();
                         let (items, at) = font_items(
+                            own.filter_map(Value::as_str).collect(),
                             cx.text_system().all_font_names(),
                             value.as_str().unwrap_or_default(),
                             &system,
@@ -693,6 +707,13 @@ impl Form {
                                         }
                                     }
                                 }
+                                InputEvent::PressEnter { .. }
+                                    if !form.pending
+                                        && form.model["inline"] == true
+                                        && form.model["autofocus"] == true =>
+                                {
+                                    cx.emit(InlineConfirm);
+                                }
                                 InputEvent::PressEnter { .. } if !form.pending && form.model["inline"] != true => {
                                     form.submit(false, cx)
                                 }
@@ -756,7 +777,7 @@ impl Form {
                 TextareaState::new(window, cx).default_value(model["jsonText"].as_str().unwrap_or_default().to_owned())
             })
         });
-        let inline = model["inline"] == true;
+        let inline = model["inline"] == true && model["autofocus"] != true;
         Self {
             model,
             fields,
@@ -815,7 +836,7 @@ impl Form {
         cx.notify();
     }
     /// What a field holds now, as the core takes it (none: a list with nothing picked).
-    fn value(&self, index: usize, cx: &App) -> Option<Value> {
+    pub(super) fn value(&self, index: usize, cx: &App) -> Option<Value> {
         Some(match self.fields.get(index)? {
             Field::Bool(value) => json!(value),
             Field::Text(input) => json!(input.read(cx).value().to_string()),
@@ -853,7 +874,7 @@ impl Form {
     }
 
     /// Whether a field is drawn: not hidden by the core, and the field it depends on (`showIf`) has
-    /// the value that calls for it.
+    /// the value that calls for it (`equals`, one or a list of them).
     fn choice_text(&self, key: &str, values: &str, cx: &App) -> Option<&str> {
         let by = &self.model[key];
         let selected = self.value(by["field"].as_u64()? as usize, cx)?;
@@ -867,9 +888,10 @@ impl Form {
         }
         let when = &field["showIf"];
         match when["field"].as_u64() {
-            Some(other) => self
-                .value(other as usize, cx)
-                .is_some_and(|value| value == when["equals"]),
+            Some(other) => self.value(other as usize, cx).is_some_and(|value| {
+                let wanted = &when["equals"];
+                value == *wanted || wanted.as_array().is_some_and(|any| any.contains(&value))
+            }),
             None => true,
         }
     }
@@ -890,7 +912,7 @@ impl Form {
     }
 
     /// Every field's value by its key: what a field made of parts holds.
-    fn by_key(&self, cx: &App) -> serde_json::Map<String, Value> {
+    pub(super) fn by_key(&self, cx: &App) -> serde_json::Map<String, Value> {
         (0..self.fields.len())
             .filter_map(|index| {
                 let key = self.model["fields"][index]["key"].as_str()?.to_owned();
@@ -1045,6 +1067,10 @@ fn wrapped(text: &str, line: f32, width: f32) -> f32 {
 }
 /// A form's fix button asks for another page.
 impl EventEmitter<super::sections::Navigate> for Form {}
+
+/// The focused input asks its enclosing dialog to submit.
+pub struct InlineConfirm;
+impl EventEmitter<InlineConfirm> for Form {}
 
 /// A value of the form was changed by the person (typed, picked, ticked, dragged), for a page that
 /// shows changes as they are made (an overlay's preview).
@@ -1205,13 +1231,21 @@ impl Render for Form {
                             .ghost()
                             .when(index > 0, |button| button.mt(px(SPACE_SM)))
                             .w_full()
-                            .justify_start()
-                            .icon(gpui_kit::component::Icon::empty().path(if collapsed {
-                                "icons/chevron-right.svg"
-                            } else {
-                                "icons/chevron-down.svg"
-                            }))
-                            .label(title.to_owned())
+                            .accessibility_label(title.to_owned())
+                            // A button centres its label: the heading starts where the fields do.
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .child(gpui_kit::component::Icon::empty().path(if collapsed {
+                                        "icons/chevron-right.svg"
+                                    } else {
+                                        "icons/chevron-down.svg"
+                                    }))
+                                    .child(title.to_owned()),
+                            )
                             .on_click(cx.listener(move |form, _, _, cx| {
                                 if !form.section_toggles.remove(&heading) {
                                     form.section_toggles.insert(heading);
@@ -1334,6 +1368,8 @@ impl Render for Form {
                     div()
                         .flex()
                         .items_center()
+                        // Beside a long list, a label in the middle is out of view.
+                        .when(height > 100., |row| row.items_start())
                         .gap(px(SPACE_SM))
                         .h(px(height))
                         .flex_shrink_0()
@@ -2145,13 +2181,25 @@ mod tests {
     fn each_font_is_listed_in_its_own_face() {
         let names = vec!["Zeta".to_owned(), ".Hidden".into(), "alpha".into(), "Zeta".into()];
         let font = |name: &str, own| FontItem { name: name.into(), own };
-        let (items, at) = font_items(names.clone(), "Zeta", "System");
+        let (items, at) = font_items(vec![], names.clone(), "Zeta", "System");
         assert_eq!(items, [font("System", false), font("alpha", true), font("Zeta", true)]);
         assert_eq!(at, 2);
         // One saved but not installed stays, drawn in the window's font.
-        let (items, at) = font_items(names, "Gone Sans", "System");
+        let (items, at) = font_items(vec![], names.clone(), "Gone Sans", "System");
         assert_eq!(items[..2], [font("System", false), font("Gone Sans", false)]);
         assert_eq!(at, 1);
+        // The ones that come with Streamerz go first, once each.
+        let (items, at) = font_items(vec!["Bungee", "Zeta"], names, "Zeta", "System");
+        assert_eq!(
+            items,
+            [
+                font("System", false),
+                font("Bungee", false),
+                font("Zeta", true),
+                font("alpha", true)
+            ]
+        );
+        assert_eq!(at, 2);
     }
     use gpui_kit::component::slider::SliderState;
     use serde_json::json;
@@ -2535,6 +2583,22 @@ mod tests {
         }
 
         #[gpui_kit::test]
+        fn required_scene_choices_omit_the_empty_destination(cx: &mut TestAppContext) {
+            let model = json!({"fields":[{"key":"destination","label":"OBS scene","value":"a",
+                "strict":true,"allowEmpty":false,"choices":[{"id":"a","label":"Main"},{"id":"b","label":"Vertical"}]}]});
+            let (window, form) = open_form(model, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let Field::Choice { ids, .. } = &form.read(cx).fields[0] else {
+                    panic!()
+                };
+                assert_eq!(ids.as_slice(), ["a", "b"]);
+                assert_eq!(form.read(cx).value(0, cx), Some(json!("a")));
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
         fn strict_long_choice_search_filters_and_selects_original_id(cx: &mut TestAppContext) {
             let model = json!({
                 "title": "Edit stream on Twitch",
@@ -2562,7 +2626,7 @@ mod tests {
                         "label": "Portuguese hint",
                         "value": false,
                         "widget": {"kind": "bool"},
-                        "showIf": {"field": 0, "equals": "pt"}
+                        "showIf": {"field": 0, "equals": ["pt", "es"]}
                     }
                 ]
             });

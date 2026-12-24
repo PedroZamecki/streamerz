@@ -17,7 +17,7 @@ use crate::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -181,7 +181,7 @@ pub const BOT_SCOPES: &[&str] = &[
     "user:manage:whispers",
 ];
 
-// Trigger codes from src/types.rs TRIGGERS
+// Trigger codes from types.rs TRIGGERS
 pub const T_FOLLOW: u32 = 101;
 pub const T_CHEER: u32 = 102;
 pub const T_SUB: u32 = 103;
@@ -927,6 +927,9 @@ pub async fn renew_logins(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>)
 
 /// Refresh broadcaster and/or bot tokens when about to expire (or unconditionally if `force`).
 async fn refresh_accounts(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, force: bool) {
+    if !engine.uses("twitch") {
+        return;
+    }
     refresh_with(engine, cfg, force, &[false, true], |rt| async move {
         refresh_token(&client_id(), &rt).await
     })
@@ -1012,7 +1015,7 @@ impl Runner {
     async fn run(mut self) {
         let start = {
             let t = &self.cfg.borrow().twitch;
-            !t.manual_connect && (t.broadcaster.is_some() || !t.channel.trim().is_empty())
+            self.engine.uses("twitch") && !t.manual_connect && (t.broadcaster.is_some() || !t.channel.trim().is_empty())
         };
         if start {
             self.connect_eventsub().await;
@@ -1035,6 +1038,7 @@ impl Runner {
             self.refresh_if_needed().await;
         }
         match cmd {
+            TwitchCmd::Connect if !self.engine.uses("twitch") => {}
             TwitchCmd::Connect => {
                 self.connect_eventsub().await;
             }
@@ -1224,7 +1228,7 @@ impl Runner {
             }
         }
         let body = serde_json::to_vec(&body_map).unwrap();
-        let res = crate::http::request("POST", &url, &headers, &body).await?;
+        let res = crate::http::request_patiently("POST", &url, &headers, &body).await?;
         if res.status != 200 {
             return Err(format!("Send chat message failed: HTTP {} {}", res.status, res.text()));
         }
@@ -1512,7 +1516,7 @@ async fn view_retry(
 ) -> Option<Duration> {
     use crate::core::status::{record_failure, Failure};
     if error.contains("No user found") {
-        record_failure("twitch", Failure::Connect);
+        record_failure("twitch", Failure::NotFound);
         return None;
     }
     if error.contains("HTTP 401") {
@@ -1533,6 +1537,8 @@ async fn supervise_eventsub(
     let mut retries = 0;
     let mut logged_locked = false;
     let mut first_connect_log = true;
+    // When Twitch was last heard, once a session was lost (or Streamerz itself was, a moment ago).
+    let mut last_heard = crate::comeback::took_over().then(|| crate::fmt::now_secs() as i64);
 
     while wanted.load(Ordering::Relaxed) {
         refresh_accounts(&engine, &cfg, false).await;
@@ -1629,7 +1635,7 @@ async fn supervise_eventsub(
 
         let started = std::time::Instant::now();
         let auth_refused = Arc::new(AtomicBool::new(false));
-        run_eventsub_loop(
+        let heard = run_eventsub_loop(
             ws,
             engine.clone(),
             cfg.clone(),
@@ -1637,8 +1643,10 @@ async fn supervise_eventsub(
             is_connected.clone(),
             custom_url,
             auth_refused.clone(),
+            last_heard,
         )
         .await;
+        last_heard = heard.or(last_heard);
 
         drop(bot_task);
 
@@ -1680,6 +1688,9 @@ async fn supervise_eventsub(
     }
 }
 
+/// Runs one session to its end. The Unix time Twitch was last heard, once it welcomed us. `missed`: the same
+/// from the session before, for what happened in between.
+#[allow(clippy::too_many_arguments)]
 async fn run_eventsub_loop(
     mut ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     engine: Rc<Engine>,
@@ -1688,9 +1699,11 @@ async fn run_eventsub_loop(
     is_connected: Arc<AtomicBool>,
     custom_eventsub: bool,
     auth_refused: Arc<AtomicBool>,
-) {
+    missed: Option<i64>,
+) -> Option<i64> {
     use futures_util::StreamExt;
     let mut reconnecting = false;
+    let mut heard = None;
     // The session's own tasks: each stops when dropped, so they end with the session, also when the
     // task running it is aborted (Disconnect, a channel change).
     let mut poll_task: Option<Abort> = None;
@@ -1719,6 +1732,9 @@ async fn run_eventsub_loop(
             .pointer("/metadata/message_type")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if heard.is_some() || mtype == "session_welcome" {
+            heard = Some(crate::fmt::now_secs() as i64);
+        }
         match mtype {
             "session_welcome" => {
                 quiet = stale_after(&val);
@@ -1773,6 +1789,7 @@ async fn run_eventsub_loop(
                 let e = engine.clone();
                 let refused = auth_refused.clone();
                 let (bans, cfg_c, channel) = (bans_task.clone(), cfg.clone(), broadcaster.clone());
+                let (cfg_s, owner) = (cfg.clone(), broadcaster.clone());
                 // The welcome waits only for the history: the ~40 subscriptions take seconds.
                 engine.set_chat_modes("twitch", None);
                 let setup = tokio::task::spawn_local(async move {
@@ -1796,7 +1813,10 @@ async fn run_eventsub_loop(
                         // The one it replaces stops as it is dropped.
                         let old = std::mem::replace(&mut *bans.borrow_mut(), watcher);
                         drop(old);
-                        create_all_subscriptions(&sid, &token, &bid, &me, role, &refused).await
+                        create_all_subscriptions(&sid, &token, &bid, &me, role, &refused).await;
+                        if let Some(since) = missed.filter(|_| role.moderates() && !custom_eventsub) {
+                            missed_follows(&e, &cfg_s, &owner, &token, since).await;
+                        }
                     };
                     let welcome = async {
                         let mut hist = hist_fut.await;
@@ -1873,7 +1893,7 @@ async fn run_eventsub_loop(
     let bans = bans_task.borrow_mut().take();
     drop(bans);
     if !is_connected.swap(false, Ordering::Relaxed) {
-        return;
+        return heard;
     }
     crate::warn(format!("Twitch: EventSub connection lost (@{})", broadcaster.login));
     let mut args = Obj::new();
@@ -1909,6 +1929,7 @@ async fn run_eventsub_loop(
         engine.emit("Twitch", "BotChatDisconnected", || json!(args));
     }
     crate::host::changed();
+    heard
 }
 
 /// The bot's sessions while the broadcaster's lasts: one for each bot that logs in, so a bot logged in,
@@ -2149,6 +2170,81 @@ async fn run_bot_eventsub_loop(
     engine.emit("Twitch", "BotEventSubDisconnected", || json!(args));
     engine.emit("Twitch", "BotChatDisconnected", || json!(args));
     end
+}
+
+thread_local! {
+    /// The last followers told of: `missed_follows` leaves them out.
+    static FOLLOWED: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Notes a follower. False when they were told of lately.
+fn new_follower(id: &str) -> bool {
+    FOLLOWED.with_borrow_mut(|known| {
+        if known.iter().any(|k| k == id) {
+            return false;
+        }
+        if known.len() >= 100 {
+            known.pop_front();
+        }
+        known.push_back(id.to_owned());
+        true
+    })
+}
+
+/// How far back follows are looked for: an alert for an older one would only confuse.
+const MISSED: i64 = 3_600;
+
+/// The follows since `since` in Twitch's list (newest first), oldest first, as their events.
+fn follows_since(list: &Value, since: i64) -> Vec<Value> {
+    let mut found: Vec<Value> = list["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| {
+            f["followed_at"]
+                .as_str()
+                .and_then(crate::fmt::parse_iso)
+                .is_some_and(|at| at >= since)
+        })
+        .cloned()
+        .collect();
+    found.reverse();
+    found
+}
+
+/// Twitch doesn't say again what happened while the connection was lost, but it lists the followers: those
+/// who followed meanwhile are told now.
+async fn missed_follows(
+    engine: &Rc<Engine>,
+    cfg: &Arc<watch::Sender<Config>>,
+    broadcaster: &TwitchAccount,
+    token: &str,
+    since: i64,
+) {
+    let since = since.max(crate::fmt::now_secs() as i64 - MISSED);
+    let headers = vec![
+        ("Client-Id".into(), client_id()),
+        ("Authorization".into(), format!("Bearer {token}")),
+    ];
+    let url = format!(
+        "{HELIX_URL}/channels/followers?broadcaster_id={}&first=100",
+        broadcaster.user_id
+    );
+    let list = match crate::http::request("GET", &url, &headers, &[]).await {
+        Ok(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body).unwrap_or_default(),
+        _ => return,
+    };
+    let mut missed = follows_since(&list, since);
+    missed.retain(|follow| follow["user_id"].as_str().is_some_and(new_follower));
+    if !missed.is_empty() {
+        crate::say(format!(
+            "Twitch: {} follows came while it was disconnected",
+            missed.len()
+        ));
+    }
+    for follow in missed {
+        handle_notification(engine, broadcaster, cfg, "channel.follow", &follow);
+    }
 }
 
 /// Our role in the channel read: its owner, else a moderator if Twitch lets us list its chatters (only
@@ -3193,6 +3289,7 @@ pub(crate) fn handle_notification(
             let uid = event.pointer("/user_id").and_then(Value::as_str).unwrap_or("");
             let ulogin = event.pointer("/user_login").and_then(Value::as_str).unwrap_or("");
             let uname = event.pointer("/user_name").and_then(Value::as_str).unwrap_or("");
+            new_follower(uid);
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             populate_user_vars(&mut args, uid, ulogin, uname, 1, false);
@@ -7046,5 +7143,22 @@ mod gif_message_tests {
             badge_url("subscriber/12").as_deref(),
             Some("https://global.example/sub12.png")
         );
+    }
+
+    #[test]
+    fn follows_made_while_disconnected_are_told_once_and_in_order() {
+        let list = json!({"data": [
+            {"user_id": "9003", "user_login": "c", "user_name": "C", "followed_at": "2026-12-23T10:05:00Z"},
+            {"user_id": "9002", "user_login": "b", "user_name": "B", "followed_at": "2026-12-23T10:01:00Z"},
+            {"user_id": "9001", "user_login": "a", "user_name": "A", "followed_at": "2026-12-23T09:59:00Z"},
+        ]});
+        let since = crate::fmt::parse_iso("2026-12-23T10:00:00Z").unwrap();
+        let found = follows_since(&list, since);
+        let ids: Vec<&str> = found.iter().filter_map(|f| f["user_id"].as_str()).collect();
+        assert_eq!(ids, ["9002", "9003"]);
+        // One told just before the connection was lost isn't told again.
+        assert!(new_follower("9002"));
+        assert!(!new_follower("9002") && new_follower("9003"));
+        assert!(follows_since(&json!({}), since).is_empty());
     }
 }

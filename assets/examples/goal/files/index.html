@@ -5,11 +5,11 @@
 <title>Goal bar</title>
 <style>
   html, body { margin: 0; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; color: var(--text, #fff); }
-  #goal { margin: 14px; padding: 12px 16px 14px; border-radius: calc(var(--radius) + 6px); background: var(--back); }
-  #title { font-weight: 800; font-size: 22px; margin-bottom: 8px; text-shadow: 0 1px 3px rgba(0, 0, 0, .6); }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: var(--text, #fff); }
+  #goal { margin: 14px; padding: 12px 16px 14px; border-radius: calc(var(--radius) + 6px); background: var(--back); box-shadow: 0 5px 0 rgba(0, 0, 0, .38); }
+  #title { font-weight: 800; font-size: 22px; margin-bottom: 8px; }
   #track { position: relative; height: var(--height, 38px); border-radius: var(--radius, 19px); overflow: hidden;
-    background: rgba(255, 255, 255, .14); }
+    background: color-mix(in srgb, var(--text, #fff) 16%, transparent); }
   #fill { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: inherit;
     background: linear-gradient(90deg, var(--bar), var(--end)); transition: width .9s cubic-bezier(.2, .8, .2, 1); }
   /* A light that runs along the bar when it grows. */
@@ -18,13 +18,13 @@
   .grew #fill::after { animation: shine 1s ease; }
   @keyframes shine { to { transform: translateX(100%); } }
   #numbers { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-weight: 800;
-    font-size: calc(var(--height, 38px) * .5); font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px rgba(0, 0, 0, .7); }
+    font-size: calc(var(--height, 38px) * .5); font-variant-numeric: tabular-nums; }
   #reached { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-weight: 900;
     font-size: calc(var(--height, 38px) * .55); opacity: 0; transform: scale(.6); transition: .4s cubic-bezier(.3, 1.6, .5, 1); }
   .done #reached { opacity: 1; transform: none; }
   .done #numbers { opacity: 0; }
-  .done #track { box-shadow: 0 0 18px var(--end); animation: pulse 1.6s ease-in-out infinite; }
-  @keyframes pulse { 50% { box-shadow: 0 0 4px var(--end); } }
+  .done #goal { animation: hop .7s cubic-bezier(.3, 1.6, .5, 1) 3; }
+  @keyframes hop { 40% { transform: translateY(-8px) rotate(-.8deg); } }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -81,7 +81,7 @@ streamerz.onSettings(s => {
     current = next;
   }
   const root = document.documentElement.style;
-  root.setProperty("--bar", s.barColor || "#a78bfa");
+  root.setProperty("--bar", s.barColor || "#d9402a");
   root.setProperty("--end", s.barEnd || s.barColor || "#f472b6");
   root.setProperty("--back", s.background || "transparent");
   root.setProperty("--text", s.textColor || "#fff");

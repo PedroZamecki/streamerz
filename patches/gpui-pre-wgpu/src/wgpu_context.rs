@@ -440,6 +440,12 @@ impl WgpuContext {
             );
         }
 
+        // For pictures another program drew (`external`).
+        #[cfg(target_os = "linux")]
+        {
+            required_features |= adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
+
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
         #[cfg(target_family = "wasm")]
         let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {

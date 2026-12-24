@@ -49,12 +49,39 @@ The temporary copy is deleted on normal exit. A later development start tries to
 copies older than a day when their instance lock is free. As with other temporary files, an abrupt
 termination can leave a copy behind until then. Treat the copy as sensitive: it can contain logins.
 
-Optional host tools for even faster linking and clean rebuilds on Linux:
+### Add-ons in development
+
+A development build takes the OBS module and the browser extension from the repositories beside this one, never from
+the released ones, so what you are changing is what runs:
+
+| Add-on | Taken from | Built with |
+|---|---|---|
+| OBS module | the newest `../streamerz-obs/build*/streamerz-obs.so` (or `.dll`) | `cmake --build` of that folder; a new `build` folder uses the headers releases use |
+| Browser extension | `../streamerz-extension/dist` | `node scripts/build.mjs` |
+
+**Add-ons** marks them as development builds, **Build again** builds one, and **Update** puts it in place. A
+new build of the OBS module goes over the one in OBS by itself, a few seconds after it is built and with a backup:
+OBS runs it the next time it opens (Windows locks the file while OBS is open, so there close OBS before you build). Only its first installation asks. Nothing signs these files, so a release never takes them. Without the
+folder beside it, an add-on comes from its releases.
+
+To test the released ones, use **Use the released ones** on that page, or start with `STREAMERZ_ADDONS=released`.
+`STREAMERZ_ADDONS=/some/folder` looks for the repositories in another folder.
+
+Rust links with its own lld by default. `dev/build-env.sh` prints the settings for the faster tools
+it finds (mold or wild with clang, sccache) and a shared target folder for several worktrees; use them
+for the whole shell, so plain `cargo` and `dev/check.py` build alike:
 
 ```
-RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo fbuild   # fast linker (mold or wild)
-RUSTC_WRAPPER=sccache cargo fbuild                   # shared rustc artifact cache
+eval "$(dev/build-env.sh)"
 ```
+
+`RUSTFLAGS` replaces the rustflags in `.cargo/config.toml` (packed relocations): the script sets the
+target's rustflags instead, which Cargo adds to them.
+
+Leaf modules with no Streamerz dependency are workspace crates under `crates/`, re-exported under their
+old names in `main.rs` (`crate::fmt`, `crate::model`...): `streamerz-common` (`fmt`, `math`, `zip`,
+`fileio`) and `streamerz-schema` (`types`, `model`). They build once, beside the program, and keep
+their own tests.
 
 Production settings use the global configuration folder. Older selected or portable settings are
 copied there on first start, preserving the old files and their keyring identity. The settings file is written to a temporary file and renamed over
@@ -65,9 +92,15 @@ the `.bak` is loaded instead and the broken file is left alone.
 
 ```
 python3 -P dev/check.py
+# Leave out the history secret scan, cargo audit and unchanged Streamerz-Voice:
+python3 -P dev/check.py --fast
 # Also build the Linux package and type-check Windows:
 python3 -P dev/check.py --release --windows
 ```
+
+Independent groups (the Rust workspace, Streamerz-Voice, the Windows check and the scripts) run side
+by side; each step's output is in `target/check/`, and a table of the time each step took ends the run.
+`--timing` adds Cargo's build timing reports.
 
 Windows-only code (tray, autostart) can be type-checked from Linux with the official rustc and the
 Windows std (e.g. the `rustc` and both `rust-std` components from static.rust-lang.org installed to
@@ -77,7 +110,7 @@ Windows std (e.g. the `rustc` and both `rust-std` components from static.rust-la
 RUSTC=/tmp/rt/bin/rustc cargo check --features dev-ui --target x86_64-pc-windows-msvc --target-dir /tmp/wincheck
 ```
 
-## Streamer.bot's type codes (src/types.rs)
+## Streamer.bot's type codes (crates/streamerz-schema/src/types.rs)
 
 Sub-action and trigger `type` codes come from Streamer.bot's own enums, read from its .NET metadata
 (interoperability only; nothing else is taken). Streamer.bot.exe is obfuscated, but enum member names
@@ -93,7 +126,7 @@ grep -E '\|402\||EventType' all.txt | cut -c1-120   # find the sub-action enum's
 # the sub-action classes: the base class is the one ~280 classes extend (find it with
 # grep on `Text,Pin,PinToStreamEnd` in subattrs' output if its name changed)
 uv run --with dnfile python -I subattrs.py $SB/Streamer.bot.exe _zKUoC4es1iOK9RftlTlQVoKyawi | sort -t'|' -k1 -n > subs.txt
-python3 -I gen.py all.txt subs.txt > ~/Documents/repos/streamerz/src/types.rs
+python3 -I gen.py all.txt subs.txt > ~/Documents/repos/streamerz/crates/streamerz-schema/src/types.rs
 ```
 
 If the obfuscated names changed, put the new ones in gen.py and the command above. Sub-action classes
@@ -236,7 +269,7 @@ for i, td in enumerate(tds, 1):
 `gen.py`:
 
 ```python
-# all.txt (from enums.py) -> src/types.rs
+# all.txt (from enums.py) -> crates/streamerz-schema/src/types.rs
 import sys
 rows = {l.split('|')[1]: l.rstrip('\n').split('|')[3] for l in open(sys.argv[1])}
 def table(name, enum, doc):
@@ -257,7 +290,7 @@ pub fn name(table: &[(u32, &'static str)], code: u32) -> Option<&'static str> {
 """, end="")
 ```
 
-## Streamer.bot's data (src/model.rs)
+## Streamer.bot's data (crates/streamerz-schema/src/model.rs)
 
 `actions.json` (v24) is parsed into typed structs in Streamer.bot's field order; sub-actions and
 triggers stay JSON objects (their fields depend on their type). Import strings are

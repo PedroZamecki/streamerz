@@ -37,6 +37,9 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: Vec<PendingUpload>,
     next_texture_generation: u64,
+    /// The image being inserted, which may be one another program drew.
+    #[cfg(target_os = "linux")]
+    external: Option<gpui::ImageId>,
 }
 
 pub struct WgpuTextureInfo {
@@ -60,6 +63,8 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: Vec::new(),
             next_texture_generation: 0,
+            #[cfg(target_os = "linux")]
+            external: None,
         })))
     }
 
@@ -73,6 +78,8 @@ impl WgpuAtlas {
 
     pub fn before_frame(&self) {
         let mut lock = self.0.lock();
+        #[cfg(target_os = "linux")]
+        lock.backend.update_live();
         lock.backend.flush_uploads();
     }
 
@@ -83,10 +90,41 @@ impl WgpuAtlas {
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
         let lock = self.0.lock();
         let texture = lock.backend.storage.get(id)?;
+        #[cfg(target_os = "linux")]
+        if let Some(live) = &texture.live {
+            let slot = streamerz_live::slot(live.id) % live.views.len();
+            return Some(WgpuTextureInfo {
+                view: live.views[slot].clone(),
+                // Each has a number of its own (`push_external`).
+                generation: texture.generation + slot as u64,
+            });
+        }
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
             generation: texture.generation,
         })
+    }
+
+    /// The images shown on planes of their own, with the texture that stands for each in the scene, and whether
+    /// they are above the window.
+    #[cfg(target_os = "linux")]
+    pub fn planes(&self) -> Vec<(AtlasTextureId, gpui::ImageId, bool)> {
+        let lock = self.0.lock();
+        let textures = lock.backend.storage.polychrome_textures.textures.iter().flatten();
+        textures
+            .filter_map(|texture| {
+                let id = texture.live.as_ref()?.id;
+                Some((texture.id, id, streamerz_live::above(id)?))
+            })
+            .collect()
+    }
+
+    /// What to do where this texture is.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hole(&self, id: AtlasTextureId) -> streamerz_live::Hole {
+        let lock = self.0.lock();
+        let live = lock.backend.storage.get(id).and_then(|texture| texture.live.as_ref());
+        live.map_or(streamerz_live::Hole::None, |live| streamerz_live::hole(live.id))
     }
 
     /// Clears all cached textures and tiles, forcing them to be recreated.
@@ -117,7 +155,18 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        let mut state = self.0.lock();
+        #[cfg(target_os = "linux")]
+        if let AtlasKey::Image(image) = &key {
+            // Taken by the insertion below: it knows the size only.
+            state.backend.external = Some(image.image_id);
+        }
+        let tile = state.get_or_insert_with(key, build);
+        #[cfg(target_os = "linux")]
+        {
+            state.backend.external = None;
+        }
+        tile
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -132,6 +181,14 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
+        #[cfg(target_os = "linux")]
+        if let Some((id, textures)) = self
+            .external
+            .take()
+            .and_then(|id| Some((id, crate::external::textures(&self.device, id, self.color_texture_format)?)))
+        {
+            return Ok(self.push_external(id, textures, size, kind));
+        }
         let tile = self.allocate(size, kind).context("failed to allocate")?;
         self.upload_texture(tile.texture_id, tile.bounds, bytes);
         Ok(tile)
@@ -144,7 +201,9 @@ impl AtlasBackend for WgpuAtlasTextures {
         };
 
         if let Some(mut texture) = texture_slot.take() {
-            texture.allocator.deallocate(tile.tile_id.into());
+            if texture.live.is_none() {
+                texture.allocator.deallocate(tile.tile_id.into());
+            }
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 self.pending_uploads
@@ -217,6 +276,60 @@ impl WgpuAtlasTextures {
             view_formats: &[],
         });
 
+        self.keep(texture, size, kind)
+    }
+
+    /// Textures that are one image each, of which one is shown.
+    #[cfg(target_os = "linux")]
+    fn push_external(
+        &mut self,
+        image: gpui::ImageId,
+        mut textures: Vec<wgpu::Texture>,
+        size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+    ) -> AtlasTile {
+        let views: Vec<_> = textures
+            .iter()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+        let slots = views.len() as u64;
+        let kept = self.keep(textures.swap_remove(0), size, kind);
+        kept.live_atlas_keys = 1;
+        kept.live = Some(LiveTexture { id: image, views });
+        let texture_id = kept.id;
+        self.next_texture_generation = self.next_texture_generation.wrapping_add(slots - 1);
+        AtlasTile {
+            texture_id,
+            tile_id: etagere::AllocId::deserialize(0).into(),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point::default(),
+                size,
+            },
+        }
+    }
+
+    /// Sends the new pixels of the images that have some.
+    #[cfg(target_os = "linux")]
+    fn update_live(&mut self) {
+        streamerz_live::begin();
+        let textures = self.storage.polychrome_textures.textures.iter().flatten();
+        let live: Vec<_> = textures.filter_map(|texture| Some((texture.id, texture.live.as_ref()?.id))).collect();
+        for (id, image) in live {
+            streamerz_live::frame(image, |width, height, bytes| {
+                let size = Size { width: DevicePixels(width as i32), height: DevicePixels(height as i32) };
+                self.upload_texture(id, Bounds { origin: Point::default(), size }, bytes);
+            });
+        }
+    }
+
+    fn keep(
+        &mut self,
+        texture: wgpu::Texture,
+        size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+    ) -> &mut WgpuAtlasTexture {
+        let format = texture.format();
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let texture_list = &mut self.storage[kind];
@@ -235,6 +348,7 @@ impl WgpuAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            live: None,
         };
 
         if let Some(ix) = index {
@@ -344,10 +458,23 @@ struct WgpuAtlasTexture {
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
     live_atlas_keys: u32,
+    /// One image that changes by itself fills it.
+    live: Option<LiveTexture>,
+}
+
+/// See `external.rs`. The first view's texture is the atlas texture's own.
+struct LiveTexture {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    id: gpui::ImageId,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    views: Vec<wgpu::TextureView>,
 }
 
 impl WgpuAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        if self.live.is_some() {
+            return None;
+        }
         let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
         let tile = AtlasTile {
             texture_id: self.id,

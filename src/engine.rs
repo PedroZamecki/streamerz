@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
+mod ai;
 pub mod builtins;
 pub mod chatlog;
 mod chatters;
@@ -25,6 +26,7 @@ pub mod events;
 pub mod globals;
 mod midi_in;
 mod obs_tools;
+pub(crate) mod outbox;
 pub mod overlays;
 mod pear_songs;
 pub mod plugins;
@@ -235,13 +237,15 @@ struct State {
     remotes: Vec<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>,
     /// Dev mode (`STREAMERZ_DEV=1`): chat lines kept here instead of sent, for `GetChatOut`.
     dev_out: Option<Vec<Value>>,
+    /// What was said lately, for Get Recent Chat (`ai.rs`).
+    recent_chat: ai::Recent,
     /// Every platform's chat, for the chat window.
     chat_log: chatlog::Log,
     chat_modes: [Option<ChatModes>; 2],
     kick_chatters: Option<chatters::Chatters>,
     kick_chatters_failed: bool,
     /// TikTok messages waiting their turn (text, the line shown for it), sent one at a time.
-    tiktok_out: std::collections::VecDeque<(String, Option<u64>)>,
+    tiktok_out: std::collections::VecDeque<outbox::Waiting>,
     /// A task is sending the TikTok messages that wait, and when the last one went.
     tiktok_sending: bool,
     tiktok_sent_at: Option<std::time::Instant>,
@@ -421,13 +425,15 @@ thread_local! {
 static CMDS: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<UiCmd>> = std::sync::OnceLock::new();
 
 impl Engine {
-    pub fn spotify_local_start(self: &Rc<Self>) {
-        if self
-            .local_spotify
+    pub fn spotify_local_running(&self) -> bool {
+        self.local_spotify
             .borrow()
             .as_ref()
             .is_some_and(|task| !task.is_finished())
-        {
+    }
+
+    pub fn spotify_local_start(self: &Rc<Self>) {
+        if self.spotify_local_running() || !self.uses("spotify") {
             return;
         }
         let engine = self.clone();
@@ -561,7 +567,7 @@ pub fn supported(kind: u32) -> bool {
             | 99450..=99454 | 99501..=99503 | 99513..=99523 | 99533..=99539 | 99541..=99545 | 99601..=99607 | 99654..=99666 | 99720 | 99721 | 99723 | 99724 | 99726 | 99729..=99734 | 99740..=99743 | 99750..=99769 | 99780..=99790
             | 203 | 209..=212 | 35104 | 35109..=35112 | 520..=531
             | 1000 | 1026 | 1027 | 1035..=1037 | 99800 | 99802 | 99803 | 99880 | 99881 | 99810..=99824 | 99827..=99837 | 99840..=99875
-            | 1 | 7 | 30001 | 30002 | 99300..=99306 | 99320..=99327
+            | 1 | 7 | 30001 | 30002 | 99300..=99306 | 99320..=99327 | 99340..=99342
     )
 }
 
@@ -571,7 +577,7 @@ pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOP
 
 /// A random version 4 UUID.
 /// Dev mode is on for `STREAMERZ_DEV=1` (any value but empty or `0`): `STREAMERZ_DEV=0` leaves it off.
-fn dev_mode(value: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn dev_mode(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
@@ -725,7 +731,10 @@ impl Engine {
     ) -> Rc<Self> {
         crate::twitch::use_app(&cfg.borrow());
         if cfg.borrow().rest.contains_key("templateCountdowns") {
-            cfg.send_modify(|c| crate::templates::clock::resume_all(c, crate::templates::clock::now_ms()));
+            let now = crate::templates::clock::now_ms();
+            cfg.send_modify(|c| {
+                crate::templates::clock::resume_all(c, crate::comeback::alive_until().unwrap_or(0), now)
+            });
         }
         let memory_saver = cfg.borrow().memory_saver;
         Rc::new(Engine {
@@ -734,7 +743,7 @@ impl Engine {
             local_spotify: RefCell::new(None),
             music,
             pear: Default::default(),
-            songs: RefCell::default(),
+            songs: RefCell::new(crate::songrequests::Requests::last_run()),
             song_turn: tokio::sync::Mutex::new(()),
             song_watching: std::cell::Cell::new(false),
             song_pace: std::cell::Cell::new(None),
@@ -783,24 +792,34 @@ impl Engine {
             .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
     }
 
+    /// Whether the service `id` is one this person uses (`core::modules`).
+    pub fn uses(&self, id: &str) -> bool {
+        crate::core::modules::on(&self.cfg.borrow(), id)
+    }
+
     /// Start or reconnect every opt-in service configured to auto-connect.
     pub fn auto_connect(self: &Rc<Self>) {
-        if self.cfg.borrow().spotify.local_monitor {
+        if self.cfg.borrow().spotify.local_monitor && self.uses("spotify") {
             self.spotify_local_start();
         }
         let (tw, obs_on, yt, kick, tt) = {
             let c = self.cfg.borrow();
+            let on = |id: &str| crate::core::modules::on(&c, id);
             (
                 // A channel with no login is read only (irc.rs).
-                !c.twitch.manual_connect && (c.twitch.broadcaster.is_some() || !c.twitch.channel.trim().is_empty()),
-                c.obs
-                    .connections
-                    .iter()
-                    .any(|o| o.get("autoConnect").and_then(Value::as_bool).unwrap_or(false)),
-                !c.youtube.manual_connect
+                on("twitch")
+                    && !c.twitch.manual_connect
+                    && (c.twitch.broadcaster.is_some() || !c.twitch.channel.trim().is_empty()),
+                on("obs")
+                    && c.obs
+                        .connections
+                        .iter()
+                        .any(|o| o.get("autoConnect").and_then(Value::as_bool).unwrap_or(false)),
+                on("youtube")
+                    && !c.youtube.manual_connect
                     && (!c.youtube.video_id.trim().is_empty() || !c.youtube.channel_id.trim().is_empty()),
-                !c.kick.manual_connect && !c.kick.channel.trim().is_empty(),
-                !c.tiktok.manual_connect && !c.tiktok.channel.trim().is_empty(),
+                on("kick") && !c.kick.manual_connect && !c.kick.channel.trim().is_empty(),
+                on("tiktok") && !c.tiktok.manual_connect && !c.tiktok.channel.trim().is_empty(),
             )
         };
         if tw {
@@ -880,12 +899,14 @@ impl Engine {
         *self.youtube.borrow_mut() = Some(handle);
     }
 
+    /// Its runner, once started. None while YouTube is off.
     pub fn youtube(&self) -> Option<crate::youtube::YouTubeHandle> {
-        self.youtube.borrow().clone()
+        self.youtube.borrow().clone().filter(|_| self.uses("youtube"))
     }
 
     pub fn youtube_start(self: &Rc<Self>) -> crate::youtube::YouTubeHandle {
-        if let Some(y) = self.youtube() {
+        let started = self.youtube.borrow().clone();
+        if let Some(y) = started {
             return y;
         }
         let y = crate::youtube::start(self.clone(), &self.cfg);
@@ -905,12 +926,14 @@ impl Engine {
         *self.kick.borrow_mut() = Some(handle);
     }
 
+    /// Its runner, once started. None while Kick is off.
     pub fn kick(&self) -> Option<crate::kick::KickHandle> {
-        self.kick.borrow().clone()
+        self.kick.borrow().clone().filter(|_| self.uses("kick"))
     }
 
     pub fn kick_start(self: &Rc<Self>) -> crate::kick::KickHandle {
-        if let Some(k) = self.kick() {
+        let started = self.kick.borrow().clone();
+        if let Some(k) = started {
             return k;
         }
         let k = crate::kick::start(self.clone(), &self.cfg);
@@ -943,6 +966,11 @@ impl Engine {
         self.tiktok().is_some_and(|t| t.is_connected())
     }
 
+    /// Whether the TikTok live being read was lost a moment ago and is being connected to again.
+    pub fn tiktok_recovering(&self) -> bool {
+        !self.tiktok_connected() && self.tiktok().is_some_and(|t| t.is_recovering())
+    }
+
     pub fn tiktok_standby(&self) -> bool {
         self.tiktok().is_some_and(|t| t.is_standby())
     }
@@ -952,12 +980,14 @@ impl Engine {
         *self.obs.borrow_mut() = Some(port);
     }
 
+    /// The OBS adapter, once started. None while OBS is off.
     pub fn obs(&self) -> Option<Rc<dyn crate::ports::ObsPort>> {
-        self.obs.borrow().clone()
+        self.obs.borrow().clone().filter(|_| self.uses("obs"))
     }
 
     pub fn obs_start(self: &Rc<Self>) -> Rc<dyn crate::ports::ObsPort> {
-        if let Some(o) = self.obs() {
+        let started = self.obs.borrow().clone();
+        if let Some(o) = started {
             return o;
         }
         let o: Rc<dyn crate::ports::ObsPort> = Rc::new(crate::obs::start(self.clone(), &self.cfg));
@@ -977,13 +1007,15 @@ impl Engine {
         *self.twitch.borrow_mut() = Some(handle);
     }
 
+    /// Its runner, once started. None while Twitch is off.
     pub fn twitch(&self) -> Option<crate::twitch::TwitchHandle> {
-        self.twitch.borrow().clone()
+        self.twitch.borrow().clone().filter(|_| self.uses("twitch"))
     }
 
     /// The Twitch runner, started on first use: nothing runs for Twitch until it's turned on.
     pub fn twitch_start(self: &Rc<Self>) -> crate::twitch::TwitchHandle {
-        if let Some(t) = self.twitch() {
+        let started = self.twitch.borrow().clone();
+        if let Some(t) = started {
             return t;
         }
         let t = crate::twitch::start(self.clone(), &self.cfg);
@@ -1033,15 +1065,30 @@ impl Engine {
     /// Run `f` on the config, and save it soon (once for a burst of changes).
     pub fn change(self: &Rc<Self>, f: impl FnOnce(&mut Config)) {
         // Overlay pages follow their group's settings: only looked at while one listens.
-        let before = self
-            .listening_to("Settings")
-            .then(|| self.cfg.borrow().action_group_variables.clone());
+        let before = self.listening_to("Settings").then(|| {
+            (
+                self.cfg.borrow().action_group_variables.clone(),
+                self.cfg.borrow().look.clone(),
+            )
+        });
         self.cfg.send_modify(f);
         crate::twitch::use_app(&self.cfg.borrow());
-        if let Some(before) = before {
+        if let Some((before, look)) = before {
             let c = self.cfg.borrow();
-            for (group, values) in &c.action_group_variables {
-                if before.get(group) != Some(values) {
+            let followers = match look == c.look {
+                true => Vec::new(),
+                false => crate::core::look::followers(&c),
+            };
+            let changed = c
+                .action_group_variables
+                .iter()
+                .filter(|(group, values)| before.get(*group) != Some(*values));
+            let mut groups: Vec<&String> = changed.map(|(group, _)| group).collect();
+            groups.extend(followers.iter().map(|(group, _)| group));
+            groups.sort();
+            groups.dedup();
+            for group in groups {
+                {
                     self.emit("Settings", group, || crate::overlays::settings(&c, group));
                     // Preview pages follow the saved values with the editor's draft over them.
                     let draft = self.overlay_draft(group);
@@ -1469,6 +1516,10 @@ impl Engine {
 
     /// Streamerz started (Streamer.bot's Started trigger).
     pub fn started(self: &Rc<Self>) {
+        // A song taken back before a restart is still skipped.
+        if self.songs.borrow().has_skips() {
+            self.song_watch_start();
+        }
         self.fire(
             T_STARTED,
             "Streamerz Started",
@@ -1642,6 +1693,7 @@ impl Engine {
         if self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false) {
             return false;
         }
+        ai::shorten(&mut ctx.args);
         let mut st = self.st.borrow_mut();
         if st.history.len() == HISTORY {
             st.history.pop_front();
@@ -1708,6 +1760,14 @@ impl Engine {
                 let data = json!({"parentId": a.get("actionId"), "parentName": a.get("actionName"), "type": kind,
                     "id": a.get("runningActionId"), "actionId": o.get("id"), "name": what, "arguments": a});
                 self.emit("Raw", "SubAction", || data);
+            }
+            let step = crate::automation::requirements::Kind::SubAction;
+            let off = crate::core::modules::missing(&self.cfg.borrow(), step, kind as u32);
+            if let Some(service) = off {
+                let why = crate::core::modules::why(service, step);
+                record_error(&why);
+                crate::warn(why);
+                return Flow::Continue;
             }
             match kind {
                 // Run Action
@@ -2239,6 +2299,7 @@ impl Engine {
                 }
                 k if sounds::handles(k) => self.sound_sub(ctx, o, k).await,
                 k if speech::handles(k) => self.speech_sub(ctx, o, k).await,
+                k if ai::handles(k) => return self.ai_sub(ctx, o, k).await,
                 plugins::SUB_PLUGIN => return self.plugin_sub(ctx, o),
                 99450..=99499 | 99500..=99699 | 99720..=99779 | 203 | 209..=212 | 35104 | 35109..=35112 | 520..=531 => {
                     if !self.tools(ctx, o, kind).await {

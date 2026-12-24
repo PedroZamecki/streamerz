@@ -2890,6 +2890,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "smol",
+ "streamerz-live",
  "strum",
  "url",
  "uuid",
@@ -3121,6 +3122,7 @@ name = "gpui-pre-wgpu"
 version = "0.3.11"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "cosmic-text",
  "etagere",
@@ -3134,6 +3136,7 @@ dependencies = [
  "profiling",
  "raw-window-handle",
  "smallvec",
+ "streamerz-live",
  "swash",
  "unicode-bidi",
  "unicode-segmentation",
@@ -3163,6 +3166,7 @@ dependencies = [
  "rand 0.9.5",
  "raw-window-handle",
  "smallvec",
+ "streamerz-live",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -6548,8 +6552,6 @@ dependencies = [
 [[package]]
 name = "serde_json"
 version = "1.0.157"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap",
@@ -6849,7 +6851,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "socket2",
+ "streamerz-common",
  "streamerz-frontend",
+ "streamerz-schema",
  "symphonia",
  "tokio",
  "tokio-native-tls",
@@ -6864,15 +6869,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "streamerz-common"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "windows-core 0.62.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "streamerz-frontend"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "gpui-kit",
  "image",
+ "libc",
  "log",
  "raw-window-handle",
  "serde_json",
+ "streamerz-common",
+ "streamerz-live",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "streamerz-live"
+version = "0.0.0"
+dependencies = [
+ "gpui-pre",
+ "parking_lot",
+]
+
+[[package]]
+name = "streamerz-schema"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

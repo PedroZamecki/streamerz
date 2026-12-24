@@ -1,8 +1,9 @@
 {
   "manifest_version": 2,
   "name": "Streamerz for TikTok",
-  "version": "1.5.0",
+  "version": "1.7.0",
   "description": "Connects Streamerz to your TikTok account for search and LIVE chat, without a visible helper tab.",
+  "default_locale": "en",
   "browser_specific_settings": {
     "gecko": {
       "id": "tiktok-bridge@streamerz.app",
@@ -23,11 +24,17 @@
     "https://*.tiktok.com/*"
   ],
   "background": {
-    "scripts": [
-      "bridge.js"
-    ],
+    "page": "tiktok/background.html",
     "persistent": true
   },
+  "browser_action": {
+    "default_title": "__MSG_appName__",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "128": "icon.png"
+    }
+  },
+  "content_security_policy": "script-src 'self'; object-src 'none'",
   "icons": {
     "128": "icon.png"
   },
@@ -38,7 +45,7 @@
         "https://www.tiktok.com/login*"
       ],
       "js": [
-        "frame.js"
+        "tiktok/frame.js"
       ],
       "all_frames": true,
       "world": "MAIN",

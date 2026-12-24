@@ -2,6 +2,7 @@
 //! its tabs (Settings, Test, Media, Live, Alerts for an alert box, Code). The core gives the model (the
 //! `overlay` of the Overlays read); every change is a core request, as everywhere else.
 use super::form::Form;
+use super::moving;
 use super::page::{foldable, label_width, title_room};
 use crate::i18n::tr;
 use crate::send;
@@ -9,6 +10,7 @@ use crate::theme::{self, CONTROL_HEIGHT, FONT_BODY, FONT_CAPTION, SPACE_LG, SPAC
 use gpui_kit::base::ElementExt;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
+    input::{InputEvent, Textarea, TextareaState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
     switch::Switch,
@@ -27,6 +29,10 @@ pub enum OverlayEvent {
     Back,
     /// Another tab: the next read brings its body.
     Tab(String),
+    /// Another file selected inside the Code tab.
+    CodeFile(String),
+    /// Open another overlay row (for example after duplicating).
+    Open(String),
 }
 
 /// From this width of content on, the preview sits beside the tabs; under it, above them.
@@ -49,11 +55,16 @@ pub struct OverlayPage {
     /// The live preview: the overlay it was started for, what is behind it, and the newest picture.
     preview_key: String,
     background: &'static str,
-    frame: Option<Arc<RenderImage>>,
+    frame: moving::Newest,
     frame_size: (f32, f32),
     frame_seq: u64,
     frame_pending: bool,
     frame_again: bool,
+    /// Pixels to a point, and whether another program is in front, as of the last picture.
+    density: f32,
+    away: bool,
+    /// OBS is falling behind, so the pictures come slower.
+    strained: bool,
     preview_note: String,
     /// Where the picture is drawn, for turning a click into the page's own coordinates.
     preview_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -78,6 +89,12 @@ pub struct OverlayPage {
     saving: bool,
     /// Back once the save asked for by Leave, Save has worked; on an error the page stays.
     leaving: bool,
+    /// Inline code editor for the Code tab (HTML / CSS / JS).
+    code_input: Option<Entity<TextareaState>>,
+    code_file: String,
+    code_syncing: bool,
+    _code_edits: Option<Subscription>,
+    code_saving: bool,
 }
 
 /// What can be behind the preview: see-through (a checkerboard), dark, light, or the OBS scene.
@@ -122,7 +139,7 @@ fn shows_scene(background: &str) -> bool {
 
 /// The light squares of a checkerboard over `bounds`, the first one dark, to the very edges (the
 /// stage clips the last row and column).
-fn light_squares(bounds: Bounds<Pixels>, cell: f32) -> Vec<Bounds<Pixels>> {
+pub(super) fn light_squares(bounds: Bounds<Pixels>, cell: f32) -> Vec<Bounds<Pixels>> {
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     if cell <= 0. || width <= 0. || height <= 0. {
         return Vec::new();
@@ -130,13 +147,14 @@ fn light_squares(bounds: Bounds<Pixels>, cell: f32) -> Vec<Bounds<Pixels>> {
     let (columns, rows) = ((width / cell).ceil() as usize, (height / cell).ceil() as usize);
     let mut squares = Vec::with_capacity(columns * rows / 2 + 1);
     for row in 0..rows {
+        let y = row as f32 * cell;
+        let h = (height - y).min(cell);
         for column in (0..columns).filter(|column| (row + column) % 2 == 1) {
+            let x = column as f32 * cell;
+            let w = (width - x).min(cell);
             squares.push(Bounds::new(
-                point(
-                    bounds.origin.x + px(column as f32 * cell),
-                    bounds.origin.y + px(row as f32 * cell),
-                ),
-                size(px(cell), px(cell)),
+                point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                size(px(w), px(h)),
             ));
         }
     }
@@ -171,7 +189,7 @@ fn page_point(
 }
 
 /// Bytes from base64 (the picture comes in JSON).
-fn base64(text: &str) -> Vec<u8> {
+pub(super) fn base64(text: &str) -> Vec<u8> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
         b'a'..=b'z' => Some(c - b'a' + 26),
@@ -206,6 +224,7 @@ impl EventEmitter<OverlayEvent> for OverlayPage {}
 
 impl OverlayPage {
     pub fn new(model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|page, cx| page.frame.let_go(cx)).detach();
         let mut page = Self {
             model: Value::Null,
             route,
@@ -218,11 +237,14 @@ impl OverlayPage {
             focus: cx.focus_handle(),
             preview_key: String::new(),
             background: "transparent",
-            frame: None,
+            frame: Default::default(),
             frame_size: (0., 0.),
             frame_seq: 0,
             frame_pending: false,
             frame_again: false,
+            density: 1.,
+            away: false,
+            strained: false,
             preview_note: tr("overlays.preview.starting").to_owned(),
             preview_bounds: Rc::new(Cell::new(Bounds::default())),
             actual_size: false,
@@ -241,6 +263,11 @@ impl OverlayPage {
             draft_invalid: false,
             saving: false,
             leaving: false,
+            code_input: None,
+            code_file: String::new(),
+            code_syncing: false,
+            _code_edits: None,
+            code_saving: false,
         };
         page.update_model(model, window, cx);
         page
@@ -348,6 +375,45 @@ impl OverlayPage {
             self.connection.clear();
             self.clear_scene(window);
         }
+        if model["tab"] == "code" && model["code"].is_object() {
+            let selected_file = model["code"]["selectedFile"].as_str().unwrap_or_default().to_owned();
+            let text = model["code"]["text"].as_str().unwrap_or_default().to_owned();
+            let file_changed = selected_file != self.code_file;
+            if self.code_input.is_none() || file_changed {
+                let area = cx.new(|cx| TextareaState::new(window, cx).default_value(text.clone()));
+                let route = self.route.clone();
+                let sub = cx.subscribe_in(&area, window, move |page, area, event: &InputEvent, _, cx| {
+                    if page.code_syncing || !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let file_id = page.code_file.clone();
+                    if file_id.is_empty() {
+                        return;
+                    }
+                    let next_text = area.read(cx).value().to_string();
+                    let base_rev = page.model["code"]["baseRev"].as_str().unwrap_or_default().to_owned();
+                    send(json!({
+                        "request": "StreamerzCoreAction",
+                        "domain": "overlays",
+                        "action": "code_draft",
+                        "itemId": page.id(),
+                        "value": {"fileId": file_id, "text": next_text, "baseRev": base_rev},
+                        "id": format!("{route}:code-draft"),
+                    }));
+                });
+                self.code_input = Some(area);
+                self._code_edits = Some(sub);
+                self.code_file = selected_file;
+            } else if let Some(area) = &self.code_input {
+                // Keep synced when a restore, revert or undo replaces the buffer from core.
+                if area.read(cx).value().as_str() != text && self.model["code"]["text"].as_str() != Some(text.as_str())
+                {
+                    self.code_syncing = true;
+                    area.update(cx, |area, cx| area.set_value(text, window, cx));
+                    self.code_syncing = false;
+                }
+            }
+        }
         self.model = model;
         self.start_preview(false);
         cx.notify();
@@ -388,20 +454,44 @@ impl OverlayPage {
             return;
         }
         self.frame_pending = true;
+        // No larger than it is drawn here: every pixel is packed by the browser and unpacked again.
+        let (width, height) = self.frame_size;
+        let room = self.preview_bounds.get().size;
+        let scale = if self.actual_size {
+            1.
+        } else {
+            (f32::from(room.width) / width.max(1.)).min(f32::from(room.height) / height.max(1.)) * self.density
+        };
+        let edge = (width.max(height) * scale).ceil() as u32;
         send(
-            json!({"request": "StreamerzPreview", "op": "frame", "have": self.frame_seq,
+            json!({"request": "StreamerzPreview", "op": "frame", "have": self.frame_seq, "edge": edge, "away": self.away || self.frame.hidden(),
             "haveScene": self.scene_seq, "id": format!("{}:frame", self.route)}),
         );
     }
 
     fn take_frame(&mut self, value: &Value, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_pending = false;
+        let words = |page: &Self| {
+            (
+                page.strained,
+                page.ready,
+                page.reloading,
+                page.preview_note.clone(),
+                page.frame_size,
+            )
+        };
+        let before = (words(self), self.model["snapshot"]["pending"].clone());
+        let mut news = false;
+        self.density = window.scale_factor();
+        self.away = !window.is_window_active();
+        self.strained = value["strain"].as_u64().unwrap_or(0) > 0;
         self.ready = value["ready"] == true;
         self.reloading = value["reloading"] == true;
         self.model["snapshot"]["pending"] = value["scenePending"].clone();
         if let Some(error) = value["sceneError"].as_str().filter(|_| self.background == "scene") {
             if let Some(old) = self.scene.take() {
                 let _ = window.drop_image(old);
+                news = true;
             }
             if self.preview_note != error {
                 window.push_notification(error.to_owned(), cx);
@@ -419,9 +509,8 @@ impl OverlayPage {
             };
             let image = Image::from_bytes(format, base64(data));
             if let Ok(render) = image.to_image_data(cx.svg_renderer()) {
-                if let Some(old) = self.frame.replace(render) {
-                    let _ = window.drop_image(old);
-                }
+                // A new picture alone doesn't draw the page again.
+                news |= self.frame.show(render, cx);
                 self.frame_size = (
                     value["width"].as_f64().unwrap_or(1920.) as f32,
                     value["height"].as_f64().unwrap_or(1080.) as f32,
@@ -435,13 +524,16 @@ impl OverlayPage {
                 if let Some(old) = self.scene.replace(render) {
                     let _ = window.drop_image(old);
                 }
+                news = true;
             }
             self.scene_seq = value["sceneSeq"].as_u64().unwrap_or(self.scene_seq);
         }
         if std::mem::take(&mut self.frame_again) {
             self.want_frame();
         }
-        cx.notify();
+        if news || (words(self), self.model["snapshot"]["pending"].clone()) != before {
+            cx.notify();
+        }
     }
 
     /// A click, the wheel or a key at a point of the preview, sent to the page at its own coordinates.
@@ -694,12 +786,43 @@ impl OverlayPage {
                 }
                 false
             }
+            "code-draft" => {
+                if let Some(count) = value["unsavedCount"].as_u64() {
+                    self.model["codeDraft"] = json!(count);
+                    self.model["code"]["unsavedCount"] = json!(count);
+                }
+                self.model["code"]["validationError"] = value["validationError"].clone();
+                cx.notify();
+                false
+            }
+            "code-save" => {
+                self.code_saving = false;
+                if value["state"] == "conflict" {
+                    let msg = value["error"]["detail"]
+                        .as_str()
+                        .unwrap_or_else(|| tr("overlays.code.conflict_detail"));
+                    window.push_notification(msg.to_owned(), cx);
+                    return true;
+                }
+                window.push_notification(tr("overlays.saved").to_owned(), cx);
+                self.start_preview(true);
+                true
+            }
+            "code-revert" | "code-undo" | "code-redo" | "code-restore" => {
+                self.code_file.clear();
+                self.code_input = None;
+                true
+            }
             "dialog-save" => {
                 if self.dialog.take().is_some() {
                     window.close_dialog(cx);
                 }
                 if let Some(message) = value["message"].as_str() {
                     window.push_notification(message.to_owned(), cx);
+                }
+                if let Some(open_id) = value["open"].as_str().filter(|s| !s.is_empty()) {
+                    cx.emit(OverlayEvent::Open(open_id.to_owned()));
+                    return false;
                 }
                 true
             }
@@ -896,7 +1019,7 @@ impl OverlayPage {
                 layers = layers.child(div().absolute().size_full().bg(cx.theme().background.opacity(0.5)));
             }
         }
-        layers = match &self.frame {
+        layers = match &self.frame.image {
             Some(frame) => layers.child(
                 img(ImageSource::Render(frame.clone()))
                     .absolute()
@@ -911,7 +1034,21 @@ impl OverlayPage {
                     .items_center()
                     .justify_center()
                     .p(px(SPACE_MD))
-                    .child(super::page::guide(&self.preview_note, cx)),
+                    .child(
+                        div()
+                            .id("overlay-preview-notice")
+                            .max_w(px(380.))
+                            .px(px(SPACE_MD))
+                            .py(px(SPACE_SM))
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_size(px(FONT_BODY))
+                            .line_height(px(theme::LINE_BODY))
+                            .text_color(theme::strong(cx))
+                            .child(self.preview_note.clone()),
+                    ),
             ),
         };
         stage = if self.actual_size {
@@ -1048,7 +1185,11 @@ impl OverlayPage {
                     .text_size(px(FONT_CAPTION))
                     .text_color(theme::quiet(cx))
                     .when(live, |b| b.child(Icon::empty().path("icons/radio.svg").size_3()))
-                    .child(tr(scope))
+                    .child(tr(if self.strained {
+                        "overlays.preview.strain"
+                    } else {
+                        scope
+                    }))
                     .tooltip(super::tip::tip(tr(tip), super::tip::on_page(window, cx))),
             );
         let owner = cx.entity().downgrade();
@@ -1364,9 +1505,352 @@ impl OverlayPage {
             .into_any_element()
     }
 
+    /// Inline HTML / CSS / JS code editor and bounded Undo/Redo history panel for the Code tab.
+    fn code_editor_block(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let code = self.model.get("code").filter(|v| v.is_object())?;
+        let files = code["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let selected = code["selectedFile"].as_str().unwrap_or_default();
+        let protected = code["protected"] == true;
+        let conflict = code["conflict"] == true;
+        let unsaved = code["unsavedCount"].as_u64().unwrap_or(0);
+        let open_pages = code["openPages"].as_u64().unwrap_or(0);
+        let can_undo = code["canUndo"] == true;
+        let can_redo = code["canRedo"] == true;
+        let history_count = code["history"].as_array().map_or(0, Vec::len);
+
+        let mut file_bar = div().flex().flex_wrap().items_center().gap(px(SPACE_XS));
+        for (idx, file) in files.iter().enumerate() {
+            let name = file["name"].as_str().unwrap_or_default().to_owned();
+            let dirty = file["dirty"] == true;
+            let active = name == selected;
+            let pick_name = name.clone();
+            let label = if dirty { format!("{name} *") } else { name };
+            let mut b = Button::new(("code-file", idx))
+                .small()
+                .h(px(CONTROL_HEIGHT))
+                .icon(Icon::empty().path("icons/file-code.svg").size(px(13.)))
+                .label(label)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(OverlayEvent::CodeFile(pick_name.clone()));
+                }));
+            if active {
+                b = b.primary();
+            } else {
+                b = b.ghost();
+            }
+            file_bar = file_bar.child(b);
+        }
+
+        let history_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .child(
+                Button::new("code-undo")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .ghost()
+                    .disabled(protected || !can_undo)
+                    .icon(Icon::empty().path("icons/rotate-ccw.svg").size(px(13.)))
+                    .tooltip(tr("btn.undo"))
+                    .accessibility_label(tr("btn.undo"))
+                    .on_click(cx.listener(|page, _, _, _| {
+                        send(json!({
+                            "request": "StreamerzCoreAction",
+                            "domain": "overlays",
+                            "action": "undo_code",
+                            "itemId": page.id(),
+                            "value": {"apply": false},
+                            "id": format!("{}:code-undo", page.route),
+                        }));
+                    })),
+            )
+            .child(
+                Button::new("code-redo")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .ghost()
+                    .disabled(protected || !can_redo)
+                    .icon(Icon::empty().path("icons/rotate-cw.svg").size(px(13.)))
+                    .tooltip(tr("overlays.code.redo"))
+                    .accessibility_label(tr("overlays.code.redo"))
+                    .on_click(cx.listener(|page, _, _, _| {
+                        send(json!({
+                            "request": "StreamerzCoreAction",
+                            "domain": "overlays",
+                            "action": "redo_code",
+                            "itemId": page.id(),
+                            "value": {"apply": false},
+                            "id": format!("{}:code-redo", page.route),
+                        }));
+                    })),
+            )
+            .child(
+                Button::new("code-history")
+                    .small()
+                    .h(px(CONTROL_HEIGHT))
+                    .ghost()
+                    .icon(Icon::empty().path("icons/history.svg").size(px(13.)))
+                    .label(if history_count > 0 {
+                        format!("{} ({history_count})", tr("overlays.code.history"))
+                    } else {
+                        tr("overlays.code.history").to_owned()
+                    })
+                    .on_click(cx.listener(|page, _, window, cx| page.open_code_history(window, cx))),
+            );
+
+        let mut col = div().flex().flex_col().gap(px(SPACE_SM)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_SM))
+                .child(file_bar)
+                .child(history_bar),
+        );
+
+        if protected {
+            col = col.child(super::notice::info(tr("overlays.code.protected"), cx));
+        }
+        if conflict {
+            col = col.child(super::notice::info(tr("overlays.code.conflict_detail"), cx));
+        }
+        if let Some(err) = code.get("validationError").filter(|v| v.is_object()) {
+            let line = err["line"].as_u64().unwrap_or(1);
+            let col_num = err["column"].as_u64().unwrap_or(1);
+            let msg = err["message"].as_str().unwrap_or("Syntax error");
+            let formatted = format!("{selected}:{line}:{col_num}: {msg}");
+            col = col.child(super::notice::error(
+                &crate::error::StreamerzError::from_message(&formatted),
+                cx,
+            ));
+        }
+
+        if let Some(area) = &self.code_input {
+            let editor = Textarea::new(area)
+                .appearance(false)
+                .aria_label(selected.to_owned())
+                .h(px(280.))
+                .font_family(cx.theme().mono_font_family.clone())
+                .disabled(protected || self.code_saving);
+            col = col.child(
+                div()
+                    .w_full()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(cx.theme().input)
+                    .bg(cx.theme().background)
+                    .p(px(SPACE_XS))
+                    .child(editor),
+            );
+        }
+
+        let base_rev = code["baseRev"].as_str().unwrap_or_default().to_owned();
+        let status_label = if unsaved > 0 {
+            crate::i18n::trf("overlays.draft.count", &[("count", &unsaved.to_string())])
+        } else {
+            tr("overlays.code.saved").to_owned()
+        };
+        let footer = div()
+            .w_full()
+            .pt(px(SPACE_SM))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .child(
+                div()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(if unsaved > 0 {
+                        theme::strong(cx)
+                    } else {
+                        theme::quiet(cx)
+                    })
+                    .child(status_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        Button::new("code-revert")
+                            .small()
+                            .h(px(CONTROL_HEIGHT))
+                            .disabled(unsaved == 0 || self.code_saving)
+                            .label(tr("overlays.draft.revert"))
+                            .on_click(cx.listener(|page, _, _, _| {
+                                send(json!({
+                                    "request": "StreamerzCoreAction",
+                                    "domain": "overlays",
+                                    "action": "revert_code",
+                                    "itemId": page.id(),
+                                    "value": {},
+                                    "id": format!("{}:code-revert", page.route),
+                                }));
+                            })),
+                    )
+                    .child(
+                        Button::new("code-save")
+                            .small()
+                            .h(px(CONTROL_HEIGHT))
+                            .primary()
+                            .disabled(
+                                protected || unsaved == 0 || self.code_saving || code["validationError"].is_object(),
+                            )
+                            .label(tr("btn.save"))
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                let base_rev = base_rev.clone();
+                                let send_save = move |page: &mut OverlayPage, cx: &mut Context<OverlayPage>| {
+                                    page.code_saving = true;
+                                    send(json!({
+                                        "request": "StreamerzCoreAction",
+                                        "domain": "overlays",
+                                        "action": "save_code",
+                                        "itemId": page.id(),
+                                        "value": {"baseRev": base_rev},
+                                        "id": format!("{}:code-save", page.route),
+                                    }));
+                                    cx.notify();
+                                };
+                                if open_pages > 0 {
+                                    let owner = cx.entity().downgrade();
+                                    super::dialog::confirm(
+                                        window,
+                                        cx,
+                                        tr("btn.save").into(),
+                                        crate::i18n::trf(
+                                            "overlays.code.save_live_confirm",
+                                            &[("count", &open_pages.to_string())],
+                                        ),
+                                        false,
+                                        move |_, cx| {
+                                            let _ = owner.update(cx, |page, cx| send_save(page, cx));
+                                        },
+                                    );
+                                } else {
+                                    send_save(page, cx);
+                                }
+                            })),
+                    ),
+            );
+
+        Some(col.child(footer).into_any_element())
+    }
+
+    fn open_code_history(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let history = self.model["code"]["history"].as_array().cloned().unwrap_or_default();
+        let item_id = self.id().to_owned();
+        let route = self.route.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let mut list = div().flex().flex_col().gap(px(SPACE_SM));
+            if history.is_empty() {
+                list = list.child(super::page::guide(tr("overlays.code.history_empty"), cx));
+            } else {
+                for (idx, cp) in history.iter().enumerate() {
+                    let change_id = cp["id"].as_str().unwrap_or_default().to_owned();
+                    let actor = cp["actor"].as_str().unwrap_or("user").to_owned();
+                    let at = cp["atShown"]
+                        .as_str()
+                        .or_else(|| cp["at"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let summary = cp["summary"].as_str().unwrap_or_default().to_owned();
+                    let file_count = cp["fileCount"].as_u64().unwrap_or(0);
+                    let diff_text: String = cp["diffs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|d| d["diff"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let restore_id = change_id.clone();
+                    let restore_item = item_id.clone();
+                    let restore_route = route.clone();
+                    list = list.child(
+                        div()
+                            .p(px(SPACE_SM))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::row_border(cx))
+                            .bg(theme::row_surface(cx))
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_SM))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_BODY))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::strong(cx))
+                                            .child(summary),
+                                    )
+                                    .child(
+                                        Button::new(("code-restore-btn", idx))
+                                            .small()
+                                            .h(px(CONTROL_HEIGHT))
+                                            .icon(Icon::empty().path("icons/rotate-ccw.svg").size(px(13.)))
+                                            .label(tr("overlays.code.restore_draft"))
+                                            .on_click(move |_, window, cx| {
+                                                send(json!({
+                                                    "request": "StreamerzCoreAction",
+                                                    "domain": "overlays",
+                                                    "action": "restore_draft",
+                                                    "itemId": restore_item,
+                                                    "value": {"changeId": restore_id, "apply": false},
+                                                    "id": format!("{restore_route}:code-restore"),
+                                                }));
+                                                super::dialog::dismiss(window, cx);
+                                            }),
+                                    ),
+                            )
+                            .child(div().text_size(px(FONT_CAPTION)).text_color(theme::quiet(cx)).child(
+                                crate::i18n::trf(
+                                    "overlays.code.history_meta",
+                                    &[("actor", &actor), ("at", &at), ("count", &file_count.to_string())],
+                                ),
+                            ))
+                            .when(!diff_text.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .p(px(SPACE_XS))
+                                        .rounded(px(4.))
+                                        .bg(cx.theme().background)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(FONT_CAPTION))
+                                        .text_color(theme::quiet(cx))
+                                        .child(diff_text),
+                                )
+                            }),
+                    );
+                }
+            }
+            let footer = super::dialog::close_footer(cx);
+            super::dialog::shell(dialog, tr("overlays.code.history"), 560., window, cx)
+                .child(super::dialog::body(list))
+                .footer(footer)
+        });
+    }
+
     /// The tab's sections: a heading, a guide, the form, buttons and a list, each when it has one.
     fn tab_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut column = div().flex().flex_col().gap(px(SPACE_LG)).min_w_0();
+        if self.model["tab"] == "code" {
+            if let Some(editor) = self.code_editor_block(cx) {
+                column = column.child(editor);
+            }
+        }
         let mut form_drawn = false;
         let mut rows_seen = 0;
         for (index, section) in self.model["sections"].as_array().into_iter().flatten().enumerate() {
@@ -1417,7 +1901,9 @@ impl OverlayPage {
 
 impl OverlayPage {
     fn draft(&self) -> u64 {
-        self.model["draft"].as_u64().unwrap_or(0) + u64::from(self.description_dirty)
+        self.model["draft"].as_u64().unwrap_or(0)
+            + self.model["codeDraft"].as_u64().unwrap_or(0)
+            + u64::from(self.description_dirty)
     }
 
     /// Save everything pending, from any tab. On Settings its form is saved (it brings in the files
@@ -1705,7 +2191,21 @@ mod tests {
         // 50 columns by 32 rows (the last one cut by the stage), half of them light.
         assert_eq!(squares.len(), 50 * 32 / 2);
         let last = squares.iter().map(|b| f32::from(b.bottom())).fold(0., f32::max);
-        assert!(last >= 520., "{last}");
+        let right = squares.iter().map(|b| f32::from(b.right())).fold(0., f32::max);
+        assert!(
+            (last - 520.).abs() < 0.01,
+            "bottom must meet stage edge without overflowing: {last}"
+        );
+        assert!(
+            (right - 810.).abs() < 0.01,
+            "right must meet stage edge without overflowing: {right}"
+        );
+        // Non-multiple width (372 x 210): edge tiles must never spill past bounds.
+        let odd = Bounds::new(point(px(0.), px(0.)), size(px(372.), px(210.)));
+        for tile in light_squares(odd, 16.) {
+            assert!(f32::from(tile.right()) <= 372.01, "{tile:?}");
+            assert!(f32::from(tile.bottom()) <= 210.01, "{tile:?}");
+        }
         assert!(light_squares(Bounds::default(), 16.).is_empty());
     }
 

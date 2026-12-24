@@ -1,10 +1,28 @@
 {
   "manifest_version": 3,
   "name": "Streamerz Chat Moderation",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Share raid highlights and held messages from moderator chat tabs you connect to Streamerz.",
+  "default_locale": "en",
   "minimum_chrome_version": "116",
-  "permissions": ["activeTab", "scripting"],
-  "background": {"service_worker": "bridge.js"},
-  "action": {"default_title": "Connect this moderator chat to Streamerz"}
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "moderation/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "__MSG_moderation_actionConnect__",
+    "default_icon": {
+      "128": "icon.png"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'"
+  },
+  "icons": {
+    "128": "icon.png"
+  }
 }

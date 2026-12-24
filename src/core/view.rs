@@ -25,6 +25,41 @@ pub(super) fn column(key: &str, label: &'static str, width: u32) -> Value {
     json!({"key": key, "label": tr(label), "width": width})
 }
 
+/// Seconds as a person reads them: `45 s`, `20 min`, `1 h 30 min`.
+fn span(seconds: i64) -> String {
+    let parts = [(seconds / 3600, "h"), (seconds / 60 % 60, "min"), (seconds % 60, "s")];
+    let text = parts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, unit)| format!("{count} {unit}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        format!("{seconds} s")
+    } else {
+        text
+    }
+}
+
+/// Leaves out the columns no row has anything in, so the ones that say something get their room.
+fn drop_empty(columns: &mut Vec<Value>, rows: &mut [Value], keys: &[&str]) {
+    for key in keys {
+        let Some(at) = columns.iter().position(|column| column["key"] == *key) else {
+            continue;
+        };
+        let used = |row: &Value| !row["cells"][at]["text"].as_str().unwrap_or_default().is_empty();
+        if rows.is_empty() || rows.iter().any(used) {
+            continue;
+        }
+        columns.remove(at);
+        for row in rows.iter_mut() {
+            if let Some(cells) = row["cells"].as_array_mut() {
+                cells.remove(at);
+            }
+        }
+    }
+}
+
 fn audience(item: &Obj) -> Value {
     let groups = item
         .get("permittedGroups")
@@ -32,6 +67,13 @@ fn audience(item: &Obj) -> Value {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        // The built-in groups are saved by their English names.
+        .map(|group| match group {
+            "Moderators" => tr("lists.commands.mods"),
+            "VIPs" => tr("lists.commands.vips"),
+            "Subscribers" => tr("lists.commands.subs"),
+            group => group,
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let users = item.get("permittedUsers").and_then(Value::as_array).map_or(0, Vec::len);
@@ -64,6 +106,7 @@ pub fn supports(domain: &str) -> bool {
         || super::chat::supports(domain)
         || super::pages::supports(domain)
         || super::overlays::supports(domain)
+        || super::overlay_generator::supports(domain)
         || super::polls::supports(domain)
         || super::moderation::supports(domain)
         || super::stream::supports(domain)
@@ -71,6 +114,7 @@ pub fn supports(domain: &str) -> bool {
         || super::rewards::supports(domain)
         || super::sounds::supports(domain)
         || super::setup::supports(domain)
+        || matches!(domain, "ai_assistant" | "command_palette")
 }
 
 /// The crash report's trail: the page the frontend opened last, noted when it changes. Whether the
@@ -90,6 +134,9 @@ fn note_page(domain: &str) -> bool {
     // window opens its first page again, though the last one closed on it.
     let now = (crate::host::windows_closed(), domain.to_owned());
     let opened = SHOWN.with_borrow_mut(|shown| std::mem::replace(shown, now.clone()) != now);
+    if opened {
+        super::obs_studio::visible(domain == "stream");
+    }
     if opened && domain == "stream" {
         super::stream::opened();
     }
@@ -115,7 +162,19 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
     if request["peek"] != true && request["ahead"] != true {
         open_page(engine, domain);
     }
-    read_model(engine, domain, request)
+    let mut model = read_model(engine, domain, request)?;
+    // An empty list says what is missing with its page's own icon (of no use to an assistant).
+    if let Some(icon) = super::navigation::icon_of(domain).filter(|_| request["peek"] != true) {
+        if model["empty"].is_string() {
+            model["emptyIcon"] = icon.into();
+        }
+        for table in model["tables"].as_array_mut().into_iter().flatten() {
+            if table["empty"].is_string() {
+                table["emptyIcon"] = icon.into();
+            }
+        }
+    }
+    Ok(model)
 }
 
 /// What opening a page starts: viewer counts, a reload of the platforms' rewards or stream, the sound
@@ -153,14 +212,36 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
     if domain == "chat" {
         return super::chat::read(engine, request);
     }
+    if domain == "ai_assistant" {
+        return Ok(super::ai_assistant::read(engine, &request["view"]));
+    }
+    if domain == "command_palette" {
+        return Ok(super::command_palette::read(engine, &request["view"]));
+    }
     if super::setup::supports(domain) {
         return Ok(super::setup::read(engine, &request["view"]));
+    }
+    if super::overlay_generator::supports(domain) {
+        return super::overlay_generator::read(engine, &request["view"]);
+    }
+    // The local overlay generator opened inside the Overlays page.
+    let generating = request["view"]["overlay_generator"]
+        .as_str()
+        .filter(|id| !id.is_empty());
+    if let (super::overlays::DOMAIN, Some(draft)) = (domain, generating) {
+        let mut view = request["view"].clone();
+        if view["draftId"].is_null() && draft != "new" {
+            view["draftId"] = draft.into();
+        }
+        let generator = super::overlay_generator::read(engine, &view)?;
+        return Ok(json!({"domain": super::overlays::DOMAIN, "overlayGenerator": generator}));
     }
     // An overlay's own page: opened from the Overlays list, or asked by its group (`overlay:<group>`).
     let opened = request["view"]["overlay"].as_str().filter(|id| !id.is_empty());
     if let (super::overlays::DOMAIN, Some(id)) = (domain, opened) {
         let tab = request["view"]["overlayTab"].as_str().unwrap_or_default();
-        return super::overlays::page_with(engine, id, tab, request["peek"] == true);
+        let file_id = request["view"]["fileId"].as_str();
+        return super::overlays::page_with_file(engine, id, tab, file_id, request["peek"] == true);
     }
     if let Some(group) = domain.strip_prefix("overlay:") {
         let id = super::overlays::first_page(engine, group)?;
@@ -212,7 +293,7 @@ fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Valu
         return Ok(super::integrations::read_view(engine, &request["view"]));
     }
     if super::stream::supports(domain) {
-        return super::stream::read(engine, request["ahead"] != true);
+        return super::stream::read_request(engine, request);
     }
     read(engine, domain)
 }
@@ -226,6 +307,9 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     }
     if super::moderation::supports(domain) {
         return super::moderation::read(engine);
+    }
+    if super::overlay_generator::supports(domain) {
+        return super::overlay_generator::read(engine, &Value::Null);
     }
     if super::overlays::supports(domain) {
         return super::overlays::read(engine, domain);
@@ -264,6 +348,11 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     };
     let tables = kinds
         .iter()
+        .filter(|kind| match **kind {
+            "obs_connection" => engine.uses("obs"),
+            "slobs_connection" => engine.uses("slobs"),
+            _ => true,
+        })
         .map(|kind| table(engine, kind))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"domain": domain, "tables": tables}))
@@ -308,35 +397,36 @@ fn table(engine: &Rc<Engine>, kind: &str) -> Result<Value, String> {
                 }
                 let cooldown = match (number(item, "globalCooldown"), number(item, "userCooldown")) {
                     (0, 0) => String::new(),
-                    (all, 0) => trf("lists.commands.cooldown_all", &[("seconds", &all.to_string())]),
-                    (0, each) => trf("lists.commands.cooldown_each", &[("seconds", &each.to_string())]),
-                    (all, each) => trf("lists.commands.cooldown_both", &[("all", &all.to_string()), ("each", &each.to_string())]),
+                    (all, 0) => trf("lists.commands.cooldown_all", &[("time", &span(all as i64))]),
+                    (0, each) => trf("lists.commands.cooldown_each", &[("time", &span(each as i64))]),
+                    (all, each) => trf("lists.commands.cooldown_both", &[("all", &span(all as i64)), ("each", &span(each as i64))]),
                 };
                 json!({"id": text(item, "id"), "name": text(item, "name"), "enabled": flag(item, "enabled"), "cells": [flag(item, "enabled"), text(item, "name"), crate::commands::aliases(item).join(", "), audience(item), {"platforms": platforms}, note("timer", cooldown), note("folder", text(item, "group"))]})
             }).collect::<Vec<_>>();
             ("lists.commands.empty", "lists.commands.what", "", columns, rows)
         }
         "timer" => {
-            let columns = vec![
+            let mut columns = vec![
                 column("enabled", "lists.on", 52),
                 column("name", "lists.timers.name", 200),
-                column("interval", "lists.timers.interval", 160),
+                column("interval", "lists.timers.interval", 130),
                 column("repeat", "lists.timers.repeat", 120),
                 column("lines", "lists.timers.lines", 120),
                 column("counter", "lists.timers.runs", 100),
                 column("actions", "automation.timer_actions", 220),
                 column("group", "lists.timers.group", 120),
             ];
-            let rows = config.timers.iter().map(|item| {
+            let mut rows = config.timers.iter().map(|item| {
                 let random = flag(item, "randomInterval");
-                let interval = signed(item, "interval").to_string();
-                let every = if random { trf("lists.timers.every_random", &[("min", &interval), ("max", &signed(item, "upperInterval").to_string())]) } else { trf("lists.timers.every", &[("seconds", &interval)]) };
+                let interval = span(signed(item, "interval"));
+                let every = if random { trf("lists.timers.every_random", &[("min", &interval), ("max", &span(signed(item, "upperInterval")))]) } else { interval };
                 let lines = signed(item, "lines");
                 let linked = crate::core::timers::linked(&config, text(item, "id"));
                 let actions = config.actions.actions.iter().filter(|a| linked.contains(&a.id))
                     .map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-                json!({"id": text(item, "id"), "name": text(item, "name"), "enabled": flag(item, "enabled"), "cells": [flag(item, "enabled"), text(item, "name"), note(if random { "shuffle" } else { "timer" }, every), note(if flag(item, "repeat") { "repeat" } else { "play" }, tr(if flag(item, "repeat") { "lists.timers.repeats" } else { "lists.timers.once" })), note("message-square", if lines > 0 { trf("lists.timers.lines_count", &[("count", &lines.to_string())]) } else { String::new() }), note("hash", trf("lists.timers.ran_count", &[("count", &signed(item, "counter").to_string())])), actions, note("folder", text(item, "group"))]})
+                json!({"id": text(item, "id"), "name": text(item, "name"), "enabled": flag(item, "enabled"), "cells": [flag(item, "enabled"), text(item, "name"), note(if random { "shuffle" } else { "timer" }, every), note(if flag(item, "repeat") { "repeat" } else { "play" }, tr(if flag(item, "repeat") { "lists.timers.repeats" } else { "lists.timers.once" })), note("message-square", if lines > 0 { trf("lists.timers.lines_count", &[("count", &lines.to_string())]) } else { String::new() }), note("hash", signed(item, "counter").to_string()), actions, note("folder", text(item, "group"))]})
             }).collect::<Vec<_>>();
+            drop_empty(&mut columns, &mut rows, &["lines", "group"]);
             ("lists.timers.empty", "lists.timers.what", "", columns, rows)
         }
         "file_watcher" => {

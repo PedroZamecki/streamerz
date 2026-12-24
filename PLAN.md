@@ -1,5 +1,155 @@
 # Streamerz plan
 
+## Version 1.16.0
+
+- [x] Bundle the optional OBS module. Offer reviewed installation and updates in Plugin Doctor,
+  back up the previous profiler, recommend a restart and verify the running module on reconnect.
+  Transfer local Aitum scene links individually without replacing edits in OBS.
+
+- [x] Separate scene and source lists for both canvases. Add and edit simple inputs, reuse sources,
+  confirm removals, and link vertical scenes to main program changes through Streamerz.
+- [x] Offer all connected scenes in Add to OBS. Split Studio layers into reusable pages and expose
+  style choices, linked scenes and layout checks through MCP.
+- [x] Create live HUD copies with Source Clone, Crop and Advanced Masks. Scope apply and undo
+  to the chosen canvas. Move overall timing and optional source measurements into Source performance.
+
+- [x] Inspect scenes independently on Main and Aitum Vertical. Add existing sources across canvases by UUID. Compare the two OBS layouts in the README and website.
+- [x] Stream page audit. Start in Dual when available, fit by aspect ratio, expose scrollbars and Add, create OBS color filters from Stream and MCP, and give the assistant the selected canvas and filter context.
+
+### Ask AI, simpler and faster
+
+Decided 2026-12-22 with the user.
+
+- [x] One small panel, resizable, with the agent, the model and how hard it thinks beside the message box.
+  Another agent goes on with the same chat.
+- [x] Three permissions: confirm changes, apply directly, full access. Full access never asks, and only the
+  window can give it. "Always allow in this chat" covers one operation.
+- [x] Status by colour on the button, and a sound when it finishes, needs an answer or fails (can be off).
+- [x] 15 recipes with their steps for the agent, the streamer's own beside them, and `recipes` for any MCP client.
+- [x] 17 sounds that come with Streamerz, for overlays, actions and the assistant, drawn by code.
+- [x] Faster: the agent loads tools when it needs them (109,000 to 20,000 tokens at the start), text shows as it
+  is written, pages are shortened to 32 KB and sent once.
+- [x] Builds: our own code isn't optimized in development builds (`docs/TESTING.md`, "Builds without optimization").
+- [x] After the user's first try (decided 2026-12-22): exact model versions in a picker like T3 Code's, a line that
+  moves and says what the agent does, no `null` or repeated failures in the chat, and tools that can't work here
+  aren't offered.
+- [x] **OBS does the work.** The preview is OBS's own picture, shared in memory by the module. Vertical links are
+  Aitum's own, shown in Aitum's menu too. (`streamerz-obs` 1.1.0)
+- [x] **Transitions**: list, pick, per scene, and stingers made from a style or a page (`stinger.rs`, `webm.rs`), by
+  hand or by the assistant.
+- [x] **Add-ons page**: the OBS module, the browser extension, the voices and Streamerz itself in one place, with
+  progress and Cancel.
+- [x] **It goes on by itself** (decided 2026-12-23): after a lost connection, a usage limit, a crash or an agent that
+  went silent. Chats are on disk now, so closing Streamerz keeps them (before, they were in memory only).
+- [x] **Compared with T3 Code's chat** (decided 2026-12-23): messages in line and into the work, questions with answers to
+  pick, plan first, one card at the end with undo for each change, `@`, attachments, drafts, going back to a message,
+  step details, a column of chats with search, and notifications. Left out: several agents at once, git, terminals,
+  schedules, titles made by a model (they cost quota), voice, more MCP servers.
+- [x] **Usability audit of every page** (2026-12-23): the Ask AI button docks in the bottom bar, Moderation by platform,
+  spans in minutes and hours, no empty columns, the sidebar follows the page, a warning before a template's second copy.
+- [x] **AI inside actions** (decided 2026-12-24, "I want the tools for that, not that in specific"): Get Recent Chat (99340),
+  Ask AI (99341) and For Each (99342), general steps to combine with all the others, and the template Nice or naughty
+  as an example. Only agents that can be kept from every tool (Claude Code, Codex) read what viewers wrote.
+- [ ] Later: split the main crate (1.17), tool names in Portuguese.
+
+### Final run: recover by itself, parts kept up to date, only what you use
+
+Decided 2026-12-22. While a stream is live nobody troubleshoots, so the rule is: keep trying quietly, answer
+late rather than never, and speak up only when a person has to do something.
+
+- [x] **TikTok link that recovers.** Found in the logs: TikTok renews its login cookie about once an hour, the
+  extension took that for a new login and threw its hidden TikTok page away, with any reply in flight.
+  - The extension resets only when the cookie's value really changes, keeps the TikTok page through a dropped
+    connection to Streamerz (60 s), and replaces it only when the page itself is broken.
+  - Requests that change something carry a `key`. The extension runs each key once and keeps its answer, so asking
+    again after a lost answer never posts twice. Negotiated as the `once` feature of protocol 2.
+  - A connection that comes back with the same TikTok page (`resume`) keeps the account and page details.
+- [x] **Chat outbox.** A TikTok message that surely never left waits and goes out when the link is back, for up to
+  90 seconds. One whose answer was lost is checked (key, then the chat's own copy) before it is tried again. TikTok's
+  own refusals are not retried. Every message ends as sent or with a reason in the chat and the log.
+- [x] **Recovery policy** (`core/recover.rs`): one place that says whether a failure is passing or needs the person.
+  Passing ones show as "Reconnecting" with no notification; needs-a-person ones say what to do. While live, only the
+  second kind may interrupt.
+- [x] **Everything recovers** (decided 2026-12-23): it is a rule for every change now (`docs/RECOVERY.md`, "Recovery" in
+  `CLAUDE.md`, checked by `core/boundary.rs`). Every part was gone through and the gaps closed: Streamerz starts
+  itself again after a crash, servers wait for a port that is taken, hotkeys survive a reload of the desktop, folders
+  and MIDI devices may come and go, saves are tried until they work, the song queue is on disk, and Twitch
+  follows made during a drop are told after it.
+- [x] **Add-ons** (download manager): the OBS module and the browser extension, each with its installed and newest
+  version, install and update, and undo for the OBS module. Files come from the part's own GitHub releases, listed in a
+  `SHA256SUMS` signed by that part's key, and are checked before they are placed. OBS files are placed only after the
+  person agrees and never while mapped by a running OBS.
+- [x] **Modules** (`core/modules.rs`): switches for Twitch, YouTube, Kick, TikTok, OBS and the rest, and a first setup step to choose them. One that is off opens nothing, loads
+  nothing and leaves the menus, pickers and pages. Actions that use it stay: their other steps run, and the ones that
+  need it are skipped with a note. A new profile starts with the platforms and OBS off; older ones keep all of it on.
+- [x] **Five repositories, one project**: `streamerz` (desktop), `streamerz-web`, `streamerz-extension`,
+  `streamerz-relay` and `streamerz-obs` (the module, moved out of `plugins/obs`). Same rules in each: protected
+  `main`, pull request with a `ci-ok` gate, conventional commits, automatic signed releases. Each part's release has a
+  `component.json` (version, protocol range, oldest desktop) so the desktop picks the newest one that fits.
+- [x] **The Stream page costs OBS almost nothing** (decided 2026-12-23, after it made a real stream lag): with the
+  module, OBS hands its finished picture over on the graphics card. Without it the default is 5 screenshots a second;
+  the hidden browser that drew a second copy of every overlay only runs when picked. The page watches OBS's late
+  frames, slows down and pauses by itself when OBS falls behind, and says so. A missing or old module is said on the
+  page, with its button. `dev/stream-cost.py` measures it with a real OBS on the real graphics card.
+- [x] **Overlays that never change become films** (decided 2026-12-23, "Make OBS lighter"): Streamerz looks at every overlay
+  page OBS shows, and draws the ones nothing can change once, as a film that loops or as a picture, in the same place.
+  With the module they are films of our own format, which cost OBS about a tenth of the page and may be see-through;
+  without it, H.264. It asks first, everything can be put back, and the assistant offers it after making a look.
+- [x] **Transitions on the vertical canvas too**: they follow the main ones, with a tall film for each stinger.
+- [x] **What moves by itself never draws the window** (decided 2026-12-23): emotes, previews, meters, the ring of Ask AI
+  and OBS's picture go straight to the system's compositor or into their own texture. The rules are in one crate,
+  `crates/streamerz-live`, that both renderers ask: Wayland surfaces (small images share one), and textures changed
+  in place on X11 and Windows. With nothing to draw, Windows stops listening for the screen's refreshes.
+- [x] **Development builds use the add-ons built beside them** (`src/addons/local.rs`), labelled as such, with a switch
+  and `STREAMERZ_ADDONS` for the released ones.
+- [x] **Performance pass** with measured before and after numbers, trade-offs written down (`docs/PERFORMANCE-1.16.md`).
+- [x] **Overlays that look made by a person** (2026-12-24, after "our overlays are really AI-like"): 32 fonts with character come with Streamerz (`core/fonts.rs`, 1 MB, by name on every page); four new sets over one shared kit, two of them made of free old prints (Doodles, Naturalist, Arcana, Tiny Town); new lettering for Matrix, Afterglow and Meadow; **My look**, the streamer's name, socials, two colours and fonts followed by every overlay until one is changed there (`core/look.rs`); the generator's six rounded cards became six materials (poster, comic, arcade, scrapbook, film, deco), the old names still work; `overlay_art` finds free pictures and fonts, cuts them out and credits them; the guide's "Style" and the recipes tell assistants what makes a look generated and what to do instead.
+- [x] **League and Minecraft again, by hand** (2026-12-24, after "those overlays are TERRIBLE"): Studio layers 2.0 has no boxes left. League is a carved gilt frame, Venetian velvet and Greek gold coins from two museums (public domain); Minecraft is logs with plants growing on them, chains and signs, drawn in pixels. Sample viewers have made-up names.
+- [x] **Outside reviews**: design and architecture, performance, and a last code review.
+
+Each repository releases by itself. `release/1.16.0` here goes with `feat/release-1.16` in `streamerz-web`, TikTok extension 1.7.0 and OBS module 1.1.0; the desktop works with older ones too.
+
+### Faster local builds and test harnesses
+
+- [x] Move leaf modules into workspace crates (`crates/streamerz-common`, `crates/streamerz-schema`), enable incremental `ci-test` builds and Linux split debug info, run scenario files in parallel processes, and add `dev/build-env.sh` plus `dev/check.py --fast --timing`.
+- [x] Add `dev/fake_obs.py` (obs-websocket v5 + 8 plugin profiles + privacy sentinel), `dev/verify-contracts.py` (cross-repo extension protocol v2, VPS relay and format-1 Studio contracts), and `dev/test-suite.py` (parallel suite runner and profiler).
+
+### OBS Stream Studio, HUD cutouts and Plugin Doctor
+
+- [x] OBS-style Stream Studio on the Stream page: single compact top bar (`OBS Studio` and `Live Manager` modes), direct-manipulation 16:9 main and 9:16 Aitum Vertical canvas, Scenes & Layers dock, live stereo VU Audio Mixer subscribed only while Stream Studio is visible, Multi-RTMP / Aitum Multistream / Aitum Stream Suite destinations. OBS pictures go to the window alone, never to MCP or external assistants.
+- [x] Live preview (decided 2026-12-15: the streamer's own window shows the real picture; censoring is gone): each canvas on screen shows OBS's picture of its scene (`GetSourceScreenshot` through the private renderer pipe, one at a time per canvas, at most 10 a second, at the drawn size up to 1280 px, nothing while the page is hidden), with layers outlined on it, hover and selection as in OBS. The vertical canvas of OBS 31+ and Aitum Vertical 1.6 is read on its own canvas (`canvasUuid` on scene requests only, size from `canvasVideoSettings`, the scene shown from Aitum's `current_scene`), and its scenes switch through Aitum's `switch_scene`. One OBS-style context bar under the stage (Transform, Refresh for browser sources, Play, Pause and Restart for media, Cutout, Filters, Edit overlay, More; zoom, fit and snapping), and failed studio actions as red notifications instead of a card. Tested on OBS 33.0.3, obs-websocket 5.7.6 and Aitum Vertical 1.6.7.
+- [x] Quiet in the background (decided 2026-12-15): with the window not focused the Stream page asks OBS for no pictures or meters and says the preview is paused. Arrow-key moves are added up and sent one at a time, each landing on where the layer is now. Test on a Streamerz overlay layer, and Test on the Overlays page, open the overlay first when no page of it is open (overlay server on, its OBS browser sources reloaded, the test sent once a page connects). Inputs without sound (`inputKindCaps`) are not asked for their volume, and OBS's "not available" answers to reads are not logged as errors.
+- [x] Drawn view (decided 2026-12-15: no NDI, drawn view by default, low-rate OBS pictures for the rest; since 1.16.0 OBS's own picture is the default): the Stream page draws picture files, texts and colours itself and asks OBS only for pictures of the layers it can't draw (2 a second by default, set for all or per layer, or off). The raw feed (OBS's picture of the whole scene) stays as the other mode, at 1 to 30 a second and three qualities. `studio.preview` sets it from the window and MCP; a source's changed settings (`InputSettingsChanged`) are read again for that source alone.
+- [x] Overlays known for sure (decided 2026-12-15): Add to OBS marks the address (`?streamerz=`, from the install's overlay key), so a layer is known as a Streamerz overlay on any host, port or scheme; an unmarked address counts on this computer for an overlay it has, and a page saved to disk by the token inside it. An overlay layer on the Stream page opens its settings and live controls (`overlay:controls:<row>`) in dialogs, without leaving the page.
+- [x] Stream renderers and sources (decided 2026-12-16: reuse the overlay preview's browser, placeholders for captures): local videos, local HTML pages and Streamerz overlays are drawn by one muted, hidden browser shared by the visible layers (a second copy of an overlay, `?stage=1`, that sends no chat, writes no value and runs no action); other websites only when turned on. Cameras and other layers it can't draw show one OBS still by default, game, window and screen captures a placeholder card, and any layer can show a picture file chosen for the preview instead (`placeholder`, kept out of the public model). The raw feed takes any rate from 1 to 30 a second. An Add menu (and `scene.create`, `layer.create`) makes scenes, image, video, HTML, web, text, colour and overlay sources, or adds an existing source, in the scene being inspected without putting it on air; a Streamerz overlay layer gets its toggles and buttons in a Quick controls menu (`layer.control`). Tested on OBS 33.0.3 with two game scenes.
+- [x] Page errors are red notifications (decided 2026-12-15): what a page's action failed with never pushes the page down with a card; only forms and dialogs keep their error inline.
+- [x] Full page overlays (decided 2026-12-15: one page, many widgets): the generator's **Full page** type makes one full-canvas overlay (16:9 or 9:16, one browser source) holding camera frame, chat, alerts, goal, now playing and poll in one style. Each widget has its own settings plus Left, Top, Width and Height, and a `show<Widget>` live control, all set from the Stream page's Settings and Controls; `overlay_generate` takes `type: "page"` and `options.widgets`.
+- [x] Guided vertical HUD cutout and source-clone/masking wizard: prefers Exeldro `source-clone` plus `advanced_masks_filter`, falls back cleanly to a helper scene with `crop_filter` and `mask_filter_v2` plus generated RGBA PNG masks, and leaves master source filters untouched.
+- [x] OBS Plugin Doctor (3-column table of 8 plugin checks with status, install guidance and fallback explanation) plus `stream_studio` and `stream_action` MCP tools.
+
+### Floating Assistant bubble, Command Palette and expanded MCP
+
+- [x] Opt-in floating draggable Ask AI button and hovering bubble chat popover (off by default with zero background tasks, sockets or allocated state), local CLI/ACP agent adapters, redacted context inspector, human confirmation prompts for state changes, and 3-tab `AI & MCP` page (`Assistant` with embedded workspace, `Agents` with search and default selector, `MCP Server` with live listener status, distinct category filters and tool schema detail pane).
+- [x] `Ctrl+K` Command Palette covering pages, actions, connections, overlays and quick tools across the desktop window.
+- [x] Expanded MCP server (124 tools): `catalog`, `ai_context`, `stream_studio`, `stream_action`, `overlay_palette`, `overlay_generate`, `overlay_duplicate`, `overlay_history`, `overlay_frames`, plus WebSocket password authentication and `kick_follows` / donation actions.
+
+### Overlay generator, live code editor and web Studio parity
+
+- [x] Brand color extractor, WCAG 2.2 contrast checker, 6 palette presets and 7 templates (16:9 and 9:16) in both desktop Overlays and `streamerz-web` Studio, plus desktop 3-step generator, Duplicate overlay, inline Code tab with compare-and-swap save and bounded undo/redo history (shared 4 MiB cap across undo and redo).
+
+### Integrations, Kick self-hosted relay, platform fixes and standalone extension
+
+- [x] Streamlabs and StreamElements upgrades: verified channel identity, session recent activity, local test-alert pipeline confirmation, StreamElements loyalty lookup and Store Redemption trigger (1206).
+- [x] Self-hosted Kick webhook relay (`streamerz-web/vps-relay/`) and desktop Custom VPS relay client with 64 KiB cap, sealed secret storage, local RSA-SHA256 signature verification, event-group selection and `test_relay` verification.
+- [x] Platform limit fixes across Twitch, Kick, YouTube and TikTok (message byte/character splits, rate/retry guards and validation).
+- [x] Standalone `streamerz-extension` repository (TikTok Bridge 1.6.0, Moderation Bridge 1.2.0, 340 px light/dark status popup in EN and pt-BR), Protocol v2 sync (`dev/sync-extension.py`) and dynamic Firefox `.xpi` release resolver.
+
+### Performance and verification
+
+- [x] Release optimization pass: `Rc<Value>` frame rendering in Stream Studio, dropping idle Studio caches and shrinking buffers on hide-to-tray/disconnect, shared 4 MiB undo+redo cap, and zero background threads or polling when idle.
+- [x] Run full local verification, EN and pt-BR UI smokes, 124-tool MCP smoke, Windows `cargo xwin check`, and release hidden RSS/CPU measurements (under 25 MB RSS and 0.00% idle CPU).
+- [ ] Verify against live OBS Studio plugins, live platform accounts (Twitch, Kick, YouTube, TikTok, Streamlabs, StreamElements), native Windows execution, release signing, and GitHub Actions CI.
+
 ## Version 1.15.0
 
 Both repositories move together: `release/1.15.0` here, `feat/web-redesign-1.15` in streamerz-web (on top of
@@ -158,7 +308,8 @@ Everything below runs only while a tool is called and reuses the Chromium `overl
   only their host.
 - [x] `obs_stage_shot`: the scene drawn from that layout alone, with a camera silhouette and test patterns
   for game, screen and window captures, and the real Streamerz overlays in place. Tests prove no
-  screenshot request reaches OBS; the dev `obs_request` and `ui shot` paths can't leak one either.
+  screenshot request reaches OBS from MCP; the dev `obs_request` path can't send one either. The dev
+  `ui shot` shows the window as the streamer sees it, live preview included.
 - [ ] Animation: timed scenarios stored in the overlay and `overlay_frames` (one contact sheet of frames at
   set times with movement numbers), checks for broken text (`[object Object]`), long names (`set:edge`),
   and the page's CPU, frame rate and memory.
@@ -451,7 +602,7 @@ Overlay editor:
 - [ ] Media: video thumbnails, drop to add, font samples, a grid view and a playback device.
 
 TikTok extension:
-- [ ] Resolve the newest published `tiktok-extension-v*` signed Firefox `.xpi` release dynamically (instead of failing with 404 when `EXTENSION_VERSION` is ahead of AMO signing).
+- [x] Resolve the newest published `tiktok-extension-v*` signed Firefox `.xpi` release dynamically (instead of failing with 404 when `EXTENSION_VERSION` is ahead of AMO signing).
 
 ## Moderation workspace
 

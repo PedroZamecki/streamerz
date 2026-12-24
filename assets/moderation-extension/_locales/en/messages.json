@@ -1,0 +1,17 @@
+{
+  "moderation_actionConnect": {
+    "message": "Connect this moderator chat to Streamerz"
+  },
+  "moderation_actionDisconnect": {
+    "message": "Disconnect this moderator chat from Streamerz"
+  },
+  "moderation_actionWaiting": {
+    "message": "Waiting for this tab's moderator feed"
+  },
+  "moderation_actionUnsupported": {
+    "message": "Open Twitch chat or a YouTube live chat popout first."
+  },
+  "moderation_actionSetup": {
+    "message": "Could not connect. Run browser moderation setup in Streamerz."
+  }
+}

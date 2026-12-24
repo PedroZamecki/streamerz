@@ -26,12 +26,13 @@ pub const T_KOFI_RESUBSCRIPTION: u32 = 7003;
 pub const T_KOFI_SHOP_ORDER: u32 = 7004;
 pub const T_KOFI_COMMISSION: u32 = 7005;
 
-// 2. StreamElements Triggers (1201..=1205)
+// 2. StreamElements Triggers (1201..=1206)
 pub const T_SE_TIP: u32 = 1201;
 pub const T_SE_MERCH: u32 = 1202;
 pub const T_SE_CONNECTED: u32 = 1203;
 pub const T_SE_DISCONNECTED: u32 = 1204;
 pub const T_SE_AUTHENTICATED: u32 = 1205;
+pub const T_SE_REDEMPTION: u32 = 1206;
 
 // 3. Streamlabs Donations Triggers (201..=206)
 pub const T_SL_DONATION: u32 = 201;
@@ -385,9 +386,16 @@ fn se_fire(engine: &Rc<Engine>, code: u32, name: &str, args: &Obj, amount: Optio
     engine.emit("StreamElements", name, || json!(args));
 }
 
-/// A StreamElements event: its type ("tip", "merch", "connected", ...) and its `data`.
+/// A StreamElements event: its type ("tip", "merch", "redemption", "connected", ...) and its `data`.
 pub fn handle_streamelements(engine: &Rc<Engine>, event: &str, d: &Value) {
     let mut args = Obj::new();
+    let is_test = d["isTest"].as_bool().unwrap_or(false);
+    if is_test {
+        args.insert("isTest".into(), true.into());
+    }
+    if let Some(cid) = d["testCorrelationId"].as_str().filter(|s| !s.is_empty()) {
+        args.insert("testCorrelationId".into(), cid.into());
+    }
     match event {
         "connected" => se_fire(engine, T_SE_CONNECTED, "Connected", &args, None),
         "disconnected" => se_fire(engine, T_SE_DISCONNECTED, "Disconnected", &args, None),
@@ -416,6 +424,35 @@ pub fn handle_streamelements(engine: &Rc<Engine>, event: &str, d: &Value) {
             }
             se_fire(engine, T_SE_MERCH, "Merch", &args, None);
         }
+        "redemption" => {
+            let item_name = text(if d["redemption"].is_null() {
+                if d["item"].is_null() {
+                    &d["name"]
+                } else {
+                    &d["item"]
+                }
+            } else {
+                &d["redemption"]
+            });
+            let username = text(if d["username"].is_null() {
+                &d["displayName"]
+            } else {
+                &d["username"]
+            });
+            let amount = number(&d["amount"]);
+            let rid = text(if d["_id"].is_null() { &d["id"] } else { &d["_id"] });
+            for (k, v) in [
+                ("redemptionUsername", username.into()),
+                ("redemptionAvatar", text(&d["avatar"]).into()),
+                ("redemptionItem", item_name.into()),
+                ("redemptionAmount", amount.into()),
+                ("redemptionMessage", text(&d["message"]).into()),
+                ("redemptionId", rid.into()),
+            ] {
+                args.insert(k.into(), v);
+            }
+            se_fire(engine, T_SE_REDEMPTION, "Redemption", &args, None);
+        }
         "tip" | "donation" => {
             let amount = number(&d["amount"]);
             for (k, v) in [
@@ -426,6 +463,10 @@ pub fn handle_streamelements(engine: &Rc<Engine>, event: &str, d: &Value) {
                 ("tipMessage", text(&d["message"]).into()),
             ] {
                 args.insert(k.into(), v);
+            }
+            if !is_test {
+                engine.donations.borrow_mut().record_se_tip();
+                crate::host::changed();
             }
             se_fire(engine, T_SE_TIP, "Tip", &args, Some(amount));
         }
@@ -445,6 +486,13 @@ fn sl_fire(engine: &Rc<Engine>, code: u32, name: &str, args: &Obj, amount: Optio
 /// and one item of its `message` list.
 pub fn handle_streamlabs(engine: &Rc<Engine>, event: &str, m: &Value) {
     let mut args = Obj::new();
+    let is_test = m["isTest"].as_bool().unwrap_or(false);
+    if is_test {
+        args.insert("isTest".into(), true.into());
+    }
+    if let Some(cid) = m["testCorrelationId"].as_str().filter(|s| !s.is_empty()) {
+        args.insert("testCorrelationId".into(), cid.into());
+    }
     let from = text(if m["from"].is_null() { &m["name"] } else { &m["from"] });
     let formatted = text(if m["formatted_amount"].is_null() {
         &m["formattedAmount"]
@@ -470,10 +518,20 @@ pub fn handle_streamlabs(engine: &Rc<Engine>, event: &str, m: &Value) {
             ] {
                 args.insert(k.into(), v.into());
             }
+            let matched = match_counts(engine, T_SL_MERCHANDISE, None).0;
+            engine.donations.borrow_mut().record_sl_activity(
+                "merch",
+                None,
+                "",
+                is_test,
+                matched,
+                if is_test { "test" } else { "socket" },
+            );
             sl_fire(engine, T_SL_MERCHANDISE, "Merchandise", &args, None);
         }
         "streamlabscharitydonation" | "charity" => {
             let amount = number(&m["amount"]);
+            let currency = text(&m["currency"]);
             let at = if m["createdAt"].is_null() {
                 &m["created_at"]
             } else {
@@ -482,7 +540,7 @@ pub fn handle_streamlabs(engine: &Rc<Engine>, event: &str, m: &Value) {
             for (k, v) in [
                 ("charityDonationFrom", from.into()),
                 ("charityDonationAmount", amount.into()),
-                ("charityDonationCurrency", text(&m["currency"]).into()),
+                ("charityDonationCurrency", currency.clone().into()),
                 ("charityDonationFormattedAmount", formatted.into()),
                 ("charityDonationMessage", text(&m["message"]).into()),
                 ("charityDonationGif", text(&m["gif"]).into()),
@@ -491,22 +549,118 @@ pub fn handle_streamlabs(engine: &Rc<Engine>, event: &str, m: &Value) {
             ] {
                 args.insert(k.into(), v);
             }
+            let matched = match_counts(engine, T_SL_CHARITY_DONATION, Some(amount)).0;
+            engine.donations.borrow_mut().record_sl_activity(
+                "charity",
+                Some(amount),
+                &currency,
+                is_test,
+                matched,
+                if is_test { "test" } else { "socket" },
+            );
             sl_fire(engine, T_SL_CHARITY_DONATION, "CharityDonation", &args, Some(amount));
         }
         "donation" => {
             let amount = number(&m["amount"]);
+            let currency = text(&m["currency"]);
             for (k, v) in [
                 ("donationFrom", from.into()),
                 ("donationAmount", amount.into()),
-                ("donationCurrency", text(&m["currency"]).into()),
+                ("donationCurrency", currency.clone().into()),
                 ("donationFormattedAmount", formatted.into()),
                 ("donationMessage", text(&m["message"]).into()),
             ] {
                 args.insert(k.into(), v);
             }
+            let matched = match_counts(engine, T_SL_DONATION, Some(amount)).0;
+            {
+                let mut live = engine.donations.borrow_mut();
+                if !is_test {
+                    live.record_sl_tip();
+                }
+                live.record_sl_activity(
+                    "donation",
+                    Some(amount),
+                    &currency,
+                    is_test,
+                    matched,
+                    if is_test { "test" } else { "socket" },
+                );
+            }
+            crate::host::changed();
             sl_fire(engine, T_SL_DONATION, "Donation", &args, Some(amount));
         }
         _ => {}
+    }
+}
+
+/// Count how many enabled triggers of `code` match vs are skipped by the amount range filter.
+pub(crate) fn match_counts(engine: &Engine, code: u32, amount: Option<f64>) -> (usize, usize) {
+    let c = engine.config();
+    let mut matched = 0usize;
+    let mut skipped = 0usize;
+    for action in &c.actions.actions {
+        if !action.enabled || crate::groups::template_off(&c, &action.group) {
+            continue;
+        }
+        for t in &action.triggers {
+            if t.get("type").and_then(Value::as_u64) != Some(u64::from(code)) {
+                continue;
+            }
+            if !t.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+                continue;
+            }
+            if amount.is_none_or(|a| in_range(t, a)) {
+                matched += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    (matched, skipped)
+}
+
+/// Execute one local test alert through the real provider normalization, trigger matching and action queue.
+/// Returns `(trigger_code, trigger_name, matched, skipped)`.
+pub(crate) fn dispatch_local_test(
+    engine: &Rc<Engine>,
+    provider: auth::Provider,
+    amount: f64,
+    correlation_id: &str,
+    message: &str,
+) -> (u32, &'static str, usize, usize) {
+    match provider {
+        auth::Provider::Streamlabs => {
+            let code = T_SL_DONATION;
+            let trigger_name = crate::types::name(crate::types::TRIGGERS, code).unwrap_or("StreamlabsDonation");
+            let (matched, skipped) = match_counts(engine, code, Some(amount));
+            let payload = json!({
+                "from": "Streamerz Test",
+                "amount": amount,
+                "currency": "USD",
+                "formatted_amount": format!("${amount:.2}"),
+                "message": message,
+                "isTest": true,
+                "testCorrelationId": correlation_id,
+            });
+            handle_streamlabs(engine, "donation", &payload);
+            (code, trigger_name, matched, skipped)
+        }
+        auth::Provider::StreamElements => {
+            let code = T_SE_TIP;
+            let trigger_name = crate::types::name(crate::types::TRIGGERS, code).unwrap_or("StreamElementsTip");
+            let (matched, skipped) = match_counts(engine, code, Some(amount));
+            let payload = json!({
+                "username": "Streamerz Test",
+                "amount": amount,
+                "currency": "USD",
+                "message": message,
+                "isTest": true,
+                "testCorrelationId": correlation_id,
+            });
+            handle_streamelements(engine, "tip", &payload);
+            (code, trigger_name, matched, skipped)
+        }
     }
 }
 
@@ -1056,6 +1210,10 @@ pub fn handle_webhook(engine: &Rc<Engine>, platform: &str, body: &[u8], signatur
     })?;
     let platform = platform.to_lowercase();
     authentic(&engine.config().donations, &platform, body, &data, signature)?;
+    // Turned off in Settings: taken, so its sender doesn't try again, and nothing runs.
+    if !engine.uses(if platform == "ko-fi" { "kofi" } else { &platform }) {
+        return Ok(());
+    }
 
     match platform.as_str() {
         "kofi" | "ko-fi" => handle_kofi(engine, &data),
@@ -1124,6 +1282,21 @@ pub fn handle_webhook(engine: &Rc<Engine>, platform: &str, body: &[u8], signatur
 
 const SE_URL: &str = "wss://realtime.streamelements.com/socket.io/?EIO=3&transport=websocket";
 
+/// Maximum bounded in-memory Streamlabs activity records per session.
+pub const MAX_ACTIVITY_RECORDS: usize = 20;
+
+/// One sanitized in-memory Streamlabs activity record (no donor messages or secrets).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityRecord {
+    pub timestamp: i64,
+    pub event_type: String,
+    pub amount: Option<f64>,
+    pub currency: String,
+    pub is_test: bool,
+    pub matched: usize,
+    pub source: String,
+}
+
 /// The running connections: each only while it is set up and not disconnected. `se_token` and
 /// `sl_token` hold the key of what runs (its token, or its signed-in account).
 #[derive(Default)]
@@ -1136,6 +1309,21 @@ pub struct Live {
     dd_task: Option<crate::emote_events::Abort>,
     pub streamelements: Rc<Cell<bool>>,
     pub streamlabs: Rc<Cell<bool>>,
+    /// Accepted, deduplicated non-test donation/tip counts for the active credential in this process.
+    sl_session_tips: u64,
+    se_session_tips: u64,
+    sl_had_session: bool,
+    se_had_session: bool,
+    /// Verified channel/account identity for the active credential (`(id, display_name)`).
+    sl_identity: Option<(String, String)>,
+    se_identity: Option<(String, String)>,
+    /// Independent StreamElements Loyalty status for the active credential.
+    se_loyalty: auth::LoyaltyStatus,
+    /// Bounded ring of the newest 20 sanitized Streamlabs activity records for the active account.
+    sl_activity: VecDeque<ActivityRecord>,
+    /// Credential key currently owning the session counters and ring (so replacement resets them).
+    sl_account_key: String,
+    se_account_key: String,
 }
 
 impl Live {
@@ -1145,6 +1333,115 @@ impl Live {
         match provider {
             auth::Provider::Streamlabs => self.sl_task.is_some(),
             auth::Provider::StreamElements => self.se_task.is_some(),
+        }
+    }
+
+    pub fn session_tips(&self, provider: auth::Provider) -> (u64, bool) {
+        match provider {
+            auth::Provider::Streamlabs => (self.sl_session_tips, self.sl_had_session),
+            auth::Provider::StreamElements => (self.se_session_tips, self.se_had_session),
+        }
+    }
+
+    pub fn mark_session_connected(&mut self, provider: auth::Provider) {
+        match provider {
+            auth::Provider::Streamlabs => self.sl_had_session = true,
+            auth::Provider::StreamElements => self.se_had_session = true,
+        }
+    }
+
+    pub fn record_sl_tip(&mut self) {
+        self.sl_had_session = true;
+        self.sl_session_tips = self.sl_session_tips.saturating_add(1);
+    }
+
+    pub fn record_se_tip(&mut self) {
+        self.se_had_session = true;
+        self.se_session_tips = self.se_session_tips.saturating_add(1);
+    }
+
+    pub fn record_sl_activity(
+        &mut self,
+        event_type: &str,
+        amount: Option<f64>,
+        currency: &str,
+        is_test: bool,
+        matched: usize,
+        source: &str,
+    ) {
+        if self.sl_activity.len() >= MAX_ACTIVITY_RECORDS {
+            self.sl_activity.pop_front();
+        }
+        self.sl_activity.push_back(ActivityRecord {
+            timestamp: crate::fmt::now_secs() as i64,
+            event_type: event_type.to_owned(),
+            amount,
+            currency: currency.to_owned(),
+            is_test,
+            matched,
+            source: source.to_owned(),
+        });
+    }
+
+    pub fn sl_recent_activity(&self) -> Vec<ActivityRecord> {
+        self.sl_activity.iter().rev().cloned().collect()
+    }
+
+    pub fn verified_identity(&self, provider: auth::Provider) -> Option<&(String, String)> {
+        match provider {
+            auth::Provider::Streamlabs => self.sl_identity.as_ref(),
+            auth::Provider::StreamElements => self.se_identity.as_ref(),
+        }
+    }
+
+    pub fn set_verified_identity(&mut self, provider: auth::Provider, key: &str, id: String, name: String) -> bool {
+        let current_key = match provider {
+            auth::Provider::Streamlabs => &self.sl_account_key,
+            auth::Provider::StreamElements => &self.se_account_key,
+        };
+        if !current_key.is_empty() && current_key != key {
+            return false;
+        }
+        let slot = match provider {
+            auth::Provider::Streamlabs => &mut self.sl_identity,
+            auth::Provider::StreamElements => &mut self.se_identity,
+        };
+        *slot = (!id.is_empty() || !name.is_empty()).then_some((id, name));
+        true
+    }
+
+    pub fn loyalty_status(&self) -> auth::LoyaltyStatus {
+        self.se_loyalty
+    }
+
+    pub fn set_loyalty_status(&mut self, status: auth::LoyaltyStatus) {
+        self.se_loyalty = status;
+    }
+
+    pub fn account_key(&self, provider: auth::Provider) -> &str {
+        match provider {
+            auth::Provider::Streamlabs => &self.sl_account_key,
+            auth::Provider::StreamElements => &self.se_account_key,
+        }
+    }
+
+    /// Clear identity, session counters, loyalty status and activity ring for `provider`.
+    pub fn reset_provider(&mut self, provider: auth::Provider) {
+        match provider {
+            auth::Provider::Streamlabs => {
+                self.sl_session_tips = 0;
+                self.sl_had_session = false;
+                self.sl_identity = None;
+                self.sl_activity.clear();
+                self.sl_account_key.clear();
+            }
+            auth::Provider::StreamElements => {
+                self.se_session_tips = 0;
+                self.se_had_session = false;
+                self.se_identity = None;
+                self.se_loyalty = auth::LoyaltyStatus::Unknown;
+                self.se_account_key.clear();
+            }
         }
     }
 }
@@ -1391,12 +1688,42 @@ async fn keep_source(
             match (who, name) {
                 // Streamlabs checks the token before it lets the socket connect; StreamElements after.
                 ("Streamlabs", "connect") | ("StreamElements", "authenticated") => {
+                    let provider = if who == "Streamlabs" {
+                        auth::Provider::Streamlabs
+                    } else {
+                        auth::Provider::StreamElements
+                    };
                     up.set(true);
+                    e.donations.borrow_mut().mark_session_connected(provider);
                     crate::core::status::clear_failure(status_key);
                     crate::host::changed();
                     crate::say(format!("{who}: connected"));
                     handle(&e, "connected", &Value::Null);
                     handle(&e, "authenticated", &Value::Null);
+                    // Resolve verified StreamElements channel identity on JWT/OAuth connect (never fails a working socket).
+                    if provider == auth::Provider::StreamElements {
+                        if let Some(tok) = secret.clone().filter(|s| !s.is_empty()) {
+                            let is_oauth = matches!(source, Source::OAuth(_));
+                            let engine_ref = e.clone();
+                            let expected_key = e.donations.borrow().account_key(provider).to_owned();
+                            tokio::task::spawn_local(async move {
+                                if let Ok(profile) = auth::fetch_se_channel(auth::SE_API_BASE, &tok, is_oauth).await {
+                                    let mut live = engine_ref.donations.borrow_mut();
+                                    if live.set_verified_identity(provider, &expected_key, profile.id, profile.name) {
+                                        if let Some(enabled) = profile.loyalty_enabled {
+                                            live.set_loyalty_status(if enabled {
+                                                auth::LoyaltyStatus::Enabled
+                                            } else {
+                                                auth::LoyaltyStatus::Disabled
+                                            });
+                                        }
+                                        drop(live);
+                                        crate::host::changed();
+                                    }
+                                }
+                            });
+                        }
+                    }
                 }
                 ("StreamElements", "unauthorized") => {
                     return Some(SocketEnd::Refused("the sign-in was refused".into()));
@@ -1418,10 +1745,12 @@ async fn keep_source(
                 ("StreamElements", "event:test") => {
                     let ev = &d["event"];
                     let data = json!({"username": ev["name"], "amount": ev["amount"], "message": ev["message"],
-                        "avatar": ev["avatar"], "items": ev["items"], "quantity": ev["quantity"], "currency": ev["currency"]});
+                        "avatar": ev["avatar"], "items": ev["items"], "quantity": ev["quantity"], "currency": ev["currency"],
+                        "redemption": ev["redemption"], "item": ev["item"], "isTest": true});
                     match d["listener"].as_str() {
                         Some("tip-latest") => handle(&e, "tip", &data),
                         Some("merch-latest") => handle(&e, "merch", &data),
+                        Some("redemption-latest") => handle(&e, "redemption", &data),
                         Some("follower-latest") => {
                             let follow = json!({"type": "follower", "data": {"displayName": ev["name"]}});
                             crate::kick::follows::streamelements(&e, &follow, true);
@@ -1663,8 +1992,30 @@ impl Engine {
         provider: auth::Provider,
         force: bool,
     ) -> bool {
-        let plan = plan(cfg, provider);
+        let plan = plan(cfg, provider).filter(|_| self.uses(provider.slug()));
         let key = plan.as_ref().map(|(key, _)| key.clone()).unwrap_or_default();
+        // Reset identity, session counters and activity ring only when the credential itself changes
+        // (preserving history while temporarily disconnected with the same credential).
+        let cred_key = if cfg.has_credentials(provider) {
+            match cfg.method(provider) {
+                AuthMethod::Token => format!("token:{}", cfg.legacy_token(provider)),
+                method => {
+                    let oauth = cfg.oauth(provider);
+                    let id = oauth.account.as_ref().map_or("", |a| a.id.as_str());
+                    format!("oauth:{}:{id}:{}", method.id(), oauth.client_id.trim())
+                }
+            }
+        } else {
+            String::new()
+        };
+        let prev_cred = live.account_key(provider).to_owned();
+        if prev_cred != cred_key {
+            live.reset_provider(provider);
+            match provider {
+                auth::Provider::Streamlabs => live.sl_account_key = cred_key,
+                auth::Provider::StreamElements => live.se_account_key = cred_key,
+            }
+        }
         let (saved, task, flag) = match provider {
             auth::Provider::StreamElements => (&mut live.se_token, &mut live.se_task, live.streamelements.clone()),
             auth::Provider::Streamlabs => (&mut live.sl_token, &mut live.sl_task, live.streamlabs.clone()),
@@ -1696,7 +2047,8 @@ impl Engine {
     }
 
     fn sync_donordrive(self: &Rc<Self>, live: &mut Live, base: &str, id: &str, force: bool) {
-        let key = (base.trim().to_owned(), id.trim().to_owned());
+        let id = if self.uses("donordrive") { id.trim() } else { "" };
+        let key = (base.trim().to_owned(), id.to_owned());
         if !force && live.dd_cfg.as_ref() == Some(&key) {
             return;
         }

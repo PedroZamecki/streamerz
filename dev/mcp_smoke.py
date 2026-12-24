@@ -71,6 +71,9 @@ def check_core(call, active_config):
     assert any(issue['code'] == 'obs_not_configured' and 'Stream Apps' in issue['message']
                for issue in preflight['issues']), preflight
     call('obs_outputs', expected_error='OBS is not connected')
+    call('obs_transitions', expected_error='Connect OBS first', op='list')
+    call('obs_lighter', expected_error='Connect OBS first', op='check')
+    call('obs_transitions', expected_error=True, op='preview', style='nothing')
     call('obs_layout', expected_error='OBS is not connected')
     call('obs_stage_shot', expected_error='OBS is not connected', pattern='dark', outline=True)
     call('obs_outputs_control', expected_error='OBS is not connected', op='stop', outputs=['mcp-missing'])
@@ -129,8 +132,10 @@ def check_core(call, active_config):
 
     setup = call('core_view', domain='quick_configure', view={'tab': 'guided', 'step': 'check'})
     assert setup['domain'] == 'quick_configure' and setup['step'] == 'check', setup
-    assert [step['id'] for step in setup['steps']] == ['channels', 'obs', 'extras', 'check'], setup
+    assert [step['id'] for step in setup['steps']] == ['use', 'channels', 'obs', 'extras', 'check'], setup
     assert call('core_view', domain='quick_configure', view={'tab': 'ai'})['tab'] == 'ai'
+
+    check_modules(call)
 
     layout = call('table_action', tableId='commands.command', op='layout', mode='flat')
     assert layout['layout']['mode'] == 'flat', layout
@@ -173,6 +178,36 @@ def check_core(call, active_config):
     assert ran['executionStatus'] == 'completed' and ran['outcome']['errors'] == 0, ran
     globals_ = call('core_read', domain='globals')['data']
     assert globals_['temporary']['mcpSmokeAnswer']['value'] == 42, globals_
+
+
+def check_modules(call):
+    def is_on(module):
+        return next(m for m in call('modules')['modules'] if m['id'] == module)['on']
+
+    def tabs():
+        view = call('core_view', domain='accounts', view={'tab': 'twitch'})
+        return [tab['id'] for tab in view['tabs']['options']], view['tabs']['selected']
+
+    # A Kick-only moderator: Accounts opens on Kick, with nothing of Twitch.
+    others = ['twitch', 'youtube', 'tiktok']
+    for module in others:
+        call('modules', module=module, on=False)
+        assert is_on(module) is False, module
+    assert tabs() == (['kick', 'cloud'], 'kick'), tabs()
+    call('modules', module='nothing', on=False, expected_error=True)
+    for module in others:
+        call('modules', module=module, on=True)
+        assert is_on(module) is True, module
+    assert tabs()[1] == 'twitch', tabs()
+
+    # Neither OBS nor TikTok sending is set up here, so there is nothing to put in place.
+    assert call('addons')['addons'] == []
+    call('addons', op='install', addon='nothing', expected_error=True)
+    page = call('core_view', domain='addons')
+    rows = {row['key']: row for section in page['sections'] for row in section['rows']}
+    assert rows['addon.obs-module']['control']['buttons'][0]['go'] == 'Stream Apps', rows
+    assert rows['addon.browser-extension']['control']['buttons'][0]['go'] == 'Accounts', rows
+    assert call('core_action', domain='addons', action='voice:cancel')['cancelled'] is False
 
 
 def check_overlays(call, scratch, http_port):
@@ -221,7 +256,7 @@ def check_overlays(call, scratch, http_port):
     assert renamed['pages'][0]['url'] != page['url'], renamed
     call('overlay_read', expected_error=f'no overlay named {overlay}', overlay=overlay)
     assert call('overlay_read', overlay=new_name, file=file)['text'] == html
-    call('overlay_test', expected_error='Open this overlay first', overlay=new_name)
+    call('overlay_test', expected_error='No page of this overlay is open', overlay=new_name)
     preview = call('overlay_preview', op='status')
     assert preview['running'] is False, preview
 
@@ -239,6 +274,29 @@ def check_overlays(call, scratch, http_port):
     assert call('overlay_connect', overlay=new_name, disconnect=True)['connected'] is False
     assert call('overlay_delete', overlay=new_name)['groupKept'] is False
     call('overlay_read', expected_error=f'no overlay named {new_name}', overlay=new_name)
+
+    palette = call('overlay_palette', source='preset', preset='poster', solidBackground=True)
+    assert palette['contrast'] and all(pair['state'] == 'pass' for pair in palette['contrast']), palette
+    look = call('overlay_look', set={'name': 'Smoke', 'main': '#e2453a'})
+    assert look['look'] == {'name': 'Smoke', 'main': '#e2453a'} and len(look['fonts']) >= 30, look
+    assert call('overlay_look', set={'name': None, 'main': None})['look'] == {}
+    # Searching needs the internet, so this only checks what it says when asked for nothing.
+    refused = call('overlay_art', expected_error='query to search pictures')
+    assert 'Restart' not in str(refused), refused
+    gen = call('overlay_generate', type='alerts', preset='poster', name='MCP Generated', aspect='9:16')
+    assert gen['created'] is True and gen['overlay'] == 'MCP Generated', gen
+    dup = call('overlay_duplicate', overlay='MCP Generated', name='MCP Generated Copy')
+    assert dup['overlay'] == 'MCP Generated Copy', dup
+    hist = call('overlay_history', overlay='MCP Generated', action='list')
+    assert isinstance(hist['history'], list), hist
+    frames_path = scratch / 'overlay-frames.png'
+    frames = call('overlay_frames', allowed_error='This needs Chrome, Chromium, Brave or Edge',
+                  overlay='MCP Generated', path=str(frames_path),
+                  timestampsMs=[0, 200], width=320, height=180)
+    if frames is not None:
+        assert frames_path.is_file() and frames_path.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'), frames
+    assert call('overlay_delete', overlay='MCP Generated Copy')['groupKept'] is False
+    assert call('overlay_delete', overlay='MCP Generated')['groupKept'] is False
 
 
 def check_audio(call, scratch):
@@ -379,7 +437,7 @@ def main():
         (config_home / 'streamerz/streamerz.json').write_text(json.dumps({
             'start_hidden': False, 'instance_name': instance, 'locale': 'en_US', 'websockets': {'port': port},
         }))
-        env = dict(os.environ, DISPLAY=':99', XDG_CONFIG_HOME=scratch, TMPDIR=scratch, HOME=scratch,
+        env = dict(os.environ, DISPLAY=os.environ.get('DISPLAY', ':99'), XDG_CONFIG_HOME=scratch, TMPDIR=scratch, HOME=scratch,
                    STREAMERZ_DEV='1', STREAMERZ_DEV_PORT=str(port),
                    STREAMERZ_URL=f'ws://127.0.0.1:{port}/')
         if setup_only:
@@ -454,6 +512,9 @@ def main():
                          'list_triggers', 'list_subactions', 'chat_out']:
                 call(name)
             call('guide', name='MCP')
+            recipes = call('recipes')['recipes']
+            assert recipes and all(r['id'] and r['label'] for r in recipes), recipes
+            assert 'overlay' in json.dumps(call('recipes', id='alerts'))
             call('docs_search', query='message', limit=2)
             call('describe', kind='subaction', code=10)
             call('docs', kind='subaction', code=10)
@@ -463,7 +524,12 @@ def main():
                 'steps': [{'run': 'test'}], 'expect': {'log': ['MCP scenario ran']}})
             assert scenario['passed'], scenario
             call('request', json={'request': 'GetActions'})
-            call('ui', do='windows')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                wins = call('ui', allowed_error='no window', do='windows')
+                if wins and wins.get('result', '').strip():
+                    break
+                time.sleep(.1)
             shot = call('ui', do=f'shot {scratch}/window.png')
             assert (config_home / 'window.png').is_file(), shot
             window_png = (config_home / 'window.png').read_bytes()
@@ -517,6 +583,16 @@ def main():
                                  'giftType': 1, 'repeatEnd': True})
             assert preview['matches'] is True and preview['runsActions'] is False
             call('tiktok_bridge', action='status')
+            cat = call('catalog')
+            assert isinstance(cat, dict), cat
+            ctx = call('ai_context', domain='stream')
+            assert isinstance(ctx, dict), ctx
+            studio = call('stream_studio')
+            assert isinstance(studio, dict) and 'image' not in str(studio).lower()[:100], studio
+            module = call('stream_action', action='doctor.module')
+            assert module['state'] == 'unavailable' and not module['canInstall'], module
+            assert 'target' not in module and 'path' not in module, module
+            call('stream_action', expected_error='Connect OBS', action='doctor.check')
             follows = call('kick_follows')
             assert follows['source'] in ('auto', 'session', 'relay', 'streamlabs', 'streamelements', 'off'), follows
             assert isinstance(follows['recent'], list), follows

@@ -157,7 +157,9 @@ pub fn form(engine: &Rc<Engine>, group: &str, kind: String, index: &str) -> Resu
                     f["browse"] = "image".into();
                 }
                 "sound" => {
-                    f["choices"] = files("sound").into();
+                    let mut choices = files("sound");
+                    choices.extend(crate::sound::pack::choices());
+                    f["choices"] = choices.into();
                     f["other"] = true.into();
                     f["browse"] = "file".into();
                 }
@@ -401,7 +403,7 @@ mod tests {
                     .position(|f| f["key"] == key)
                     .unwrap()
             };
-            assert_eq!(form["fields"][at("sound")]["choices"][0]["id"], "sounds/chime.wav");
+            assert_eq!(form["fields"][at("sound")]["choices"][0]["id"], "sounds/follow.wav");
             assert_eq!(form["fields"][at("voice")]["value"], "Default");
             let change = json!({"changes": [{"field": at("text"), "value": "%user% is here!"}, {"field": at("say"), "value": "Welcome %user%"}]});
             // A draft of the form checks it as Save does and keeps nothing.

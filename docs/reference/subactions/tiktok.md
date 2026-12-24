@@ -36,9 +36,9 @@ None.
 - Code: 43010
 - Type: TikTokSetStreamTitle
 - Category: TikTok
-- Needs: TikTok sending set up (browser extension connected) and an active live room
+- Needs: TikTok sending set up (browser extension connected) to update a live room; off air, saves the title locally for the next live
 
-Sets the title of the TikTok LIVE broadcast.
+Sets the title of the TikTok LIVE broadcast. While off air, Streamerz saves the title (`tiktok.nextTitle`) and applies it on the next live.
 
 ### Fields
 
@@ -48,4 +48,5 @@ Sets the title of the TikTok LIVE broadcast.
 
 ### Arguments
 
-- `titleSuccess`: true when the title was updated on TikTok LIVE, false otherwise.
+- `titleSuccess`: true when the title was updated on TikTok LIVE or saved for the next live, false otherwise.
+- `titleSavedForNextLive`: true when TikTok was off air and the title was saved for the next live.

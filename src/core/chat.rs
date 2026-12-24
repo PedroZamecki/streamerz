@@ -161,8 +161,11 @@ fn shown_name(line: &Line, youtube_tag: bool) -> String {
 }
 
 /// Control characters never reach the page; tabs and newlines are spaces.
-fn flat(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+fn flat(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.bytes().all(|b| (0x20..0x7f).contains(&b)) || !text.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect())
 }
 
 /// The emote called `word` of this message, if it has one: the platform's own for the line, a chatter's own
@@ -497,8 +500,19 @@ fn badges(engine: &Rc<Engine>, line: &Line) -> Vec<Value> {
 
 /// The platform's own drawing of a badge (a file in `assets/badges`), for the ones that have no picture to fetch.
 pub fn badge_art(platform: &str, key: &str) -> Option<&'static str> {
-    let base = key.split('/').next().unwrap_or(key).to_lowercase();
-    let base = base.strip_prefix(&format!("{platform}:")).unwrap_or(&base);
+    if !matches!(platform, "kick" | "youtube" | "tiktok") {
+        return None;
+    }
+    let raw = key.split('/').next().unwrap_or(key);
+    let base: std::borrow::Cow<'_, str> = if raw.bytes().any(|b| b.is_ascii_uppercase()) || !raw.is_ascii() {
+        std::borrow::Cow::Owned(raw.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let base = base
+        .strip_prefix(platform)
+        .and_then(|s| s.strip_prefix(':'))
+        .unwrap_or(&base);
     Some(match (platform, base) {
         ("kick", "broadcaster") => "kick-broadcaster",
         ("kick", "moderator") => "kick-moderator",
@@ -527,11 +541,8 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
     if line.note || line.welcome || line.deleted {
         return Vec::new();
     }
-    let (me, my_id) = crate::roles::get(&line.platform);
-    let may = crate::roles::allowed(
+    let may = crate::roles::allowed_for(
         &line.platform,
-        me,
-        &my_id,
         crate::roles::Target {
             user_id: &line.user_id,
             broadcaster: line.broadcaster,
@@ -1923,7 +1934,7 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     if text.chars().count() > LONGEST_MESSAGE {
         return Err(format!("text: at most {LONGEST_MESSAGE} characters"));
     }
-    let text = flat(&text);
+    let text = flat(&text).into_owned();
     if !engine.config().window.chat.save_history || crate::memory_saver() {
         return Err(tr("chat.sending_disabled").to_owned());
     }
@@ -1946,11 +1957,9 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .into_iter()
         .filter(|platform| {
             if let Some(targets) = &filter_targets {
-                targets.iter().any(|t| t == *platform)
-                    && engine.chat_connected(platform)
-                    && crate::engine::can_send(&config, platform)
+                targets.iter().any(|t| t == *platform) && engine.chat_writable(platform)
             } else if target == "all" {
-                engine.chat_connected(platform) && crate::engine::can_send(&config, platform)
+                engine.chat_writable(platform)
             } else {
                 *platform == target
             }
@@ -1965,10 +1974,7 @@ fn send(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             format!("unknown platform {target}")
         });
     }
-    if target != "all"
-        && filter_targets.is_none()
-        && !(engine.chat_connected(target) && crate::engine::can_send(&config, target))
-    {
+    if target != "all" && filter_targets.is_none() && !engine.chat_writable(target) {
         return Err(unavailable(engine, target));
     }
     if to.contains(&"twitch") && !crate::slash::is_command(&text) {

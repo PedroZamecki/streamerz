@@ -8,7 +8,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 mkdirSync("/tmp/szoverlay", {recursive: true});
 
 const WS = process.env.STREAMERZ_TEST_WS || "ws://127.0.0.1:8095/";
-const HTTP = "http://127.0.0.1:7495";
+// PART=sets looks only at the full-canvas looks and PART=widgets at the rest, so two instances share the work.
+const PART = process.env.PART || "", HTTP_PORT = Number(process.env.STREAMERZ_TEST_HTTP || 7495), CDP = HTTP_PORT + 1839;
+const HTTP = "http://127.0.0.1:" + HTTP_PORT;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const fails = [];
 const check = (ok, what) => { console.log((ok ? "ok   " : "FAIL ") + what); if (!ok) fails.push(what); };
@@ -21,14 +23,14 @@ await new Promise(r => sz.onopen = r);
 const ask = req => new Promise(r => { const id = "r" + ++n; waiting[id] = r; sz.send(JSON.stringify({ ...req, id })); });
 
 // Chromium over the DevTools protocol.
-const chrome = spawn("chromium", ["--headless=new", "--remote-debugging-port=9334", "--no-first-run",
-  "--user-data-dir=/tmp/szoverlay/profile-examples", "--window-size=900,500", "about:blank"], { stdio: "ignore" });
+const chrome = spawn("chromium", ["--headless=new", "--remote-debugging-port=" + CDP, "--no-first-run",
+  "--user-data-dir=/tmp/szoverlay/profile-examples" + PART, "--window-size=900,500", "about:blank"], { stdio: "ignore" });
 let targets;
 for (let i = 0; i < 50 && !targets; i++) {
-  try { targets = await (await fetch("http://127.0.0.1:9334/json")).json(); } catch { await sleep(200); }
+  try { targets = await (await fetch(`http://127.0.0.1:${CDP}/json`)).json(); } catch { await sleep(200); }
 }
 async function tab() {
-  const t = await (await fetch("http://127.0.0.1:9334/json/new?about:blank", { method: "PUT" })).json();
+  const t = await (await fetch(`http://127.0.0.1:${CDP}/json/new?about:blank`, { method: "PUT" })).json();
   const ws = new WebSocket(t.webSocketDebuggerUrl);
   await new Promise(r => ws.onopen = r);
   let k = 0; const w = {}; const errors = [];
@@ -41,14 +43,15 @@ async function tab() {
   const cmd = (method, params = {}) => new Promise(r => { const id = ++k; w[id] = r; ws.send(JSON.stringify({ id, method, params })); });
   await cmd("Runtime.enable");
   await cmd("Page.enable");
+  // A tab behind another one goes on drawing, so several are looked at once.
+  await cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
   const js = async expr => (await cmd("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result?.result?.value;
   const until = async (expr, ms = 5000) => {
     for (let t = 0; t < ms; t += 100) { if (await js(expr)) return true; await sleep(100); }
     return false;
   };
-  // A tab behind another one stops drawing: it comes to the front for its picture.
-  const shot = async file => (await cmd("Page.bringToFront"), await sleep(400), writeFileSync(file, Buffer.from((await cmd("Page.captureScreenshot")).result.data, "base64")));
-  return { cmd, js, until, shot, errors, close: async () => { await fetch("http://127.0.0.1:9334/json/close/" + t.id); ws.close(); } };
+  const shot = async file => (await sleep(400), writeFileSync(file, Buffer.from((await cmd("Page.captureScreenshot")).result.data, "base64")));
+  return { cmd, js, until, shot, errors, close: async () => { await fetch(`http://127.0.0.1:${CDP}/json/close/` + t.id); ws.close(); } };
 }
 
 const view = async () => (await ask({ request: "StreamerzCoreView", domain: "overlays" })).tables[0].rows;
@@ -88,35 +91,8 @@ const done = async (t, slug) => {
   await t.close();
 };
 
-try {
-  // A dev instance starts with the HTTP server off: the pages are served by it.
-  await ask({ request: "StreamerzSave", what: "server_http", item: { autoStart: true, address: "127.0.0.1", port: 7495 } });
-  const examples = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
-  check(examples.length === 24, "examples listed: " + examples.map(r => r.id).join(", "));
-  for (const e of examples) check((await act("add_example", e.id, "overlay_examples")).status === "ok", `example ${e.id} added`);
-  const again = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
-  check(again.every(r => r.cells[2] === "Added" && r.can.add_example === false), "every example says it is here");
-  // Only the examples with actions are groups of actions, each connected to its overlay.
-  const groups = await ask({ request: "StreamerzActionGroups" });
-  check(JSON.stringify(groups.groups) === JSON.stringify(["Buttons dock", "Poll", "Prize wheel", "Subathon", "Top gifters"]), "only the ones with actions are groups: " + JSON.stringify(groups.groups));
-  check(groups.overlays.length === examples.length, "and every one is an overlay");
-  const rows = await view();
-  check(rows.find(r => r.cells[1] === "Prize wheel").cells[3].text.includes("1 action"), "the Overlays page says what is connected");
-  check(rows.find(r => r.cells[1] === "Clock").cells[3] === "", "and nothing for an overlay alone");
-  for (const p of ["twitch", "kick", "youtube", "tiktok"]) await ask({ request: "SimulateChatConnection", platform: p, connected: true });
-  const test = async (t, times = 1) => {
-    for (let i = 0; i < times; i++) check((await act("test", t.id)).status === "ok", `Test is sent to ${t.group}`);
-  };
-
-  // Clock: settings only.
-  await values("Clock", { seconds: false, label: "" });
-  let t = await open("Clock", 420, 160);
-  check(await t.until("/^\\d\\d:\\d\\d$/.test(time.textContent)"), "clock shows the time: " + await t.js("time.textContent"));
-  await values("Clock", { seconds: true, label: "Local time", color: "#ffd166" });
-  check(await t.until("/^\\d\\d:\\d\\d:\\d\\d$/.test(time.textContent) && label.textContent === 'Local time'"), "clock follows its settings without a reload");
-  await test(t);
-  await done(t, "clock");
-
+async function widgets(test, rows, groups) {
+  let t;
   // Now playing: the song of the Spotify app on this computer when it runs (cover, length, place),
   // then the made-up one, then the other layouts.
   t = await open("Now playing", 760, 220);
@@ -443,7 +419,7 @@ try {
   await values("Countdown to", { target: Date.now() + 65000 });
   check(await t.until("/^1:0\\d$/.test(time.textContent)"), "it counts down to a moment: " + await t.js("time.textContent"));
   check(await t.js("getComputedStyle(time).fontSize === '72px' && getComputedStyle(time).fontWeight === '800'"), "a text style is CSS through streamerz.css");
-  check(await t.js("card.style.getPropertyValue('--bg').startsWith('linear-gradient(135deg')"), "a gradient is CSS");
+  check(await t.js("card.style.getPropertyValue('--bg').startsWith('linear-gradient(180deg')"), "a gradient is CSS");
   await values("Countdown to", { where: { anchor: "bottom-right", x: -20, y: -30 } });
   check(await t.until("Math.abs(card.getBoundingClientRect().right - (innerWidth - 20)) < 2 && Math.abs(card.getBoundingClientRect().bottom - (innerHeight - 30)) < 2"),
     "a position puts it there with streamerz.place: " + await t.js("JSON.stringify(card.getBoundingClientRect())"));
@@ -493,9 +469,9 @@ try {
   await board.cmd("Emulation.setDeviceMetricsOverride", { width: 320, height: 300, deviceScaleFactor: 1, mobile: false });
   const boardRow = (await view()).find(r => r.cells[1] === "Sound board" && r.cells[5].includes("dock.html"));
   await board.cmd("Page.navigate", { url: boardRow.cells[5] });
-  check(await board.until("pads.querySelectorAll('button').length === 1"), "a pad for each sound");
+  check(await board.until("pads.querySelectorAll('button').length === 5"), "a pad for each sound");
   await board.js("pads.querySelector('button').click(); 1");
-  check(await t.until("window.lastPlayed === 'sounds/chime.wav'"), "a press plays its sound on the player");
+  check(await t.until("window.lastPlayed === 'sounds/win.wav'"), "a press plays its sound on the player");
   await board.shot("/tmp/szoverlay/example-sound-board-dock.png");
   check(board.errors.length === 0, "the dock has no page errors " + board.errors.join(" | "));
   await board.close();
@@ -664,6 +640,105 @@ try {
   for (const page of many) live += (await page.until("chat.textContent.includes('to every page at once')", 3000)) ? 1 : 0;
   check(live === 8, `eight pages open at once all get a message: ${live}`);
   await Promise.all(many.map(page => page.close()));
+}
+
+try {
+  // A dev instance starts with the HTTP server off: the pages are served by it.
+  await ask({ request: "StreamerzSave", what: "server_http", item: { autoStart: true, address: "127.0.0.1", port: HTTP_PORT } });
+  const examples = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
+  const sets = ["Doodles", "Naturalist", "Arcana", "Tiny Town"], themes = [...sets, "Matrix", "Afterglow", "Meadow"];
+  check(examples.length === 25 + themes.length, "examples listed: " + examples.map(r => r.id).join(", "));
+  for (const e of examples) check((await act("add_example", e.id, "overlay_examples")).status === "ok", `example ${e.id} added`);
+  const again = (await ask({ request: "StreamerzCoreView", domain: "overlay_examples" })).tables[0].rows;
+  check(again.every(r => r.cells[2] === "Added" && r.can.add_example === false), "every example says it is here");
+  // Only the examples with actions are groups of actions, each connected to its overlay.
+  const groups = await ask({ request: "StreamerzActionGroups" });
+  check(JSON.stringify(groups.groups) === JSON.stringify(["Buttons dock", "Poll", "Prize wheel", "Subathon", "Top gifters"]), "only the ones with actions are groups: " + JSON.stringify(groups.groups));
+  check(groups.overlays.length === examples.length, "and every one is an overlay");
+  const rows = await view();
+  check(rows.find(r => r.cells[1] === "Prize wheel").cells[3].text.includes("1 action"), "the Overlays page says what is connected");
+  check(rows.find(r => r.cells[1] === "Clock").cells[3] === "", "and nothing for an overlay alone");
+  for (const p of ["twitch", "kick", "youtube", "tiktok"]) await ask({ request: "SimulateChatConnection", platform: p, connected: true });
+  const test = async (t, times = 1) => {
+    for (let i = 0; i < times; i++) check((await act("test", t.id)).status === "ok", `Test is sent to ${t.group}`);
+  };
+
+  // Clock: settings only.
+  await values("Clock", { seconds: false, label: "" });
+  let t = await open("Clock", 420, 160);
+  check(await t.until("/^\\d\\d:\\d\\d$/.test(time.textContent)"), "clock shows the time: " + await t.js("time.textContent"));
+  await values("Clock", { seconds: true, label: "Local time", color: "#ffd166" });
+  check(await t.until("/^\\d\\d:\\d\\d:\\d\\d$/.test(time.textContent) && label.textContent === 'Local time'"), "clock follows its settings without a reload");
+  await test(t);
+  await done(t, "clock");
+
+  // Each Studio page gets only the parts of a sample that it draws.
+  for (const [file, w, h] of [["chat", 520, 352], ["alerts", 720, 160], ["frame", 480, 336], ["index", 1080, 1920]]) {
+    t = await open("Studio layers", w, h, file + ".html");
+    check(t.used, file + " is listening");
+    await values("Studio layers", { style: "Minecraft", channel: "juniperbean" });
+    check(await t.until("document.querySelector('main.world') !== null"), file + " follows the style");
+    await ask({ request: "StreamerzOverlay", op: "test", overlay: "Studio layers", topics: { "studio.sample": "raid" } });
+    if (file === "chat" || file === "index")
+      check(await t.until("document.querySelectorAll('aside p').length === 3"), file + " draws three messages");
+    if (file === "alerts" || file === "index")
+      check(await t.until("document.querySelector('section:not([hidden]) b')?.textContent === 'pixelpaula'"), file + " draws an alert");
+    if (file === "frame" || file === "index")
+      check(await t.until("document.querySelector('strong')?.textContent === 'juniperbean'"), file + " follows the camera name");
+    if (file === "index")
+      check(await t.until("document.querySelector('section').getBoundingClientRect().top > document.querySelector('header').getBoundingClientRect().bottom"), "the portrait alert clears the camera and nameplate");
+    await done(t, "studio-" + file);
+  }
+
+  // Full-canvas themes. A burst must leave both messages visible, including during entrance animations.
+  const pages = themes.flatMap(group => ["", "-vertical"].flatMap(suffix =>
+    ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", ...(group === "Tiny Town" ? ["townsfolk"] : [])]
+      .map(page => ({ group, page, suffix }))));
+  async function themed({ group, page, suffix }) {
+    const file = page + suffix, own = sets.includes(group);
+    const t = await open(group, suffix ? 1080 : 1920, suffix ? 1920 : 1080, file + ".html");
+    check(t.used, group + " " + file + " is listening");
+    // A set may still be reading its drawings when its feed opens: the sample goes again until it is seen.
+    const seen = async (events, expr) => {
+      for (let i = 0; i < 6; i++) {
+        await ask({ request: "StreamerzOverlay", op: "test", overlay: group, events });
+        if (await t.until(expr, 1500)) return true;
+      }
+      return false;
+    };
+    if (page === "chat") {
+      check(await seen(["First", "Second"].map(user => ["Chat.Line", { platform: "kick", user, text: "Welcome!" }]),
+        "document.querySelectorAll('.sz-line').length >= 2"), group + " keeps both messages");
+    } else if (page === "alerts" || page === "labels") {
+      check(await seen([["Chat.Alert", { platform: "kick", kind: "follow", user: "River", icon: "heart" }]],
+        "document.body.innerText.toLowerCase().includes('river')"), group + " shows the test follower");
+      const stored = await ask({ request: "StreamerzGroupVariables", group });
+      check(!stored.values.latestFollower, group + " leaves the test out of the saved names");
+    } else if (page === "frame" || page === "corner") {
+      check(await t.until("document.querySelector('section')?.offsetWidth > 0"), group + " reads the camera rectangle");
+      // A tall small camera of a set has room for the name alone.
+      const said = !own ? "address span" : file.startsWith("corner-vertical") ? "strong" : "address .one";
+      check(await t.until(`!!document.querySelector("${said}")`), group + " shows who is there");
+      check(await t.js(`(() => {
+        const text = document.querySelector("${said}"), box = document.querySelector("section");
+        const original = text.textContent;
+        text.textContent = "W".repeat(70);
+        const fits = text.getBoundingClientRect().right <= box.getBoundingClientRect().right + 60;
+        text.textContent = original;
+        return fits;
+      })()`), group + " " + file + " keeps long handles by the frame");
+    } else if (page === "starting") {
+      check(await t.until("/\\d\\d:\\d\\d/.test(document.body.textContent)"), group + " counts down");
+    } else if (page === "townsfolk") {
+      check(await seen([["Ana", "Hello, town!"], ["bia.live", "that sword looks heavy"], ["Leo", "gg"], ["A name as long as they come", "hi"]].map(([user, text]) => ["Chat.Line", { platform: "twitch", user, userId: user, text }]), "document.querySelectorAll('.walker').length >= 4"), "a viewer walks in " + file);
+    }
+    if (own) check(page === "background" || page === "townsfolk" || await t.until("[...document.fonts].some(font => font.status === 'loaded')"),
+      group + " " + file + " writes in its own font");
+    await done(t, "theme-" + group.toLowerCase().replace(" ", "-") + "-" + file);
+  }
+  if (PART !== "widgets") await Promise.all(Array.from({ length: 5 }, async () => { while (pages.length) await themed(pages.shift()); }));
+
+  if (PART !== "sets") await widgets(test, rows, groups);
 } finally {
   chrome.kill();
   sz.close();

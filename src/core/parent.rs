@@ -76,6 +76,12 @@ fn open(
     }
 }
 
+/// Releases window-only UI caches before returning freed pages to the OS.
+fn detach_window() {
+    crate::host::detach();
+    super::obs_studio::visible(false);
+}
+
 pub async fn run(
     engine: Rc<Engine>,
     commands: &mut mpsc::UnboundedReceiver<UiCmd>,
@@ -138,8 +144,17 @@ pub async fn run(
             message = messages.recv() => {
                 match message {
                     Some(Message::Toggle) => {
-                        if let Some(task) = renderer.take() { task.abort(); let _ = task.await; crate::host::detach(); }
-                        else { recovery.reset(); to_front(&changes); renderer = open(engine.clone(), changes.clone(), requests_tx.clone(), None); }
+                        if let Some(task) = renderer.take() {
+                            task.abort();
+                            let _ = task.await;
+                            detach_window();
+                            crate::trim_memory();
+                            crate::release_code_pages();
+                        } else {
+                            recovery.reset();
+                            to_front(&changes);
+                            renderer = open(engine.clone(), changes.clone(), requests_tx.clone(), None);
+                        }
                     }
                     Some(Message::Input) => {
                         // Logins that ran out: each becomes a question in the window (a prompt).
@@ -165,14 +180,14 @@ pub async fn run(
                         if let Some(task) = renderer.take() {
                             task.abort();
                             let _ = task.await;
-                            crate::host::detach();
+                            detach_window();
                             recovery.reset();
                             to_front(&changes);
                             renderer = open(engine.clone(), changes.clone(), requests_tx.clone(), None);
                         }
                     }
                     Some(Message::Restart) => {
-                        if let Some(task) = renderer.take() { task.abort(); let _ = task.await; crate::host::detach(); }
+                        if let Some(task) = renderer.take() { task.abort(); let _ = task.await; detach_window(); }
                         crate::update::restart();
                     }
                     Some(Message::Quit) | None => break,
@@ -186,7 +201,7 @@ pub async fn run(
                 }
             } => {
                 renderer = None;
-                crate::host::detach();
+                detach_window();
                 let crash = match result {
                     Ok(Ok(super::frontend::Exit::Clean)) => None,
                     Ok(Ok(super::frontend::Exit::Crashed(info))) => Some(info),

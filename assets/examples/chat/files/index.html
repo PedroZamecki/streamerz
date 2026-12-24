@@ -5,7 +5,7 @@
 <title>Chat</title>
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; color: var(--text, #fff); }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: var(--text, #fff); }
   /* The newest message is at the bottom (or the top); older ones are pushed away and out. */
   #chat { position: absolute; left: 0; right: 0; bottom: var(--likes-height, 0px); display: flex; flex-direction: column;
     align-items: flex-start; gap: .35em; padding: .6em; box-sizing: border-box; }
@@ -36,13 +36,13 @@
   .sz-picture { display: block; max-height: 4em; max-width: 100%; border-radius: .3em; margin-top: .2em; }
   /* An event (a sub, a gift, a raid) stands out in its own colour. */
   .sz-event { font-weight: 600; }
-  .sz-event .sz-what { color: var(--sz-accent); }
+  .sz-event .sz-what { display: inline; color: var(--sz-accent); }
   .sz-event .sz-text { display: block; font-weight: 400; }
   .sz-cost { margin-left: .4em; padding: 0 .4em; border-radius: 1em; background: rgba(255, 255, 255, .16); font-size: .85em; }
 
   /* The looks. Bubbles: each message in its own rounded box. */
   .bubbles .sz-line { padding: .3em .7em; border-radius: var(--radius, 12px); background: var(--back, #0f0f12b8); }
-  .bubbles.tint .sz-line { border-left: .2em solid var(--sz-platform); }
+  .bubbles.tint .sz-line { background: color-mix(in srgb, var(--sz-platform) 26%, var(--back, #0f0f12b8)); }
   /* Plain: only the words, with a shadow to read over the game. */
   .plain .sz-line { text-shadow: 0 1px 3px rgba(0, 0, 0, .95), 0 0 2px rgba(0, 0, 0, .9); }
   .plain.tint .sz-line { border-left: .2em solid var(--sz-platform); padding-left: .5em; }
@@ -251,7 +251,7 @@ streamerz.onSettings(s => {
     (s.look || "Bubbles").toLowerCase(),
     (s.animation || "Rise").toLowerCase(),
     s.newest === "At the top" ? "top" : "",
-    s.platformColor !== false ? "tint" : "",
+    s.platformColor ? "tint" : "",
   ].join(" ");
   const root = document.documentElement.style;
   root.fontSize = (Number(s.size) || 24) + "px";

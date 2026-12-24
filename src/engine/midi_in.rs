@@ -49,15 +49,45 @@ impl Engine {
             t.abort();
         }
         if want {
-            for d in midi::inputs() {
-                crate::say(format!("MIDI: listening to {}", d.name));
-                st.midi_tasks
-                    .push(tokio::task::spawn_local(self.clone().midi_listen(d)).abort_handle());
-            }
+            st.midi_tasks
+                .push(tokio::task::spawn_local(self.clone().midi_follow()).abort_handle());
         }
     }
 
-    async fn midi_listen(self: Rc<Self>, d: midi::Device) {
+    /// Listens to every input there is, also those plugged in later, and again to one that came back.
+    async fn midi_follow(self: Rc<Self>) {
+        let mut open: Vec<(midi::Device, crate::emote_events::Abort)> = Vec::new();
+        let mut changes = midi::changes();
+        let mut tries = 0;
+        loop {
+            let there = midi::inputs();
+            // One that ended is opened again; one that is gone, or whose place another took, is let go.
+            open.retain(|(device, task)| !task.0.is_finished() && there.contains(device));
+            let mut opened = false;
+            for device in there {
+                if open.iter().any(|(known, _)| *known == device) {
+                    continue;
+                }
+                if tries == 0 {
+                    crate::say(format!("MIDI: listening to {}", device.name));
+                }
+                let task = tokio::task::spawn_local(self.clone().midi_listen(device.clone(), tries == 0));
+                open.push((device, crate::emote_events::Abort(task)));
+                opened = true;
+            }
+            if opened {
+                // One that can't be opened ends at once: it is looked at again, less and less often.
+                tokio::time::sleep(crate::http::reconnect_delay(&mut tries, 60)).await;
+                if open.iter().any(|(_, task)| task.0.is_finished()) {
+                    continue;
+                }
+                tries = 0;
+            }
+            changes.next().await;
+        }
+    }
+
+    async fn midi_listen(self: Rc<Self>, d: midi::Device, first: bool) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let name = d.name.clone();
         let read = midi::read(d, tx);
@@ -67,7 +97,9 @@ impl Engine {
             tokio::select! {
                 r = &mut read => {
                     if let Err(e) = r {
-                        crate::warn(format!("MIDI {name}: {e}"));
+                        if first {
+                            crate::warn(format!("MIDI {name}: {e}"));
+                        }
                     }
                     return;
                 }
@@ -148,5 +180,39 @@ mod tests {
         // Zero is a real note: only the channel and the command read 0 as any.
         assert!(!any_or(&t, "data1", |v| v == "0"));
         assert!(any_or(&obj(json!({})), "data1", |_| false));
+    }
+
+    /// FIFOs stand in for the devices: one can only be opened to write while someone reads it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_plugged_in_later_or_again_is_listened_to() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("streamerz-replug-{}", crate::engine::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("STREAMERZ_MIDI_DIR", &dir);
+        let device = dir.join("midiC9D0");
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let follow = tokio::task::spawn_local(e.midi_follow());
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let path = std::ffi::CString::new(device.to_string_lossy().as_bytes()).unwrap();
+                // SAFETY: making a FIFO at our own path.
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                let heard = async {
+                    let mut open = std::fs::OpenOptions::new();
+                    open.write(true).custom_flags(libc::O_NONBLOCK);
+                    while open.open(&device).is_err() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(20), heard).await.unwrap();
+                std::fs::remove_file(&device).unwrap();
+            }
+            follow.abort();
+        });
+        std::env::remove_var("STREAMERZ_MIDI_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

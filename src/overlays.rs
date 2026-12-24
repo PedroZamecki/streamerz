@@ -30,12 +30,29 @@ pub const PERMISSIONS: &[(&str, &str)] = &[
 /// The token a group's pages call back with: only a page Streamerz served (or saved) has it, and it
 /// names the group, so a call can do what that group may and nothing else.
 pub fn token(c: &Config, group: &str) -> String {
+    token_with(&c.overlay_key, group)
+}
+
+/// `token` from the install's overlay key alone.
+pub fn token_with(key: &str, group: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(c.overlay_key.as_bytes());
+    h.update(key.as_bytes());
     h.update([0]);
     h.update(group.as_bytes());
     crate::fmt::hex(&h.finalize()[..16])
+}
+
+/// The mark an OBS browser source's address carries (`?streamerz=`) to say it shows one of this
+/// install's overlays, wherever it is served from. Made from the overlay key, so another install's
+/// address, or a made-up one, doesn't pass; short, and not the page's token (which can call back).
+pub fn obs_mark(key: &str, group: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    h.update(b"\x01obs\x00");
+    h.update(group.as_bytes());
+    crate::fmt::hex(&h.finalize()[..6])
 }
 
 /// The group a page's call is from, when it carries that group's token; else the answer refusing it.
@@ -257,6 +274,8 @@ thread_local! {
     /// The groups whose folder is watched, so their open pages load again when a file is saved.
     static WATCHED: std::cell::RefCell<std::collections::HashMap<String, tokio::task::AbortHandle>> = Default::default();
     static TRAILS: std::cell::RefCell<std::collections::HashMap<String, Trail>> = Default::default();
+    /// Wakes whoever waits for a page to open (a test sent once OBS has loaded the overlay).
+    static OPENED: std::rc::Rc<tokio::sync::Notify> = Default::default();
 }
 
 use crate::fmt::now_ms;
@@ -264,6 +283,22 @@ use crate::fmt::now_ms;
 /// How many pages of the group are open now (the ones that listen to something).
 pub fn open_pages(group: &str) -> usize {
     OPEN.with_borrow(|open| open.get(group).map_or(0, Vec::len))
+}
+
+/// Waits up to `limit` for a page of the group to open, woken by the page itself.
+pub async fn wait_open(group: &str, limit: std::time::Duration) -> bool {
+    let opened = OPENED.with(std::rc::Rc::clone);
+    tokio::time::timeout(limit, async {
+        loop {
+            let next = opened.notified();
+            if open_pages(group) > 0 {
+                return;
+            }
+            next.await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 /// A message went to a page of the group. Several pages get the same one: it is kept once.
@@ -424,6 +459,7 @@ impl Open {
             events,
         };
         OPEN.with_borrow_mut(|open| open.entry(group.clone()).or_default().push(page));
+        OPENED.with(|n| n.notify_waiters());
         crate::host::changed();
         Open(group, id)
     }
@@ -461,6 +497,8 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 fn saved(change: &crate::fswatch::Change) -> bool {
     use crate::fswatch::Change;
     let path = match change {
+        // Anything may have been saved while the folder was away.
+        Change::Back => return true,
         #[cfg(target_os = "linux")]
         Change::WriteClosed(_) => return false,
         Change::Created(p) | Change::Modified(p) | Change::Deleted(p) | Change::Renamed(_, p) => p,
@@ -514,12 +552,13 @@ fn watch_folder(e: &Rc<Engine>, group: &str) {
     let (engine, name) = (e.clone(), group.to_string());
     let task = tokio::task::spawn_local(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let watch = crate::fswatch::watch(dir, true, tx);
+        let what = crate::fswatch::Follow::Folder { recursive: true };
+        let watch = crate::fswatch::follow(dir, what, tx, |_| {});
         tokio::pin!(watch);
         let mut due: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
-                _ = &mut watch => break,
+                () = &mut watch => break,
                 change = rx.recv() => match change {
                     None => break,
                     Some(change) if saved(&change) => due = Some(tokio::time::Instant::now() + SETTLE),
@@ -578,7 +617,8 @@ pub fn obs_source(c: &Config, group: &str, file: &str) -> (String, Value) {
         (1920, 1080)
     };
     // Kept loaded while hidden: an overlay that reloads each time its scene shows loses its state.
-    let settings = json!({"url": url(c, group, file), "width": width, "height": height, "shutdown": false,
+    let address = format!("{}?streamerz={}", url(c, group, file), obs_mark(&c.overlay_key, group));
+    let settings = json!({"url": address, "width": width, "height": height, "shutdown": false,
         "restart_when_active": false});
     (name, settings)
 }
@@ -597,7 +637,7 @@ pub async fn add_to_obs(e: &Rc<Engine>, group: &str, file: &str) -> Result<(&'st
         obs_source(&c, group, file)
     };
     let obs = e.obs_start();
-    put_obs_source(obs.as_ref(), None, "", &name, settings).await
+    put_obs_source(obs.as_ref(), None, &Default::default(), &name, settings).await
 }
 
 /// Add to the exact connection and scene disclosed by the setup form. Do not fall back to a
@@ -607,9 +647,9 @@ pub async fn add_to_obs_at(
     group: &str,
     file: &str,
     connection: &str,
-    scene: &str,
+    scene: &crate::obs::SceneDestination,
 ) -> Result<(&'static str, String), String> {
-    if scene.trim().is_empty() || !e.obs_connected(Some(connection)) {
+    if scene.name.trim().is_empty() || !e.obs_connected(Some(connection)) {
         return Err("The selected OBS connection or scene is unavailable".into());
     }
     let (name, settings) = {
@@ -626,55 +666,81 @@ pub async fn add_to_obs_at(
 async fn put_obs_source(
     obs: &dyn crate::ports::ObsPort,
     connection: Option<&str>,
-    scene: &str,
+    scene: &crate::obs::SceneDestination,
     name: &str,
     settings: Value,
 ) -> Result<(&'static str, String), String> {
+    let mut target = json!({});
+    if scene.name.is_empty() {
+        let current = obs
+            .send_request(connection, "GetCurrentProgramScene", json!({}))
+            .await?;
+        target["sceneName"] = current["sceneName"]
+            .as_str()
+            .or(current["currentProgramSceneName"].as_str())
+            .ok_or("OBS did not say which scene is on")?
+            .into();
+    } else {
+        target["sceneName"] = scene.name.clone().into();
+        if !scene.canvas.is_empty() {
+            target["canvasUuid"] = scene.canvas.clone().into();
+        }
+        if !scene.uuid.is_empty() {
+            target["sceneUuid"] = scene.uuid.clone().into();
+        }
+    }
     let inputs = obs
-        .send_request(connection, "GetInputList", json!({"inputKind": "browser_source"}))
+        .send_request(connection, "GetInputList", json!({"inputKind":"browser_source"}))
         .await?;
-    let exists = inputs["inputs"]
+    if let Some(input) = inputs["inputs"]
         .as_array()
-        .is_some_and(|list| list.iter().any(|i| i["inputName"].as_str() == Some(name)));
-    if exists {
-        obs.send_request(
-            connection,
-            "SetInputSettings",
-            json!({"inputName": name, "inputSettings": settings, "overlay": true}),
-        )
-        .await?;
-        if !scene.is_empty()
-            && obs
-                .send_request(
-                    connection,
-                    "GetSceneItemId",
-                    json!({"sceneName": scene, "sourceName": name}),
-                )
-                .await
-                .is_err()
-        {
+        .into_iter()
+        .flatten()
+        .find(|i| i["inputName"] == name)
+    {
+        // A failed read is never evidence of absence. Reuse the input UUID
+        // across canvases. Leave its settings alone on explicit placements.
+        if !scene.name.is_empty() {
+            let current = obs
+                .send_request(connection, "GetInputSettings", json!({"inputName":name}))
+                .await?;
+            let page = |v: &Value| {
+                v["url"]
+                    .as_str()
+                    .map(|url| url.split(['?', '#']).next().unwrap_or_default().to_owned())
+            };
+            if current["inputSettings"]["is_local_file"] == true || page(&current["inputSettings"]) != page(&settings) {
+                return Err(crate::i18n::tr("studio.name_taken").into());
+            }
+        }
+        let items = obs.send_request(connection, "GetSceneItemList", target.clone()).await?;
+        let items = items["sceneItems"]
+            .as_array()
+            .ok_or("OBS did not return the selected scene")?;
+        if !items.iter().any(|i| i["sourceName"] == name) {
+            if input["inputUuid"].is_string() {
+                target["sourceUuid"] = input["inputUuid"].clone();
+            } else {
+                target["sourceName"] = name.into();
+            }
+            target["sceneItemEnabled"] = true.into();
+            obs.send_request(connection, "CreateSceneItem", target).await?;
+        }
+        if scene.name.is_empty() {
             obs.send_request(
                 connection,
-                "CreateSceneItem",
-                json!({"sceneName": scene, "sourceName": name, "sceneItemEnabled": true}),
+                "SetInputSettings",
+                json!({"inputName":name,"inputSettings":settings,"overlay":true}),
             )
             .await?;
         }
         return Ok(("updated", name.to_owned()));
     }
-    let current;
-    let scene = if scene.is_empty() {
-        current = obs
-            .send_request(connection, "GetCurrentProgramScene", json!({}))
-            .await?;
-        current["sceneName"]
-            .as_str()
-            .or(current["currentProgramSceneName"].as_str())
-            .ok_or("OBS did not say which scene is on")?
-    } else {
-        scene
-    };
-    obs.send_request(connection, "CreateInput", json!({"sceneName": scene, "inputName": name, "inputKind": "browser_source", "inputSettings": settings, "sceneItemEnabled": true})).await?;
+    target["inputName"] = name.into();
+    target["inputKind"] = "browser_source".into();
+    target["inputSettings"] = settings;
+    target["sceneItemEnabled"] = true.into();
+    obs.send_request(connection, "CreateInput", target).await?;
     Ok(("added", name.to_owned()))
 }
 
@@ -802,6 +868,34 @@ fn forget_speeches(now: std::time::Instant) -> usize {
     })
 }
 
+thread_local! {
+    /// Pages Streamerz draws for its own headless browser (a scene by `obs_stage_shot`), served once
+    /// at `/overlays/-/stage/<random id>` so they share an origin with the overlays they frame:
+    /// Chromium refuses a `data:` page framing the local network.
+    static STAGES: std::cell::RefCell<Vec<(String, std::time::Instant, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps a page for one load within two minutes; its path.
+pub fn keep_page(html: String) -> String {
+    let id = format!("{:016x}{:016x}", crate::math::secure_u64(), crate::math::secure_u64());
+    STAGES.with_borrow_mut(|all| {
+        all.retain(|(_, made, _)| made.elapsed() < SPEECH_KEPT);
+        all.push((id.clone(), std::time::Instant::now(), html));
+    });
+    format!("/overlays/{BUILT_IN}/stage/{id}")
+}
+
+fn stage_page(name: &str) -> Option<Served> {
+    let id = name.strip_prefix("stage/")?;
+    STAGES.with_borrow_mut(|all| {
+        let at = all
+            .iter()
+            .position(|(i, made, _)| i == id && made.elapsed() < SPEECH_KEPT)?;
+        let (_, _, html) = all.remove(at);
+        Some(Served::Bytes(200, "text/html; charset=utf-8", html.into_bytes()))
+    })
+}
+
 fn speech(name: &str) -> Option<Served> {
     let id: u64 = name.strip_prefix("speech/")?.trim_end_matches(".wav").parse().ok()?;
     SPEECHES.with_borrow(|all| {
@@ -831,15 +925,19 @@ pub fn page(html: &str, settings: &Value, group: &str, server: &str, token: &str
 
 /// The same, with the overlay's live controls as they are now (`streamerz.control`).
 pub fn page_with(html: &str, settings: &Value, controls: &Value, group: &str, server: &str, token: &str) -> String {
-    let mut config =
-        json!({"server": server, "settings": settings, "controls": controls, "group": group, "token": token});
+    let mut config = json!({"server": server, "settings": settings, "controls": controls, "group": group, "token": token,
+            "lang": crate::i18n::active().replace('_', "-")});
     // When Streamerz served it: a page that connects again after a file was saved loads again
     // (`served=` in its feed's address). A copy saved to disk has none, as it can't be served anew.
     if server.is_empty() {
         config["served"] = json!(now_ms());
     }
     let config = config.to_string().replace("</", "<\\/");
-    let script = format!("<script>{}</script>", CLIENT.replace("__STREAMERZ__", &config));
+    // The fonts that come with Streamerz, by name. Before the script and the page's own styles.
+    let script = format!(
+        "<link rel=\"stylesheet\" href=\"{server}/overlays/-/fonts.css\"><script>{}</script>",
+        CLIENT.replace("__STREAMERZ__", &config)
+    );
     let (before, after) = html.split_at(head_end(html));
     format!("{before}{script}{after}")
 }
@@ -968,7 +1066,10 @@ pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>)
     let name = crate::commands::url_decode(parts.next().unwrap_or(""));
     let missing = || Served::Bytes(404, "text/plain; charset=utf-8", b"No such overlay file".to_vec());
     if group == BUILT_IN {
-        return speech(&name).or_else(|| built_in(&name)).unwrap_or_else(missing);
+        return speech(&name)
+            .or_else(|| stage_page(&name))
+            .or_else(|| built_in(&name))
+            .unwrap_or_else(missing);
     }
     // The overlay's live controls as a page for an OBS dock.
     if name == "-/controls" {
@@ -984,7 +1085,14 @@ pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>)
         }
     }
     let Some(bytes) = groups::read_file(c, &group, &name) else {
-        return missing();
+        // Streamerz's own sounds are there for every overlay as `sounds/<name>.wav`, unless it has its own.
+        return match crate::sound::pack::in_overlay(&name)
+            .filter(|_| groups::exists(c, &group))
+            .and_then(|made| crate::sound::pack::wav(made.id))
+        {
+            Some(wav) => Served::Bytes(200, kind, wav),
+            None => missing(),
+        };
     };
     if kind.starts_with("text/html") {
         let html = String::from_utf8_lossy(&bytes);
@@ -1091,6 +1199,17 @@ fn built_in(name: &str) -> Option<Served> {
             "image/jpeg"
         };
         return Some(Served::Bytes(200, kind, bytes));
+    }
+    if name == "fonts.css" {
+        let css = crate::core::fonts::css().into_bytes();
+        return Some(Served::Bytes(200, "text/css; charset=utf-8", css));
+    }
+    if let Some(font) = name.strip_prefix("fonts/") {
+        return Some(Served::Bytes(
+            200,
+            "font/woff2",
+            crate::core::fonts::file(font)?.to_vec(),
+        ));
     }
     let (path, color) = match name.strip_prefix("icons/").and_then(|rest| rest.split_once('/')) {
         Some((hex, icon)) if groups::is_color(&format!("#{hex}")) => (format!("icons/{icon}"), hex),
@@ -1619,6 +1738,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_wait_for_an_overlay_page_ends_when_one_opens() {
+        crate::engine::tests::run(async {
+            assert!(!wait_open("Waited", std::time::Duration::from_millis(20)).await);
+            let waiting = tokio::task::spawn_local(wait_open("Waited", std::time::Duration::from_secs(5)));
+            tokio::task::yield_now().await;
+            let page = Open::new("Waited".into(), "index.html".into(), &Subs::default());
+            assert!(waiting.await.unwrap());
+            drop(page);
+            assert_eq!(open_pages("Waited"), 0);
+        });
+    }
+
+    #[test]
     fn the_script_goes_into_the_head_with_the_settings() {
         let out = page(
             "<html><head><title>x</title></head><body></body></html>",
@@ -1628,13 +1760,21 @@ mod tests {
             "t0k",
         );
         assert!(out.contains("\"token\":\"t0k\""));
-        assert!(out.starts_with("<html><head><script>"));
+        // As browsers want it: `toLocaleDateString("en_US")` throws.
+        assert!(
+            out.contains("\"lang\":\"en-US\"") || !out.contains("\"lang\":\"en_"),
+            "{out}"
+        );
+        let fonts = r#"<link rel="stylesheet" href="/overlays/-/fonts.css"><script>"#;
+        assert!(out.starts_with(&format!("<html><head>{fonts}")));
         assert!(out.contains("<title>x</title>"));
         assert!(!out.contains("\"</script>\""), "a setting can't close the script");
-        assert!(page("<p>hi</p>", &json!({}), "G", "http://h:1", "").starts_with("<script>"));
+        assert!(page("<p>hi</p>", &json!({}), "G", "http://h:1", "")
+            .starts_with(r#"<link rel="stylesheet" href="http://h:1/overlays/-/fonts.css"><script>"#));
         let header = page("<!DOCTYPE html><body><header>x</header>", &json!({}), "G", "", "");
-        assert!(header.starts_with("<!DOCTYPE html><script>"), "{header}");
-        assert!(page("<html><HEAD lang=en><p>", &json!({}), "G", "", "").starts_with("<html><HEAD lang=en><script>"));
+        assert!(header.starts_with(&format!("<!DOCTYPE html>{fonts}")), "{header}");
+        assert!(page("<html><HEAD lang=en><p>", &json!({}), "G", "", "")
+            .starts_with(&format!("<html><HEAD lang=en>{fonts}")));
     }
 
     #[test]
@@ -2082,6 +2222,7 @@ mod tests {
         ] {
             assert_eq!(saved(&Change::Modified(name.into())), counts, "{name}");
         }
+        assert!(saved(&Change::Back));
         run(async {
             let e = engine(json!({"actions": []}));
             e.change(|c| {
@@ -2799,6 +2940,13 @@ mod tests {
         });
         assert_eq!(forget_speeches(now), 1, "the old one goes, the new one stays");
         assert!(speech("speech/0").is_none());
+        // A drawn scene is served once, at an address no one can guess.
+        let path = keep_page("<p>scene</p>".into());
+        let name = path.trim_start_matches("/overlays/-/");
+        assert!(name.len() > 30);
+        assert!(matches!(stage_page(name), Some(Served::Bytes(200, _, ref b)) if b == b"<p>scene</p>"));
+        assert!(stage_page(name).is_none());
+        assert!(stage_page("stage/nope").is_none());
         let later = now + SPEECH_KEPT + std::time::Duration::from_secs(1);
         assert_eq!(forget_speeches(later), 0, "and goes in its turn");
     }

@@ -149,6 +149,7 @@ pub fn start() {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    crate::comeback::start(&dir);
     let latest = dir.join("latest.log");
     // The last run left its marker: it never got to quit. Whatever it said last is the report.
     let running = dir.join("running");
@@ -170,6 +171,9 @@ pub fn start() {
         let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), body);
         keep(&dir, "crash-", ".txt", KEEP_CRASHES);
     }
+    // A fault writes its last words there (`comeback.rs`): they are of the last run only.
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(dir.join("stderr.log"));
     let _ = std::fs::write(&running, std::process::id().to_string());
     if let Ok(old) = std::fs::read(&latest) {
         if !old.is_empty() {
@@ -343,6 +347,7 @@ pub fn quit_after_restore() -> ! {
 }
 
 fn finish_quit(code: i32) -> ! {
+    crate::comeback::leave();
     crate::wait_for_saves();
     crate::hotkeys::release();
     crate::cleanup_first_words();
@@ -459,8 +464,10 @@ fn report(info: &std::panic::PanicHookInfo<'_>) {
     let _ = std::fs::remove_file(dir.join("running"));
     keep(&dir, "crash-", ".txt", KEEP_CRASHES);
     keep(&dir, "crash-", ".reported", KEEP_CRASHES);
-    // The report is written: now keep what would be lost.
+    // The report is written: now keep what would be lost, and go on in a new copy.
     crate::engine::save_and_wait();
+    crate::wait_for_saves_within(std::time::Duration::from_secs(3));
+    crate::comeback::again();
 }
 
 fn unique_crash_path_for(dir: &Path, prefix: &str, stamp: &str, pid: u32) -> PathBuf {
@@ -760,6 +767,10 @@ pub fn folder() -> PathBuf {
 /// At start: if the last run left a crash report, offers to report it. Either answer settles it.
 pub async fn offer() {
     use crate::i18n::tr;
+    // It came back by itself, maybe in the middle of a stream: asked at the next start.
+    if crate::comeback::after_crash() {
+        return;
+    }
     let Some((path, body)) = pending() else { return };
     let yes = crate::host::confirm(tr("crash.ask").to_string(), tr("crash.dismiss"), tr("crash.report"))
         .await

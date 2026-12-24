@@ -84,6 +84,8 @@ pub struct WindowsWindowState {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     pub invalidate_devices: Arc<AtomicBool>,
+    /// Wakes the thread that asks for frames (Streamerz patch).
+    pub refresh: Arc<streamerz_live::refresh::Refresh>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
@@ -123,6 +125,7 @@ impl WindowsWindowState {
         appearance: WindowAppearance,
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
+        refresh: Arc<streamerz_live::refresh::Refresh>,
         draw_coordinator: Rc<DrawCoordinator>,
     ) -> Result<Self> {
         let scale_factor = {
@@ -200,6 +203,7 @@ impl WindowsWindowState {
             initial_placement: Cell::new(initial_placement),
             hwnd,
             invalidate_devices,
+            refresh,
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
@@ -292,6 +296,7 @@ impl WindowsWindowInner {
             context.appearance,
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
+            context.refresh.clone(),
             context.draw_coordinator.clone(),
         )?;
 
@@ -443,6 +448,7 @@ struct WindowCreateContext {
     disable_direct_composition: bool,
     directx_devices: DirectXDevices,
     invalidate_devices: Arc<AtomicBool>,
+    refresh: Arc<streamerz_live::refresh::Refresh>,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
 }
@@ -471,6 +477,7 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
             invalidate_devices,
+            refresh,
             draw_coordinator,
         } = creation_info;
         register_window_class(icon);
@@ -556,6 +563,7 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
             invalidate_devices,
+            refresh,
             draw_coordinator,
             parent_hwnd,
         };
@@ -981,6 +989,16 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_fullscreen()
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let refresh = self.state.refresh.clone();
+        refresh.wake();
+        Some(Rc::new(move || refresh.wake()))
+    }
+
+    fn schedule_frame(&self) {
+        self.state.refresh.wake();
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
     }
@@ -1047,6 +1065,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        self.state.refresh.wake();
         let mut renderer = self.state.renderer.borrow_mut();
         renderer
             .draw(scene, self.state.background_appearance.get())

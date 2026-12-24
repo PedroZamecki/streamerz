@@ -9,7 +9,9 @@
 //! asked of OBS. Nothing runs until a tool asks; the requests go over the OBS connection already open.
 
 use crate::ports::ObsPort;
+use futures_util::future::{join, join_all};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -102,6 +104,7 @@ pub fn category(kind: &str, source_type: &str, is_group: bool) -> &'static str {
         | "av_capture_input"
         | "macos-avcapture"
         | "macos-avcapture-fast"
+        | "pipewire-camera-source"
         | "droidcam_obs" => "camera",
         "game_capture" | "vkcapture-source" | "spout_capture" | "syphon-input" => "game",
         "monitor_capture"
@@ -111,7 +114,7 @@ pub fn category(kind: &str, source_type: &str, is_group: bool) -> &'static str {
         | "pipewire-screen-capture-source"
         | "screen_capture" => "screen",
         "window_capture" | "xcomposite_input" | "pipewire-window-capture-source" => "window",
-        "ffmpeg_source" | "vlc_source" => "media",
+        "ffmpeg_source" | "vlc_source" | "streamerz_film" => "media",
         "image_source" | "slideshow" => "image",
         "text_gdiplus" | "text_ft2_source" | "text_pango_source" => "text",
         "browser_source" => "browser",
@@ -152,7 +155,7 @@ fn round(n: f64) -> f64 {
 /// Where an item is on its scene, from its transform as obs-websocket gives it: the frame (its box
 /// before rotation, with the point it turns around), the four corners after rotation, and where the
 /// cropped source sits in the frame (bounds can fit it inside a bigger box).
-fn geometry(t: &Value) -> Value {
+pub(super) fn geometry(t: &Value) -> Value {
     let (source_w, source_h) = (num(&t["sourceWidth"]), num(&t["sourceHeight"]));
     let (left, right) = (num(&t["cropLeft"]), num(&t["cropRight"]));
     let (top, bottom) = (num(&t["cropTop"]), num(&t["cropBottom"]));
@@ -222,12 +225,87 @@ fn geometry(t: &Value) -> Value {
     })
 }
 
-/// A browser source's address, cut to what is safe to show: a Streamerz overlay on this computer's
-/// overlay server (its name, file and path), or only the host of anything else (widget addresses of
-/// other services carry their token in the path).
-fn browser_target(url: &str, local_file: bool, http_port: u16) -> Value {
-    if local_file {
-        return json!({"host": "local file"});
+/// What tells that a browser source shows one of this install's overlays: the overlay server's port,
+/// the install's overlay key and the overlays it has.
+#[derive(Clone, Debug, Default)]
+pub struct Ours {
+    pub port: u16,
+    key: String,
+    groups: Vec<String>,
+}
+
+impl Ours {
+    pub fn of(c: &crate::Config) -> Self {
+        let mut groups: Vec<String> = crate::overlays::list(c).into_iter().map(|(g, _)| g).collect();
+        groups.dedup();
+        Self {
+            port: c.http.port,
+            key: c.overlay_key.clone(),
+            groups,
+        }
+    }
+
+    /// The overlay a page saved to disk ("Save as page") is, from the token Streamerz wrote into it:
+    /// only this install's key makes it.
+    fn saved_page(&self, path: &str) -> Option<String> {
+        use std::io::Read;
+        if self.key.is_empty() || path.is_empty() {
+            return None;
+        }
+        let mut head = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(256 << 10)
+            .read_to_end(&mut head)
+            .ok()?;
+        let text = String::from_utf8_lossy(&head);
+        let string_after = |key: &str| {
+            let at = text.find(key)? + key.len() - 1;
+            serde_json::Deserializer::from_str(&text[at..])
+                .into_iter::<String>()
+                .next()?
+                .ok()
+        };
+        let group = string_after("\"group\":\"")?;
+        let token = string_after("\"token\":\"")?;
+        (token == crate::overlays::token_with(&self.key, &group) && self.groups.contains(&group)).then_some(group)
+    }
+}
+
+/// A port alone: an overlay is known by its address on that port (tests).
+impl From<u16> for Ours {
+    fn from(port: u16) -> Self {
+        Self {
+            port,
+            ..Self::default()
+        }
+    }
+}
+
+/// The Streamerz overlay a browser source's address shows, if it is one.
+pub(crate) fn overlay_of(url: &str, ours: &Ours) -> Option<String> {
+    browser_target(url, None, ours)["overlay"]["name"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The overlay and the file of it that a browser source's address shows.
+pub(crate) fn overlay_page(url: &str, ours: &Ours) -> Option<(String, String)> {
+    let shown = &browser_target(url, None, ours)["overlay"];
+    Some((shown["name"].as_str()?.to_owned(), shown["file"].as_str()?.to_owned()))
+}
+
+/// A browser source's address, cut to what is safe to show: a Streamerz overlay (its name, file and
+/// path), or only the host of anything else (widget addresses of other services carry their token in
+/// the path). An overlay is known by its `streamerz` mark wherever it is served from; an address
+/// without one (made before marks, or copied by hand) on the overlay server's port, or on this
+/// computer for an overlay it has; and a page saved to disk (`local_file`) by the token inside it.
+fn browser_target(url: &str, local_file: Option<&str>, ours: &Ours) -> Value {
+    if let Some(path) = local_file {
+        return match ours.saved_page(path) {
+            Some(group) => json!({"overlay": {"name": group, "file": "", "page": ""}, "host": "local file"}),
+            None => json!({"host": "local file"}),
+        };
     }
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -237,14 +315,26 @@ fn browser_target(url: &str, local_file: bool, http_port: u16) -> Value {
         Some((host, port)) if !host.ends_with(']') || authority.starts_with('[') => (host, port.parse::<u16>().ok()),
         _ => (authority, None),
     };
-    let port = port.unwrap_or(if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 });
-    if scheme.eq_ignore_ascii_case("http") && port == http_port {
+    let https = scheme.eq_ignore_ascii_case("https");
+    let port = port.unwrap_or(if https { 443 } else { 80 });
+    if scheme.eq_ignore_ascii_case("http") || https {
         let page = path.split('#').next().unwrap_or_default();
-        let file_path = page.split('?').next().unwrap_or_default();
+        let (file_path, query) = page.split_once('?').unwrap_or((page, ""));
         if let Some(rest) = file_path.strip_prefix("/overlays/") {
             let (group, file) = rest.split_once('/').unwrap_or((rest, ""));
             let group = crate::commands::url_decode(group);
-            if !group.is_empty() && group != crate::overlays::BUILT_IN && file != "-/controls" {
+            let marked = !ours.key.is_empty()
+                && query
+                    .split('&')
+                    .filter_map(|kv| kv.strip_prefix("streamerz="))
+                    .any(|mark| mark == crate::overlays::obs_mark(&ours.key, &group));
+            let host_lower = host.to_ascii_lowercase();
+            let here = matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+            let known = !https
+                && here
+                && !query.split('&').any(|kv| kv.split('=').next() == Some("streamerz"))
+                && (ours.groups.contains(&group) || (ours.key.is_empty() && port == ours.port));
+            if !group.is_empty() && group != crate::overlays::BUILT_IN && file != "-/controls" && (marked || known) {
                 return json!({"overlay": {"name": group, "file": crate::commands::url_decode(file), "page": page}});
             }
         }
@@ -253,7 +343,7 @@ fn browser_target(url: &str, local_file: bool, http_port: u16) -> Value {
 }
 
 /// An OBS colour (`0xAABBGGRR`) as CSS.
-fn css_colour(abgr: u64) -> String {
+pub(super) fn css_colour(abgr: u64) -> String {
     let byte = |shift: u32| (abgr >> shift) & 0xff;
     format!("#{:02x}{:02x}{:02x}{:02x}", byte(0), byte(8), byte(16), byte(24))
 }
@@ -277,8 +367,11 @@ struct Reader<'a> {
     obs: &'a dyn ObsPort,
     connection: Option<&'a str>,
     filters: bool,
-    http_port: u16,
-    settings: HashMap<String, Value>,
+    ours: Ours,
+    settings: RefCell<HashMap<String, Value>>,
+    /// The canvas (OBS 31+) whose scenes are read; None for the main one. Inputs are shared by every
+    /// canvas, so only requests that name a scene carry it.
+    canvas: Option<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -287,23 +380,38 @@ impl<'a> Reader<'a> {
         self.obs.send_request(self.connection, kind, data).await
     }
 
+    /// A request that names a scene: on another canvas, tried there first, then on the main one (a
+    /// main scene nested in a vertical one).
+    async fn ask_scene(&self, kind: &str, mut data: Value) -> Result<Value, String> {
+        if let Some(canvas) = &self.canvas {
+            data["canvasUuid"] = canvas.clone().into();
+            let got = self.ask(kind, data.clone()).await;
+            if got.is_ok() {
+                return got;
+            }
+            data.as_object_mut().map(|d| d.remove("canvasUuid"));
+        }
+        self.ask(kind, data).await
+    }
+
     /// The settings of a browser or colour source: never of any other kind.
-    async fn settings(&mut self, name: &str, category: &str) -> Value {
+    async fn settings(&self, name: &str, category: &str) -> Value {
         debug_assert!(matches!(category, "browser" | "color"));
-        if let Some(known) = self.settings.get(name) {
-            return known.clone();
+        if let Some(known) = self.settings.borrow().get(name).cloned() {
+            return known;
         }
         let got = self
             .ask("GetInputSettings", json!({"inputName": name}))
             .await
             .map(|v| v["inputSettings"].clone())
             .unwrap_or_default();
-        self.settings.insert(name.to_owned(), got.clone());
+        self.settings.borrow_mut().insert(name.to_owned(), got.clone());
         got
     }
 
-    /// The items of a scene (or a group), bottom first as OBS draws them.
-    fn items<'s>(&'s mut self, scene: String, group: bool, path: Vec<String>) -> Items<'s>
+    /// The items of a scene (or a group), bottom first as OBS draws them. All are asked about at once: it
+    /// is one message to OBS, not one each.
+    fn items<'s>(&'s self, scene: String, group: bool, path: Vec<String>) -> Items<'s>
     where
         'a: 's,
     {
@@ -313,18 +421,14 @@ impl<'a> Reader<'a> {
             } else {
                 "GetSceneItemList"
             };
-            let got = self.ask(kind, json!({"sceneName": scene})).await?;
+            let got = self.ask_scene(kind, json!({"sceneName": scene})).await?;
             let mut list: Vec<Value> = got["sceneItems"].as_array().cloned().unwrap_or_default();
             list.sort_by_key(|item| item["sceneItemIndex"].as_i64().unwrap_or(0));
-            let mut items = Vec::with_capacity(list.len());
-            for raw in list {
-                items.push(self.item(&raw, &path).await);
-            }
-            Ok(items)
+            Ok(join_all(list.iter().map(|raw| self.item(raw, &path))).await)
         })
     }
 
-    async fn item(&mut self, raw: &Value, path: &[String]) -> Value {
+    async fn item(&self, raw: &Value, path: &[String]) -> Value {
         let name = raw["sourceName"].as_str().unwrap_or_default().to_owned();
         let kind = raw["inputKind"].as_str().unwrap_or_default();
         let is_group = raw["isGroup"] == true;
@@ -350,8 +454,8 @@ impl<'a> Reader<'a> {
                 let settings = self.settings(&name, category).await;
                 let target = browser_target(
                     settings["url"].as_str().unwrap_or_default(),
-                    settings["is_local_file"] == true,
-                    self.http_port,
+                    (settings["is_local_file"] == true).then(|| settings["local_file"].as_str().unwrap_or_default()),
+                    &self.ours,
                 );
                 if target.get("overlay").is_some() {
                     category = "overlay";
@@ -378,9 +482,13 @@ impl<'a> Reader<'a> {
         item.insert("category".into(), category.into());
         item.insert("private".into(), private(category).into());
         if self.filters && category != "audio" {
-            let list = self
-                .ask("GetSourceFilterList", json!({"sourceName": name}))
-                .await
+            let data = json!({"sourceName": name});
+            let list = if matches!(category, "scene" | "group") {
+                self.ask_scene("GetSourceFilterList", data).await
+            } else {
+                self.ask("GetSourceFilterList", data).await
+            };
+            let list = list
                 .map(|v| v["filters"].as_array().cloned().unwrap_or_default())
                 .unwrap_or_default();
             let filters: Vec<Value> = list
@@ -406,17 +514,43 @@ fn count(items: &[Value], counts: &mut Map<String, Value>) {
 }
 
 /// The layout of one scene (`scene`, default the program scene) on the connection given (None: the
-/// first connected). `filters` (default true) lists each item's filters.
-pub async fn read(obs: &dyn ObsPort, connection: Option<&str>, ask: &Value, http_port: u16) -> Result<Value, String> {
-    let mut reader = Reader {
+/// first connected). `filters` (default true) lists each item's filters. `canvasUuid` reads a scene of
+/// another canvas, whose size comes in `canvasVideoSettings` (as `GetCanvasList` gives it).
+pub async fn read(
+    obs: &dyn ObsPort,
+    connection: Option<&str>,
+    ask: &Value,
+    ours: impl Into<Ours>,
+) -> Result<Value, String> {
+    let canvas = ask["canvasUuid"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
+    let reader = Reader {
         obs,
         connection,
         filters: ask["filters"] != false,
-        http_port,
-        settings: HashMap::new(),
+        ours: ours.into(),
+        settings: RefCell::default(),
+        canvas: canvas.clone(),
     };
-    let video = reader.ask("GetVideoSettings", json!({})).await?;
-    let list = reader.ask("GetSceneList", json!({})).await?;
+    let (video, list) = match &canvas {
+        Some(uuid) => (
+            ask["canvasVideoSettings"].clone(),
+            reader.ask("GetSceneList", json!({"canvasUuid": uuid})).await?,
+        ),
+        None => {
+            let (video, list) = join(
+                reader.ask("GetVideoSettings", json!({})),
+                reader.ask("GetSceneList", json!({})),
+            )
+            .await;
+            (video?, list?)
+        }
+    };
+    let uuids: Map<String, Value> = list["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s["sceneName"].as_str()?.to_owned(), s["sceneUuid"].as_str()?.into())))
+        .collect();
     let mut scenes: Vec<(i64, String)> = list["scenes"]
         .as_array()
         .into_iter()
@@ -451,7 +585,7 @@ pub async fn read(obs: &dyn ObsPort, connection: Option<&str>, ask: &Value, http
         "fps": round(num(&video["fpsNumerator"]) / num(&video["fpsDenominator"]).max(1.0)),
         "programScene": program,
         "previewScene": list["currentPreviewSceneName"],
-        "scenes": scenes,
+        "scenes": scenes, "sceneUuids":uuids,
         "scene": scene,
         "items": items,
         "counts": counts,
@@ -474,8 +608,8 @@ fn port(engine: &Rc<crate::engine::Engine>, req: &Value) -> Result<(Rc<dyn ObsPo
 /// `StreamerzObsLayout`: the layout of a scene.
 pub async fn request(engine: &Rc<crate::engine::Engine>, req: &Value) -> Result<Value, String> {
     let (obs, connection) = port(engine, req)?;
-    let http_port = engine.config().http.port;
-    read(obs.as_ref(), connection.as_deref(), req, http_port).await
+    let ours = Ours::of(&engine.config());
+    read(obs.as_ref(), connection.as_deref(), req, ours).await
 }
 
 /// Text for the stage page.
@@ -713,11 +847,17 @@ pub async fn stage(engine: &Rc<crate::engine::Engine>, req: &Value) -> Result<(V
     let base = crate::overlays::base(&engine.config());
     let pattern = req["pattern"].as_str().unwrap_or("busy");
     let page = stage_page(&layout, &base, pattern, req["outline"] == true);
-    use base64::Engine as _;
-    let address = format!(
-        "data:text/html;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(page)
-    );
+    // Served by the overlay server, the page frames the overlays as one of their own: Chromium
+    // blocks a `data:` page from framing the local network. With the server off there are none.
+    let address = if engine.config().http.auto_start {
+        format!("{base}{}", crate::overlays::keep_page(page))
+    } else {
+        use base64::Engine as _;
+        format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(page)
+        )
+    };
     let mut overlays = Vec::new();
     overlays_in(layout["items"].as_array().map_or(&[][..], Vec::as_slice), &mut overlays);
     Ok((layout, address, overlays))
@@ -884,30 +1024,104 @@ mod tests {
 
     #[test]
     fn browser_sources_keep_only_their_host_unless_they_are_streamerz_overlays() {
+        let port = Ours::from(7474);
         let other = browser_target(
             "https://user:pw@streamlabs.com/alert-box/v3/SECRETTOKEN?x=1",
-            false,
-            7474,
+            None,
+            &port,
         );
         assert_eq!(other, json!({"host": "streamlabs.com"}));
-        assert_eq!(browser_target("", true, 7474), json!({"host": "local file"}));
+        assert_eq!(
+            browser_target("", Some("/x.html"), &port),
+            json!({"host": "local file"})
+        );
         let ours = browser_target(
             "http://127.0.0.1:7474/overlays/Alert%20Box/index.html?preview=1",
-            false,
-            7474,
+            None,
+            &port,
         );
         assert_eq!(ours["overlay"]["name"], "Alert Box");
         assert_eq!(ours["overlay"]["file"], "index.html");
         assert_eq!(ours["overlay"]["page"], "/overlays/Alert%20Box/index.html?preview=1");
         assert!(
-            browser_target("http://127.0.0.1:9999/overlays/Box/index.html", false, 7474)
+            browser_target("http://127.0.0.1:9999/overlays/Box/index.html", None, &port)
                 .get("overlay")
                 .is_none()
         );
-        assert!(browser_target("http://127.0.0.1:7474/overlays/-/guide", false, 7474)
+        assert!(browser_target("http://127.0.0.1:7474/overlays/-/guide", None, &port)
             .get("overlay")
             .is_none());
         assert_eq!(css_colour(0xff00_80ff), "#ff8000ff");
+    }
+
+    #[test]
+    fn an_overlay_is_known_by_its_mark_anywhere_and_a_saved_page_by_its_token() {
+        let ours = Ours {
+            port: 7474,
+            key: "install-key".into(),
+            groups: vec!["Box".into()],
+        };
+        let mark = crate::overlays::obs_mark("install-key", "Box");
+        let name = |url: &str| overlay_of(url, &ours);
+        // Marked: on another computer, port or scheme too.
+        assert_eq!(
+            name(&format!(
+                "http://192.168.0.9:8000/overlays/Box/index.html?streamerz={mark}"
+            ))
+            .as_deref(),
+            Some("Box")
+        );
+        assert_eq!(
+            name(&format!("https://lan.example/overlays/Box/a.html?x=1&streamerz={mark}")).as_deref(),
+            Some("Box")
+        );
+        // Another install's mark, or another overlay's, isn't ours.
+        let other = crate::overlays::obs_mark("someone-else", "Box");
+        assert_eq!(
+            name(&format!(
+                "http://192.168.0.9:8000/overlays/Box/index.html?streamerz={other}"
+            )),
+            None
+        );
+        assert_eq!(
+            name(&format!(
+                "http://192.168.0.9:8000/overlays/Other/index.html?streamerz={mark}"
+            )),
+            None
+        );
+        // Unmarked: this computer, after the server's port changed, for an overlay it has.
+        assert_eq!(
+            name("http://localhost:9000/overlays/Box/index.html").as_deref(),
+            Some("Box")
+        );
+        assert_eq!(name("http://localhost:9000/overlays/Gone/index.html"), None);
+        assert_eq!(name("http://192.168.0.9:9000/overlays/Box/index.html"), None);
+        assert_eq!(name("http://other.example:7474/overlays/Box/index.html"), None);
+        assert_eq!(
+            name("http://localhost:7474/overlays/Box/index.html?streamerz=wrong"),
+            None
+        );
+        assert_eq!(name("http://localhost:7474/overlays/Gone/index.html"), None);
+        // A page saved to disk: its own token makes it, a copied one with another token doesn't.
+        let dir = std::env::temp_dir().join(format!("streamerz-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = |token: &str| {
+            crate::overlays::page_with(
+                "<html><head></head></html>",
+                &json!({}),
+                &json!({}),
+                "Box",
+                "http://x",
+                token,
+            )
+        };
+        let saved = dir.join("box.html");
+        std::fs::write(&saved, page(&crate::overlays::token_with("install-key", "Box"))).unwrap();
+        let path = saved.to_string_lossy();
+        assert_eq!(browser_target("", Some(&path), &ours)["overlay"]["name"], "Box");
+        std::fs::write(&saved, page(&crate::overlays::token_with("someone-else", "Box"))).unwrap();
+        assert!(browser_target("", Some(&path), &ours)["overlay"].is_null());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn transform(x: f64, y: f64, w: f64, h: f64) -> Value {

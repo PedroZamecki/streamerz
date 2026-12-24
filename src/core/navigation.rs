@@ -57,6 +57,7 @@ pub const NAV: &[Section] = &[
         &[
             ("Quick Configure", "nav.page.quick_configure", "sliders-horizontal"),
             ("Settings", "nav.page.settings", "settings"),
+            ("Addons", "nav.page.addons", "download"),
             ("MCP", "nav.page.mcp", "bot"),
             ("Log", "nav.page.log", "scroll-text"),
             ("Crashes", "nav.page.crashes", "bug"),
@@ -81,7 +82,8 @@ impl Workspace {
 }
 
 /// The pages the moderation workspace keeps: the rest are for building and running a stream.
-const MODERATION: &[&str] = &["Chat", "Moderation", "Accounts", "Community", "Settings"];
+/// Add-ons has the browser extension that moderates TikTok.
+const MODERATION: &[&str] = &["Chat", "Moderation", "Accounts", "Community", "Settings", "Addons"];
 
 /// Whether `page` is in the window's navigation in this workspace.
 pub fn shows(workspace: Workspace, page: &str) -> bool {
@@ -102,6 +104,15 @@ pub fn page_of(domain: &str) -> Option<&'static str> {
         .flat_map(|(_, _, pages)| pages.iter())
         .map(|(id, _, _)| *id)
         .find(|id| self::domain(id) == domain)
+}
+
+/// The icon of a domain's page, as the navigation shows it.
+pub fn icon_of(domain: &str) -> Option<&'static str> {
+    let page = page_of(domain)?;
+    NAV.iter()
+        .flat_map(|(_, _, pages)| pages.iter())
+        .find(|(id, _, _)| *id == page)
+        .map(|(_, _, icon)| *icon)
 }
 
 pub fn snapshot(workspace: Workspace) -> serde_json::Value {
@@ -154,7 +165,10 @@ mod tests {
             .flat_map(|section| section["pages"].as_array().unwrap())
             .map(|page| page["id"].as_str().unwrap())
             .collect();
-        assert_eq!(pages, ["Chat", "Accounts", "Community", "Moderation", "Settings"]);
+        assert_eq!(
+            pages,
+            ["Chat", "Accounts", "Community", "Moderation", "Settings", "Addons"]
+        );
         let sections: Vec<&str> = moderation
             .as_array()
             .unwrap()

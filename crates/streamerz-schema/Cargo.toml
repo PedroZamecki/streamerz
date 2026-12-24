@@ -1,0 +1,17 @@
+[package]
+name = "streamerz-schema"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# No doc tests: the unit tests cover it, and each doc test would be a program of its own.
+[lib]
+doctest = false
+
+# Streamer.bot's type codes and data model: no Streamerz module, so a change in the program doesn't
+# rebuild it, and its tests build and run beside the program's.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }

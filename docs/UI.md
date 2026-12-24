@@ -133,20 +133,32 @@ new that others could use, add it to the right module (or a new one) first, then
 | Picking one item by its picture | `gallery.rs` (`Gallery`) | a dropdown of names |
 | A dialog | `dialog.rs` (`shell`, `body`, `footer`: header, body, buttons in the footer) | a window of its own |
 | A message or a question from the core | `prompt.rs` (`Prompt`), asked through `src/core/prompts.rs` | a dialog the window owns |
-| Why something is empty or can't be done | `notice::info`; a validation error: `notice::error` | a coloured label |
+| Why something is empty or can't be done | `notice::info`; a validation error inside a form or dialog: `notice::error` | a coloured label |
+| A page action that failed | `notice::raise` (a red notification: title, what happened, what to try) | a card on the page |
 | A hint or a scope warning under a heading, a toolbar or a button row | `notice::note` (12/16, quiet); a page's own guide: `page::guide` | a text styled by hand |
 | A small tag in a row (a lock, a retry time, the default star) | `pill` in `list.rs` (11/14, quiet, 4px padding) | a box drawn by hand |
-| A page's "Show" selector | `tabs.rs` (`bar`) | buttons of its own |
-| The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square) | an icon and text placed by hand, or `button_body` in a fixed-width button that keeps its label padding (it cuts the icon off) |
+| A page's "Show" selector, one bordered tray on every page | `tabs.rs` (`bar`) | buttons of its own |
+| The inside of a button | `body.rs` (`with_body`: icon and label; without a label, a padding-free square; `filled` for a button that may be primary, whose icon then takes the button's text colour) | an icon and text placed by hand, or a quiet grey icon on a primary button (it vanishes) |
 | Loading remote pictures in batches | `images.rs` (`Pictures`: bounded cache, queue or computed set, `"images"` requests) | a per-control image map and request loop |
 | Drawing a control's buttons in a footer or header slot | `slot.rs` (`Slot`: weak owner view that repaints with its owner) | a custom button host view per control |
+| A picture that changes by itself, many times a second (OBS's picture, sound levels, the ring of a working assistant) | `moving.rs` (`Sprite` for one we draw, `blank` and `paint` for one another program draws) | `with_animation`, or a `notify` for each step: both draw the window |
 | A connection's state | `health.rs` (`appearance`) | a coloured label |
 | A tooltip on a page's row, line or cell | `tip.rs` (`tip(text, on_page)`, with `on_page` read once per render): hidden when a dialog opened while it waited (a double-click that opens an editor) | `Tooltip::new(..).build` in a closure, which GPUI shows over the dialog |
+| Something over or inside another thing that takes clicks (a hover bar, a button in a row), or a floating panel that closes on a press outside | `layer.rs` (`keeps_presses`, `dismiss_layer`), or `occlude` for what is always shown | a press that reaches two things, or an outside check by rectangle |
 
 A section with `"card": true` uses the shared bordered frame, 16px padding and 12px between cards. Use a logo or Lucide icon, a heading and optional Health with the reason on hover. Summary cards keep their headline, chips, lines and footer buttons. Identity and service cards show a name or purpose, a short detail and their own actions below a divider. At 752px of available content width they use two equal columns. Below that they stack. Keep an odd last card one column wide. Cards of labelled rows use the wider layout. A dialog always has one column. Use plain labelled rows for settings.
 
 Scrolling: the wheel scrolls what is under the pointer when it can scroll (a list, a text view), else the
-page. A list that has nothing to scroll passes the wheel on. A page never has blank room to scroll into.
+page. Keep the thumb visible whenever content overflows, including horizontal mixer strips and zoomed canvases. A list that has nothing to scroll passes the wheel on. A page never has blank room to scroll into.
+
+Click order: a press goes to the topmost thing under the pointer, and only to it. A button in a row acts
+alone: the row isn't also picked, and a quick second press never also opens the row's editor. What floats
+over something else takes its own presses: always shown (a pill over a list, a popup, a panel) it uses
+`occlude`, so nothing under it is hovered or pressed; shown only on hover (a line's actions over the sender's
+name) it uses `keeps_presses`, since `occlude` would hide it. A floating panel closes on a press outside
+through `dismiss_layer`, never by its own rectangle: its menus can hang past its edge and still take their
+clicks. A dropdown at the foot of a panel opens upward, inside it. The right button still reaches the row,
+for its menu.
 
 Dialogs: always inside the app's window, in its middle, over the window dimmed (no window of their own:
 those land anywhere on Wayland and tiling desktops, and could be opened twice). Only one can be in front:
@@ -192,6 +204,31 @@ They take the mouse and the keyboard: arrows, Home, End, Enter, Space, Escape, a
 keyboard they open on the focused control; a dropdown opens under its control (above it when there is no
 room) and lines up with its right edge when it would leave the window.
 
+### What moves by itself
+
+GPUI draws the whole window for any change in it, which costs milliseconds of processor and of the graphics card.
+So what changes many times a second isn't drawn by the window (`controls/moving.rs`, and `crates/streamerz-live`,
+which GPUI's renderers ask how to show it):
+
+- On Wayland its image is a surface of its own, and a new picture is one message to the desktop. The window draws
+  nothing. One that covers all of its box (OBS's picture, the meters, the Ask AI ring) goes under the window, seen
+  through a hole in it, so menus and dialogs stay over it. A see-through one (an animated emote, the overlay editor's
+  preview) goes over the window, and the mouse goes through it. All the small ones share one surface, as each costs the
+  desktop its own work. While a menu or a dialog covers it, or it is faded, grey or round, the window draws it instead.
+- On X11 and Windows the image's texture changes in place, and the window presents the scene it already has: nothing
+  is laid out, built or shaped again.
+
+Rules: paint it once and change it with `Sprite::show`, `moving::play` (frames known beforehand) or
+`moving::Newest` (pictures that come in). Make the next picture only once the last was `seen`: a hidden window sees
+none, so it costs nothing there. Cover every pixel, or say `see_through`. With reduced motion it stands still. `STREAMERZ_NO_PLANES=1` turns the surfaces off, to compare.
+
+What comes in a stream is drawn in groups, with `controls/reads.rs`: one read at a time, then a short rest (`WORDS`
+for an answer being written, `LINES` for a chat). Draw only for what shows: lines a chat holds under the mouse are
+counted once a second. The caret stops blinking 5 seconds after the last key.
+
+A page nobody touches draws nothing at all. `dev/ui-smoke.py` counts the draws of every page (`frames` of the MCP `ui`
+tool) and fails on one that goes on.
+
 ## Lists and actions
 
 Use `Rows` (`controls/rows.rs`) for lists, with column titles when columns need names. Make each row easy to
@@ -221,10 +258,12 @@ unavailable. Related actions in the same grid need distinct icons when their mea
 Every cell of a grid is as wide as the others, on every row.
 A list with more actions than two rows hold (Overlays) splits them instead of stacking rows: what starts or
 brings something in (New, Import, Examples) goes on the line above the list, at the right of the search,
-with its words (`"top": true`; `"iconOnly": true` for the ones every page has, such as Guide and Refresh;
-`"primary": true` for the one main action), and what is done with the selected row is a strip of equal
-icon buttons under the list (`"strip": true`), each named on hover and in the right-click menu, with what
-deletes standing apart at the right. Merge buttons that are the same step for different rows into one.
+with its words, as many as fit, the main one first (`"top": true`, `"headerTop": true` beside the page's
+title when the search needs the line; `"iconOnly": true` for the ones every page has, such as Guide and Refresh;
+`"primary": true` for the one main action), and what is done with the selected row is a strip on one
+line under the list (`"strip": true`), with what deletes standing apart at the right. A strip names its
+buttons from the first on, as many as fit, and shows the rest as icons, each named on hover and in the
+right-click menu: put what is done most first. Merge buttons that are the same step for different rows into one.
 An action on a selection must operate on that selection; make unavailable actions clearly unavailable.
 Every actionable list or tree must offer the same actions in its right-click menu: `Rows` and `TreePane`
 build it from the same action list as their buttons. The Menu key and Shift+F10 open the same menu from the
@@ -237,7 +276,9 @@ results and inline notices in place. Empty Chat keeps Options, moderator setup a
 Show the view picker when there are channels, Message all when connected and Clear when there are lines.
 
 A truly empty list or tree shows its explanation beside enabled creation actions, without table headers,
-an empty frame or disabled selection buttons. A filtered-empty list retains its structure and Clear
+an empty frame or disabled selection buttons. A section with a plus in its heading (Stream Apps, Files,
+Servers) shows Add with its words in the middle instead while it is empty. A page or section that needs a
+login first says so and offers Accounts alone (`pages::accounts_button`), never a Refresh that can't work. A filtered-empty list retains its structure and Clear
 search route. Actions hides the inactive editor until an action is selected. New, Templates and Import
 remain visible in the empty state. Common operations retain words by wrapping before folding to icons.
 
@@ -486,7 +527,12 @@ Quick Configure opens on the first interactive launch of a new profile. It stays
 Chat. Keep Guided setup and Set up with AI visible above the scrolling steps. Expand one task at a time. Let people
 skip steps and return without losing changes. Show what was found separately from what works. Review every external
 change by destination before applying it. Check selected services on demand and on relevant events. Finishing setup
-never requires a connection.
+never requires a connection. The first step asks what the person uses: one switch per line, all off in a new profile.
+What is off leaves every page and menu, and Settings > Modules turns it on again.
+
+A connection that is trying again by itself says "Reconnecting" with the busy Health, the same in the status line, its
+page and its heading. Only one that needs a person shows its reason. While another program blocks a change (OBS is open),
+say so first and offer only Check again and Cancel, then ask about the change.
 
 In the model, a step's heading and its lines are `"kind": "connection"` sections: the open step has `about` and its
 lines (`"indent": true`, the buttons of the page that owns them, with their `domain`), and a footer line
@@ -523,6 +569,109 @@ extension's actual version independently of the bundled version. Explicit re-pai
 from an unpacked copy. Browser-scoped setup actions may sit beside the browser they affect; dialog-wide
 Cancel, Close and commit actions stay in the footer. No setup or diagnostic read changes browser profiles.
 
+## Stream Studio, floating Assistant bubble, Command Palette and Overlay Generator (1.16.0)
+
+- **Command Palette (`Ctrl+K`)**: global modal over the root window bound through a lazy root `FocusHandle`.
+  Searches pages, actions, connections, overlays and quick tools from `core::command_palette` and restores
+  root focus on close.
+- **Ask AI** is off by default. When enabled, the cached launcher in `controls/assistant/` follows core
+  events even with the chat closed. While it works a ring turns around the button; a question, a result, a
+  failure or a wait takes the sparkle's place with an icon and a border in its colour, never a dot over it.
+  Clear the result when the chat is visible and active. Asked for while it is off, a dialog offers to turn it
+  on right there and goes on with what was asked: never a notice that it is off. Drag the button at least 5 px to move it.
+  At rest it is docked in the bottom bar (`ask-ai-room` keeps its place), so it never covers a page's buttons; dropped on the
+  bar it docks again. Nothing else may float over a page at rest.
+  Keep the floating chat clear of the button and status bar. Drag the free edges or far corner to resize,
+  save on release and double-click a handle to reset. The Assistant tab in AI & MCP hides the launcher
+  and fills the tab with the same chat. Show the switch there when off. Keep settings on Agents.
+  Start with a greeting, up to three page suggestions and Open recipes. Keep history in the header.
+  While a turn runs, the last line moves and says what the agent does now and for how long
+  (`controls/assistant/live.rs`). Say when nothing was heard for 20 seconds, and that it may be stuck after 90.
+  Never show wire data (`null`, JSON) in a card.
+  The composer holds a page chip with Inspect in its menu, an optional recipe chip, the draft and one
+  row for model, effort when available, permissions and Send or Stop. The models open above the message
+  box: agents on a rail at the left, one agent's models with their exact versions, and the thinking levels of the
+  model in use at the right (below when narrow). Group recipes by category. A slash in an empty draft opens recipes. Keep edit and delete actions in
+  More and the right-click menu. Show the operation, effects, expandable fields and approval choices
+  in place of the composer. Size the question to its contents, with long details scrolling above the
+  buttons. Show each result once. Fold finished calls and follow a streaming answer only at the end.
+  Words and calls stay in the order they happened. End a request with its card (`ending.rs`): each change opens its
+  row and has its own Undo. A reader who scrolled up stays there, with a button to the latest. Popovers never
+  cover the message box. From 860 px the workspace has a column of chats and text stays 780 px wide at most.
+- **Tabs in groups** (`controls/tabs.rs`): with more than about eight sections, give each option a `group` and the
+  model its `groups`. The groups (platforms) are the first bar and the chosen one's sections the second, with short
+  names that don't repeat the group.
+- **Empty lists** show their page's icon, the main action first, and no Refresh on a page that follows by itself
+  (`notEmpty`). A column that no row uses is left out. Say spans as `20 min`, not `1200 s`.
+- **OBS Stream Studio**: lives on the Stream page with a single compact 40 px top bar switching between
+  `OBS Studio` and `Live Manager`. Each canvas on screen (main, and the Aitum Vertical canvas in `9:16` or
+  `Dual`) is shown one of two ways, picked in the preview menu at the context bar's right (saved in
+  `window.studioView`). Start with both available canvases side by side, sharing width in proportion
+  to their aspect ratios. A scene name inspects that scene on its own canvas. The play button switches the output. Keep the active canvas for edits. At narrow widths shorten ratio labels
+  and stack the mixer below the lists. Keep Add visible. Filters offers a preset even on a layer
+  without filters, and warns that the change applies to the source in every scene.
+  OBS's own picture is the default: shared by the Streamerz module, and never leaving the graphics card where it
+  can (Linux), else screenshots at 5 a second. Nothing that can cost OBS more is ever chosen for the user.
+  One line over the stage says when the module is missing or older than the page needs, with its button and an X
+  that hides it for good. While pictures show, OBS's own count of late frames is read every 3 seconds
+  (`core/obs_studio/strain.rs`): when OBS falls behind they slow down in steps, then pause on the last one, the
+  same line says so, and they come back once OBS kept up.
+  The drawn view draws each layer itself where OBS puts it (crop and
+  bounds included): picture files on this computer (PNG, JPEG, GIF and WebP, animated ones played on the
+  shared picture clock) decoded at the size they are drawn within 16 MB each, texts with their font, size,
+  colours and alignment, colour sources as fills. Local videos, local HTML pages and Streamerz overlays can be drawn
+  by one muted, hidden browser shared by the visible layers: off until picked in the menu, which says what it costs
+  (other websites are another choice there).
+  The layers it still can't draw (cameras, nested scenes) show one OBS still by default, and game,
+  window and screen captures a placeholder card; the rate is set for all of them in the menu, or per
+  layer from its More and right-click menus (One still, a rate, or Placeholder), and any layer can show a
+  picture file chosen for the preview instead. The raw feed shows OBS's picture of the whole scene
+  instead, at 1 to 30 a second and low, normal or high quality (640, 1280 or 1920 px).
+  Each visible canvas gets its own Scenes and Sources lists with New scene and Add source underneath.
+  Stack the pairs on smaller screens. Keep their selections independent. New scenes open for inspection.
+  Adding a source changes the inspected scene immediately, including when that scene is live.
+  Reuse existing inputs by identity. Label shared source changes before applying them.
+  Enter opens properties or inspects the selected scene. F2 renames. Delete asks for confirmation.
+  Keep the program, preview and last scene protected. Linked scenes on a vertical scene lets several
+  main scenes select it when they go live. Show Save in OBS for links still held by Streamerz
+  when the module can transfer them. Keep Plugin Doctor available offline. Offer the same
+  module setup in Linked scenes and Source performance when needed. Review the destination
+  and backups in the window. Distinguish installed files from a verified running module.
+  Keep FPS and per-source measurements inside Source performance. Measure on demand.
+  A Streamerz overlay layer has Settings, Controls and a Quick controls menu
+  with its toggles and buttons. OBS's picture and the sound levels are painted in layers
+  of their own, under and over the page (`stream/live.rs`), and the page is shown as last drawn meanwhile
+  (`page_body` in `app.rs`, also behind an open Ask AI chat): anything new that moves by itself goes there,
+  since a redraw inside the page draws all of it again. What moves is an image of `moving.rs` (see "What moves by
+  itself"). One picture is asked per canvas or layer at a time, only while the stage is on screen. The
+  layers sit on it as outlines: the hovered one thin, the selected one with its 8 handles (drag, resize,
+  Alt-drag crop, magnetic snapping, zoom/fit, right-click menu). Until a picture comes (or when OBS can't
+  give one, or a layer is rotated) a layer is drawn from the layout. Under the stage one
+  context bar, as OBS has it: the selected layer's name, Transform, Refresh (browser sources), Play, Pause
+  and Restart (media), Cutout, Filters, and for a Streamerz overlay its Settings and Controls (its own
+  forms, in dialogs) and Edit overlay, and More; the preview menu, zoom, fit, snapping and
+  refresh at its right, and Test on a Streamerz overlay layer (OBS reloads it first when no page of it is
+  open). Arrow keys move the selected layer by 1 px (Shift: 10); presses made while one move is on its way
+  are added up into the next. Below 1000 px it takes two rows (canvases and view first). Failed studio
+  actions are red notifications, never a card above the stage. With the window in the background nothing
+  from OBS is asked or drawn: the pictures go, the meters drop to zero and a quiet line says it's paused.
+  The Audio Mixer subscribes to live stereo `InputVolumeMeters` only while Stream Studio is visible and focused, updating isolated per-fader VU entities at 20 Hz
+  without redrawing the canvas. Layout breakpoints measure `self.fit` cleanly down to 620 px with zero
+  horizontal overflow.
+- **Overlay Generator and inline Code tab**: Overlays adds a 3-step generator (brand palette with 5-color
+  preset thumbnails and WCAG 2.2 contrast readout, template picker, name/aspect ratio), Duplicate overlay, and
+  a Code tab with compare-and-swap save and bounded undo/redo history (shared 4 MiB cap).
+
+- **Transitions** (`controls/stream/transitions.rs`): a dialog from the top bar, and a Transition submenu on
+  main scenes. New stinger shows its frames as soon as it opens and after each change of look.
+- **Make OBS lighter** (`controls/stream/lighter.rs`): each row is ticked when it is worth it, with what it takes now
+  and after under its name. What was made is a table below, each row with "Put it back". Looking starts by itself when
+  the dialog opens, and the work goes on when it is closed.
+- **The Stream page's top bar** has buttons for what is used during a stream. What is needed now and then
+  (transitions, performance, lighter, plugins) is in the menu at its end, with words. A new tool goes there.
+- **Add-ons** (`core/addons.rs`): every download in one sections page. A row says its state; one on its way has a
+  bar and Cancel, one that failed says why and has Try again. Anything new that Streamerz downloads goes here.
+
 ## Check before finishing
 
 - Reuse the shared helpers before adding a new control or pattern. If a reusable helper is missing, extend
@@ -537,8 +686,10 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
   sample is separate from the live integration budget. The smoke fails when anything on a page or in the
   TikTok setup dialog is cut off sideways (the dev `overflow` command: a painted button, field or box only
   partly inside its clip); run it in Portuguese too (`--locale pt_BR`), whose words are the longest.
-- Show failures with `controls::notice::error` and a `StreamerzError` (`docs/ERRORS.md`): a title, what
-  happened and what to try, never a bare string.
+- Show failures as a `StreamerzError` (`docs/ERRORS.md`): a title, what happened and what to try, never a
+  bare string. What a page's action failed with is a red notification (`controls::notice::raise`); it never
+  pushes the page down with a card. Only a form or dialog keeps its error inline (`notice::error`), next to
+  what was typed.
 - Exercise the main task, cancellation and validation by hand. Add a regression test for each bug fixed,
   or a smoke step when a unit test is not suitable. Run `dev/ui-smoke.py` before closing the version.
 - Test a draft sample with a separate open page. Verify the destination, snapshot refresh and page reload independently. Check group search, mixed states, menus, column dragging in both directions and restored layout after reopening in English and Portuguese.

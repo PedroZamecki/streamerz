@@ -220,8 +220,9 @@ pub fn pause_all(config: &mut Config, now_ms: u64) {
     }
 }
 
-/// Resume saved snapshots on startup. After a crash, the last saved remaining value is used.
-pub fn resume_all(config: &mut Config, now_ms: u64) {
+/// Resume saved snapshots on startup. After a crash nothing was paused: what ran until `alive_ms`, the last
+/// sign of life, counts, so no time is given back.
+pub fn resume_all(config: &mut Config, alive_ms: u64, now_ms: u64) {
     let Some(timers) = config.rest.get_mut(KEY).and_then(Value::as_object_mut) else {
         return;
     };
@@ -230,6 +231,7 @@ pub fn resume_all(config: &mut Config, now_ms: u64) {
             if timer.held {
                 continue;
             }
+            timer.remaining_ms = timer.remaining(alive_ms.min(now_ms));
             timer.started_ms = Some(now_ms);
             if let Ok(updated) = serde_json::to_value(timer) {
                 *value = updated;
@@ -254,10 +256,22 @@ mod tests {
         assert_eq!(get(&c, "test", 2_100).unwrap().remaining_ms, 18_000);
         pause_all(&mut c, 5_100);
         assert_eq!(get(&c, "test", 100_000).unwrap().remaining_ms, 15_000);
-        resume_all(&mut c, 100_000);
+        resume_all(&mut c, 0, 100_000);
         assert_eq!(get(&c, "test", 101_250).unwrap().remaining_ms, 13_750);
         assert!(reset(&mut c, "test", u64::MAX, 20_000, 101_250));
         assert_eq!(get(&c, "test", 101_250).unwrap().remaining_ms, 20_000);
+    }
+
+    #[test]
+    fn a_crash_gives_no_time_back() {
+        let mut c = Config::default();
+        assert!(create(&mut c, "test", 600_000, 600_000, 0));
+        // Last seen alive after a minute, back an hour later: the hour it was gone doesn't count.
+        resume_all(&mut c, 60_000, 3_660_000);
+        assert_eq!(get(&c, "test", 3_660_000).unwrap().remaining_ms, 540_000);
+        // Restarted at once: as if nothing happened.
+        resume_all(&mut c, 3_670_000, 3_670_000);
+        assert_eq!(get(&c, "test", 3_670_000).unwrap().remaining_ms, 530_000);
     }
 
     #[test]
@@ -280,7 +294,7 @@ mod tests {
         );
         // A restart doesn't start what was paused on purpose.
         pause_all(&mut c, 60_000);
-        resume_all(&mut c, 70_000);
+        resume_all(&mut c, 0, 70_000);
         assert!(!get(&c, "t", 80_000).unwrap().running);
         assert!(set_running(&mut c, "t", true, 80_000));
         assert_eq!(get(&c, "t", 90_000).unwrap().remaining_ms, 105_000);

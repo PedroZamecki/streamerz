@@ -120,13 +120,25 @@ pub mod fakes {
             self.seen
                 .borrow_mut()
                 .push((connection_id.map(String::from), request_type.into(), request_data));
-            // An answer for one scene, source or input (`Type#name`) before the one for every request.
-            let named = ["sceneName", "sourceName", "inputName"].iter().find_map(|key| {
-                self.seen
-                    .borrow()
-                    .last()
-                    .and_then(|r| r.2[*key].as_str().map(str::to_owned))
-            });
+            // An answer for one scene, source or input (`Type#name`), or one vendor's request
+            // (`CallVendorRequest#vendor/request`), before the one for every request.
+            let named = ["sceneName", "sourceName", "inputName"]
+                .iter()
+                .find_map(|key| {
+                    self.seen
+                        .borrow()
+                        .last()
+                        .and_then(|r| r.2[*key].as_str().map(str::to_owned))
+                })
+                .or_else(|| {
+                    let seen = self.seen.borrow();
+                    let data = &seen.last()?.2;
+                    Some(format!(
+                        "{}/{}",
+                        data["vendorName"].as_str()?,
+                        data["requestType"].as_str()?
+                    ))
+                });
             let answers = self.answers.borrow();
             let answer = named
                 .and_then(|name| answers.get(&format!("{request_type}#{name}")))

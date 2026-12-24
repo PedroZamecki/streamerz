@@ -10,7 +10,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::rc::Rc;
-use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -56,28 +55,22 @@ impl Drop for Children {
 
 /// The server, until dropped (its task aborted).
 pub async fn run(e: Rc<Engine>, s: Settings) {
-    let l = match TcpListener::bind((s.address.as_str(), s.port)).await {
-        Ok(l) => l,
-        Err(err) => {
+    let l = crate::listen::until_bound(
+        async || TcpListener::bind((s.address.as_str(), s.port)).await,
+        |err| {
             crate::error::record_active(
                 "server.stream_deck",
                 crate::error::StreamerzError::stream_deck_server_start(&s.address, s.port, &err.to_string()),
             );
-            return;
-        }
-    };
+        },
+    )
+    .await;
     crate::error::clear_active("server.stream_deck");
     crate::say(format!("Stream Deck server on ws://{}:{}/", s.address, s.port));
     let mut next = IDS;
     let mut children = Children(Vec::new());
     loop {
-        let tcp = match l.accept().await {
-            Ok((tcp, _)) => tcp,
-            Err(_) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
+        let (tcp, _) = crate::listen::accept(&l).await;
         children.0.retain(|h| !h.is_finished());
         next += 1;
         let (e, id) = (e.clone(), next);
@@ -238,6 +231,7 @@ pub fn push(kind: u64, o: &Obj) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn obj(v: Value) -> Obj {
         v.as_object().cloned().unwrap_or_default()

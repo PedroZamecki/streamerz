@@ -1,5 +1,6 @@
 //! Virtualized rows with shared action definitions for buttons and context menus.
 
+use super::layer::OnTop;
 use crate::i18n::tr;
 use crate::i18n::trf;
 use gpui_kit::component::{
@@ -266,8 +267,67 @@ impl KeyMenu {
     }
 }
 
+fn row_label(cmd: &Value) -> String {
+    cmd["label"].as_str().unwrap_or_default().to_owned()
+}
+
+fn command_item(menu: PopupMenu, cmd: &Value, index: usize, row: usize, handler: &Handler) -> PopupMenu {
+    if cmd["separator"] == true {
+        return menu.separator();
+    }
+    let handler = handler.clone();
+    let item = PopupMenuItem::new(row_label(cmd))
+        .disabled(cmd["enabled"] == false)
+        .on_click(move |_, window, cx| handler(Action::Custom(index), row, window, cx));
+    menu.item(match cmd["checked"].as_bool() {
+        Some(on) => item.checked(on),
+        None => item,
+    })
+}
+
 /// A row's menu: every action, greyed where the row can't take it (right-click and keyboard alike).
-fn row_menu(model: &Value, handler: &Handler, row: usize, mut menu: PopupMenu) -> PopupMenu {
+pub(super) fn row_menu(
+    model: &Value,
+    handler: &Handler,
+    row: usize,
+    mut menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut App,
+) -> PopupMenu {
+    if let Some(commands) = model["rows"][row]["commands"].as_array() {
+        for (index, cmd) in commands.iter().enumerate().filter(|(_, c)| c["within"] != true) {
+            menu = if let Some(places) = cmd["places"].as_array() {
+                // A menu of its own, of commands that follow in the same list.
+                let inside: Vec<_> = places
+                    .iter()
+                    .filter_map(|p| p.as_u64().map(|p| p as usize))
+                    .filter_map(|p| Some((p, commands.get(p)?.clone())))
+                    .collect();
+                let inner = PopupMenu::build(window, cx, |menu, _, _| {
+                    let menu = menu.scrollable(inside.len() > 10).max_h(px(320.));
+                    inside
+                        .iter()
+                        .fold(menu, |menu, (i, cmd)| command_item(menu, cmd, *i, row, handler))
+                });
+                // A table builds its menu away from the menu's own context, so the two are tied here: a
+                // pick or a click outside closes both.
+                let whole = menu.focus_handle(cx);
+                window
+                    .subscribe(&inner, cx, move |_, _: &DismissEvent, window, cx| {
+                        whole.dispatch_action(&gpui_kit::base::actions::Cancel, window, cx)
+                    })
+                    .detach();
+                menu.item(
+                    PopupMenuItem::submenu(row_label(cmd), inner).when_some(cmd["icon"].as_str(), |item, name| {
+                        item.icon(Icon::empty().path(format!("icons/{name}.svg")))
+                    }),
+                )
+            } else {
+                command_item(menu, cmd, index, row, handler)
+            };
+        }
+        return menu;
+    }
     for action in Action::actions(model) {
         let handler = handler.clone();
         menu = menu.item(
@@ -508,10 +568,10 @@ impl Rows {
     pub fn persist_order(&self) {
         self.ops.send(json!({"op":"layout","order":self.keys(&self.order)}));
     }
-    fn menu(&self, row: usize, menu: PopupMenu) -> PopupMenu {
+    fn menu(&self, row: usize, menu: PopupMenu, window: &mut Window, cx: &mut App) -> PopupMenu {
         match self.entry(row) {
             Some(Entry::Group(i, _)) => self.ops.menu(&self.model["grouping"]["groups"][i], menu),
-            Some(Entry::Item(i)) => row_menu(&self.model, &self.action, i, menu),
+            Some(Entry::Item(i)) => row_menu(&self.model, &self.action, i, menu, window, cx),
             None => menu,
         }
     }
@@ -706,7 +766,8 @@ impl Rows {
             table.scroll_to_row(row, cx);
             let rows = table.delegate_mut();
             rows.key_row = Some(row);
-            rows.key_menu.open(|menu, _, _| rows.menu(row, menu), window, cx);
+            rows.key_menu
+                .open(|menu, window, cx| rows.menu(row, menu, window, cx), window, cx);
             cx.notify();
         });
         true
@@ -866,6 +927,57 @@ impl TableDelegate for Rows {
             };
             let record = &self.model["rows"][row];
             let value = &record["cells"][column];
+            if let Some(commands) = record["commands"].as_array() {
+                let handler = self.action.clone();
+                let label = value["text"].as_str().unwrap_or_default().to_owned();
+                let tip = value["tip"].as_str().unwrap_or(&label).to_owned();
+                let mut cell = div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .w_full()
+                    .gap(px(crate::theme::SPACE_XS));
+                if let Some(health) = value["health"].as_str() {
+                    let (icon, tone) = super::health::appearance(health, cx);
+                    cell = cell.child(Icon::empty().path(format!("icons/{icon}.svg")).small().text_color(tone));
+                } else if let Some(icon) = value["icon"].as_str() {
+                    cell = cell.child(Icon::empty().path(format!("icons/{icon}.svg")).small());
+                }
+                cell = cell.child(
+                    div()
+                        .id(("row-name", row))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .cursor_pointer()
+                        .tooltip(super::tip::tip(tip, on_page))
+                        .child(label)
+                        // A link in the row: it opens, the row isn't also picked (or edited on a double click).
+                        .keeps_presses()
+                        .on_click(move |_, window, cx| handler(Action::Custom(0), row, window, cx)),
+                );
+                if let Some(mark) = value["mark"].as_str() {
+                    cell = cell.child(
+                        Icon::empty()
+                            .path(format!("icons/{mark}.svg"))
+                            .small()
+                            .text_color(crate::theme::quiet(cx)),
+                    );
+                }
+                for (index, cmd) in commands.iter().enumerate().filter(|(_, c)| c["inline"] == true) {
+                    let handler = self.action.clone();
+                    let label = cmd["label"].as_str().unwrap_or_default().to_owned();
+                    let button = Button::new(SharedString::from(format!("row-action-{row}-{index}")))
+                        .small()
+                        .ghost()
+                        .disabled(cmd["enabled"] == false)
+                        .tooltip(label)
+                        .keeps_presses()
+                        .on_click(move |_, window, cx| handler(Action::Custom(index), row, window, cx));
+                    cell = cell.child(super::body::with_body(button, cmd["icon"].as_str(), None, cx));
+                }
+                return cell.into_any_element();
+            }
             if let Some(index) = value["button"].as_u64() {
                 let action = Action::Custom(index as usize);
                 let handler = self.action.clone();
@@ -875,22 +987,29 @@ impl TableDelegate for Rows {
                     .icon(action.row_icon(&self.model, Some(row)))
                     .tooltip(value["tip"].as_str().unwrap_or_default().to_owned())
                     .disabled(!action.enabled(&self.model, Some(row)))
+                    .keeps_presses()
                     .on_click(move |_, window, cx| handler(action, row, window, cx))
                     .into_any_element();
             }
             if let Some(checked) = value.as_bool() {
                 let action = self.action.clone();
-                return Switch::new(("row-switch", row))
-                    .small()
-                    .accessibility_label(record["name"].as_str().unwrap_or_default().to_owned())
-                    .checked(checked)
-                    .disabled(
-                        self.model["switchToggle"] != true
-                            && !Action::base_actions(&self.model)
-                                .iter()
-                                .any(|action| matches!(action, Action::Toggle)),
+                // Turned in place: the row isn't also picked, nor edited by a quick second turn.
+                return div()
+                    .flex()
+                    .keeps_presses()
+                    .child(
+                        Switch::new(("row-switch", row))
+                            .small()
+                            .accessibility_label(record["name"].as_str().unwrap_or_default().to_owned())
+                            .checked(checked)
+                            .disabled(
+                                self.model["switchToggle"] != true
+                                    && !Action::base_actions(&self.model)
+                                        .iter()
+                                        .any(|action| matches!(action, Action::Toggle)),
+                            )
+                            .on_click(move |_, window, cx| action(Action::Toggle, row, window, cx)),
                     )
-                    .on_click(move |_, window, cx| action(Action::Toggle, row, window, cx))
                     .into_any_element();
             }
             if let Some(platforms) = value["platforms"].as_array() {
@@ -1119,6 +1238,7 @@ impl TableDelegate for Rows {
                     .ghost()
                     .icon(Icon::empty().path("icons/ellipsis.svg"))
                     .accessibility_label(tr("lists.groups_menu"))
+                    .keeps_presses()
                     .dropdown_menu(move |menu, _, _| ops.menu(&group, menu)),
             ),
         )
@@ -1127,10 +1247,10 @@ impl TableDelegate for Rows {
         &mut self,
         row: usize,
         menu: PopupMenu,
-        _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        self.menu(row, menu)
+        self.menu(row, menu, window, cx)
     }
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let handler = self.action.clone();

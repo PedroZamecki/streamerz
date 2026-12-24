@@ -10,8 +10,28 @@
         "kind": "list",
         "default": [
           {
-            "label": "Chime",
-            "sound": "sounds/chime.wav",
+            "label": "Win",
+            "sound": "sounds/win.wav",
+            "volume": 80
+          },
+          {
+            "label": "Oops",
+            "sound": "sounds/oops.wav",
+            "volume": 80
+          },
+          {
+            "label": "Goal",
+            "sound": "sounds/goal.wav",
+            "volume": 80
+          },
+          {
+            "label": "Raid",
+            "sound": "sounds/raid.wav",
+            "volume": 80
+          },
+          {
+            "label": "Countdown",
+            "sound": "sounds/countdown.wav",
             "volume": 80
           }
         ],
@@ -54,14 +74,11 @@
       },
       {
         "name": "player.html"
-      },
-      {
-        "name": "sounds/chime.wav"
       }
     ],
     "template": {
       "id": "streamerz.example.sound-board",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

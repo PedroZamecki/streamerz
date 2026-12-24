@@ -243,6 +243,8 @@ declare namespace Streamerz {
     readonly settings: Record<string, Setting>;
     /** The overlay's name. */
     readonly group: string;
+    /** The language Streamerz is in, as the browser names it: `en-US`, `pt-BR`. */
+    readonly lang: string;
     /** True while the page handles made-up data from Test: a page that keeps a count leaves it out. */
     readonly testing: boolean;
     /** True on a page the overlay editor opened as a preview (`?preview` in its address): it shows settings not saved yet. */

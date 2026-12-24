@@ -1,0 +1,63 @@
+[
+  {
+    "name": "Ask AI: the chat is scored, points are given and taken, and a list, a text, yes or no and a number are read",
+    "fakes": {
+      "ai": {
+        "ask": {
+          "$seq": [
+            [{"viewer": 1, "change": 8}, {"viewer": 2, "change": -30}, {"viewer": 7, "change": 10}],
+            {"error": "Codex couldn't reach its provider."},
+            "Yes.",
+            "42 degrees",
+            {"title": "/Boss night", "stars": 9}
+          ]
+        }
+      }
+    },
+    "config": {"globals": {}},
+    "actions": [
+      {
+        "name": "judge",
+        "subActions": [
+          {"type": 99340, "id": "read"},
+          {"type": 99341, "prompt": "Score them", "reads": "%chatText%", "answer": 4, "fields": "change = score", "least": -10, "most": 10, "model": "small"},
+          {"type": 99342, "input": "%aiAnswer%", "subActions": [
+            {"type": 122, "destination": 1, "variableName": "points", "persisted": true, "source": 1, "value": "%change%", "autoType": true},
+            {"type": 121, "source": 1, "variableName": "points", "persisted": true, "destinationVariable": "total"},
+            {"type": 1020, "logLevel": 2, "message": "%itemIndex% %user% on %userType% has %total%"}
+          ]}
+        ]
+      },
+      {
+        "name": "more",
+        "subActions": [
+          {"type": 99341, "prompt": "Is it on?", "answer": 1},
+          {"type": 1020, "logLevel": 2, "message": "on: %aiAnswer%"},
+          {"type": 99341, "prompt": "How warm?", "answer": 2, "variableName": "heat"},
+          {"type": 1020, "logLevel": 2, "message": "heat: %heat%"},
+          {"type": 99341, "prompt": "A title", "answer": 3, "fields": "title = a title\nstars = 1 to 5", "most": 5},
+          {"type": 1020, "logLevel": 2, "message": "title: %title% %stars%"}
+        ]
+      }
+    ],
+    "steps": [
+      {"run": "judge"},
+      {"chat": {"platform": "twitch", "user": "ana", "text": "you are great"}},
+      {"chat": {"platform": "kick", "user": "tom", "text": "you are trash"}},
+      {"run": "judge"},
+      {"chat": {"platform": "twitch", "user": "ana", "text": "hello again"}},
+      {"run": "judge"},
+      {"run": "more"}
+    ],
+    "expect": {
+      "log": ["1 ana on twitch has 8", "2 tom on kick has -10", "Codex couldn't reach its provider.", "on: True", "heat: 42", "title: Boss night 5"],
+      "calls": [
+        {"platform": "ai", "call": "ask", "model": "small"},
+        {"platform": "ai", "call": "ask"},
+        {"platform": "ai", "call": "ask"},
+        {"platform": "ai", "call": "ask"},
+        {"platform": "ai", "call": "ask"}
+      ]
+    }
+  }
+]

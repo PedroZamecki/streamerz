@@ -22,7 +22,23 @@ use std::sync::{Arc, Mutex};
 use app::Frontend;
 pub use error::{ActiveError, ErrorAction, StreamerzError};
 
-gpui_kit::actions!(streamerz, [CoreUndo, CoreRedo, CoreSave]);
+gpui_kit::actions!(
+    streamerz,
+    [
+        CoreUndo,
+        CoreRedo,
+        CoreSave,
+        OpenPalette,
+        ToggleAssistant,
+        OpenAiSettings
+    ]
+);
+
+/// Opens a page at something of it (`page` or its `domain`, the `view` to read it with, a table's `row`):
+/// what the assistant changed, or a link in its answer.
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = streamerz, no_json)]
+pub struct OpenPage(pub Value);
 
 /// A picture the app is built with, by the path the window loads it from: a platform's logo
 /// (`brands/twitch.svg`), a badge (`badges/kick-vip.svg`) or a Lucide icon (`icons/heart.svg`).
@@ -32,11 +48,19 @@ pub fn asset(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
 }
 
 fn send(value: Value) {
+    #[cfg(test)]
+    SENT.with_borrow_mut(|sent| sent.push(value.clone()));
     let mut output = std::io::stdout().lock();
     if serde_json::to_writer(&mut output, &value).is_ok() {
         let _ = output.write_all(b"\n");
         let _ = output.flush();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the window sent to the core, for tests to read.
+    pub(crate) static SENT: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Enter only in the renderer child. Stdout is reserved for the private core protocol.
@@ -90,6 +114,11 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
             KeyBinding::new("ctrl-z", CoreUndo, None),
             KeyBinding::new("ctrl-y", CoreRedo, None),
             KeyBinding::new("ctrl-shift-z", CoreRedo, None),
+            KeyBinding::new("ctrl-k", OpenPalette, None),
+            KeyBinding::new("ctrl-shift-a", ToggleAssistant, None),
+            KeyBinding::new("ctrl-j", ToggleAssistant, None),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-k", OpenPalette, None),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-z", CoreUndo, None),
             #[cfg(target_os = "macos")]
@@ -154,6 +183,8 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         this.window_bounds_changed(window, cx);
                     })
                     .detach();
+                    cx.observe_window_activation(window, |this: &mut Frontend, window, _| this.in_use(window))
+                        .detach();
                     Frontend::new(
                         ready["navigation"].clone(),
                         ready["title"].as_str().unwrap_or("Streamerz").to_owned(),
@@ -195,7 +226,10 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
             }
         })
         .detach();
-        view.update(cx, |view, _| {
+        let assistant = ready["assistant"] == true;
+        view.update(cx, |view, cx| {
+            view.set_assistant(assistant, cx);
+            view.assistant_status(&ready["assistantStatus"], cx);
             view.request_read();
             view.request_status();
         });
@@ -239,6 +273,23 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         // The user asked for the window (a start, the tray, a second start): in front of the others.
                         if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "raise")) {
                             let _ = window_handle.update(cx, |_, window, _| window.activate_window());
+                        }
+                        if value["assistant"].is_boolean() || value["assistantStatus"].is_object() {
+                            view.update(cx, |view, cx| {
+                                if let Some(on) = value["assistant"].as_bool() {
+                                    view.set_assistant(on, cx);
+                                }
+                                view.assistant_status(&value["assistantStatus"], cx);
+                            });
+                        }
+                        if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "assistant")) {
+                            view.update(cx, |view, cx| view.assistant_changed(cx));
+                        }
+                        // Turned on from a page: its chat opens there.
+                        if value["topics"].as_array().is_some_and(|topics| topics.iter().any(|topic| topic == "ask")) {
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.ask_with_context(window, cx))
+                            });
                         }
                         if value["navigation"].is_array() {
                             let navigation = value["navigation"].clone();

@@ -1,0 +1,144 @@
+/* League: a carved, gilded frame, velvet and gold coins from two museums. Minecraft: logs, planks and pixels. */
+body { margin:0; overflow:hidden }
+main {
+  --rim:36px;
+  position:absolute; width:1920px; height:1080px; transform-origin:0 0; color:#fff6df;
+}
+.frame, header, section, aside, footer { position:absolute; box-sizing:border-box }
+.world .frame, .world header, .world section, .world section * { image-rendering:pixelated }
+strong,b,small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+
+/* The camera */
+.frame {
+  right:0; bottom:0; width:480px; height:278px;
+  border:var(--rim) solid transparent; border-image:url(gilt.webp) 116 / calc(var(--rim) * 1.16) round;
+}
+.frame:after {
+  content:""; position:absolute; inset:0; box-shadow:inset 0 3px 14px 3px #0009, inset 0 0 0 1px #0008;
+}
+header {
+  right:240px; bottom:244px; max-width:400px; padding:5px 26px 7px; translate:50% 0;
+  background:radial-gradient(circle at 9px 50%,#4a2c06 3px,#0000 3.5px), radial-gradient(circle at calc(100% - 9px) 50%,#4a2c06 3px,#0000 3.5px), url(brass.webp) 50% / cover;
+  border-radius:2px; box-shadow:inset 0 0 0 1px #5a3a0a80, inset 0 1px 1px #fff3b8, inset 0 -2px 3px #4a2c06b0, 0 3px 7px #000b;
+}
+strong { font:400 25px/1.1 "IM Fell English"; -webkit-text-stroke:.6px #1d0f02; color:#1d0f02; text-shadow:0 1px 0 #fff0b4 }
+
+.world { --rim:36px }
+.world .frame { left:28px; bottom:32px; width:432px; height:248px; border-image:url(logs.png) 12 / 1 round }
+.world .frame:before {
+  content:""; position:absolute; inset:calc(var(--rim) / -1 - 36px) calc(var(--rim) / -1) auto; height:90px;
+  background:url(plants.png) 0 0 / 252px 90px no-repeat, url(plants-right.png) 100% 0 / 120px 90px no-repeat;
+}
+.world .frame:after { box-shadow:inset 0 9px 0 #0005 }
+.world header {
+  left:244px; right:auto; bottom:20px; translate:-50% 0; padding:6px 24px 8px; border-radius:0;
+  background:url(planks.png) 0 0 / 192px 96px; box-shadow:0 0 0 3px #2a1d10, 0 6px 0 3px #0006, inset 0 3px 0 #dcb878, inset 0 -3px 0 #8a6436;
+}
+.world strong { font:400 28px/1 "Jersey 10"; color:#2a1d10; text-shadow:none }
+
+/* An alert. League: a coin spins in and a velvet pennant unrolls from it. */
+section { left:50%; top:14px; height:128px; display:flex; align-items:center; translate:-50% 0; filter:drop-shadow(0 7px 9px #000a); animation:signal 6s both }
+section[hidden] { display:none }
+section i { position:relative; z-index:1; flex:none; width:128px; height:128px; margin-right:-66px; background:url(apollo.webp) 50% / contain no-repeat; animation:toss .9s cubic-bezier(.2,.7,.3,1) both }
+[data-item=gem] i, [data-item=cake] i { background-image:url(lion.webp) }
+[data-item=sword] i, [data-item=coin] i { background-image:url(athena.webp) }
+section div {
+  position:relative; box-sizing:border-box; min-width:400px; max-width:620px; height:104px; padding:15px 92px 0 86px;
+  background:
+    url(beading.webp) 0 0 / auto 11px repeat-x, url(beading.webp) 0 100% / auto 11px repeat-x,
+    linear-gradient(90deg,#0009,#0000 24%,#ffffff1c 38%,#0004 52%,#ffffff14 66%,#0005 80%,#ffffff18 92%,#0003),
+    linear-gradient(90deg,#1a0208d0,#1a020890 70%,#1a020820), url(velvet.webp) 40px 38% / 400px auto;
+  clip-path:polygon(0 0,100% 0,calc(100% - 46px) 50%,100% 100%,0 100%);
+  animation:unroll 6s cubic-bezier(.3,.8,.3,1) both;
+}
+small { font:italic 400 21px/1 "IM Fell English"; color:#f6dfae }
+b { margin-top:2px; font:700 46px/1.05 "Grenze Gotisch"; color:#ffd978; text-shadow:0 1px 0 #7d4a08, 0 2px 0 #5a3204, 0 4px 6px #000c }
+@keyframes toss { from { opacity:0; transform:translateY(-70px) rotateY(900deg) scale(.5) } }
+@keyframes signal { 0%,94% { opacity:1 } 100% { opacity:0 } }
+@keyframes unroll {
+  0%,9% { clip-path:polygon(0 0,0 0,0 50%,0 100%,0 100%) }
+  20%,88% { clip-path:polygon(0 0,100% 0,calc(100% - 46px) 50%,100% 100%,0 100%) }
+  95%,100% { clip-path:polygon(0 0,0 0,0 50%,0 100%,0 100%) }
+}
+
+/* Minecraft: a sign drops on its chains, with the thing itself in front. */
+.world section { top:0; height:166px; padding-top:48px; align-items:stretch; transform-origin:50% 0; filter:none; animation:drop 6s both; background:url(chain.png) 60px 0 / 24px 48px repeat-y, url(chain.png) calc(100% - 60px) 0 / 24px 48px repeat-y; background-clip:border-box; background-size:24px 48px }
+.world section i { position:absolute; left:14px; top:52px; width:96px; height:96px; margin:0; background:url(flower.png) 0 0 / 100% 100%; filter:drop-shadow(6px 6px 0 #0005); animation:pop .5s .45s steps(5) both }
+.world [data-item=gem] i { background-image:url(gem.png) }
+.world [data-item=cake] i { background-image:url(cake.png) }
+.world [data-item=sword] i { background-image:url(sword.png) }
+.world [data-item=coin] i { background-image:url(coin.png) }
+.world section div {
+  height:auto; min-width:390px; padding:17px 34px 0 122px; clip-path:none; animation:none;
+  background:linear-gradient(90deg,#2a1d1033 108px,#0000 0), url(planks.png) 0 0 / 256px 128px;
+  box-shadow:inset 0 0 0 4px #2a1d10, inset 0 8px 0 #dcb878, inset 0 -8px 0 #8a6436, 0 8px 0 #0005;
+}
+.world small { font:400 25px/1 "Jersey 10"; color:#4a2f12 }
+.world b { margin-top:0; font:400 50px/1 "Jersey 10"; color:#fffbe9; text-shadow:4px 4px 0 #3b2a17 }
+@keyframes drop {
+  /* It comes out from its own top edge, so it never crosses a camera above it. */
+  0% { transform:translateY(-190px); clip-path:inset(190px -30px -30px) } 7% { transform:translateY(0) rotate(0); clip-path:inset(0 -30px -30px) } 10% { transform:translateY(-14px) rotate(1.6deg) }
+  14% { transform:translateY(0) rotate(-1.4deg) } 19% { transform:rotate(1deg) } 25% { transform:rotate(-.5deg) } 31%,92% { transform:none }
+  95% { transform:translateY(10px); clip-path:inset(0 -30px -30px) } 100% { transform:translateY(-190px); clip-path:inset(190px -30px -30px) }
+}
+@keyframes pop { from { opacity:0; transform:translateY(40px) scale(.2) } 70% { opacity:1; transform:translateY(-14px) scale(1.15) } }
+
+/* Chat has no box, only a shade behind it, so the game stays in sight. */
+aside { left:36px; bottom:180px; width:490px; font:600 24px/1.25 "Fraunces" }
+.world aside { bottom:338px; font:400 31px/1.05 "Jersey 10" }
+p {
+  width:fit-content; max-width:100%; box-sizing:border-box; display:-webkit-box; -webkit-line-clamp:4; -webkit-box-orient:vertical; overflow:hidden;
+  margin:0; padding:5px 30px 6px 10px; overflow-wrap:anywhere; animation:rise .35s both;
+  background:linear-gradient(90deg,#060a0cb0,#060a0c70 70%,#0000); text-shadow:0 1px 3px #000, 0 0 8px #000;
+}
+em { margin-right:10px; font:700 29px/1 "Grenze Gotisch"; color:#ffd978 }
+p:nth-child(even) em { color:#8fe6d2 }
+.world p { padding:4px 26px 5px 12px; background:#0007; text-shadow:3px 3px 0 #1c1c1c }
+.world em { margin-right:9px; font:inherit; color:#ffe37a }
+.world em:before { content:"<" } .world em:after { content:">" }
+.world p:nth-child(even) em { color:#8ff08a }
+@keyframes rise { from { opacity:0; transform:translateY(14px) } }
+
+@media (orientation:portrait) {
+  .layout { --rim:56px; width:1080px; height:1920px }
+  .layout .frame { inset:0; width:1080px; height:600px }
+  .layout header { inset:548px auto auto 540px; max-width:760px; translate:-50% 0; padding:9px 44px 12px }
+  .layout strong { font-size:40px }
+  .layout.world { --rim:60px }
+  .layout.world .frame:before { inset:auto -60px -96px; height:150px; background-size:420px 150px, 200px 150px; scale:1 }
+  .layout.world header { inset:552px auto auto 540px; box-shadow:0 0 0 5px #2a1d10, 0 10px 0 5px #0006, inset 0 5px 0 #dcb878, inset 0 -5px 0 #8a6436 }
+  .layout.world strong { font-size:46px }
+  footer { left:0; bottom:190px; width:100%; height:18px; background:url(beading.webp) 0 0 / auto 18px repeat-x; box-shadow:0 0 12px 3px #000b }
+  .world footer { display:none }
+  .layout aside { bottom:250px; width:820px; font-size:33px }
+  .layout em { font-size:41px }
+  .layout.world aside { bottom:352px; font-size:42px }
+  .layout.world em { font-size:inherit }
+  .layout section { top:668px; scale:1.35; transform-origin:50% 0 }
+  .layout.world section { top:630px }
+}
+.sample { animation:rise .35s both, dismiss .4s 12s forwards }
+@keyframes dismiss { to { opacity:0 } }
+
+/* Small browser sources keep the empty parts of the canvas out of OBS's transform box. */
+.chat { width:520px; height:352px }
+.chat aside, .chat.world aside { bottom:0; left:0; width:100% }
+.alerts { width:720px; height:160px }
+.alerts.world section { height:156px; padding-top:38px }
+.alerts.world section i { top:42px }
+
+/* Match the border to the actual browser source, including tall cameras. */
+.camera { --plate:clamp(34px, 10vw, 60px); --rim:clamp(24px, 7.5vw, 58px); width:100%; height:100% }
+.camera.world { --rim:clamp(24px, 7.5vw, 60px) }
+.camera .frame, .camera.world .frame { inset:calc(var(--plate) * .55) 0 0; width:auto; height:auto }
+.camera.bottom .frame { inset:0 0 calc(var(--plate) * .55) }
+.camera header, .camera.world header {
+  inset:0 auto auto 50%; box-sizing:border-box; height:var(--plate); max-width:84%; translate:-50% 0; display:grid; align-items:center; padding:0 5vw;
+}
+.camera.world header { inset-block-start:3px; height:calc(var(--plate) - 6px) }
+.camera.bottom header { inset:auto auto 0 50% }
+.camera.world.bottom header { inset-block:auto 6px }
+.camera strong { font-size:min(5.4vw,38px) }
+.camera.world strong { font-size:min(6.4vw,42px) }
+.camera.world .frame:before { inset:calc(var(--rim) / -1 - 24px) calc(var(--rim) / -1) auto; height:60px; background-size:168px 60px, 80px 60px }
+.camera.world.bottom .frame:before { inset:auto calc(var(--rim) / -1) calc(var(--rim) / -1 - 16px) }

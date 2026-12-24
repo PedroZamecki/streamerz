@@ -32,7 +32,7 @@ def references():
 
 def main():
     data = json.loads((ROOT / "target/types.json").read_text())
-    types = (ROOT / "src/types.rs").read_text()
+    types = (ROOT / "crates/streamerz-schema/src/types.rs").read_text()
     for collection, table in [("triggers", "TRIGGERS"), ("subactions", "SUB_ACTIONS")]:
         body = types.split(f"pub const {table}:", 1)[1].split("\n];", 1)[0]
         current = {(int(code), name) for code, name in re.findall(r'\(\s*(\d+),\s*"([^"\n]+)"\s*\)', body)}

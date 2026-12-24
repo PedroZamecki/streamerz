@@ -125,6 +125,16 @@ pub fn clipboard(set: Option<&str>) -> Option<Result<String, String>> {
     })
 }
 
+/// The scenario's AI agent, when it fakes one (`ai`): its answer to `ask`, a text or JSON.
+pub fn agent(prompt: &str, model: &str) -> Option<Result<String, String>> {
+    let f = CURRENT.with(|c| c.borrow().clone())?;
+    if !f.has("ai") {
+        return None;
+    }
+    let answer = f.call("ai", "ask", json!({"prompt": prompt, "model": model}), Value::Null);
+    Some(answer.map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
+}
+
 /// Forgets the fakes (the scenario ended).
 pub fn uninstall() {
     CURRENT.with(|c| c.borrow_mut().take());

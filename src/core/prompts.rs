@@ -131,20 +131,55 @@ impl Reply {
         }
     }
 }
+/// Who agreed to what is running, so the same isn't asked twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agreed {
+    /// The streamer allowed this very operation: its own yes or no question is answered.
+    ToThis,
+    /// The streamer told the assistant never to ask: reviews with more to say are answered too.
+    ToAll,
+}
+
+tokio::task_local! {
+    static AGREED: Agreed;
+}
+
+fn agreed() -> Option<Agreed> {
+    AGREED.try_with(|agreed| *agreed).ok()
+}
+
+/// Runs `task` as something already agreed to.
+pub async fn agreed_to<F: std::future::Future>(agreed: Agreed, task: F) -> F::Output {
+    AGREED.scope(agreed, task).await
+}
+
+/// `spawn_local` for what asks from a task of its own: who agreed goes along.
+pub fn spawn(task: impl std::future::Future<Output = ()> + 'static) -> tokio::task::JoinHandle<()> {
+    match agreed() {
+        Some(agreed) => tokio::task::spawn_local(AGREED.scope(agreed, task)),
+        None => tokio::task::spawn_local(task),
+    }
+}
+
+fn yes() -> oneshot::Receiver<bool> {
+    let (sender, receiver) = oneshot::channel();
+    let _ = sender.send(true);
+    receiver
+}
+
 #[derive(Default)]
 struct Broker {
     entries: Vec<(Prompt, Reply)>,
+    /// Prompts only the window may see and answer (an assistant's request to change something:
+    /// the assistant reaches the public API too, so it could otherwise approve itself).
+    private: Vec<u64>,
 }
 impl Broker {
-    fn insert(&mut self, content: Content, reply: Reply) {
+    fn insert(&mut self, content: Content, reply: Reply) -> u64 {
         static SERIAL: AtomicU64 = AtomicU64::new(1);
-        self.entries.push((
-            Prompt {
-                id: SERIAL.fetch_add(1, Ordering::Relaxed),
-                content,
-            },
-            reply,
-        ));
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.entries.push((Prompt { id, content }, reply));
+        id
     }
     /// A notice to read, unless the same one is already waiting (a button pressed again, a login
     /// that fails the same way twice): one OK closes it.
@@ -155,14 +190,20 @@ impl Broker {
     }
     fn list(&mut self) -> Vec<Prompt> {
         self.entries.retain(|(_, reply)| !reply.closed());
+        let entries = &self.entries;
+        self.private
+            .retain(|id| entries.iter().any(|(prompt, _)| prompt.id == *id));
         self.entries.iter().map(|(prompt, _)| prompt.clone()).collect()
     }
-    fn answer(&mut self, id: u64, value: Value) -> Result<(), String> {
+    fn answer(&mut self, id: u64, value: Value, private_pipe: bool) -> Result<(), String> {
         let index = self
             .entries
             .iter()
             .position(|(prompt, _)| prompt.id == id)
             .ok_or("prompt is no longer waiting")?;
+        if !private_pipe && self.private.contains(&id) {
+            return Err("this prompt can only be answered in the Streamerz window".into());
+        }
         let (prompt, reply) = &self.entries[index];
         match &prompt.content {
             Content::Secret {
@@ -189,6 +230,7 @@ impl Broker {
             return Err("prompt is no longer waiting".into());
         }
         let (_, reply) = self.entries.remove(index);
+        self.private.retain(|private| *private != id);
         match reply {
             Reply::Selection(sender) => {
                 let _ = sender.send(value);
@@ -206,7 +248,10 @@ impl Broker {
         Ok(())
     }
 }
-static BROKER: Mutex<Broker> = Mutex::new(Broker { entries: Vec::new() });
+static BROKER: Mutex<Broker> = Mutex::new(Broker {
+    entries: Vec::new(),
+    private: Vec::new(),
+});
 
 pub async fn selection(model: Selection) -> Value {
     let (sender, receiver) = oneshot::channel();
@@ -235,6 +280,9 @@ pub async fn secret(title: String, prompt: String) -> Option<String> {
 }
 
 pub fn report(report: Report) -> oneshot::Receiver<bool> {
+    if skips(&report) {
+        return yes();
+    }
     let (sender, receiver) = oneshot::channel();
     if let Ok(mut broker) = BROKER.lock() {
         if report.yes.is_empty() {
@@ -247,6 +295,37 @@ pub fn report(report: Report) -> oneshot::Receiver<bool> {
     receiver
 }
 
+/// A review only the window can answer, with its id so the asker can withdraw it.
+pub fn report_private(report: Report) -> (u64, oneshot::Receiver<bool>) {
+    report_entry(report, true)
+}
+
+/// A review anyone allowed to answer prompts can answer, with its id.
+pub fn report_with_id(report: Report) -> (u64, oneshot::Receiver<bool>) {
+    report_entry(report, false)
+}
+
+/// Whether a review is answered already: only by "never ask", and never one that can't go ahead.
+fn skips(report: &Report) -> bool {
+    agreed() == Some(Agreed::ToAll) && !report.yes.is_empty() && !report.blocked
+}
+
+fn report_entry(report: Report, private: bool) -> (u64, oneshot::Receiver<bool>) {
+    if skips(&report) {
+        return (0, yes());
+    }
+    let (sender, receiver) = oneshot::channel();
+    let id = BROKER.lock().map_or(0, |mut broker| {
+        let id = broker.insert(Content::Report(report), Reply::Confirm(sender));
+        if private {
+            broker.private.push(id);
+        }
+        id
+    });
+    crate::host::prompts_changed();
+    (id, receiver)
+}
+
 pub fn input(title: String, prompt: String, text: String) -> oneshot::Receiver<Option<String>> {
     let (sender, receiver) = oneshot::channel();
     if let Ok(mut broker) = BROKER.lock() {
@@ -255,6 +334,9 @@ pub fn input(title: String, prompt: String, text: String) -> oneshot::Receiver<O
     receiver
 }
 pub fn confirm(text: String, no: &str, yes: &str) -> oneshot::Receiver<bool> {
+    if agreed().is_some() && !yes.is_empty() {
+        return self::yes();
+    }
     let (sender, receiver) = oneshot::channel();
     if let Ok(mut broker) = BROKER.lock() {
         broker.insert(
@@ -351,7 +433,9 @@ pub fn list() -> Vec<Prompt> {
 }
 
 pub fn public_list() -> Vec<Prompt> {
+    let private = BROKER.lock().map(|broker| broker.private.clone()).unwrap_or_default();
     let mut prompts = list();
+    prompts.retain(|prompt| !private.contains(&prompt.id));
     for prompt in &mut prompts {
         if let Content::Secret { ticket, .. } = &mut prompt.content {
             *ticket = None;
@@ -366,13 +450,28 @@ pub fn public_list() -> Vec<Prompt> {
     }
     prompts
 }
+/// Answer from inside the app (the window, a running task).
 pub fn answer(id: u64, value: Value) -> Result<(), String> {
+    answer_from(id, value, true)
+}
+
+/// Answer from a client: only the window's own pipe reaches the private prompts.
+pub fn answer_from(id: u64, value: Value, private_pipe: bool) -> Result<(), String> {
     BROKER
         .lock()
         .map_err(|_| "prompts are unavailable")?
-        .answer(id, value)?;
+        .answer(id, value, private_pipe)?;
     crate::host::prompts_changed();
     Ok(())
+}
+
+/// Drop every waiting prompt: tests share the process-wide broker.
+#[cfg(test)]
+pub fn clear_for_tests() {
+    if let Ok(mut broker) = BROKER.lock() {
+        broker.entries.clear();
+        broker.private.clear();
+    }
 }
 
 #[cfg(test)]
@@ -423,10 +522,10 @@ mod tests {
             json!({"ticket":41,"text":"sample"}),
             json!({"ticket":42,"text":" "}),
         ] {
-            assert!(broker.answer(id, value).is_err());
+            assert!(broker.answer(id, value, true).is_err());
             assert!(!serde_json::to_string(&broker.list()).unwrap().contains("sample"));
         }
-        broker.answer(id, json!({"ticket":42,"text":" sample "})).unwrap();
+        broker.answer(id, json!({"ticket":42,"text":" sample "}), true).unwrap();
         assert_eq!(receiver.try_recv().unwrap().as_deref(), Some(" sample "));
         assert!(broker.list().is_empty());
     }
@@ -446,8 +545,8 @@ mod tests {
             Reply::Confirm(sender),
         );
         let id = broker.list()[0].id;
-        assert!(broker.answer(id, true.into()).is_err());
-        broker.answer(id, false.into()).unwrap();
+        assert!(broker.answer(id, true.into(), true).is_err());
+        broker.answer(id, false.into(), true).unwrap();
         assert!(!result.try_recv().unwrap());
     }
 
@@ -465,11 +564,11 @@ mod tests {
         );
         let id = broker.list()[0].id;
         assert_eq!(broker.list()[0].id, id);
-        assert!(broker.answer(id, true.into()).is_err());
+        assert!(broker.answer(id, true.into(), true).is_err());
         assert_eq!(broker.list().len(), 1);
-        broker.answer(id, "answer".into()).unwrap();
+        broker.answer(id, "answer".into(), true).unwrap();
         assert_eq!(receiver.try_recv().unwrap(), Some("answer".into()));
-        assert!(broker.answer(id, Value::Null).is_err());
+        assert!(broker.answer(id, Value::Null, true).is_err());
         let (sender, receiver) = oneshot::channel();
         broker.insert(
             Content::Confirm {
@@ -497,7 +596,7 @@ mod tests {
                 Reply::Notice,
             );
             let id = broker.list()[0].id;
-            assert_eq!(broker.answer(id, answer), Ok(()));
+            assert_eq!(broker.answer(id, answer, true), Ok(()));
             assert!(broker.list().is_empty());
         }
     }
@@ -517,8 +616,8 @@ mod tests {
             Reply::Text(sender),
         );
         let id = broker.list()[0].id;
-        assert!(broker.answer(id, "unknown".into()).is_err());
-        broker.answer(id, Value::Null).unwrap();
+        assert!(broker.answer(id, "unknown".into(), true).is_err());
+        broker.answer(id, Value::Null, true).unwrap();
         assert_eq!(receiver.try_recv().unwrap(), None);
         let (sender, mut receiver) = oneshot::channel();
         broker.insert(
@@ -530,7 +629,7 @@ mod tests {
             Reply::Text(sender),
         );
         let id = broker.list()[0].id;
-        broker.answer(id, "".into()).unwrap();
+        broker.answer(id, "".into(), true).unwrap();
         assert_eq!(receiver.try_recv().unwrap(), Some(String::new()));
     }
 
@@ -598,7 +697,7 @@ mod tests {
         broker.notice(plain("Unlock logins", "No keyring was found."));
         let listed = broker.list();
         assert_eq!(listed.len(), 2);
-        broker.answer(listed[0].id, Value::Null).unwrap();
+        broker.answer(listed[0].id, Value::Null, true).unwrap();
         assert_eq!(broker.list().len(), 1);
         // Once read, it can be said again.
         broker.notice(plain("Unlock logins", "The keyring stayed locked."));
@@ -620,27 +719,27 @@ mod tests {
             );
             let id = broker.list()[0].id;
             assert!(
-                broker.answer(id, json!("yes")).is_err(),
+                broker.answer(id, json!("yes"), true).is_err(),
                 "a confirm takes true or false"
             );
-            broker.answer(id, json!(true)).unwrap();
+            broker.answer(id, json!(true), true).unwrap();
             assert_eq!(receiver.try_recv(), Ok(true));
             assert_eq!(
-                broker.answer(id, json!(true)),
+                broker.answer(id, json!(true), true),
                 Err("prompt is no longer waiting".into())
             );
             // Answering a wait cancels its task; a task that ends takes its wait away.
             let task = tokio::task::spawn_local(std::future::pending::<()>());
             broker.insert(plain_wait("Logging in"), Reply::Abort(task.abort_handle()));
             let id = broker.list()[0].id;
-            broker.answer(id, Value::Null).unwrap();
+            broker.answer(id, Value::Null, true).unwrap();
             assert!(task.await.unwrap_err().is_cancelled());
             let done = tokio::task::spawn_local(async {});
             broker.insert(plain_wait("Logging in"), Reply::Abort(done.abort_handle()));
             done.await.unwrap();
             assert!(broker.list().is_empty());
             // An id never given is not waiting.
-            assert!(broker.answer(u64::MAX, Value::Null).is_err());
+            assert!(broker.answer(u64::MAX, Value::Null, true).is_err());
         });
     }
 

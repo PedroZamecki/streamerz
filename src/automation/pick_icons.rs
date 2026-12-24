@@ -46,6 +46,7 @@ pub fn group(name: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
     match n.as_str() {
         "core" => return "cpu",
+        "ai" => return "sparkles",
         "donations & shops" => return "badge-dollar-sign",
         "elgato" => return "video",
         "file & process" => return "file-text",

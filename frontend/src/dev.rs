@@ -9,9 +9,16 @@ pub fn dispatch(message: &serde_json::Value, handle: AnyWindowHandle, view: &Ent
     let command = message["command"].as_str().unwrap_or_default().to_owned();
     let id = message["commandId"].clone();
     let view = view.clone();
+    // How many times the window was drawn. Asking draws nothing, or no page would ever be at rest.
+    if command == "frames" {
+        let drawn = crate::app::DRAWN.load(std::sync::atomic::Ordering::Relaxed);
+        crate::send(json!({"request": "FrontendDevResult", "commandId": id, "result": drawn.to_string()}));
+        return;
+    }
     let failed_id = id.clone();
-    // A picture of the window is drawn without OBS's still behind the overlay preview: what OBS
-    // shows (a camera, a desktop) never ends up in a file an assistant reads.
+    // A picture of the window is drawn without OBS's pictures (the overlay preview's still, the Stream
+    // Studio's live preview): what OBS shows (a camera, a desktop) never ends up in a file an assistant
+    // reads.
     let shot = command.split_whitespace().next() == Some("shot");
     let hide = move |on: bool| {
         if shot {
@@ -154,6 +161,94 @@ fn run(command: &str, view: &Entity<Frontend>, window: &mut Window, cx: &mut App
                 })
             };
             window.dispatch_event(event, cx);
+            "ok".into()
+        }
+        // A whole click: 1 is the left button, 3 the right one, 4 and 5 the wheel up and down.
+        "click" => {
+            let mut parts = argument.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
+            let (Some(x), Some(y)) = (parts.next(), parts.next()) else {
+                return "usage: click X Y [BUTTON [COUNT]]".into();
+            };
+            let (button, count) = (
+                parts.next().unwrap_or(1.) as usize,
+                parts.next().unwrap_or(1.).clamp(1., 100.) as usize,
+            );
+            let origin = window.bounds().origin;
+            let position = point(px(x) - origin.x, px(y) - origin.y);
+            let modifiers = Modifiers::default();
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }),
+                cx,
+            );
+            for click_count in 1..=count {
+                if button > 3 {
+                    let delta = ScrollDelta::Lines(point(0., if button == 4 { 3. } else { -3. }));
+                    let turn = ScrollEvent {
+                        position,
+                        delta,
+                        ..Default::default()
+                    };
+                    window.dispatch_event(PlatformInput::Scroll(turn), cx);
+                    continue;
+                }
+                let button = [MouseButton::Left, MouseButton::Middle, MouseButton::Right][button.max(1) - 1];
+                let down = MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                let up = MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            }
+            "ok".into()
+        }
+        // A key as GPUI writes it: enter, escape, f2, ctrl-a.
+        "key" => {
+            let Ok(key) = Keystroke::parse_with_os(argument.trim(), cx.platform_info().os) else {
+                return "no such key".into();
+            };
+            window.dispatch_keystroke(key, cx);
+            "ok".into()
+        }
+        // Words into the field that has the focus, a letter at a time.
+        "type" => {
+            for letter in argument.chars() {
+                let key = Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: letter.to_lowercase().to_string(),
+                    key_char: Some(letter.to_string()),
+                };
+                window.dispatch_keystroke(key, cx);
+            }
+            "ok".into()
+        }
+        // The wheel over a place, by this many points: 300 goes down a page.
+        "wheel" => {
+            let mut parts = argument.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
+            let (Some(x), Some(y), Some(down)) = (parts.next(), parts.next(), parts.next()) else {
+                return "usage: wheel X Y DOWN".into();
+            };
+            let origin = window.bounds().origin;
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(x) - origin.x, px(y) - origin.y),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-down))),
+                    ..Default::default()
+                }),
+                cx,
+            );
             "ok".into()
         }
         // The picture cache: how many decoded pictures it holds and their bytes.

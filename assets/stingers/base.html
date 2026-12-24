@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+:root { --a: {{a}}; --b: {{b}}; --c: {{c}}; --ms: {{ms}}ms; --w: {{w}}px; --h: {{h}}px; }
+* { margin: 0; box-sizing: border-box; }
+html, body { width: 100vw; height: 100vh; overflow: hidden; background: transparent; }
+#badge { position: fixed; inset: 0; display: grid; place-items: center; }
+#badge > * { animation: badge var(--ms) linear both; }
+#badge img { max-width: 38vmin; max-height: 38vmin; }
+#badge b { font: 900 13vmin/1 "Inter", "Segoe UI", system-ui, sans-serif; letter-spacing: -.03em; color: var(--c); text-align: center; max-width: 86vw; }
+@keyframes badge {
+  0%, 24% { transform: scale(.4) rotate(-8deg); opacity: 0; animation-timing-function: cubic-bezier(.2, 1.5, .4, 1); }
+  42% { transform: none; opacity: 1; }
+  58% { transform: scale(1.04); opacity: 1; animation-timing-function: cubic-bezier(.6, 0, .9, .4); }
+  74%, 100% { transform: scale(1.5); opacity: 0; }
+}
+{{css}}
+</style>
+</head>
+<body>
+{{body}}
+<div id="badge">{{badge}}</div>
+<script>
+const W = innerWidth, H = innerHeight, MS = {{ms}};
+{{js}}
+</script>
+</body>
+</html>

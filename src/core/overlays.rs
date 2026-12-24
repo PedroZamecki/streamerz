@@ -43,6 +43,21 @@ fn row_id(group: &str, file: &str) -> String {
     format!("{}:{}", enc(group), enc(file))
 }
 
+/// What the Stream page offers on a layer showing an overlay: its row id (for its forms; a page saved
+/// to disk names no file, so its first page stands in) and how many live controls it has. None when
+/// the overlay is gone.
+pub fn layer_info(c: &crate::Config, group: &str, file: &str) -> Option<Value> {
+    let file = if !file.is_empty() && groups::file_path(c, group, file).is_some() {
+        file.to_owned()
+    } else {
+        overlays::list(c).into_iter().find(|(g, _)| g == group)?.1
+    };
+    let controls = groups::controls(c, group);
+    let quick:Vec<_>=controls.iter().filter(|(c,_)| matches!(c.kind.as_str(),"toggle"|"button")).take(24)
+        .map(|(c,v)|json!({"name":c.name,"label":c.shown_label(),"checked":if c.kind=="toggle"{v.as_bool()}else{None}})).collect();
+    Some(json!({"id": row_id(group, &file), "controls": controls.len(),"quick":quick}))
+}
+
 /// The group and file a row id names, when that page is still there.
 fn row(engine: &Rc<Engine>, id: &str) -> Result<(String, String), String> {
     let (group, file) = id.split_once(':').ok_or_else(gone)?;
@@ -51,6 +66,73 @@ fn row(engine: &Rc<Engine>, id: &str) -> Result<(String, String), String> {
         return Err(gone());
     }
     Ok((group, file))
+}
+
+/// Sends a test to the overlay's open pages. With none open, it opens them first: the overlay
+/// server is turned on if it was off (the pages had nothing to load), the OBS browser sources that
+/// show the overlay reload, and the test goes as soon as one page is back.
+pub async fn test_opening(engine: &Rc<Engine>, group: &str) -> Result<Value, String> {
+    if overlays::open_pages(group) == 0 {
+        if let Some(failure) = super::status::failure("http") {
+            return Err(failure["text"].as_str().unwrap_or_default().to_owned());
+        }
+        if !engine.config().http.auto_start {
+            engine.change(|config| config.http.auto_start = true);
+        }
+        let reloaded = reload_in_obs(engine, group).await;
+        if reloaded == 0 || !overlays::wait_open(group, std::time::Duration::from_secs(6)).await {
+            return Err(tr("overlays.test.closed").into());
+        }
+    }
+    engine.emit("Test", group, || sample(engine, group));
+    Ok(json!({"accepted": true, "message": tr("overlays.test.sent")}))
+}
+
+/// Reloads the browser sources of the chosen OBS that show the overlay; says how many.
+async fn reload_in_obs(engine: &Rc<Engine>, group: &str) -> usize {
+    let Some(conn) = super::obs_studio::selected_connection(engine) else {
+        return 0;
+    };
+    let Some(port) = engine.obs().filter(|p| p.is_connected(Some(&conn))) else {
+        return 0;
+    };
+    let ours = super::obs_layout::Ours::of(&engine.config());
+    let list = port
+        .send_request(Some(&conn), "GetInputList", json!({"inputKind": "browser_source"}))
+        .await
+        .unwrap_or_default();
+    let mut reloaded = 0;
+    for name in list["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["inputName"].as_str())
+    {
+        let Ok(settings) = port
+            .send_request(Some(&conn), "GetInputSettings", json!({"inputName": name}))
+            .await
+        else {
+            continue;
+        };
+        let url = settings["inputSettings"]["url"].as_str().unwrap_or_default();
+        if super::obs_layout::overlay_of(url, &ours).as_deref() == Some(group) {
+            let press = json!({"inputName": name, "propertyName": "refreshnocache"});
+            if port
+                .send_request(Some(&conn), "PressInputPropertiesButton", press)
+                .await
+                .is_ok()
+            {
+                reloaded += 1;
+            }
+        }
+    }
+    reloaded
+}
+
+/// Test on open pages, from the Overlays page: opened in OBS first when none is.
+pub async fn test_req(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let (group, _) = row(engine, req["itemId"].as_str().unwrap_or_default())?;
+    test_opening(engine, &group).await
 }
 
 fn gone() -> String {
@@ -422,7 +504,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
             };
             json!({"id": row_id(&group, &file), "name": overlays::page_name(&page), "enabled": true,
                 "can": {"connect": !connected, "disconnect": connected, "obs_setup": !page.dock, "add_to_obs": page.dock,
-                    "export": !package::is_marketplace(&meta)},
+                    "export": !package::is_marketplace(&meta), "duplicate": !package::is_marketplace(&meta) && !meta.template.locked},
                 "confirm": {"delete": delete, "disconnect": trf("overlays.disconnect_confirm", &[("name", &group)]),
                     "test": trf("overlays.preview.send_confirm", &[("name", &group)])},
                 "detail": if meta.description.is_empty() { address.clone() } else { format!("{}\n{address}", meta.description) },
@@ -444,10 +526,17 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         b["tip"] = tr(text).into();
         b
     };
+    let not_empty = |mut b: Value| {
+        b["notEmpty"] = true.into();
+        b
+    };
     let mut examples = top(button("examples", "overlays.btn.examples", "layout-template", false));
     examples["dialog"] = EXAMPLES.into();
-    let mut new = top(form_button("new", "overlays.btn.new", "plus", false));
-    new["primary"] = true.into();
+    let new = top(form_button("new", "overlays.btn.new", "plus", false));
+    let mut generate = top(button("generate", "overlays.generate", "sparkles", false));
+    generate["primary"] = true.into();
+    generate["view"] = super::overlay_generator::DOMAIN.into();
+    generate["viewId"] = "new".into();
     let guide = super::status::failure("http")
         .and_then(|failure| failure["text"].as_str().map(str::to_owned))
         .unwrap_or_else(|| {
@@ -471,16 +560,19 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     "rows": rows, "empty": tr("overlays.empty"), "search": true, "showTitle": false,
     "actions": [
         examples,
+        top(form_button("look", "look.title", "palette", false)),
         if !server_on { top(button("enable_server", "overlays.enable_server", "power", false)) }
         else { icon(top(button("server_state", "overlays.server_state", "server", false))) },
         top(form_button("import", "btn.import", "download", false)),
         new,
+        generate,
         icon(top(button("guide", "overlays.btn.guide", "book-open", false))),
-        icon(top(button("refresh", "btn.refresh", "refresh-cw", false))),
+        not_empty(icon(top(button("refresh", "btn.refresh", "refresh-cw", false)))),
+        {"id": "open_page", "label": tr("overlays.btn.open_page"), "icon": "panel-right-open", "needs": "row", "view": "overlay"},
         {"id":"obs_setup", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "form":"overlay:obs_setup:", "hideDisabled":true},
         {"id":"add_to_obs", "label":tr("overlays.btn.add_to_obs"), "icon":"monitor-play", "needs":"row", "hideDisabled":true},
-        {"id": "open_page", "label": tr("overlays.btn.open_page"), "icon": "panel-right-open", "needs": "row", "view": "overlay"},
         button("copy_url", "overlays.btn.copy_url", "copy", true),
+        form_button("duplicate", "overlays.duplicate", "copy-plus", true),
         button("open", "overlays.btn.open", "external-link", true),
         tip(button("test", "overlays.preview.list_test", "play", true), "overlays.preview.list_test"),
         tip(button("inspect", "overlays.btn.inspect", "activity", true), "overlays.inspect.tip"),
@@ -497,6 +589,8 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         form_button("export", "btn.export", "upload", true),
         danger(confirm(button("delete", "btn.delete", "trash-2", true), tr("overlays.delete_confirm").into(), "btn.delete")),
     ]});
+    // Beside the title they have room for their words; the search keeps its line.
+    table["headerTop"] = true.into();
     table["strip"] = true.into();
     table["open"] = "open_page".into();
     table["detail"] = "".into();
@@ -571,8 +665,19 @@ pub fn page(engine: &Rc<Engine>, id: &str, tab: &str) -> Result<Value, String> {
     page_with(engine, id, tab, false)
 }
 
-/// `page`; a `peek` (an assistant's read) only looks: the tab the window shows next stays as it was.
+/// `page`; a `peek` only looks: the tab the window shows next stays as it was.
 pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result<Value, String> {
+    page_with_file(engine, id, tab, None, peek)
+}
+
+/// `page_with` plus an optional selected file ID for the inline Code tab.
+pub fn page_with_file(
+    engine: &Rc<Engine>,
+    id: &str,
+    tab: &str,
+    file_id: Option<&str>,
+    peek: bool,
+) -> Result<Value, String> {
     let (group, file) = row(engine, id)?;
     let config = engine.config();
     let meta = groups::meta(&config, &group);
@@ -607,6 +712,7 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
             form_button("obs_setup", "overlays.btn.add_to_obs", "monitor-play", true)
         },
         button("copy_url", "overlays.btn.copy_url", "copy", true),
+        form_button("duplicate", "overlays.duplicate", "copy-plus", true),
         button("open", "overlays.btn.open", "external-link", true),
         button("open_folder", "btn.open_folder", "folder-open", true),
     ];
@@ -618,7 +724,7 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
             b["form"] = format!("{}{id}", b["form"].as_str().unwrap_or_default()).into();
         }
         // The lesser ones go under More, in this order.
-        if matches!(b["id"].as_str(), Some("open" | "open_folder" | "export")) {
+        if matches!(b["id"].as_str(), Some("duplicate" | "open" | "open_folder" | "export")) {
             b["overflow"] = true.into();
         }
     }
@@ -710,7 +816,7 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
             }
         }
     }
-    Ok(json!({"domain": DOMAIN, "overlay": {
+    let mut overlay_obj = json!({
         "id": id,
         "group": group,
         "file": file,
@@ -723,13 +829,18 @@ pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result
         "dock": info.dock,
         "toolbar": toolbar,
         "draft": engine.overlay_draft(&group).len(),
+        "codeDraft": super::overlay_history::unsaved_count(&group),
         "live": live_edit(&group),
         "quickTest": quick_test(engine, &meta,live_edit(&group)),
         "snapshot": snapshot(engine),
         "tabs": {"options": options, "selected": tab},
         "tab": tab,
         "sections": sections,
-    }}))
+    });
+    if tab == "code" {
+        overlay_obj["code"] = super::overlay_history::code_model(&config, &group, file_id);
+    }
+    Ok(json!({"domain": DOMAIN, "overlay": overlay_obj}))
 }
 
 /// The Test beside the preview: its default sample and the presets this page can show. A page of
@@ -949,6 +1060,10 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             Ok(json!({"accepted": true, "live": on}))
         }
         "frame" => {
+            // The preview is a browser's work beside OBS's: it waits when OBS falls behind, as the Stream page.
+            let strain = super::obs_studio::spare(engine);
+            let edge = request["edge"].as_u64().unwrap_or(0).min(8192) as u32;
+            crate::overlay_preview::fit(edge, request["away"] == true, strain);
             let mut out = crate::overlay_preview::frame(request["have"].as_u64().unwrap_or(0));
             if let (Some(out), Value::Object(scene)) = (
                 out.as_object_mut(),
@@ -958,6 +1073,7 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             }
             if let Some(out) = out.as_object_mut() {
                 out.insert("scenePending".into(), SCENE_PENDING.get().into());
+                out.insert("strain".into(), strain.into());
             }
             Ok(out)
         }
@@ -1034,11 +1150,23 @@ pub fn preview(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
 
 /// The Live tab: a form of the overlay's controls, each set as it changes, and their OBS dock.
 fn live_sections(config: &crate::Config, group: &str, id: &str) -> Vec<Value> {
-    let controls = groups::controls(config, group);
-    if controls.is_empty() {
+    let fields = live_fields(config, group);
+    if fields.is_empty() {
         return vec![json!({"text": tr("overlays.live.none")})];
     }
-    let fields: Vec<Value> = controls
+    let dock = overlays::controls_url(config, group);
+    vec![
+        json!({"form": {"kind": format!("{FORMS}live:{id}"), "title": tr("overlays.tab.live"), "live": true,
+            "json": false, "hint": tr("overlays.live.hint"), "item": {"id": id}, "fields": fields}}),
+        json!({"title": tr("overlays.live.dock"), "text": tr("overlays.live.dock_how"),
+            "rows": [{"text": tr("overlays.live.dock_address"), "detail": dock, "icon": "panel-right-open",
+                "button": {"id": "control_dock_copy", "label": tr("overlays.btn.copy_url"), "icon": "copy"}}]}),
+    ]
+}
+
+/// The overlay's live controls as form fields, in their order (a change names its field by index).
+fn live_fields(config: &crate::Config, group: &str) -> Vec<Value> {
+    groups::controls(config, group)
         .iter()
         .map(|(c, v)| {
             let label = c.shown_label();
@@ -1061,15 +1189,7 @@ fn live_sections(config: &crate::Config, group: &str, id: &str) -> Vec<Value> {
                     "value": v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())}),
             }
         })
-        .collect();
-    let dock = overlays::controls_url(config, group);
-    vec![
-        json!({"form": {"kind": format!("{FORMS}live:{id}"), "title": tr("overlays.tab.live"), "live": true,
-            "json": false, "hint": tr("overlays.live.hint"), "item": {"id": id}, "fields": fields}}),
-        json!({"title": tr("overlays.live.dock"), "text": tr("overlays.live.dock_how"),
-            "rows": [{"text": tr("overlays.live.dock_address"), "detail": dock, "icon": "panel-right-open",
-                "button": {"id": "control_dock_copy", "label": tr("overlays.btn.copy_url"), "icon": "copy"}}]}),
-    ]
+        .collect()
 }
 
 /// The Live tab's changes: each control set as the form now holds it (`changes`: field and value).
@@ -1151,6 +1271,175 @@ pub fn press(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             Ok(json!({"accepted": true}))
         }
     }
+}
+
+/// Request-aware entry point for `core_action` on `domain: "overlays"`, supporting inline code
+/// drafts, undo/redo history, duplicate overlay, and handoff alongside existing actions.
+pub fn act_req(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let action = req["action"].as_str().unwrap_or_default();
+    let id = req["itemId"].as_str().unwrap_or_default();
+    let value = &req["value"];
+    match action {
+        "code_draft" => {
+            let (group, _) = row(engine, id)?;
+            let file_id = value["fileId"].as_str().unwrap_or_default();
+            let text = value["text"].as_str().unwrap_or_default();
+            let base_rev = value["baseRev"].as_str();
+            super::overlay_history::set_code_draft(&engine.config(), &group, file_id, text, base_rev)
+        }
+        "code_history" => {
+            let (group, _) = row(engine, id)?;
+            let config = engine.config();
+            Ok(json!({
+                "rev": super::overlay_history::overlay_rev(&config, &group),
+                "history": super::overlay_history::list_checkpoints(&group),
+            }))
+        }
+        "restore_draft" => {
+            let (group, _) = row(engine, id)?;
+            let change_id = value["changeId"].as_str().unwrap_or_default();
+            let apply = value["apply"] == true;
+            super::overlay_history::restore_checkpoint(engine, &group, change_id, apply, "user")
+        }
+        "undo_code" => {
+            let (group, _) = row(engine, id)?;
+            let apply = value["apply"] == true;
+            super::overlay_history::undo_latest(engine, &group, apply, "user")
+        }
+        "redo_code" => {
+            let (group, _) = row(engine, id)?;
+            let apply = value["apply"] == true;
+            super::overlay_history::redo_latest(engine, &group, apply, "user")
+        }
+        "save_code" => {
+            let (group, _) = row(engine, id)?;
+            let base_rev = value["baseRev"].as_str();
+            let summary = value["summary"].as_str();
+            let actor = if req["from"] == "mcp" { "mcp" } else { "user" };
+            super::overlay_history::save_code_drafts(engine, &group, base_rev, actor, summary)
+        }
+        "revert_code" => {
+            let (group, _) = row(engine, id)?;
+            let file_id = value["fileId"].as_str().filter(|s| !s.is_empty());
+            let dropped = super::overlay_history::revert_code_drafts(&group, file_id);
+            Ok(json!({"accepted": true, "reverted": dropped}))
+        }
+        "duplicate" => {
+            let (group, _) = row(engine, id)?;
+            let wanted = value["name"].as_str().unwrap_or_default();
+            let include_draft = value["includeDraft"] == true;
+            duplicate_overlay(engine, &group, wanted, include_draft)
+        }
+        "customize_ai" => super::overlay_generator::customize_overlay_with_ai(engine, id),
+        _ => act(engine, action, id),
+    }
+}
+
+/// Duplicates an installed overlay under a fresh identity, cloning owned pages, files, settings,
+/// test data and local assets (optionally merging unsaved drafts), while leaving connected actions,
+/// OBS assignments, secrets, marketplace locks, live flags and undo history behind.
+pub fn duplicate_overlay(
+    engine: &Rc<Engine>,
+    source_group: &str,
+    wanted_name: &str,
+    include_draft: bool,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    let config = engine.config();
+    if source_group.trim().is_empty() || !groups::has_overlay(&config, source_group) {
+        return Err(format!("no overlay named {source_group}"));
+    }
+    let source_meta = groups::meta(&config, source_group);
+    if package::is_marketplace(&source_meta) || source_meta.template.locked {
+        return Err(tr("cloud.pack_export_unavailable").into());
+    }
+    let base_name = if wanted_name.trim().is_empty() {
+        format!("{source_group} copy")
+    } else {
+        wanted_name.trim().to_owned()
+    };
+    let target_name = super::overlay_generator::unique_name(&config, &base_name)?;
+
+    // Read every owned file from disk so the copy is completely self-contained.
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let draft_files = if include_draft {
+        super::overlay_history::draft_texts(source_group)
+    } else {
+        Default::default()
+    };
+    let mut cloned_files = Vec::with_capacity(source_meta.files.len());
+    for file in &source_meta.files {
+        let encoded = if let Some(draft_text) = draft_files.get(&file.name) {
+            b64.encode(draft_text.as_bytes())
+        } else if let Some(bytes) = groups::read_file(&config, source_group, &file.name) {
+            b64.encode(&bytes)
+        } else {
+            file.content.clone()
+        };
+        cloned_files.push(groups::File {
+            name: file.name.clone(),
+            content: encoded,
+            size: 0,
+        });
+    }
+    let mut cloned_meta = source_meta.clone();
+    cloned_meta.files = cloned_files;
+    // Leave secrets/runtime store, marketplace lock, and install receipt behind.
+    cloned_meta.store.clear();
+    cloned_meta.template.locked = false;
+    cloned_meta.template.installed.clear();
+    if cloned_meta.template.id.starts_with("streamerz:pack:") {
+        cloned_meta.template.id.clear();
+    }
+    for page in &mut cloned_meta.template.pages {
+        if page.title == source_group {
+            page.title = target_name.clone();
+        }
+    }
+    let mut values = groups::values(&config, source_group);
+    if include_draft {
+        for (k, v) in engine.overlay_draft(source_group) {
+            values.insert(k, v);
+        }
+    }
+    let first_page_file = cloned_meta
+        .files
+        .iter()
+        .find(|f| groups::is_page(&f.name))
+        .map(|f| f.name.clone())
+        .unwrap_or_else(|| "index.html".into());
+    drop(config);
+
+    let mut write_err = None;
+    engine.change(|c| {
+        if let Err(e) = groups::set_meta(c, &target_name, cloned_meta) {
+            write_err = Some(e);
+            return;
+        }
+        if let Err(e) = groups::set_values(c, &target_name, values) {
+            groups::remove(c, &target_name);
+            write_err = Some(e);
+        }
+    });
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+
+    let config = engine.config();
+    let new_row = row_id(&target_name, &first_page_file);
+    let checks = package::checks(&config, &target_name);
+    let url = overlays::url(&config, &target_name, &first_page_file);
+    let mut out = described(&config, &target_name);
+    out["overlay"] = target_name.clone().into();
+    out["group"] = target_name.clone().into();
+    out["rowId"] = new_row.clone().into();
+    out["saved"] = new_row.clone().into();
+    out["open"] = new_row.into();
+    out["url"] = url.into();
+    out["checks"] = checks.into();
+    out["includeDraft"] = include_draft.into();
+    out["message"] = trf("overlays.duplicate.done", &[("name", &target_name)]).into();
+    Ok(out)
 }
 
 /// Run one of the page's operations on a row.
@@ -1291,6 +1580,9 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
             let (group, file) = row(engine, id)?;
             let mut result = Ok(false);
             engine.change(|config| result = remove_files(config, &group, Some(&file)));
+            if !groups::has_overlay(&engine.config(), &group) {
+                super::overlay_history::forget(&group);
+            }
             result.map(|_| json!({"accepted": true}))
         }
         "disconnect" => {
@@ -1501,30 +1793,65 @@ fn home() -> std::path::PathBuf {
 /// A stable destination value includes the scene disclosed before committing, rather than a list
 /// position that could change when OBS changes scenes or another connection arrives.
 fn obs_destinations(engine: &Rc<Engine>) -> Vec<(String, String)> {
-    engine
-        .config()
-        .obs
-        .connections
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?;
-            if !engine.obs_connected(Some(id)) {
-                return None;
+    let mut out = Vec::new();
+    for item in &engine.config().obs.connections {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !engine.obs_connected(Some(id)) {
+            continue;
+        }
+        let conn_name = item.get("name").and_then(Value::as_str).unwrap_or(id);
+        let on_air = crate::obs::current_scene(id);
+        let mut scenes = crate::obs::scenes_for(id);
+        if scenes.is_empty() {
+            if let Some(name) = on_air.as_deref() {
+                scenes.push(name.into());
             }
-            let scene = crate::obs::current_scene(id)?;
-            let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
-            Some((format!("{}:{}", enc(id), enc(&scene)), format!("{name}: {scene}")))
-        })
-        .collect()
+        }
+        scenes.sort_by_cached_key(|s| {
+            (
+                !s.canvas.is_empty(),
+                s.canvas_name.clone(),
+                Some(&s.name) != on_air.as_ref(),
+                s.name.to_lowercase(),
+            )
+        });
+        for scene in scenes {
+            let label = if scene.canvas.is_empty() {
+                format!("{conn_name}: {}", scene.name)
+            } else {
+                format!("{conn_name} / {}: {}", scene.canvas_name, scene.name)
+            };
+            out.push((
+                format!(
+                    "{}:{}:{}:{}",
+                    enc(id),
+                    enc(&scene.canvas),
+                    enc(&scene.uuid),
+                    enc(&scene.name)
+                ),
+                label,
+            ));
+        }
+    }
+    out
 }
 
 fn obs_setup_form(engine: &Rc<Engine>, name: &str, raw: &str) -> Result<Value, String> {
     let (id, snapshot) = raw.split_once('|').unwrap_or((raw, ""));
-    if name == "example_obs" {
-        crate::examples::package(id)?;
+    let pages = if name == "example_obs" {
+        crate::examples::package(id)?
+            .meta
+            .template
+            .pages
+            .into_iter()
+            .filter(|p| !p.dock)
+            .collect::<Vec<_>>()
     } else {
         row(engine, id)?;
-    }
+        Vec::new()
+    };
     let destinations = obs_destinations(engine);
     if destinations.is_empty() {
         return Err(tr("overlays.obs.none").into());
@@ -1542,9 +1869,22 @@ fn obs_setup_form(engine: &Rc<Engine>, name: &str, raw: &str) -> Result<Value, S
         .collect::<Vec<_>>()
         .into();
     destination["strict"] = true.into();
+    destination["allowEmpty"] = false.into();
     let address = overlays::base(&engine.config());
     let hint = trf("overlays.obs.setup_effects", &[("address", &address)]);
-    let mut out = form(kind, tr("overlays.btn.add_to_obs").into(), &hint, vec![destination]);
+    let mut fields = vec![destination];
+    if pages.len() > 1 {
+        let mut page = field("page", tr("overlays.header.page"), "text", pages[0].file.clone().into());
+        page["choices"] = pages
+            .iter()
+            .map(|p| json!({"id":p.file,"label":overlays::page_name(p)}))
+            .collect::<Vec<_>>()
+            .into();
+        page["strict"] = true.into();
+        page["allowEmpty"] = false.into();
+        fields.push(page);
+    }
+    let mut out = form(kind, tr("overlays.btn.add_to_obs").into(), &hint, fields);
     out["okLabel"] = tr("overlays.btn.add_to_obs").into();
     out["json"] = false.into();
     Ok(out)
@@ -1557,6 +1897,33 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let config = engine.config();
     match name.as_str() {
         "example_obs" | "obs_setup" => obs_setup_form(engine, &name, &id),
+        "look" => Ok(super::look::form(&config, kind)),
+        "duplicate" => {
+            let (group, _) = row(engine, &id)?;
+            let suggested = super::overlay_generator::unique_name(&config, &format!("{group} copy"))
+                .unwrap_or_else(|_| format!("{group} copy"));
+            let has_draft =
+                !engine.overlay_draft(&group).is_empty() || super::overlay_history::unsaved_count(&group) > 0;
+            let hint = if has_draft {
+                tr("overlays.duplicate.hint_draft")
+            } else {
+                tr("overlays.duplicate.hint")
+            };
+            let mut fields = vec![field("name", tr("dialogs.name"), "text", suggested.into())];
+            if has_draft {
+                fields.push(field(
+                    "includeDraft",
+                    tr("overlays.duplicate.include_draft"),
+                    "bool",
+                    true.into(),
+                ));
+            }
+            let mut out = form(kind, tr("overlays.duplicate").into(), hint, fields);
+            out["focusField"] = 0.into();
+            out["okLabel"] = tr("overlays.duplicate").into();
+            out["json"] = false.into();
+            Ok(out)
+        }
         "rename" => {
             let (group, _) = row(engine, &id)?;
             let hint = if groups::listed(&config, &group) {
@@ -1572,6 +1939,20 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             );
             out["focusField"] = 0.into();
             out["okLabel"] = tr("btn.rename").into();
+            out["json"] = false.into();
+            Ok(out)
+        }
+        // The overlay's live controls in a dialog (the Stream page's Controls): applied when it's saved.
+        "controls" => {
+            let (group, _) = row(engine, &id)?;
+            let fields = live_fields(&config, &group);
+            let hint = if fields.is_empty() {
+                tr("overlays.live.none")
+            } else {
+                tr("overlays.controls.hint")
+            };
+            let mut out = form(kind, trf("overlays.controls.title", &[("name", &group)]), hint, fields);
+            out["okLabel"] = tr("overlays.controls.apply").into();
             out["json"] = false.into();
             Ok(out)
         }
@@ -1593,20 +1974,19 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let (group, file) = row(engine, &id)?;
             let page = overlays::page_of(&config, &group, &file);
             let granted = groups::meta(&config, &group).permissions;
+            // Empty takes the shown default: the file's own name, a full HD page.
+            let sized = |key: &str, label: &'static str, size: u32, default: &str| {
+                let text = if size == 0 { String::new() } else { size.to_string() };
+                let mut field = field(key, tr(label), "text", text.into());
+                field["placeholder"] = default.into();
+                field
+            };
+            let mut title = field("title", tr("overlays.page.title"), "text", page.title.clone().into());
+            title["placeholder"] = overlays::page_name(&page).into();
             let mut fields = vec![
-                field("title", tr("overlays.page.title"), "text", page.title.clone().into()),
-                field(
-                    "width",
-                    tr("overlays.page.width"),
-                    "text",
-                    page.width.to_string().into(),
-                ),
-                field(
-                    "height",
-                    tr("overlays.page.height"),
-                    "text",
-                    page.height.to_string().into(),
-                ),
+                title,
+                sized("width", "overlays.page.width", page.width, "1920"),
+                sized("height", "overlays.page.height", page.height, "1080"),
                 field("dock", tr("overlays.page.dock"), "bool", page.dock.into()),
             ];
             // What the group's pages may ask Streamerz to do, each one a tick.
@@ -1808,6 +2188,14 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
         }
         return Ok(saved);
     }
+    if name == "controls" {
+        let (group, _) = row(engine, &id)?;
+        if preview {
+            return Ok(json!({"accepted": true}));
+        }
+        live_changes(engine, &group, request)?;
+        return Ok(json!({"saved": id, "message": tr("overlays.controls.applied")}));
+    }
     if name == "test" {
         let (group, _) = row(engine, &id)?;
         if preview {
@@ -1846,6 +2234,16 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     }
     let text = |key: &str| item[key].as_str().unwrap_or_default().trim().to_owned();
     match name.as_str() {
+        "look" => super::look::save_form(engine, &item),
+        "duplicate" => {
+            let (group, _) = row(engine, &id)?;
+            let wanted = text("name");
+            if wanted.is_empty() {
+                return Err(tr("lists.name_required").into());
+            }
+            let include_draft = item.get("includeDraft").and_then(Value::as_bool).unwrap_or(false);
+            duplicate_overlay(engine, &group, &wanted, include_draft)
+        }
         "rename" => {
             let (group, file) = row(engine, &id)?;
             let wanted = text("name");
@@ -1866,18 +2264,40 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
         "example_obs" | "obs_setup" => {
             let raw = id.split_once('|').map_or(id.as_str(), |(id, _)| id);
             let destination = text("destination");
-            let (connection, scene) = destination
-                .split_once(':')
-                .ok_or_else(|| tr("forms.invalid_field").to_owned())?;
-            let (connection, scene) = (dec(connection), dec(scene));
-            if !engine.obs_connected(Some(&connection)) || scene.is_empty() {
+            let parts = destination.split(':').map(dec).collect::<Vec<_>>();
+            let [connection, canvas, uuid, scene] = parts.as_slice() else {
+                return Err(tr("forms.invalid_field").into());
+            };
+            if !obs_destinations(engine).iter().any(|(id, _)| id == &destination) || scene.is_empty() {
                 return Err(tr("overlays.obs.none").into());
             }
+            let connection = connection.clone();
+            let target = crate::obs::SceneDestination {
+                name: scene.clone(),
+                canvas: canvas.clone(),
+                uuid: uuid.clone(),
+                ..Default::default()
+            };
             let (group, file) = if name == "example_obs" {
+                let selected = text("page");
+                if !selected.is_empty()
+                    && !crate::examples::package(raw)?
+                        .meta
+                        .template
+                        .pages
+                        .iter()
+                        .any(|p| !p.dock && p.file == selected)
+                {
+                    return Err(tr("forms.invalid_field").into());
+                }
                 let group = add_example(engine, raw)?;
                 let file = overlays::list(&engine.config())
                     .into_iter()
-                    .find(|(g, f)| g == &group && !overlays::page_of(&engine.config(), g, f).dock)
+                    .find(|(g, f)| {
+                        g == &group
+                            && (selected.is_empty() || *f == selected)
+                            && !overlays::page_of(&engine.config(), g, f).dock
+                    })
                     .map(|(_, f)| f)
                     .ok_or_else(gone)?;
                 (group, file)
@@ -1896,7 +2316,7 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
                 // the selected scene even if the scene on air changes while OBS answers.
                 let result = listening.await.unwrap_or_else(|_| Err(tr("conns.failure.bind").into()));
                 let result = match result {
-                    Ok(()) => overlays::add_to_obs_at(&engine, &group, &file, &connection, &scene).await,
+                    Ok(()) => overlays::add_to_obs_at(&engine, &group, &file, &connection, &target).await,
                     Err(error) => Err(error),
                 };
                 match result {
@@ -2305,8 +2725,21 @@ fn save(config: &mut crate::Config, req: &Value) -> Result<Value, String> {
     let created = !groups::exists(config, &name);
     let mut meta = groups::meta(config, &name);
     let mut fresh: Vec<String> = Vec::new();
-    for (key, encoded) in [("files", false), ("filesBase64", true)] {
-        let Some(files) = req.get(key).filter(|v| !v.is_null()) else {
+    // What the streamer attached to the assistant's chat goes in as any other file.
+    let mut attached = serde_json::Map::new();
+    for (file, id) in req["filesFrom"].as_object().into_iter().flatten() {
+        let bytes = super::ai_assistant::attachment(req, id.as_str().unwrap_or_default())
+            .ok_or_else(|| format!("{file}: no attached file {id}"))?;
+        attached.insert(file.clone(), b64.encode(bytes).into());
+    }
+    let attached = Value::Object(attached);
+    for (key, encoded) in [("files", false), ("filesBase64", true), ("filesFrom", true)] {
+        let given = if key == "filesFrom" {
+            Some(&attached)
+        } else {
+            req.get(key)
+        };
+        let Some(files) = given.filter(|v| !v.is_null()) else {
             continue;
         };
         let files = files
@@ -2542,9 +2975,127 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             Ok(out)
         }
         "save" => {
+            // Snapshot text files before modifying an existing overlay so Undo history tracks MCP edits too.
+            let before_snaps: Vec<(String, Option<String>)> = if !overlay.is_empty()
+                && groups::has_overlay(&engine.config(), &overlay)
+            {
+                let config = engine.config();
+                req["files"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(name, _)| super::overlay_history::is_code_file(name))
+                    .map(|(name, _)| {
+                        let old = groups::read_file(&config, &overlay, name)
+                            .and_then(|b| String::from_utf8(b).ok());
+                        (name.clone(), old)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut result = Err(String::new());
             engine.change(|config| result = save(config, req));
+            if result.is_ok() && !before_snaps.is_empty() {
+                let config = engine.config();
+                let snaps: Vec<super::overlay_history::FileSnapshot> = before_snaps
+                    .into_iter()
+                    .filter_map(|(file, before)| {
+                        let after = groups::read_file(&config, &overlay, &file)
+                            .and_then(|b| String::from_utf8(b).ok());
+                        (before != after).then_some(super::overlay_history::FileSnapshot { file, before, after })
+                    })
+                    .collect();
+                if !snaps.is_empty() {
+                    let summary = if snaps.len() == 1 {
+                        format!("Saved {}", snaps[0].file)
+                    } else {
+                        format!("Saved {} files", snaps.len())
+                    };
+                    let change_id = super::overlay_history::record_checkpoint(&overlay, "mcp", &summary, snaps);
+                    if let Ok(ref mut out) = result {
+                        out["changeId"] = change_id.into();
+                    }
+                }
+            }
             result
+        }
+        "look" => super::look::request(engine, req),
+        "art" => super::overlay_art::request(engine, req).await,
+        "palette" => super::overlay_generator::mcp_palette(engine, req).await,
+        "generate" => super::overlay_generator::mcp_generate(engine, req).await,
+        "duplicate" => {
+            known()?;
+            let wanted = text("name");
+            let include_draft = req["includeDraft"] == true;
+            duplicate_overlay(engine, &overlay, &wanted, include_draft)
+        }
+        "history" => {
+            known()?;
+            match text("action").as_str() {
+                "" | "list" => {
+                    let config = engine.config();
+                    Ok(json!({
+                        "overlay": overlay,
+                        "rev": super::overlay_history::overlay_rev(&config, &overlay),
+                        "history": super::overlay_history::list_checkpoints(&overlay),
+                        "cap": super::overlay_history::MAX_CHECKPOINTS_PER_OVERLAY,
+                    }))
+                }
+                "restore" => {
+                    let change_id = text("changeId");
+                    if change_id.is_empty() {
+                        return Err("changeId is required".into());
+                    }
+                    let apply = req["apply"] != false;
+                    super::overlay_history::restore_checkpoint(engine, &overlay, &change_id, apply, "mcp")
+                }
+                "undo" => {
+                    let apply = req["apply"] != false;
+                    super::overlay_history::undo_latest(engine, &overlay, apply, "mcp")
+                }
+                "redo" => {
+                    let apply = req["apply"] != false;
+                    super::overlay_history::redo_latest(engine, &overlay, apply, "mcp")
+                }
+                other => Err(format!("unknown history action {other}: list, restore, undo or redo")),
+            }
+        }
+        "frames" => {
+            known()?;
+            server_on(engine)?;
+            let config = engine.config();
+            let file = page_asked(&config, &overlay, &text("file"))?;
+            let page = overlays::page_of(&config, &overlay, &file);
+            let size = |key: &str, own: u32, usual: u32| {
+                req[key]
+                    .as_u64()
+                    .map(|n| n.clamp(16, 8192) as u32)
+                    .unwrap_or(if own == 0 { usual } else { own })
+            };
+            let timestamps_ms: Vec<u64> = req["timestampsMs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .collect();
+            let ask = crate::overlay_shot::FramesAsk {
+                url: overlays::url(&config, &overlay, &file),
+                width: size("width", page.width, 1280),
+                height: size("height", page.height, 720),
+                timestamps_ms,
+                background: text("background"),
+                path: text("path"),
+                script_lines: overlays::script_lines(),
+                inline: req["inline"] != false,
+            };
+            drop(config);
+            let rounds = req["test"].as_u64().unwrap_or(1).min(20);
+            let (engine2, group) = (engine.clone(), overlay.clone());
+            crate::overlay_shot::take_frames(ask, move || {
+                send_samples(&engine2, &group, rounds);
+            })
+            .await
         }
         "rename" => {
             known()?;
@@ -2567,6 +3118,9 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             let file = (!file.is_empty()).then_some(file.as_str());
             let mut result = Ok(false);
             engine.change(|config| result = remove_files(config, &overlay, file));
+            if !groups::has_overlay(&engine.config(), &overlay) {
+                super::overlay_history::forget(&overlay);
+            }
             result.map(|kept| json!({"groupKept": kept}))
         }
         "test" => {
@@ -2609,7 +3163,11 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 return Err(tr("overlays.obs.none").into());
             }
             drop(config);
-            let (what, name) = overlays::add_to_obs(engine, &overlay, &file).await?;
+            let (what,name)=if !text("scene").is_empty() || !text("connectionId").is_empty() || !text("canvasUuid").is_empty(){
+                let conn=text("connectionId");
+                let dest = destination(crate::obs::scenes_for(&conn), &text("scene"), &text("canvasUuid"))?;
+                overlays::add_to_obs_at(engine,&overlay,&file,&conn,&dest).await?
+            }else{overlays::add_to_obs(engine,&overlay,&file).await?};
             Ok(json!({"source": name, "state": what, "url": url}))
         }
         "connect" => {
@@ -2676,14 +3234,100 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             })
             .await
         }
-        other => Err(format!("no overlay op {other}: list, read, save, rename, delete, test, inspect, obs, connect, disconnect, examples, add_example, shot")),
+        other => Err(format!("no overlay op {other}: list, read, save, rename, delete, test, inspect, obs, connect, disconnect, examples, add_example, shot, palette, generate, duplicate, history, frames")),
     }
+}
+
+/// The scene an overlay goes to. Without a canvas, a name only one canvas has is enough. A scene
+/// that isn't there says so, with the scenes that are and how to make it, rather than blaming OBS.
+fn destination(
+    scenes: Vec<crate::obs::SceneDestination>,
+    name: &str,
+    canvas: &str,
+) -> Result<crate::obs::SceneDestination, String> {
+    if scenes.is_empty() {
+        return Err(tr("overlays.obs.offline").into());
+    }
+    let named: Vec<_> = scenes.iter().filter(|scene| scene.name == name).collect();
+    if let Some(scene) = named.iter().find(|scene| scene.canvas == canvas) {
+        return Ok((*scene).clone());
+    }
+    if let [only] = named.as_slice() {
+        if canvas.is_empty() {
+            return Ok((*only).clone());
+        }
+    }
+    let have = scenes
+        .iter()
+        .map(|scene| match scene.canvas_name.as_str() {
+            "" => scene.name.clone(),
+            canvas => format!("{} ({canvas})", scene.name),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(trf("overlays.obs.no_scene", &[("scene", name), ("scenes", &have)]))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_scene_is_named_with_the_ones_there_and_a_lone_name_needs_no_canvas() {
+        let scene = |name: &str, canvas: &str, canvas_name: &str| crate::obs::SceneDestination {
+            name: name.into(),
+            uuid: format!("{name}-{canvas}"),
+            canvas: canvas.into(),
+            canvas_name: canvas_name.into(),
+        };
+        let scenes = vec![
+            scene("Scene", "", ""),
+            scene("Vertical BRB", "v1", "Vertical"),
+            scene("Both", "", ""),
+            scene("Both", "v1", "Vertical"),
+        ];
+        assert_eq!(
+            super::destination(scenes.clone(), "Vertical BRB", "").unwrap().canvas,
+            "v1"
+        );
+        assert_eq!(super::destination(scenes.clone(), "Both", "").unwrap().canvas, "");
+        assert_eq!(super::destination(scenes.clone(), "Both", "v1").unwrap().canvas, "v1");
+        let missing = super::destination(scenes.clone(), "Starting Soon", "").unwrap_err();
+        assert!(
+            missing.contains("Starting Soon") && missing.contains("Vertical BRB (Vertical)"),
+            "{missing}"
+        );
+        assert!(missing.contains("scene.create"), "{missing}");
+        assert_ne!(
+            super::destination(Vec::new(), "Scene", "").unwrap_err(),
+            tr("overlays.obs.none")
+        );
+    }
+
     use super::*;
     use crate::engine::tests::{engine, run};
+
+    #[test]
+    fn testing_a_closed_overlay_reloads_only_its_obs_sources() {
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            let port = e.config().http.port;
+            obs.answer("GetInputList", json!({"inputs": [{"inputName": "Alerts"}]}));
+            obs.answer(
+                "GetInputSettings",
+                json!({"inputSettings": {"url": format!("http://127.0.0.1:{port}/overlays/Alert%20Box/index.html")}}),
+            );
+            obs.answer("PressInputPropertiesButton", json!({}));
+            e.set_obs(obs.clone());
+            assert_eq!(reload_in_obs(&e, "Other").await, 0);
+            assert!(obs.requests("PressInputPropertiesButton").is_empty());
+            assert_eq!(reload_in_obs(&e, "Alert Box").await, 1);
+            let pressed = obs.requests("PressInputPropertiesButton");
+            assert_eq!(pressed[0]["inputName"], "Alerts");
+            assert_eq!(pressed[0]["propertyName"], "refreshnocache");
+            assert_eq!(obs.requests("GetInputList")[0]["inputKind"], "browser_source");
+        });
+    }
 
     #[test]
     fn every_permission_is_told_in_its_own_words() {
@@ -2784,20 +3428,119 @@ mod tests {
                 .1;
             fake.answer("GetInputList", json!({"inputs":[]}));
             fake.answer("CreateInput", json!({}));
-            overlays::add_to_obs_at(&e, &group, &file, "chosen", "Disclosed scene")
+            overlays::add_to_obs_at(&e, &group, &file, "chosen", &"Disclosed scene".into())
                 .await
                 .unwrap();
             assert_eq!(fake.requests("CreateInput")[0]["sceneName"], "Disclosed scene");
             assert!(fake.requests("GetCurrentProgramScene").is_empty());
-            fake.connected.set(false);
-            assert!(overlays::add_to_obs_at(&e, &group, &file, "chosen", "Disclosed scene")
+            let portrait = crate::obs::SceneDestination {
+                name: "Tall".into(),
+                canvas: "canvas-uuid".into(),
+                uuid: "scene-uuid".into(),
+                ..Default::default()
+            };
+            let (name, settings) = overlays::obs_source(&e.config(), &group, &file);
+            fake.answer(
+                "GetInputList",
+                json!({"inputs":[{"inputName":name,"inputUuid":"input-uuid"}]}),
+            );
+            fake.answer(
+                "GetInputSettings",
+                json!({"inputSettings":{"url":"https://other.invalid/"}}),
+            );
+            assert!(overlays::add_to_obs_at(&e, &group, &file, "chosen", &portrait)
                 .await
                 .is_err());
+            assert!(fake.requests("CreateSceneItem").is_empty());
+            fake.answer("GetInputSettings", json!({"inputSettings":settings}));
+            fake.answer("GetSceneItemList", json!({"sceneItems":[]}));
+            fake.answer("CreateSceneItem", json!({}));
+            overlays::add_to_obs_at(&e, &group, &file, "chosen", &portrait)
+                .await
+                .unwrap();
+            let attached = &fake.requests("CreateSceneItem")[0];
+            assert_eq!(attached["sourceUuid"], "input-uuid");
+            assert_eq!(attached["canvasUuid"], "canvas-uuid");
+            assert_eq!(attached["sceneUuid"], "scene-uuid");
+            assert!(fake.requests("SetInputSettings").is_empty());
+            fake.answer("GetSceneItemList", json!({"sceneItems":[{"sourceName":name}]}));
+            overlays::add_to_obs_at(&e, &group, &file, "chosen", &portrait)
+                .await
+                .unwrap();
+            assert_eq!(fake.requests("CreateSceneItem").len(), 1);
+            fake.connected.set(false);
+            assert!(
+                overlays::add_to_obs_at(&e, &group, &file, "chosen", &"Disclosed scene".into())
+                    .await
+                    .is_err()
+            );
             assert_eq!(
                 fake.requests("CreateInput").len(),
                 1,
                 "never fall back after a disconnect"
             );
+        });
+    }
+
+    #[test]
+    fn obs_destinations_lists_all_scenes_with_on_air_first() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            e.change(|config| {
+                config.obs.connections = serde_json::from_value(json!([
+                    {"id": "conn1", "name": "Main OBS", "host": "127.0.0.1", "port": 4455}
+                ]))
+                .unwrap();
+            });
+            let fake = Rc::new(crate::ports::fakes::FakeObs::default());
+            fake.connected.set(true);
+            e.set_obs(fake);
+
+            // No scene list cached yet: falls back to current_scene only.
+            crate::obs::seed_current_scene_for_test("conn1", "Live");
+            let dests = obs_destinations(&e);
+            assert_eq!(dests.len(), 1);
+            assert!(dests[0].1.contains("Live"), "shows on-air when no list cached");
+
+            // Full scene list: on-air first, rest alphabetical.
+            crate::obs::seed_scenes_for_test(
+                "conn1",
+                vec!["Zebra".into(), "Live".into(), "Vertical".into(), "BRB".into()],
+            );
+            let dests = obs_destinations(&e);
+            assert_eq!(dests.len(), 4, "one entry per scene");
+            assert!(dests[0].1.ends_with("Live"), "on-air scene is first");
+            assert!(dests[1].1.ends_with("BRB"), "rest are alphabetical");
+            assert!(dests[2].1.ends_with("Vertical"));
+            assert!(dests[3].1.ends_with("Zebra"));
+
+            crate::obs::seed_scenes_for_test(
+                "conn1",
+                vec![
+                    "Live".into(),
+                    crate::obs::SceneDestination {
+                        name: "Live".into(),
+                        canvas: "v".into(),
+                        uuid: "portrait".into(),
+                        canvas_name: "Vertical".into(),
+                    },
+                ],
+            );
+            let dests = obs_destinations(&e);
+            assert_eq!(dests.len(), 2);
+            assert_ne!(dests[0].0, dests[1].0);
+            assert_eq!(dests[1].1, "Main OBS / Vertical: Live");
+            let form = obs_setup_form(&e, "example_obs", "studio").unwrap();
+            let fields = &form["fields"];
+            assert_eq!(fields[0]["choices"].as_array().unwrap().len(), 2);
+            assert_eq!(fields[1]["key"], "page");
+            assert_eq!(fields[1]["choices"][0]["id"], "chat.html");
+            assert_eq!(fields[1]["choices"][1]["id"], "alerts.html");
+            // Disconnected OBS: no destinations.
+            e.obs().unwrap().disconnect(None);
+            let dests = obs_destinations(&e);
+            assert!(dests.is_empty(), "nothing when OBS is disconnected");
         });
     }
 
@@ -2850,6 +3593,36 @@ mod tests {
             .is_err());
             assert!(press(&e, &json!({"itemId": group, "action": "press:nothing"})).is_err());
             assert!(is_press("play:enter") && !is_press("media_play:x"));
+        });
+    }
+
+    #[test]
+    fn the_stream_page_sets_an_overlay_s_controls_in_a_dialog() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            let example = crate::examples::package("countdown-to").unwrap();
+            let mut group = String::new();
+            e.change(|c| group = crate::package::install(c, &example).unwrap().0);
+            // A layer of the overlay (a page saved to disk names no file): its row and its controls.
+            let info = layer_info(&e.config(), &group, "").unwrap();
+            let id = info["id"].as_str().unwrap().to_owned();
+            assert_eq!(id, format!("{}:index.html", enc(&group)));
+            assert_eq!(info["controls"], 3);
+            assert!(layer_info(&e.config(), "Gone", "").is_none());
+            let kind = format!("overlay:controls:{id}");
+            let form = form_for(&e, &json!({"kind": kind})).unwrap();
+            assert_eq!(form["fields"].as_array().unwrap().len(), 3);
+            assert_eq!(form["okLabel"], "Apply");
+            // A draft of the dialog changes nothing; saving it sets the controls.
+            let change = json!({"kind": kind, "changes": [{"field": 0, "value": false}, {"field": 1, "value": 90.0}]});
+            edit_form(&e, &change, true).unwrap();
+            assert_ne!(groups::control_values(&e.config(), &group)["size"], 90);
+            assert_eq!(edit_form(&e, &change, false).unwrap()["saved"], id);
+            assert_eq!(
+                groups::control_values(&e.config(), &group),
+                json!({"show": false, "size": 90})
+            );
         });
     }
 
@@ -3182,7 +3955,7 @@ mod tests {
             assert_eq!(rows[0]["cells"][3], "");
             assert_eq!(
                 rows[0]["can"],
-                json!({"connect": true, "disconnect": false, "obs_setup": true, "add_to_obs":false, "export": true})
+                json!({"connect": true, "disconnect": false, "obs_setup": true, "add_to_obs": false, "export": true, "duplicate": true})
             );
             let page = String::from_utf8(groups::read_file(&e.config(), "Clock", "index.html").unwrap()).unwrap();
             assert!(page.contains("streamerz.onSettings"));
@@ -3316,7 +4089,7 @@ mod tests {
             assert_eq!(rows[0]["cells"][3], json!({"text": "An empty group", "icon": "link"}));
             assert_eq!(
                 rows[0]["can"],
-                json!({"connect": false, "disconnect": true, "obs_setup":true, "add_to_obs":false, "export": true})
+                json!({"connect": false, "disconnect": true, "obs_setup": true, "add_to_obs": false, "export": true, "duplicate": true})
             );
             assert!(rows[0]["confirm"]["delete"]
                 .as_str()
@@ -3642,6 +4415,161 @@ mod tests {
                 assert!(row["detailNote"].as_str().is_some_and(|s| !s.is_empty()));
                 assert_eq!(row["cells"].as_array().unwrap().len(), 3);
             }
+        });
+    }
+
+    #[test]
+    fn duplicate_code_tab_undo_redo_and_overlay_mcp_ops_work() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            // 1. palette op: preset + fixContrast
+            let pal = request(
+                &e,
+                &json!({
+                    "op": "palette",
+                    "source": "preset",
+                    "preset": "neon",
+                    "solidBackground": true,
+                    "fixContrast": true
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(pal["source"], "preset");
+            assert_eq!(pal["preset"], "arcade");
+            assert!(pal["contrast"].as_array().unwrap().iter().all(|c| c["state"] == "pass"));
+
+            // 2. generate op: suggestionsOnly + create in 9:16
+            let sugg = request(&e, &json!({"op": "generate", "suggestionsOnly": true}))
+                .await
+                .unwrap();
+            assert_eq!(sugg["suggestions"].as_array().unwrap().len(), 8);
+            let generated = request(
+                &e,
+                &json!({
+                    "op": "generate",
+                    "type": "alerts",
+                    "preset": "scrapbook",
+                    "name": "Brand Alerts",
+                    "aspect": "9:16",
+                    "solidBackground": true
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(generated["created"], true);
+            assert_eq!(generated["overlay"], "Brand Alerts");
+            assert_eq!(generated["layout"]["width"], 960);
+            let row = generated["rowId"].as_str().unwrap().to_owned();
+
+            // Connect original to actions and add runtime store secret to verify duplicate leaves them behind.
+            e.change(|c| {
+                groups::connect(c, "Brand Alerts", "").unwrap();
+                let mut m = groups::meta(c, "Brand Alerts");
+                m.store = "runtime-store-id".into();
+                groups::set_meta(c, "Brand Alerts", m).unwrap();
+            });
+
+            // 3. Code tab read + draft + save + undo + redo + history MCP op
+            let code_page = super::super::view::read_request(
+                &e,
+                &json!({"domain": DOMAIN, "view": {"overlay": row, "overlayTab": "code", "fileId": "style.css"}}),
+            )
+            .unwrap();
+            assert_eq!(code_page["overlay"]["code"]["selectedFile"], "style.css");
+            let rev0 = code_page["overlay"]["code"]["rev"].as_str().unwrap().to_owned();
+            act_req(
+                &e,
+                &json!({
+                    "action": "code_draft",
+                    "itemId": row,
+                    "value": {"fileId": "style.css", "text": "body { color: #ffffff; }", "baseRev": rev0}
+                }),
+            )
+            .unwrap();
+            let saved = act_req(
+                &e,
+                &json!({"action": "save_code", "itemId": row, "value": {"baseRev": rev0}}),
+            )
+            .unwrap();
+            assert_eq!(saved["state"], "done");
+            assert!(saved["changeId"].is_string());
+
+            let hist = request(
+                &e,
+                &json!({"op": "history", "overlay": "Brand Alerts", "action": "list"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(hist["history"].as_array().unwrap().len(), 1);
+
+            let undone = request(
+                &e,
+                &json!({"op": "history", "overlay": "Brand Alerts", "action": "undo"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(undone["undone"], true);
+            assert_eq!(undone["applied"], true);
+            let css_after_undo =
+                String::from_utf8(groups::read_file(&e.config(), "Brand Alerts", "style.css").unwrap()).unwrap();
+            assert!(css_after_undo.contains(":root"));
+
+            let redone = request(
+                &e,
+                &json!({"op": "history", "overlay": "Brand Alerts", "action": "redo"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(redone["redone"], true);
+            let css_after_redo =
+                String::from_utf8(groups::read_file(&e.config(), "Brand Alerts", "style.css").unwrap()).unwrap();
+            assert_eq!(css_after_redo, "body { color: #ffffff; }");
+
+            // 4. Duplicate overlay (with draft excluded vs included) leaves actions, secrets and history behind.
+            let rev_now = super::super::overlay_history::overlay_rev(&e.config(), "Brand Alerts");
+            act_req(
+                &e,
+                &json!({
+                    "action": "code_draft",
+                    "itemId": row,
+                    "value": {"fileId": "style.css", "text": "body { color: #00ff00; }", "baseRev": rev_now}
+                }),
+            )
+            .unwrap();
+            let dup = request(
+                &e,
+                &json!({"op": "duplicate", "overlay": "Brand Alerts", "includeDraft": true}),
+            )
+            .await
+            .unwrap();
+            let copy_name = dup["overlay"].as_str().unwrap().to_owned();
+            assert_eq!(copy_name, "Brand Alerts copy");
+            assert!(
+                !groups::listed(&e.config(), &copy_name),
+                "duplicate must not connect to Actions"
+            );
+            assert_ne!(
+                groups::meta(&e.config(), &copy_name).store,
+                "runtime-store-id",
+                "duplicate must allocate a fresh store folder instead of copying the source store"
+            );
+            assert!(
+                super::super::overlay_history::list_checkpoints(&copy_name).is_empty(),
+                "duplicate must not copy undo history"
+            );
+            let copy_css = String::from_utf8(groups::read_file(&e.config(), &copy_name, "style.css").unwrap()).unwrap();
+            assert_eq!(copy_css, "body { color: #00ff00; }");
+
+            // 5. frames op fails cleanly when HTTP server is off (verifies validation & routing without browser).
+            e.change(|c| c.http.auto_start = false);
+            assert!(request(&e, &json!({"op": "frames", "overlay": "Brand Alerts"}))
+                .await
+                .is_err());
+
+            super::super::overlay_history::forget("Brand Alerts");
+            super::super::overlay_history::forget(&copy_name);
         });
     }
 }

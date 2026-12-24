@@ -888,7 +888,7 @@ impl Engine {
     }
 
     /// Watch the player while a song that was taken back waits in the queue: when it starts, skip it.
-    fn song_watch_start(self: &Rc<Self>) {
+    pub(super) fn song_watch_start(self: &Rc<Self>) {
         if self.song_watching.replace(true) {
             return;
         }
@@ -916,10 +916,8 @@ impl Engine {
                             self.song_queue_changed();
                             return;
                         }
-                        if failures >= 5 {
-                            return;
-                        }
-                        WATCH_MAX
+                        // Spotify is away: the song that was taken back is still skipped when it is back.
+                        WATCH_MAX * failures.min(6)
                     }
                     Ok(player) => {
                         failures = 0;
@@ -971,6 +969,7 @@ impl Engine {
     }
 
     pub(crate) fn song_queue_changed(&self) {
+        self.songs.borrow().keep();
         self.emit("Overlay", "songrequests.queue", || self.song_queue_value());
     }
 

@@ -14,6 +14,8 @@ dev-ui = ["streamerz-frontend/test-support"]
 
 [dependencies]
 streamerz-frontend = { path = "frontend" }
+streamerz-common = { path = "crates/streamerz-common" }
+streamerz-schema = { path = "crates/streamerz-schema" }
 tokio = { version = "1.53.3", features = [
     "rt",
     "macros",
@@ -30,17 +32,16 @@ futures-util = { version = "0.3", default-features = false, features = [
 ] }
 sha2 = "0.11"
 ring = "0.17"
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-base64 = "0.22"
-# Import/export strings are gzipped; miniz_oxide is pure Rust.
-flate2 = { version = "1", default-features = false, features = [
-    "rust_backend",
-] }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }
 regex-lite = "0.1"
 # HTTPS with the OS TLS (SChannel / OpenSSL); the same crates tokio-tungstenite uses for wss://.
 native-tls = "0.2"
 tokio-native-tls = "0.3"
-serde = { version = "1.0.229", features = ["derive"] }
+# Already in the build through tokio (same version): how soon the system notices a dead connection (listen.rs).
+socket2 = { version = "0.6", features = ["all"] }
+serde = { workspace = true }
 # Plugins (WebAssembly), interpreted: nothing is loaded until a plugin is turned on. Portable dispatch:
 # the tail-call one overflowed the stack at opt-level 0 (dev builds and tests).
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
@@ -55,17 +56,26 @@ incremental = true
 [profile.dev.package."*"]
 opt-level = 2
 
-# Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized deps.
+# Pictures are read, scaled and turned into films there: eight times faster, for 6 more seconds when it changes.
+[profile.dev.package.streamerz-common]
+opt-level = 2
+
+# The same for the pixels of emotes, scaled and blended for every step of theirs.
+[profile.dev.package.streamerz-live]
+opt-level = 2
+
+# Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized dependencies.
+# Our own code isn't optimized: at opt-level 1 the main crate alone took 1700 s of processor time.
+# Without it all of our crates build in under 2 minutes, and what is heavy at work is a dependency.
 [profile.fast]
 inherits = "dev"
-opt-level = 1
 
-# CI test profile: fast compilation, opt-level 1 for speedy scenario execution, no LTO
+# Tests: like `fast`, without debug info. Incremental here: a test build after an edit takes under a
+# minute. CI turns it off (CARGO_INCREMENTAL=0 in the workflows), as nothing is left to reuse there.
 [profile.ci-test]
 inherits = "dev"
-opt-level = 1
 debug = false
-incremental = false
+incremental = true
 
 
 # Fat LTO with one codegen unit: the program is 28% smaller (51.7 to 37.4 MB) and uses less memory
@@ -77,6 +87,14 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Making a film works through hundreds of megabytes of pixels; small code is three times slower at it.
+[profile.release.package.streamerz-common]
+opt-level = 3
+
+# Pixels again: fitting an emote took four times as long in small code.
+[profile.release.package.streamerz-live]
+opt-level = 3
 
 # Signals only end the program on Unix (main.rs `ended`); Windows has none to catch.
 [target.'cfg(unix)'.dependencies]
@@ -97,8 +115,8 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Foundat
     "Win32_Devices_FunctionDiscovery", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security",
     "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
 # Named for `#[implement]` (sound/wasapi.rs: told when outputs come and go); already part of `windows`.
-windows-core = "0.62"
-windows-sys = { version = "0.61.2", features = [
+windows-core = { workspace = true }
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Media",
@@ -106,12 +124,15 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Recovery",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -124,25 +145,49 @@ windows-sys = { version = "0.61.2", features = [
 embed-resource = "3.0.11"
 
 [dev-dependencies]
+# Its tests read numbers and dates the same on every machine (fmt::locale).
+streamerz-common = { path = "crates/streamerz-common", features = ["test-support"] }
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch", "wat"] }
 wat = "1"
 
 [patch.crates-io]
 tray-icon = { path = "patches/tray-icon" }
-# Falls back to Direct3D's software renderer (WARP) when no GPU can draw the window.
+# Falls back to Direct3D's software renderer (WARP) when no GPU can draw the window. An image that changes by itself
+# (crates/streamerz-live) is presented without drawing the window again, and a window with nothing to draw is no
+# longer woken at every refresh of the screen.
 gpui-pre-windows = { path = "patches/gpui-pre-windows" }
 # blocking 1.7.0 keeps idle pool threads forever, each waking twice a second (the renderer's only idle
 # wakeups on Wayland): a one-character fix lets them end after half a second of no work.
 blocking = { path = "patches/blocking" }
 # An idle X11 window drew 60 frames a second (a refresh timer that never stopped): it parks the timer
-# when nothing changes and GPUI wakes it, as on Wayland.
+# when nothing changes and GPUI wakes it, as on Wayland. An image that changes by itself (crates/streamerz-live) is
+# presented without drawing the window again, and on Wayland it is a surface of its own, under the window or over it
+# (src/linux/wayland/planes.rs): the window doesn't even present.
 gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 # The window asked for Vulkan and OpenGL at once, and opening OpenGL loads its whole driver (EGL, Mesa's
 # gallium and LLVM: about 25 MB) even when Vulkan draws: OpenGL is asked for only when Vulkan can't.
+# It also shows a picture another program made (OBS's, src/external.rs) from the graphics card's own
+# memory, which GPUI has no way to do on Linux: copying each one took a fifth of a core. Such an image changes in
+# place, or on a surface of its own: drawing the whole window anew for each new picture took another fifth.
 gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }
+# A JSON object hashes its keys with foldhash (random per process), as the crate itself does without std:
+# SipHash was a fifth of a busy chat's CPU.
+serde_json = { path = "patches/serde_json" }
 
 
 [workspace]
-members = ["frontend"]
-default-members = ["."]
+members = ["frontend", "crates/*"]
+# `cargo test`, `clippy` and `build` cover the program and its leaf crates; the window (frontend) is
+# tested on its own with `-p streamerz-frontend --features test-support`.
+default-members = [".", "crates/*"]
 resolver = "2"
+
+# One version and feature set for what the program and its crates share.
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+base64 = "0.22"
+# Import/export strings are gzipped; miniz_oxide is pure Rust.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+windows-core = "0.62"
+windows-sys = "0.61.2"

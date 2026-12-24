@@ -1,0 +1,17 @@
+{
+  "moderation_actionConnect": {
+    "message": "Conectar este chat de moderação ao Streamerz"
+  },
+  "moderation_actionDisconnect": {
+    "message": "Desconectar este chat de moderação do Streamerz"
+  },
+  "moderation_actionWaiting": {
+    "message": "Aguardando o feed de moderação desta aba"
+  },
+  "moderation_actionUnsupported": {
+    "message": "Abra antes o chat da Twitch ou a janela do chat ao vivo do YouTube."
+  },
+  "moderation_actionSetup": {
+    "message": "Não foi possível conectar. Execute a configuração de moderação no navegador no Streamerz."
+  }
+}

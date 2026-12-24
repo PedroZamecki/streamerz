@@ -248,7 +248,7 @@ impl Engine {
                     if st.kick_chatters.is_none() {
                         st.kick_chatters = Some(super::chatters::Chatters::new()?);
                     }
-                    st.kick_chatters.as_ref().unwrap().insert(&chat.user_id, &chat.user)
+                    st.kick_chatters.as_mut().unwrap().insert(&chat.user_id, &chat.user)
                 })();
                 if let Err(e) = result {
                     crate::error(format!("Kick: can't record session chatters: {e}"));
@@ -256,6 +256,7 @@ impl Engine {
                 }
             }
         }
+        self.heard_chat(chat);
         self.log_chat(chat);
         self.spoke(chat);
         crate::core::moderation_rules::check(self, chat);
@@ -265,6 +266,7 @@ impl Engine {
             let cfg = self.cfg.borrow();
             cfg.commands
                 .iter()
+                .filter(|c| commands::may_match(c, &chat.text))
                 .filter_map(|c| {
                     let enabled = c.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                     if !enabled
@@ -468,6 +470,8 @@ impl Engine {
         args.insert("userId".into(), id.into());
         args.insert("message".into(), text.into());
         args.insert("platform".into(), platform.into());
+        // Whose variables and replies these are, as every platform's own messages say.
+        args.insert("userType".into(), platform.into());
         // As Streamer.bot passes them: [{name, version, imageUrl}].
         if let Some(b) = badges.filter(Value::is_array) {
             args.insert("badges".into(), b);
@@ -4285,7 +4289,7 @@ impl Engine {
                 let broadcast = self.expand(ctx, s(o, "broadcast"));
                 // A name works too: the person who started this, or someone the chat has seen.
                 let user_id = self.youtube_channel_id(ctx, &self.expand(ctx, s(o, "userId")));
-                let duration = self.duration_number(ctx, o, "duration") as u64;
+                let duration = (self.duration_number(ctx, o, "duration") as u64).clamp(1, crate::youtube::MAX_TIMEOUT);
                 let yt = self.youtube_start();
                 ctx.args.insert("bannedUser".into(), user_id.clone().into());
                 ctx.args.insert("bannedUserName".into(), user_id.clone().into());
@@ -4493,12 +4497,29 @@ impl Engine {
                 match kick.api("GET", &format!("/channels?slug={slug}"), None).await {
                     Ok(v) if v["data"][0].is_object() => {
                         let c = &v["data"][0];
-                        let tags: Vec<String> = c["stream"]["custom_tags"]
+                        let mut tags: Vec<String> = c["stream"]["custom_tags"]
                             .as_array()
                             .into_iter()
                             .flatten()
                             .filter_map(|t| t.as_str().map(String::from))
                             .collect();
+                        // Kick's channel answer carries no tags: while the channel is live, the live
+                        // list does (offline there is no way to read them).
+                        if tags.is_empty() && c["stream"]["is_live"] == true {
+                            if let Some(uid) = c["broadcaster_user_id"].as_u64() {
+                                if let Ok(live) = kick
+                                    .api("GET", &format!("/users/livestreams?user_id={uid}"), None)
+                                    .await
+                                {
+                                    tags = live["data"][0]["tags"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|t| t.as_str().map(String::from))
+                                        .collect();
+                                }
+                            }
+                        }
                         let desc = c["channel_description"].as_str().unwrap_or("").to_string();
                         let mut put = |k: &str, x: Value| drop(ctx.args.insert(k.into(), x));
                         put("addTargetResult", true.into());
@@ -4796,6 +4817,10 @@ impl Engine {
                     .max(1)
                 };
                 let r: Result<(), String> = async {
+                    // Kick refuses a reward another app made: say so first (reading one is fine).
+                    if kind != 35108 {
+                        self.kick_reward_ours(&id)?;
+                    }
                     let body = match kind {
                         35101 | 35102 => {
                             let key = if kind == 35101 { "is_enabled" } else { "is_paused" };
@@ -4842,7 +4867,9 @@ impl Engine {
                             ] {
                                 ctx.args.insert(arg.into(), f(k));
                             }
-                            ctx.args.insert("rewardIsOurs".into(), true.into());
+                            let key = crate::rewards::key("kick", &id);
+                            let ours = self.cfg.borrow().rewards.made.iter().any(|m| m == &key);
+                            ctx.args.insert("rewardIsOurs".into(), ours.into());
                             return Ok(());
                         }
                     };
@@ -4873,10 +4900,19 @@ impl Engine {
             // 43010: Set Stream Title
             43010 => {
                 ctx.args.insert("titleSuccess".into(), false.into());
-                let title = self.expand(ctx, s(o, "title"));
-                match crate::tiktok_bridge::set_stream_title(self, &title).await {
-                    Ok(()) => drop(ctx.args.insert("titleSuccess".into(), true.into())),
-                    Err(err) => crate::error(format!("TikTok: {err}")),
+                let title = self.expand(ctx, s(o, "title")).trim().to_owned();
+                if title.is_empty() {
+                    crate::error("TikTok: title is empty".into());
+                } else if self.tiktok_connected() && self.tiktok().and_then(|t| t.room_id()).is_some() {
+                    match crate::tiktok_bridge::set_stream_title(self, &title).await {
+                        Ok(()) => drop(ctx.args.insert("titleSuccess".into(), true.into())),
+                        Err(err) => crate::error(format!("TikTok: {err}")),
+                    }
+                } else {
+                    self.change(|c| c.tiktok.next_title = title);
+                    ctx.args.insert("titleSuccess".into(), true.into());
+                    ctx.args.insert("titleSavedForNextLive".into(), true.into());
+                    crate::say("TikTok: saved title for the next live".into());
                 }
             }
             // 43011: Pin Comment
@@ -5351,9 +5387,13 @@ impl Engine {
                             Err("YouTube unban requires a single tracked ban ID".into())
                         }
                     } else {
-                        yt.ban_user_tracked("", &link.youtube, (duration > 0).then_some(duration))
-                            .await
-                            .map(drop)
+                        yt.ban_user_tracked(
+                            "",
+                            &link.youtube,
+                            (duration > 0).then_some(duration.min(crate::youtube::MAX_TIMEOUT)),
+                        )
+                        .await
+                        .map(drop)
                     };
                     match res {
                         Ok(()) => succeeded.push("youtube".into()),
@@ -6266,5 +6306,18 @@ mod tests {
 
         let neither = obj(json!({"iftttKey": "", "key": ""}));
         assert_eq!(ifttt_key(&neither), None);
+    }
+
+    #[test]
+    fn tiktok_set_stream_title_off_air_saves_next_title() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::tests::run(async {
+            let engine = super::tests::engine(json!({"actions": []}));
+            let step = json!({"title": "Friday night stream"}).as_object().cloned().unwrap();
+            let (args, _) = engine.execute_one(43010, step).await;
+            assert_eq!(args["titleSuccess"], true);
+            assert_eq!(args["titleSavedForNextLive"], true);
+            assert_eq!(engine.config().tiktok.next_title, "Friday night stream");
+        });
     }
 }

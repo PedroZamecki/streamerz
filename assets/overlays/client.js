@@ -2,6 +2,9 @@
   const C = __STREAMERZ__;
   // Opened by the overlay editor as a preview (`?preview` in the address): it shows the settings being
   // changed before they are saved, and listens for them even when the page asks for nothing else.
+  // The Stream page is a second, silent copy. Only the OBS page should
+  // send messages, change counters or run actions in response to an event.
+  const stage = new URLSearchParams(location.search).has("stage");
   const preview = new URLSearchParams(location.search).has("preview");
   const topics = new Set(), events = new Set(), handlers = Object.create(null), last = Object.create(null);
   const controls = C.controls && typeof C.controls === "object" ? C.controls : (C.controls = {});
@@ -165,8 +168,11 @@
     }
   };
   // Ask Streamerz to do something. Resolves with its answer, rejects with why it didn't.
-  const call = (op, data) =>
-    fetch(C.server + "/overlays/call", {
+  const call = (op, data) => {
+    if (stage && !["chat", "avatar", "countdown", "actions", "get"].includes(op)) {
+      return Promise.resolve({ ok: true });
+    }
+    return fetch(C.server + "/overlays/call", {
       method: "POST",
       body: JSON.stringify({ ...data, op, group: C.group, token: C.token }),
     })
@@ -175,6 +181,7 @@
         if (!r.ok) throw new Error(r.error);
         return r;
       });
+  };
   // The page's own errors go to Streamerz's log (OBS has no console to look at): what went wrong and
   // the line of the file it is on. At most twenty, and each only once.
   const lines = (document.currentScript ? document.currentScript.textContent : "").split("\n").length - 1;
@@ -264,6 +271,8 @@
   const streamerz = {
     settings: C.settings,
     group: C.group,
+    // The language Streamerz is in: "en-US", "pt-BR", as the browser names them.
+    lang: C.lang || "en-US",
     // True while the page handles what Test sent (made up): a page that keeps a count skips keeping it.
     testing: false,
     state: last,

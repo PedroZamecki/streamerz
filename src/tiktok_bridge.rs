@@ -23,7 +23,7 @@ pub const EXTENSION_ID: &str = "lhijoeeghjcohapolkfkacipklhbnecc";
 /// The extension version this Streamerz is built with: what it writes to disk, and the signed Firefox
 /// add-on it downloads. Store copies update themselves and may be newer; they work while their
 /// protocol is in [`MIN_PROTOCOL`]..=[`PROTOCOL`].
-pub const EXTENSION_VERSION: &str = "1.5.0";
+pub const EXTENSION_VERSION: &str = "1.7.0";
 /// The published Google Chrome Web Store extension ID.
 pub const CHROME_STORE_ID: &str = "anckdakmhognoancpeefjlgicihplcjc";
 /// The Chrome Web Store installation URL.
@@ -51,25 +51,73 @@ const PING_GRACE: Duration = Duration::from_secs(30);
 /// TikTok's chat box takes this many characters.
 const MAX_CHARS: usize = 150;
 
-/// Firefox's manifest: a persistent background page (an event page's socket dies when it idles).
+/// Firefox's manifest and persistent background page (an event page's socket dies when it idles).
 const FIREFOX_MANIFEST: &[u8] = include_bytes!("../assets/tiktok-extension/manifest.firefox.json");
+const FIREFOX_BG_HTML: &[u8] = include_bytes!("../assets/tiktok-extension/tiktok/background.html");
 
-const FILES: [(&str, &[u8]); 6] = [
+/// The extension built into this version: what is placed when no newer release was downloaded.
+const FILES: [(&str, &[u8]); 16] = [
     (
         "manifest.json",
         include_bytes!("../assets/tiktok-extension/manifest.json"),
     ),
-    ("bridge.js", include_bytes!("../assets/tiktok-extension/bridge.js")),
     ("icon.png", include_bytes!("../assets/tiktok-extension/icon.png")),
     (
-        "offscreen.html",
-        include_bytes!("../assets/tiktok-extension/offscreen.html"),
+        "_locales/en/messages.json",
+        include_bytes!("../assets/tiktok-extension/_locales/en/messages.json"),
     ),
     (
-        "offscreen.js",
-        include_bytes!("../assets/tiktok-extension/offscreen.js"),
+        "_locales/pt_BR/messages.json",
+        include_bytes!("../assets/tiktok-extension/_locales/pt_BR/messages.json"),
     ),
-    ("frame.js", include_bytes!("../assets/tiktok-extension/frame.js")),
+    (
+        "popup/logo.svg",
+        include_bytes!("../assets/tiktok-extension/popup/logo.svg"),
+    ),
+    (
+        "popup/model.js",
+        include_bytes!("../assets/tiktok-extension/popup/model.js"),
+    ),
+    (
+        "popup/popup.css",
+        include_bytes!("../assets/tiktok-extension/popup/popup.css"),
+    ),
+    (
+        "popup/popup.html",
+        include_bytes!("../assets/tiktok-extension/popup/popup.html"),
+    ),
+    (
+        "popup/popup.js",
+        include_bytes!("../assets/tiktok-extension/popup/popup.js"),
+    ),
+    (
+        "tiktok/background.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/background.js"),
+    ),
+    (
+        "tiktok/bridge.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/bridge.js"),
+    ),
+    (
+        "tiktok/frame.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/frame.js"),
+    ),
+    (
+        "tiktok/offscreen.html",
+        include_bytes!("../assets/tiktok-extension/tiktok/offscreen.html"),
+    ),
+    (
+        "tiktok/offscreen.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/offscreen.js"),
+    ),
+    (
+        "tiktok/protocol.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/protocol.js"),
+    ),
+    (
+        "tiktok/state.js",
+        include_bytes!("../assets/tiktok-extension/tiktok/state.js"),
+    ),
 ];
 
 /// The query keys TikTok's page sends with every webcast request (browser, device, region...), as seen
@@ -144,67 +192,20 @@ pub fn older(a: &str, b: &str) -> bool {
     }
 }
 
-/// The signed Firefox add-on of exactly [`EXTENSION_VERSION`]. Firefox installs only signed add-ons,
-/// and AMO keeps an unlisted one's file private, so dev/publish-extensions.py puts each version on a
-/// release of its own.
-pub fn firefox_xpi_url() -> String {
-    format!(
-        "https://github.com/{}/releases/download/tiktok-extension-v{EXTENSION_VERSION}/streamerz-tiktok-{EXTENSION_VERSION}.xpi",
-        crate::brand::REPO
-    )
-}
+/// Repository that publishes standalone Streamerz Bridge extension releases.
+pub const EXTENSION_REPO: &str = "PedroZamecki/streamerz-extension";
 
-fn firefox_xpi_path() -> PathBuf {
-    folder().with_file_name(format!("streamerz-tiktok-{EXTENSION_VERSION}.xpi"))
-}
-
-/// Whether `bytes` is the signed add-on of this version (Firefox checks the signature itself).
-fn firefox_xpi_ok(bytes: &[u8]) -> bool {
-    let Ok(files) = crate::zip::read(bytes, 16 << 20) else {
-        return false;
-    };
-    let signed = files
-        .iter()
-        .any(|(name, _)| name.starts_with("META-INF/") && (name.ends_with(".rsa") || name.ends_with(".sig")));
-    let manifest = files
-        .iter()
-        .find(|(name, _)| name == "manifest.json")
-        .and_then(|(_, bytes)| serde_json::from_slice::<Value>(bytes).ok())
-        .unwrap_or(Value::Null);
-    signed
-        && manifest["version"] == EXTENSION_VERSION
-        && manifest["browser_specific_settings"]["gecko"]["id"] == FIREFOX_GECKO_ID
-}
-
-/// Downloads the signed Firefox add-on (once per version) and checks it is that add-on.
+/// Downloads Firefox's own add-on: the one of our newest signed release.
 pub async fn firefox_xpi() -> Result<PathBuf, String> {
-    use crate::i18n::trf;
-    let path = firefox_xpi_path();
-    if std::fs::read(&path).is_ok_and(|bytes| firefox_xpi_ok(&bytes)) {
-        return Ok(path);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
-    }
-    let part = path.with_extension("part");
-    let got = crate::http::download(&firefox_xpi_url(), &[], &part, 16 << 20).await;
-    let bytes = std::fs::read(&part).unwrap_or_default();
-    let _ = std::fs::remove_file(&part);
-    let got = got?;
-    if got.status == 404 {
-        return Err(trf(
-            "accounts.tiktok_sending.firefox_missing",
-            &[("version", EXTENSION_VERSION)],
-        ));
-    }
-    if got.status != 200 || !got.complete || !firefox_xpi_ok(&bytes) {
-        return Err(trf(
-            "accounts.tiktok_sending.firefox_bad",
-            &[("version", EXTENSION_VERSION)],
-        ));
-    }
-    crate::fileio::write_atomic(&path, &bytes).map_err(|err| format!("{}: {err}", path.display()))?;
-    Ok(path)
+    use crate::{addons::Failure, i18n::trf};
+    crate::addons::firefox().await.map_err(|why| {
+        let version = &[("version", EXTENSION_VERSION)];
+        match why {
+            Failure::None => trf("accounts.tiktok_sending.firefox_missing", version),
+            Failure::Mismatch => trf("accounts.tiktok_sending.firefox_bad", version),
+            why => why.message().to_owned(),
+        }
+    })
 }
 
 /// A development restart reuses only the pairing explicitly created by Set up.
@@ -483,37 +484,131 @@ pub fn write_setup_page(
 }
 
 fn write_files(c: &crate::Config) -> Result<PathBuf, String> {
-    write_dir(&folder(), c, None)
+    write_dir(&folder(), c, "chromium")
 }
 
 /// Writes the Firefox copy (its own manifest) for a temporary add-on. Returns its folder.
 pub fn write_firefox_files(c: &crate::Config) -> Result<PathBuf, String> {
-    write_dir(&firefox_folder(), c, Some(FIREFOX_MANIFEST))
+    write_dir(&firefox_folder(), c, "firefox")
 }
 
-fn write_dir(dir: &std::path::Path, c: &crate::Config, manifest: Option<&[u8]>) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|err| format!("can't create {}: {err}", dir.display()))?;
-    let settings = json!({"url": server_url(c), "token": c.tiktok.bridge_token, "build": build()});
-    let config_json = settings.to_string();
-    let files = FILES
-        .iter()
-        .map(|(n, b)| {
+type Files = Vec<(String, std::borrow::Cow<'static, [u8]>)>;
+
+/// The extension's files for `browser`, of the newest version there is: the release downloaded by
+/// `addons`, or the one built into this Streamerz. An update of Streamerz never puts an older one back.
+fn files(browser: &str) -> Files {
+    let newer = crate::addons::stored(&crate::addons::BROWSER)
+        .filter(|package| package.local || older(EXTENSION_VERSION, &package.manifest.version));
+    if let Some(files) = newer.and_then(|package| unpacked(&package.file(Some(browser))?)) {
+        return files;
+    }
+    let own = |(name, data): (&'static str, &'static [u8])| (name.to_owned(), data.into());
+    if browser != "firefox" {
+        return FILES.into_iter().map(own).collect();
+    }
+    FILES
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("tiktok/offscreen."))
+        .map(|(name, data)| {
             (
-                *n,
-                if *n == "manifest.json" {
-                    manifest.unwrap_or(b)
+                name,
+                if name == "manifest.json" {
+                    FIREFOX_MANIFEST
                 } else {
-                    *b
+                    data
                 },
             )
         })
-        .chain([("config.json", config_json.as_bytes())]);
-    for (name, bytes) in files {
+        .chain([("tiktok/background.html", FIREFOX_BG_HTML)])
+        .map(own)
+        .collect()
+}
+
+/// A downloaded extension's files, when every name stays inside its folder.
+fn unpacked(archive: &[u8]) -> Option<Files> {
+    let files = crate::zip::read(archive, 8 << 20).ok()?;
+    let inside = |name: &str| {
+        name.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+    };
+    (files.iter().any(|(name, _)| name == "manifest.json")
+        && files.iter().all(|(name, _)| inside(name) && name != "config.json"))
+    .then(|| files.into_iter().map(|(name, data)| (name, data.into())).collect())
+}
+
+/// The version of the extension in the folder the browser loads it from.
+pub fn placed_version() -> Option<String> {
+    version_in(&folder()).or_else(|| version_in(&firefox_folder()))
+}
+
+/// Puts the newest extension in its folder. One running from there restarts itself with the new files
+/// when it connects again, so its connection is ended for it to do that now.
+pub fn place(e: &Rc<Engine>) {
+    let before = placed_build(&folder());
+    refresh(&e.config());
+    let running = e.tiktok_bridge.version();
+    // The same version built again here has other files.
+    let other = placed_build(&folder()) != before;
+    if e.tiktok_bridge.is_connected() && (other || placed_version().is_some_and(|placed| older(&running, &placed))) {
+        e.tiktok_bridge.restart();
+    }
+}
+
+/// Which files were written to `dir` last.
+fn placed_build(dir: &std::path::Path) -> Option<String> {
+    let settings: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    settings["build"].as_str().map(str::to_owned)
+}
+
+/// Whether the files in place aren't the ones there are now (built again here with the same version).
+pub fn behind() -> bool {
+    placed_build(&folder()).is_some_and(|placed| placed != build(&files("chromium")))
+}
+
+fn version_in(dir: &std::path::Path) -> Option<String> {
+    let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).ok()?).ok()?;
+    manifest["version"].as_str().map(str::to_owned)
+}
+
+fn write_dir(dir: &std::path::Path, c: &crate::Config, browser: &str) -> Result<PathBuf, String> {
+    write_files_to(dir, c, files(browser))
+}
+
+fn write_files_to(dir: &std::path::Path, c: &crate::Config, mut files: Files) -> Result<PathBuf, String> {
+    let safe = |path: &std::path::Path| {
+        crate::fileio::unlinked_dirs(dir, path).map_err(|err| format!("can't use {}: {err}", path.display()))
+    };
+    safe(dir)?;
+    std::fs::create_dir_all(dir).map_err(|err| format!("can't create {}: {err}", dir.display()))?;
+    let version = files
+        .iter()
+        .find(|(name, _)| name == "manifest.json")
+        .and_then(|(_, bytes)| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|manifest| manifest["version"].as_str().map(str::to_owned));
+    let mut made = build(&files);
+    // A newer extension there stays (its download may be gone): only its settings are written.
+    let local = crate::addons::local::folder(&crate::addons::BROWSER).is_some();
+    if !local && matches!((&version, &version_in(dir)), (Some(ours), Some(there)) if older(ours, there)) {
+        files.clear();
+        made = placed_build(dir).unwrap_or(made);
+    }
+    let settings = json!({"url": server_url(c), "token": c.tiktok.bridge_token, "build": made});
+    // Last: the new build in it is what tells the extension that every other file is there.
+    files.push(("config.json".into(), settings.to_string().into_bytes().into()));
+    for (name, bytes) in &files {
         let path = dir.join(name);
+        safe(path.parent().unwrap_or(dir))?;
         // Unchanged files stay as they are: the browser notices nothing.
-        if std::fs::read(&path).is_ok_and(|old| old == bytes) {
+        if std::fs::read(&path).is_ok_and(|old| old == bytes.as_ref()) {
             continue;
         }
+        crate::fileio::make_parent(&path)
+            .map_err(|err| format!("can't create parent for {}: {err}", path.display()))?;
         write_private(&path, bytes).map_err(|err| format!("can't write {}: {err}", path.display()))?;
     }
     let _ = std::fs::remove_file(dir.join("config.js"));
@@ -522,14 +617,13 @@ fn write_dir(dir: &std::path::Path, c: &crate::Config, manifest: Option<&[u8]>) 
 
 /// A fingerprint of the extension's files: the extension restarts itself when it changes (a new
 /// Streamerz wrote new ones), so the browser never runs old code against this version.
-fn build() -> String {
+fn build(files: &Files) -> String {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
-    for (name, bytes) in FILES {
+    for (name, bytes) in files {
         hash.update(name.as_bytes());
         hash.update(bytes);
     }
-    hash.update(FIREFOX_MANIFEST);
     crate::fmt::hex(&hash.finalize()[..6])
 }
 
@@ -565,7 +659,6 @@ pub fn remove(e: &Rc<Engine>) {
     e.tiktok_bridge.refusal_kind.borrow_mut().take();
     let _ = std::fs::remove_dir_all(folder());
     let _ = std::fs::remove_dir_all(firefox_folder());
-    let _ = std::fs::remove_file(firefox_xpi_path());
     let _ = std::fs::remove_file(setup_path());
 }
 
@@ -589,6 +682,7 @@ pub fn status(e: &Engine) -> Value {
         "outdated": b.is_outdated(),
         "relays": b.relays(),
         "moderationHandoff": b.supports_moderation_handoff(),
+        "telemetry": b.supports_telemetry(),
         // The ways the live is read, while it is: native, extension, browser.
         "feeds": e.tiktok().map(|t| t.feeds().iter().map(|(feed, state)| json!({
             "feed": feed.id(), "state": state.id()
@@ -631,6 +725,43 @@ impl Drop for PendingCall<'_> {
     }
 }
 
+/// What was known of the extension's TikTok page when its connection was lost, for when it comes back
+/// with that same page.
+struct Parked {
+    page: String,
+    params: Vec<(String, String)>,
+    user: String,
+    uid: String,
+    avatar: String,
+}
+
+/// The waits before the account is read again after a failure: it recovers without anyone's help.
+const REWARM: [u64; 4] = [if cfg!(test) { 1 } else { 5 }, 15, 30, 60];
+
+/// How long one try at sending a message may take. The extension keeps the answer for the next try.
+const SEND: Duration = Duration::from_secs(20);
+
+/// Why a message wasn't sent, by what can be done about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// It never left: sending it again is safe.
+    NotSent(String),
+    /// It may have reached TikTok.
+    Unknown(String),
+    /// TikTok said no.
+    Refused(String),
+    /// Only the person can fix it (log in, set the extension up).
+    NeedsPerson(String),
+}
+
+impl SendError {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NotSent(why) | Self::Unknown(why) | Self::Refused(why) | Self::NeedsPerson(why) => why,
+        }
+    }
+}
+
 /// The connected extension, if any, and what was learnt from its tab.
 #[derive(Default)]
 pub struct Bridge {
@@ -655,10 +786,22 @@ pub struct Bridge {
     relays: std::cell::Cell<bool>,
     /// The extension can explicitly hand off moderation to a signed-in TikTok tab.
     moderation_handoff: std::cell::Cell<bool>,
+    /// The extension announced `"telemetry"` in `hello.features` (protocol v2 telemetry).
+    telemetry: std::cell::Cell<bool>,
     /// Bumped whenever the connection, browser session cookie, or signed-in account changes.
     session_epoch: std::cell::Cell<u64>,
     /// Where the relayed socket's frames go, while one is open.
     relay: RefCell<Option<mpsc::Sender<Relayed>>>,
+    /// The browser run's memory of keyed requests, by its own name for it: each runs once, and asked
+    /// again gets the same answer. Empty for an extension that has none.
+    ledger: RefCell<String>,
+    /// The last account known, for what is written while it is read again.
+    last_user: RefCell<String>,
+    /// The TikTok page the extension has open (its own name for it).
+    page: RefCell<String>,
+    parked: RefCell<Option<Parked>>,
+    /// Failed reads of the account in a row.
+    rewarms: std::cell::Cell<usize>,
 }
 
 /// Validates a TikTok handle (strip leading `@`, 1..=64 ASCII alphanumeric/dot/underscore, not `.` or `..`).
@@ -826,6 +969,15 @@ impl Bridge {
         rx
     }
 
+    /// A ready extension that can send, and what it is asked.
+    #[cfg(test)]
+    pub(crate) fn test_sender(&self, ledger: &str) -> mpsc::UnboundedReceiver<String> {
+        let rx = self.test_handoff_link(true, false, "pedrozamecki", false);
+        *self.ledger.borrow_mut() = ledger.into();
+        *self.params.borrow_mut() = Some(vec![("aid".into(), "1988".into())]);
+        rx
+    }
+
     #[cfg(test)]
     pub(crate) fn test_bump_session_epoch(&self) {
         self.session_epoch.set(self.session_epoch.get().wrapping_add(1));
@@ -857,6 +1009,40 @@ impl Bridge {
     /// Whether the connected extension supports explicit native moderation handoff.
     pub fn supports_moderation_handoff(&self) -> bool {
         self.is_connected() && self.moderation_handoff.get()
+    }
+
+    /// Whether the connected extension negotiated protocol v2 telemetry (`hello_ack`/`pong`/`desktop_state`).
+    pub fn supports_telemetry(&self) -> bool {
+        self.is_connected() && self.telemetry.get()
+    }
+
+    /// A name for a message no other one had, in this run or an earlier one.
+    pub fn message_id(&self) -> String {
+        new_token()[..32].to_owned()
+    }
+
+    /// The memory of sent messages the connected browser has, if it has one. A lost answer can be asked
+    /// for again without sending twice only while it is the one the message was first sent to.
+    pub fn ledger(&self) -> Option<String> {
+        let ledger = self.ledger.borrow().clone();
+        (self.is_connected() && !ledger.is_empty()).then_some(ledger)
+    }
+
+    /// The account a message written now is for: the browser's, or the last one while it is read again.
+    pub fn writing_as(&self) -> String {
+        let user = self.user();
+        if user.is_empty() {
+            self.last_user.borrow().clone()
+        } else {
+            user
+        }
+    }
+
+    fn forget_user(&self) {
+        let user = std::mem::take(&mut *self.user.borrow_mut());
+        if !user.is_empty() {
+            *self.last_user.borrow_mut() = user;
+        }
     }
 
     pub fn serial(&self) -> u64 {
@@ -986,6 +1172,7 @@ impl Bridge {
     pub fn restart(&self) {
         if self.is_connected() {
             self.disconnect();
+            self.parked.borrow_mut().take();
             crate::say("TikTok: the browser extension disconnected".into());
         }
     }
@@ -1043,8 +1230,19 @@ impl Bridge {
         crate::tiktok::gifts::invalidate();
         // Dropping the sender ends the connection's task, which closes the socket.
         self.link.borrow_mut().take();
-        self.params.borrow_mut().take();
-        self.user.borrow_mut().clear();
+        let params = self.params.borrow_mut().take();
+        let page = std::mem::take(&mut *self.page.borrow_mut());
+        if let (Some(params), false, true, false) = (params, page.is_empty(), self.ready(), self.user().is_empty()) {
+            *self.parked.borrow_mut() = Some(Parked {
+                page,
+                params,
+                user: self.user(),
+                uid: self.uid(),
+                avatar: self.avatar(),
+            });
+        }
+        self.ledger.borrow_mut().clear();
+        self.forget_user();
         self.uid.borrow_mut().clear();
         self.avatar.borrow_mut().clear();
         self.version.borrow_mut().clear();
@@ -1055,12 +1253,29 @@ impl Bridge {
         self.refresh_pending.set(false);
         self.relays.set(false);
         self.moderation_handoff.set(false);
+        self.telemetry.set(false);
         self.session_epoch.set(self.session_epoch.get().wrapping_add(1));
         if let Some(relay) = self.relay.borrow_mut().take() {
             let _ = relay.try_send(Relayed::Closed("the extension disconnected".into()));
         }
         self.error.borrow_mut().clear();
         crate::host::changed();
+    }
+
+    /// Takes back what was known before the connection was lost, when the extension still has the same
+    /// TikTok page open. False when it is another one: everything is read again.
+    fn resume(&self, page: &str) -> bool {
+        let parked = self.parked.borrow_mut().take();
+        let Some(known) = parked.filter(|known| !page.is_empty() && known.page == page) else {
+            return false;
+        };
+        *self.page.borrow_mut() = known.page;
+        *self.params.borrow_mut() = Some(known.params);
+        *self.user.borrow_mut() = known.user;
+        *self.uid.borrow_mut() = known.uid;
+        *self.avatar.borrow_mut() = known.avatar;
+        self.ready.set(true);
+        true
     }
 
     /// Sends one raw request with an explicit timeout and no side effects on the reader's `ready` flag.
@@ -1165,6 +1380,7 @@ impl Bridge {
             return Err("TikTok's page didn't say which device it is".into());
         }
         *self.params.borrow_mut() = Some(p.clone());
+        *self.page.borrow_mut() = v["page"].as_str().unwrap_or_default().chars().take(64).collect();
         Ok(p)
     }
 
@@ -1179,6 +1395,8 @@ impl Bridge {
 }
 
 const NOT_CONNECTED: &str = "the Streamerz for TikTok extension isn't connected (Accounts > TikTok)";
+const NO_ANSWER: &str = "TikTok didn't answer";
+const LINK_LOST: &str = "the connection to the browser was lost";
 
 pub(crate) async fn gift_list(e: &Rc<Engine>, room: &str) -> Result<Value, String> {
     let b = &e.tiktok_bridge;
@@ -1276,28 +1494,76 @@ pub(crate) fn validate_message(text: &str) -> Result<(), String> {
     }
 }
 
-/// Sends `text` to the live being read, as the browser's TikTok account.
-pub async fn send_message(e: &Rc<Engine>, text: &str) -> Result<(), String> {
-    validate_message(text)?;
+/// Tries once to send `text` to the live being read, as the browser's TikTok account. `key` names this
+/// message: a second try with the same key can't post it twice (`Bridge::ledger`).
+pub async fn send_message(e: &Rc<Engine>, text: &str, key: &str) -> Result<(), SendError> {
+    validate_message(text).map_err(SendError::Refused)?;
+    let no_live = || SendError::NotSent("TikTok isn't connected to a live".into());
     if !e.tiktok_connected() {
-        return Err("TikTok isn't connected to a live".into());
+        return Err(no_live());
     }
-    let room = e
-        .tiktok()
-        .and_then(|t| t.room_id())
-        .ok_or("TikTok isn't connected to a live")?;
+    let room = e.tiktok().and_then(|t| t.room_id()).ok_or_else(no_live)?;
     let channel = crate::tiktok::clean_tiktok_channel(&e.config().tiktok.channel);
     let b = &e.tiktok_bridge;
-    let params = b.params().await?;
+    let params = match tokio::time::timeout(SEND, b.params()).await {
+        Ok(Ok(params)) => params,
+        Ok(Err(why)) if b.login_required() => return Err(SendError::NeedsPerson(why)),
+        Ok(Err(why)) => return Err(SendError::NotSent(why)),
+        Err(_) => return Err(SendError::NotSent(NO_ANSWER.into())),
+    };
     let (url, body) = chat_request(&params, &channel, &room, text, crate::templates::clock::now_ms());
-    let init = json!({"method": "POST", "headers": {"content-type": "application/json; charset=UTF-8"}, "body": body});
-    let (status, json) = b.fetch(&url, init).await?;
-    let r = answer(status, &json);
-    if r.is_err() {
-        // Read the page's query again next time, in case it was what TikTok didn't like.
-        b.params.borrow_mut().take();
+    let mut request = json!({"op": "fetch", "url": url, "init": {"method": "POST",
+        "headers": {"content-type": "application/json; charset=UTF-8"}, "body": body}});
+    if b.ledger().is_some() {
+        request["key"] = key.into();
     }
-    r
+    let reply = match b.call_raw_with_timeout(request, SEND).await {
+        Ok(reply) => reply,
+        Err(HandoffError::NotConnected) => return Err(SendError::NotSent(NOT_CONNECTED.into())),
+        Err(HandoffError::Timeout) => return Err(SendError::Unknown(NO_ANSWER.into())),
+        Err(_) => return Err(SendError::Unknown(LINK_LOST.into())),
+    };
+    let result = sent(&reply);
+    match &result {
+        Ok(()) => {
+            b.ready.set(true);
+            b.error.borrow_mut().clear();
+        }
+        Err(SendError::NeedsPerson(why)) => {
+            b.ready.set(false);
+            b.login_required.set(true);
+            *b.error.borrow_mut() = why.clone();
+            crate::host::changed();
+        }
+        // Read the page's query again next time, in case it was what TikTok didn't like.
+        Err(_) => {
+            b.params.borrow_mut().take();
+        }
+    }
+    result
+}
+
+/// What the extension's answer says became of a message.
+fn sent(reply: &Value) -> Result<(), SendError> {
+    if let Some(why) = reply["error"].as_str() {
+        let why = why.to_owned();
+        return Err(match reply["code"].as_str() {
+            Some("login_required") => SendError::NeedsPerson(why),
+            Some("not_sent") => SendError::NotSent(why),
+            _ if why.starts_with("Log in to TikTok") => SendError::NeedsPerson(why),
+            _ => SendError::Unknown(why),
+        });
+    }
+    let status = reply["status"].as_u64().unwrap_or(0);
+    let body = serde_json::from_str(reply["body"].as_str().unwrap_or("")).unwrap_or(Value::Null);
+    answer(status, &body).map_err(|why| {
+        // A status code is TikTok's word on it. Without one, nobody knows.
+        if body["status_code"].is_i64() {
+            SendError::Refused(why)
+        } else {
+            SendError::Unknown(why)
+        }
+    })
 }
 
 async fn webcast_post(e: &Rc<Engine>, endpoint: &str, mut body: Value) -> Result<(), String> {
@@ -1462,7 +1728,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
     b.login_required.set(false);
     let previous = b.user();
     b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
-    b.user.borrow_mut().clear();
+    b.forget_user();
     b.uid.borrow_mut().clear();
     b.avatar.borrow_mut().clear();
     crate::roles::clear("tiktok");
@@ -1526,6 +1792,7 @@ fn warm(e: &Rc<Engine>, serial: u64) {
                 }
                 b.error.borrow_mut().clear();
                 b.ready.set(true);
+                b.rewarms.set(0);
                 let _ = crate::tiktok::gifts::refresh(&e).await;
                 if b.serial.get() != serial || !b.is_connected() {
                     return;
@@ -1546,8 +1813,16 @@ fn warm(e: &Rc<Engine>, serial: u64) {
             }
             Err(err) => {
                 b.ready.set(false);
-                crate::warn(format!("TikTok extension: {err}"));
+                let tries = b.rewarms.get();
+                b.rewarms.set(tries + 1);
+                // Said once: the tries after it are quiet until one works.
+                if tries == 0 || b.login_required() {
+                    crate::warn(format!("TikTok extension: {err}"));
+                }
                 *b.error.borrow_mut() = err;
+                if !b.login_required() {
+                    warm_again(&e, serial, REWARM[tries.min(REWARM.len() - 1)]);
+                }
                 if !previous.is_empty() && (e.tiktok_connected() || e.tiktok_standby()) {
                     if let Some(t) = e.tiktok() {
                         t.send(crate::tiktok::TikTokCmd::Connect);
@@ -1556,8 +1831,34 @@ fn warm(e: &Rc<Engine>, serial: u64) {
             }
         }
         crate::host::changed();
+        push_desktop_state(&e);
         b.warming.set(false);
         if b.refresh_pending.replace(false) {
+            warm(&e, serial);
+        }
+    });
+}
+
+/// The same TikTok page is back: only what the lost connection cleared elsewhere is read again.
+fn resumed(e: &Rc<Engine>, serial: u64) {
+    push_desktop_state(e);
+    let e = e.clone();
+    tokio::task::spawn_local(async move {
+        let _ = crate::tiktok::gifts::refresh(&e).await;
+        if e.tiktok_bridge.serial.get() == serial && e.tiktok_bridge.is_connected() {
+            e.settle_role("tiktok");
+        }
+    });
+}
+
+/// Reads the account again in a while, unless something else got there first.
+fn warm_again(e: &Rc<Engine>, serial: u64, secs: u64) {
+    let e = e.clone();
+    let epoch = e.tiktok_bridge.session_epoch();
+    tokio::task::spawn_local(async move {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        let b = &e.tiktok_bridge;
+        if b.session_epoch() == epoch && !b.ready() && !b.login_required() {
             warm(&e, serial);
         }
     });
@@ -1588,6 +1889,43 @@ fn refusal(hello: &Value) -> Option<String> {
     }
 }
 
+/// Build the protocol v2 `desktop_state` telemetry message matching `protocol/v2.schema.json`.
+pub fn desktop_state_message(e: &Engine) -> Value {
+    let room = if e.tiktok_connected() {
+        validate_tiktok_handle(&e.config().tiktok.channel).map(|handle| json!({"handle": handle}))
+    } else {
+        None
+    };
+    let (depth, limit, state, next_send_at) = e.tiktok_queue_telemetry();
+    let twitch = usize::from(e.moderator_bridge.feed("twitch") == Some(true));
+    let youtube = usize::from(e.moderator_bridge.feed("youtube") == Some(true));
+    json!({
+        "op": "desktop_state",
+        "room": room,
+        "queue": {
+            "depth": depth,
+            "limit": limit,
+            "state": state,
+            "nextSendAt": next_send_at,
+        },
+        "moderation": {
+            "twitch": twitch,
+            "youtube": youtube,
+        },
+    })
+}
+
+/// Push `desktop_state` to the connected extension if it negotiated `"telemetry"` in `hello.features`.
+pub fn push_desktop_state(e: &Engine) {
+    let b = &e.tiktok_bridge;
+    if !b.supports_telemetry() {
+        return;
+    }
+    if let Some(link) = b.link.borrow().as_ref() {
+        let _ = link.tx.send(desktop_state_message(e).to_string());
+    }
+}
+
 /// One connection from the extension, until it closes. The first message must be its hello, with
 /// this install's token.
 pub async fn serve<S>(e: Rc<Engine>, ws: tokio_tungstenite::WebSocketStream<S>)
@@ -1614,12 +1952,29 @@ where
         crate::warn(
             "TikTok extension: refused a connection with a wrong token (set it up again in Accounts > TikTok)".into(),
         );
+        let refused = json!({"op": "hello_refused", "reason": "pairing"}).to_string();
+        let _ = sink.send(Message::Text(refused.into())).await;
+        let _ = sink.close().await;
+        return;
+    }
+    // Turned off in Settings: the browser keeps its pairing and opens nothing for it.
+    if !e.uses("tiktok") {
+        let off = json!({"op": "hello_refused", "reason": "disabled"}).to_string();
+        let _ = sink.send(Message::Text(off.into())).await;
         let _ = sink.close().await;
         return;
     }
     if let Some(why) = refusal(&hello) {
         crate::warn(format!("TikTok extension: {why}"));
         e.tiktok_bridge.note_refusal("protocol", why);
+        let refused = json!({
+            "op": "hello_refused",
+            "reason": "protocol",
+            "minimum": MIN_PROTOCOL,
+            "maximum": PROTOCOL,
+        })
+        .to_string();
+        let _ = sink.send(Message::Text(refused.into())).await;
         let _ = sink.close().await;
         return;
     }
@@ -1632,25 +1987,47 @@ where
     b.disconnect();
     let ver = hello["version"].as_str().unwrap_or("").to_string();
     *b.version.borrow_mut() = ver;
-    b.relays.set(
+    let has_feature = |name: &str| {
         hello["features"]
             .as_array()
-            .is_some_and(|f| f.iter().any(|f| f == "relay")),
-    );
-    b.moderation_handoff.set(
-        hello["features"]
-            .as_array()
-            .is_some_and(|f| f.iter().any(|f| f == "moderation_handoff")),
-    );
+            .is_some_and(|f| f.iter().any(|f| f == name))
+    };
+    let wants_telemetry = has_feature("telemetry");
+    b.relays.set(has_feature("relay"));
+    b.moderation_handoff.set(has_feature("moderation_handoff"));
+    b.telemetry.set(wants_telemetry);
+    if has_feature("once") {
+        *b.ledger.borrow_mut() = hello["ledger"].as_str().unwrap_or_default().to_owned();
+    }
+    b.rewarms.set(0);
+    if wants_telemetry {
+        let ack = json!({
+            "op": "hello_ack",
+            "protocol": PROTOCOL,
+            "minimum": MIN_PROTOCOL,
+            "maximum": PROTOCOL,
+            "features": ["telemetry", "relay", "moderation_handoff", "once", "resume"],
+        })
+        .to_string();
+        let _ = tx.send(ack);
+    }
     *b.link.borrow_mut() = Some(Link {
         tx,
         pending: HashMap::new(),
         next: 0,
         serial,
     });
-    crate::say("TikTok: the browser extension connected".into());
+    if wants_telemetry {
+        push_desktop_state(&e);
+    }
+    if b.resume(hello["resume"].as_str().unwrap_or_default()) {
+        crate::say("TikTok: the browser extension is back".into());
+        resumed(&e, serial);
+    } else {
+        crate::say("TikTok: the browser extension connected".into());
+        warm(&e, serial);
+    }
     crate::host::changed();
-    warm(&e, serial);
     let idle = tokio::time::sleep(IDLE_PING);
     tokio::pin!(idle);
     let mut pinged = false;
@@ -1678,6 +2055,15 @@ where
                         continue;
                     }
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                    if v["op"] == "ping" {
+                        if let Some(seq) = v["seq"].as_u64() {
+                            let pong = json!({"op": "pong", "seq": seq}).to_string();
+                            if sink.send(Message::Text(pong.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     if v["op"] == "session_changed" {
                         b.session_epoch.set(b.session_epoch.get().wrapping_add(1));
                         warm(&e, serial);
@@ -1830,6 +2216,124 @@ mod tests {
         common_params(&page)
     }
 
+    /// What the extension says became of a message, so nothing is posted twice nor dropped when it
+    /// could still go.
+    #[test]
+    fn a_failed_message_says_whether_it_may_have_been_posted() {
+        let said = |reply: Value| sent(&reply);
+        assert_eq!(said(json!({"status": 200, "body": "{\"status_code\":0}"})), Ok(()));
+        let not_sent = json!({"error": "TikTok's page isn't open", "code": "not_sent"});
+        assert!(matches!(said(not_sent), Err(SendError::NotSent(_))));
+        for code in ["unknown", "request_failed", "timeout"] {
+            let lost = json!({"error": "no answer", "code": code});
+            assert!(matches!(said(lost), Err(SendError::Unknown(_))), "{code}");
+        }
+        let login = json!({"error": "Log in to TikTok in this browser", "code": "login_required"});
+        assert!(matches!(said(login), Err(SendError::NeedsPerson(_))));
+        let refused = json!({"status": 200, "body": "{\"status_code\":4003,\"data\":{\"prompts\":\"muted\"}}"});
+        assert!(matches!(said(refused), Err(SendError::Refused(_))));
+        assert!(matches!(
+            said(json!({"status": 502, "body": "<html>"})),
+            Err(SendError::Unknown(_))
+        ));
+    }
+
+    type FakeExtension = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+
+    /// An extension connected to the real server side, after its hello.
+    async fn extension(e: &Rc<Engine>, resume: Option<&str>) -> FakeExtension {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let server = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
+        tokio::task::spawn_local(serve(e.clone(), server));
+        let mut ws = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
+        let mut hello = json!({"op": "hello", "token": e.config().tiktok.bridge_token, "protocol": PROTOCOL,
+            "version": EXTENSION_VERSION, "features": ["telemetry", "once", "resume"], "ledger": "run-1"});
+        if let Some(page) = resume {
+            hello["resume"] = page.into();
+        }
+        ws.send(Message::Text(hello.to_string().into())).await.unwrap();
+        ws
+    }
+
+    /// The next thing the extension is asked for within a second, past the pushes that want no answer.
+    async fn asked(ws: &mut FakeExtension) -> Option<Value> {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(1500), ws.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let message: Value = serde_json::from_str(&text).unwrap();
+                    if message["id"].is_u64() {
+                        return Some(message);
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    fn paired() -> Rc<Engine> {
+        let mut c = crate::Config::default();
+        c.tiktok.bridge_token = "ab".repeat(32);
+        Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(c).0), |_| {})
+    }
+
+    /// The link to the browser drops for a moment: with the same TikTok page still open, the account is
+    /// known at once. Another page is read from the start.
+    #[test]
+    fn the_same_page_is_taken_back_after_the_link_drops() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = paired();
+            let b = &e.tiktok_bridge;
+            let known = |b: &Bridge| {
+                *b.page.borrow_mut() = "page-1".into();
+                *b.params.borrow_mut() = Some(params());
+                b.test_account("pedrozamecki", "42");
+                b.ready.set(true);
+            };
+            let first = extension(&e, None).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(b.is_connected());
+            known(b);
+            drop(first);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!b.is_connected() && !b.ready() && b.user().is_empty());
+
+            let back = extension(&e, Some("page-1")).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(b.ready(), "nothing to read again");
+            assert_eq!((b.user().as_str(), b.uid().as_str()), ("pedrozamecki", "42"));
+            assert!(b.params.borrow().is_some() && b.ledger().is_some());
+            drop(back);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let mut other = extension(&e, Some("page-2")).await;
+            assert_eq!(asked(&mut other).await.unwrap()["op"], "page", "another page is read");
+            assert!(!b.ready() && b.user().is_empty());
+        });
+    }
+
+    /// A page that failed to load once is asked again without anyone's help.
+    #[test]
+    fn the_account_is_read_again_after_a_failure() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = paired();
+            let mut ws = extension(&e, None).await;
+            let first = asked(&mut ws).await.unwrap();
+            let failed = json!({"id": first["id"], "error": "TikTok's page didn't load", "code": "timeout"});
+            ws.send(Message::Text(failed.to_string().into())).await.unwrap();
+            assert_eq!(asked(&mut ws).await.expect("asked again")["op"], "page");
+            // A logout is the person's to fix: it isn't asked for again and again.
+            let mut ws = extension(&e, None).await;
+            let first = asked(&mut ws).await.unwrap();
+            let out = json!({"id": first["id"], "error": "Log in to TikTok", "code": "login_required"});
+            ws.send(Message::Text(out.to_string().into())).await.unwrap();
+            assert_eq!(asked(&mut ws).await, None);
+        });
+    }
+
     #[test]
     fn native_sticker_tokens_cannot_leak_into_outgoing_text() {
         assert!(validate_message("hello 🙂 :)").is_ok());
@@ -1975,26 +2479,66 @@ mod tests {
     }
 
     #[test]
-    fn the_firefox_addon_must_be_signed_and_this_version() {
-        let xpi = |version: &str, signed: bool| {
-            let mut files = vec![(
-                "manifest.json".to_owned(),
-                json!({"version": version, "browser_specific_settings": {"gecko": {"id": FIREFOX_GECKO_ID}}})
-                    .to_string()
-                    .into_bytes(),
-            )];
-            if signed {
-                files.push(("META-INF/mozilla.rsa".to_owned(), b"signature".to_vec()));
-            }
+    fn a_newer_extension_in_place_keeps_its_files_and_gets_the_settings() {
+        let dir = std::env::temp_dir().join(crate::engine::uuid());
+        let files = |version: &str| -> Files {
+            let manifest = json!({"version": version}).to_string();
+            vec![
+                ("manifest.json".into(), manifest.into_bytes().into()),
+                ("tiktok/bridge.js".into(), version.as_bytes().to_vec().into()),
+            ]
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let mut c = crate::Config::default();
+        c.tiktok.bridge_token = "one".into();
+        write_files_to(&dir, &c, files("1.9.0")).unwrap();
+        let build = |text: String| serde_json::from_str::<Value>(&text).unwrap()["build"].clone();
+        let newest = build(read("config.json"));
+        c.tiktok.bridge_token = "two".into();
+        write_files_to(&dir, &c, files("1.8.0")).unwrap();
+        assert_eq!(read("tiktok/bridge.js"), "1.9.0");
+        assert!(read("config.json").contains("two") && build(read("config.json")) == newest);
+        write_files_to(&dir, &c, files("1.10.0")).unwrap();
+        assert_eq!(read("tiktok/bridge.js"), "1.10.0");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_extension_is_never_written_through_a_link() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let (outside, dir) = (root.join("outside"), root.join("extension"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("tiktok")).unwrap();
+        let files = || -> Files { vec![("tiktok/bridge.js".into(), b"x".to_vec().into())] };
+        let c = crate::Config::default();
+        assert!(write_files_to(&dir, &c, files()).is_err());
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        assert!(write_files_to(&root.join("linked"), &c, files()).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A downloaded extension stays inside its folder and never brings its own pairing.
+    #[test]
+    fn a_downloaded_extension_is_only_its_own_files() {
+        let archive = |names: &[&str]| {
+            let files: Vec<_> = names.iter().map(|name| ((*name).to_owned(), b"{}".to_vec())).collect();
             crate::zip::write(&files).unwrap()
         };
-        assert!(firefox_xpi_ok(&xpi(EXTENSION_VERSION, true)));
-        assert!(!firefox_xpi_ok(&xpi(EXTENSION_VERSION, false)));
-        assert!(!firefox_xpi_ok(&xpi("0.0.1", true)));
-        assert!(!firefox_xpi_ok(b"<html>Not Found</html>"));
-        assert!(firefox_xpi_url().ends_with(&format!(
-            "/releases/download/tiktok-extension-v{EXTENSION_VERSION}/streamerz-tiktok-{EXTENSION_VERSION}.xpi"
-        )));
+        let good = unpacked(&archive(&[
+            "manifest.json",
+            "_locales/en/messages.json",
+            "tiktok/bridge.js",
+        ]));
+        assert_eq!(good.unwrap().len(), 3);
+        // Names that leave the folder are refused by `zip::read` itself, and `zip::write` can't make one.
+        for bad in [".hidden", "tiktok/.git/config", "a b.js", "config.json"] {
+            assert!(unpacked(&archive(&["manifest.json", bad])).is_none(), "{bad}");
+        }
+        assert!(unpacked(&archive(&["tiktok/bridge.js"])).is_none(), "no manifest");
+        assert!(unpacked(b"not a zip".as_slice()).is_none());
     }
 
     #[test]
@@ -2210,7 +2754,7 @@ mod tests {
 
         let mut c = crate::Config::default();
         c.tiktok.bridge_token = "ab".repeat(32);
-        write_dir(&dir, &c, None).unwrap();
+        write_dir(&dir, &c, "chromium").unwrap();
 
         assert!(dir.join("config.json").is_file());
         assert!(!legacy.exists());
@@ -2339,5 +2883,135 @@ mod tests {
                 assert_eq!(res, Err(HandoffError::StaleSession));
                 assert!(!bridge.supports_moderation_handoff());
             });
+    }
+
+    #[test]
+    fn protocol_v2_negotiates_hello_ack_pong_refused_and_desktop_state() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            let token = "cd".repeat(32);
+            e.change(|c| {
+                c.tiktok.bridge_token = token.clone();
+                c.tiktok.channel = "creator_live".into();
+            });
+
+            let ws_pair = || async {
+                let (client_io, server_io) = tokio::io::duplex(64 << 10);
+                let client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    client_io,
+                    tokio_tungstenite::tungstenite::protocol::Role::Client,
+                    None,
+                )
+                .await;
+                let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    server_io,
+                    tokio_tungstenite::tungstenite::protocol::Role::Server,
+                    None,
+                )
+                .await;
+                (client_ws, server_ws)
+            };
+
+            // 1. Pairing refusal sends hello_refused with reason "pairing" and never echoes token.
+            let (mut c, s) = ws_pair().await;
+            let srv = tokio::task::spawn_local(serve(e.clone(), s));
+            c.send(Message::Text(
+                json!({"op": "hello", "token": "bad-token-secret", "protocol": PROTOCOL, "version": "1.6.0", "features": ["telemetry"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let refused_msg = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let refused_json: Value = serde_json::from_str(refused_msg.to_text().unwrap()).unwrap();
+            assert_eq!(refused_json, json!({"op": "hello_refused", "reason": "pairing"}));
+            assert!(!refused_msg.to_text().unwrap().contains("bad-token-secret"));
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap();
+
+            // 2. Protocol refusal sends hello_refused with reason "protocol" and supported range.
+            let (mut c, s) = ws_pair().await;
+            let srv = tokio::task::spawn_local(serve(e.clone(), s));
+            c.send(Message::Text(
+                json!({"op": "hello", "token": token, "protocol": PROTOCOL + 1, "version": "2.0.0", "features": ["telemetry"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let proto_msg = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let proto_json: Value = serde_json::from_str(proto_msg.to_text().unwrap()).unwrap();
+            assert_eq!(
+                proto_json,
+                json!({"op": "hello_refused", "reason": "protocol", "minimum": MIN_PROTOCOL, "maximum": PROTOCOL})
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap();
+
+            // 3. Valid v2 telemetry client receives hello_ack, desktop_state, and pong for ping seq.
+            let (mut c, s) = ws_pair().await;
+            let srv = tokio::task::spawn_local(serve(e.clone(), s));
+            c.send(Message::Text(
+                json!({"op": "hello", "token": token, "protocol": PROTOCOL, "version": "1.6.0", "features": ["relay", "moderation_handoff", "telemetry"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let f1 = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ack: Value = serde_json::from_str(f1.to_text().unwrap()).unwrap();
+            assert_eq!(ack["op"], "hello_ack");
+            assert_eq!(ack["protocol"], PROTOCOL);
+            assert_eq!(ack["minimum"], MIN_PROTOCOL);
+            assert_eq!(ack["maximum"], PROTOCOL);
+            assert!(ack["features"].as_array().unwrap().iter().any(|v| v == "telemetry"));
+
+            let f2 = tokio::time::timeout(Duration::from_secs(2), c.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let state: Value = serde_json::from_str(f2.to_text().unwrap()).unwrap();
+            assert_eq!(state["op"], "desktop_state");
+            assert_eq!(state["room"], Value::Null);
+            assert_eq!(state["queue"]["limit"], 10);
+            assert_eq!(state["moderation"], json!({"twitch": 0, "youtube": 0}));
+
+            // Send ping with seq=7 and verify matching pong arrives.
+            c.send(Message::Text(json!({"op": "ping", "seq": 7}).to_string().into()))
+                .await
+                .unwrap();
+            let mut got_pong = false;
+            for _ in 0..4 {
+                let frame = tokio::time::timeout(Duration::from_secs(2), c.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if v["op"] == "pong" {
+                    assert_eq!(v, json!({"op": "pong", "seq": 7}));
+                    got_pong = true;
+                    break;
+                }
+            }
+            assert!(got_pong, "desktop must answer ping seq with pong seq");
+            assert!(e.tiktok_bridge.supports_telemetry());
+
+            let _ = c.close(None).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap();
+            assert!(!e.tiktok_bridge.supports_telemetry());
+        });
     }
 }

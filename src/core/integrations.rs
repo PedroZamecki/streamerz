@@ -116,9 +116,203 @@ fn card(id: &str, group: &str, title: &str, logo: (&str, &str), about: &str) -> 
 }
 
 // Sign-ins waiting for the browser, by provider: their attempt number and how to stop them.
+// Plus bounded in-memory local test traces (16 most recent) and in-flight test guards.
 thread_local! {
     static PENDING: RefCell<Vec<(Provider, u64, tokio::task::AbortHandle)>> = const { RefCell::new(Vec::new()) };
     static ATTEMPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_TRACES: RefCell<std::collections::VecDeque<TestTrace>> = const { RefCell::new(std::collections::VecDeque::new()) };
+    static TEST_IN_FLIGHT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone)]
+struct TestTrace {
+    id: String,
+    provider: Provider,
+    amount: f64,
+    currency: &'static str,
+    status: String,
+    trigger_code: u32,
+    trigger_name: String,
+    matched: usize,
+    skipped: usize,
+    dispatched: bool,
+    channel: String,
+}
+
+fn provider_bit(p: Provider) -> u8 {
+    match p {
+        Provider::Streamlabs => 1,
+        Provider::StreamElements => 2,
+    }
+}
+
+fn test_busy(p: Provider) -> bool {
+    TEST_IN_FLIGHT.with(|f| f.get() & provider_bit(p) != 0)
+}
+
+fn set_test_busy(p: Provider, on: bool) {
+    TEST_IN_FLIGHT.with(|f| {
+        let cur = f.get();
+        f.set(if on {
+            cur | provider_bit(p)
+        } else {
+            cur & !provider_bit(p)
+        });
+    });
+}
+
+fn parse_test_amount(val: &Value) -> Result<f64, String> {
+    let raw = match val {
+        Value::Null => return Ok(5.0),
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) if s.trim().is_empty() => return Ok(5.0),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    let Some(amount) = raw.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1_000_000.0) else {
+        return Err(tr("integrations.test.invalid_amount").into());
+    };
+    if ((amount * 100.0) - (amount * 100.0).round()).abs() > 1e-6 {
+        return Err(tr("integrations.test.invalid_amount").into());
+    }
+    Ok((amount * 100.0).round() / 100.0)
+}
+
+fn format_money(amount: f64, currency: &str) -> String {
+    let cur = currency.trim();
+    if cur.is_empty() {
+        format!("{amount:.2}")
+    } else {
+        format!("{cur} {amount:.2}")
+    }
+}
+
+fn provider_channel_label(engine: &Engine, provider: Provider) -> String {
+    let config = engine.config();
+    let oauth_name = config
+        .donations
+        .oauth(provider)
+        .account
+        .as_ref()
+        .map(|a| a.name.trim().to_owned())
+        .filter(|n| !n.is_empty());
+    let live_name = engine
+        .donations
+        .borrow()
+        .verified_identity(provider)
+        .map(|(_, n)| n.trim().to_owned())
+        .filter(|n| !n.is_empty());
+    live_name
+        .or(oauth_name)
+        .unwrap_or_else(|| tr("integrations.auth.identity_unavailable").into())
+}
+
+fn trace_snapshot(engine: &Engine, trace: &TestTrace) -> Value {
+    let (completed, failed, pending_count, first_error) = if trace.dispatched && trace.matched > 0 {
+        let history = engine.history();
+        let mut comp = 0usize;
+        let mut fail = 0usize;
+        let mut err: Option<String> = None;
+        for rec in history.iter() {
+            if rec.args.get("testCorrelationId").and_then(Value::as_str) == Some(trace.id.as_str()) {
+                if rec.outcome.errors == 0 {
+                    comp += 1;
+                } else {
+                    fail += 1;
+                    if err.is_none() {
+                        err = rec
+                            .outcome
+                            .error
+                            .as_deref()
+                            .map(|e| crate::donations::redact_secrets(e, None));
+                    }
+                }
+            }
+        }
+        (comp, fail, trace.matched.saturating_sub(comp + fail), err)
+    } else {
+        (0, 0, 0, None)
+    };
+    let overall = if !trace.dispatched {
+        trace.status.as_str()
+    } else if trace.matched == 0 {
+        "no_match"
+    } else if pending_count > 0 {
+        "pending"
+    } else if failed == 0 {
+        "passed"
+    } else if completed > 0 {
+        "partial_failure"
+    } else {
+        "failed"
+    };
+    let result_label = match overall {
+        "awaiting_confirmation" => tr("integrations.test.awaiting"),
+        "cancelled" => tr("dialogs.cancel"),
+        "no_match" => tr("integrations.test.no_match"),
+        "pending" => tr("integrations.test.pending"),
+        "passed" => tr("integrations.test.passed"),
+        "partial_failure" => tr("integrations.test.partial_failure"),
+        _ => tr("integrations.test.failed"),
+    };
+    let stages = if !trace.dispatched {
+        json!([{"stage": "sample_received", "status": overall, "detail": format_money(trace.amount, trace.currency)}])
+    } else {
+        json!([
+            {"stage": "sample_received", "status": "ok", "detail": format!("Streamerz Test ({})", format_money(trace.amount, trace.currency))},
+            {"stage": "normalized", "status": "ok", "triggerCode": trace.trigger_code, "triggerName": trace.trigger_name, "isTest": true},
+            {"stage": "matched", "status": if trace.matched > 0 { "ok" } else { "no_match" }, "matched": trace.matched, "skipped": trace.skipped},
+            {"stage": "executed", "status": if trace.matched == 0 { "skipped" } else if pending_count > 0 { "pending" } else if failed > 0 { "failed" } else { "ok" }, "completed": completed, "failed": failed, "pending": pending_count, "error": first_error},
+            {"stage": "result", "status": overall, "text": result_label}
+        ])
+    };
+    json!({
+        "accepted": true,
+        "operationId": trace.id,
+        "provider": trace.provider.slug(),
+        "channel": trace.channel,
+        "isTest": true,
+        "amount": trace.amount,
+        "currency": trace.currency,
+        "status": overall,
+        "resultText": result_label,
+        "matched": trace.matched,
+        "skipped": trace.skipped,
+        "completed": completed,
+        "failed": failed,
+        "pending": pending_count,
+        "error": first_error,
+        "stages": stages,
+        "providerDeliveryHint": tr("integrations.test.provider_delivery"),
+    })
+}
+
+fn push_trace(trace: TestTrace) {
+    TEST_TRACES.with_borrow_mut(|q| {
+        if q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back(trace);
+    });
+}
+
+fn update_trace(id: &str, f: impl FnOnce(&mut TestTrace)) {
+    TEST_TRACES.with_borrow_mut(|q| {
+        if let Some(t) = q.iter_mut().find(|t| t.id == id) {
+            f(t);
+        }
+    });
+}
+
+fn find_trace(provider: Provider, id: &str) -> Option<TestTrace> {
+    TEST_TRACES.with_borrow(|q| {
+        if id.is_empty() {
+            q.iter().rev().find(|t| t.provider == provider).cloned()
+        } else {
+            q.iter().find(|t| t.provider == provider && t.id == id).cloned()
+        }
+    })
 }
 
 pub fn pending(provider: Provider) -> bool {
@@ -130,6 +324,14 @@ pub fn pending(provider: Provider) -> bool {
 
 fn clear_pending(provider: Provider, attempt: u64) {
     PENDING.with_borrow_mut(|list| list.retain(|(p, a, _)| !(*p == provider && *a == attempt)));
+}
+
+/// The provider is being turned off: nothing more is waited for.
+pub(super) fn leave(service: &str) {
+    if let Some(provider) = Provider::from_slug(service) {
+        cancel(provider);
+        crate::core::status::clear_failure(service);
+    }
 }
 
 /// Cancel a sign-in waiting for the browser: its late answer is dropped.
@@ -163,6 +365,7 @@ pub(super) fn sign_in_with(
     method: AuthMethod,
     mut draft: crate::donations::DonationOAuth,
 ) -> Result<Value, String> {
+    super::modules::require(engine, provider.slug())?;
     if pending(provider) {
         return Err(tr("integrations.auth.wait").into());
     }
@@ -211,6 +414,9 @@ pub(super) fn sign_in_with(
 
 /// Turn a provider on (connect with what is saved) or off (stop retrying, keep the credentials).
 pub fn set_enabled(engine: &Rc<Engine>, provider: Provider, on: bool) -> Result<Value, String> {
+    if on {
+        super::modules::require(engine, provider.slug())?;
+    }
     if on && !engine.config().donations.has_credentials(provider) {
         return Err(trf("integrations.auth.nothing_saved", &[("service", provider.name())]));
     }
@@ -226,6 +432,7 @@ pub fn set_enabled(engine: &Rc<Engine>, provider: Provider, on: bool) -> Result<
 /// Forget every saved credential of a provider (sign-in, own app secret, legacy token).
 pub fn forget(engine: &Rc<Engine>, provider: Provider) {
     cancel(provider);
+    engine.donations.borrow_mut().reset_provider(provider);
     engine.change(|config| {
         let oauth = config.donations.oauth_mut(provider);
         oauth.account = None;
@@ -274,37 +481,99 @@ fn alerts_card(engine: &Rc<Engine>, provider: Provider) -> Value {
     let donations = &config.donations;
     let (name, slug) = (provider.name(), provider.slug());
     let method = donations.setup_method(provider);
-    let mut c = card(slug, "donations", name, (slug, ""), tr("integrations.alerts.about"));
+    let about = match provider {
+        Provider::Streamlabs => tr("integrations.streamlabs.about"),
+        Provider::StreamElements => tr("integrations.streamelements.about"),
+    };
+    let mut c = card(slug, "donations", name, (slug, ""), about);
     c["aliases"] = json!(["tips", "alerts", "donations"]);
     let settings = settings_button(&format!("donations_{slug}"), name);
+    let locked = crate::secrets::is_locked();
+    if locked && !donations.has_credentials(provider) {
+        c["state"] = state("locked", tr("integrations.auth.unlock"));
+        c["buttons"] = json!([
+            primary(button("accounts.unlock", tr("accounts.unlock_logins"), "lock")),
+            settings
+        ]);
+        return c;
+    }
     let account = donations.oauth(provider).account.as_ref();
-    let who = account.map(|a| a.name.trim()).filter(|n| !n.is_empty());
-    let summary = match (method, who) {
-        (AuthMethod::Hosted, Some(who)) => trf("integrations.auth.identity", &[("name", who)]),
-        (AuthMethod::LocalApp, Some(who)) => trf("integrations.auth.local_identity", &[("name", who)]),
-        (AuthMethod::Hosted, None) => tr("integrations.auth.hosted").into(),
-        (AuthMethod::LocalApp, None) => tr("integrations.auth.local_app").into(),
-        (AuthMethod::Token, _) => tr("integrations.auth.token").into(),
-    };
-    let live = {
+    let (live, session_tips, had_session, verified_name, loyalty_status) = {
         let live = engine.donations.borrow();
-        match provider {
+        let is_up = match provider {
             Provider::Streamlabs => live.streamlabs.get(),
             Provider::StreamElements => live.streamelements.get(),
-        }
+        };
+        let (tips, had) = live.session_tips(provider);
+        let verified = live
+            .verified_identity(provider)
+            .map(|(_, n)| n.trim().to_owned())
+            .filter(|n| !n.is_empty());
+        (is_up, tips, had, verified, live.loyalty_status())
+    };
+    let who = verified_name.or_else(|| account.map(|a| a.name.trim().to_owned()).filter(|n| !n.is_empty()));
+    let summary = match (method, who.as_deref()) {
+        (AuthMethod::Hosted, Some(who)) => trf("integrations.auth.identity", &[("name", who)]),
+        (AuthMethod::LocalApp, Some(who)) => trf("integrations.auth.local_identity", &[("name", who)]),
+        (AuthMethod::Token, Some(who)) => trf("integrations.auth.token_identity", &[("name", who)]),
+        (AuthMethod::Hosted, None) => tr("integrations.auth.hosted").into(),
+        (AuthMethod::LocalApp, None) => tr("integrations.auth.local_app").into(),
+        (AuthMethod::Token, None) if provider == Provider::Streamlabs => format!(
+            "{} ({})",
+            tr("integrations.auth.identity_unavailable"),
+            tr("integrations.auth.socket")
+        ),
+        (AuthMethod::Token, None) => tr("integrations.auth.token").into(),
     };
     let credentials = donations.has_credentials(provider);
     let sign_in_label = trf("integrations.auth.sign_in", &[("service", name)]);
-    let menu = if credentials || !donations.oauth(provider).client_secret.is_empty() {
-        json!([button(
+    let mut menu_items = Vec::new();
+    if credentials {
+        menu_items.push(button(
+            &format!("{slug}.test_alert"),
+            tr("integrations.test.button"),
+            "flask-conical",
+        ));
+        if provider == Provider::Streamlabs {
+            menu_items.push(button(
+                "streamlabs.recent_activity",
+                tr("integrations.activity.button"),
+                "history",
+            ));
+        } else {
+            menu_items.push(button(
+                "streamelements.loyalty_lookup",
+                tr("integrations.loyalty.button"),
+                "search",
+            ));
+        }
+    }
+    if credentials || !donations.oauth(provider).client_secret.is_empty() {
+        menu_items.push(button(
             &format!("{slug}.forget"),
             tr("integrations.auth.forget"),
-            "trash-2"
-        )])
-    } else {
-        json!([])
-    };
-    c["menu"] = menu;
+            "trash-2",
+        ));
+    }
+    c["menu"] = json!(menu_items);
+    if let Some(identity) = who.as_deref() {
+        c["identity"] = identity.into();
+    } else if credentials && provider == Provider::Streamlabs && method == AuthMethod::Token {
+        c["identity"] = tr("integrations.auth.identity_unavailable").into();
+    }
+    c["method"] = method.id().into();
+    if had_session || live {
+        let count_str = session_tips.to_string();
+        let label = if live {
+            trf("integrations.activity.session_tips", &[("count", &count_str)])
+        } else {
+            trf("integrations.activity.last_session_tips", &[("count", &count_str)])
+        };
+        c["activity"] = json!({"count": session_tips, "live": live, "label": label});
+    }
+    if provider == Provider::StreamElements && credentials {
+        c["loyalty"] = json!({"status": loyalty_status.id(), "label": tr(loyalty_status.label_key())});
+    }
     if pending(provider) {
         c["state"] = state("busy", tr("integrations.auth.wait"));
         c["detail"] = summary.into();
@@ -345,16 +614,60 @@ fn alerts_card(engine: &Rc<Engine>, provider: Provider) -> Value {
     }
     if live {
         c["state"] = state("up", tr("conns.connected"));
-        c["buttons"] = json!([
+        c["note"] = match provider {
+            Provider::Streamlabs => tr("integrations.streamlabs.kick_note"),
+            Provider::StreamElements => tr("integrations.streamelements.channel_note"),
+        }
+        .into();
+        let mut buttons = vec![
             button(&format!("{slug}.disconnect"), tr("btn.disconnect"), "unplug"),
-            settings
-        ]);
+            button(
+                &format!("{slug}.test_alert"),
+                tr("integrations.test.button"),
+                "flask-conical",
+            ),
+        ];
+        if provider == Provider::Streamlabs {
+            buttons.push(button(
+                "streamlabs.recent_activity",
+                tr("integrations.activity.button"),
+                "history",
+            ));
+        } else {
+            let mut lookup = button(
+                "streamelements.loyalty_lookup",
+                tr("integrations.loyalty.button"),
+                "search",
+            );
+            if matches!(
+                loyalty_status,
+                crate::donations::auth::LoyaltyStatus::Disabled
+                    | crate::donations::auth::LoyaltyStatus::PermissionNeeded
+            ) {
+                lookup["disabled"] = true.into();
+                lookup["tip"] = tr(loyalty_status.label_key()).into();
+            }
+            buttons.push(lookup);
+        }
+        buttons.push(settings);
+        c["buttons"] = json!(buttons);
         return c;
     }
     if let Some(failure) = super::status::failure(slug) {
         let refused = failure["kind"] == "handshake";
-        c["state"] = json!({"health": "attention", "text": tr("integrations.attention"), "tip": failure["text"]});
-        c["note"] = failure["text"].clone();
+        c["state"] = json!({
+            "health": "attention",
+            "text": if refused { tr("integrations.auth.token_refused") } else { tr("integrations.attention") },
+            "tip": failure["text"]
+        });
+        c["note"] = if refused && method == AuthMethod::Token {
+            match provider {
+                Provider::Streamlabs => tr("integrations.streamlabs.token_refused").into(),
+                Provider::StreamElements => tr("integrations.streamelements.token_refused").into(),
+            }
+        } else {
+            failure["text"].clone()
+        };
         let again = if refused && method != AuthMethod::Token {
             c["note"] = tr("integrations.auth.reconnect").into();
             primary(button(
@@ -587,7 +900,7 @@ fn pear_card(engine: &Rc<Engine>) -> Value {
 
 /// Every service's card, in the page's order. Adding a service is one more push here.
 pub(crate) fn cards(engine: &Rc<Engine>) -> Vec<Value> {
-    vec![
+    let mut cards = vec![
         spotify_card(engine),
         pear_card(engine),
         alerts_card(engine, Provider::Streamlabs),
@@ -595,7 +908,9 @@ pub(crate) fn cards(engine: &Rc<Engine>) -> Vec<Value> {
         donordrive_card(engine),
         signed_webhook_card(engine, "kofi"),
         signed_webhook_card(engine, "patreon"),
-    ]
+    ];
+    cards.retain(|card| engine.uses(card["id"].as_str().unwrap_or_default()));
+    cards
 }
 
 /// Whether a card matches a search: its name, aliases, purpose, group, and what it shows (an
@@ -680,11 +995,22 @@ pub fn read_view(engine: &Rc<Engine>, view: &Value) -> Value {
     model
 }
 
-/// Run one button of the Integrations page.
+/// Run one button of the Integrations page (without extra request fields).
 pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
+    act_req(engine, &json!({"action": action}))
+}
+
+/// Run one Integrations page action, reading optional `itemId` and `value` from `req`.
+pub fn act_req(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let action = req["action"].as_str().unwrap_or_default();
+    let item_id = req["itemId"].as_str().unwrap_or_default();
+    let value = &req["value"];
     let accepted = Ok(json!({"accepted": true}));
     if action == "clear_search" {
         return accepted;
+    }
+    if action == "accounts.unlock" {
+        return super::accounts::act(engine, "accounts", "unlock", "");
     }
     if action == "http.enable" {
         engine.change(|config| config.http.auto_start = true);
@@ -716,6 +1042,18 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     let provider = Provider::from_slug(slug).ok_or_else(|| format!("integrations has no action {action}"))?;
     match what {
         "copy_redirect" => Ok(json!({"accepted": true, "url": provider.redirect()})),
+        "open_token_page" => {
+            let url = provider.token_page_url();
+            #[cfg(not(test))]
+            crate::oauth::open_browser(url);
+            Ok(json!({"accepted": true, "url": url}))
+        }
+        "open_app_page" => {
+            let url = provider.app_page_url();
+            #[cfg(not(test))]
+            crate::oauth::open_browser(url);
+            Ok(json!({"accepted": true, "url": url}))
+        }
         "sign_in" => {
             let method = match engine.config().donations.method(provider) {
                 AuthMethod::Token => AuthMethod::Hosted,
@@ -745,8 +1083,434 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
             });
             accepted
         }
+        "test_alert" => start_test_alert(engine, provider, value),
+        "test_result" => {
+            let trace = find_trace(provider, item_id).ok_or_else(|| tr("integrations.test.not_found").to_owned())?;
+            Ok(trace_snapshot(engine, &trace))
+        }
+        "recent_activity" if provider == Provider::Streamlabs => streamlabs_recent_activity(engine),
+        "loyalty_lookup" if provider == Provider::StreamElements => {
+            streamelements_loyalty_lookup(engine, item_id, value)
+        }
         _ => Err(format!("integrations has no action {action}")),
     }
+}
+
+fn start_test_alert(engine: &Rc<Engine>, provider: Provider, value: &Value) -> Result<Value, String> {
+    if crate::secrets::is_locked() {
+        return Err(tr("preflight.issue.keyring_locked").into());
+    }
+    if !engine.config().donations.has_credentials(provider) {
+        return Err(trf("integrations.auth.nothing_saved", &[("service", provider.name())]));
+    }
+    if test_busy(provider) {
+        return Err(tr("integrations.test.busy").into());
+    }
+    let amount = parse_test_amount(&value["amount"])?;
+    let channel = provider_channel_label(engine, provider);
+    let seq = TEST_SERIAL.with(|s| {
+        let next = s.get() + 1;
+        s.set(next);
+        next
+    });
+    let op_id = format!("{}-test-{seq}", provider.slug());
+    let trace = TestTrace {
+        id: op_id.clone(),
+        provider,
+        amount,
+        currency: "USD",
+        status: "awaiting_confirmation".into(),
+        trigger_code: if provider == Provider::Streamlabs {
+            crate::donations::T_SL_DONATION
+        } else {
+            crate::donations::T_SE_TIP
+        },
+        trigger_name: String::new(),
+        matched: 0,
+        skipped: 0,
+        dispatched: false,
+        channel: channel.clone(),
+    };
+    push_trace(trace);
+    set_test_busy(provider, true);
+    let formatted = format_money(amount, "USD");
+    let test_message = tr("integrations.test.message");
+    let prompt_rx = super::prompts::report(super::prompts::Report {
+        title: trf("integrations.test.title", &[("service", provider.name())]),
+        text: tr("integrations.test.warning").into(),
+        groups: vec![json!({
+            "title": tr("integrations.test.details"),
+            "rows": [
+                {"label": tr("integrations.test.provider"), "value": provider.name()},
+                {"label": tr("integrations.test.channel"), "value": channel},
+                {"label": tr("integrations.test.sender"), "value": "Streamerz Test"},
+                {"label": tr("integrations.test.amount"), "value": formatted},
+                {"label": tr("integrations.test.message_label"), "value": test_message},
+            ]
+        })],
+        yes: tr("integrations.test.run").into(),
+        blocked: false,
+    });
+    crate::host::prompts_changed();
+    let engine_ref = engine.clone();
+    let op_id_task = op_id.clone();
+    tokio::task::spawn_local(async move {
+        let approved = prompt_rx.await.unwrap_or(false);
+        if !approved {
+            update_trace(&op_id_task, |t| t.status = "cancelled".into());
+            set_test_busy(provider, false);
+            crate::host::changed();
+            return;
+        }
+        let (code, trigger_name, matched, skipped) = crate::donations::dispatch_local_test(
+            &engine_ref,
+            provider,
+            amount,
+            &op_id_task,
+            tr("integrations.test.message"),
+        );
+        update_trace(&op_id_task, |t| {
+            t.trigger_code = code;
+            t.trigger_name = trigger_name.to_owned();
+            t.matched = matched;
+            t.skipped = skipped;
+            t.dispatched = true;
+            t.status = if matched == 0 {
+                "no_match".into()
+            } else {
+                "pending".into()
+            };
+        });
+        // Give synchronous/local action steps one turn to record completion in history.
+        tokio::task::yield_now().await;
+        set_test_busy(provider, false);
+        if let Some(trace) = find_trace(provider, &op_id_task) {
+            let snap = trace_snapshot(&engine_ref, &trace);
+            let rows: Vec<Value> = snap["stages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|st| {
+                    let stage = st["stage"].as_str().unwrap_or_default();
+                    let status = st["status"].as_str().unwrap_or_default();
+                    json!({"label": stage, "value": status})
+                })
+                .collect();
+            drop(super::prompts::report(super::prompts::Report {
+                title: trf("integrations.test.result_title", &[("service", provider.name())]),
+                text: format!(
+                    "{}\n{}",
+                    snap["resultText"].as_str().unwrap_or_default(),
+                    tr("integrations.test.provider_delivery")
+                ),
+                groups: vec![json!({"title": tr("integrations.test.stages"), "rows": rows})],
+                yes: String::new(),
+                blocked: false,
+            }));
+            crate::host::prompts_changed();
+        }
+        crate::host::changed();
+    });
+    Ok(json!({
+        "accepted": true,
+        "operationId": op_id,
+        "provider": provider.slug(),
+        "status": "awaiting_confirmation",
+        "amount": amount,
+        "currency": "USD",
+    }))
+}
+
+fn streamlabs_recent_activity(engine: &Rc<Engine>) -> Result<Value, String> {
+    if crate::secrets::is_locked() {
+        return Err(tr("preflight.issue.keyring_locked").into());
+    }
+    if !engine.config().donations.has_credentials(Provider::Streamlabs) {
+        return Err(trf("integrations.auth.nothing_saved", &[("service", "Streamlabs")]));
+    }
+    let (count, records) = {
+        let live = engine.donations.borrow();
+        (live.session_tips(Provider::Streamlabs).0, live.sl_recent_activity())
+    };
+    let rows: Vec<Value> = records
+        .iter()
+        .map(|rec| {
+            let time = crate::fmt::shown_time(&crate::fmt::local_time(rec.timestamp));
+            let amount_text = rec.amount.map(|a| format_money(a, &rec.currency)).unwrap_or_default();
+            let kind_label = if rec.is_test {
+                format!("{} ({})", rec.event_type, tr("integrations.activity.test_tag"))
+            } else {
+                rec.event_type.clone()
+            };
+            let result = if rec.matched > 0 {
+                trf("integrations.activity.matched", &[("count", &rec.matched.to_string())])
+            } else {
+                tr("integrations.test.no_match").into()
+            };
+            json!({
+                "time": time,
+                "timestamp": rec.timestamp,
+                "type": rec.event_type,
+                "label": kind_label,
+                "amount": rec.amount,
+                "currency": rec.currency,
+                "amountText": amount_text,
+                "isTest": rec.is_test,
+                "matched": rec.matched,
+                "result": result,
+                "source": rec.source,
+            })
+        })
+        .collect();
+    let report_rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "label": format!("{} - {}", r["time"].as_str().unwrap_or_default(), r["label"].as_str().unwrap_or_default()),
+                "value": format!("{} ({})", r["amountText"].as_str().unwrap_or_default(), r["result"].as_str().unwrap_or_default()),
+            })
+        })
+        .collect();
+    drop(super::prompts::report(super::prompts::Report {
+        title: tr("integrations.activity.title").into(),
+        text: if rows.is_empty() {
+            tr("integrations.activity.empty").into()
+        } else {
+            trf("integrations.activity.session_tips", &[("count", &count.to_string())])
+        },
+        groups: if report_rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({"title": tr("integrations.activity.button"), "rows": report_rows})]
+        },
+        yes: String::new(),
+        blocked: false,
+    }));
+    crate::host::prompts_changed();
+    Ok(json!({
+        "accepted": true,
+        "provider": "streamlabs",
+        "sessionTips": count,
+        "records": rows,
+    }))
+}
+
+fn streamelements_loyalty_lookup(engine: &Rc<Engine>, item_id: &str, value: &Value) -> Result<Value, String> {
+    use crate::donations::auth::{self, LoyaltyStatus};
+    if crate::secrets::is_locked() {
+        return Err(tr("preflight.issue.keyring_locked").into());
+    }
+    let donations = engine.config().donations.clone();
+    if !donations.has_credentials(Provider::StreamElements) {
+        return Err(trf("integrations.auth.nothing_saved", &[("service", "StreamElements")]));
+    }
+    let current_status = engine.donations.borrow().loyalty_status();
+    if current_status == LoyaltyStatus::Disabled {
+        return Err(tr("integrations.loyalty.disabled").into());
+    }
+    if current_status == LoyaltyStatus::PermissionNeeded {
+        return Err(tr("integrations.loyalty.permission_needed").into());
+    }
+    let raw_viewer = value["viewer"]
+        .as_str()
+        .or_else(|| (!item_id.is_empty()).then_some(item_id));
+    let channel_label = provider_channel_label(engine, Provider::StreamElements);
+    let Some(raw_viewer) = raw_viewer else {
+        // Interactive path from GPUI: ask for the viewer name in a prompt, then run the read-only lookup.
+        let prompt = super::prompts::input(
+            tr("integrations.loyalty.title").into(),
+            trf("integrations.loyalty.prompt", &[("channel", &channel_label)]),
+            String::new(),
+        );
+        crate::host::prompts_changed();
+        let engine_ref = engine.clone();
+        tokio::task::spawn_local(async move {
+            if let Ok(Some(entered)) = prompt.await {
+                if let Err(err) = run_loyalty_lookup_async(&engine_ref, &entered, auth::SE_API_BASE).await {
+                    super::prompts::notice(tr("integrations.loyalty.title").into(), err);
+                    crate::host::prompts_changed();
+                }
+            }
+        });
+        return Ok(json!({"accepted": true, "prompt": true}));
+    };
+    let viewer = auth::validate_loyalty_viewer(raw_viewer)?;
+    let engine_ref = engine.clone();
+    let viewer_task = viewer.clone();
+    tokio::task::spawn_local(async move {
+        let _ = run_loyalty_lookup_async(&engine_ref, &viewer_task, auth::SE_API_BASE).await;
+    });
+    Ok(json!({
+        "accepted": true,
+        "pending": true,
+        "provider": "streamelements",
+        "channel": channel_label,
+        "viewer": viewer,
+    }))
+}
+
+pub(crate) async fn run_loyalty_lookup_async(
+    engine: &Rc<Engine>,
+    raw_viewer: &str,
+    base_url: &str,
+) -> Result<Value, String> {
+    use crate::donations::auth::{self, LoyaltyLookup, LoyaltyStatus};
+    let viewer = auth::validate_loyalty_viewer(raw_viewer)?;
+    let donations = engine.config().donations.clone();
+    let method = donations.method(Provider::StreamElements);
+    let expected_key = engine
+        .donations
+        .borrow()
+        .account_key(Provider::StreamElements)
+        .to_owned();
+    let (token, is_oauth) = match method {
+        AuthMethod::Token => {
+            let tok = donations.legacy_token(Provider::StreamElements).to_owned();
+            if tok.is_empty() {
+                return Err(trf("integrations.auth.nothing_saved", &[("service", "StreamElements")]));
+            }
+            (tok, false)
+        }
+        AuthMethod::Hosted | AuthMethod::LocalApp => {
+            let tok = auth::access_token(engine, Provider::StreamElements, false)
+                .await
+                .map_err(|_| tr("integrations.loyalty.permission_needed").to_owned())?;
+            (tok, true)
+        }
+    };
+    // Resolve verified channel ID (never trust an unverified JWT claim).
+    let mut channel_id = engine
+        .donations
+        .borrow()
+        .verified_identity(Provider::StreamElements)
+        .map(|(id, _)| id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            donations
+                .oauth(Provider::StreamElements)
+                .account
+                .as_ref()
+                .map(|a| a.id.clone())
+                .filter(|id| !id.is_empty())
+        });
+    if channel_id.is_none() {
+        if let Ok(profile) = auth::fetch_se_channel(base_url, &token, is_oauth).await {
+            let mut live = engine.donations.borrow_mut();
+            if !live.set_verified_identity(
+                Provider::StreamElements,
+                &expected_key,
+                profile.id.clone(),
+                profile.name,
+            ) {
+                return Err(tr("integrations.loyalty.stale").into());
+            }
+            if let Some(enabled) = profile.loyalty_enabled {
+                live.set_loyalty_status(if enabled {
+                    LoyaltyStatus::Enabled
+                } else {
+                    LoyaltyStatus::Disabled
+                });
+            }
+            channel_id = (!profile.id.is_empty()).then_some(profile.id);
+        }
+    }
+    let Some(channel_id) = channel_id else {
+        return Err(tr("integrations.loyalty.no_channel").into());
+    };
+    let outcome = auth::lookup_loyalty_at(base_url, &token, is_oauth, &channel_id, &viewer).await;
+    // Discard stale responses if the active credential changed while awaiting.
+    if engine.donations.borrow().account_key(Provider::StreamElements) != expected_key {
+        return Err(tr("integrations.loyalty.stale").into());
+    }
+    let (status_key, payload) = match &outcome {
+        LoyaltyLookup::Found {
+            viewer: name,
+            points,
+            points_alltime,
+            rank,
+        } => {
+            let mut rows = vec![
+                json!({"label": tr("integrations.loyalty.viewer"), "value": name}),
+                json!({"label": tr("integrations.loyalty.points"), "value": points.to_string()}),
+            ];
+            if let Some(rank) = rank {
+                rows.push(json!({"label": tr("integrations.loyalty.rank"), "value": format!("#{rank}")}));
+            }
+            drop(super::prompts::report(super::prompts::Report {
+                title: tr("integrations.loyalty.title").into(),
+                text: provider_channel_label(engine, Provider::StreamElements),
+                groups: vec![json!({"title": tr("integrations.loyalty.result"), "rows": rows})],
+                yes: String::new(),
+                blocked: false,
+            }));
+            crate::host::prompts_changed();
+            (
+                "found",
+                json!({
+                    "accepted": true,
+                    "status": "found",
+                    "channelId": channel_id,
+                    "viewer": name,
+                    "points": points,
+                    "pointsAlltime": points_alltime,
+                    "rank": rank,
+                }),
+            )
+        }
+        LoyaltyLookup::ViewerAbsent { viewer: name } => (
+            "viewer_absent",
+            json!({"accepted": true, "status": "viewer_absent", "channelId": channel_id, "viewer": name, "message": tr("integrations.loyalty.viewer_absent")}),
+        ),
+        LoyaltyLookup::LoyaltyDisabled => {
+            engine
+                .donations
+                .borrow_mut()
+                .set_loyalty_status(LoyaltyStatus::Disabled);
+            crate::host::changed();
+            (
+                "loyalty_disabled",
+                json!({"accepted": true, "status": "loyalty_disabled", "channelId": channel_id, "message": tr("integrations.loyalty.disabled")}),
+            )
+        }
+        LoyaltyLookup::AccessDenied => {
+            engine
+                .donations
+                .borrow_mut()
+                .set_loyalty_status(LoyaltyStatus::PermissionNeeded);
+            crate::host::changed();
+            (
+                "access_denied",
+                json!({"accepted": true, "status": "access_denied", "channelId": channel_id, "message": tr("integrations.loyalty.permission_needed")}),
+            )
+        }
+        LoyaltyLookup::RateLimited => (
+            "rate_limited",
+            json!({"accepted": true, "status": "rate_limited", "channelId": channel_id, "message": tr("integrations.loyalty.rate_limited")}),
+        ),
+        LoyaltyLookup::Unavailable(why) => {
+            engine
+                .donations
+                .borrow_mut()
+                .set_loyalty_status(LoyaltyStatus::Unavailable);
+            crate::host::changed();
+            (
+                "unavailable",
+                json!({"accepted": true, "status": "unavailable", "channelId": channel_id, "message": why}),
+            )
+        }
+    };
+    if status_key != "found" {
+        drop(super::prompts::report(super::prompts::Report {
+            title: tr("integrations.loyalty.title").into(),
+            text: payload["message"].as_str().unwrap_or_default().to_owned(),
+            groups: Vec::new(),
+            yes: String::new(),
+            blocked: false,
+        }));
+        crate::host::prompts_changed();
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -1067,6 +1831,100 @@ mod tests {
             drop(config);
             engine.change(|c| c.donations.streamelements.client_id = "id".into());
             assert!(sign_in(&engine, Provider::StreamElements, AuthMethod::LocalApp).is_err());
+            for prompt in super::super::prompts::list() {
+                let _ = super::super::prompts::answer(prompt.id, Value::Null);
+            }
+        });
+    }
+
+    #[test]
+    fn test_alert_pipeline_activity_ring_and_redemption_work_end_to_end() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let mut matched_action = crate::engine::tests::action("sl-match", "SL Match", json!([]));
+            matched_action["triggers"] = json!([{"type": crate::donations::T_SL_DONATION, "min": 5.0, "max": 20.0}]);
+            let mut skipped_action = crate::engine::tests::action("sl-skip", "SL Skip", json!([]));
+            skipped_action["triggers"] = json!([{"type": crate::donations::T_SL_DONATION, "min": 50.0}]);
+            let mut se_redeem = crate::engine::tests::action("se-redeem", "SE Redeem", json!([]));
+            se_redeem["triggers"] = json!([{"type": crate::donations::T_SE_REDEMPTION}]);
+            let engine = crate::engine::tests::engine(json!({"actions": [matched_action, skipped_action, se_redeem]}));
+            engine.change(|c| {
+                c.donations.streamlabs_token = "opaque-socket-token-12345".into();
+                c.donations.streamlabs.method = Some(AuthMethod::Token);
+                c.donations.streamlabs.enabled = Some(false);
+                c.donations.streamelements_token = "eyJhbGciOi.eyJzdWIiOiIxIn0.sig_123".into();
+                c.donations.streamelements.method = Some(AuthMethod::Token);
+                c.donations.streamelements.enabled = Some(false);
+            });
+            // Allowlisted destination buttons return exact provider URLs.
+            assert_eq!(
+                act(&engine, "streamlabs.open_token_page").unwrap()["url"],
+                Provider::Streamlabs.token_page_url()
+            );
+            assert_eq!(
+                act(&engine, "streamelements.open_app_page").unwrap()["url"],
+                Provider::StreamElements.app_page_url()
+            );
+            // Invalid amount is refused before opening any confirmation.
+            assert!(act_req(
+                &engine,
+                &json!({"action": "streamlabs.test_alert", "value": {"amount": -1}})
+            )
+            .is_err());
+            assert!(act_req(
+                &engine,
+                &json!({"action": "streamlabs.test_alert", "value": {"amount": 1.234}})
+            )
+            .is_err());
+            // Opening a test alert requires confirmation and dispatches nothing until approved.
+            let started = act_req(
+                &engine,
+                &json!({"action": "streamlabs.test_alert", "value": {"amount": 10.0}}),
+            )
+            .unwrap();
+            let op_id = started["operationId"].as_str().unwrap().to_owned();
+            assert_eq!(started["status"], "awaiting_confirmation");
+            assert!(engine.history().is_empty(), "no dispatch before confirmation");
+            // Duplicate submission while waiting is rejected.
+            assert!(act_req(&engine, &json!({"action": "streamlabs.test_alert"})).is_err());
+            // Approve the confirmation prompt.
+            let prompt = super::super::prompts::list().into_iter().last().unwrap();
+            super::super::prompts::answer(prompt.id, json!(true)).unwrap();
+            crate::engine::tests::settle().await;
+            let result = act_req(&engine, &json!({"action": "streamlabs.test_result", "itemId": op_id})).unwrap();
+            assert_eq!(result["status"], "passed");
+            assert_eq!(result["isTest"], true);
+            assert_eq!(result["matched"], 1);
+            assert_eq!(result["skipped"], 1);
+            assert_eq!(result["completed"], 1);
+            assert_eq!(result["failed"], 0);
+            // Test alerts must NOT increment session tip counter, but DO appear in recent activity tagged Test.
+            assert_eq!(engine.donations.borrow().session_tips(Provider::Streamlabs).0, 0);
+            let act_res = act(&engine, "streamlabs.recent_activity").unwrap();
+            assert_eq!(act_res["sessionTips"], 0);
+            assert_eq!(act_res["records"][0]["isTest"], true);
+            // 25 live donations cap ring at 20 while counter stays exact (25).
+            for i in 0..25 {
+                crate::donations::handle_streamlabs(
+                    &engine,
+                    "donation",
+                    &json!({"from": format!("Donor{i}"), "amount": 2.0, "currency": "USD", "message": "secret-donor-msg"}),
+                );
+            }
+            assert_eq!(engine.donations.borrow().session_tips(Provider::Streamlabs).0, 25);
+            let act_res = act(&engine, "streamlabs.recent_activity").unwrap();
+            assert_eq!(act_res["records"].as_array().unwrap().len(), 20);
+            assert!(!act_res.to_string().contains("secret-donor-msg"));
+            // StreamElements store redemption trigger parses and fires 1206.
+            crate::donations::handle_streamelements(
+                &engine,
+                "redemption",
+                &json!({"username": "Buyer", "redemption": "VIP Hat", "amount": 500, "message": "yay", "_id": "r1"}),
+            );
+            crate::engine::tests::settle().await;
+            assert!(engine.history().iter().any(|h| h.name == "SE Redeem"
+                && h.args["redemptionItem"] == "VIP Hat"
+                && h.args["redemptionAmount"] == 500.0));
             for prompt in super::super::prompts::list() {
                 let _ = super::super::prompts::answer(prompt.id, Value::Null);
             }

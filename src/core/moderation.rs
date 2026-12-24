@@ -982,7 +982,11 @@ fn apply_link(engine: &Rc<Engine>, id: &str, item: &Obj) -> Result<Value, String
                     }
                 } else {
                     youtube
-                        .ban_user_tracked("", &link.youtube, (duration != 0).then_some(duration))
+                        .ban_user_tracked(
+                            "",
+                            &link.youtube,
+                            (duration != 0).then_some(duration.min(crate::youtube::MAX_TIMEOUT)),
+                        )
                         .await
                         .map(drop)
                 }
@@ -1093,7 +1097,11 @@ fn youtube_ban(engine: &Rc<Engine>, item: &Obj) -> Result<Value, String> {
             Err(tr("moderation.account_changed").into())
         } else {
             youtube
-                .ban_user_tracked("", &user, (duration != 0).then_some(duration))
+                .ban_user_tracked(
+                    "",
+                    &user,
+                    (duration != 0).then_some(duration.min(crate::youtube::MAX_TIMEOUT)),
+                )
                 .await
         };
         finish_youtube(&account, generation, result.map(drop));
@@ -2001,14 +2009,72 @@ pub fn read(engine: &Rc<Engine>) -> Result<Value, String> {
             "actions": [{"entity": "moderation_twitch_ban", "id": "ban", "label": tr("moderation.ban_title"), "icon": "plus", "needs": "none", "top": true, "enabled": !s.busy}, refresh_button, button_if(button("unban", "moderation.unban", "user", true), s.loaded && !s.busy)]
         }, kick, youtube, linked, results, requests, automod, terms, shield, super::moderation_settings::table(engine), super::moderation_chat::table(engine), super::moderation_suspicious::table(engine), super::moderation_activity::table(engine), tiktok, rules, rule_log, kick_activity]})
     });
+    if let Some(tables) = model["tables"].as_array_mut() {
+        for table in tables {
+            sign_in_first(engine, table);
+        }
+    }
     let options: Vec<_> = model["tables"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|table| json!({"id": table["kind"], "label": table["title"]}))
+        .map(|table| {
+            let (group, label) = tab(table["kind"].as_str().unwrap_or_default());
+            json!({"id": table["kind"], "group": group, "label": label.map_or(table["title"].clone(), |label| tr(label).into())})
+        })
         .collect();
-    model["tabs"] = json!({"label": tr("lists.community.show"), "selected": "moderation_twitch", "options": options});
+    model["tabs"] = json!({"label": tr("lists.community.show"), "selected": "moderation_twitch", "options": options,
+        "groups": [{"id": "twitch", "label": "Twitch", "brand": "twitch"}, {"id": "youtube", "label": "YouTube", "brand": "youtube"},
+            {"id": "kick", "label": "Kick", "brand": "kick"}, {"id": "tiktok", "label": "TikTok", "brand": "tiktok"},
+            {"id": "all", "label": tr("moderation.tab.everywhere"), "icon": "shield"}]});
     Ok(model)
+}
+
+/// A section that only works with a login says so and offers Accounts, instead of a Refresh that fails.
+fn sign_in_first(engine: &Engine, table: &mut Value) {
+    let config = engine.config();
+    let (platform, signed_in) = match table["kind"].as_str().unwrap_or_default() {
+        // What chat itself showed needs no login.
+        "moderation_activity" | "moderation_kick_activity" => return,
+        kind => match tab(kind).0 {
+            "twitch" => ("Twitch", config.twitch.broadcaster.is_some()),
+            "youtube" => ("YouTube", config.youtube.broadcaster.is_some()),
+            "kick" => ("Kick", config.kick.broadcaster.is_some()),
+            _ => return,
+        },
+    };
+    let shown = table["rows"].as_array().map_or(0, Vec::len);
+    if signed_in || (shown > 0 && table["kind"] != "moderation_shield") {
+        return;
+    }
+    table["rows"] = json!([]);
+    // What an action just did stays said; "Refresh to load" can't.
+    if table["status"]["health"] == "off" {
+        table["status"] = Value::Null;
+    }
+    table["search"] = false.into();
+    table["empty"] = crate::i18n::trf("moderation.sign_in_first", &[("platform", platform)]).into();
+    table["actions"] = json!([super::pages::accounts_button()]);
+}
+
+/// The platform a section is under and its short name there (none: its title says enough).
+fn tab(kind: &str) -> (&'static str, Option<&'static str>) {
+    match kind {
+        "moderation_twitch" => ("twitch", Some("moderation.tab.bans")),
+        "moderation_requests" => ("twitch", Some("moderation.tab.requests")),
+        "moderation_automod" => ("twitch", Some("moderation.tab.automod")),
+        "moderation_terms" => ("twitch", Some("moderation.tab.terms")),
+        "moderation_shield" => ("twitch", Some("moderation.tab.shield")),
+        "moderation_settings" => ("twitch", Some("moderation.tab.settings")),
+        "moderation_chat_settings" => ("twitch", Some("moderation.tab.chat")),
+        "moderation_suspicious" => ("twitch", Some("moderation.tab.suspicious")),
+        "moderation_activity" => ("twitch", Some("moderation.tab.activity")),
+        "moderation_youtube" => ("youtube", Some("moderation.tab.bans")),
+        "moderation_kick" => ("kick", Some("moderation.tab.bans")),
+        "moderation_kick_activity" => ("kick", Some("moderation.tab.activity")),
+        "moderation_tiktok" => ("tiktok", Some("moderation.tab.bans")),
+        _ => ("all", None),
+    }
 }
 
 /// The page as the window shows it: every tab named, and only the chosen tab's table in the answer (the
@@ -2038,6 +2104,35 @@ mod tests {
     use super::*;
 
     // The window got all seventeen tables on every read and built each one to show one.
+    #[test]
+    fn a_section_that_needs_a_login_offers_accounts_until_there_is_one() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let table = |engine: &Rc<Engine>, kind: &str| {
+            let model = read(engine).unwrap();
+            let tables = model["tables"].as_array().unwrap();
+            tables.iter().find(|table| table["kind"] == kind).unwrap().clone()
+        };
+        let engine = crate::engine::tests::engine(json!({"actions": []}));
+        for kind in [
+            "moderation_twitch",
+            "moderation_shield",
+            "moderation_settings",
+            "moderation_youtube",
+        ] {
+            let table = table(&engine, kind);
+            assert_eq!(table["rows"], json!([]), "{kind}");
+            assert_eq!(table["actions"].as_array().unwrap().len(), 1, "{kind}");
+            assert_eq!(table["actions"][0]["navigate"], "Accounts", "{kind}");
+        }
+        assert_eq!(table(&engine, "moderation_activity")["actions"], json!([]));
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|config| config.twitch.broadcaster = Some(Default::default()));
+            assert_eq!(table(&engine, "moderation_twitch")["actions"][1]["id"], "refresh");
+            assert_eq!(table(&engine, "moderation_shield")["rows"].as_array().unwrap().len(), 1);
+        });
+    }
+
     #[test]
     fn the_window_gets_only_the_chosen_tabs_table() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -2172,7 +2267,14 @@ mod tests {
             assert_eq!(model["tabs"]["selected"], tables[0]["kind"]);
             for (table, option) in tables.iter().zip(options) {
                 assert_eq!(option["id"], table["kind"]);
-                assert_eq!(option["label"], table["title"]);
+                // Each one is under a platform the window shows, so none can be out of reach.
+                let groups = model["tabs"]["groups"].as_array().unwrap();
+                assert!(groups.iter().any(|group| group["id"] == option["group"]), "{option}");
+                let kind = option["id"].as_str().unwrap();
+                assert!(
+                    option["group"] != "all" || !kind.contains("twitch") && !kind.contains("kick"),
+                    "{kind}"
+                );
                 assert!(!option["label"].as_str().unwrap().is_empty());
             }
         });

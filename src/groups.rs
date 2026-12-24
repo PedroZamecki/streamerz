@@ -411,6 +411,9 @@ pub struct Def {
     /// `20:00`, `+15m`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<String>,
+    /// What of My look it follows until it is changed: one of `core::look::KEYS` (empty: nothing).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub look: String,
 }
 
 /// The kinds a column of a `list` can be: what fits in one cell of a line.
@@ -1543,7 +1546,10 @@ pub fn values(c: &Config, group: &str) -> Obj {
     let mut out = Obj::new();
     for d in settings_defs(&meta(c, group)) {
         let v = stored.and_then(|s| s.get(&d.name)).filter(|v| d.accepts(v));
-        let mut v = v.cloned().unwrap_or(d.default.clone());
+        let mut v = v
+            .or_else(|| crate::core::look::value(c, &d))
+            .unwrap_or(&d.default)
+            .clone();
         // Rows get the cells of columns added since they were made.
         if d.kind == Kind::List {
             for row in v.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
@@ -1560,8 +1566,10 @@ pub fn values(c: &Config, group: &str) -> Obj {
     out
 }
 
-/// Replace a group's stored values. A declared variable must keep its type.
-pub fn set_values(c: &mut Config, group: &str, values: Obj) -> Result<(), String> {
+/// Replace a group's stored values. A declared variable must keep its type. One that follows My look and
+/// comes back as it was shown is not stored, so it goes on following.
+pub fn set_values(c: &mut Config, group: &str, mut values: Obj) -> Result<(), String> {
+    let shown = self::values(c, group);
     for d in settings_defs(&meta(c, group)) {
         if let Some(v) = values.get(&d.name).filter(|v| !d.accepts(v)) {
             return Err(format!(
@@ -1570,6 +1578,10 @@ pub fn set_values(c: &mut Config, group: &str, values: Obj) -> Result<(), String
                 d.kind.name(),
                 shown_value(v)
             ));
+        }
+        let stored = c.action_group_variables.get(group).and_then(|s| s.get(&d.name));
+        if stored.is_none() && !d.look.is_empty() && values.get(&d.name) == shown.get(&d.name) {
+            values.remove(&d.name);
         }
     }
     c.action_group_variables.insert(group.into(), Value::Object(values));
@@ -1954,10 +1966,17 @@ pub fn import_meta(c: &mut Config, groups: &Obj) -> Result<(), String> {
         if !overlay && !c.actions.groups.iter().any(|v| v.as_str() == Some(&g)) {
             c.actions.groups.push(g.clone().into());
         }
+        let was = self::meta(c, &g).variables;
         let stored = c.action_group_variables.entry(g.clone()).or_insert_with(|| json!({}));
         if let Some(stored) = stored.as_object_mut() {
             for d in &m.variables {
-                if !stored.get(&d.name).is_some_and(|v| d.accepts(v)) {
+                if !d.look.is_empty() {
+                    // It follows My look from now on, unless it was given a value of its own.
+                    let followed = was.iter().any(|w| w.name == d.name && !w.look.is_empty());
+                    if !followed && stored.get(&d.name) == Some(&d.default) {
+                        stored.remove(&d.name);
+                    }
+                } else if !stored.get(&d.name).is_some_and(|v| d.accepts(v)) {
                     stored.insert(d.name.clone(), d.default.clone());
                 }
             }

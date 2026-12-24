@@ -54,7 +54,7 @@
         "kind": "textStyle",
         "section": "Look",
         "default": {
-          "font": "",
+          "font": "Bowlby One",
           "size": 44,
           "weight": 800,
           "color": "#ffffff",
@@ -67,7 +67,7 @@
         "name": "background",
         "label": "Background",
         "kind": "gradient",
-        "default": "linear-gradient(90deg, #0ea5e9, #6366f1)"
+        "default": "linear-gradient(90deg, #d9402a, #b32f1c)"
       },
       {
         "name": "where",
@@ -109,7 +109,7 @@
     ],
     "template": {
       "id": "streamerz.example.scene-banner",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "requires": [
         "obs"

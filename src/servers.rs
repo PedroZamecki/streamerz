@@ -256,6 +256,8 @@ pub async fn run(e: Rc<Engine>) {
         // Opt-in: the process list is watched only while Process Started or Stopped is used.
         e.processes_sync();
         e.midi_sync();
+        // Opt-in: chat is kept for Get Recent Chat only while an action has it.
+        e.recent_chat_sync();
         tokio::select! {
             changed = rx.changed() => {
                 if changed.is_err() {
@@ -441,16 +443,14 @@ async fn custom_server(e: Rc<Engine>, s: Obj) {
     let port = s.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
     let name = field(&s, "name").to_string();
     let err_key = format!("server.custom:{name}");
-    let l = match TcpListener::bind((addr.as_str(), port)).await {
-        Ok(l) => l,
-        Err(err) => {
-            crate::error::record_active(
-                err_key,
-                crate::error::StreamerzError::custom_server_start(&name, &addr, port, &err.to_string()),
-            );
-            return;
-        }
-    };
+    let l = crate::listen::until_bound(
+        async || TcpListener::bind((addr.as_str(), port)).await,
+        |err| {
+            let error = crate::error::StreamerzError::custom_server_start(&name, &addr, port, &err.to_string());
+            crate::error::record_active(err_key.clone(), error);
+        },
+    )
+    .await;
     crate::error::clear_active(&err_key);
     crate::say(format!(
         "custom server {name} on ws://{addr}:{port}{}",
@@ -459,8 +459,7 @@ async fn custom_server(e: Rc<Engine>, s: Obj) {
     let mut open = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept(), if open.len() < MAX_WEBSOCKET_CLIENTS => {
-                let Ok((tcp, peer)) = accepted else { continue };
+            (tcp, peer) = crate::listen::accept(&l), if open.len() < MAX_WEBSOCKET_CLIENTS => {
                 let (e, s) = (e.clone(), s.clone());
                 open.spawn_local(async move {
                     let allowed = e.config().websockets.allowed_origins.clone();
@@ -637,6 +636,23 @@ fn error(id: &Value, msg: &str) -> Value {
     crate::error::StreamerzError::from_message(msg).to_json_response(id)
 }
 
+/// The catalog lists StreamerzCatalog gives out.
+const CATALOG_KEYS: &[&str] = &[
+    "obs.scenes",
+    "obs.sources",
+    "obs.outputs",
+    "twitch.rewards",
+    "kick.rewards",
+    "sound.devices",
+    "voices",
+    "ai.agents",
+    "ai.models",
+    "tiktok.gifts",
+    "midi.inputs",
+    "midi.outputs",
+    "youtube.broadcasts",
+];
+
 /// Streamer.bot permits ordinary requests when authentication is optional.
 fn privileged(kind: &str) -> bool {
     kind.starts_with("Streamerz")
@@ -674,7 +690,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         "StreamerzAnswerPrompt" => match req["promptId"]
             .as_u64()
             .ok_or_else(|| "promptId: an integer".to_owned())
-            .and_then(|prompt| crate::core::prompts::answer(prompt, req["value"].clone()))
+            .and_then(|prompt| crate::core::prompts::answer_from(prompt, req["value"].clone(), private_pipe))
         {
             Ok(()) => ok(&id, json!({"answered": true})),
             Err(message) => error(&id, &message),
@@ -930,16 +946,20 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         "StreamerzCoreAction" => {
             let result = if crate::core::setup::supports(get("domain")) {
                 crate::core::setup::act(e, get("action"), get("itemId"), &req["value"])
+            } else if matches!(get("domain"), "integrations" | "donations") {
+                crate::core::integrations::act_req(e, req)
             } else if crate::core::sections::supports(get("domain")) {
                 crate::core::sections::act(e, get("domain"), get("action"))
             } else if crate::core::actions::supports(get("domain")) {
                 crate::core::actions::act(e, req)
             } else if crate::core::templates::supports(get("domain")) {
                 crate::core::templates::act(e, req)
+            } else if crate::core::overlay_generator::supports(get("domain")) {
+                crate::core::overlay_generator::act(e, req)
             } else if crate::core::overlays::supports(get("domain")) && crate::core::overlays::is_press(get("action")) {
                 crate::core::overlays::press(e, req)
             } else if crate::core::overlays::supports(get("domain")) {
-                crate::core::overlays::act(e, get("action"), get("itemId"))
+                crate::core::overlays::act_req(e, req)
             } else if crate::core::rewards::supports(get("domain")) {
                 crate::core::rewards::act(e, get("action"), get("itemId"))
             } else if crate::core::sounds::supports(get("domain")) {
@@ -949,9 +969,13 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             } else if crate::core::moderation::supports(get("domain")) {
                 crate::core::moderation::act(e, get("action"), get("itemId"))
             } else if crate::core::stream::supports(get("domain")) {
-                crate::core::stream::act(e, get("action"))
+                crate::core::stream::act_req(e, req)
             } else if crate::core::accounts::supports(get("domain")) || get("domain") == "connections" {
                 crate::core::accounts::act(e, get("domain"), get("action"), get("itemId"))
+            } else if get("domain") == "ai_assistant" {
+                crate::core::ai_assistant::act(e, get("action"), &req["value"], private_pipe)
+            } else if get("domain") == "command_palette" {
+                crate::core::command_palette::act(e, get("action"), &req["value"])
             } else {
                 crate::core::pages::act(e, get("domain"), get("action"), get("itemId"))
             };
@@ -959,6 +983,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Ok(value) => ok(&id, value),
                 Err(message) => error(&id, &message),
             }
+        }
+        // Only the window can tell the assistant to stop asking.
+        "StreamerzCoreSetting" if !private_pipe && get("key") == "ai_approval" && req["value"] == 2 => {
+            error(&id, crate::i18n::tr("ai.gate.window"))
         }
         "StreamerzCoreSetting" => match crate::core::sections::set(e, get("domain"), get("key"), &req["value"]) {
             Ok(value) => ok(&id, value),
@@ -1148,7 +1176,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             };
             if !crate::engine::chatlog::PLATFORMS.contains(&platform.as_str()) && platform != "all" {
                 error(&id, &format!("unknown platform '{platform}'"))
-            } else if platform != "all" && !e.chat_connected(&platform) && !e.dev() {
+            } else if platform != "all" && !e.chat_connected(&platform) && !e.chat_writable(&platform) && !e.dev() {
                 error(&id, &format!("{platform} is not connected"))
             } else {
                 e.send_chat(&platform, msg, bot);
@@ -1359,13 +1387,70 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Err(msg) => error(&id, &msg),
         },
         "StreamerzTikTokGifts" => ok(&id, crate::tiktok::gifts::status()),
-        "StreamerzActionHistory" => ok(
-            &id,
-            json!({"runs":e.history().iter().rev().map(|record|
-            json!({"actionId":record.action_id,"name":record.name,"queuedAt":record.queued_at,
-                "durationMs":record.ms,"outcome":record.outcome,"executionStatus":record.outcome.status()})
-        ).collect::<Vec<_>>()}),
-        ),
+        // The latest runs first: `actionId` keeps one action's, `limit` caps them, `args` adds the
+        // arguments each started and ended with.
+        "StreamerzActionHistory" => {
+            let action = get("actionId");
+            let limit = req["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
+            let with_args = req["args"] == true;
+            ok(
+                &id,
+                json!({"runs":e.history().iter().rev().filter(|record| action.is_empty() || record.action_id == action)
+                .take(limit).map(|record| {
+                    let mut run = json!({"actionId":record.action_id,"name":record.name,"queuedAt":record.queued_at,
+                        "durationMs":record.ms,"outcome":record.outcome,"executionStatus":record.outcome.status()});
+                    if with_args {
+                        run["args"] = Value::Object(record.args.clone());
+                        run["after"] = Value::Object(record.after.clone());
+                    }
+                    run
+                }).collect::<Vec<_>>()}),
+            )
+        }
+        // The lists the connections already found (OBS scenes, rewards, voices...): one by `key`, or all.
+        "StreamerzCatalog" => {
+            let list = |key: &str| {
+                crate::core::ai_assistant::once::list(&e.config(), key);
+                json!(crate::catalog::get(key)
+                    .into_iter()
+                    .map(|(id, name)| json!({"id": id, "name": name}))
+                    .collect::<Vec<_>>())
+            };
+            match get("key") {
+                "" => ok(
+                    &id,
+                    json!({"lists": CATALOG_KEYS.iter().map(|key| (key.to_string(), list(key))).collect::<serde_json::Map<_, _>>()}),
+                ),
+                key if CATALOG_KEYS.contains(&key) => ok(&id, json!({"key": key, "items": list(key)})),
+                key => error(&id, &format!("no list {key}; one of {}", CATALOG_KEYS.join(", "))),
+            }
+        }
+        // What the assistant would be shown of a page: the redacted packet, its summary and size.
+        "StreamerzAiContext" => {
+            let domain = match get("domain") {
+                "" => crate::core::navigation::domain(&e.config().window.tab),
+                domain => domain.to_owned(),
+            };
+            match crate::core::ai_context::collect(e, &domain, &req["view"], 0) {
+                Ok(packet) => ok(
+                    &id,
+                    json!({"domain": packet.domain, "summary": packet.summary,
+                    "withheld": packet.withheld, "bytes": packet.json.len(), "packet": serde_json::from_str::<Value>(&packet.json).unwrap_or_default()}),
+                ),
+                Err(crate::core::ai_context::Refused(message)) => error(&id, &message),
+            }
+        }
+        // The assistant's MCP server says a call finished (see StreamerzAssistantGate).
+        "StreamerzAssistantDone" => {
+            match crate::core::ai_assistant::done(e, get("token"), get("callId"), req["ok"] != false, get("summary")) {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzRecipes" => match crate::core::ai_assistant::recipes_for_agents(e, get("recipe")) {
+            Ok(value) => ok(&id, value),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzCountdown" => {
             let clock_id = get("clockId");
             match crate::templates::clock::get(&e.config(), clock_id, crate::templates::clock::now_ms()) {
@@ -1570,13 +1655,24 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 None => error(&id, &format!("no trigger {t}")),
             }
         }
-        // Dev mode only: the log's last lines (up to `lines`, default 50).
-        "GetLog" if e.dev() => {
-            let n = req.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize;
-            ok(&id, json!({"lines": crate::log_tail_tagged(n)}))
+        // The log's last lines (up to `lines`, default 50). `level` (debug, info, warn, error) keeps
+        // that level and above and `since` (unix seconds) the newer ones, as objects.
+        "GetLog" => {
+            let n = req.get("lines").and_then(Value::as_u64).unwrap_or(50).min(2000) as usize;
+            let level = req["level"].as_str().unwrap_or_default();
+            let since = req["since"].as_i64();
+            if level.is_empty() && since.is_none() {
+                ok(&id, json!({"lines": crate::log_tail_tagged(n)}))
+            } else {
+                let level = crate::Level::ALL
+                    .into_iter()
+                    .find(|lv| lv.tag().eq_ignore_ascii_case(level))
+                    .unwrap_or(crate::Level::Debug);
+                ok(&id, json!({"entries": crate::log_lines(n, level, since.unwrap_or(0))}))
+            }
         }
-        // Dev mode only: what's connected, and how much is set up.
-        "GetStatus" if e.dev() => {
+        // What's connected, and how much is set up.
+        "GetStatus" => {
             let c = e.config();
             ok(
                 &id,
@@ -2051,25 +2147,17 @@ pub(crate) fn obs_quickstart(e: &Rc<Engine>, req: &Value, private_pipe: bool) ->
 }
 
 async fn websocket(e: Rc<Engine>, s: WsSettings) {
-    let reserved = if crate::brand::IS_DEV {
-        crate::take_dev_listener(s.port)
-    } else {
-        None
-    };
-    let listener = match reserved {
+    let bind = async || match crate::take_dev_listener(s.port).filter(|_| crate::brand::IS_DEV) {
         Some(reserved) => TcpListener::from_std(reserved),
         None => TcpListener::bind((s.address.as_str(), s.port)).await,
     };
-    let l = match listener {
-        Ok(l) => l,
-        Err(err) => {
-            crate::error::record_active(
-                "server.websocket",
-                crate::error::StreamerzError::websocket_server_start(&s.address, s.port, &err.to_string()),
-            );
-            return;
-        }
-    };
+    let l = crate::listen::until_bound(bind, |err| {
+        crate::error::record_active(
+            "server.websocket",
+            crate::error::StreamerzError::websocket_server_start(&s.address, s.port, &err.to_string()),
+        );
+    })
+    .await;
     crate::error::clear_active("server.websocket");
     crate::say(format!(
         "WebSocket server on ws://{}:{}{}",
@@ -2080,8 +2168,7 @@ async fn websocket(e: Rc<Engine>, s: WsSettings) {
     let mut open = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept(), if open.len() < MAX_WEBSOCKET_CLIENTS => {
-                let Ok((tcp, _)) = accepted else { continue };
+            (tcp, _) = crate::listen::accept(&l), if open.len() < MAX_WEBSOCKET_CLIENTS => {
                 let (e, s, id) = (e.clone(), s.clone(), next_websocket_id());
                 open.spawn_local(async move {
                     if let Err(err) = connection(&e, &s, tcp, id).await {
@@ -2138,6 +2225,7 @@ async fn platform_api(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
         .flatten()
         .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
         .collect();
+    crate::core::modules::require(e, req["platform"].as_str().unwrap_or_default())?;
     match req["platform"].as_str().unwrap_or_default() {
         "twitch" => {
             let twitch = e.twitch().ok_or("Twitch isn't connected")?;
@@ -2192,6 +2280,7 @@ async fn platform_api(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 pub(crate) async fn search_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let platform = req["platform"].as_str().unwrap_or_default();
     let query = req["query"].as_str().unwrap_or_default().trim();
+    crate::core::modules::require(e, platform)?;
     let found = if query.is_empty() {
         Vec::new()
     } else if platform == "tiktok" {
@@ -2217,6 +2306,7 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
             "{kind} is refused: a picture from OBS can hold a camera, a desktop or a private window. Use obs_stage_shot for a picture of the scene made from its layout."
         ));
     }
+    crate::core::modules::require(e, "obs")?;
     if e.obs().is_none() && e.config().obs.connections.is_empty() {
         return Err("No OBS connection is set up".into());
     }
@@ -2228,6 +2318,16 @@ pub(crate) async fn obs_request(e: &Rc<Engine>, req: &Value) -> Result<Value, St
         .unwrap_or(json!({}));
     let response = e.obs_start().send_request(connection, kind, data).await?;
     Ok(json!({"responseData": response}))
+}
+
+/// The parts of Streamerz in OBS and the browser: `op` list, check, install (also updates) or restore.
+async fn addons_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    let op = req["op"].as_str().unwrap_or("list");
+    if op == "list" {
+        return Ok(json!({"addons": crate::core::addons::model(e)}));
+    }
+    let id = req["addon"].as_str().unwrap_or_default();
+    Ok(json!({"addon": crate::core::addons::run(e, id, op).await?}))
 }
 
 pub(crate) async fn pear_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
@@ -2285,6 +2385,7 @@ pub(crate) async fn pear_request(e: &Rc<Engine>, req: &Value) -> Result<Value, S
 }
 
 pub(crate) async fn spotify_request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
+    crate::core::modules::require(e, "spotify")?;
     let music = e.music();
     match req["request"].as_str().unwrap_or("") {
         "StreamerzSpotifyLocal" => Ok(json!({"track": crate::spotify::local::current().await?, "source": "local"})),
@@ -2322,6 +2423,15 @@ pub(crate) async fn request(e: &Rc<Engine>, req: &Value, auth_required: bool, au
 
 /// Share application rules while keeping credentials on the private pipe.
 async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool, private_pipe: bool) -> Value {
+    let run = dispatch_request(e, req, auth_required, authed, private_pipe);
+    // A call of the assistant the streamer already agreed to doesn't ask the same again.
+    match crate::core::ai_assistant::approved(req) {
+        Some(agreed) => crate::core::prompts::agreed_to(agreed, Box::pin(run)).await,
+        None => run.await,
+    }
+}
+
+async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool, private_pipe: bool) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let kind = req.get("request").and_then(Value::as_str).unwrap_or("");
     if auth_required && !authed && privileged(kind) {
@@ -2420,6 +2530,21 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             }
             answer_for(e, req, authed, private_pipe).unwrap_or_else(|| json!({"id": id}))
         }
+        "StreamerzModules" => {
+            let done = match (req["module"].as_str(), req["on"].as_bool()) {
+                (Some(module), Some(on)) => crate::core::modules::switch(e, module, on),
+                (None, None) => Ok(()),
+                _ => Err("module and on go together".into()),
+            };
+            match done {
+                Ok(()) => ok(&id, json!({"modules": crate::core::modules::model(e)})),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzAddons" => match addons_request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzSetupBackup" => match crate::core::obs_setup::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
@@ -2432,10 +2557,66 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        "StreamerzCoreView" if req["domain"] == "stream" && !private_pipe => {
+            if req["refresh"] == true {
+                crate::core::stream::refresh_obs(e).await;
+            }
+            let mut read = req.clone();
+            read["peek"] = true.into();
+            match crate::core::view::read_request(e, &read) {
+                Ok(fields) => ok(&id, fields),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzStudioFrame" => {
+            if !private_pipe || req["from"] == "mcp" || req["mcp"] == true {
+                error(&id, "StreamerzStudioFrame is only available on the local window pipe")
+            } else {
+                match crate::core::obs_studio::frame(e, req).await {
+                    Ok(fields) => ok(&id, fields),
+                    Err(message) => error(&id, &message),
+                }
+            }
+        }
+        "StreamerzCoreAction"
+            if req["domain"] == "overlays" && matches!(req["action"].as_str(), Some("test" | "send_open")) =>
+        {
+            match crate::core::overlays::test_req(e, req).await {
+                Ok(fields) => ok(&id, fields),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzCoreAction"
+            if req["domain"].as_str() == Some(crate::core::stream::DOMAIN)
+                && crate::core::stream::is_async_action(req["action"].as_str().unwrap_or_default()) =>
+        {
+            match crate::core::stream::act_async(e, req, private_pipe).await {
+                Ok(fields) => ok(&id, fields),
+                Err(message) => crate::error::StreamerzError::refused(&message).to_json_response(&id),
+            }
+        }
         "StreamerzPreflight" => match crate::core::preflight::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        // The assistant's MCP server asks before each call: let through, asked in the window, or
+        // refused. It may wait for the streamer's answer.
+        "StreamerzAssistantGate" => {
+            let text = |key: &str| req[key].as_str().unwrap_or_default();
+            match crate::core::ai_assistant::gate(e, text("token"), text("tool"), &req["arguments"]).await {
+                Ok(value) => ok(&id, value),
+                Err(message) => error(&id, &message),
+            }
+        }
+        "StreamerzKickFollows" if req["op"].as_str() == Some("test_relay") => {
+            match crate::kick::follows::test_relay(e).await {
+                Ok(report) => ok(
+                    &id,
+                    json!({"report": report, "status": crate::kick::follows::status_snapshot(e)}),
+                ),
+                Err(message) => error(&id, &message),
+            }
+        }
         "StreamerzConnectors" | "StreamerzObsRequest" => {
             if kind == "StreamerzConnectors" {
                 ok(&id, connectors(e))
@@ -2515,6 +2696,36 @@ async fn connection(e: &Rc<Engine>, s: &WsSettings, tcp: TcpStream, conn: u64) -
     serve_api(e, s, ws, conn, route, local_peer).await
 }
 
+/// Requests one connection may have running at once.
+const IN_FLIGHT: usize = 32;
+
+/// A reply as a client without moderation access may see it: no browser feeds, held YouTube
+/// messages or raid details.
+fn public_reply(mut reply: Value, moderation_access: bool) -> Value {
+    if !moderation_access {
+        if let Some(chat) = reply.get_mut("chat").and_then(Value::as_object_mut) {
+            chat.remove("browserFeeds");
+        }
+        if let Some(held) = reply
+            .get_mut("chat")
+            .and_then(|chat| chat.get_mut("held"))
+            .and_then(Value::as_array_mut)
+        {
+            held.retain(|message| message["platform"] != "youtube");
+        }
+        for path in ["/chat/lines", "/card/messages"] {
+            if let Some(lines) = reply.pointer_mut(path).and_then(Value::as_array_mut) {
+                for line in lines.iter_mut().filter_map(Value::as_object_mut) {
+                    line.remove("raidTag");
+                    line.remove("raidSource");
+                    line.remove("raidChannel");
+                }
+            }
+        }
+    }
+    reply
+}
+
 async fn serve_api(
     e: &Rc<Engine>,
     s: &WsSettings,
@@ -2544,10 +2755,16 @@ async fn serve_api(
     let _subscription = Subscription(e, conn);
     let mut subs = events::Subs::new();
     let mut authed = false;
+    // Requests answer as they finish, so a slow one (a download, a question waiting for the streamer)
+    // never holds up the next: up to IN_FLIGHT at a time, then reading waits for one to end.
+    let mut running = futures_util::stream::FuturesUnordered::new();
     let session = async {
         loop {
             tokio::select! {
-                m = stream.next() => {
+                Some((reply, moderation_access)) = running.next(), if !running.is_empty() => {
+                    send_websocket(&mut sink, text(public_reply(reply, moderation_access))).await?;
+                }
+                m = stream.next(), if running.len() < IN_FLIGHT => {
                     let t = match m {
                         Some(Ok(Message::Text(t))) => t,
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
@@ -2570,7 +2787,7 @@ async fn serve_api(
                         return Ok(());
                     }
                     let moderation_access = (local_peer && route == WebSocketRoute::Api) || (s.enable_auth && authed);
-                    let mut reply = match kind {
+                    let reply = match kind {
                         "StreamerzChat" if !moderation_access
                             && (matches!(req["op"].as_str(), Some("browser_setup" | "quick")) || (req["op"] == "held" && req["platform"] == "youtube")) =>
                         {
@@ -2600,26 +2817,15 @@ async fn serve_api(
                                 None => error(&id, "no window"),
                             } }
                         }
-                        _ => dispatch(e, &req, s.enable_auth, authed, false).await,
+                        _ => {
+                            let (e, enable_auth) = (e.clone(), s.enable_auth);
+                            running.push(Box::pin(async move {
+                                (dispatch(&e, &req, enable_auth, authed, false).await, moderation_access)
+                            }) as std::pin::Pin<Box<dyn std::future::Future<Output = (Value, bool)>>>);
+                            continue;
+                        }
                     };
-                    if !moderation_access {
-                        if let Some(chat) = reply.get_mut("chat").and_then(Value::as_object_mut) {
-                            chat.remove("browserFeeds");
-                        }
-                        if let Some(held) = reply.get_mut("chat").and_then(|chat| chat.get_mut("held")).and_then(Value::as_array_mut) {
-                            held.retain(|message| message["platform"] != "youtube");
-                        }
-                        for path in ["/chat/lines", "/card/messages"] {
-                            if let Some(lines) = reply.pointer_mut(path).and_then(Value::as_array_mut) {
-                                for line in lines.iter_mut().filter_map(Value::as_object_mut) {
-                                    line.remove("raidTag");
-                                    line.remove("raidSource");
-                                    line.remove("raidChannel");
-                                }
-                            }
-                        }
-                    }
-                    send_websocket(&mut sink, text(reply)).await?;
+                    send_websocket(&mut sink, text(public_reply(reply, moderation_access))).await?;
                 }
                 event = queue.front() => {
                     send_websocket(&mut sink, Message::Text(event.to_string().into())).await?;
@@ -2716,18 +2922,18 @@ impl Drop for HttpBound {
 }
 
 async fn http_server(e: Rc<Engine>, s: HttpSettings) {
-    let l = match TcpListener::bind((s.address.as_str(), s.port)).await {
-        Ok(l) => l,
-        Err(err) => {
+    let l = crate::listen::until_bound(
+        async || TcpListener::bind((s.address.as_str(), s.port)).await,
+        |err| {
             crate::core::status::record_failure("http", crate::core::status::Failure::Bind);
             http_waiters(&s.address, s.port, false);
             crate::error::record_active(
                 "server.http",
                 crate::error::StreamerzError::http_server_start(&s.address, s.port, &err.to_string()),
             );
-            return;
-        }
-    };
+        },
+    )
+    .await;
     let _bound = HttpBound::new(&s.address, s.port);
     crate::core::status::clear_failure("http");
     crate::error::clear_active("server.http");
@@ -2750,8 +2956,7 @@ async fn http_accept(e: &Rc<Engine>, l: TcpListener, most: usize) {
     let mut refusing = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = l.accept() => {
-                let Ok((mut tcp, _)) = accepted else { continue };
+            (mut tcp, _) = crate::listen::accept(&l) => {
                 if open.len() >= most {
                     if refusing.len() >= REFUSING {
                         continue;
@@ -3104,21 +3309,21 @@ async fn http_json_response(
 
 async fn udp_server(e: Rc<Engine>, s: UdpSettings) {
     // All interfaces, like Streamer.bot (devices on the network send these).
-    let sock = match UdpSocket::bind(("0.0.0.0", s.port)).await {
-        Ok(x) => x,
-        Err(err) => {
-            crate::error::record_active(
-                "server.udp",
-                crate::error::StreamerzError::udp_server_start(s.port, &err.to_string()),
-            );
-            return;
-        }
-    };
+    let sock = crate::listen::until_bound(
+        async || UdpSocket::bind(("0.0.0.0", s.port)).await,
+        |err| {
+            let error = crate::error::StreamerzError::udp_server_start(s.port, &err.to_string());
+            crate::error::record_active("server.udp", error);
+        },
+    )
+    .await;
     crate::error::clear_active("server.udp");
     crate::say(format!("UDP server on port {}", s.port));
     let mut buf = vec![0u8; 65536];
     loop {
         let Ok((n, _)) = sock.recv_from(&mut buf).await else {
+            // An error that stays would come again at once.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         };
         let Ok(req) = serde_json::from_slice::<Value>(&buf[..n]) else {
@@ -3191,6 +3396,7 @@ mod tests {
                 c.donations.kofi_token = format!("{secret}kofi");
                 c.donations.patreon_webhook_secret = format!("{secret}patreon");
                 c.kick.client_secret = format!("{secret}kick");
+                c.kick.relay_secret = format!("{secret}relay");
                 c.youtube.client_secret = format!("{secret}youtube");
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3236,6 +3442,7 @@ mod tests {
                 ("donations_streamlabs", "", "streamlabsToken"),
                 ("donations_donordrive", "", "streamelementsToken"),
                 ("account_kick", "", "clientSecret"),
+                ("account_kick", "", "relaySecret"),
                 ("account_youtube", "", "clientSecret"),
             ] {
                 let req = json!({"request":"StreamerzEntityForm","kind":kind,"itemId":item_id});
@@ -3348,6 +3555,153 @@ mod tests {
             let cancel = json!({"request":"StreamerzAnswerPrompt","promptId":public["id"]});
             assert_eq!(answer(&e, &cancel, true).unwrap()["status"], "ok");
             assert!(wait.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    #[test]
+    fn studio_pictures_are_private_even_with_forged_window_fields() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions":[]}));
+            let sentinel = "data:image/jpeg;base64,PRIVATE_OBS_SENTINEL";
+            for req in [
+                json!({"request":"StreamerzStudioFrame","private_pipe":true,"image":sentinel,"from":"window"}),
+                json!({"request":"StreamerzCoreAction","domain":"stream","action":"studio.frame","value":{"request":"StreamerzStudioFrame","image":sentinel}}),
+                json!({"request":"StreamerzCoreView","domain":"stream","view":{"request":"StreamerzStudioFrame","image":sentinel}}),
+            ] {
+                let reply = dispatch(&engine, &req, false, true, false).await;
+                assert!(!reply.to_string().contains("PRIVATE_OBS_SENTINEL"));
+                if req["request"] == "StreamerzCoreView" {
+                    assert!(reply["studio"].is_object());
+                } else {
+                    assert_eq!(reply["status"], "error");
+                }
+            }
+        });
+    }
+
+    /// A picture from a local OBS reaches the window pipe only: never MCP, the WebSocket server or a
+    /// later public read, and those can't make Streamerz ask OBS for one either.
+    #[test]
+    fn a_real_obs_picture_reaches_only_the_window_pipe() {
+        crate::engine::tests::run(async {
+            let config: crate::Config = serde_json::from_value(
+                json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),
+            )
+            .unwrap();
+            let engine = crate::engine::Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            let sentinel = "data:image/jpeg;base64,UFJJVkFURV9PQlNfU0VOVElORUw=";
+            obs.answer("GetSourceScreenshot", json!({"imageData": sentinel}));
+            engine.set_obs(obs.clone());
+            crate::core::obs_studio::visible(true);
+            crate::core::obs_studio::test_snapshot("c1", json!({"items": []}));
+            let frame = crate::core::obs_studio::test_frame_request("c1");
+            let public = [
+                frame.clone(),
+                json!({"request": "StreamerzStudioFrame", "from": "mcp", "connectionId": "c1"}),
+                json!({"request": "StreamerzCoreAction", "domain": "stream", "action": "studio.frame", "value": frame}),
+                json!({"request": "StreamerzCoreView", "domain": "stream"}),
+                json!({"request": "StreamerzCoreView", "domain": "stream", "peek": true}),
+            ];
+            for req in &public {
+                let reply = dispatch(&engine, req, false, true, false).await;
+                assert!(!reply.to_string().contains("UFJJVkFURV9PQlNfU0VOVElORUw"), "{req}");
+            }
+            assert!(obs.requests("GetSourceScreenshot").is_empty());
+            // The window asks: the picture comes back on its own pipe, once.
+            let reply = dispatch(&engine, &frame, false, true, true).await;
+            assert_eq!(reply["image"], sentinel);
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            // MCP's tool asks for the same frame: refused before OBS is asked.
+            let mcp = json!({"request": "StreamerzStudioFrame", "from": "mcp", "connectionId": "c1",
+                "generation": frame["generation"], "canvasId": "main", "sceneId": frame["sceneId"]});
+            assert_eq!(dispatch(&engine, &mcp, false, true, true).await["status"], "error");
+            for req in &public {
+                let reply = dispatch(&engine, req, false, true, false).await;
+                assert!(!reply.to_string().contains("UFJJVkFURV9PQlNfU0VOVElORUw"), "{req}");
+            }
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            crate::core::obs_studio::visible(false);
+        });
+    }
+
+    /// The drawn view asks for one layer's picture at its own pace, and none for a layer set to off;
+    /// the raw feed's size follows the quality picked.
+    #[test]
+    fn a_layer_picture_follows_its_own_rate_and_the_feed_its_quality() {
+        crate::engine::tests::run(async {
+            let config: crate::Config = serde_json::from_value(
+                json!({"obs": {"connections": [{"id": "c1", "name": "OBS", "host": "127.0.0.1"}]}}),
+            )
+            .unwrap();
+            let engine = crate::engine::Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            let obs = Rc::new(crate::ports::fakes::FakeObs::default());
+            obs.connected.set(true);
+            obs.answer(
+                "GetSourceScreenshot",
+                json!({"imageData": "data:image/jpeg;base64,AA=="}),
+            );
+            engine.set_obs(obs.clone());
+            crate::core::obs_studio::visible(true);
+            crate::core::obs_studio::test_snapshot(
+                "c1",
+                json!({"items": [{"id": 1, "name": "Cam", "category": "camera", "visible": true,
+                    "sourceWidth": 1280, "sourceHeight": 720}]}),
+            );
+            let mut cam = crate::core::obs_studio::test_frame_request("c1");
+            cam["source"] = "Cam".into();
+            let reply = dispatch(&engine, &cam, false, true, true).await;
+            assert_eq!(reply["source"], "Cam");
+            let asked = obs.requests("GetSourceScreenshot");
+            assert_eq!(asked[0]["sourceName"], "Cam");
+            assert_eq!(
+                (asked[0]["imageWidth"].clone(), asked[0]["imageHeight"].clone()),
+                (json!(320), json!(180))
+            );
+            // A layer that isn't on the scene shown gets nothing from OBS.
+            let mut gone = cam.clone();
+            gone["source"] = "Elsewhere".into();
+            assert_eq!(dispatch(&engine, &gone, false, true, true).await["skipped"], true);
+            let set = |value: Value| {
+                json!({"request": "StreamerzCoreAction", "domain": "stream", "action": "studio.preview",
+                    "itemId": "", "value": value, "id": "p"})
+            };
+            assert_eq!(
+                dispatch(
+                    &engine,
+                    &set(json!({"layer": "Cam", "fps": 0, "connectionId": "c1", "requestId": "a"})),
+                    false,
+                    true,
+                    true
+                )
+                .await["preview"]["layers"]["Cam"],
+                0
+            );
+            assert_eq!(dispatch(&engine, &cam, false, true, true).await["off"], true);
+            assert_eq!(obs.requests("GetSourceScreenshot").len(), 1);
+            // The raw feed at low quality is never larger than 640 px.
+            dispatch(
+                &engine,
+                &set(json!({"quality": 0, "connectionId": "c1", "requestId": "b"})),
+                false,
+                true,
+                true,
+            )
+            .await;
+            let mut feed = crate::core::obs_studio::test_frame_request("c1");
+            feed["maxEdge"] = 4000.into();
+            dispatch(&engine, &feed, false, true, true).await;
+            let asked = obs.requests("GetSourceScreenshot");
+            assert_eq!(asked[1]["sourceName"], "Game");
+            assert_eq!(asked[1]["imageWidth"], 640);
+            assert_eq!(asked[1]["imageCompressionQuality"], 50);
+            let view = &engine.config().window.studio_view;
+            assert_eq!(
+                (view.quality, view.layers.get("Cam").copied()),
+                (0, Some(crate::LayerRate::Fps(0)))
+            );
+            crate::core::obs_studio::visible(false);
         });
     }
 
@@ -5087,16 +5441,15 @@ mod tests {
             let occupied_ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ws_port = occupied_ws.local_addr().unwrap().port();
 
-            super::http_server(
+            let http = tokio::task::spawn_local(super::http_server(
                 engine.clone(),
                 super::HttpSettings {
                     auto_start: true,
                     address: "127.0.0.1".into(),
                     port: http_port,
                 },
-            )
-            .await;
-            super::websocket(
+            ));
+            let ws = tokio::task::spawn_local(super::websocket(
                 engine.clone(),
                 super::WsSettings {
                     auto_start: true,
@@ -5104,8 +5457,8 @@ mod tests {
                     port: ws_port,
                     ..Default::default()
                 },
-            )
-            .await;
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
             let active = crate::error::active_list();
             let http_err = active
@@ -5123,6 +5476,18 @@ mod tests {
                 .expect("ws bind error");
             assert_eq!(ws_err.error.code, "server.websocket.bind");
             assert!(ws_err.error.description.contains(&ws_port.to_string()));
+
+            // The other program closes: the server takes its port, and the error goes away by itself.
+            drop(occupied_http);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while crate::error::active_list().iter().any(|e| e.key == "server.http") {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
 
             let dismiss = super::answer(
                 &engine,
@@ -5152,8 +5517,6 @@ mod tests {
             assert_eq!(retry_ok["status"], "ok");
             assert_eq!(retry_ok["restarted"], "http");
 
-            // Dropping occupied listener allows http_server to bind and clear server.http.
-            drop(occupied_http);
             let handle = tokio::task::spawn_local(super::http_server(
                 engine.clone(),
                 super::HttpSettings {

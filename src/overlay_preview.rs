@@ -13,8 +13,15 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-/// The fastest the pictures come: one each 33 ms (30 a second).
-const FRAME_GAP: Duration = Duration::from_millis(33);
+/// The fastest the pictures come: one each 50 ms (20 a second), smooth enough to judge a motion.
+const FRAME_GAP: Duration = Duration::from_millis(50);
+
+/// The gap with another program in front: the page may be edited there, so it still follows.
+const AWAY_GAP: Duration = Duration::from_millis(200);
+/// How long a picture waits to be taken by the window before the next one is made all the same.
+const TAKEN: Duration = Duration::from_millis(250);
+/// The longest side of the pictures until the window says how large it draws them.
+const FIRST_EDGE: u32 = 1280;
 
 /// How long the browser has to answer a request while the preview starts.
 const ANSWER: Duration = Duration::from_secs(15);
@@ -39,6 +46,37 @@ pub(crate) enum Command {
     Reload,
     /// A test (`{events, topics}`) for this preview page alone.
     Test(Value),
+    Media(&'static str),
+    /// The window draws the pictures at another size.
+    Fit,
+}
+
+/// What the window said when it took the last picture.
+#[derive(Clone, Copy, Default)]
+struct Want {
+    /// The longest side of the page as it is drawn, in pixels. 0: not said yet.
+    edge: u32,
+    away: bool,
+    /// How far OBS is behind (`strain`): the pictures wait for it.
+    strain: u8,
+}
+
+impl Want {
+    /// The longest side asked of the browser for a page this large: in steps, so a window being resized
+    /// doesn't start over at every pixel.
+    fn edge(self, page: u32) -> u32 {
+        if self.edge == 0 {
+            FIRST_EDGE
+        } else {
+            self.edge.div_ceil(64) * 64
+        }
+        .min(page)
+        .max(64)
+    }
+    fn gap(self) -> Duration {
+        let gap = if self.away { AWAY_GAP } else { FRAME_GAP };
+        gap * [1, 3, 10, 30][usize::from(self.strain.min(3))]
+    }
 }
 
 /// The state of the page in the preview browser, for the core's checks and the window's buttons.
@@ -52,6 +90,8 @@ struct PageState {
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static WANT: std::cell::Cell<Want> = const { std::cell::Cell::new(Want { edge: 0, away: false, strain: 0 }) };
+    static TOOK: std::rc::Rc<tokio::sync::Notify> = std::rc::Rc::default();
     static PAGE: std::cell::Cell<PageState> = const { std::cell::Cell::new(PageState { ready: false, reloading: false }) };
 }
 
@@ -66,11 +106,12 @@ fn set_page(change: impl FnOnce(&mut PageState)) {
 /// anywhere is ever made into code, the test goes in as an argument.
 const TEST_FUNCTION: &str = "function (test) { const handle = window.__streamerzPreviewTest; if (typeof handle !== 'function') return false; handle(test); return true; }";
 
-/// The newest picture: its number, its format (`jpeg` or `png`) and its bytes.
+/// The newest picture: its number, its format (`jpeg` or `png`) and its base64 payload (kept
+/// encoded as Chromium DevTools delivered it, avoiding a decode + re-encode on every frame).
 struct Frame {
     seq: u64,
     format: &'static str,
-    bytes: Vec<u8>,
+    data: String,
     width: u32,
     height: u32,
 }
@@ -78,7 +119,7 @@ struct Frame {
 static FRAME: Mutex<Frame> = Mutex::new(Frame {
     seq: 0,
     format: "jpeg",
-    bytes: Vec::new(),
+    data: String::new(),
     width: 0,
     height: 0,
 });
@@ -119,10 +160,10 @@ pub fn start_with(item: &str, ask: Ask, again: bool) {
         })
     });
     if let Ok(mut frame) = FRAME.lock() {
-        frame.bytes = Vec::new();
+        frame.data = String::new();
     }
     tokio::task::spawn_local(async move {
-        if let Err(error) = run(ask, stop_rx, input_rx).await {
+        if let Err(error) = run(ask, stop_rx, input_rx, None).await {
             crate::warn(format!("Overlay preview: {error}"));
             set_error(error);
         }
@@ -135,7 +176,7 @@ pub fn stop() {
     SESSION.with_borrow_mut(|s| s.take());
     PAGE.set(PageState::default());
     if let Ok(mut frame) = FRAME.lock() {
-        frame.bytes = Vec::new();
+        frame.data = String::new();
     }
     forget_scene();
     ERROR.with_borrow_mut(String::clear);
@@ -278,6 +319,15 @@ pub(crate) fn test_preview(item: &str) -> mpsc::UnboundedReceiver<Command> {
     input_rx
 }
 
+/// How the window draws the pictures now: the longest side in pixels, whether another program is in front,
+/// and how far OBS is behind.
+pub fn fit(edge: u32, away: bool, strain: u8) {
+    let before = WANT.replace(Want { edge, away, strain });
+    if before.edge(u32::MAX) != WANT.get().edge(u32::MAX) {
+        send(Command::Fit);
+    }
+}
+
 /// The newest picture when it is newer than `have`, base64 encoded; else just where it is.
 pub fn frame(have: u64) -> Value {
     let error = ERROR.with_borrow(Clone::clone);
@@ -285,24 +335,25 @@ pub fn frame(have: u64) -> Value {
         return json!({"seq": have});
     };
     let page = PAGE.get();
-    if frame.seq <= have || frame.bytes.is_empty() {
+    if frame.seq <= have || frame.data.is_empty() {
         return json!({"seq": frame.seq, "running": running(), "error": error, "ready": page.ready, "reloading": page.reloading});
     }
-    use base64::Engine as _;
+    // The browser makes the next one now, not before: a window that is slow or gone costs nothing.
+    TOOK.with(|took| took.notify_one());
     json!({"seq": frame.seq, "format": frame.format, "width": frame.width, "height": frame.height,
-        "data": base64::engine::general_purpose::STANDARD.encode(&frame.bytes), "running": true, "error": error,
+        "data": frame.data.as_str(), "running": true, "error": error,
         "ready": page.ready, "reloading": page.reloading})
 }
 
 fn keep(format: &'static str, data: &str, width: u32, height: u32) {
-    use base64::Engine as _;
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+    if data.is_empty() {
         return;
-    };
+    }
     if let Ok(mut frame) = FRAME.lock() {
         frame.seq += 1;
         frame.format = format;
-        frame.bytes = bytes;
+        frame.data.clear();
+        frame.data.push_str(data);
         frame.width = width;
         frame.height = height;
     }
@@ -322,6 +373,18 @@ fn command_request(command: &Command, context: Option<u64>) -> Option<(&'static 
             )
         }),
         Command::Input(event) => input_request(event),
+        // Two requests: the loop sends them.
+        Command::Fit => None,
+        Command::Media(op) => {
+            let expression = match *op {
+                "play" => "document.querySelector('video')?.play()",
+                "pause" => "document.querySelector('video')?.pause()",
+                "restart" => "document.querySelector('video').currentTime=0;document.querySelector('video').play()",
+                "stop" => "document.querySelector('video').pause();document.querySelector('video').currentTime=0",
+                _ => return None,
+            };
+            Some(("Runtime.evaluate", json!({"expression":expression})))
+        }
     }
 }
 
@@ -367,13 +430,27 @@ fn input_request(event: &Value) -> Option<(&'static str, Value)> {
     }
 }
 
-async fn run(
+/// A Stream layer uses the same screencast as the editor, in its own window of a
+/// shared muted browser. A full channel holds back the next acknowledgement.
+pub(crate) struct Stage {
+    pub browser: std::rc::Rc<crate::overlay_shot::Browser>,
+    pub frames: mpsc::Sender<String>,
+    pub video: Option<bool>, // Some(looping) for a local video
+    pub edge: u32,
+    pub gap: Duration,
+}
+
+pub(crate) async fn run(
     ask: Ask,
     mut stop: oneshot::Receiver<()>,
     mut input: mpsc::UnboundedReceiver<Command>,
+    stage: Option<Stage>,
 ) -> Result<(), String> {
     // The preview has sound: the page plays it as OBS would.
-    let browser = crate::overlay_shot::launch(ask.width, ask.height, false)?;
+    let browser = match &stage {
+        Some(layer) => layer.browser.clone(),
+        None => std::rc::Rc::new(crate::overlay_shot::launch(ask.width, ask.height, false)?),
+    };
     let address = crate::overlay_shot::devtools_address(&browser.profile).await?;
     let (mut ws, _) = tokio_tungstenite::connect_async(address)
         .await
@@ -404,9 +481,13 @@ async fn run(
                     let Message::Text(text) = message else { continue };
                     let message: Value = serde_json::from_str(&text).unwrap_or_default();
                     // Navigation and context notifications can precede a command reply.
-                    if !frame_id.is_empty(){
-                        if let Some(change)=context_change(&message,&frame_id,context){context=change;}
-                        if message["method"]=="Page.loadEventFired"{loaded=true;}
+                    if !frame_id.is_empty() {
+                        if let Some(change) = context_change(&message, &frame_id, context) {
+                            context = change;
+                        }
+                        if message["method"] == "Page.loadEventFired" {
+                            loaded = true;
+                        }
                     }
                     if message["id"] == next {
                         if let Some(error) = message["error"]["message"].as_str() {
@@ -422,16 +503,26 @@ async fn run(
     }
     let none: Option<&String> = None;
     // The tab the browser opened with: a page made by Target.createTarget gets no screencast.
-    let targets = call!(none, "Target.getTargets", json!({}))?;
-    let first = targets["targetInfos"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|t| t["type"] == "page")
-        .cloned();
-    let target = match first {
-        Some(t) => t,
-        None => call!(none, "Target.createTarget", json!({"url": "about:blank"}))?,
+    let target = if stage.is_some() {
+        call!(
+            none,
+            "Target.createTarget",
+            json!({"url":"about:blank","newWindow":true,
+            "width":ask.width,"height":ask.height})
+        )?
+    } else {
+        let targets = call!(none, "Target.getTargets", json!({}))?;
+        let first = targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["type"] == "page")
+            .cloned();
+        let target = match first {
+            Some(t) => t,
+            None => call!(none, "Target.createTarget", json!({"url": "about:blank"}))?,
+        };
+        target
     };
     let attached = call!(
         none,
@@ -444,8 +535,15 @@ async fn run(
         .to_owned();
     let page = Some(&session);
     call!(page, "Page.enable", json!({}))?;
+    // A window the browser opens for a Stream layer counts as hidden, and a hidden page never loads
+    // its video: it is shown as focused instead.
+    if stage.is_some() {
+        call!(page, "Emulation.setFocusEmulationEnabled", json!({"enabled": true}))?;
+    }
     // The page's script contexts, to hand a test to the main frame's (and only to it).
-    call!(page, "Runtime.enable", json!({}))?;
+    if stage.is_none() {
+        call!(page, "Runtime.enable", json!({}))?;
+    }
     frame_id = target["targetId"].as_str().unwrap_or_default().to_owned();
     call!(
         page,
@@ -458,6 +556,18 @@ async fn run(
         "Emulation.setDefaultBackgroundColorOverride",
         json!({"color": crate::overlay_shot::backdrop(&ask.background)})
     )?;
+    let video = stage.as_ref().and_then(|s| s.video);
+    if let Some(looping) = video {
+        let script = r#"document.addEventListener('DOMContentLoaded', () => {
+            const v = document.querySelector('video');
+            if (!v) return;
+            v.controls = false; v.muted = true; v.loop = LOOP;
+            v.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:fill';
+            v.play();
+        });"#
+            .replace("LOOP", if looping { "true" } else { "false" });
+        call!(page, "Page.addScriptToEvaluateOnNewDocument", json!({"source":script}))?;
+    }
     let went = call!(page, "Page.navigate", json!({"url": ask.url}))?;
     if let Some(error) = went["errorText"].as_str().filter(|e| !e.is_empty()) {
         return Err(format!("the page did not open: {error}"));
@@ -468,13 +578,14 @@ async fn run(
     // A see-through page needs PNG (JPEG has no transparency); else JPEG, much smaller.
     let format = if see_through { "png" } else { "jpeg" };
     // While the page is still being put in place the browser says it has none: asked again a moment later.
+    let page_edge = ask.width.max(ask.height);
+    let mut edge = stage.as_ref().map_or_else(|| WANT.get().edge(page_edge), |s| s.edge);
+    let took = TOOK.with(std::rc::Rc::clone);
+    let cast =
+        |edge: u32| json!({"format": format, "quality": 80, "maxWidth": edge, "maxHeight": edge, "everyNthFrame": 1});
     let mut tries = 0;
     loop {
-        let started = call!(
-            page,
-            "Page.startScreencast",
-            json!({"format": format, "quality": 80, "maxWidth": ask.width, "maxHeight": ask.height, "everyNthFrame": 1})
-        );
+        let started = call!(page, "Page.startScreencast", cast(edge));
         match started {
             Ok(_) => break,
             Err(error) if tries < 40 && error.contains("Not attached") => {
@@ -491,7 +602,7 @@ async fn run(
     let mut probe_id = 0;
     let mut probed = None;
     loop {
-        if let Some(id) = context.filter(|_| loaded && probed != context) {
+        if let Some(id) = context.filter(|_| stage.is_none() && loaded && probed != context) {
             next += 1;
             probe_id = next;
             probed = context;
@@ -505,6 +616,17 @@ async fn run(
             _ = &mut stop => break,
             command = input.recv() => {
                 let Some(command) = command else { break };
+                if command == Command::Fit {
+                    let now = WANT.get().edge(page_edge);
+                    if stage.is_none() && std::mem::replace(&mut edge, now) != now {
+                        for (method, params) in [("Page.stopScreencast", json!({})), ("Page.startScreencast", cast(edge))] {
+                            next += 1;
+                            let request = json!({"id": next, "method": method, "params": params, "sessionId": session});
+                            ws.send(Message::text(request.to_string())).await.map_err(|e| format!("the browser went away: {e}"))?;
+                        }
+                    }
+                    continue;
+                }
                 let Some((method, params)) = command_request(&command, context) else {
                     if matches!(command, Command::Test(_)) {
                         set_error(crate::i18n::tr("overlays.preview.unavailable").into());
@@ -518,7 +640,7 @@ async fn run(
                         loaded = false;
                     }
                     Command::Test(_) => test_id = next,
-                    Command::Input(_) => {}
+                    Command::Input(_) | Command::Media(_) | Command::Fit => {}
                 }
                 let request = json!({"id": next, "method": method, "params": params, "sessionId": session});
                 ws.send(Message::text(request.to_string())).await.map_err(|e| format!("the browser went away: {e}"))?;
@@ -544,6 +666,7 @@ async fn run(
                 }
                 if id != 0 && id == reload_id {
                     reload_id = 0;
+                    if stage.is_some() { continue; }
                     if let Some(error) = message["error"]["message"].as_str() {
                         set_page(|page| page.reloading = false);
                         set_error(format!("Page.reload: {error}"));
@@ -565,7 +688,7 @@ async fn run(
                     continue;
                 }
                 // The first picture of the reloaded page ends the reload.
-                if loaded && PAGE.get().reloading {
+                if stage.is_none() && loaded && PAGE.get().reloading {
                     set_page(|page| page.reloading = false);
                     ERROR.with_borrow_mut(String::clear);
                 }
@@ -575,9 +698,22 @@ async fn run(
                     meta["deviceWidth"].as_f64().map_or(ask.width, |w| w as u32),
                     meta["deviceHeight"].as_f64().map_or(ask.height, |h| h as u32),
                 );
-                keep(format, params["data"].as_str().unwrap_or_default(), width, height);
-                // The next picture only once this one is acknowledged: at most 30 a second.
-                tokio::time::sleep_until(last + FRAME_GAP).await;
+                let data = params["data"].as_str().unwrap_or_default();
+                if let Some(layer) = &stage {
+                    if data.len() > 6_000_000 { break; }
+                    if loaded && !data.is_empty() {
+                        tokio::select! {
+                            _ = &mut stop => break,
+                            sent = layer.frames.send(format!("data:image/{format};base64,{data}")) => if sent.is_err() { break; },
+                        }
+                    }
+                } else {
+                    keep(format, data, width, height);
+                    let _ = tokio::time::timeout(TAKEN, took.notified()).await;
+                }
+                // The next picture only once this one is acknowledged: at most 20 a second.
+                let gap = stage.as_ref().map_or_else(|| WANT.get().gap(), |s| s.gap);
+                tokio::time::sleep_until(last + gap).await;
                 last = tokio::time::Instant::now();
                 next += 1;
                 let ack = json!({"id": next, "method": "Page.screencastFrameAck",
@@ -587,12 +723,24 @@ async fn run(
         }
     }
     next += 1;
+    if stage.is_some() {
+        let _ = ws
+            .send(Message::text(
+                json!({"id":next,"method":"Target.closeTarget",
+            "params":{"targetId":target["targetId"]}})
+                .to_string(),
+            ))
+            .await;
+        return Ok(());
+    }
     let _ = ws
         .send(Message::text(
             json!({"id": next, "method": "Browser.close"}).to_string(),
         ))
         .await;
-    browser.close(Duration::from_secs(2)).await;
+    if let Ok(browser) = std::rc::Rc::try_unwrap(browser) {
+        browser.close(Duration::from_secs(2)).await;
+    }
     Ok(())
 }
 
@@ -839,6 +987,27 @@ mod tests {
             seq,
             "its number stays, so the window never takes an old one"
         );
+    }
+
+    #[test]
+    fn pictures_are_no_larger_or_faster_than_what_is_shown() {
+        let want = |edge, away, strain| Want { edge, away, strain };
+        assert_eq!(want(0, false, 0).edge(1920), FIRST_EDGE);
+        assert_eq!(want(1000, false, 0).edge(1920), 1024);
+        assert_eq!(want(4000, false, 0).edge(1920), 1920);
+        assert_eq!(want(0, false, 0).edge(420), 420);
+        assert!(want(0, true, 0).gap() > want(0, false, 0).gap());
+        assert!(want(0, false, 3).gap() > want(0, true, 0).gap());
+        // The browser hears of a size only when it is another one.
+        let mut input = test_preview("group:sized.html");
+        fit(900, false, 0);
+        while input.try_recv().is_ok() {}
+        fit(910, true, 0);
+        assert!(input.try_recv().is_err());
+        fit(300, false, 0);
+        assert_eq!(input.try_recv(), Ok(Command::Fit));
+        WANT.set(Want::default());
+        SESSION.with_borrow_mut(|s| *s = None);
     }
 
     #[test]

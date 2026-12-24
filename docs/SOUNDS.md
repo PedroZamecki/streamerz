@@ -26,6 +26,16 @@ and each one starts when the one before ends. Any mix of the two works in one ac
 **Play Sound From Folder** picks a sound at random from a folder (and its folders, with **Include its
 folders**). It doesn't pick the same sound twice in a row while the folder has another.
 
+## Sounds that come with Streamerz
+
+Seventeen short sounds are ready to use, drawn by Streamerz itself (no licence to mind, nothing to download):
+`follow`, `subscription`, `gifted`, `tip`, `cheer`, `raid`, `goal`, `gift`, `win`, `message`, `command`,
+`countdown`, `oops`, `whoosh` (for transitions), and the assistant's `ai-done`, `ai-asks` and `ai-stopped`.
+
+- In the **Library** they are listed under Streamerz: play them, put one on the Board or make an action.
+- In an overlay, use `sounds/follow.wav` (or any other name). A file of the overlay with that name wins.
+- The files are written to `sounds/streamerz` when one is first used.
+
 ## Control what plays
 
 | Sub-action | Does |

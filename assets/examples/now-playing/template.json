@@ -8,7 +8,7 @@
         "name": "layout",
         "label": "Layout",
         "kind": "choice",
-        "default": "Card",
+        "default": "Vinyl",
         "description": "Vinyl: a round cover that turns while the song plays",
         "options": [
           "Card",
@@ -21,7 +21,7 @@
         "name": "background",
         "label": "Background",
         "kind": "choice",
-        "default": "Blurred cover",
+        "default": "Solid color",
         "options": [
           "Blurred cover",
           "Solid color",
@@ -32,7 +32,7 @@
         "name": "backgroundColor",
         "label": "Background color",
         "kind": "color",
-        "default": "#18181be6",
+        "default": "#f6efe0",
         "showIf": {
           "setting": "background",
           "is": "Solid color"
@@ -49,23 +49,24 @@
         "name": "accent",
         "label": "Accent color",
         "kind": "color",
-        "default": "#1db954",
+        "default": "#d9402a",
         "showIf": {
           "setting": "accentFromCover",
           "is": false
-        }
+        },
+        "look": "main"
       },
       {
         "name": "textColor",
         "label": "Text color",
         "kind": "color",
-        "default": "#ffffff"
+        "default": "#1d1a16"
       },
       {
         "name": "radius",
         "label": "Rounded corners",
         "kind": "slider",
-        "default": 18,
+        "default": 8,
         "min": 0,
         "max": 48,
         "step": 1
@@ -83,8 +84,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Gabarito",
+        "description": "A font installed on this computer",
+        "look": "text"
       },
       {
         "name": "side",
@@ -168,7 +170,7 @@
     ],
     "template": {
       "id": "streamerz.example.now-playing",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "author": "Streamerz",
       "pages": [
         {

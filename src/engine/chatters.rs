@@ -1,10 +1,15 @@
 //! Session-only Kick identities. Buckets keep the resident working set bounded.
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
+/// Bounded in-memory cache of session chatter ids already written to disk buckets.
+const RECENT_CAP: usize = 512;
+
 pub(super) struct Chatters {
     root: PathBuf,
+    recent: HashSet<String>,
 }
 
 impl Chatters {
@@ -19,10 +24,16 @@ impl Chatters {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            recent: HashSet::new(),
+        })
     }
 
-    pub fn insert(&self, id: &str, name: &str) -> std::io::Result<()> {
+    pub fn insert(&mut self, id: &str, name: &str) -> std::io::Result<()> {
+        if self.recent.contains(id) {
+            return Ok(());
+        }
         let hash = Sha256::digest(id.as_bytes());
         let path = self.root.join(format!("{:02x}{:x}", hash[0], hash[1] >> 4));
         let mut file = std::fs::OpenOptions::new()
@@ -30,20 +41,34 @@ impl Chatters {
             .append(true)
             .create(true)
             .open(path)?;
-        let reader = BufReader::new(&file);
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
+        let mut reader = BufReader::new(&file);
+        let mut buf = String::new();
+        let mut found = false;
+        loop {
+            buf.clear();
+            if reader.read_line(&mut buf)? == 0 {
+                break;
+            }
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let (saved, _): (String, String) = serde_json::from_str(&line).map_err(std::io::Error::other)?;
+            let (saved, _): (String, String) = serde_json::from_str(trimmed).map_err(std::io::Error::other)?;
             if saved == id {
-                return Ok(());
+                found = true;
+                break;
             }
         }
-        let mut line = serde_json::to_string(&(id, name)).map_err(std::io::Error::other)?;
-        line.push('\n');
-        file.write_all(line.as_bytes())
+        if !found {
+            let mut line = serde_json::to_string(&(id, name)).map_err(std::io::Error::other)?;
+            line.push('\n');
+            file.write_all(line.as_bytes())?;
+        }
+        if self.recent.len() >= RECENT_CAP {
+            self.recent.clear();
+        }
+        self.recent.insert(id.to_owned());
+        Ok(())
     }
 
     pub fn sample(&self, count: usize) -> std::io::Result<Vec<(String, String)>> {
@@ -97,7 +122,10 @@ mod tests {
     fn session_index_deduplicates_and_preserves_ids_without_chat_history() {
         let root = std::env::temp_dir().join(format!("streamerz-chatters-test-{}", crate::engine::uuid()));
         std::fs::create_dir(&root).unwrap();
-        let index = Chatters { root: root.clone() };
+        let mut index = Chatters {
+            root: root.clone(),
+            recent: HashSet::new(),
+        };
         for i in 0..2000 {
             index.insert(&format!("id{i}"), &format!("name{i}")).unwrap();
         }
@@ -114,7 +142,10 @@ mod tests {
     fn sample_zero_and_blank_lines_and_subdirs_are_handled() {
         let root = std::env::temp_dir().join(format!("streamerz-chatters-edge-{}", crate::engine::uuid()));
         std::fs::create_dir(&root).unwrap();
-        let index = Chatters { root: root.clone() };
+        let mut index = Chatters {
+            root: root.clone(),
+            recent: HashSet::new(),
+        };
         assert!(index.sample(0).unwrap().is_empty());
         assert!(index.sample(5).unwrap().is_empty());
         index.insert("42", "Ana").unwrap();

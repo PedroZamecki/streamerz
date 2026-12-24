@@ -59,27 +59,29 @@
         "name": "barColor",
         "label": "Bar color",
         "kind": "color",
-        "default": "#a78bfa",
-        "section": "Look"
+        "default": "#d9402a",
+        "section": "Look",
+        "look": "main"
       },
       {
         "name": "barEnd",
         "label": "Bar end color",
         "kind": "color",
-        "default": "#f472b6",
-        "description": "The bar goes from one color to the other"
+        "default": "#d9402a",
+        "description": "The bar goes from one color to the other",
+        "look": "main"
       },
       {
         "name": "background",
         "label": "Background",
         "kind": "color",
-        "default": "#18181bd9"
+        "default": "#f6efe0"
       },
       {
         "name": "textColor",
         "label": "Text color",
         "kind": "color",
-        "default": "#ffffff"
+        "default": "#1d1a16"
       },
       {
         "name": "height",
@@ -95,7 +97,7 @@
         "name": "radius",
         "label": "Rounded corners",
         "kind": "slider",
-        "default": 19,
+        "default": 10,
         "min": 0,
         "max": 60,
         "step": 1
@@ -104,8 +106,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Titan One",
+        "description": "A font installed on this computer",
+        "look": "display"
       },
       {
         "name": "showNumbers",
@@ -125,7 +128,7 @@
     ],
     "template": {
       "id": "streamerz.example.goal",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

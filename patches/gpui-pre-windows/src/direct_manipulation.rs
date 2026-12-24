@@ -26,6 +26,8 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// The fingers on the touchpad.
+    contact: Cell<Option<u32>>,
 }
 
 impl DirectManipulationHandler {
@@ -86,6 +88,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                contact: Cell::new(None),
             })
         }
     }
@@ -101,6 +104,7 @@ impl DirectManipulationHandler {
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.contact.set(Some(pointer_id));
             }
         }
     }
@@ -109,6 +113,18 @@ impl DirectManipulationHandler {
         unsafe {
             self.update_manager.Update(None).log_err();
         }
+    }
+
+    /// Fingers are on the touchpad, or what they scrolled still moves.
+    pub fn busy(&self) -> bool {
+        let mut pointer_type = POINTER_INPUT_TYPE::default();
+        let down = |id| unsafe { GetPointerType(id, &mut pointer_type) }.is_ok();
+        if self.contact.get().is_some_and(down) {
+            return true;
+        }
+        self.contact.set(None);
+        let status = unsafe { self.viewport.GetStatus() };
+        status.is_ok_and(|status| status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA)
     }
 
     pub fn drain_events(&self) -> Vec<PlatformInput> {

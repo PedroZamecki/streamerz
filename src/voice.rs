@@ -350,12 +350,23 @@ async fn speak_base(text: &str, voice: &str, speed: f64, pitch: f64) -> Result<V
     }
 }
 
+/// The voices installed in Windows. Taken one by one: a `for` over the list ends the program where the system can't
+/// walk it.
 #[cfg(windows)]
-fn windows_voices() -> Result<Vec<Voice>, String> {
-    use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceGender};
-    let all = SpeechSynthesizer::AllVoices().map_err(|e| e.to_string())?;
+fn installed_voices() -> Result<Vec<windows::Media::SpeechSynthesis::VoiceInformation>, String> {
+    let err = |e: windows::core::Error| e.to_string();
+    crate::com::start();
+    let all = windows::Media::SpeechSynthesis::SpeechSynthesizer::AllVoices().map_err(err)?;
+    Ok((0..all.Size().map_err(err)?)
+        .filter_map(|n| all.GetAt(n).ok())
+        .collect())
+}
+
+#[cfg(windows)]
+pub fn windows_voices() -> Result<Vec<Voice>, String> {
+    use windows::Media::SpeechSynthesis::VoiceGender;
     let mut out = Vec::new();
-    for v in all {
+    for v in installed_voices()? {
         let name = v.DisplayName().map(|s| s.to_string()).unwrap_or_default();
         out.push(Voice {
             id: name.clone(),
@@ -379,9 +390,10 @@ async fn windows_speak(text: &str, voice: &str, speed: f64, pitch: f64) -> Resul
     use windows::Media::SpeechSynthesis::SpeechSynthesizer;
     use windows::Storage::Streams::DataReader;
     let err = |e: windows::core::Error| e.to_string();
+    crate::com::start();
     let synth = SpeechSynthesizer::new().map_err(err)?;
     if !voice.trim().is_empty() {
-        for v in SpeechSynthesizer::AllVoices().map_err(err)? {
+        for v in installed_voices()? {
             if v.DisplayName()
                 .map(|n| n.to_string().eq_ignore_ascii_case(voice.trim()))
                 .unwrap_or(false)
@@ -445,6 +457,13 @@ pub fn to_file(wav: &[u8]) -> Result<std::path::PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Sounds page closed the whole program where Windows can't walk its list of voices.
+    #[cfg(windows)]
+    #[test]
+    fn listing_windows_voices_never_ends_the_program() {
+        let _ = super::windows_voices();
+    }
 
     #[test]
     fn espeak_voices_are_read_with_their_language_and_gender() {

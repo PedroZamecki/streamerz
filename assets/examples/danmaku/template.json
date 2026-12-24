@@ -29,8 +29,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Gabarito",
+        "description": "A font installed on this computer",
+        "look": "text"
       },
       {
         "name": "textColor",
@@ -146,7 +147,7 @@
     ],
     "template": {
       "id": "streamerz.example.danmaku",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": "Streamerz",
       "pages": [
         {

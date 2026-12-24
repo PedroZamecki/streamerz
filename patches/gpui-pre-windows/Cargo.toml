@@ -52,6 +52,11 @@ version = "=0.3.11"
 default-features = false
 package = "gpui-pre"
 
+# Images that change by themselves (Streamerz patch).
+[target.'cfg(target_os = "windows")'.dependencies.streamerz-live]
+version = "0.0.0"
+path = "../../crates/streamerz-live"
+
 [target.'cfg(target_os = "windows")'.dependencies.accesskit]
 version = "0.24.0"
 features = ["enumn"]

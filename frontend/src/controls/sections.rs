@@ -1,4 +1,7 @@
 //! Pages of sections of labelled rows, drawn from a core model. Every change is a core request.
+#[path = "stream.rs"]
+mod stream;
+
 use super::{
     form::Form,
     rows::{KeyMenu, Rows},
@@ -42,11 +45,12 @@ impl EventEmitter<Navigate> for Sections {}
 pub struct Query(pub String);
 impl EventEmitter<Query> for Sections {}
 pub struct Sections {
+    studio: stream::Studio,
     fit: f32,
     key_menu: KeyMenu,
     menu_id: String,
     endpoints: Option<Entity<TableState<Rows>>>,
-    model: Value,
+    model: std::rc::Rc<Value>,
     domain: String,
     /// Where responses to this page's requests come back, as an id prefix.
     route: String,
@@ -69,7 +73,6 @@ pub struct Sections {
     opening: bool,
     /// That button's label: the dialog's title when its model has none (Chat settings once had none).
     opening_title: String,
-    error: Option<crate::error::StreamerzError>,
     /// A narrow window: Settings stacks a row's control under its text.
     compact: bool,
     /// The title of the page these sections fill (set by the page; empty in a dialog or inside a list).
@@ -88,12 +91,13 @@ impl Sections {
             }
         }
         let mut this = Self {
+            studio: stream::Studio::default(),
             fit: 0.,
             key_menu: KeyMenu::default(),
             menu_id: String::new(),
             endpoints: None,
             domain: model["domain"].as_str().unwrap_or_default().to_owned(),
-            model: Value::Null,
+            model: std::rc::Rc::new(Value::Null),
             route,
             selects: HashMap::new(),
             inputs: HashMap::new(),
@@ -108,7 +112,6 @@ impl Sections {
             opening: false,
             opening_title: String::new(),
             finder: None,
-            error: None,
             compact: false,
             page_title: String::new(),
             subscriptions: Vec::new(),
@@ -284,7 +287,10 @@ impl Sections {
         if next != endpoints(&self.model) {
             self.endpoints = next.map(|section| self.endpoint_table(&section, window, cx));
         }
-        self.model = model;
+        if model["studio"].is_object() {
+            self.sync_studio(&model, window, cx);
+        }
+        self.model = std::rc::Rc::new(model);
         // An open dialog follows the core too (a login finishing, an extension connecting).
         if !window.has_active_dialog(cx) {
             self.dialog = None;
@@ -307,6 +313,10 @@ impl Sections {
 
     fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
         if button["disabled"] == true || button["enabled"] == false {
+            return;
+        }
+        if button["studio"] == true {
+            self.studio_press(button, window, cx);
             return;
         }
         if button["id"] == "clear_search" {
@@ -344,6 +354,10 @@ impl Sections {
 
     /// Returns whether the page should read the core again.
     pub fn apply(&mut self, operation: &str, value: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ticket) = operation.strip_prefix("studio-frame:") {
+            self.studio_frame(ticket, value, window, cx);
+            return false;
+        }
         if let Some(rest) = operation.strip_prefix("dialog:") {
             return match &self.dialog {
                 Some(dialog) => dialog.update(cx, |dialog, cx| dialog.apply(rest, value, window, cx)),
@@ -380,12 +394,12 @@ impl Sections {
                     });
                 }
             } else {
-                self.error = Some(err);
+                // A page keeps its room: what failed is a red notification, never a card.
+                super::notice::raise(&err, window, cx);
             }
             cx.notify();
             return operation == "set" || text_key.is_some();
         }
-        self.error = None;
         match operation {
             "dialog-view" => {
                 if let Some(dialog) = &self.dialog {
@@ -686,7 +700,10 @@ impl Sections {
                         .flex()
                         .items_center()
                         .gap(px(SPACE_XS))
-                        .child(switch["label"].as_str().unwrap_or_default().to_owned())
+                        // Its line's own title already names it.
+                        .when(switch["label"] != section["title"], |line| {
+                            line.child(switch["label"].as_str().unwrap_or_default().to_owned())
+                        })
                         .child(self.control(switch, key, cx))
                         .tooltip(super::tip::tip(
                             switch["tip"].as_str().unwrap_or_default().to_owned(),
@@ -702,9 +719,11 @@ impl Sections {
         // Only a block with a heading line can take its buttons onto it: one without (a step's footer)
         // keeps them below. Icon-only actions (such as a platform's Settings gear) stay inline when narrow.
         let headed = section["title"].is_string() || state.is_object();
-        let only_icons = switch["control"]["type"] != "switch"
-            && !buttons.is_empty()
-            && buttons.iter().all(|b| b["icon_only"] == true);
+        let only_icons = if switch["control"]["type"] == "switch" {
+            buttons.is_empty() && switch["label"] == section["title"]
+        } else {
+            !buttons.is_empty() && buttons.iter().all(|b| b["icon_only"] == true)
+        };
         let inline = connection && headed && (self.fit >= 752. || only_icons);
         let mut footer = Some(actions);
         if inline && has_actions {
@@ -855,7 +874,7 @@ impl Sections {
 
     fn control(&self, row: &Value, key: &str, cx: &mut Context<Self>) -> AnyElement {
         let control = &row["control"];
-        let roomy = self.domain == "settings";
+        let roomy = matches!(self.domain.as_str(), "settings" | "addons");
         let compact = roomy && self.compact;
         // A narrow window folds the long buttons of an account's lines to their icon.
         let workspace = self.model["tabs"].is_object();
@@ -1223,8 +1242,6 @@ impl Sections {
 /// The parts of a page, to set the gap above each one (docs/UI.md, "Page frame").
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
-    /// A message from the core, above everything.
-    Error,
     /// A row of buttons or a search box under the guide.
     Toolbar,
     /// What the page is for, right under its header.
@@ -1236,11 +1253,11 @@ enum Part {
 }
 
 /// The gap above `part` when `before` comes right above it: 12 under a guide and above a note, 8 under a
-/// toolbar or a message, 16 between sections.
+/// toolbar, 16 between sections.
 fn gap_above(before: Part, part: Part) -> f32 {
     match (before, part) {
         (_, Part::Note) | (Part::Guide, _) => SPACE_MD,
-        (Part::Error | Part::Toolbar, _) => SPACE_SM,
+        (Part::Toolbar, _) => SPACE_SM,
         _ => SECTION_GAP,
     }
 }
@@ -1274,12 +1291,12 @@ fn stack<P: ParentElement>(mut block: P, gap: f32, el: impl IntoElement) -> P {
 impl Render for Sections {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.compact = f32::from(window.viewport_size().width) < 700.;
-        // Settings is laid out roomier than the other pages.
-        let roomy = self.domain == "settings";
-        let mut parts: Vec<(Part, AnyElement)> = Vec::new();
-        if let Some(err) = &self.error {
-            parts.push((Part::Error, super::notice::error(err, cx).into_any_element()));
+        if self.model["studio"].is_object() {
+            return self.render_studio(window, cx);
         }
+        // Settings is laid out roomier than the other pages.
+        let roomy = matches!(self.domain.as_str(), "settings" | "addons");
+        let mut parts: Vec<(Part, AnyElement)> = Vec::new();
         let mut sections = self.model["sections"].as_array().cloned().unwrap_or_default();
         if let Some(search) = self.search.as_ref().filter(|_| self.model["coreSearch"] != true) {
             parts.push((
@@ -1883,6 +1900,15 @@ impl Render for Sections {
                             .when(!about_only, |about| about.mt(px(SPACE_XS))),
                     );
                 }
+                if let Some(percent) = row["progress"].as_f64() {
+                    text = text.child(
+                        div()
+                            .id(SharedString::from(format!("progress-{key}")))
+                            .test_support()
+                            .mt(px(SPACE_XS))
+                            .child(super::health::bar(percent as f32, cx)),
+                    );
+                }
                 let mut line = div()
                     .flex()
                     .items_center()
@@ -1969,7 +1995,7 @@ impl Render for Sections {
             page = stack(page, gap, el);
             before = Some(part);
         }
-        page
+        page.into_any_element()
     }
 }
 
@@ -1984,7 +2010,6 @@ mod tests {
         assert_eq!(gap_above(Part::Guide, Part::Content), 12.);
         assert_eq!(gap_above(Part::Guide, Part::Toolbar), 12.);
         assert_eq!(gap_above(Part::Toolbar, Part::Content), 8.);
-        assert_eq!(gap_above(Part::Error, Part::Content), 8.);
         assert_eq!(gap_above(Part::Content, Part::Content), 16.);
         assert_eq!(gap_above(Part::Content, Part::Note), 12.);
     }
@@ -2016,6 +2041,213 @@ mod tests {
         }
 
         #[gpui_kit::test]
+        fn the_stream_page_asks_one_live_picture_per_canvas_on_screen_only_when_focused(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let canvas = |id: &str, w: u64, h: u64, sample: bool| {
+                json!({"id": id, "name": id, "size": {"width": w, "height": h}, "inspectedId": format!("s-{id}"),
+                    "canSample": sample, "scenes": [{"id": format!("s-{id}"), "name": "Scene", "items": []}]})
+            };
+            let model = json!({"domain": "stream", "sections": [], "studio": {
+                "connectionId": "c1", "generation": 4, "revision": 1, "state": "ready",
+                "canvases": [canvas("main", 1920, 1080, true), canvas("cv", 1080, 1920, false)],
+                "preview": {"mode": "raw", "quality": 1},
+                "secondaryCanvasId": "cv", "connections": [], "mixer": [], "transport": {}}});
+            let host_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SectionsHost>>>> = Default::default();
+            let s = host_slot.clone();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(1280.), px(820.)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        let host = cx.new(|_| SectionsHost(None));
+                        *s.borrow_mut() = Some(host.clone());
+                        host
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            let host = host_slot.borrow().clone().expect("host created");
+            crate::SENT.with_borrow_mut(Vec::clear);
+            cx.update_window(window.into(), |_, window, cx| {
+                let sections = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                host.update(cx, |host, cx| {
+                    host.0 = Some(sections);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            let frames = || {
+                crate::SENT.with_borrow(|sent| {
+                    sent.iter()
+                        .filter(|r| r["request"] == "StreamerzStudioFrame" && r["canvasId"].is_string())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            };
+            let render = |cx: &mut TestAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                        .unwrap();
+                    cx.run_until_parked();
+                }
+            };
+            // A window in the background asks OBS for nothing.
+            render(cx);
+            assert!(frames().is_empty(), "{:?}", frames());
+            cx.update_window(window.into(), |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            render(cx);
+            // The main canvas asks once (a second frame waits for the first); a canvas OBS can't picture asks nothing.
+            let asked = frames();
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(asked[0]["canvasId"], "main");
+            assert_eq!(asked[0]["sceneId"], "s-main");
+            assert_eq!(asked[0]["generation"], 4);
+            assert!(asked[0]["maxEdge"].as_u64().is_some_and(|e| (320..=1280).contains(&e)));
+        }
+
+        /// OBS's picture redrew the whole page around it, 30 times a second.
+        #[gpui_kit::test]
+        fn a_new_obs_picture_leaves_the_page_alone(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let model = json!({"domain": "stream", "sections": [], "studio": {
+                "connectionId": "c1", "generation": 4, "revision": 1, "state": "ready",
+                "canvases": [{"id": "main", "name": "main", "size": {"width": 1920, "height": 1080}, "inspectedId": "s1",
+                    "canSample": true, "scenes": [{"id": "s1", "name": "Scene", "items": []}]}],
+                "preview": {"mode": "raw", "quality": 1}, "connections": [], "transport": {},
+                "mixer": [{"id": "m1", "name": "Mic", "volumeDb": 0, "actions": [{}, {}, {}]}]}});
+            let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SectionsHost>>>> = Default::default();
+            let keep = slot.clone();
+            let window = cx.update(|cx| {
+                let (window, _) = gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                    let host = cx.new(|_| SectionsHost(None));
+                    *keep.borrow_mut() = Some(host.clone());
+                    host
+                })
+                .expect("open test window");
+                window
+            });
+            let page = cx
+                .update_window(window, |_, window, cx| {
+                    window.activate_window();
+                    let page = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                    page.update(cx, |page, cx| page.layers(cx));
+                    slot.borrow().as_ref().unwrap().update(cx, |host, cx| {
+                        host.0 = Some(page.clone());
+                        cx.notify();
+                    });
+                    page
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let told = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = told.clone();
+            let _watch = cx.update(|cx| cx.observe(&page, move |_, _| count.set(count.get() + 1)));
+            let mut picture = |scene: &str| {
+                told.set(0);
+                page.update(cx, |page, cx| page.test_picture("main", scene, cx));
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                (told.get() > 0, page.read_with(cx, |page, cx| page.test_places(cx)))
+            };
+            // The mat, then the mat and the picture; the levels' place is over the page.
+            assert_eq!(picture("s0"), (true, [1, 1]), "a picture of another scene waits");
+            assert_eq!(picture("s1"), (true, [2, 1]), "the first of this scene");
+            assert_eq!(picture("s1"), (false, [2, 1]), "the next ones redraw only their layer");
+            assert!(page.read_with(cx, |page, _| page.is_live()));
+        }
+
+        #[gpui_kit::test]
+        fn the_drawn_view_asks_obs_only_for_the_layers_it_cannot_draw(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::theme::apply(true, cx);
+            });
+            let item = |id: u64, name: &str, category: &str| {
+                json!({"id": format!("l{id}"), "sourceId": format!("i-{name}"), "name": name, "category": category,
+                    "visible": true, "sourceSize": {"width": 640, "height": 360}, "settingsRev": 0,
+                    "geometry": {"frame": {"x": 100 * id, "y": 0, "width": 640, "height": 360, "rotation": 0},
+                        "content": {"x": 0, "y": 0, "width": 640, "height": 360},
+                        "crop": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+                        "corners": [[100 * id, 0], [100 * id + 640, 0], [100 * id + 640, 360], [100 * id, 360]]}})
+            };
+            let model = json!({"domain": "stream", "sections": [], "studio": {
+                "connectionId": "c1", "generation": 4, "revision": 1, "state": "ready",
+                "canvases": [{"id": "main", "name": "main", "size": {"width": 1920, "height": 1080},
+                    "inspectedId": "s-main", "canSample": true, "scenes": [{"id": "s-main", "name": "Scene",
+                    "items": [item(1, "Cam", "camera"), item(2, "Logo", "image"), item(3, "Fill", "color")]}]}],
+                "preview": {"mode": "drawn", "layerFps": 2}, "connections": [], "mixer": [], "transport": {}}});
+            let host_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SectionsHost>>>> = Default::default();
+            let s = host_slot.clone();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(1280.), px(820.)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        let host = cx.new(|_| SectionsHost(None));
+                        *s.borrow_mut() = Some(host.clone());
+                        host
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            let host = host_slot.borrow().clone().expect("host created");
+            crate::SENT.with_borrow_mut(Vec::clear);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.activate_window();
+                let sections = cx.new(|cx| Sections::new(model, "stream".into(), window, cx));
+                host.update(cx, |host, cx| {
+                    host.0 = Some(sections);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            let sent = crate::SENT.with_borrow(Clone::clone);
+            let pictures: Vec<_> = sent
+                .iter()
+                .filter(|r| r["request"] == "StreamerzStudioFrame" && r["canvasId"].is_string())
+                .collect();
+            // The camera alone: no picture of the whole canvas, the colour is drawn, the image waits for its file.
+            assert_eq!(pictures.len(), 1, "{pictures:?}");
+            assert_eq!(pictures[0]["source"], "Cam");
+            assert!(pictures[0]["maxEdge"].as_u64().is_some_and(|e| (64..=960).contains(&e)));
+            // The picture file's settings are read once, for the drawn view to draw it itself.
+            let reads: Vec<_> = sent.iter().filter(|r| r["textPreview"] == true).collect();
+            assert_eq!(reads.len(), 1, "{reads:?}");
+            assert_eq!(reads[0]["names"], json!(["Logo"]));
+        }
+
+        #[gpui_kit::test]
         fn a_card_fills_its_dialog_even_in_a_wide_window(cx: &mut TestAppContext) {
             let (window, host) = cx.update(|cx| {
                 gpui_kit::init(cx);
@@ -2034,7 +2266,7 @@ mod tests {
                 )
                 .expect("open test window")
             });
-            cx.update_window(window.into(), |_, window, cx| {
+            cx.update_window(window, |_, window, cx| {
                 let model = json!({"domain": "tiktok_sending", "sections": [{"card": true, "rows": [
                     {"about": "Extension setup"}, {"label": "Address", "value": "ws://127.0.0.1:8090"}
                 ]}, {"rows": [{"about": "Browser list"}]}]});

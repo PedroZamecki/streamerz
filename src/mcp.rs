@@ -5,8 +5,12 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -33,7 +37,7 @@ fn server() -> crate::agents::Server {
 }
 
 /// (name, description, input schema properties, required)
-const TOOLS: &[(&str, &str, &str, &[&str])] = &[
+pub(crate) const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("setup_overview", "Start here. One snapshot of the whole setup without secrets: version, workspace, what is installed on this computer (OBS and its WebSocket server, Pear Desktop, assistants and their setup guide, browsers), accounts and channels, servers (flags overlays with the HTTP server off), OBS and Streamlabs Desktop connections, integrations, counts of actions, commands, timers and overlays, and the doctor's totals. Works on normal installs; if Streamerz is not running it still reports what is installed.", "{}", &[]),
     ("doctor", "Check the whole setup end to end and list what to fix, most urgent first: missing logins and scopes, disconnected services used by actions, OBS readiness, overlays with the HTTP server off, actions nothing starts or that do nothing, steps naming actions, queues, commands, timers or OBS connections that are gone, commands that do nothing or listen nowhere, duplicate aliases, timers that run nothing, outdated assistant entries. Each check has severity (blocker, warning, info, ok), state {health, text, tip}, target, uiFix and mcpFix (the tool call that fixes it). Read-only: opens no connection. Run it at the end of every setup or change. scope narrows it; selected lists services (obs, twitch, overlays...) to report even when not set up.", r#"{"scope": {"type": "string", "enum": ["all", "accounts", "obs", "overlays", "automations", "servers", "agents", "integrations"]}, "selected": {"type": "array", "items": {"type": "string"}}}"#, &[]),
     ("create_chat_command", "Make a chat command in one call, with readable values instead of bit masks: name, aliases (like [\"!discord\", \"!dc\"]), reply (chat text; %user% is who wrote, %rawInput% the text after the command), platforms (default all), permission (everyone, subscribers, vips, moderators, broadcaster; default everyone), cooldownSecs per user (default 5), globalCooldownSecs (default 0), replyAll, group, enabled (default true), caseSensitive. Refuses an alias another enabled command uses. Returns id, name, aliases and warnings.", r#"{"name": {"type": "string"}, "aliases": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "reply": {"type": "string"}, "platforms": {"type": "array", "items": {"type": "string", "enum": ["twitch", "youtube", "kick", "tiktok"]}}, "permission": {"type": "string", "enum": ["everyone", "subscribers", "vips", "moderators", "broadcaster"]}, "cooldownSecs": {"type": "number", "minimum": 0}, "globalCooldownSecs": {"type": "number", "minimum": 0}, "replyAll": {"type": "boolean"}, "group": {"type": "string"}, "enabled": {"type": "boolean"}, "caseSensitive": {"type": "boolean"}}"#, &["name", "aliases", "reply"]),
@@ -43,24 +47,28 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("prompts", "Read pending input, confirm, choice, wait and notice prompts. Prompts survive closing the window. Twitch device login codes appear in the window.", "{}", &[]),
     ("answer_prompt", "Answer a pending prompt once. Send a string for input, a boolean for confirm or an option ID for choice. Null cancels input or choice. Any value cancels a wait (including Twitch device login) or closes a notice.", r#"{"promptId":{"type":"integer"},"value":{}}"#, &["promptId","value"]),
     ("connection", "Connect, disconnect or refresh OBS Studio or Streamlabs Desktop. Omit itemId for all configured connections. Connect and disconnect require a configured connection. Refresh returns kind and connections with id, name, connected, failure, address, autoConnect, reconnect, retryInterval and secret (a boolean). Streamlabs Desktop also includes default.", r#"{"kind":{"type":"string","enum":["obs_connection","slobs_connection"]},"action":{"type":"string","enum":["connect","disconnect","refresh"]},"itemId":{"type":"string"}}"#, &["kind","action"]),
-    ("core_view", "Read a core list model, including semantic cells and current connection state, without a frontend.", r#"{"domain":{"type":"string","enum":["commands","timers","files","stream_apps","servers","queues","globals","history","backups","crashes","settings","notifications","donations","groups","group_members","plugins","mcp","community","integrations","polls","rewards","stream","moderation","user_card","accounts","tiktok_sending","actions","actions_picker","templates","overlays","overlay_examples","sounds","chat","chat_options","obs_companion","log","spotify","quick_configure"]},"itemId":{"type":"string","description":"The row id for user_card (platform|user id), the group id for group_members"},"level":{"type":"integer","minimum":0,"description":"log: the least level shown (0 debug, 1 info, 2 warning, 3 error; default 1)"},"search":{"type":"string","description":"log: only the lines with these words"},"actionId":{"type":"string","description":"actions: the action (id, or the a:<id> row id) whose triggers and sub-actions to include"},"kind":{"type":"string","description":"actions_picker: trigger, sub or template"},"view":{"type":"object","description":"Accounts tab: twitch, youtube, kick, tiktok or cloud. Integrations tab: all, music, donations or webhooks, with optional query text. quick_configure: {\"tab\":\"guided|ai\",\"step\":\"channels|obs|extras|check\",\"skipped\":[step],\"selected\":[service]} (reading only looks: it connects and writes nothing). Omit view for the aggregate model. A page's view state by table kind: {\"tab\":\"quote\",\"community_user\":{\"sort\":{\"column\":\"name\",\"desc\":false},\"hidden\":[\"tiktok\"]}}. overlays: {\"overlay\":\"<group>:<file>\",\"overlayTab\":\"settings|test|media|live|alerts|code\"} reads that overlay's own page (toolbar, tabs and the tab's form or files) as the window shows it. templates: {\"tab\":\"template_installed|template_library\",\"template_library\":{\"hidden\":[categories]}}"}}"#, &["domain"]),
+    ("stream_studio", "Read Stream Studio, canvases, scenes, layer geometry, mixer, destinations, platform cards, broadcast review, cutout drafts and Plugin Doctor. Set refresh to read connected OBS instances now. Does not connect or return video.", r#"{"refresh":{"type":"boolean"}}"#, &[]),
+    ("stream_action", "Use IDs from stream_studio. studio.build makes a whole look in one call, asked once: value overlay (its pages placed bottom to top, from its scenes.json or scenes [{name, layers, vertical (list, or false), verticalName, camera {x,y,w,h}, verticalCamera}]; @camera in layers is the camera input named by camera), creating missing scenes on both canvases, linking them and keeping what is there. studio.profile samples active OBS sources and filters on demand. scene.link takes a main scene itemId, vertical canvasId and verticalId (null to unlink). With the Streamerz module in OBS the link is Aitum Vertical's own and OBS switches it itself, with no wait (the answer and sceneLinks say native: true); without it Streamerz switches on program changes while connected. scene.rename and layer.rename take name. layer.duplicate reuses an input. layer.edit takes a matching creation kind and new content without name. scene.remove, layer.remove and filter.remove require confirm true after user approval. For filter.remove include sourceId. Transport, layer.visible, layer.lock and filter.enabled use enabled (filters also use sourceId). scene.create takes name and canvasId and inspects without switching. scene.inspect takes scene itemId and canvasId, independently for each canvas. Reuse a source with layer.create existing, then crop and position that item with layer.transform patch. filter.create takes layer itemId, canvasId, sceneId, unique name and preset from studio.filterPresets. Filters affect every scene sharing the source. Check program status before writes. layer.create takes name and kind image, video (optional loop) or html with path, web with url, text with text, color with #rrggbb color, overlay with group, file and optional style from create.pages, or existing with sourceId instead of name. layer.control takes control and value for an overlay. Scene activation takes canvasId and target program or preview. Transition takes canvasId, previewId and transitionId. Transform takes op move (dx,dy), fit, center or patch (numeric patch). Reorder uses zero-based index from top. layer.refresh reloads a browser source; layer.test_overlay sends a test to a Streamerz overlay layer (opening it in OBS first); layer.media takes op play, pause, restart or stop. studio.preview changes how the Stream page shows OBS (studio.preview has the choices): mode drawn or raw, fps (1-30), localMedia and webPages booleans, and quality (0 low, 1 normal, 2 high) of the raw feed, layerFps for layers Streamerz can't draw, or layer (a source name) with placeholder (absolute image path, null to remove) or its own OBS fps (null: automatic, still: one picture, 0: placeholder). localMedia plays videos and pages of the drawn mode a second time and uses a lot of CPU: only when asked for. studio.notice is what the page tells the user: preview.strain above 0 means OBS falls behind, so the page's pictures are slower or paused. Mixer takes muted, volumeDb or monitor (off, only, both). For an existing non-native scene link, use scene.link with the same pair and adopt:true when studio.module.adopt is true. This preserves conflicting OBS links. doctor.module rechecks the local Streamerz module even offline. doctor.install asks for approval in the Streamerz window to download and install or update the module with a backup. No path or URL. Leave restart to the user when outputs are idle, then doctor.check verifies studio.module on reconnect. doctor.open opens page official or fork. Cutout begin takes sourceId, canvasId, sceneId. Update the draft with changes (regionPreset champion, abilities or hotbar for a live HUD), plan, then apply its planId. Profiles use name, profileId and profileRevision. Removal uses receipt ID. Toggle review selection with outputId and selected. Review selected accounts and outputs before confirming reviewId and selected. Setup uses channel ID, revision and broadcastId. Use entity_form and edit_entity for stream_youtube_setup and stream_info.<platform>.", r#"{"action":{"type":"string","enum":["studio.build","studio.refresh","studio.pick","studio.preview","studio.record","studio.pause","studio.saveReplay","studio.virtualCam","studio.mode","studio.transition","studio.chooseTransition","studio.profile","scene.create","scene.link","scene.rename","scene.remove","layer.create","layer.edit","layer.duplicate","layer.rename","layer.remove","filter.remove","layer.control","scene.activate","scene.inspect","layer.select","layer.visible","layer.lock","layer.reorder","layer.up","layer.down","layer.fit","layer.center","layer.transform","layer.refresh","layer.media","layer.test_overlay","mixer.mute","mixer.volume","mixer.monitor","filter.create","filter.enabled","doctor.check","doctor.open","doctor.module","doctor.install","cutout.begin","cutout.update","cutout.plan","cutout.cancel","cutout.profileSave","cutout.profileLoad","cutout.apply","cutout.undo","cutout.remove","cutout.reconcile","everywhere.toggle","everywhere.review","everywhere.confirm","everywhere.cancel","everywhere.check","everywhere.retry","setup.capture","setup.prepare","setup.retry","setup.studio","setup.studio_done","tiktok.retry"]},"itemId":{"type":"string"},"value":{"type":"object","description":"connectionId, generation, revision and requestId come from the studio as it is now when left out; give the ones you read to have an old reading refused, and the same requestId to retry a write. Layer edits include canvasId and sceneId."}}"#, &["action"]),
+    ("core_view", "Read a core list model, including semantic cells and current connection state, without a frontend.", r#"{"domain":{"type":"string","enum":["commands","timers","files","stream_apps","servers","queues","globals","history","backups","crashes","settings","addons","notifications","donations","groups","group_members","plugins","mcp","community","integrations","polls","rewards","stream","moderation","user_card","accounts","tiktok_sending","actions","actions_picker","templates","overlays","overlay_examples","overlay_generator","sounds","chat","chat_options","obs_companion","log","spotify","quick_configure","ai_assistant","command_palette"]},"itemId":{"type":"string","description":"The row id for user_card (platform|user id), the group id for group_members"},"level":{"type":"integer","minimum":0,"description":"log: the least level shown (0 debug, 1 info, 2 warning, 3 error; default 1)"},"search":{"type":"string","description":"log: only the lines with these words"},"actionId":{"type":"string","description":"actions: the action (id, or the a:<id> row id) whose triggers and sub-actions to include"},"kind":{"type":"string","description":"actions_picker: trigger, sub or template"},"view":{"type":"object","description":"Accounts tab: twitch, youtube, kick, tiktok or cloud. Integrations tab: all, music, donations or webhooks, with optional query text. ai_assistant: {\"sessionId\",\"origin\":{\"domain\",\"view\"}} (the assistant drawer, off unless turned on). command_palette: {\"query\",\"generation\",\"offset\"} (the Ctrl+K commands). quick_configure: {\"tab\":\"guided|ai\",\"step\":\"channels|obs|extras|check\",\"skipped\":[step],\"selected\":[service]} (reading only looks: it connects and writes nothing). Omit view for the aggregate model. A page's view state by table kind: {\"tab\":\"quote\",\"community_user\":{\"sort\":{\"column\":\"name\",\"desc\":false},\"hidden\":[\"tiktok\"]}}. overlays: {\"overlay\":\"<group>:<file>\",\"overlayTab\":\"settings|test|media|live|alerts|code\",\"fileId\":\"index.html\"} reads that overlay's own page (toolbar, tabs and the tab's form or files) as the window shows it. overlay_generator: {\"draftId\":\"...\",\"step\":\"colors|type|customize\"}. templates: {\"tab\":\"template_installed|template_library\",\"template_library\":{\"hidden\":[categories]}}"}}"#, &["domain"]),
     ("core_status", "How many of the connections that are set up are up, and each one's state.", r#"{}"#, &[]),
     ("automation_warnings", "Find triggers and sub-actions that won't work as things are (Twitch not connected or not logged in, a channel that is not an Affiliate or Partner so it can't run ads, OBS down, Spotify not set up). Nothing is disabled; each item says what is wrong, why and where to fix it. No arguments: every affected item plus each service's state. actionId (id or name) and kind (trigger or subaction) narrow it. code and connectionId require kind. With kind and code: what that type needs and whether it is ready now.", r#"{"actionId":{"type":"string"},"kind":{"type":"string","enum":["trigger","subaction"]},"code":{"type":"integer"},"connectionId":{"type":"string"}}"#, &[]),
     ("core_save", "Write the settings to disk now.", r#"{}"#, &[]),
-    ("core_action", "Run a page operation from a core_view model's actions (for example queues: pause, pause_all; history: run_again, clear; backups: backup_now, restore, delete, folder.backup, folder.restore and folder.change (portable preferences in a folder the user picks; they ask first); crashes: delete; community: card, card_group (itemId platform|user id|group id), open_profile, quote_delete, credits_reset, credits_test; moderation: refresh, unban (Twitch user ID), kick_open, kick_dashboard, kick_unban_observed (Kick user ID), kick_activity_clear, tiktok_open, tiktok_handoff, requests_refresh, automod_allow, automod_deny, terms_refresh, term_remove, shield_refresh, shield_on, shield_off, settings_refresh, chat_refresh, suspicious_monitor, suspicious_restrict, suspicious_remove, youtube_unban (recorded ban ID), link_delete, rules_preview, rules_enforce, rules_off, rule_delete, rule_log_clear; forms moderation_twitch_ban, moderation_kick_ban, moderation_kick_unban, moderation_kick_delete_message, moderation_youtube_ban, moderation_tiktok_handoff, moderation_term, moderation_automod_settings, moderation_chat_settings, moderation_link:<id>, moderation_apply:<id>, moderation_rule:<id> and moderation_resolve:<approved|denied>:<request id>; stream: refresh, clear_tags, obs.start_all, obs.stop_all, twitch.marker, twitch.clip, twitch.snooze, youtube.studio; obs_companion: check_now, save_script, copy_script, copy_path, open_folder; metadata, ads and thumbnail use entity_form/edit_entity kinds stream_info, stream_info.<platform>, stream_ad, stream_ad.<platform>, stream_thumbnail. For YouTube broadcast creation, use stream_youtube_create. For stream key linking and going live, read the form kind on the YouTube card and pass it to entity_form and edit_entity. polls: end, lock, resolve, cancel, refresh, started with entity_form/edit_entity kinds poll and prediction). accounts: <platform>.connect, .disconnect, .login, .logout, .bot_login, .bot_logout; .channel returns a finder. Use search_channels to find a handle, then <platform>.set_channel with itemId set to that handle, or <platform>.own_channel. Use twitch.more_permissions to request more permissions. Logins may open prompts. Use unlock to unlock stored credentials. Advanced account settings are entity_form/edit_entity kinds account_twitch, account_youtube and account_kick. tiktok_sending: setup:N, retry, remove, copy_path. connections: retry with itemId set to the connection key from core_status. Other operations use the row id from the model unless specified. overlays (the Overlays page; rows are pages, id <group>:<file>): copy_url, add_to_obs (a dock page gets the OBS steps instead), open, test (made-up chat, alert and song to that overlay's open pages), open_folder, delete, guide; overlay_examples (the bundled examples, rows by slug): add_example; its forms include overlay:example_obs:<slug> and overlay:obs_setup:<row id> (disclosed server enable and explicit OBS destination), overlay:settings:<row id>, overlay:page:<row id> (title, size, dock, what the pages may do), overlay:export:<row id> (writes the .streamerz file), overlay:import (a file path or https address; asks before it installs) and overlay:new. actions (the Actions page; core_view actions with actionId lists groups, actions and the open action's triggers and sub-actions; ids are a:<action id>, g:<group>, or the trigger or sub-action id): action_toggle, action_delete, action_run, action_move (to=group), group_delete, group_icon_clear, template_add (code=template name), and with actionId and itemId: trigger_toggle, trigger_delete, trigger_help, sub_toggle, sub_delete, sub_help, sub_up, sub_down, sub_in, sub_out, sub_move (to=target). Forms are entity_form kinds act:action_add, act:action_edit, act:action_duplicate, act:group_add, act:group_rename, act:group_icon, act:group_settings, act:import, act:export, act:trigger_add (actionId, code), act:trigger_edit, act:trigger_test, act:sub_add (actionId, code, anchor), act:sub_edit; use the kind in the reply with edit_entity. sounds (the Sounds page: tables sounds_playing, sounds_library, sounds_board, sounds_voices, sounds_output): stop_all, stop and pause (itemId a playing sound's id), play, copy_path, used_by, new_action, to_board and open_folder (itemId a file's path), pad_play, pad_action, pad_up, pad_remove (itemId a pad's id), board_dock (its address), test_default, test_monitor, voice_preview (itemId the voice form's kind, value its fields); forms sound_volume:<id>, sound_add:, sound_pad:<id or empty>, sounds_output:. Overlay settings buttons: press:<setting>, play:<setting>, sound:<setting> (value {file, volume}), control:<control> with itemId the overlay. rewards: refresh, reset, toggle, pause, delete (itemId the reward's row id). Integrations: pear.connect, pear.cancel, pear.disconnect, pear.retry, http.enable, {service}.copy_url, donordrive.retry, spotify.disconnect and {provider}.sign_in, connect, disconnect, retry, cancel, copy_redirect or forget for streamlabs and streamelements. Spotify: connect, disconnect, open_dashboard, copy_redirect, check_local. log: open_folder. quick_configure (first-run setup): refresh, review/skip_step/continue (itemId a step), skip and finish (mark setup done), connect_obs (itemId an OBS connection id, or empty to add one from OBS's own settings), review_agent (itemId an assistant id: opens a prompt listing every file it changes; nothing is written until the person approves it), copy_prompt, check_now; its rows also carry buttons of accounts, integrations, overlay_examples and mcp, run with their own domain. templates (the Templates page; Installed rows are encoded group names, Library rows built-in template names): set_enabled (value true or false; the template's own members keep their switches), inspect_actions (shows the group on the Actions page; refused when its creator protects it), setup (the page that sets up what it needs), uninstall_preview, uninstall (only what it owns), install (a built-in, by name), preview and checks (itemId an authoring form kind, value its fields; nothing is saved). Its forms are entity_form kinds template:create (itemId g:<group> turns that group into a template), template:edit:<group>, template:configure:<group or built-in name>, template:export:<group>. actions also has templates_show, templates_hide and templates_back.", r#"{"domain":{"type":"string","enum":["queues","history","backups","crashes","settings","groups","community","plugins","mcp","polls","rewards","stream","moderation","accounts","tiktok_sending","connections","actions","templates","overlays","overlay_examples","sounds","obs_companion","log","spotify","integrations","donations","quick_configure"]},"action":{"type":"string"},"itemId":{"type":"string"},"value":{"description":"sounds voice_preview: the voice form's values (itemId its kind); overlays sound:<setting>: {file, volume}"},"actionId":{"type":"string","description":"actions: the open action, for trigger_* and sub_* operations"},"code":{"type":"string","description":"actions: the picked template name (template_add)"},"to":{"type":"string","description":"actions: the group (action_move) or the target sub-action id (sub_move)"}}"#, &["domain", "action"]),
-    ("core_setting", "Change a setting by its row key. Choices take their index, switches a boolean and text a string. For the mcp connection, address, port (a decimal string from 1 to 65535) and endpoint all take strings.", r#"{"domain":{"type":"string","enum":["settings","notifications","mcp","chat_options","obs_companion","stream","spotify","accounts"]},"key":{"type":"string"},"value":{}}"#, &["domain", "key", "value"]),
+    ("core_action", "Run a page operation from a core_view model's actions (for example command_palette: execute with value {resultId, query, expectedRev} (navigation comes back as an intent; OBS changes and actions ask first); ai_assistant: set_enabled, send (text, recipe, files from attach; it waits in line while a request runs), send_now (into the work at once), take_queued and drop_queued (sessionId, queuedId), attach (name and base64; only the window attaches by path), attach_view (path, base64: a smaller picture for the agent), draft (sessionId, text), find_items (query: the streamer's own things for @), find_chats (query), step (sessionId, entryId: what a call sent and got), copy_chat, stop, retry, new_chat, select_chat, rename_chat, delete_chat, pick (agentId, model, effort), load_models, set_mode (plan, confirm or direct; only the window gives full), context, inspect, decline, undo (sessionId, entryId, and changeId for only one), recipe_read, recipe_save, recipe_delete, with value (allowing, answering its questions and carrying out a plan are the window's alone); mcp: set_default, test_agent, install_skill, open_terminal, test_call (itemId an agent id or a read-only tool name); queues: pause, pause_all; history: run_again, clear; backups: backup_now, restore, delete, folder.backup, folder.restore and folder.change (portable preferences in a folder the user picks; they ask first); crashes: delete; community: card, card_group (itemId platform|user id|group id), open_profile, quote_delete, credits_reset, credits_test; moderation: refresh, unban (Twitch user ID), kick_open, kick_dashboard, kick_unban_observed (Kick user ID), kick_activity_clear, tiktok_open, tiktok_handoff, requests_refresh, automod_allow, automod_deny, terms_refresh, term_remove, shield_refresh, shield_on, shield_off, settings_refresh, chat_refresh, suspicious_monitor, suspicious_restrict, suspicious_remove, youtube_unban (recorded ban ID), link_delete, rules_preview, rules_enforce, rules_off, rule_delete, rule_log_clear; forms moderation_twitch_ban, moderation_kick_ban, moderation_kick_unban, moderation_kick_delete_message, moderation_youtube_ban, moderation_tiktok_handoff, moderation_term, moderation_automod_settings, moderation_chat_settings, moderation_link:<id>, moderation_apply:<id>, moderation_rule:<id> and moderation_resolve:<approved|denied>:<request id>; stream: use stream_action for Stream Studio, mixer, cutouts, Plugin Doctor and reviewed broadcasts. Other actions include refresh, clear_tags, obs.start_all, obs.stop_all, twitch.marker, twitch.clip, twitch.snooze, youtube.studio; obs_companion: check_now, save_script, copy_script, copy_path, open_folder; metadata, ads and thumbnail use entity_form/edit_entity kinds stream_info, stream_info.<platform>, stream_ad, stream_ad.<platform>, stream_thumbnail. For YouTube broadcast creation, use stream_youtube_create. For stream key linking and going live, read the form kind on the YouTube card and pass it to entity_form and edit_entity. polls: end, lock, resolve, cancel, refresh, started with entity_form/edit_entity kinds poll and prediction). accounts: <platform>.connect, .disconnect, .login, .logout, .bot_login, .bot_logout; .channel returns a finder. Use search_channels to find a handle, then <platform>.set_channel with itemId set to that handle, or <platform>.own_channel. Use twitch.more_permissions to request more permissions. Logins may open prompts. Use unlock to unlock stored credentials. Advanced account settings are entity_form/edit_entity kinds account_twitch, account_youtube and account_kick. tiktok_sending: setup:N, retry, remove, copy_path. connections: retry with itemId set to the connection key from core_status. Other operations use the row id from the model unless specified. overlays (the Overlays page; rows are pages, id <group>:<file>): copy_url, add_to_obs (a dock page gets the OBS steps instead), open, test (made-up chat, alert and song to that overlay's open pages), open_folder, delete, guide; overlay_examples (the bundled examples, rows by slug): add_example; its forms include overlay:example_obs:<slug> and overlay:obs_setup:<row id> (disclosed server enable and explicit OBS destination), overlay:settings:<row id>, overlay:controls:<row id> (its live controls, set when saved), overlay:page:<row id> (title, size, dock, what the pages may do), overlay:export:<row id> (writes the .streamerz file), overlay:import (a file path or https address; asks before it installs) and overlay:new. actions (the Actions page; core_view actions with actionId lists groups, actions and the open action's triggers and sub-actions; ids are a:<action id>, g:<group>, or the trigger or sub-action id): action_toggle, action_delete, action_run, action_move (to=group), group_delete, group_icon_clear, template_add (code=template name), and with actionId and itemId: trigger_toggle, trigger_delete, trigger_help, sub_toggle, sub_delete, sub_help, sub_up, sub_down, sub_in, sub_out, sub_move (to=target). Forms are entity_form kinds act:action_add, act:action_edit, act:action_duplicate, act:group_add, act:group_rename, act:group_icon, act:group_settings, act:import, act:export, act:trigger_add (actionId, code), act:trigger_edit, act:trigger_test, act:sub_add (actionId, code, anchor), act:sub_edit; use the kind in the reply with edit_entity. sounds (the Sounds page: tables sounds_playing, sounds_library, sounds_board, sounds_voices, sounds_output): stop_all, stop and pause (itemId a playing sound's id), play, copy_path, used_by, new_action, to_board and open_folder (itemId a file's path), pad_play, pad_action, pad_up, pad_remove (itemId a pad's id), board_dock (its address), test_default, test_monitor, voice_preview (itemId the voice form's kind, value its fields); forms sound_volume:<id>, sound_add:, sound_pad:<id or empty>, sounds_output:. Overlay settings buttons: press:<setting>, play:<setting>, sound:<setting> (value {file, volume}), control:<control> with itemId the overlay. rewards: refresh, reset, toggle, pause, delete (itemId the reward's row id). Integrations: pear.connect, pear.cancel, pear.disconnect, pear.retry, http.enable, {service}.copy_url, donordrive.retry, spotify.disconnect and {provider}.sign_in, connect, disconnect, retry, cancel, copy_redirect or forget for streamlabs and streamelements. Spotify: connect, disconnect, open_dashboard, copy_redirect, check_local. log: open_folder. quick_configure (first-run setup): refresh, review/skip_step/continue (itemId a step), skip and finish (mark setup done), connect_obs (itemId an OBS connection id, or empty to add one from OBS's own settings), review_agent (itemId an assistant id: opens a prompt listing every file it changes; nothing is written until the person approves it), copy_prompt, check_now; its rows also carry buttons of accounts, integrations, overlay_examples and mcp, run with their own domain. templates (the Templates page; Installed rows are encoded group names, Library rows built-in template names): set_enabled (value true or false; the template's own members keep their switches), inspect_actions (shows the group on the Actions page; refused when its creator protects it), setup (the page that sets up what it needs), uninstall_preview, uninstall (only what it owns), install (a built-in, by name), preview and checks (itemId an authoring form kind, value its fields; nothing is saved). Its forms are entity_form kinds template:create (itemId g:<group> turns that group into a template), template:edit:<group>, template:configure:<group or built-in name>, template:export:<group>. actions also has templates_show, templates_hide and templates_back.", r#"{"domain":{"type":"string","enum":["queues","history","backups","crashes","settings","addons","groups","community","plugins","mcp","polls","rewards","stream","moderation","accounts","tiktok_sending","connections","actions","templates","overlays","overlay_examples","overlay_generator","sounds","obs_companion","log","spotify","integrations","donations","quick_configure","ai_assistant","command_palette"]},"action":{"type":"string"},"itemId":{"type":"string"},"value":{"description":"sounds voice_preview: the voice form's values (itemId its kind); overlays sound:<setting>: {file, volume}"},"actionId":{"type":"string","description":"actions: the open action, for trigger_* and sub_* operations"},"code":{"type":"string","description":"actions: the picked template name (template_add)"},"to":{"type":"string","description":"actions: the group (action_move) or the target sub-action id (sub_move)"}}"#, &["domain", "action"]),
+    ("core_setting", "Change a setting by its row key. Choices take their index, switches a boolean and text a string. For the mcp connection, address, port (a decimal string from 1 to 65535) and endpoint all take strings.", r#"{"domain":{"type":"string","enum":["settings","addons","notifications","mcp","chat_options","obs_companion","stream","spotify","accounts"]},"key":{"type":"string"},"value":{}}"#, &["domain", "key", "value"]),
     ("entity_form", "Read a core entity form, including current values and field types. Credentials are masked. Omit itemId for a new item. Action editor forms (kinds act:...) also take actionId, code (the trigger or sub-action type, from core_view actions_picker) and anchor (the sub-action to add beside). Moderation includes moderation_warn:<observed user ID>. Use the kind in the reply when saving; it can contain a state revision.", r#"{"kind":{"type":"string"},"itemId":{"type":"string"},"actionId":{"type":"string"},"code":{"type":"string"},"anchor":{"type":"string"}}"#, &["kind"]),
     ("edit_entity", "Save changed fields or JSON through core validation. Each changes item is {field: integer, value}, using the field index from entity_form. JSON must keep the item ID. A masked or omitted secret keeps the stored value. Timers include linked-action checks and explicit enable/draft state; save them atomically through this tool.", r#"{"kind":{"type":"string"},"itemId":{"type":"string"},"changes":{"type":"array","items":{"type":"object","properties":{"field":{"type":"integer","minimum":0},"value":{}},"required":["field","value"],"additionalProperties":false}},"json":{"type":"string"}}"#, &["kind"]),
     ("entity_draft", "Validate changed fields or JSON and return an unsaved draft. Each changes item is {field: integer, value}, using the field index from entity_form. Credentials are masked. This does not write settings.", r#"{"kind":{"type":"string"},"itemId":{"type":"string"},"changes":{"type":"array","items":{"type":"object","properties":{"field":{"type":"integer","minimum":0},"value":{}},"required":["field","value"],"additionalProperties":false}},"json":{"type":"string"}}"#, &["kind"]),
 
     ("run_subaction", "Execute a sub-action directly on the core and return its resulting arguments. This performs real operations. Use describe first.", r#"{"item":{"type":"object"}}"#, &["item"]),
     ("describe_entity", "Shared fields and a default item for a configurable core entity. Works without a frontend or a running instance.", r#"{"kind":{"type":"string","enum":["command","timer","file_watcher","file_tail","websocket_client","websocket_server","obs_connection","slobs_connection","server_websocket","server_http","server_udp","server_stream_deck","queue","user_group","quote","global","mcp_connection","integration_pear","donations_streamelements","donations_streamlabs","donations_donordrive","donations_kofi","donations_patreon"]}}"#, &["kind"]),
-    ("core_read", "Read a core domain without a frontend. Account credentials are omitted.", r#"{"domain":{"type":"string","enum":["actions","commands","timers","files","queues","groups","globals","community","history","chat","polls","accounts","servers","stream_apps","integrations","donations","plugins","settings","log","crashes","backups","mcp"]}}"#, &["domain"]),
-    ("action_history", "Recent action runs, reported errors, failed step type and skipped steps. Completed means no error was reported, not a remote delivery receipt.", "{}", &[]),
+    ("core_read", "Read a core domain without a frontend. Account credentials are omitted.", r#"{"domain":{"type":"string","enum":["actions","commands","timers","files","queues","groups","globals","community","history","chat","polls","accounts","servers","stream_apps","integrations","donations","plugins","settings","log","crashes","backups","mcp","stream","moderation","rewards","overlays","sounds"]}}"#, &["domain"]),
+    ("action_history", "Recent action runs, newest first: reported errors, failed step type and skipped steps. Completed means no error was reported, not a remote delivery receipt. actionId keeps one action's runs, limit caps them, args adds the arguments each run started and ended with.", r#"{"actionId": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}, "args": {"type": "boolean", "description": "Default false"}}"#, &[]),
+    ("catalog", "What the connections already found, without asking them again: OBS scenes, sources and outputs, Twitch and Kick rewards, sound devices, voices, TikTok gifts, MIDI ports, YouTube broadcasts, and the AI agents and models Ask AI can use, as id and name. key picks one list; none gives them all. Empty until that service connected.", r#"{"key": {"type": "string", "enum": ["obs.scenes", "obs.sources", "obs.outputs", "twitch.rewards", "kick.rewards", "sound.devices", "voices", "tiktok.gifts", "midi.inputs", "midi.outputs", "youtube.broadcasts", "ai.agents", "ai.models"]}}"#, &[]),
+    ("ai_context", "What the assistant drawer would attach of a page: a redacted, size-capped summary of what the page shows (secrets, paths, links and chat text are withheld and counted). domain is a page's domain (default: the page the window shows); view is the page's view, as core_view takes it.", r#"{"domain": {"type": "string"}, "view": {"type": "object"}}"#, &[]),
     ("tiktok_gifts", "Read TikTok's gift catalog (IDs, names, coin values, combo support and pictures). Refresh loads the live room's list through the paired browser account while live, else TikTok's public list.", r#"{"refresh":{"type":"boolean"}}"#, &[]),
     ("preview_gift_trigger", "Test a TikTok gift against an exact ID, combo phase and total coin bounds. Uses the live matcher. Offline and sends nothing.", r#"{"trigger":{"type":"object"},"gift":{"type":"object"}}"#, &["trigger","gift"]),
-    ("status", "What's connected (Twitch, YouTube, Kick, TikTok, OBS, Streamlabs Desktop, StreamElements, Streamlabs), the version, and how many actions, commands and timers are set up. Needs STREAMERZ_DEV=1.", "{}", &[]),
-    ("log", "The last lines of Streamerz's log. Needs STREAMERZ_DEV=1.", r#"{"lines": {"type": "integer", "description": "How many (default 50)", "minimum": 0}}"#, &[]),
+    ("status", "What's connected (Twitch, YouTube, Kick, TikTok, OBS, Streamlabs Desktop, StreamElements, Streamlabs), the version, and how many actions, commands and timers are set up.", "{}", &[]),
+    ("log", "The last lines of Streamerz's log. level keeps that level and above, since (unix seconds) the newer lines; with either, lines come as objects with level, at and text.", r#"{"lines": {"type": "integer", "description": "How many (default 50)", "minimum": 0, "maximum": 2000}, "level": {"type": "string", "enum": ["debug", "info", "warn", "error"]}, "since": {"type": "integer", "minimum": 0}}"#, &[]),
     ("search_channels", "Channels by name on Twitch, Kick, YouTube or TikTok. TikTok needs its browser extension. Returns handle, name, picture, detail and live state.", r#"{"platform": {"type": "string", "enum": ["twitch", "kick", "youtube", "tiktok"]}, "query": {"type": "string"}}"#, &["platform", "query"]),
     ("list_actions", "Every action: id, name, group, enabled, trigger and sub-action counts.", "{}", &[]),
     ("run_action", "Run an action by name or id, with arguments.", r#"{"action": {"type": "string", "description": "Name or id"}, "args": {"type": "object"}}"#, &["action"]),
@@ -106,18 +114,20 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("platform_api", "A raw platform API call through Streamerz's own login: Twitch Helix (path like channels, query values may use {broadcaster_id}), Kick's official API (path under /public/v1) or the YouTube Data API (path under /youtube/v3). Shows what a platform really answers, to check a page or a sub-action against it. Writes act on the real channel. Needs STREAMERZ_DEV=1.", r#"{"platform": {"type": "string", "enum": ["twitch", "kick", "youtube"]}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "PUT", "DELETE"], "description": "Default GET"}, "path": {"type": "string"}, "query": {"type": "object", "description": "Query values as strings"}, "body": {"type": "object"}}"#, &["platform", "path"]),
     ("obs_layout", "What a scene in the connected OBS looks like, read without any picture: canvas and output size, fps, scene names, program and preview scene, and every item of the scene (default: the program scene) bottom first, with its place (frame, corners after rotation, content box), size, rotation, crop, bounds, visibility, lock, blend mode and filters (name, kind, on). Each source has a category: camera, game, screen, window, media, image, text, browser, overlay (a Streamerz overlay, named), color, scene, group, audio or other; private ones (camera, captures, media, image, other and any unknown kind) are never read further. Other sites' browser sources show only their host. Groups and scenes in scenes list their items. filters false skips the filters.", r#"{"scene": {"type": "string"}, "filters": {"type": "boolean"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &[]),
     ("obs_stage_shot", "A picture of a scene in the connected OBS drawn from obs_layout alone, at the canvas size, in the headless Chromium overlay_shot uses: no picture is ever asked of OBS. Cameras are a grey card with a silhouette, game, screen and window captures (and unknown kinds) a labelled test pattern (pattern busy, dark or bright), media and images a hatched box, other sites' browser sources a box with their host, colour sources their colour, and Streamerz overlays the real pages in place. outline draws every item's box and name; test sends that many rounds of made-up data to the overlays first; waitMs (default 2000) lets them draw. Returns the PNG's path, the picture itself as an image (scaled down to 1280 on its longest side; inline false leaves it out), what the page said, the overlays drawn and what is only approximated (filters, blend modes).", r#"{"scene": {"type": "string"}, "pattern": {"type": "string", "enum": ["busy", "dark", "bright"]}, "outline": {"type": "boolean"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "waitMs": {"type": "integer"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "inline": {"type": "boolean", "description": "Give the picture in the answer too (default true)"}, "connectionId": {"type": "string"}}"#, &[]),
+    ("obs_lighter", "What makes OBS use less of the computer, and can be put back exactly. An overlay page that nothing can change (a moving background, a frame) becomes a film that loops, or a picture when it never moves (with the newest Streamerz module in OBS a film costs almost nothing and may be see-through; hint says when that is missing), in the same place of the same scenes under the same source name; the page stays hidden and not loaded. Also: a browser source drawing more pictures a second than OBS, and a video not played by the graphics card. op check looks at every source (up to a minute; ask list again while state is looking or making) and gives rows (id, name, kind, text, what it costs now and then, ticked when worth it), stay (pages that stay pages, why, and costNow in percent of a processor core: over 10 the page draws although nothing happens, so offer to change it to rest) and made (done earlier; changed is true when its overlay changed since). It changes nothing. Show the rows to the streamer and ask first, then apply with the ids of those they want: about 20 seconds for each film. sound (overlay/file, with volume 0 to 1) plays with the film: only when asked for. The answer has frames of the last film to look at, and failed says what didn't work. again draws a film anew after its overlay changed, undo puts the page or the setting back (both take ids of made), stop ends what is going on. Refused while OBS is live or recording. When you write a look, keep everything that never changes in pages of its own, so it can become films and pictures.", r#"{"op":{"type":"string","enum":["list","check","apply","again","undo","stop"]},"ids":{"type":"array","items":{"type":"string"},"description":"Ids of rows for apply, of made for again and undo"},"sound":{"type":"string","description":"For apply with one film: an overlay's sound, as overlay/file"},"volume":{"type":"number","minimum":0,"maximum":1}}"#, &["op"]),
+    ("obs_transitions", "OBS scene transitions, stingers included, as OBS's own: they show in OBS's list. Never imitate one with an overlay over the scenes. When canAdd is false OBS needs the newest Streamerz module: offer stream_action doctor.install first. op list gives each transition with its settings, the one in use, its time in ms, the scenes with one of their own, and the styles and sounds for a stinger. use picks one (name or id). duration sets the picked one's ms. scene gives a scene its own transition (scene, name or null for the one in use, ms). set adds or changes one: name, kind (cut, fade, fade_to_color, slide, swipe, wipe, stinger, move or OBS's id) and OBS's settings; a stinger from a video already made takes path and cutMs. remove needs confirm true after the user agrees. stinger draws an animated transition with a transparent background and adds it to OBS, or remakes the one of that name keeping what you don't send: style (slats, circles, blocks, waves), colours (three #rrggbb: background, highlight, text), text or logo (overlay/file, or a path), sound (sounds/<id>.wav, overlay/file or a path), seconds (0.4 to 6), use true to pick it. For any other design give html instead of style: a whole self-contained page the size of the canvas, animated with CSS, Web Animations or requestAnimationFrame, transparent at the start and the end and covering the whole screen for a moment in the middle, where the scene changes (cutMs is found by itself); {{logo}} becomes the picture's address. preview draws the same quickly and changes nothing: look at its frames, side by side from start to end, before stinger, and fix errors or a coveredAtCut under 0.99. Making one takes about 15 seconds, twice that with a vertical canvas. The vertical canvas (Aitum Vertical) has a list of its own, given as vertical: while its follows is true, use, scene, set, remove and stinger do the same there, and a stinger gets a second film as tall as that canvas, so an html page has to fit both shapes. canvas vertical is for that one alone: preview draws it that tall, use and remove change only its list, and scene takes a vertical scene's name too.", r##"{"op":{"type":"string","enum":["list","use","duration","scene","set","remove","preview","stinger"]},"canvas":{"type":"string","enum":["main","vertical"],"description":"Default: main, and the vertical one goes along"},"name":{"type":["string","null"],"description":"The transition's name (or its id)"},"ms":{"type":["integer","null"],"minimum":50,"maximum":20000},"scene":{"type":"string","description":"Scene name or id, for op scene"},"kind":{"type":"string"},"settings":{"type":"object"},"path":{"type":"string","description":"op set: a stinger's video file"},"cutMs":{"type":["integer","null"],"description":"When the scene changes behind a stinger"},"style":{"type":"string","enum":["slats","circles","blocks","waves"]},"colours":{"type":"array","items":{"type":"string"},"minItems":3,"maxItems":3},"text":{"type":"string"},"logo":{"type":"string"},"sound":{"type":"string"},"volume":{"type":"number","minimum":0,"maximum":1},"seconds":{"type":"number"},"html":{"type":"string"},"use":{"type":"boolean"},"confirm":{"type":"boolean"},"connectionId":{"type":"string"}}"##, &["op"]),
     ("obs_request", "A raw obs-websocket request through the OBS port, e.g. GetSceneList. Acts on the real OBS. Pictures of what OBS shows (GetSourceScreenshot, SaveSourceScreenshot) are refused: use obs_stage_shot. Needs STREAMERZ_DEV=1.", r#"{"requestType": {"type": "string"}, "requestData": {"type": "object"}, "connectionId": {"type": "string", "description": "Default: the first connected"}}"#, &["requestType"]),
     ("spotify_current", "Read the current Spotify track, or null when unavailable. API playback needs Spotify enabled and signed in.", r#"{}"#, &[]),
     ("spotify_local", "Read Spotify's local Windows media session without an API login. Local information cannot control the Spotify API queue.", r#"{}"#, &[]),
     ("overlays", "Every overlay (web pages Streamerz serves for an OBS browser source or dock): its pages with their URLs and sizes, files, permissions, how many of its pages are open now, and whether a group of actions is connected to it (connected, holds). Also the topics that have a value. An overlay needs no group of actions; one is connected when its pages run actions or its actions read its settings. Read guide overlays for the page API (window.streamerz).", "{}", &[]),
     ("overlay_read", "One overlay in full: its declared settings (name, label, kind, default, options, min, max, step, section, showIf), the values set, its pages (file, title, width, height, dock), files with sizes, permissions, folder on disk and what Test adds. With file, that file's text (or base64 content when it is not text).", r#"{"overlay": {"type": "string"}, "file": {"type": "string", "description": "A file to read too, e.g. index.html"}}"#, &["overlay"]),
-    ("overlay_save", "Create an overlay or change one in one call; only what is given changes. files maps a file name (folders allowed: img/a.png) to its text; filesBase64 does the same for pictures, sounds and fonts; remove deletes files. settings replaces the declared settings ([{name, label, kind, default, ...}], kinds as in group_meta); values sets some of them; permissions is a list of chat.read, alerts.read, chat.send, actions.run, values.write, voice.speak; pages replaces the page list ([{file, title, width, height, dock}]); test is {topics: {name: value}, events: [[name, data]]} that Test also sends; connect true gives it a group of actions of its name (or names an existing group to connect). A new overlay with no page gets the commented starter page. Returns its pages with URLs and checks (what to fix). An open page loads again by itself when a file changes.", r#"{"overlay": {"type": "string", "description": "Its name"}, "files": {"type": "object"}, "filesBase64": {"type": "object"}, "remove": {"type": "array", "items": {"type": "string"}}, "settings": {"type": "array", "items": {"type": "object"}}, "values": {"type": "object"}, "permissions": {"type": "array", "items": {"type": "string"}}, "pages": {"type": "array", "items": {"type": "object"}}, "description": {"type": "string"}, "requires": {"type": "array", "items": {"type": "string"}}, "test": {"type": "object"}, "dock": {"type": "boolean", "description": "New pages are for an OBS dock"}, "connect": {"type": ["boolean", "string"]}}"#, &["overlay"]),
+    ("overlay_save", "Create an overlay or change one in one call; only what is given changes. files maps a file name (folders allowed: img/a.png) to its text; filesBase64 does the same for pictures, sounds and fonts; filesFrom maps a file name to the id of a file the streamer attached to the assistant's chat; remove deletes files. settings replaces the declared settings ([{name, label, kind, default, ...}], kinds as in group_meta); values sets some of them; permissions is a list of chat.read, alerts.read, chat.send, actions.run, values.write, voice.speak; pages replaces the page list ([{file, title, width, height, dock}]); test is {topics: {name: value}, events: [[name, data]]} that Test also sends; connect true gives it a group of actions of its name (or names an existing group to connect). A new overlay with no page gets the commented starter page. Returns its pages with URLs and checks (what to fix). An open page loads again by itself when a file changes.", r#"{"overlay": {"type": "string", "description": "Its name"}, "files": {"type": "object"}, "filesBase64": {"type": "object"}, "filesFrom": {"type": "object"}, "remove": {"type": "array", "items": {"type": "string"}}, "settings": {"type": "array", "items": {"type": "object"}}, "values": {"type": "object"}, "permissions": {"type": "array", "items": {"type": "string"}}, "pages": {"type": "array", "items": {"type": "object"}}, "description": {"type": "string"}, "requires": {"type": "array", "items": {"type": "string"}}, "test": {"type": "object"}, "dock": {"type": "boolean", "description": "New pages are for an OBS dock"}, "connect": {"type": ["boolean", "string"]}}"#, &["overlay"]),
     ("overlay_rename", "Rename an overlay (and any group of actions connected to it). Its files and settings stay; pages get a new address.", r#"{"overlay": {"type": "string"}, "name": {"type": "string", "description": "The new name"}}"#, &["overlay", "name"]),
     ("overlay_delete", "Delete one file of an overlay, or with no file the whole overlay (pages, files, settings). Actions connected to it are never deleted: their group stays in Actions (groupKept).", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}}"#, &["overlay"]),
     ("overlay_test", "Send made-up data to an overlay's open pages only (nothing reaches the chat, the actions or other overlays): by default a chat message, an event, a TikTok gift and a song, the next ones at each round. Or exactly your own: events [[\"Twitch.Follow\", {...}], [\"Chat.Line\", {...}]] and topics {name: value}. Fails when none of its pages is open (open one in OBS or a browser, or use overlay_shot with test).", r#"{"overlay": {"type": "string"}, "rounds": {"type": "integer", "minimum": 1, "maximum": 20}, "events": {"type": "array"}, "topics": {"type": "object"}}"#, &["overlay"]),
     ("overlay_inspect", "What an overlay is doing now: its open pages and the topics and events each listens to, the last messages sent to them, what the pages logged (streamerz.log) and the errors of their scripts with the line, the topics that hold a value and its settings' values. The way to debug a page that shows nothing.", r#"{"overlay": {"type": "string"}}"#, &["overlay"]),
     ("overlay_shot", "A PNG of an overlay page as a browser draws it, with no window: a Chromium browser on this computer opens the page headless. test sends that many rounds of made-up chat, events, gift and song first; waitMs is how long the page is left to draw (default 1500); background is #rrggbb or transparent (default dark grey). Returns the PNG's path, what the page's console said and its script errors, and the picture itself as an image (scaled down to 1280 on its longest side; inline false leaves it out). Needs the HTTP server on.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}, "path": {"type": "string", "description": "Where to write the PNG (default: the temporary folder)"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "waitMs": {"type": "integer"}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "background": {"type": "string"}, "inline": {"type": "boolean", "description": "Give the picture in the answer too (default true)"}}"#, &["overlay"]),
-    ("overlay_add_to_obs", "Add an overlay page to OBS as a browser source of the page's size in the scene on air (a source of that name is pointed at the page again, never doubled). A dock page gives the steps instead, since OBS has no request for docks. Acts on the real OBS.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}}"#, &["overlay"]),
+    ("overlay_add_to_obs", "Place an overlay in an OBS scene by connectionId and scene name, plus canvasUuid for vertical. Reuses the named input. Omitting all destination fields targets program and updates its settings. A dock page gives the steps instead, since OBS has no request for docks. Acts on the real OBS.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"},"connectionId":{"type":"string"},"scene":{"type":"string"},"canvasUuid":{"type":"string"}}"#, &["overlay"]),
     ("overlay_connect", "Connect an overlay to a group of actions, or disconnect it. Connected, its pages can run the group's actions (permission actions.run) and those actions read its settings as %group.name%. With no group it gets a new empty group of its own name; with one, that group's actions, commands, timers and settings move under the overlay's name. disconnect true takes the group out of Actions (its actions stay, ungrouped) and keeps the overlay.", r#"{"overlay": {"type": "string"}, "group": {"type": "string"}, "disconnect": {"type": "boolean"}}"#, &["overlay"]),
     ("overlay_examples", "The overlays that come with Streamerz (clock, now playing, chat, alerts, TikTok gifts, poll, prize wheel...), each readable as a starting point: slug, name, what it shows and whether it is here. With add, installs or updates that one; then overlay_read gives its files.", r#"{"add": {"type": "string", "description": "The slug of the example to add"}}"#, &[]),
     ("overlay_control", "An overlay's live controls (meta.template.controls: button, toggle, slider, choice, number, text, color), what each holds now, and the address of their OBS dock. With control (and value) sets one, as the Live tab does: its pages hear it (streamerz.control) and the trigger Overlay Control Changed fires with from mcp. A button is pressed (value ignored). Set Overlay Control (sub-action 99881) does the same from an action.", r#"{"overlay": {"type": "string"}, "control": {"type": "string"}, "value": {}}"#, &["overlay"]),
@@ -125,8 +135,17 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("overlay_preview", "The overlay editor's preview, as the window drives it. op status: whether a preview runs, for which overlay, whether its page is ready for a test and whether Show on OBS while I edit is on. op test: play a sample (preset test, set:combo, set:giftbomb, set:raid, set:each, set:flood, song or a replay id) in the preview page only (scope preview, the default); scope openPages sends it to every open page of the overlay, OBS included, and needs confirmed true or live editing on. op reload: reload the preview page (no OBS still is taken). op scene: one still of the OBS program scene behind the preview. op live with on: Show on OBS while I edit (turning it on saves the draft first and needs confirmed true). The editor's page is core_view overlays with view.overlay; nothing is captured on read.", r#"{"op":{"type":"string","enum":["status","test","reload","scene","live"]},"itemId":{"type":"string","description":"The overlay's row id, <group>:<file>"},"connection":{"type":"string"},"preset":{"type":"string"},"scope":{"type":"string","enum":["preview","openPages"]},"confirmed":{"type":"boolean"},"on":{"type":"boolean"}}"#, &["op"]),
     ("overlay_draft", "The overlay editor's unsaved settings (a draft): only pages opened as a preview (their address with ?preview=1, given back as preview) show them, OBS keeps the saved ones. action get reads the draft and the settings a preview shows; set changes some (values: {name: value}, each checked against its setting); save keeps them and sends them to every page; revert drops the draft, or one setting of it.", r#"{"overlay": {"type": "string"}, "action": {"type": "string", "enum": ["get", "set", "save", "revert"]}, "values": {"type": "object"}, "setting": {"type": "string"}}"#, &["overlay"]),
     ("overlay_publish", "Set an overlay topic: the pages listening show it at once. The value is any JSON. The Overlay sub-action (type 99880, fields topic and value) does the same from an action.", r#"{"topic": {"type": "string"}, "value": {}}"#, &["topic"]),
+    ("overlay_art", "Real pictures and fonts from the internet for an overlay, free of copyright: old prints, engravings, paintings, photos, textures, and any font of Google Fonts. query searches pictures in the public domain or CC0 (Openverse and the Cleveland Museum of Art; one or two plain words find most) and shows them numbered on one picture: look before choosing. picture (the id of a result) with overlay copies one into its files (art/name.webp); cut: true cuts a drawing out of its plain paper and leaves a thin paper edge, as with scissors. font with overlay copies a font and gives its @font-face; the fonts overlay_look lists need nothing. Everything is served from this computer and credited in the overlay's CREDITS.txt.", r#"{"query": {"type": "string", "description": "What to look for, in English: 'poppy botanical illustration', 'moth engraving', 'crumpled paper texture'"}, "page": {"type": "integer", "minimum": 1}, "picture": {"type": "string", "description": "The id of a result"}, "overlay": {"type": "string"}, "name": {"type": "string", "description": "A short name for the file"}, "cut": {"type": "boolean"}, "font": {"type": "string"}, "inline": {"type": "boolean"}}"#, &[]),
+    ("overlay_look", "My look: the streamer's name, socials, colours and fonts, set once and followed by every overlay whose settings declare `look` (until one is changed there). Without set it reads: the look, who follows it (own: settings changed there), and the fonts that come with Streamerz (use them by name in font-family, nothing to install) with what each looks like. set changes it (null or empty takes a value away); everywhere makes overlays with their own values follow it again, so ask the user first.", r##"{"set": {"type": "object", "properties": {"name": {"type": ["string", "null"]}, "socials": {"type": ["array", "null"], "items": {"type": "object", "properties": {"platform": {"type": "string", "enum": ["Twitch", "Kick", "YouTube", "TikTok", "Instagram", "X"]}, "handle": {"type": "string"}}, "required": ["platform", "handle"]}}, "main": {"type": ["string", "null"], "description": "#rrggbb"}, "second": {"type": ["string", "null"], "description": "#rrggbb"}, "display": {"type": ["string", "null"], "description": "Font of titles"}, "text": {"type": ["string", "null"], "description": "Font of text"}, "hand": {"type": ["string", "null"], "description": "Font of names and notes"}}}, "everywhere": {"type": "boolean"}}"##, &[]),
+    ("overlay_palette", "Extract a 5-role overlay palette (primary, accent, background, surface, text) from Streamerz's active theme, an installed overlay, a local image (PNG, JPEG, WebP or BMP via path or base64), a cached channel avatar, or one of the 6 WCAG-verified style presets. Evaluates exact WCAG 2.2 contrast ratios and optionally adjusts foreground roles with fixContrast.", r#"{"source": {"type": "string", "enum": ["theme", "overlay", "image", "avatar", "preset"]}, "overlay": {"type": "string"}, "path": {"type": "string"}, "base64": {"type": "string"}, "platform": {"type": "string", "enum": ["twitch", "youtube", "kick", "tiktok"]}, "channel": {"type": "string"}, "preset": {"type": "string", "enum": ["poster", "comic", "arcade", "scrapbook", "film", "deco"]}, "applyPresetColors": {"type": "boolean"}, "colors": {"type": "object"}, "surfaceOpacity": {"type": "number"}, "solidBackground": {"type": "boolean"}, "fixContrast": {"type": "boolean"}}"#, &[]),
+    ("overlay_generate", "Generate a complete local overlay from the 8 curated types (page, alerts, chat, camera, goal, music, poll, starting) and 6 style presets (poster: flat ink and heavy type; comic: thick outlines and printed dots; arcade: pixels; scrapbook: torn paper, tape and handwriting; film: a title card over the picture; deco: gold lines of the thirties) in 16:9 or 9:16, or read ranked suggestions with suggestionsOnly true. A page is one full-canvas overlay (one OBS browser source) holding several widgets in one style: pick them with options.widgets (camera, chat, alerts, goal, music, poll; default the first four); each gets settings <id>X, <id>Y, <id>W, <id>H (canvas pixels) and a live control show<Id> (showChat...), set from the Stream page or overlay_control. Returns the created overlay name, URL, permissions, contrast report, checks and safe OBS stage geometry. dryRun true previews the plan without writing.", r#"{"suggestionsOnly": {"type": "boolean"}, "dryRun": {"type": "boolean"}, "type": {"type": "string", "enum": ["page", "alerts", "chat", "camera", "goal", "music", "poll", "starting"]}, "preset": {"type": "string", "enum": ["poster", "comic", "arcade", "scrapbook", "film", "deco"]}, "name": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "width": {"type": "integer", "minimum": 64, "maximum": 16384}, "height": {"type": "integer", "minimum": 64, "maximum": 16384}, "font": {"type": "string"}, "fontSize": {"type": "integer", "minimum": 10, "maximum": 144}, "align": {"type": "string", "enum": ["left", "center", "right"]}, "colors": {"type": "object"}, "surfaceOpacity": {"type": "number"}, "solidBackground": {"type": "boolean"}, "fixContrast": {"type": "boolean"}, "uniqueName": {"type": "boolean"}, "options": {"type": "object"}}"#, &[]),
+    ("overlay_duplicate", "Duplicate an installed overlay under a new name, cloning its pages, files, settings, test data and local assets without copying connected actions, OBS assignments, secrets, live flags or undo history. includeDraft true clones unsaved editor drafts.", r#"{"overlay": {"type": "string"}, "name": {"type": "string"}, "includeDraft": {"type": "boolean"}}"#, &["overlay"]),
+    ("overlay_history", "Inspect or restore bounded per-overlay undo/redo checkpoints (up to 10 revisions per overlay within a 4 MiB shared cap). action list returns checkpoints with actor, formatted time, file count and diffs; restore restores changeId; undo and redo step through snapshots. apply false loads into drafts without writing disk.", r#"{"overlay": {"type": "string"}, "action": {"type": "string", "enum": ["list", "restore", "undo", "redo"]}, "changeId": {"type": "string"}, "apply": {"type": "boolean"}}"#, &["overlay"]),
+    ("overlay_frames", "Capture a timed animation contact-sheet PNG of an overlay page in headless Chromium, measure inter-frame pixel movement, and lint for broken text tokens ([object Object], undefined, NaN), viewport overflow, clipping and script errors. Needs the HTTP server on.", r#"{"overlay": {"type": "string"}, "file": {"type": "string"}, "timestampsMs": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 15000}}, "test": {"type": "integer", "minimum": 0, "maximum": 20}, "width": {"type": "integer"}, "height": {"type": "integer"}, "background": {"type": "string"}, "path": {"type": "string"}, "inline": {"type": "boolean", "description": "Give the contact-sheet PNG in the answer too (default true)"}}"#, &["overlay"]),
+    ("modules", "The platforms, stream apps and services this person uses. A new profile starts with the platforms and OBS off: turn on what they use before setting it up. Without arguments lists each with on, connected and the actions that use it. With module and on, turns one on or off: off disconnects it, opens nothing for it and hides it; its settings and actions stay. Turning off one that is connected or used asks the user in the window first, so list again to see the result.", r#"{"module": {"type": "string", "enum": ["twitch", "youtube", "kick", "tiktok", "obs", "slobs", "spotify", "pear", "streamlabs", "streamelements", "donordrive", "kofi", "patreon"]}, "on": {"type": "boolean"}}"#, &[]),
+    ("addons", "The parts of Streamerz that run in other programs: obs-module (OBS) and browser-extension (TikTok). list (default) shows what is installed, running and the latest version known, for the programs set up here (empty until OBS or TikTok sending is). check looks for a newer signed release and changes nothing. install downloads, verifies and puts it in place, and also updates; restore goes back to the version before (obs-module only). cancel stops a download. For OBS the user approves in the Streamerz window first. Never closes or restarts OBS: restartNeeded says when the user should.", r#"{"op": {"type": "string", "enum": ["list", "check", "install", "restore", "cancel"]}, "addon": {"type": "string", "enum": ["obs-module", "browser-extension"]}}"#, &[]),
     ("tiktok_bridge", "Sending to TikTok LIVE chat through the user's browser (the Streamerz for TikTok extension): status (installation evidence per browser/profile, socket connection, pairing refusal, TikTok login, versions and protocol compatibility, and under feeds the ways a live is being read: native, extension, browser; never returns the pairing token), install (sets it up and writes the extension), retry (reloads identity and signing state through the connected extension), login (asks the paired browser to log in to TikTok) or remove. Messages then go out with the chat tools and the TikTok Send Message sub-action (43001).", r#"{"action": {"type": "string", "enum": ["status", "install", "retry", "login", "remove"]}}"#, &[]),
-    ("kick_follows", "Where Kick's individual follows (the Kick Follow trigger) come from. op status (default) gives the choice (auto, session, relay, streamlabs, streamelements, off), its fallback (null or a source; it listens too, and its follows wait 10 seconds for the main source and run only when the main one missed them), the way that runs now (session, relay, streamlabs, streamelements, own app or none), its health and state text, whether the kick.com session is signed in or ended, whether the Streamerz account has the relay, and recent: the last 20 follows, each with its eventKey (kick-follow-<broadcaster user id>-<follower user id>-<unix time>; every source that saw that follow shares it and the action ran once), user, userId, time, isTest and sources (each source with its own deliveryId). op set with source changes the choice; op set_fallback with source (session, relay, streamlabs, streamelements or none) changes the fallback. op sign_in opens a browser window for the user to sign in to kick.com (unofficial session; the user signs in, never you), sign_out forgets that session. Nothing opens unless an action uses Kick Follow and Kick is connected.", r#"{"op": {"type": "string", "enum": ["status", "set", "set_fallback", "sign_in", "sign_out"]}, "source": {"type": "string", "enum": ["auto", "session", "relay", "streamlabs", "streamelements", "off", "none"]}}"#, &[]),
+    ("kick_follows", "Where Kick's individual follows and signed webhook events come from. op status (default) gives the choice (auto, session, relay, streamlabs, streamelements, custom_vps, off), its fallback (null or a source; Custom VPS is primary-only), the active route, health, state text, customVps status (configured, url, host, secretSet, events, followsEnabled, lastReport; never returns relaySecret) and recent follows. op set with source changes the choice; op set_fallback changes the fallback. op sign_in opens a browser window for kick.com; sign_out forgets that session. op test_relay runs a bounded 10-second health check against the saved Custom VPS relay origin without dispatching events. op forget_relay_secret asks for confirmation before clearing the saved relay secret.", r#"{"op": {"type": "string", "enum": ["status", "set", "set_fallback", "sign_in", "sign_out", "test_relay", "forget_relay_secret"]}, "source": {"type": "string", "enum": ["auto", "session", "relay", "streamlabs", "streamelements", "custom_vps", "off", "none"]}}"#, &[]),
     ("sounds", "The sounds Streamerz plays itself (Play Sound and the rest of Core > Sounds): with no op, what plays now (name, file, device, positionMs, durationMs, volume 0-100, paused), the outputs and the master volume. op pause, resume or volume (0-100, over fadeMs) acts on the sounds of name, every sound when name is empty; master sets the volume of every sound; info reads a file's durationMs, rate and channels without playing it. Plays on this computer's real speakers.", r#"{"op": {"type": "string", "enum": ["list", "pause", "resume", "volume", "master", "info"]}, "name": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}, "fadeMs": {"type": "integer", "minimum": 0}, "file": {"type": "string"}}"#, &[]),
     ("sound_play", "Play a sound file (MP3, WAV, OGG, M4A, FLAC) through Streamerz on this computer's real speakers, as Play Sound does but firing no trigger. name lets sound_stop and sounds act on it; device is an output's name (empty: the default); volume 0-100. Several play at once. Returns its soundId and durationMs.", r#"{"file": {"type": "string", "description": "Its path; a relative one is beside streamerz.json"}, "name": {"type": "string"}, "device": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}}"#, &["file"]),
     ("speak", "Speak text aloud with installed system, neural (Piper, Kokoro) or custom (mix, recording, effect) voices, in turn with other speeches on that output: op speak (text, and optionally voice, speed and pitch around 1, volume 0 to 100, device, or overlay to have that overlay's open pages play it), stop (what is said now), clear (what waits), pause (paused true or false), enable (enabled), state, or voices (the installed ones and the default). Speak (sub-action 99320) does it from an action.", r#"{"op": {"type": "string", "enum": ["speak", "stop", "clear", "pause", "enable", "state", "voices"]}, "text": {"type": "string"}, "voice": {"type": "string"}, "speed": {"type": "number"}, "pitch": {"type": "number"}, "volume": {"type": "number"}, "device": {"type": "string"}, "overlay": {"type": "string"}, "paused": {"type": "boolean"}, "enabled": {"type": "boolean"}}"#, &["op"]),
@@ -142,9 +161,11 @@ const TOOLS: &[(&str, &str, &str, &[&str])] = &[
     ("spotify_playback", "Control playback on Spotify's active device.", r#"{"command": {"type": "string", "enum": ["play", "pause", "next", "previous"]}}"#, &["command"]),
     ("list_plugins", "The WebAssembly plugins in the plugins folder: on or off, and for those on their manifest (sub-actions, triggers, settings). Plugin sub-actions are type 99800 with plugin and name; plugin triggers type 99801 with plugin and event. See PLUGINS.md.", "{}", &[]),
     ("plugin_enable", "Turn a plugin on or off.", r#"{"plugin": {"type": "string", "description": "Its id (the .wasm file's name)"}, "on": {"type": "boolean"}}"#, &["plugin"]),
-    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG (also given in the answer as an image when it is under 2 MB; OBS's own picture behind the overlay editor's preview is never in it), `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `press X Y` and `release X Y` for the left mouse button at the coordinates `find` gives, `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer`, `pictures` (decoded pictures held and their bytes) and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
+    ("ui", "Inspect the GPUI window (needs STREAMERZ_DEV=1 and a dev-ui build). Use `shot /tmp/a.png` for a PNG (also given in the answer as an image when it is under 2 MB; OBS's own picture behind the overlay editor's preview is never in it), `windows` for the window bounds, `tree` for visible widgets, `find TEXT` for click coordinates, `bounds TEXT` for widget rectangles and `overflow` for clipped controls. Use `page ID` to switch pages (for example settings), `press X Y` and `release X Y` for the left mouse button at the coordinates `find` gives, `click X Y` for a whole click (a button, 3 being the right one, and a count may follow), `key KEY` (enter, escape, ctrl-a) and `type TEXT` for the field that has the focus, `wheel X Y DOWN` to scroll there by that many points, `form KIND` to inspect a form on a sections page and `resize WIDTH HEIGHT` to resize the window. Use `toggle` to open or close the window. Other queries are `currentpage`, `pageready`, `visiblelists`, `renderer`, `pictures` (decoded pictures held and their bytes), `frames` (how many times the window was drawn: nothing at rest) and `process`.", r#"{"do": {"type": "string"}}"#, &["do"]),
     ("docs", "Streamerz's own reference page for a sub-action or trigger: what it does, its fields, the arguments it reads and sets, what login or role it needs, and examples. Read it before using one.", r#"{"kind": {"type": "string", "enum": ["subaction", "trigger"]}, "code": {"type": "integer"}}"#, &["kind", "code"]),
     ("docs_search", "Search the reference (every trigger and sub-action) by words, e.g. \"obs scene\" or \"first words\": Returns kind, code, title and a summary for each match.", r#"{"query": {"type": "string"}, "limit": {"type": "integer", "description": "Default 20", "minimum": 0}}"#, &["query"]),
+    ("ask_streamer", "Ask the streamer up to four questions in the chat and wait for the answers: a look, a name, which of two things they mean. Give two to four answers to pick from in options (label, and about: what it means), your suggestion first; multiple true lets them pick several. They can always write their own answer. Only for what you can't find out or sensibly choose.", r#"{"questions": {"type": "array", "items": {"type": "object", "properties": {"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "about": {"type": "string"}}, "required": ["label"]}}, "multiple": {"type": "boolean"}}, "required": ["question"]}}}"#, &["questions"]),
+    ("recipes", "Ready-made jobs with their steps written down: a whole stream look, alerts, chat box, starting soon and be right back screens, goals, song requests, commands, timers, checks before going live, and the streamer's own. With no id, the list; with one, its steps. When one matches what was asked, follow it.", r#"{"id": {"type": "string", "description": "A recipe's id from the list"}}"#, &[]),
     ("guide", "Streamerz's guides: with no name, their list (README, CHAT, docs/CHAT, plugins, commands, integrations, reference/README...); with one, its text.", r#"{"name": {"type": "string"}}"#, &[]),
     ("run_scenario", "Test actions with no running app: a scenario (actions, optional config with commands or globals, steps that fire triggers, send chat or run actions, and what must come of it: chat sent, log lines, globals) runs on a fresh engine here, nothing sent anywhere. Returns what failed. Format: guide scenarios, or tests/scenarios in the repo.", r#"{"scenario": {"type": "object", "description": "{name, actions: [...], config: {...}, steps: [{fire: 101, args: {...}, ran: 1}, {chat: {platform, user, text, role}}, {run: \"name\", args: {...}}, {wait: ms}], expect: {chat: [...], log: [...], notLog: [...], globals: {...}}}"}}"#, &["scenario"]),
     ("agents", "The AI agents installed on this computer (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Cursor...): id, name, whether Streamerz's MCP server is in its config (ready, added, outdated), its config file and whether it has a terminal command.", "{}", &[]),
@@ -161,9 +182,52 @@ fn protocol_version(requested: &Value) -> &'static str {
     }
 }
 
+/// The turn's token when this server runs for the assistant drawer: its calls then go through the
+/// broker, and the tools it may never use aren't offered.
+fn assistant_token() -> Option<String> {
+    std::env::var("STREAMERZ_ASSISTANT")
+        .ok()
+        .filter(|token| !token.is_empty())
+}
+
+tokio::task_local! {
+    /// The assistant's turn and call a tool runs for.
+    static ASSISTANT_CALL: (String, String);
+}
+
+/// Tools that work only in a Streamerz started for testing (`STREAMERZ_DEV=1`).
+const TESTING: &[&str] = &[
+    "fire_trigger",
+    "inject_chat",
+    "chat_out",
+    "platform_api",
+    "obs_request",
+    "ui",
+];
+
+/// Whether the assistant drawer's agent may be offered `name` at all: never what it may not do, and the
+/// testing tools only where they work. Trying one that can't work only costs the streamer time.
+fn offered(name: &str, assistant: bool, testing: bool) -> bool {
+    // Another assistant asks in its own chat.
+    !assistant && name != crate::core::ai_assistant::ASK_TOOL
+        || assistant
+            && (testing || !TESTING.contains(&name))
+            && !matches!(
+                crate::core::mcp_tools::classify(name, &json!({})),
+                crate::core::mcp_tools::Class::Refuse(_)
+            )
+}
+
+fn testing() -> bool {
+    crate::engine::dev_mode(std::env::var_os("STREAMERZ_DEV").as_deref())
+}
+
 fn tools() -> Value {
+    let assistant = assistant_token().is_some();
+    let testing = testing();
     let list: Vec<Value> = TOOLS
         .iter()
+        .filter(|(name, ..)| offered(name, assistant, testing))
         .map(|(name, about, props, required)| {
             json!({"name": name, "description": about, "inputSchema": {"type": "object",
                 "properties": serde_json::from_str::<Value>(props).expect("tool schema"), "required": required, "additionalProperties": false}})
@@ -174,7 +238,7 @@ fn tools() -> Value {
 
 /// Reject malformed tool arguments before they can reach a running instance.
 #[allow(clippy::result_large_err)]
-fn validate_arguments(name: &str, args: &Value) -> crate::error::Result<()> {
+pub(crate) fn validate_arguments(name: &str, args: &Value) -> crate::error::Result<()> {
     let (_, _, props, required) = TOOLS
         .iter()
         .find(|t| t.0 == name)
@@ -273,6 +337,19 @@ fn core_view_request(a: &Value) -> Value {
         "kind": s("kind"), "view": a["view"], "level": a["level"], "search": s("search"), "peek": true})
 }
 
+fn stream_request(a: &Value) -> Value {
+    if a["action"].is_string() {
+        core_action_request(&json!({"domain":"stream","action":a["action"],"itemId":a["itemId"],"value":a["value"]}))
+    } else {
+        json!({"request":"StreamerzCoreView","domain":"stream","peek":true,"refresh":a["refresh"]==true})
+    }
+}
+
+fn part_request(part: &str, a: &Value) -> Value {
+    let op = a["op"].as_str().unwrap_or_default();
+    core_action_request(&json!({"domain":"stream","action":format!("{part}.{op}"),"value":a}))
+}
+
 fn core_action_request(a: &Value) -> Value {
     let s = |k: &str| a[k].as_str().unwrap_or_default();
     json!({"request": "StreamerzCoreAction", "domain": s("domain"), "action": s("action"), "itemId": s("itemId"),
@@ -293,8 +370,35 @@ fn answer_within(req: &Value) -> Duration {
         ("StreamerzVoice", "sample") => 60,
         // The browser gets 40 s plus the page's wait (at most 60 s).
         ("StreamerzOverlay", "shot") => 45 + req["waitMs"].as_u64().unwrap_or(1500).min(60_000).div_ceil(1000),
+        ("StreamerzOverlay", "frames") => {
+            let max_ts = req["timestampsMs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|t| t.min(15_000))
+                .max()
+                .unwrap_or(1600);
+            50 + max_ts.div_ceil(1000)
+        }
+        ("StreamerzOverlay", "palette") => 25,
+        // The search, eight small pictures, then the browser that draws them.
+        ("StreamerzOverlay", "art") => 120,
+        ("StreamerzOverlay", "generate") => 35,
         // The layout first (a request per item), then the browser as for an overlay's picture.
         ("StreamerzObsStage", _) => 75 + req["waitMs"].as_u64().unwrap_or(2000).min(60_000).div_ceil(1000),
+        // A whole look: a dozen scenes and their layers, each on a fresh reading.
+        ("StreamerzCoreAction", _) if req["domain"] == "stream" && req["action"] == "studio.build" => 300,
+        // Every frame of it is drawn, then encoded.
+        ("StreamerzCoreAction", _)
+            if matches!(
+                req["action"].as_str(),
+                Some("transition.stinger" | "lighter.apply" | "lighter.again")
+            ) =>
+        {
+            300
+        }
+        ("StreamerzCoreAction" | "StreamerzCoreView", _) if req["domain"] == "stream" => 90,
         ("StreamerzOutputs" | "StreamerzTikTokBridge" | "StreamerzTikTokGifts", _) => 50,
         (
             "StreamerzTemplateInspect"
@@ -305,6 +409,8 @@ fn answer_within(req: &Value) -> Duration {
             _,
         ) => 35,
         ("StreamerzSearchChannels", _) => 60,
+        // The streamer may take a while to look at what the assistant wants to do.
+        ("StreamerzAssistantGate", _) => 12 * 3_600,
         _ => 10,
     };
     Duration::from_secs(seconds)
@@ -331,98 +437,246 @@ fn chat_request(arguments: &Value) -> Value {
     request
 }
 
+/// Requests waiting for their answer, by id.
+type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
+/// One open connection: requests go out through `out`, and a reader hands each answer to the request
+/// with its id, so many can wait at once (a question for the streamer never holds up the rest).
+struct Link {
+    out: mpsc::UnboundedSender<Message>,
+    waiting: Waiting,
+    alive: Arc<AtomicBool>,
+    /// The instance asked for a password this side doesn't have.
+    refused: Arc<AtomicBool>,
+    tasks: [tokio::task::AbortHandle; 2],
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Link {
+    /// Why a dead link can't be used.
+    fn gone(&self) -> crate::error::StreamerzError {
+        if self.refused.load(Ordering::Acquire) {
+            auth_refused()
+        } else {
+            crate::error::StreamerzError::network("Streamerz closed the connection; check its WebSocket settings")
+        }
+    }
+
+    fn open(ws: Ws, password: Option<String>) -> Self {
+        let (mut sink, mut stream) = ws.split();
+        let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
+        let waiting: Waiting = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        let refused = Arc::new(AtomicBool::new(false));
+        let writer = tokio::spawn(async move {
+            while let Some(message) = outgoing.recv().await {
+                if tokio::time::timeout(Duration::from_secs(10), sink.send(message))
+                    .await
+                    .map_or(true, |sent| sent.is_err())
+                {
+                    break;
+                }
+            }
+        });
+        let (answers, live, again, no_password) = (waiting.clone(), alive.clone(), out.clone(), refused.clone());
+        let reader = tokio::spawn(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                let Message::Text(text) = message else { continue };
+                let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                if v["request"] == "Hello" && v.get("authentication").is_some() {
+                    let auth = &v["authentication"];
+                    match &password {
+                        Some(password) => {
+                            let answer = crate::servers::auth_response(
+                                password,
+                                auth["salt"].as_str().unwrap_or_default(),
+                                auth["challenge"].as_str().unwrap_or_default(),
+                            );
+                            let _ = again.send(Message::Text(
+                                json!({"request": "Authenticate", "id": "mcp-auth", "authentication": answer})
+                                    .to_string()
+                                    .into(),
+                            ));
+                        }
+                        None => {
+                            no_password.store(true, Ordering::Release);
+                            let refused = auth_refused().to_json_response(&Value::Null);
+                            for (_, waiter) in answers.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default() {
+                                let _ = waiter.send(refused.clone());
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let Some(id) = v["id"].as_str() else { continue };
+                let waiter = answers.lock().ok().and_then(|mut w| w.remove(id));
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(v);
+                }
+            }
+            live.store(false, Ordering::Release);
+            // Whoever still waits learns the connection is gone.
+            if let Ok(mut w) = answers.lock() {
+                w.clear();
+            }
+        });
+        Self {
+            out,
+            waiting,
+            alive,
+            refused,
+            tasks: [writer.abort_handle(), reader.abort_handle()],
+        }
+    }
+}
+
+fn auth_refused() -> crate::error::StreamerzError {
+    crate::error::StreamerzError::auth_required(
+        "This instance requires WebSocket authentication. Set STREAMERZ_PASSWORD, or the password in its WebSocket settings.",
+    )
+}
+
+/// The WebSocket password: STREAMERZ_PASSWORD, else the one in the instance's own settings when it
+/// asks for one.
+fn password() -> Option<String> {
+    if let Some(password) = std::env::var("STREAMERZ_PASSWORD").ok().filter(|p| !p.is_empty()) {
+        return Some(password);
+    }
+    let c: Value = std::fs::read(crate::config_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let w = &c["websockets"];
+    (w["enableAuth"] == true)
+        .then(|| w["authPassword"].as_str().unwrap_or_default().to_owned())
+        .filter(|p| !p.is_empty())
+}
+
+#[derive(Default)]
 struct Client {
-    ws: Option<Ws>,
-    next: u64,
+    link: Mutex<Option<Arc<Link>>>,
+    /// One connection attempt at a time.
+    connecting: tokio::sync::Mutex<()>,
+    next: AtomicU64,
 }
 
 impl Client {
-    /// One request to the running instance, its answer.
-    #[allow(clippy::result_large_err)]
-    async fn ask(&mut self, mut req: Value) -> crate::error::Result<Value> {
-        if self.ws.is_none() {
-            let u = url();
-            let (ws, _) = tokio::time::timeout(Duration::from_secs(10), crate::http::ws_connect(u.as_str()))
-                .await
-                .map_err(|_| {
-                    crate::error::StreamerzError::network(format!(
-                        "connection to Streamerz at {u} timed out after 10 s"
-                    ))
-                })?
-                .map_err(|e| {
-                    crate::error::StreamerzError::network(format!(
-                        "streamerz isn't running at {u} ({e}); start it, with STREAMERZ_DEV=1 for the testing tools"
-                    ))
-                })?;
-            self.ws = Some(ws);
-        }
-        self.next += 1;
-        let id = format!("mcp{}", self.next);
-        req["id"] = id.clone().into();
-        let ws = self
-            .ws
-            .as_mut()
-            .ok_or_else(|| crate::error::StreamerzError::network("no connection"))?;
-        let sent = tokio::time::timeout(Duration::from_secs(10), ws.send(Message::Text(req.to_string().into()))).await;
-        if !matches!(sent, Ok(Ok(()))) {
-            self.ws = None;
-            return Err(crate::error::StreamerzError::network(
-                "the connection to streamerz dropped; try again",
-            ));
-        }
-        let wait = async {
-            while let Some(Ok(m)) = ws.next().await {
-                if let Message::Text(t) = m {
-                    let v: Value = serde_json::from_str(&t).unwrap_or_default();
-                    if v.get("authentication").is_some() && v["request"] == "Hello" {
-                        return Some(crate::error::StreamerzError::auth_required(
-                            "This instance requires WebSocket authentication. Use a separate local development instance with authentication off.",
-                        )
-                        .to_json_response(&Value::Null));
-                    }
-                    if v["id"] == id.as_str() {
-                        return Some(v);
-                    }
-                }
-            }
-            None
-        };
-        let within = answer_within(&req);
-        match tokio::time::timeout(within, wait).await {
-            Ok(Some(v)) if v["status"] == "error" => {
-                let error = crate::error::StreamerzError::from_response(&v).unwrap_or_else(|| {
-                    crate::error::StreamerzError::unexpected(v["error"].as_str().unwrap_or("error"))
-                });
-                if error.code == "auth.required" {
-                    self.ws = None;
-                }
-                Err(error)
-            }
-            // Unknown requests are answered with just their id.
-            Ok(Some(v)) if v.get("status").is_none() => Err(crate::error::StreamerzError::not_found(format!(
-                "streamerz doesn't know {} (the testing ones need it started with STREAMERZ_DEV=1)",
-                req["request"]
-            ))),
-            Ok(Some(v)) => Ok(v),
-            Ok(None) => {
-                self.ws = None;
-                Err(crate::error::StreamerzError::network(
-                    "Streamerz closed the connection; check its WebSocket settings",
-                ))
-            }
-            Err(_) => {
-                self.ws = None;
-                Err(no_answer(&req, within))
+    /// A client on an open socket (tests).
+    #[cfg(test)]
+    fn on(ws: Ws) -> Self {
+        let client = Self::default();
+        *client.link.lock().unwrap() = Some(Arc::new(Link::open(ws, None)));
+        client
+    }
+
+    #[cfg(test)]
+    fn connected(&self) -> bool {
+        self.link
+            .lock()
+            .is_ok_and(|link| link.as_ref().is_some_and(|l| l.alive.load(Ordering::Acquire)))
+    }
+
+    fn drop_link(&self, which: &Arc<Link>) {
+        if let Ok(mut link) = self.link.lock() {
+            if link.as_ref().is_some_and(|l| Arc::ptr_eq(l, which)) {
+                *link = None;
             }
         }
     }
 
     #[allow(clippy::result_large_err)]
-    async fn call(&mut self, name: &str, a: &Value) -> crate::error::Result<Value> {
+    async fn link(&self) -> crate::error::Result<Arc<Link>> {
+        let _one = self.connecting.lock().await;
+        if let Some(link) = self.link.lock().ok().and_then(|l| l.clone()) {
+            if link.alive.load(Ordering::Acquire) {
+                return Ok(link);
+            }
+            // A connection that ended is reported once; the next request connects again.
+            self.drop_link(&link);
+            return Err(link.gone());
+        }
+        let u = url();
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), crate::http::ws_connect(u.as_str()))
+            .await
+            .map_err(|_| {
+                crate::error::StreamerzError::network(format!("connection to Streamerz at {u} timed out after 10 s"))
+            })?
+            .map_err(|e| {
+                crate::error::StreamerzError::network(format!(
+                    "streamerz isn't running at {u} ({e}); start it, with STREAMERZ_DEV=1 for the testing tools"
+                ))
+            })?;
+        let link = Arc::new(Link::open(ws, password()));
+        if let Ok(mut slot) = self.link.lock() {
+            *slot = Some(link.clone());
+        }
+        Ok(link)
+    }
+
+    /// One request to the running instance, its answer.
+    #[allow(clippy::result_large_err)]
+    async fn ask(&self, mut req: Value) -> crate::error::Result<Value> {
+        // What a call of the assistant asks of the app says which call it is: the streamer agreed to it.
+        let _ = ASSISTANT_CALL.try_with(|(token, call)| {
+            req["assistantToken"] = token.as_str().into();
+            req["assistantCall"] = call.as_str().into();
+        });
+        let link = self.link().await?;
+        let id = format!("mcp{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        req["id"] = id.clone().into();
+        let (sender, answer) = oneshot::channel();
+        if let Ok(mut waiting) = link.waiting.lock() {
+            waiting.insert(id.clone(), sender);
+        }
+        if link.out.send(Message::Text(req.to_string().into())).is_err() {
+            self.drop_link(&link);
+            return Err(link.gone());
+        }
+        let within = answer_within(&req);
+        let answer = tokio::time::timeout(within, answer).await;
+        if let Ok(mut waiting) = link.waiting.lock() {
+            waiting.remove(&id);
+        }
+        match answer {
+            Ok(Ok(v)) if v["status"] == "error" => {
+                let error = crate::error::StreamerzError::from_response(&v).unwrap_or_else(|| {
+                    crate::error::StreamerzError::unexpected(v["error"].as_str().unwrap_or("error"))
+                });
+                if error.code == "auth.required" {
+                    self.drop_link(&link);
+                }
+                Err(error)
+            }
+            // Unknown requests are answered with just their id.
+            Ok(Ok(v)) if v.get("status").is_none() => Err(crate::error::StreamerzError::not_found(format!(
+                "streamerz doesn't know {} (the testing ones need it started with STREAMERZ_DEV=1)",
+                req["request"]
+            ))),
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_)) => {
+                self.drop_link(&link);
+                Err(link.gone())
+            }
+            Err(_) => Err(no_answer(&req, within)),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn call(&self, name: &str, a: &Value) -> crate::error::Result<Value> {
         validate_arguments(name, a)?;
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match name {
-            "action_history" => self.ask(json!({"request":"StreamerzActionHistory"})).await,
+            "action_history" => self.ask(json!({"request":"StreamerzActionHistory", "actionId": s("actionId"), "limit": a["limit"], "args": a["args"]})).await,
+            "catalog" => self.ask(json!({"request": "StreamerzCatalog", "key": s("key")})).await,
+            "ai_context" => self.ask(json!({"request": "StreamerzAiContext", "domain": s("domain"), "view": a["view"]})).await,
             "tiktok_gifts" => self.ask(json!({"request":"StreamerzTikTokGifts", "refresh":a["refresh"]})).await,
             "preview_gift_trigger" => crate::tiktok::gifts::preview(
                 a["trigger"]
@@ -435,6 +689,9 @@ impl Client {
             "prompts" => self.ask(json!({"request": "StreamerzPrompts"})).await,
             "answer_prompt" => self.ask(json!({"request": "StreamerzAnswerPrompt", "promptId": a["promptId"], "value": a["value"]})).await,
             "connection" => self.ask(json!({"request": "StreamerzConnection", "kind": s("kind"), "itemId": s("itemId"), "action": s("action")})).await,
+            "stream_studio" | "stream_action" => self.ask(stream_request(a)).await,
+            "obs_transitions" => self.ask(part_request("transition", a)).await,
+            "obs_lighter" => self.ask(part_request("lighter", a)).await,
             "core_view" => self.ask(core_view_request(a)).await,
             "core_status" => self.ask(json!({"request": "StreamerzCoreStatus"})).await,
             "automation_warnings" => self.ask(json!({"request": "StreamerzAutomationWarnings", "actionId": s("actionId"), "kind": s("kind"), "code": a["code"], "connectionId": s("connectionId")})).await,
@@ -448,7 +705,7 @@ impl Client {
             "core_read" => self.ask(json!({"request": "StreamerzCoreRead", "domain": s("domain")})).await,
             "status" => self.ask(json!({"request": "GetStatus"})).await,
             "log" => {
-                self.ask(json!({"request": "GetLog", "lines": a["lines"].as_u64().unwrap_or(50)}))
+                self.ask(json!({"request": "GetLog", "lines": a["lines"].as_u64().unwrap_or(50), "level": a["level"], "since": a["since"]}))
                     .await
             }
             "search_channels" => {
@@ -585,6 +842,11 @@ impl Client {
                 let restart = done.iter().any(|step| step.op != "unchanged");
                 Ok(json!({"ok": true, "changes": done, "restart": restart.then_some("Restart the assistant so it loads the change.")}))
             }
+            // The gate asks and answers it: it gets here only without one.
+            crate::core::ai_assistant::ASK_TOOL => Err(crate::error::StreamerzError::refused(
+                "only the assistant of the Streamerz window can ask the streamer in its chat",
+            )),
+            "recipes" => self.ask(json!({"request": "StreamerzRecipes", "recipe": s("id")})).await,
             "guide" => match s("name").trim() {
                 "" => Ok(json!({ "guides": crate::docs::guides() })),
                 n => crate::docs::guide(n)
@@ -684,17 +946,17 @@ impl Client {
                 self.ask(request).await
             }
             "overlays" => self.ask(json!({"request": "StreamerzOverlay", "op": "list"})).await,
-            "overlay_read" | "overlay_save" | "overlay_rename" | "overlay_delete" | "overlay_test" | "overlay_inspect" | "overlay_shot" => {
+            "overlay_read" | "overlay_save" | "overlay_rename" | "overlay_delete" | "overlay_test" | "overlay_inspect" | "overlay_shot" | "overlay_art" | "overlay_look" | "overlay_palette" | "overlay_generate" | "overlay_duplicate" | "overlay_history" | "overlay_frames" => {
                 let mut request = a.clone();
                 request["request"] = "StreamerzOverlay".into();
                 request["op"] = name.trim_start_matches("overlay_").into();
-                if name == "overlay_shot" {
+                if matches!(name, "overlay_shot" | "overlay_frames") {
                     request["inline"] = (a["inline"] != false).into();
                 }
                 self.ask(request).await
             }
             "overlay_add_to_obs" => {
-                self.ask(json!({"request": "StreamerzOverlay", "op": "obs", "overlay": s("overlay"), "file": s("file")}))
+                self.ask(json!({"request": "StreamerzOverlay", "op": "obs", "overlay": s("overlay"), "file": s("file"), "connectionId":s("connectionId"),"scene":s("scene"),"canvasUuid":s("canvasUuid")}))
                     .await
             }
             "overlay_connect" => {
@@ -767,6 +1029,11 @@ impl Client {
                     .await
             }
             "countdown" => self.ask(json!({"request": "StreamerzCountdown", "clockId": s("clockId")})).await,
+            "modules" => self.ask(json!({"request": "StreamerzModules", "module": a["module"], "on": a["on"]})).await,
+            "addons" => {
+                let op = if a["op"].is_null() { "list".to_owned() } else { s("op") };
+                self.ask(json!({"request": "StreamerzAddons", "op": op, "addon": s("addon")})).await
+            }
             "tiktok_bridge" => self.ask(json!({"request": "StreamerzTikTokBridge", "action": s("action")})).await,
             "kick_follows" => self.ask(json!({"request": "StreamerzKickFollows", "op": s("op"), "source": s("source")})).await,
             "group_meta" => self.ask(json!({"request": "StreamerzGroupMeta", "group": s("group"), "files": a["files"]})).await,
@@ -808,7 +1075,7 @@ impl Client {
     /// create_simple_automation: built by the running app, tried offline here (a dry run never reaches
     /// a real service), then saved exactly as it was tried.
     #[allow(clippy::result_large_err)]
-    async fn automation(&mut self, a: &Value) -> crate::error::Result<Value> {
+    async fn automation(&self, a: &Value) -> crate::error::Result<Value> {
         let mut req = a.clone();
         req["request"] = "StreamerzCreateAutomation".into();
         if let Some(o) = req.as_object_mut() {
@@ -863,7 +1130,7 @@ fn scenario(sc: Value) -> crate::error::Result<crate::scenario::Outcome> {
 /// What every assistant reads first.
 const INSTRUCTIONS: &str =
     "Start with setup_overview: it shows what is set up, connected and installed, and works on normal \
-installs (never call the dev-only status, log, fire_trigger, inject_chat or chat_out unless Streamerz runs with \
+installs (never call the dev-only fire_trigger, inject_chat or chat_out unless Streamerz runs with \
 STREAMERZ_DEV=1). Prefer the high-level tools over assembling JSON: list_templates and add_template, \
 create_chat_command, create_simple_automation (keep dryRun true), patch_entity and configure_obs_quickstart. \
 Use describe and docs before writing a type code yourself, and get before save (save replaces the whole item). \
@@ -946,8 +1213,8 @@ fn prompt_text(name: &str, args: &Value) -> String {
         "create-overlay" => format!(
             "Make an overlay that shows: {}.\n\
              1. Call setup_overview. If servers.http is off, ask me before turning it on (core_action overlays enable_server).\n\
-             2. Call overlay_examples and start from the closest example, or write one with overlay_save.\n\
-             3. Check it looks right with overlay_test and overlay_shot.\n\
+             2. Read stream_studio first. Ask about the style and protected face and gameplay areas. Call overlay_examples (studio for separate chat, frame and alerts) or overlay_save. Reuse independent browser sources and offer style as a choice. Use live clone cutouts for HUD elements.\n\
+             3. Run overlay_test and overlay_shot, then check both layouts at phone and full size. Check bright and dark backgrounds, long names, alert bursts, clipping, contrast and collisions in obs_stage_shot. A schematic cannot verify actual gameplay. Ask for a preview check before publishing.\n\
              4. Ask before calling overlay_add_to_obs (it changes the scene in OBS).\n\
              5. Call doctor with scope overlays and fix what it reports.",
             arg("goal", "what I describe")
@@ -993,7 +1260,7 @@ const CHEATSHEET: &str = "# Streamerz cheat sheet
 Order: setup_overview, then high-level tools, then doctor (always last; fix blockers, rerun).
 
 ## Tools
-- setup_overview: what is set up, connected and installed. Use it, not the dev-only status.
+- setup_overview: what is set up, connected and installed. Use it before status, which only says what is connected.
 - doctor {scope?}: what to fix; each check has mcpFix, the call that fixes it.
 - list_templates / add_template {name}: ready-made actions (thank follows, socials, !discord).
 - create_chat_command {name, aliases, reply, platforms?, permission?, cooldownSecs?}
@@ -1011,6 +1278,8 @@ tiktok.gift tiktok.follow streamlabs.donation streamelements.tip; {\"command\": 
 {\"say\": \"Thanks %user%!\", \"platform\": \"auto\"} {\"delayMs\": 1000} {\"playSound\": \"C:/a.wav\", \"volume\": 0.8}
 {\"speak\": \"text\"} {\"obsScene\": \"Live\"} {\"obsSourceVisible\": {\"scene\": \"Live\", \"source\": \"Cam\", \"visible\": true}}
 {\"setGlobal\": {\"name\": \"count\", \"value\": \"1\"}} {\"runAction\": \"Name\"} {\"discordWebhook\": {\"url\": \"https://...\", \"message\": \"Live!\"}}
+AI inside an action: Get Recent Chat (99340), Ask AI (99341: a text, yes or no, a number, values or a list), For Each (99342:
+steps for each item, as the viewer it is about). recipes {id: chat-ai} has how.
 
 ## Variables
 %user% who wrote or did it; %rawInput% text after the command; %commandSource% platform; %input0% first word.
@@ -1024,7 +1293,7 @@ describe and docs list each type's own variables (%bits%, %amount%, %viewers%...
 ";
 
 /// Answer one JSON-RPC message; None for notifications.
-async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
+async fn handle(c: &Client, m: &Value) -> Option<Value> {
     if !m.is_object()
         || m["jsonrpc"] != "2.0"
         || !m["method"].is_string()
@@ -1101,7 +1370,56 @@ async fn handle(c: &mut Client, m: &Value) -> Option<Value> {
             if !args.is_object() {
                 return Some(rpc_error(id, -32602, "arguments must be an object"));
             }
-            let (content, failed) = match c.call(name, args).await {
+            let token = assistant_token();
+            if !offered(name, token.is_some(), testing()) {
+                return Some(rpc_error(id, -32602, &format!("no tool {name}")));
+            }
+            // For the assistant drawer, the app decides first: let through, asked, or refused.
+            let mut call_id = None;
+            if let Some(token) = &token {
+                let gate = c
+                    .ask(json!({"request": "StreamerzAssistantGate", "token": token, "tool": name, "arguments": args}))
+                    .await;
+                match gate {
+                    // The app answered it itself (the streamer did, in the chat).
+                    Ok(answer) if answer["allow"] == true && !answer["answer"].is_null() => {
+                        let text = answer["answer"].to_string();
+                        return Some(json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"content": [{"type": "text", "text": text}], "isError": false}}));
+                    }
+                    Ok(answer) if answer["allow"] == true => call_id = answer["callId"].as_str().map(str::to_owned),
+                    Ok(answer) => {
+                        let reason = answer["reason"].as_str().unwrap_or("not allowed");
+                        let text = format!("The streamer did not allow {name}: {reason}");
+                        return Some(json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"content": [{"type": "text", "text": text}], "isError": true}}));
+                    }
+                    Err(error) => {
+                        return Some(json!({"jsonrpc": "2.0", "id": id,
+                            "result": {"content": [{"type": "text", "text": error.format_mcp()}], "isError": true}}));
+                    }
+                }
+            }
+            let answer = match (&token, &call_id) {
+                (Some(token), Some(call)) => {
+                    let by = (token.clone(), call.clone());
+                    ASSISTANT_CALL.scope(by, c.call(name, args)).await
+                }
+                _ => c.call(name, args).await,
+            };
+            if let (Some(token), Some(call)) = (&token, &call_id) {
+                let summary = match &answer {
+                    Ok(v) => crate::core::mcp_tools::bounded(v, 2000).0,
+                    Err(e) => e.format_mcp(),
+                };
+                let _ = c
+                    .ask(
+                        json!({"request": "StreamerzAssistantDone", "token": token, "callId": call,
+                        "ok": answer.is_ok(), "summary": summary}),
+                    )
+                    .await;
+            }
+            let (content, failed) = match answer {
                 Ok(v) => (content_of(name, args, v), false),
                 Err(e) => (vec![json!({"type": "text", "text": e.format_mcp()})], true),
             };
@@ -1165,23 +1483,55 @@ pub fn run() {
             return;
         }
     };
-    let mut c = Client { ws: None, next: 0 };
-    let stdout = std::io::stdout();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+    // Requests are answered as they finish: one waiting for the streamer never holds up the rest.
+    const AT_ONCE: u32 = 16;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let client = std::rc::Rc::new(Client::default());
+        let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE as usize));
+        // stdin is read off the runtime (the standard reader blocks), a line at a time.
+        let (lines_tx, mut lines) = mpsc::unbounded_channel::<String>();
+        tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if lines_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(line) = lines.recv().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let m = match serde_json::from_str::<Value>(&line) {
+                Ok(m) => m,
+                Err(_) => {
+                    reply(&rpc_error(Value::Null, -32700, "Parse error"));
+                    continue;
+                }
+            };
+            let Ok(permit) = limit.clone().acquire_owned().await else {
+                break;
+            };
+            let client = client.clone();
+            tokio::task::spawn_local(async move {
+                if let Some(answer) = handle(&client, &m).await {
+                    reply(&answer);
+                }
+                drop(permit);
+            });
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(m) => rt.block_on(handle(&mut c, &m)),
-            Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
-        };
-        if let Some(reply) = reply {
-            let mut o = stdout.lock();
-            let _ = writeln!(o, "{reply}");
-            let _ = o.flush();
-        }
-    }
+        // stdin closed: let what was asked finish.
+        let _ = limit.acquire_many(AT_ONCE).await;
+    });
+}
+
+/// One message to the client, on its own line.
+fn reply(message: &Value) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{message}");
+    let _ = o.flush();
 }
 
 #[cfg(test)]
@@ -1240,7 +1590,7 @@ mod tests {
     fn protocol_errors_and_notifications_do_not_dispatch() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             for message in [
                 json!(null),
                 json!([]),
@@ -1248,16 +1598,16 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": {}, "method": "ping"}),
                 json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
             ] {
-                assert_eq!(handle(&mut client, &message).await.unwrap()["error"]["code"], -32600);
+                assert_eq!(handle(&client, &message).await.unwrap()["error"]["code"], -32600);
             }
             assert!(handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
             )
             .await
             .is_none());
             let reply = handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "id": 7, "method": "ping", "params": []}),
             )
             .await
@@ -1265,17 +1615,17 @@ mod tests {
             assert_eq!(reply["error"]["code"], -32602);
             assert_eq!(reply["id"], 7);
             let reply = handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "list_templates"}}),
             )
             .await
             .unwrap();
             assert_eq!(reply["result"]["isError"], false);
-            let reply = handle(&mut client, &json!({"jsonrpc": "2.0", "id": 9, "method": "missing"}))
+            let reply = handle(&client, &json!({"jsonrpc": "2.0", "id": 9, "method": "missing"}))
                 .await
                 .unwrap();
             assert_eq!(reply["error"]["code"], -32601);
-            assert!(client.ws.is_none());
+            assert!(!client.connected());
         });
         for name in ["log", "docs_search"] {
             let args = if name == "log" {
@@ -1309,13 +1659,13 @@ mod tests {
                 ws.close(None).await.unwrap();
             });
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}")).await.unwrap();
-            let mut client = Client { ws: Some(ws), next: 0 };
+            let client = Client::on(ws);
             assert!(client.call("status", &json!({})).await.is_ok());
             let err = client.call("status", &json!({})).await.unwrap_err();
             assert_eq!(err.description, "service unavailable");
             assert!(!err.recommendation.is_empty());
             assert!(client.call("status", &json!({})).await.is_err());
-            assert!(client.ws.is_none());
+            assert!(!client.connected());
             server.await.unwrap();
         });
     }
@@ -1340,10 +1690,10 @@ mod tests {
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
                 .await
                 .unwrap();
-            let mut client = Client { ws: Some(ws), next: 0 };
+            let client = Client::on(ws);
             let error = client.call("status", &json!({})).await.unwrap_err();
             assert_eq!(error.code, "auth.required");
-            assert!(client.ws.is_none());
+            assert!(!client.connected());
             server.await.unwrap();
         });
     }
@@ -1416,12 +1766,15 @@ mod tests {
         rt.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
+            let asked = Arc::new(Mutex::new(String::new()));
+            let seen = asked.clone();
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
                     let req: Value = serde_json::from_str(&text).unwrap();
                     assert!(req["request"].is_string(), "{req}");
+                    seen.lock().unwrap().push_str(&text);
                     let reply = json!({"id": req["id"], "status": "ok", "messages": [], "ran": 0});
                     ws.send(Message::Text(reply.to_string().into())).await.unwrap();
                 }
@@ -1429,7 +1782,7 @@ mod tests {
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
                 .await
                 .unwrap();
-            let mut client = Client { ws: Some(ws), next: 0 };
+            let client = Client::on(ws);
             for (name, _, props, required) in TOOLS {
                 let props: Value = serde_json::from_str(props).unwrap();
                 let mut args = json!({});
@@ -1445,10 +1798,23 @@ mod tests {
                     "run_scenario" => args["scenario"] = json!({"name": "MCP dispatch", "actions": [], "steps": []}),
                     _ => {}
                 }
+                // The call's own id goes in a request too: a tool's `id` must reach it under another name.
+                let has_id = props["id"]["type"] == "string";
+                if has_id {
+                    args["id"] = "its-own-id".into();
+                }
+                asked.lock().unwrap().clear();
                 let result = client.call(name, &args).await;
+                let asked = asked.lock().unwrap().clone();
+                assert!(
+                    !has_id || asked.is_empty() || asked.contains("its-own-id"),
+                    "{name} loses its id: {asked}"
+                );
                 if *name == "agent_setup" {
                     // A nonexistent agent exercises dispatch without editing any configuration.
                     assert!(result.unwrap_err().description.contains("no agent"));
+                } else if *name == "ask_streamer" {
+                    assert_eq!(result.unwrap_err().code, "refused");
                 } else {
                     assert!(result.is_ok(), "{name}: {result:?}");
                 }
@@ -1478,7 +1844,7 @@ mod tests {
     fn song_request_template_is_reachable() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             let result = client.call("song_request_template", &json!({})).await.unwrap();
             assert_eq!(result["commands"].as_array().unwrap().len(), 13);
             assert_eq!(result["actions"][0]["subActions"][0]["type"], 99802);
@@ -1508,7 +1874,7 @@ mod tests {
     fn agents_are_reachable() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             let list = client.call("agents", &json!({})).await.unwrap();
             assert!(list["agents"].is_array());
             let e = client
@@ -1522,7 +1888,9 @@ mod tests {
     #[test]
     fn lists_tools_with_valid_schemas() {
         let t = tools();
-        assert_eq!(t["tools"].as_array().unwrap().len(), TOOLS.len());
+        // Asking the streamer is only for the assistant of the window, which this isn't.
+        let everyones = TOOLS.iter().filter(|(name, ..)| *name != "ask_streamer").count();
+        assert_eq!(t["tools"].as_array().unwrap().len(), everyones);
         for tool in t["tools"].as_array().unwrap() {
             assert!(tool["inputSchema"]["properties"].is_object(), "{}", tool["name"]);
         }
@@ -1608,6 +1976,19 @@ mod tests {
             assert!(validate_arguments("core_action", &args).is_ok());
             assert_eq!(core_action_request(&args)["action"], "shopify.copy_url");
         }
+        assert!(validate_arguments(
+            "core_action",
+            &json!({"domain":"integrations","action":"streamlabs.test_alert","value":{"amount":5.0}})
+        )
+        .is_ok());
+        assert!(validate_arguments(
+            "core_action",
+            &json!({"domain":"integrations","action":"streamelements.loyalty_lookup","value":{"viewer":"alice"}})
+        )
+        .is_ok());
+        assert!(validate_arguments("kick_follows", &json!({"op":"set","source":"custom_vps"})).is_ok());
+        assert!(validate_arguments("kick_follows", &json!({"op":"test_relay"})).is_ok());
+        assert!(validate_arguments("kick_follows", &json!({"op":"forget_relay_secret"})).is_ok());
         let args = json!({"domain":"integrations","view":{"tab":"webhooks","query":"shopify"}});
         assert!(validate_arguments("core_view", &args).is_ok());
         assert_eq!(core_view_request(&args)["view"], args["view"]);
@@ -1668,6 +2049,7 @@ mod tests {
             for domain in settings["domain"]["enum"].as_array().unwrap() {
                 let (key, value) = match domain.as_str().unwrap() {
                     "settings" => ("animations", json!(false)),
+                    "addons" => ("updates", json!(0)),
                     "notifications" => ("login", json!(false)),
                     "mcp" => ("port", json!("8110")),
                     "chat_options" => ("chat_time", json!(false)),
@@ -1730,10 +2112,70 @@ mod tests {
     }
 
     #[test]
+    fn the_assistant_drawer_is_never_offered_the_tools_it_may_not_use() {
+        for name in ["request", "ui", "answer_prompt", "agent_setup"] {
+            assert!(offered(name, false, true), "{name}");
+            assert!(!offered(name, true, true), "{name}");
+        }
+        // The testing tools only fail outside a testing start: the assistant isn't given them there.
+        for (name, about, ..) in TOOLS {
+            let needs = about.to_lowercase().contains("needs streamerz_dev=1");
+            assert_eq!(needs, TESTING.contains(name), "{name}");
+        }
+        assert!(offered("obs_request", true, true) && !offered("obs_request", true, false));
+        assert!(
+            offered("obs_request", false, false),
+            "another assistant still sees what it needs"
+        );
+        for name in ["list_actions", "catalog", "ai_context", "core_view", "doctor"] {
+            assert!(offered(name, true, false), "{name}");
+        }
+        // The gate can wait for the streamer; ordinary requests keep their short wait.
+        assert!(answer_within(&json!({"request": "StreamerzAssistantGate"})) >= Duration::from_secs(600));
+    }
+
+    #[test]
+    fn requests_wait_side_by_side_on_one_connection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                // Both requests come before either is answered; the second is answered first.
+                let mut asked = Vec::new();
+                for _ in 0..2 {
+                    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                        panic!("request")
+                    };
+                    asked.push(serde_json::from_str::<Value>(&text).unwrap());
+                }
+                for request in asked.iter().rev() {
+                    let reply = json!({"id": request["id"], "status": "ok", "request": request["request"]});
+                    ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+                }
+            });
+            let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+                .await
+                .unwrap();
+            let client = Client::on(ws);
+            let (slow, fast) = tokio::join!(
+                client.ask(json!({"request": "StreamerzAssistantGate"})),
+                client.ask(json!({"request": "GetStatus"}))
+            );
+            assert_eq!(slow.unwrap()["request"], "StreamerzAssistantGate");
+            assert_eq!(fast.unwrap()["request"], "GetStatus");
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
     fn dev_only_tools_describe_the_dev_flag() {
         for name in [
-            "status",
-            "log",
             "chat_out",
             "inject_chat",
             "fire_trigger",
@@ -1766,7 +2208,11 @@ mod tests {
             "overflow",
             "page ID",
             "press X Y",
+            "click X Y",
+            "key KEY",
+            "type TEXT",
             "release X Y",
+            "wheel X Y DOWN",
             "form KIND",
             "resize WIDTH HEIGHT",
             "currentpage",
@@ -1774,6 +2220,7 @@ mod tests {
             "visiblelists",
             "renderer",
             "pictures",
+            "frames",
             "process",
             "toggle",
         ] {
@@ -1785,7 +2232,7 @@ mod tests {
 
     #[tokio::test]
     async fn docs_search_uses_the_reference_summary() {
-        let mut client = Client { ws: None, next: 0 };
+        let client = Client::default();
         let reply = client
             .call("docs_search", &json!({"query": "Seven TVEmote Added"}))
             .await
@@ -1796,12 +2243,12 @@ mod tests {
             .find(|item| item["kind"] == "trigger" && item["code"] == 180)
             .unwrap();
         assert_eq!(entry["about"], crate::docs::summary("trigger", 180).unwrap());
-        assert!(client.ws.is_none());
+        assert!(!client.connected());
     }
 
     #[tokio::test]
     async fn list_subactions_example_uses_the_name_returned_by_the_tool() {
-        let mut client = Client { ws: None, next: 0 };
+        let client = Client::default();
         let reply = client
             .call("list_subactions", &json!({"filter": "Message"}))
             .await
@@ -1810,6 +2257,30 @@ mod tests {
         let actions = reply["subActions"].as_array().unwrap();
         let name = actions.iter().find(|item| item[0] == 10).unwrap()[1].as_str().unwrap();
         assert!(description.contains(&format!("10 {name}")));
+    }
+
+    #[test]
+    fn studio_tools_only_route_public_operations() {
+        let schema = tool_schema("stream_action");
+        for action in schema["action"]["enum"].as_array().unwrap() {
+            let args = json!({"action":action,"itemId":"item","value":{"connectionId":"studio","generation":2,"requestId":"test"}});
+            assert!(validate_arguments("stream_action", &args).is_ok());
+            let request = stream_request(&args);
+            assert_eq!(request["request"], "StreamerzCoreAction");
+            assert_eq!(request["domain"], "stream");
+            assert_eq!(request["from"], "mcp");
+            assert_eq!(request["value"], args["value"]);
+            assert!(crate::core::stream::is_async_action(action.as_str().unwrap()));
+        }
+        for action in [
+            "StreamerzStudioFrame",
+            "GetSourceScreenshot",
+            "studio.frame",
+            "SaveSourceScreenshot",
+        ] {
+            assert!(validate_arguments("stream_action", &json!({"action":action})).is_err());
+        }
+        assert_eq!(stream_request(&json!({"refresh":true}))["peek"], true);
     }
 
     #[test]
@@ -1823,6 +2294,7 @@ mod tests {
             "stream_ad",
             "stream_thumbnail",
             "stream_youtube_create",
+            "stream_youtube_setup",
             "stream_youtube_bind:video1",
             "stream_youtube_live:video1:private",
         ] {
@@ -1967,7 +2439,7 @@ mod tests {
     fn initialize_negotiates_supported_versions() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             for (requested, expected) in [
                 ("2024-11-05", "2024-11-05"),
                 ("2025-03-26", "2025-06-18"),
@@ -1975,7 +2447,7 @@ mod tests {
                 ("2099-01-01", "2025-06-18"),
             ] {
                 let reply = handle(
-                    &mut client,
+                    &client,
                     &json!({
                         "jsonrpc": "2.0", "id": "init", "method": "initialize",
                         "params": {"protocolVersion": requested}
@@ -1996,14 +2468,14 @@ mod tests {
     fn malformed_tool_calls_return_invalid_params() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             for params in [
                 json!({}),
                 json!({"name": "no_such_tool"}),
                 json!({"name": "get", "arguments": []}),
             ] {
                 let reply = handle(
-                    &mut client,
+                    &client,
                     &json!({
                         "jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": params
                     }),
@@ -2021,9 +2493,9 @@ mod tests {
     fn structured_mcp_tool_error_includes_title_description_and_recommendation() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let mut client = Client { ws: None, next: 0 };
+            let client = Client::default();
             let reply = handle(
-                &mut client,
+                &client,
                 &json!({"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "get"}}),
             )
             .await
@@ -2157,5 +2629,59 @@ mod tests {
             crate::core::moderation_kick::reset_test_state();
             crate::core::moderation_tiktok::reset_test_state();
         });
+    }
+
+    #[test]
+    fn new_overlay_mcp_tools_are_registered_validated_and_timed() {
+        for tool in [
+            "overlay_palette",
+            "overlay_generate",
+            "overlay_duplicate",
+            "overlay_history",
+            "overlay_frames",
+        ] {
+            assert!(
+                TOOLS.iter().any(|(name, _, _, _)| *name == tool),
+                "missing MCP tool {tool}"
+            );
+        }
+        assert!(validate_arguments("overlay_palette", &json!({"source": "preset", "preset": "film"})).is_ok());
+        assert!(validate_arguments("overlay_palette", &json!({"source": "bogus"})).is_err());
+        assert!(validate_arguments("overlay_generate", &json!({"type": "alerts", "aspect": "9:16"})).is_ok());
+        assert!(validate_arguments("overlay_generate", &json!({"type": "nope"})).is_err());
+        assert!(validate_arguments("overlay_duplicate", &json!({"overlay": "Alerts"})).is_ok());
+        assert!(validate_arguments("overlay_duplicate", &json!({})).is_err());
+        assert!(validate_arguments("overlay_history", &json!({"overlay": "Alerts", "action": "list"})).is_ok());
+        assert!(validate_arguments("overlay_history", &json!({"overlay": "Alerts", "action": "bad"})).is_err());
+        assert!(validate_arguments(
+            "overlay_frames",
+            &json!({"overlay": "Alerts", "timestampsMs": [0, 400, 900]})
+        )
+        .is_ok());
+        assert!(validate_arguments("overlay_frames", &json!({})).is_err());
+        assert!(validate_arguments("core_view", &json!({"domain": "overlay_generator"})).is_ok());
+        assert!(validate_arguments(
+            "core_action",
+            &json!({"domain": "overlay_generator", "action": "begin"})
+        )
+        .is_ok());
+
+        assert!(
+            answer_within(&json!({"request": "StreamerzOverlay", "op": "frames", "timestampsMs": [0, 5000]})).as_secs()
+                >= 55
+        );
+        assert!(answer_within(&json!({"request": "StreamerzOverlay", "op": "palette"})).as_secs() >= 25);
+        let build = json!({"request": "StreamerzCoreAction", "domain": "stream", "action": "studio.build"});
+        assert!(answer_within(&build).as_secs() >= 300);
+        assert!(answer_within(&json!({"request": "StreamerzOverlay", "op": "generate"})).as_secs() >= 35);
+
+        let frames_reply = json!({
+            "path": "/tmp/frames.png",
+            "passed": true,
+            "inlineImage": {"data": "AAEC", "mimeType": "image/png", "width": 4, "height": 2}
+        });
+        let content = content_of("overlay_frames", &json!({}), frames_reply);
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image");
     }
 }

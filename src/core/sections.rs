@@ -19,6 +19,7 @@ static STARTUP_LOCALE: OnceLock<String> = OnceLock::new();
 
 pub const DOMAINS: &[&str] = &[
     "settings",
+    "addons",
     "notifications",
     "donations",
     "integrations",
@@ -68,6 +69,7 @@ fn button(id: &str, label: &str, icon: &str) -> Value {
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     let sections = match domain {
         "settings" => settings(engine),
+        "addons" => super::addons::sections(engine),
         "notifications" => notifications(engine),
         "chat_options" => super::chat::options(engine),
         "donations" => donations(engine),
@@ -99,6 +101,25 @@ fn notifications(engine: &Rc<Engine>) -> Vec<Value> {
             item("automation", "notifications.automation", current.automation),
         ],
     )]
+}
+
+/// Streamerz's own version, and what it does about newer ones (add-ons follow it too).
+pub(super) fn updates(config: &crate::Config) -> Value {
+    let update_about = match (crate::update::install(), crate::update::found()) {
+        // The system updates these; Check now says what's out.
+        (crate::update::Install::Flatpak, _) => trf("settings.new_versions.flatpak", &[("version", &crate::version())]),
+        (crate::update::Install::Package, _) => trf("settings.new_versions.package", &[("version", &crate::version())]),
+        (_, Some(tag)) => trf("settings.new_versions.found", &[("version", &tag)]),
+        (_, None) => trf("settings.new_versions.about", &[("version", &crate::version())]),
+    };
+    row(
+        "updates",
+        tr("settings.new_versions"),
+        &update_about,
+        json!({"type": "select", "value": UPDATES.iter().position(|mode| *mode == config.updates).unwrap_or(0),
+            "options": [tr("settings.updates.ask"), tr("settings.updates.background"), tr("settings.updates.ignore")],
+            "button": {"id": "check_now", "label": tr("settings.check_now"), "icon": "refresh-cw"}}),
+    )
 }
 
 fn settings(engine: &Rc<Engine>) -> Vec<Value> {
@@ -138,13 +159,6 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
         })
         .collect();
     let path = crate::config_path();
-    let update_about = match (crate::update::install(), crate::update::found()) {
-        // The system updates these; Check now says what's out.
-        (crate::update::Install::Flatpak, _) => trf("settings.new_versions.flatpak", &[("version", &crate::version())]),
-        (crate::update::Install::Package, _) => trf("settings.new_versions.package", &[("version", &crate::version())]),
-        (_, Some(tag)) => trf("settings.new_versions.found", &[("version", &tag)]),
-        (_, None) => trf("settings.new_versions.about", &[("version", &crate::version())]),
-    };
     let mut memory = switch(config.memory_saver);
     if config.memory_saver != crate::memory_saver() {
         memory["button"] = json!({"id": "restart", "label": tr("update.restart"), "icon": "rotate-cw", "tooltip": tr("settings.restart_required")});
@@ -159,14 +173,6 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
     if startup_locale != &config.locale {
         language["button"] = json!({"id": "restart", "label": tr("update.restart"), "icon": "rotate-cw", "tooltip": tr("settings.restart_required")});
     }
-    let updates = row(
-        "updates",
-        tr("settings.new_versions"),
-        &update_about,
-        json!({"type": "select", "value": UPDATES.iter().position(|mode| *mode == config.updates).unwrap_or(0),
-            "options": [tr("settings.updates.ask"), tr("settings.updates.background"), tr("settings.updates.ignore")],
-            "button": {"id": "check_now", "label": tr("settings.check_now"), "icon": "refresh-cw"}}),
-    );
     let mut about = row(
         "about",
         &trf("settings.about.version", &[("version", crate::brand::VERSION)]),
@@ -174,7 +180,7 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
         button("open_github", tr("btn.open_github"), "external-link"),
     );
     about["logo"] = true.into();
-    let mut first = vec![about, updates];
+    let mut first = vec![about, updates(&config), super::addons::settings_row()];
     // Quick Configure, found by searching Settings too.
     if config.workspace.is_automation() {
         let mut open = button("quick_configure", tr("setup.open"), "sliders-horizontal");
@@ -339,6 +345,7 @@ fn settings(engine: &Rc<Engine>) -> Vec<Value> {
                     {"id": "open_folder", "label": tr("btn.open_folder"), "icon": "folder-open"}]}),
             )],
         ),
+        super::modules::section(engine),
         section(
             tr("settings.tools"),
             "plug",
@@ -588,13 +595,30 @@ fn donations(engine: &Rc<Engine>) -> Vec<Value> {
     ]
 }
 
-/// The MCP page's connection fields (address, port, route) as one row of inputs that save when left.
+/// The MCP page's connection fields (address, port, route) plus listener and password status.
 pub fn mcp_connection(config: &crate::Config, about: &str) -> Value {
     let field = |key: &str, label: &str, value: String| {
         row(key, label, "", json!({"type": "text", "value": value, "commit": true}))
     };
     let websocket = &config.websockets;
+    let failed = crate::error::active_list()
+        .into_iter()
+        .find(|entry| entry.key == "server.websocket");
+    let (listener_health, listener_text) = if websocket.auto_start && failed.is_none() {
+        ("up", tr("mcp.connection.listener_on"))
+    } else if failed.is_some() {
+        ("down", tr("mcp.connection.listener_off"))
+    } else {
+        ("off", tr("mcp.connection.listener_off"))
+    };
+    let auth_on = websocket.enable_auth && !websocket.auth_password.trim().is_empty();
+    let auth_text = tr(if auth_on {
+        "mcp.connection.auth_on"
+    } else {
+        "mcp.connection.auth_off"
+    });
     json!({"domain": "mcp", "sections": [{"title": "", "icon": "", "flow": true, "rows": [
+        json!({"status": {"health": listener_health, "text": format!("{listener_text} ({auth_text})")}}),
         field("address", tr("agents.cfg.address"), websocket.address.clone()),
         field("port", tr("agents.cfg.port"), websocket.port.to_string()),
         field("endpoint", tr("agents.cfg.route"), websocket.endpoint.clone()),
@@ -602,10 +626,84 @@ pub fn mcp_connection(config: &crate::Config, about: &str) -> Value {
     ]}]})
 }
 
+/// The assistant drawer's settings (AI & MCP, Assistant tab). The agents listed are those that can
+/// chat here; finding them reads their config files only.
+pub fn assistant(engine: &Rc<Engine>) -> Value {
+    let settings = engine.config().ai_assistant.clone();
+    let agents: Vec<(String, String)> = super::ai_assistant::choices(engine)
+        .into_iter()
+        .filter(|choice| choice.agent.is_some())
+        .map(|choice| (choice.id, choice.name))
+        .collect();
+    let mut rows = vec![row(
+        "ai_enabled",
+        tr("mcp.assistant.enabled"),
+        tr("mcp.assistant.enabled_about"),
+        switch(settings.enabled),
+    )];
+    // Off, there is nothing else to choose.
+    if !settings.enabled {
+        return json!({"domain": "mcp", "sections": [{"title": "", "icon": "", "flow": true, "rows": rows}]});
+    }
+    if agents.is_empty() {
+        rows.push(json!({"about": tr("mcp.assistant.no_agents")}));
+    } else {
+        let mut options = vec![tr("mcp.assistant.first_agent").to_owned()];
+        options.extend(agents.iter().map(|(_, name)| name.clone()));
+        let at = agents
+            .iter()
+            .position(|(id, _)| *id == settings.default_agent)
+            .map_or(0, |index| index + 1);
+        rows.push(row(
+            "ai_default_agent",
+            tr("mcp.assistant.agent"),
+            tr("mcp.assistant.agent_about"),
+            choice(at, options),
+        ));
+    }
+    rows.push(row(
+        "ai_approval",
+        tr("mcp.assistant.approval"),
+        tr("mcp.assistant.approval_about"),
+        choice(
+            super::ai_assistant::Mode::ALL
+                .iter()
+                .position(|mode| *mode == settings.approval_mode)
+                .unwrap_or(0),
+            vec![
+                tr("mcp.assistant.ask").into(),
+                tr("mcp.assistant.direct").into(),
+                tr("mcp.assistant.full").into(),
+                tr("mcp.assistant.plan").into(),
+            ],
+        ),
+    ));
+    rows.push(row(
+        "ai_context",
+        tr("mcp.assistant.context"),
+        tr("mcp.assistant.context_about"),
+        switch(settings.include_context),
+    ));
+    rows.push(row(
+        "ai_sounds",
+        tr("mcp.assistant.sounds"),
+        tr("mcp.assistant.sounds_about"),
+        switch(settings.sounds),
+    ));
+    rows.push(row(
+        "ai_notify",
+        tr("mcp.assistant.notify"),
+        tr("mcp.assistant.notify_about"),
+        switch(settings.notify),
+    ));
+    rows.push(json!({"about": tr("mcp.assistant.limits")}));
+    json!({"domain": "mcp", "sections": [{"title": "", "icon": "", "flow": true, "rows": rows}]})
+}
+
 /// Change one setting by its row key. Choices arrive as their index.
 pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Result<Value, String> {
     if super::setup::supports(domain) {
-        return super::setup::set(key, value);
+        return super::setup::set(engine, key, value);
     }
     if domain == "settings" {
         if let Some(key) = key.strip_prefix("notification.") {
@@ -624,6 +722,37 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             .ok_or_else(|| format!("{key}: a choice from 0 to {}", limit - 1))
     };
     match (domain, key) {
+        ("mcp", "ai_enabled") => {
+            super::ai_assistant::set_enabled(engine, need_bool()?)?;
+        }
+        ("mcp", "ai_context") => {
+            let value = need_bool()?;
+            engine.change(|config| config.ai_assistant.include_context = value);
+            crate::host::assistant();
+        }
+        ("mcp", "ai_sounds") => {
+            let value = need_bool()?;
+            engine.change(|config| config.ai_assistant.sounds = value);
+        }
+        ("mcp", "ai_notify") => {
+            let value = need_bool()?;
+            engine.change(|config| config.ai_assistant.notify = value);
+        }
+        ("mcp", "ai_approval") => {
+            let mode = super::ai_assistant::Mode::ALL[need_index(super::ai_assistant::Mode::ALL.len())?];
+            engine.change(|config| config.ai_assistant.approval_mode = mode);
+            crate::host::assistant();
+        }
+        ("mcp", "ai_default_agent") => {
+            let agents: Vec<String> = super::ai_assistant::choices(engine)
+                .into_iter()
+                .filter(|choice| choice.agent.is_some())
+                .map(|choice| choice.id)
+                .collect();
+            let at = need_index(agents.len() + 1)?;
+            let id = if at == 0 { String::new() } else { agents[at - 1].clone() };
+            super::ai_assistant::act(engine, "set_default", &json!({"agentId": id}), true)?;
+        }
         ("mcp", "address" | "port" | "endpoint") => {
             let text = value.as_str().ok_or_else(|| format!("{key}: text"))?.trim().to_owned();
             let mut item = super::settings::read(&engine.config(), "mcp_connection")
@@ -659,6 +788,9 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             };
             engine.change(|config| config.locale = code.into());
             i18n::set(code);
+        }
+        ("settings", module) if module.starts_with("module.") => {
+            super::modules::switch(engine, module, need_bool()?)?;
         }
         ("settings", "workspace") => {
             use super::navigation::{shows, Workspace};
@@ -717,7 +849,7 @@ pub fn set(engine: &Rc<Engine>, domain: &str, key: &str, value: &Value) -> Resul
             engine.change(|config| config.time_format = pattern.into());
             crate::fmt::set_shown_as(&engine.config().date_format, pattern);
         }
-        ("settings", "updates") => {
+        ("settings" | "addons", "updates") => {
             let mode = UPDATES[need_index(UPDATES.len())?];
             engine.change(|config| config.updates = mode);
         }
@@ -803,6 +935,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             accepted
         }
         ("spotify", "connect") => {
+            super::modules::require(engine, "spotify")?;
             let id = engine.config().spotify.client_id.trim().to_owned();
             if id.is_empty() {
                 return Err(tr("accounts.spotify.need_client_id").into());
@@ -834,6 +967,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             accepted
         }
         ("spotify", "check_local") => {
+            super::modules::require(engine, "spotify")?;
             tokio::task::spawn_local(async move {
                 let message =
                     match tokio::time::timeout(std::time::Duration::from_secs(2), crate::spotify::local::current())
@@ -859,7 +993,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             crate::host::restart();
             accepted
         }
-        ("settings", "check_now") => {
+        ("settings" | "addons", "check_now") => {
             let cfg = engine.config_sender();
             tokio::task::spawn_local(crate::update::check(cfg, true));
             accepted
@@ -878,6 +1012,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str) -> Result<Value, Str
             crate::say(tr("settings.path_copied").into());
             accepted
         }
+        ("addons", _) => super::addons::act(engine, action),
         _ => Err(format!("{domain} has no action {action}")),
     }
 }
@@ -892,14 +1027,14 @@ mod tests {
         crate::engine::tests::run(async {
             let engine = crate::engine::tests::engine(json!({"actions": []}));
             let model = mcp_connection(&engine.config(), "about");
-            let keys: Vec<_> = model["sections"][0]["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["key"].clone())
-                .collect();
-            assert_eq!(keys[..3], [json!("address"), json!("port"), json!("endpoint")]);
-            assert_eq!(model["sections"][0]["rows"][1]["control"]["commit"], true);
+            let rows = model["sections"][0]["rows"].as_array().unwrap();
+            assert!(rows[0]["status"]["health"].is_string());
+            let keys: Vec<_> = rows.iter().filter_map(|row| row["key"].as_str()).collect();
+            assert_eq!(keys, ["address", "port", "endpoint"]);
+            assert_eq!(
+                rows.iter().find(|row| row["key"] == "port").unwrap()["control"]["commit"],
+                true
+            );
             assert!(set(&engine, "mcp", "port", &json!("abc")).is_err());
             assert!(set(&engine, "mcp", "port", &json!("0")).is_err());
             assert!(set(&engine, "mcp", "port", &json!(8110)).is_err());

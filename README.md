@@ -43,6 +43,17 @@
   <img src="assets/screenshots/settings.png" alt="The Settings page" width="49%">
 </p>
 
+## Two canvases in OBS
+
+<p align="center">
+  <img src="assets/screenshots/rift-16x9.webp" alt="Landscape gameplay with the camera covering the minimap" width="74%">
+  <img src="assets/screenshots/rift-9x16.webp" alt="Portrait scene with the camera above the fight, the champion and health bar below" width="23.4%">
+</p>
+
+These OBS scenes use sample images. In **Stream**, click a scene name to inspect it.
+Use **Add** to place an existing source again. Crop each copy independently to keep the
+health bar and abilities readable in portrait. The play button switches scenes.
+
 ## Why
 
 - **Light.** Hidden in the tray with Twitch and OBS connected it stays under 25 MB of RAM and uses no CPU
@@ -51,6 +62,11 @@
   streams further.
 - **Compatible.** The same WebSocket, HTTP, UDP and Stream Deck servers, requests, events and import strings as
   Streamer.bot: overlays, tools and your existing actions work without changes.
+- **Only what you use.** **Settings > Modules** turns platforms, OBS and services off. One that is off connects to
+  nothing, loads nothing and leaves the window, and its settings and actions stay for when it's back.
+- **Made for being live.** A lost connection is tried again by itself, and a TikTok message waits for the browser
+  instead of getting lost. Only what needs you (a login that ran out, a wrong password) asks for attention, and
+  updates wait until the stream ends.
 - **Everything in one place.** Multi-platform chat, stream info/ads/clips (**Stream**), polls & predictions
   (**Polls**), live-preview OBS overlays and alert boxes (**Overlays**), local sound playback, sound board
   and text to speech with system or optional local neural voices (**Sounds**), commands, timers, queues,
@@ -86,6 +102,10 @@ in a separate `.damaged` copy before saving new settings. **Settings > Updates**
 versions: ask first (the default), download them in the background and use them at the next start, or
 leave them alone. Streamerz looks every hour while it's open and tells you with a desktop notification.
 The Flatpak and the packages are updated by the system instead, so they don't look.
+
+The **Add-ons** page has everything Streamerz downloads: the OBS module, the browser extension and the voices. It
+shows what you have and what's newest, how far a download is, and can stop, update or remove it. The module
+and the extension are checked against their signatures. OBS's files change only after you agree, with OBS closed.
 
 The window is drawn by the GPU. When the GPU can't draw it (no driver, an old card, a virtual machine, a
 remote desktop), Streamerz draws it on the processor instead, by itself: Direct3D's WARP on Windows,
@@ -380,7 +400,8 @@ The **MCP** page (under **App**) does the setup for you. It lists the AI agents 
 Claude Desktop, Qwen Code, Kiro, Crush, Amp, LM Studio) and adds Streamerz to one's own config with a click,
 keeping everything else in the file. **Open chat** opens a terminal agent in your terminal, already set up,
 in a folder with notes telling it what it's there for. The `agents` and `agent_setup` MCP tools do the same.
-See [docs/MCP.md](docs/MCP.md) for the full tool reference.
+See [docs/MCP.md](docs/MCP.md) for the full tool reference, and [docs/ASK-AI.md](docs/ASK-AI.md) for the chat
+inside Streamerz.
 
 - By hand, Claude Code: `claude mcp add Streamerz -- /path/to/Streamerz --mcp` (this repo's `.mcp.json`
   points at `target/release/Streamerz` and a dev instance on port 8090).

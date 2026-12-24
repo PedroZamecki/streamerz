@@ -80,25 +80,27 @@
         "name": "color",
         "label": "Text color",
         "kind": "color",
-        "default": "#ffffff"
+        "default": "#f8f1e4"
       },
       {
         "name": "accent",
         "label": "Accent",
         "kind": "color",
-        "default": "#a78bfa"
+        "default": "#ecc98a",
+        "look": "main"
       },
       {
         "name": "background",
         "label": "Background",
         "kind": "color",
-        "default": "#18181be6"
+        "default": "#0c0a08e6"
       },
       {
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": ""
+        "default": "Gloock",
+        "look": "display"
       }
     ],
     "files": [
@@ -109,7 +111,7 @@
     "permissions": [],
     "template": {
       "id": "streamerz.example.credits",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

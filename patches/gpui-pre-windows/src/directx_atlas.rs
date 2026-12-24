@@ -10,8 +10,9 @@ use windows::Win32::Graphics::{
 
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasTile, Bounds, DevicePixels, ImageId, PlatformAtlas, Point, Size,
 };
+use streamerz_live::Wanted;
 
 pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
 
@@ -21,6 +22,8 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// The image being inserted, which may be one that changes by itself (Streamerz patch).
+    inserting: Option<ImageId>,
 }
 
 struct DirectXAtlasTexture {
@@ -30,6 +33,8 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+    /// It is of this image alone, which changes by itself.
+    live: Option<ImageId>,
 }
 
 impl DirectXAtlas {
@@ -40,6 +45,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            inserting: None,
         })))
     }
 
@@ -53,7 +59,25 @@ impl DirectXAtlas {
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
         let lock = self.0.lock();
         let texture = lock.backend.texture(id)?;
+        if let Some(image) = texture.live {
+            // It is in this frame.
+            streamerz_live::slot(image);
+        }
         Some(texture.view.clone())
+    }
+
+    /// A frame begins: sends the new pixels of the images that have some.
+    pub(crate) fn before_frame(&self) {
+        streamerz_live::begin();
+        let lock = self.0.lock();
+        let textures = &lock.backend;
+        for texture in textures.polychrome_textures.textures.iter().flatten() {
+            let Some(image) = texture.live else { continue };
+            streamerz_live::frame(image, |width, height, bytes| {
+                let size = Size { width: DevicePixels(width as i32), height: DevicePixels(height as i32) };
+                texture.upload(&textures.device_context, Bounds { origin: Point::default(), size }, bytes);
+            });
+        }
     }
 
     pub(crate) fn handle_device_lost(
@@ -80,7 +104,14 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        let mut state = self.0.lock();
+        if let AtlasKey::Image(image) = &key {
+            // Taken by the insertion below: it knows the size only.
+            state.backend.inserting = Some(image.image_id);
+        }
+        let tile = state.get_or_insert_with(key, build);
+        state.backend.inserting = None;
+        tile
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -95,6 +126,9 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        if let Some(tile) = self.inserting.take().and_then(|image| self.insert_live(image, kind)) {
+            return Ok(tile);
+        }
         let tile = self
             .allocate(size, kind)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
@@ -119,7 +153,9 @@ impl AtlasBackend for DirectXAtlasTextures {
         };
 
         if let Some(mut texture) = texture_slot.take() {
-            texture.allocator.deallocate(tile.tile_id.into());
+            if texture.live.is_none() {
+                texture.allocator.deallocate(tile.tile_id.into());
+            }
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
@@ -131,6 +167,22 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    /// A texture of its own for an image that changes by itself. Its pixels come with each frame.
+    fn insert_live(&mut self, image: ImageId, kind: AtlasTextureKind) -> Option<AtlasTile> {
+        streamerz_live::wanted(image, |wanted| {
+            let Wanted::Own { width, height } = wanted else { return None };
+            let size = Size { width: DevicePixels(width as i32), height: DevicePixels(height as i32) };
+            let texture = self.create_texture(size, kind)?;
+            (texture.live, texture.live_atlas_keys) = (Some(image), 1);
+            Some(AtlasTile {
+                texture_id: texture.id,
+                tile_id: etagere::AllocId::deserialize(0).into(),
+                bounds: Bounds { origin: Point::default(), size },
+                padding: 0,
+            })
+        })
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -171,7 +223,14 @@ impl DirectXAtlasTextures {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        self.create_texture(min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE), kind)
+    }
+
+    fn create_texture(
+        &mut self,
+        size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+    ) -> Option<&mut DirectXAtlasTexture> {
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -240,6 +299,7 @@ impl DirectXAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            live: None,
         };
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
@@ -262,6 +322,9 @@ impl DirectXAtlasTextures {
 
 impl DirectXAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        if self.live.is_some() {
+            return None;
+        }
         let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
         let tile = AtlasTile {
             texture_id: self.id,

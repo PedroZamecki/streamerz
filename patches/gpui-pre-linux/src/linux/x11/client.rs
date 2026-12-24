@@ -2116,7 +2116,8 @@ impl X11ClientState {
                             let window = window.window.clone();
                             drop(state);
                             window.refresh(RequestFrameOptions {
-                                require_presentation: false,
+                                // An image changed by itself (Streamerz patch).
+                                require_presentation: streamerz_live::turned(),
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,

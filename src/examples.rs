@@ -33,6 +33,66 @@ macro_rules! example {
     };
 }
 
+// Each theme installs as a self-contained set of browser sources.
+macro_rules! theme {
+    ($slug:literal) => {
+        example!(
+            $slug,
+            "background.html",
+            "starting.html",
+            "brb.html",
+            "ending.html",
+            "frame.html",
+            "corner.html",
+            "labels.html",
+            "alerts.html",
+            "chat.html",
+            "background-vertical.html",
+            "starting-vertical.html",
+            "brb-vertical.html",
+            "ending-vertical.html",
+            "frame-vertical.html",
+            "corner-vertical.html",
+            "labels-vertical.html",
+            "alerts-vertical.html",
+            "chat-vertical.html",
+            "scenes.json",
+            "theme.js",
+            "theme.css",
+            "sky.js",
+            "instagram.svg",
+            "x.svg"
+        )
+    };
+}
+
+// A set made with the kit: every page is the kit's one page, which reads its own name from the address. Only the
+// look (theme.js, theme.css and its pictures) is in the set's folder.
+macro_rules! set {
+    ($slug:literal, pages $extra:tt $(, $file:literal)*) => {
+        set!(@ $slug, ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", "background-vertical", "starting-vertical", "brb-vertical", "ending-vertical", "frame-vertical", "corner-vertical", "labels-vertical", "alerts-vertical", "chat-vertical"], $extra, [$($file),*])
+    };
+    ($slug:literal $(, $file:literal)*) => {
+        set!(@ $slug, ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", "background-vertical", "starting-vertical", "brb-vertical", "ending-vertical", "frame-vertical", "corner-vertical", "labels-vertical", "alerts-vertical", "chat-vertical"], [], [$($file),*])
+    };
+    (@ $slug:literal, [$($page:literal),*], [$($more:literal),*], [$($file:literal),*]) => {
+        Example {
+            slug: $slug,
+            files: &[
+                ("template.json", include_bytes!(concat!("../assets/examples/", $slug, "/template.json"))),
+                $((concat!("files/", $page, ".html"), include_bytes!("../assets/examples/kit/page.html")),)*
+                $((concat!("files/", $more, ".html"), include_bytes!("../assets/examples/kit/page.html")),)*
+                ("files/kit.js", include_bytes!("../assets/examples/kit/kit.js")),
+                ("files/kit.css", include_bytes!("../assets/examples/kit/kit.css")),
+                ("files/scenes.json", include_bytes!("../assets/examples/kit/scenes.json")),
+                ("files/instagram.svg", include_bytes!("../assets/examples/kit/instagram.svg")),
+                ("files/x.svg", include_bytes!("../assets/examples/kit/x.svg")),
+                $((concat!("files/", $file), include_bytes!(concat!("../assets/examples/", $slug, "/files/", $file))),)*
+            ],
+        }
+    };
+}
+
 /// In the order they are listed: the simplest to read first.
 pub const ALL: &[Example] = &[
     example!("clock", "index.html"),
@@ -43,7 +103,7 @@ pub const ALL: &[Example] = &[
     example!("chat", "index.html"),
     example!("danmaku", "index.html"),
     example!("alerts", "index.html"),
-    example!("alert-box", "index.html", "img/star.svg", "sounds/chime.wav"),
+    example!("alert-box", "index.html", "img/star.svg"),
     example!("emote-wall", "index.html"),
     example!("top-gifters", actions, "index.html"),
     example!("credits", "index.html"),
@@ -55,10 +115,85 @@ pub const ALL: &[Example] = &[
     example!("goal", "index.html"),
     example!("starting-soon", "index.html", "img/background.svg"),
     example!("control-dock", actions, "dock.html", "banner.html"),
-    example!("countdown-to", "index.html", "sounds/chime.wav"),
+    example!("countdown-to", "index.html"),
     example!("scene-banner", "index.html"),
-    example!("sound-board", "dock.html", "player.html", "sounds/chime.wav"),
+    example!("sound-board", "dock.html", "player.html"),
     example!("chat-aloud", "index.html"),
+    example!(
+        "studio",
+        "chat.html",
+        "alerts.html",
+        "frame.html",
+        "index.html",
+        "studio.js",
+        "style.css",
+        "CREDITS.txt",
+        "gilt.webp",
+        "velvet.webp",
+        "beading.webp",
+        "athena.webp",
+        "apollo.webp",
+        "lion.webp",
+        "brass.webp",
+        "logs.png",
+        "plants.png",
+        "plants-right.png",
+        "planks.png",
+        "chain.png",
+        "flower.png",
+        "gem.png",
+        "cake.png",
+        "sword.png",
+        "coin.png"
+    ),
+    set!(
+        "theme-doodles",
+        "theme.js",
+        "theme.css",
+        "CREDITS.txt",
+        "cursor.svg",
+        "doodles.json"
+    ),
+    set!(
+        "theme-naturalist",
+        "theme.js",
+        "theme.css",
+        "CREDITS.txt",
+        "amanita.webp",
+        "bird.webp",
+        "blue.webp",
+        "coreopsis.webp",
+        "crumpled.webp",
+        "nemophila.webp",
+        "pineapple.webp",
+        "plain.webp",
+        "poppy.webp",
+        "roses.webp",
+        "teal.webp"
+    ),
+    set!(
+        "theme-arcana",
+        "theme.js",
+        "theme.css",
+        "CREDITS.txt",
+        "ace.webp",
+        "chariot.webp",
+        "cups.webp",
+        "empress.webp",
+        "fool.webp",
+        "hermit.webp",
+        "magician.webp",
+        "moon.webp",
+        "priestess.webp",
+        "raven.webp",
+        "six.webp",
+        "strength.webp",
+        "wands.webp"
+    ),
+    set!("theme-tiny-town", pages ["townsfolk", "townsfolk-vertical"], "theme.js", "theme.css", "CREDITS.txt", "tiles.png"),
+    theme!("theme-matrix"),
+    theme!("theme-afterglow"),
+    theme!("theme-meadow"),
 ];
 
 /// The last bundled Chat pages shipped before package imports recorded file digests.
@@ -139,7 +274,7 @@ mod tests {
             let html: String = example
                 .files
                 .iter()
-                .filter(|(name, _)| name.ends_with(".html") || *name == "actions.json")
+                .filter(|(name, _)| name.ends_with(".html") || name.ends_with(".js") || *name == "actions.json")
                 .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
                 .collect();
             for v in &p.meta.variables {

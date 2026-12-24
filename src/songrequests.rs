@@ -2,8 +2,10 @@
 //! is remembered here with who asked, so the limits, `!pos`, `!remove` and "requested by" can work.
 //! Spotify cannot take a song out of its queue, so taking one back marks it to be skipped when it plays.
 use crate::spotify::{Player, Track};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub user_id: String,
     pub user: String,
@@ -96,7 +98,56 @@ pub fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60)
 }
 
+/// Requests older than this are another stream's.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(6 * 3_600);
+
+static WRITER: crate::saver::Saver<(PathBuf, Vec<u8>)> =
+    crate::saver::Saver::new(|(path, bytes)| crate::fileio::write_atomic(path, bytes));
+
+/// Before the app quits.
+pub fn wait_for_saves(most: std::time::Duration) {
+    WRITER.finish(most);
+}
+
 impl Requests {
+    fn file() -> PathBuf {
+        crate::config_path().with_file_name("song-requests.json")
+    }
+
+    /// What the last run knew, when it was this stream's: Spotify kept its queue meanwhile, and what has
+    /// played since is forgotten at the next look at the player.
+    pub fn last_run() -> Requests {
+        if cfg!(test) {
+            return Requests::default();
+        }
+        Self::read(&Self::file()).unwrap_or_default()
+    }
+
+    fn read(path: &Path) -> Option<Requests> {
+        let age = path.metadata().ok()?.modified().ok()?.elapsed().unwrap_or_default();
+        let list = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        (age < FRESH).then_some(Requests { list })
+    }
+
+    /// Keeps them on disk, when they changed since the last time.
+    pub fn keep(&self) {
+        thread_local! {
+            static LAST: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if cfg!(test) {
+            return;
+        }
+        let Ok(now) = serde_json::to_vec(&self.list) else {
+            return;
+        };
+        LAST.with_borrow_mut(|last| {
+            if *last != now && !(last.is_empty() && self.list.is_empty()) {
+                last.clone_from(&now);
+                WRITER.put((Self::file(), now));
+            }
+        });
+    }
+
     /// Forget the requests that have played: the player no longer has them queued or playing.
     /// When Spotify reports no active session (closed or idle), keep pending requests intact.
     pub fn sync(&mut self, player: &Player) {
@@ -264,6 +315,30 @@ mod tests {
             track: track(song),
             skip: false,
         }
+    }
+
+    #[test]
+    fn requests_outlive_a_restart_but_not_the_stream() {
+        let dir = std::env::temp_dir().join(format!("streamerz-songs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song-requests.json");
+        let mut requests = Requests::default();
+        requests.add(request("ana", "one"));
+        requests.add(request("bia", "two"));
+        requests.take_back_last("bia");
+        std::fs::write(&file, serde_json::to_vec(&requests.list).unwrap()).unwrap();
+        let back = Requests::read(&file).unwrap();
+        assert_eq!(back.requester("spotify:track:one").unwrap().user, "ana");
+        assert!(back.has_skips());
+        let old = std::time::SystemTime::now() - FRESH - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(Requests::read(&file).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn rules() -> Rules {

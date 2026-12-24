@@ -3,6 +3,10 @@
 
 #![windows_subsystem = "windows"]
 
+// Leaf crates (crates/), named as before so `crate::fmt` and the rest keep working.
+pub use streamerz_common::{fileio, fmt, math, zip};
+pub use streamerz_schema::{model, types};
+mod addons;
 mod agents;
 mod automation;
 mod backup;
@@ -11,6 +15,9 @@ mod browsers;
 mod cache;
 mod catalog;
 mod cloud;
+#[cfg(windows)]
+mod com;
+mod comeback;
 mod commands;
 pub mod core;
 mod crash;
@@ -27,8 +34,7 @@ mod emotes;
 pub mod engine;
 pub mod error;
 mod examples;
-pub mod fileio;
-mod fmt;
+mod film;
 mod fswatch;
 mod group_icons;
 mod groups;
@@ -40,11 +46,11 @@ pub mod inputs;
 mod instance;
 mod irc;
 pub mod kick;
-mod math;
+mod listen;
 mod mcp;
 mod midi;
-pub mod model;
 mod moderator_bridge;
+mod mp4;
 mod notify;
 mod oauth;
 pub mod obs;
@@ -61,6 +67,7 @@ mod rewards;
 pub mod roles;
 mod runner;
 mod sandbox;
+mod saver;
 mod scenario;
 mod search;
 mod secrets;
@@ -70,6 +77,7 @@ mod slobs;
 mod songrequests;
 mod sound;
 mod spotify;
+mod stinger;
 mod storage;
 mod streamdeck;
 mod templates;
@@ -77,16 +85,15 @@ pub mod tiktok;
 pub mod tiktok_bridge;
 mod tray;
 pub mod twitch;
-pub mod types;
 mod update;
 mod usergroups;
 mod vars;
 mod voice;
 mod webcast;
+mod webm;
 #[cfg(not(windows))]
 mod x11input;
 pub mod youtube;
-mod zip;
 
 /// Trims heap memory and returns unused virtual memory pages back to the operating system.
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -160,8 +167,14 @@ fn idle_ranges(maps: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn release_code_pages() {}
+/// The same on Windows, for everything it is in memory with: what is touched again comes back from memory
+/// Windows holds as free, not from the disk.
+#[cfg(windows)]
+pub fn release_code_pages() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: our own process; both limits at their largest mean "give back what you can".
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
 
 #[cfg(not(target_os = "linux"))]
 pub fn wake_code_pages() {}
@@ -237,6 +250,9 @@ pub struct Config {
     /// How the voices speak by default (the Voices of the Sounds page).
     #[serde(default)]
     voices: voice::Settings,
+    /// My look: what overlays follow until one is changed there (`core::look`).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    look: model::Obj,
     /// The live controls of each overlay as they are now (`meta.template.controls`), by group then
     /// control. Kept apart from its settings, so sharing an overlay never carries them.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
@@ -320,9 +336,19 @@ pub struct Config {
     /// The window as it was left.
     #[serde(default)]
     pub window: WindowState,
+    /// The platforms, stream apps and services turned off (`core::modules`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules_off: Vec<String>,
     /// The pages the window shows: all of them, or only the ones for moderating.
     #[serde(default, skip_serializing_if = "core::navigation::Workspace::is_automation")]
     pub workspace: core::navigation::Workspace,
+    /// The assistant drawer: off until the user turns it on, then which agent and how it asks.
+    #[serde(
+        default,
+        rename = "aiAssistant",
+        skip_serializing_if = "core::ai_assistant::Settings::is_default"
+    )]
+    pub ai_assistant: core::ai_assistant::Settings,
     /// What a new release does: ask first, install in the background, or nothing.
     pub updates: update::Updates,
     pub notifications: notify::Settings,
@@ -359,6 +385,7 @@ impl Default for Config {
             actions: model::ActionsFile::default(),
             globals: Map::new(),
             action_group_variables: Map::new(),
+            look: Map::new(),
             action_group_icons: Map::new(),
             template_off: Default::default(),
             action_groups: Map::new(),
@@ -392,7 +419,9 @@ impl Default for Config {
             youtube_moderation_bans: Vec::new(),
             moderation_links: Vec::new(),
             moderation_rules: Default::default(),
+            modules_off: Vec::new(),
             workspace: Default::default(),
+            ai_assistant: Default::default(),
             spotify: spotify::SpotifyConfig::default(),
             pear: pear::PearConfig::default(),
             tiktok: tiktok::TikTokConfig::default(),
@@ -464,6 +493,86 @@ pub struct WindowState {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub table_layouts: std::collections::BTreeMap<String, TableLayout>,
+    /// The command palette's latest picks, newest first (ids of its entries).
+    #[serde(default, rename = "recentCommands", skip_serializing_if = "Vec::is_empty")]
+    pub recent_commands: Vec<String>,
+    /// How the Stream page shows OBS's canvases.
+    #[serde(default, rename = "studioView", skip_serializing_if = "StudioView::is_default")]
+    pub studio_view: StudioView,
+}
+
+/// One OBS still, a translucent placeholder (0), or a paced feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LayerRate {
+    Still,
+    #[serde(untagged)]
+    Fps(u8),
+}
+
+/// The Stream page's preview: OBS's own picture, shared by the Streamerz module or else as a few screenshots
+/// a second. Streamerz can also draw it from the layout and the sources' own files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StudioView {
+    /// Connection and main scene UUID to Aitum canvas and scene UUIDs.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scene_links: std::collections::BTreeMap<String, (String, String)>,
+    /// The drawn view, picked over OBS's own picture.
+    pub drawn: bool,
+    /// Pictures a second read from OBS's shared picture.
+    pub feed_fps: u8,
+    /// Screenshots a second, without the module. Named apart from the `fps` of before 1.16, whose default
+    /// was saved with everything else and cost OBS too much.
+    #[serde(rename = "screenshotFps")]
+    pub fps: u8,
+    /// Raw feed: 0 low, 1 normal, 2 high (size and JPEG quality).
+    pub quality: u8,
+    /// Drawn view: pictures a second of a layer Streamerz can't draw itself (0: none).
+    pub layer_fps: LayerRate,
+    /// Allow a second copy of third-party websites in the muted preview browser.
+    pub web_pages: bool,
+    /// Drawn view: play videos and overlays in a hidden browser. Costly, so only when asked for (and named
+    /// apart from the `localMedia` of before 1.16, which was on by itself).
+    #[serde(rename = "playMedia")]
+    pub local_media: bool,
+    /// The note about the OBS module the user closed: what it was about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_note: Option<String>,
+    /// The vertical canvas keeps its own transitions, apart from the main one's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vertical_alone: bool,
+    /// Private image paths, never sent in a public studio model.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub placeholders: std::collections::BTreeMap<String, String>,
+    /// The same, for one source by its name.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub layers: std::collections::BTreeMap<String, LayerRate>,
+}
+
+impl Default for StudioView {
+    fn default() -> Self {
+        Self {
+            scene_links: Default::default(),
+            drawn: false,
+            feed_fps: 30,
+            fps: 5,
+            quality: 1,
+            layer_fps: LayerRate::Still,
+            web_pages: false,
+            local_media: false,
+            module_note: None,
+            vertical_alone: false,
+            placeholders: Default::default(),
+            layers: Default::default(),
+        }
+    }
+}
+
+impl StudioView {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A table's layout as the user left it.
@@ -525,6 +634,8 @@ impl Default for WindowState {
             nav_collapsed: false,
             chat: ChatLimits::default(),
             table_layouts: Default::default(),
+            recent_commands: Vec::new(),
+            studio_view: StudioView::default(),
         }
     }
 }
@@ -723,6 +834,24 @@ pub fn log_tail_tagged(n: usize) -> Vec<String> {
             .map(|(lv, _, l)| format!("[{}] {l}", lv.tag()))
             .collect()
     });
+    out
+}
+
+/// The last `n` log lines at `level` or above, logged at or after `since` (unix seconds), oldest first.
+pub fn log_lines(n: usize, level: Level, since: i64) -> Vec<serde_json::Value> {
+    let rank = |lv: Level| Level::ALL.iter().position(|l| *l == lv).unwrap_or(0);
+    let mut out = Vec::new();
+    status(|s| {
+        out = s
+            .log
+            .iter()
+            .rev()
+            .filter(|(lv, at, _)| rank(*lv) >= rank(level) && *at >= since)
+            .take(n)
+            .map(|(lv, at, line)| serde_json::json!({"level": lv.tag(), "at": at, "text": line}))
+            .collect();
+    });
+    out.reverse();
     out
 }
 
@@ -992,7 +1121,7 @@ fn with(path: &Path, ext: &str) -> PathBuf {
 /// Written to a temp file and renamed over the old one, so a crash never leaves half a file; the
 /// previous version is kept as `.bak`.
 fn save_to(path: &Path, c: &Config) -> std::io::Result<()> {
-    write_value(path, serde_json::to_value(c).unwrap_or_default())
+    write_value(path, &mut serde_json::to_value(c).unwrap_or_default())
 }
 
 fn display_config_path(path: &Path) -> String {
@@ -1064,7 +1193,7 @@ fn keep_damaged(path: &Path) -> std::io::Result<()> {
 }
 
 /// `save_to`, from the config already as JSON (sealing its secrets happens here).
-fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
+fn write_value(path: &Path, v: &mut serde_json::Value) -> std::io::Result<()> {
     let _dev_guard = dev_write_guard()?;
     let mut failed = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     // Development cleanup removes the directory while shutdown saves may still be queued.
@@ -1074,22 +1203,28 @@ fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    secrets::seal(&mut v);
+    // What is sealed already stays as it is: a save that failed can be tried again.
+    secrets::seal(v);
     let damaged = failed.iter().position(|p| p == path);
-    if damaged.is_some() {
-        // Its bytes are kept first, and the .bak stays: it is the last good version.
-        keep_damaged(path)?;
-    } else {
-        match std::fs::copy(path, with(path, ".bak")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    fileio::replace(path, private_file(), |f| {
+    // The new file is written before anything is touched: on a full disk both good copies stay.
+    let staged = fileio::stage(path, private_file(), |f| {
         let mut w = std::io::BufWriter::new(f);
-        serde_json::to_writer_pretty(&mut w, &v)?;
+        serde_json::to_writer_pretty(&mut w, v)?;
         w.flush()
     })?;
+    // Its bytes are kept first when it failed to load, and the .bak stays: it is the last good version.
+    let kept = match damaged {
+        Some(_) => keep_damaged(path),
+        None => match std::fs::copy(path, with(path, ".bak")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    if let Err(e) = kept {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    fileio::commit(&staged, path)?;
     if let Some(i) = damaged {
         failed.swap_remove(i);
     }
@@ -1097,10 +1232,10 @@ fn write_value(path: &Path, mut v: serde_json::Value) -> std::io::Result<()> {
 }
 
 fn save(c: &Config) -> std::io::Result<()> {
-    save_value(serde_json::to_value(c).unwrap_or_default())
+    save_value(&mut serde_json::to_value(c).unwrap_or_default())
 }
 
-fn save_value(v: serde_json::Value) -> std::io::Result<()> {
+fn save_value(v: &mut serde_json::Value) -> std::io::Result<()> {
     let path = config_path();
     let r = write_value(&path, v);
     if let Err(e) = &r {
@@ -1112,59 +1247,24 @@ fn save_value(v: serde_json::Value) -> std::io::Result<()> {
     r
 }
 
-/// Saves `c` without making the caller wait: the window's thread must never sit on the disk, the keyring
-/// or the save lock (the engine may hold it). One short thread writes the latest config, and the next
-/// one asked for meanwhile replaces a pending one, so a burst of changes is one write.
-#[derive(Default)]
-struct SaveQueue {
-    pending: Option<serde_json::Value>,
-    busy: bool,
-}
-
-static SAVE_QUEUE: Mutex<SaveQueue> = Mutex::new(SaveQueue {
-    pending: None,
-    busy: false,
-});
-static SAVE_DONE: std::sync::Condvar = std::sync::Condvar::new();
+/// Saves without making the caller wait: the window's thread must never sit on the disk, the keyring
+/// or the save lock (the engine may hold it).
+static SAVES: saver::Saver<serde_json::Value> = saver::Saver::new(save_value);
 
 fn save_later(c: &Config) {
-    let mut queue = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    queue.pending = Some(serde_json::to_value(c).unwrap_or_default());
-    if queue.busy {
-        return;
-    }
-    queue.busy = true;
-    drop(queue);
-    if std::thread::Builder::new()
-        .name("save".into())
-        .spawn(drain_saves)
-        .is_err()
-    {
-        drain_saves();
-    }
+    SAVES.put(serde_json::to_value(c).unwrap_or_default());
 }
 
-fn drain_saves() {
-    loop {
-        let mut queue = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(value) = queue.pending.take() else {
-            queue.busy = false;
-            SAVE_DONE.notify_all();
-            return;
-        };
-        drop(queue);
-        drop(save_value(value));
-    }
+/// Wait for the last requested saves before deleting development storage or exiting, up to `most` for each
+/// kind: a disk that doesn't answer can't keep the program open.
+fn wait_for_saves_within(most: std::time::Duration) {
+    SAVES.finish(most);
+    core::ai_assistant::wait_for_saves(most);
+    songrequests::wait_for_saves(most);
 }
 
-/// Wait for the last requested save before deleting development storage or exiting.
 fn wait_for_saves() {
-    wait_on_saves(&SAVE_QUEUE, &SAVE_DONE);
-}
-
-fn wait_on_saves(queue: &Mutex<SaveQueue>, done: &std::sync::Condvar) {
-    let state = queue.lock().unwrap_or_else(|e| e.into_inner());
-    drop(done.wait_while(state, |q| q.busy).unwrap_or_else(|e| e.into_inner()));
+    wait_for_saves_within(std::time::Duration::from_secs(20));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1219,7 +1319,11 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
     };
     let mut c = match read(path) {
         Ok(c) => c,
-        Err(ReadConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        // A new profile says what it uses in the first step of Quick Configure.
+        Err(ReadConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Config {
+            modules_off: core::modules::ASKED.map(|service| service.id().to_owned()).to_vec(),
+            ..Config::default()
+        },
         Err(ReadConfigError::Io(e)) => return recover(e.to_string()),
         Err(ReadConfigError::Parse(e)) => return recover(e.to_string()),
     };
@@ -1327,21 +1431,28 @@ static DEV_SOURCE: OnceLock<PathBuf> = OnceLock::new();
 /// cache instead, one folder per settings it cloned: stable across its restarts, apart from a test's
 /// scratch settings, and never next to the production settings.
 pub(crate) fn extension_folder() -> PathBuf {
-    extension_folder_for(
+    lasting_folder("tiktok-extension")
+}
+
+/// Where files another program keeps the path of go, as OBS does with a stinger: next to the settings,
+/// or in the cache for a development build (see `extension_folder`).
+pub(crate) fn lasting_folder(name: &str) -> PathBuf {
+    lasting_folder_for(
+        name,
         &config_path(),
         DEV_SOURCE.get().map(PathBuf::as_path),
         dev_cache_dir().as_deref(),
     )
 }
 
-fn extension_folder_for(config: &Path, source: Option<&Path>, cache: Option<&Path>) -> PathBuf {
+fn lasting_folder_for(name: &str, config: &Path, source: Option<&Path>, cache: Option<&Path>) -> PathBuf {
     match (source, cache) {
         (Some(source), Some(cache)) => {
             use sha2::Digest;
             let id = sha2::Sha256::digest(source.to_string_lossy().as_bytes());
-            cache.join(fmt::hex(&id[..6])).join("tiktok-extension")
+            cache.join(fmt::hex(&id[..6])).join(name)
         }
-        _ => config.with_file_name("tiktok-extension"),
+        _ => config.with_file_name(name),
     }
 }
 
@@ -1434,7 +1545,12 @@ fn prepare_dev(source: &Path) -> std::io::Result<PathBuf> {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         match builder.create(&dir) {
             Ok(()) => {
-                for name in ["streamerz.json", "streamerz.json.bak", "community.json"] {
+                for name in [
+                    "streamerz.json",
+                    "streamerz.json.bak",
+                    "community.json",
+                    "community.changes",
+                ] {
                     let from = if name == "streamerz.json" {
                         source.to_path_buf()
                     } else {
@@ -1479,8 +1595,70 @@ pub(crate) fn cleanup_dev() {
         if let Ok(mut lock) = DEV_LOCK.lock() {
             drop(lock.take());
         }
+        if let Some(source) = DEV_SOURCE.get() {
+            let stamp = fmt::now_secs().to_string();
+            match keep_dev_work(dir, source, &stamp) {
+                Ok(Some(kept)) => eprintln!("Kept what this development run made: {}", kept.display()),
+                Ok(None) => {}
+                // Better a folder left in the temporary directory than work lost.
+                Err(e) => {
+                    eprintln!(
+                        "Could not keep what this development run made ({e}): it stays in {}",
+                        dir.display()
+                    );
+                    return;
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// How many development runs' work is kept.
+const DEV_KEPT: usize = 5;
+
+/// A development run works on a copy that goes when it ends. The overlays and files it made or changed
+/// are kept beside the settings it came from (`dev-kept/<time>/groups`), so nothing made in one is lost.
+fn keep_dev_work(dir: &Path, source: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    fn changed(now: &Path, before: &Path, out: &Path) -> std::io::Result<bool> {
+        if !now.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Ok(false);
+        }
+        let mut any = false;
+        for entry in std::fs::read_dir(now)? {
+            let entry = entry?;
+            let (name, kind) = (entry.file_name(), entry.file_type()?);
+            let (path, old, to) = (entry.path(), before.join(&name), out.join(&name));
+            if kind.is_dir() {
+                any |= changed(&path, &old, &to)?;
+            } else if kind.is_file() {
+                let same = std::fs::metadata(&old)
+                    .is_ok_and(|meta| meta.len() == entry.metadata().map_or(0, |m| m.len()))
+                    && std::fs::read(&old)? == std::fs::read(&path)?;
+                if !same {
+                    std::fs::create_dir_all(out)?;
+                    std::fs::copy(&path, &to)?;
+                    any = true;
+                }
+            }
+        }
+        Ok(any)
+    }
+    let all = source.with_file_name("dev-kept");
+    let kept = all.join(stamp);
+    if !changed(
+        &dir.join("groups"),
+        &source.with_file_name("groups"),
+        &kept.join("groups"),
+    )? {
+        return Ok(None);
+    }
+    let mut runs: Vec<PathBuf> = std::fs::read_dir(&all)?.flatten().map(|entry| entry.path()).collect();
+    runs.sort();
+    for old in runs.iter().rev().skip(DEV_KEPT) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    Ok(Some(kept))
 }
 
 #[cfg(windows)]
@@ -1742,6 +1920,7 @@ fn main() {
                 e.plugins_start();
                 e.auto_connect();
                 core::cloud::resume_at_start(&e);
+                core::ai_assistant::resume_at_start(&e);
             }
             // A login that needs redoing is asked about now, not when something first uses it.
             core::accounts::check_logins(&e, !brand::IS_DEV);
@@ -1753,10 +1932,13 @@ fn main() {
                 e.started();
             }
             tokio::task::spawn_local(crash::offer());
+            comeback::tell();
             e.watchers();
             if !brand::IS_DEV {
-                tokio::task::spawn_local(update::watch(engine_cfg.clone()));
+                tokio::task::spawn_local(update::watch(e.clone()));
                 e.timers();
+            } else {
+                tokio::task::spawn_local(core::addons::follow_builds(e.clone()));
             }
             #[cfg(unix)]
             tokio::task::spawn_local(ended(e.clone()));
@@ -1785,6 +1967,28 @@ fn under_wine() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The window ran out of its 1 MB on Windows and closed, or stayed open and froze.
+    #[cfg(windows)]
+    #[test]
+    fn the_main_thread_has_as_much_stack_as_on_linux() {
+        let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let header = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(exe[header..header + 4], *b"PE\0\0");
+        let reserved = u64::from_le_bytes(exe[header + 96..header + 104].try_into().unwrap());
+        assert_eq!(reserved, 8 << 20);
+    }
+
+    /// The leaf crate's `fmt` is a dependency here, where its own `cfg!(test)` is off: its
+    /// `test-support` feature keeps these tests in en-US on a machine with a decimal comma too.
+    #[test]
+    fn tests_format_numbers_in_en_us_whatever_the_machine() {
+        assert_eq!(
+            crate::fmt::number(crate::fmt::Num::Float(0.5), "0.0").as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(crate::fmt::parse_number("0,5"), None);
+    }
+
     #[test]
     fn tests_write_beside_their_own_settings_never_the_persons() {
         let path = super::config_path();
@@ -1803,18 +2007,31 @@ mod tests {
             Path::new("/settings/streamerz.json"),
             Some(Path::new("/cache/streamerz-dev")),
         );
-        let a = super::extension_folder_for(Path::new("/scratch/run-a/streamerz.json"), Some(source), cache);
-        let b = super::extension_folder_for(Path::new("/scratch/run-b/streamerz.json"), Some(source), cache);
+        let a = super::lasting_folder_for(
+            "tiktok-extension",
+            Path::new("/scratch/run-a/streamerz.json"),
+            Some(source),
+            cache,
+        );
+        let b = super::lasting_folder_for(
+            "tiktok-extension",
+            Path::new("/scratch/run-b/streamerz.json"),
+            Some(source),
+            cache,
+        );
         // Every run of the same settings: one folder, in the cache, never beside the production settings.
         assert_eq!(a, b);
         assert!(a.starts_with("/cache/streamerz-dev") && a.ends_with("tiktok-extension"));
         assert!(!a.starts_with("/settings"));
         // A test's scratch settings get another.
         let scratch = Path::new("/tmp/scratch/streamerz.json");
-        assert_ne!(a, super::extension_folder_for(scratch, Some(scratch), cache));
+        assert_ne!(
+            a,
+            super::lasting_folder_for("tiktok-extension", scratch, Some(scratch), cache)
+        );
         // A release build: beside its settings.
         assert_eq!(
-            super::extension_folder_for(source, None, cache),
+            super::lasting_folder_for("tiktok-extension", source, None, cache),
             Path::new("/settings/tiktok-extension")
         );
     }
@@ -1841,26 +2058,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shutdown_waits_for_the_pending_save() {
-        let queue = std::sync::Arc::new(std::sync::Mutex::new(super::SaveQueue {
-            busy: true,
-            pending: None,
-        }));
-        let done = std::sync::Arc::new(std::sync::Condvar::new());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker_queue = queue.clone();
-        let worker_done = done.clone();
-        let worker = std::thread::spawn(move || {
-            super::wait_on_saves(&worker_queue, &worker_done);
-            tx.send(()).unwrap();
-        });
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
-        queue.lock().unwrap().busy = false;
-        done.notify_all();
-        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        worker.join().unwrap();
-    }
     use super::*;
 
     /// Start with Windows writes the Run value Windows reads, and turning it off removes it (twice is fine).
@@ -1939,6 +2136,34 @@ mod tests {
     }
 
     #[test]
+    fn what_a_development_run_made_is_kept_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("streamerz-kept-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, run) = (root.join("home"), root.join("run"));
+        for dir in [&home, &run] {
+            std::fs::create_dir_all(dir.join("groups/Look")).unwrap();
+            std::fs::write(dir.join("groups/Look/old.html"), b"same").unwrap();
+        }
+        let source = home.join("streamerz.json");
+        assert!(
+            keep_dev_work(&run, &source, "1").unwrap().is_none(),
+            "nothing new, nothing written"
+        );
+        assert!(!home.join("dev-kept").exists());
+        std::fs::create_dir_all(run.join("groups/Mare Alta")).unwrap();
+        std::fs::write(run.join("groups/Mare Alta/brb.html"), b"waves").unwrap();
+        std::fs::write(run.join("streamerz.json"), b"{}").unwrap();
+        for stamp in ["1", "2", "3", "4", "5", "6", "7"] {
+            let kept = keep_dev_work(&run, &source, stamp).unwrap().unwrap();
+            assert_eq!(std::fs::read(kept.join("groups/Mare Alta/brb.html")).unwrap(), b"waves");
+            assert!(!kept.join("groups/Look").exists() && !kept.join("streamerz.json").exists());
+        }
+        assert_eq!(std::fs::read_dir(home.join("dev-kept")).unwrap().count(), DEV_KEPT);
+        assert!(!home.join("dev-kept/1").exists() && home.join("dev-kept/7").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn redacts_credentials() {
         assert_eq!(
             redact(r#"token request failed (HTTP 400): {"access_token":"abc.DEF-1","refresh_token": "x/y=", "ok":1}"#),
@@ -1993,7 +2218,9 @@ mod tests {
         crate::error::clear_all_active_for_test();
         let (dir, path) = damaged_dir("setup-completed");
         // No file: a new profile, saved with the setup still to do.
-        assert!(!load_from(&path).setup_completed);
+        let new = load_from(&path);
+        assert!(!new.setup_completed);
+        assert_eq!(new.modules_off, ["twitch", "youtube", "kick", "tiktok", "obs"]);
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["setup_completed"], false);
         assert!(
@@ -2002,7 +2229,9 @@ mod tests {
         );
         // A profile from before Quick Configure: done, and saved so.
         std::fs::write(&path, r#"{"dark":false}"#).unwrap();
-        assert!(load_from(&path).setup_completed);
+        let upgraded = load_from(&path);
+        assert!(upgraded.setup_completed);
+        assert!(upgraded.modules_off.is_empty(), "everything stays on");
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("\"setup_completed\": true"));

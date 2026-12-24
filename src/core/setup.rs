@@ -20,7 +20,7 @@ use std::rc::Rc;
 pub const DOMAIN: &str = "quick_configure";
 pub const PAGE: &str = "Quick Configure";
 /// The guided steps, in order.
-pub const STEPS: [&str; 4] = ["channels", "obs", "extras", "check"];
+pub const STEPS: [&str; 5] = ["use", "channels", "obs", "extras", "check"];
 pub const TABS: [&str; 2] = ["guided", "ai"];
 /// The starter overlays offered in Add extras, by example slug.
 const OVERLAYS: [&str; 3] = ["chat", "alerts", "now-playing"];
@@ -39,6 +39,8 @@ struct Progress {
     /// Steps left with Continue: done for now, whatever they hold.
     passed: Vec<String>,
     selected: Vec<String>,
+    /// "I only moderate chat": the window keeps to moderation once the setup ends.
+    moderate: bool,
     /// Check my setup was pressed on the AI tab.
     ai_check: bool,
     /// Install setup guide, per assistant, when it was switched.
@@ -110,8 +112,21 @@ fn forwarded(mut b: Value, domain: &str) -> Value {
     b
 }
 
+/// The steps this person needs: only moderating, or with OBS off, there is less to set up.
+fn steps(config: &Config, progress: &Progress) -> Vec<&'static str> {
+    STEPS
+        .into_iter()
+        .filter(|step| match *step {
+            "obs" => !progress.moderate && super::modules::on(config, "obs"),
+            "extras" => !progress.moderate,
+            _ => true,
+        })
+        .collect()
+}
+
 fn step_title(step: &str) -> &'static str {
     tr(match step {
+        "use" => "setup.use",
         "channels" => "setup.channels",
         "obs" => "setup.obs",
         "extras" => "setup.extras",
@@ -121,6 +136,7 @@ fn step_title(step: &str) -> &'static str {
 
 fn step_about(step: &str) -> &'static str {
     tr(match step {
+        "use" => "setup.use_about",
         "channels" => "setup.channels_about",
         "obs" => "setup.obs_about",
         "extras" => "setup.extras_about",
@@ -128,8 +144,8 @@ fn step_about(step: &str) -> &'static str {
     })
 }
 
-fn numbered(step: &str) -> String {
-    let number = STEPS.iter().position(|s| *s == step).map_or(0, |i| i + 1);
+fn numbered(steps: &[&str], step: &str) -> String {
+    let number = steps.iter().position(|s| *s == step).map_or(0, |i| i + 1);
     trf(
         "setup.step_title",
         &[("number", &number.to_string()), ("title", step_title(step))],
@@ -287,14 +303,17 @@ fn extra_ready(extra: &Value) -> bool {
 // The model
 
 struct Facts {
+    /// The steps there are, in order.
+    steps: Vec<&'static str>,
     platforms: Vec<Value>,
     obs: Obs,
     extras: Vec<Value>,
 }
 
 impl Facts {
-    fn read(engine: &Rc<Engine>) -> Facts {
+    fn read(engine: &Rc<Engine>, progress: &Progress) -> Facts {
         Facts {
+            steps: steps(&engine.config(), progress),
             platforms: platforms(engine),
             obs: obs(engine),
             extras: extras(engine),
@@ -302,7 +321,8 @@ impl Facts {
     }
     fn done(&self, step: &str) -> bool {
         match step {
-            "channels" => self.platforms.iter().any(ready_platform),
+            // Chosen already by whoever has a platform up.
+            "use" | "channels" => self.platforms.iter().any(ready_platform),
             "obs" => self.obs.connected(),
             "extras" => self.extras.iter().any(extra_ready),
             _ => false,
@@ -312,10 +332,11 @@ impl Facts {
 
 /// The step to show open: one opened by hand, else the first one not done, skipped or passed.
 fn current(facts: &Facts, progress: &Progress) -> String {
-    if let Some(step) = progress.step.as_deref().filter(|s| STEPS.contains(s)) {
+    if let Some(step) = progress.step.as_deref().filter(|s| facts.steps.contains(s)) {
         return step.to_owned();
     }
-    STEPS
+    facts
+        .steps
         .iter()
         .find(|step| {
             **step == "check"
@@ -333,6 +354,7 @@ fn current(facts: &Facts, progress: &Progress) -> String {
 fn status(step: &str, facts: &Facts, progress: &Progress, open: &str) -> (&'static str, Value) {
     let skipped = progress.skipped.iter().any(|s| s == step);
     let shown = match step {
+        "use" => Value::Null,
         "channels" => {
             let ready: Vec<&str> = facts
                 .platforms
@@ -420,11 +442,43 @@ fn check_lines(report: &Value) -> Vec<Value> {
     out
 }
 
+/// Whether something the first step asks about is on.
+fn uses_any(config: &Config) -> bool {
+    super::modules::ASKED
+        .iter()
+        .any(|service| super::modules::on(config, service.id()))
+}
+
+/// What this person uses: the platforms, OBS, and whether they only moderate. The rest is in Settings.
+fn use_lines(engine: &Rc<Engine>, progress: &Progress) -> Vec<Value> {
+    use crate::automation::requirements::Service;
+    let config = engine.config();
+    let line = |key: String, name: &str, on: bool| {
+        json!({"id": format!("use:{key}"), "kind": "connection", "indent": true, "title": name,
+            "rows": [{"key": key, "label": name, "control": {"type": "switch", "value": on}}]})
+    };
+    let mut lines: Vec<Value> = super::modules::ASKED
+        .iter()
+        .map(|service| {
+            let id = service.id();
+            let mut line = line(format!("module.{id}"), service.title(), super::modules::on(&config, id));
+            line["brand"] = if *service == Service::Obs { "obsstudio" } else { id }.into();
+            line
+        })
+        .collect();
+    let mut moderate = line("moderate".into(), tr("setup.use.moderate"), progress.moderate);
+    moderate["icon"] = "shield".into();
+    moderate["note"] = tr("setup.use.moderate_about").into();
+    lines.push(moderate);
+    lines
+}
+
 /// The rows of the open step.
 fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progress) -> (Vec<Value>, Value) {
     let mut lines = Vec::new();
     let mut report = Value::Null;
     match step {
+        "use" => lines.extend(use_lines(engine, progress)),
         "channels" => {
             for p in &facts.platforms {
                 let mut l = line(
@@ -435,6 +489,10 @@ fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progres
                 );
                 l["brand"] = p["slug"].clone();
                 lines.push(l);
+            }
+            if lines.is_empty() {
+                lines.push(json!({"id": "channels:none", "kind": "connection", "indent": true,
+                    "note": tr("accounts.all_off")}));
             }
         }
         "obs" => lines.extend(obs_lines(&facts.obs)),
@@ -469,6 +527,10 @@ fn step_lines(engine: &Rc<Engine>, step: &str, facts: &Facts, progress: &Progres
         skip["itemId"] = step.into();
         let mut next = primary(button("continue", tr("setup.continue"), "arrow-right"));
         next["itemId"] = step.into();
+        if step == "use" && !uses_any(&engine.config()) {
+            next["disabled"] = true.into();
+            next["tip"] = tr("setup.use_none").into();
+        }
         vec![skip, next]
     };
     lines.push(
@@ -700,15 +762,14 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
         model["sections"] = sections.into();
         return model;
     }
-    let facts = Facts::read(engine);
+    let facts = Facts::read(engine, &progress);
     let open = current(&facts, &progress);
     let mut steps = Vec::new();
     let mut report = Value::Null;
-    for step in STEPS {
+    for step in facts.steps.iter().copied() {
         let (status, shown) = status(step, &facts, &progress, &open);
         steps.push(json!({"id": step, "title": step_title(step), "status": status, "state": shown}));
-        let mut heading =
-            json!({"id": format!("step.{step}"), "kind": "connection", "step": step, "title": numbered(step)});
+        let mut heading = json!({"id": format!("step.{step}"), "kind": "connection", "step": step, "title": numbered(&facts.steps, step)});
         if shown.is_object() {
             heading["state"] = shown;
         }
@@ -734,13 +795,20 @@ pub fn read(engine: &Rc<Engine>, view: &Value) -> Value {
     model
 }
 
-fn next_after(step: &str) -> Option<String> {
-    let at = STEPS.iter().position(|s| *s == step)?;
-    STEPS.get(at + 1).map(|s| (*s).to_owned())
+fn next_after(engine: &Rc<Engine>, step: &str) -> Option<String> {
+    let steps = steps(&engine.config(), &progress());
+    let at = steps.iter().position(|s| *s == step)?;
+    steps.get(at + 1).map(|s| (*s).to_owned())
 }
 
 fn finish(engine: &Rc<Engine>) -> Result<Value, String> {
-    engine.change(|config| config.setup_completed = true);
+    let moderate = progress().moderate;
+    engine.change(|config| {
+        config.setup_completed = true;
+        if moderate {
+            config.workspace = super::navigation::Workspace::Moderation;
+        }
+    });
     change(|p| *p = Progress::default());
     Ok(json!({"accepted": true, "completed": true, "go": "Chat"}))
 }
@@ -762,7 +830,11 @@ pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str, _value: &Value) -> 
             if !STEPS.contains(&item_id) {
                 return Err(format!("step: one of {}", STEPS.join(", ")));
             }
+            if (action, item_id) == ("continue", "use") && !uses_any(&engine.config()) {
+                return Err(tr("setup.use_none").into());
+            }
             // Nothing is disconnected: the step is only left for now.
+            let next = next_after(engine, item_id);
             change(|p| {
                 let list = if action == "skip_step" {
                     &mut p.skipped
@@ -775,7 +847,7 @@ pub fn act(engine: &Rc<Engine>, action: &str, item_id: &str, _value: &Value) -> 
                 if action == "continue" {
                     p.skipped.retain(|s| s != item_id);
                 }
-                p.step = next_after(item_id);
+                p.step = next;
             });
             accepted
         }
@@ -796,6 +868,9 @@ fn connect_obs(engine: &Rc<Engine>, item_id: &str) -> Result<Value, String> {
         return super::connections::apply(engine, "obs_connection", item_id, "connect");
     }
     let local = super::doctor::obs_local(&Places::here());
+    if !local.installed {
+        return Err(tr("setup.obs.missing").into());
+    }
     if local.websocket_enabled == Some(false) {
         return Err(tr("setup.obs.enable").into());
     }
@@ -896,12 +971,20 @@ fn review_agent(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
     Ok(json!({"accepted": true, "review": reviewed}))
 }
 
-/// A switch of the page: Install setup guide for one assistant.
-pub fn set(id_key: &str, value: &Value) -> Result<Value, String> {
+/// A switch of the page: what this person uses, or Install setup guide for one assistant.
+pub fn set(engine: &Rc<Engine>, id_key: &str, value: &Value) -> Result<Value, String> {
+    let on = value.as_bool().ok_or_else(|| format!("{id_key}: true or false"))?;
+    if id_key.starts_with("module.") {
+        super::modules::switch(engine, id_key, on)?;
+        return Ok(json!({"accepted": true}));
+    }
+    if id_key == "moderate" {
+        change(|p| p.moderate = on);
+        return Ok(json!({"accepted": true}));
+    }
     let id = id_key
         .strip_prefix("guide.")
         .ok_or_else(|| format!("{id_key}: no such setting"))?;
-    let on = value.as_bool().ok_or_else(|| format!("{id_key}: true or false"))?;
     change(|p| {
         p.guides.insert(id.to_owned(), on);
     });
@@ -958,7 +1041,16 @@ mod tests {
             assert_eq!(model["domain"], DOMAIN);
             assert_eq!(model["completed"], false);
             assert_eq!(model["tab"], "guided");
-            assert_eq!(model["step"], "channels", "nothing set up: the first step");
+            assert_eq!(model["step"], "use", "nothing set up: the first step");
+            // One line each: the window draws one switch per line (only Twitch's showed once).
+            for key in ["module.twitch", "module.kick", "module.obs", "moderate"] {
+                let line = section(&model, &format!("use:{key}"));
+                assert_eq!(line["rows"].as_array().unwrap().len(), 1, "{key}");
+                assert_eq!(line["rows"][0]["key"], key);
+            }
+            act(&engine, "continue", "use", &Value::Null).unwrap();
+            let model = read(&engine, &json!({"tab": "guided"}));
+            assert_eq!(model["step"], "channels");
             assert_eq!(model["tabs"]["options"][1]["icon"], "bot");
             let ids: Vec<&str> = model["steps"]
                 .as_array()
@@ -967,8 +1059,8 @@ mod tests {
                 .map(|s| s["id"].as_str().unwrap())
                 .collect();
             assert_eq!(ids, STEPS);
-            assert_eq!(model["steps"][0]["status"], "active");
-            assert_eq!(model["steps"][2]["status"], "optional");
+            assert_eq!(model["steps"][1]["status"], "active");
+            assert_eq!(model["steps"][3]["status"], "optional");
             // The open step has its platforms, each with the Accounts page's own buttons.
             let twitch = section(&model, "channels:twitch");
             assert_eq!(twitch["brand"], "twitch");
@@ -998,6 +1090,70 @@ mod tests {
     }
 
     #[test]
+    fn a_kick_moderator_sets_up_kick_alone() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            reset();
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            for id in ["twitch", "youtube", "tiktok", "obs"] {
+                set(&engine, &format!("module.{id}"), &json!(false)).unwrap();
+            }
+            tokio::task::yield_now().await;
+            set(&engine, "moderate", &json!(true)).unwrap();
+            assert!(
+                engine.config().workspace.is_automation(),
+                "it waits for the end of the setup"
+            );
+            act(&engine, "continue", "use", &Value::Null).unwrap();
+            let model = read(&engine, &json!({"tab": "guided"}));
+            let ids: Vec<&str> = model["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s["id"].as_str())
+                .collect();
+            assert_eq!(ids, ["use", "channels", "check"]);
+            assert!(
+                has(&model, "channels:kick") && !has(&model, "channels:twitch"),
+                "{model}"
+            );
+            act(&engine, "finish", "", &Value::Null).unwrap();
+            assert!(!engine.config().workspace.is_automation());
+            reset();
+        });
+    }
+
+    #[test]
+    fn a_new_profile_turns_on_only_what_it_picks() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            reset();
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.change(|c| {
+                c.modules_off = super::super::modules::ASKED.map(|s| s.id().to_owned()).to_vec();
+            });
+            let footer = |model: &Value| {
+                let sections = model["sections"].as_array().unwrap();
+                sections.iter().find(|s| s["end"] == true).unwrap()["buttons"][1].clone()
+            };
+            assert_eq!(footer(&read(&engine, &json!({"tab": "guided"})))["disabled"], true);
+            let accounts = super::super::accounts::read_view(&engine, &json!({}), true);
+            assert_eq!(accounts["sections"][0]["id"], "platforms_off");
+            let refused = act(&engine, "continue", "use", &Value::Null);
+            assert_eq!(refused, Err(tr("setup.use_none").to_owned()));
+            set(&engine, "module.kick", &json!(true)).unwrap();
+            act(&engine, "continue", "use", &Value::Null).unwrap();
+            let model = read(&engine, &json!({"tab": "guided"}));
+            assert_eq!(model["step"], "channels");
+            assert!(
+                has(&model, "channels:kick") && !has(&model, "channels:twitch"),
+                "{model}"
+            );
+            reset();
+        });
+    }
+
+    #[test]
     fn skip_step_and_continue_move_on_and_review_reopens_a_step() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
@@ -1006,7 +1162,7 @@ mod tests {
             act(&engine, "skip_step", "channels", &Value::Null).unwrap();
             let model = read(&engine, &json!({"tab": "guided"}));
             assert_eq!(model["step"], "obs");
-            assert_eq!(model["steps"][0]["status"], "skipped");
+            assert_eq!(model["steps"][1]["status"], "skipped");
             assert_eq!(model["skipped"], json!(["channels"]));
             assert!(has(&model, "obs.footer"));
             act(&engine, "continue", "obs", &Value::Null).unwrap();
@@ -1231,9 +1387,10 @@ mod tests {
         );
         assert!(!wants_guide(&progress(), "claude", "unsupported"));
         assert!(!wants_guide(&progress(), "claude", "installed"));
-        set("guide.claude", &json!(false)).unwrap();
+        let engine = crate::engine::tests::engine(json!({"actions": []}));
+        set(&engine, "guide.claude", &json!(false)).unwrap();
         assert!(!wants_guide(&progress(), "claude", "available"));
-        assert!(set("guide.claude", &json!("yes")).is_err() && set("other", &json!(true)).is_err());
+        assert!(set(&engine, "guide.claude", &json!("yes")).is_err() && set(&engine, "other", &json!(true)).is_err());
         reset();
     }
 

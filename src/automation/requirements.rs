@@ -23,6 +23,8 @@ pub enum Service {
     Kofi,
     Patreon,
     DonorDrive,
+    /// An AI agent on this computer that can answer for an action.
+    Agent,
 }
 
 impl Service {
@@ -42,6 +44,7 @@ impl Service {
             Self::Kofi => "kofi",
             Self::Patreon => "patreon",
             Self::DonorDrive => "donordrive",
+            Self::Agent => "agent",
         }
     }
 
@@ -61,6 +64,7 @@ impl Service {
             Self::Kofi => "Ko-fi",
             Self::Patreon => "Patreon",
             Self::DonorDrive => "DonorDrive",
+            Self::Agent => "Claude Code or Codex",
         }
     }
 
@@ -254,6 +258,7 @@ pub fn sub_action(code: u32) -> Vec<Need> {
         "OBS Studio" => vec![Need::Service(Service::Obs, Level::Connected)],
         "Streamlabs Desktop" => vec![Need::Service(Service::Slobs, Level::Connected)],
         _ if (99930..=99932).contains(&code) => vec![],
+        _ if code == 99341 => vec![Need::Service(Service::Agent, Level::Configured)],
         _ if category.starts_with("Integrations/Pear Desktop") => vec![Need::Service(Service::Pear, Level::Connected)],
         _ if category.starts_with("Integrations/Spotify") => vec![Need::Service(Service::Spotify, Level::Login)],
         _ => Vec::new(),
@@ -353,7 +358,12 @@ pub fn needs_json(needs: &[Need]) -> Vec<Value> {
                 json!({"service": service.id(), "name": service.title(), "level": level.id()})
             }
             Need::TwitchPlan(feature) => {
-                json!({"service": "twitch", "name": "Twitch", "level": "affiliate_or_partner", "feature": feature.id()})
+                let level = if feature.partner_only() {
+                    "partner"
+                } else {
+                    "affiliate_or_partner"
+                };
+                json!({"service": "twitch", "name": "Twitch", "level": level, "feature": feature.id()})
             }
         })
         .collect()
@@ -368,6 +378,12 @@ mod tests {
             Need::Service(service, level) if *service == wanted => Some(*level),
             _ => None,
         })
+    }
+
+    #[test]
+    fn asking_an_ai_needs_an_agent_and_reading_chat_nothing() {
+        assert_eq!(service(&sub_action(99341), Service::Agent), Some(Level::Configured));
+        assert!(sub_action(99340).is_empty() && sub_action(99342).is_empty());
     }
 
     #[test]
@@ -517,7 +533,8 @@ mod tests {
                 top,
                 "Twitch" | "Kick" | "YouTube" | "TikTok" | "OBS Studio" | "Streamlabs Desktop"
             ) || category.starts_with("Integrations/Spotify")
-                || category.starts_with("Integrations/Pear Desktop");
+                || category.starts_with("Integrations/Pear Desktop")
+                || code == 99341;
             assert_eq!(!sub_action(code).is_empty(), wanted && !local, "{code} {category}");
         }
     }

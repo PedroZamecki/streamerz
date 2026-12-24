@@ -134,6 +134,55 @@ pub struct ObsRequest {
     pub resp: oneshot::Sender<Result<Value, String>>,
 }
 
+/// At most this many questions in one message to OBS.
+const PACKED: usize = 128;
+
+/// The message for a request. Questions (`Get...`) asked together go together: a reading of the setup asks
+/// hundreds, and each message of its own costs OBS and us a wake-up. OBS answers each as if asked alone.
+/// Anything else is sent alone, in its turn: what was taken off the line and isn't a question comes back.
+async fn pack(
+    first: ObsRequest,
+    line: &mut mpsc::UnboundedReceiver<ConnCmd>,
+    pending: &mut HashMap<String, oneshot::Sender<Result<Value, String>>>,
+) -> (Value, Option<ConnCmd>) {
+    let mut packet = |req: ObsRequest| {
+        let mut d = json!({"requestType": req.request_type, "requestId": req.request_id});
+        if !req.request_data.is_null() {
+            d["requestData"] = req.request_data;
+        }
+        pending.insert(req.request_id, req.resp);
+        d
+    };
+    // A picture takes long to make: nothing waits for it.
+    let question = |req: &ObsRequest| {
+        req.request_type.starts_with("Get") && !crate::core::obs_layout::is_screenshot(&req.request_type)
+    };
+    let alone = !question(&first);
+    let mut requests = vec![packet(first)];
+    let mut held = None;
+    if !alone {
+        // Those asked in the same moment are on their way here.
+        tokio::task::yield_now().await;
+        while requests.len() < PACKED {
+            match line.try_recv() {
+                Ok(ConnCmd::Request(req)) if question(&req) => requests.push(packet(req)),
+                Ok(other) => {
+                    held = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let message = if requests.len() == 1 {
+        json!({"op": OP_REQUEST, "d": requests.remove(0)})
+    } else {
+        let id = format!("packed:{}", requests[0]["requestId"].as_str().unwrap_or_default());
+        json!({"op": OP_REQUEST_BATCH, "d": {"requestId": id, "haltOnFailure": false, "executionType": 0, "requests": requests}})
+    };
+    (message, held)
+}
+
 pub struct ObsBatchRequest {
     pub request_id: String,
     pub halt_on_failure: bool,
@@ -472,6 +521,9 @@ impl Runner {
     }
 
     fn start_connection(&mut self, id: &str) {
+        if !self.engine.uses("obs") {
+            return;
+        }
         if let Some(h) = self.conn_handles.get_mut(id) {
             if h.connected.load(Ordering::Relaxed) {
                 return;
@@ -727,24 +779,28 @@ async fn run_conn_loop(
                         crate::error(format!("OBS '{}': identification failed", info.name));
                     }
                 } else {
+                    // The Studio mixer borrows this socket only while it is on screen.
+                    let mut meters = crate::core::obs_studio::meter_subscription();
+                    let mut subscribed = false;
+                    let mut held: Option<ConnCmd> = None;
+                    meters.mark_changed();
                     // Step 2: Active communication loop
                     loop {
                         tokio::select! {
-                            cmd_opt = cmd_rx.recv() => {
+                            _ = meters.changed() => {
+                                let wanted = meters.borrow_and_update().as_deref() == Some(&info.id);
+                                if wanted != subscribed {
+                                    let mask = EVENT_SUBSCRIPTIONS_ALL | if wanted {1 << 16} else {0};
+                                    let packet = json!({"op":OP_REIDENTIFY,"d":{"eventSubscriptions":mask}});
+                                    if sink.send(Message::Text(packet.to_string().into())).await.is_err(){break;}
+                                    subscribed = wanted;
+                                }
+                            }
+                            cmd_opt = async { match held.take() { Some(cmd) => Some(cmd), None => cmd_rx.recv().await } } => {
                                 match cmd_opt {
                                     Some(ConnCmd::Request(req)) => {
-                                        let mut d = json!({
-                                            "requestType": req.request_type,
-                                            "requestId": req.request_id,
-                                        });
-                                        if !req.request_data.is_null() {
-                                            d["requestData"] = req.request_data;
-                                        }
-                                        let req_msg = json!({
-                                            "op": OP_REQUEST,
-                                            "d": d,
-                                        });
-                                        pending.insert(req.request_id, req.resp);
+                                        let req_msg;
+                                        (req_msg, held) = pack(req, cmd_rx, &mut pending).await;
                                         if sink.send(Message::Text(req_msg.to_string().into())).await.is_err() {
                                             break;
                                         }
@@ -858,8 +914,41 @@ async fn run_conn_loop(
 /// A connection's (OBS Studio version, obs-websocket version), and its program scene.
 type Seen = ((String, String), String);
 
+#[derive(Clone, Debug, Default)]
+pub struct SceneDestination {
+    pub name: String,
+    pub uuid: String,
+    pub canvas: String,
+    pub canvas_name: String,
+}
+impl From<&str> for SceneDestination {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+}
+
+fn destinations(list: &Value, canvas: &Value) -> Vec<SceneDestination> {
+    list["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            Some(SceneDestination {
+                name: s["sceneName"].as_str()?.to_owned(),
+                uuid: s["sceneUuid"].as_str().unwrap_or_default().into(),
+                canvas: canvas["canvasUuid"].as_str().unwrap_or_default().into(),
+                canvas_name: canvas["canvasName"].as_str().unwrap_or_default().into(),
+            })
+        })
+        .collect()
+}
+
 thread_local! {
     static SEEN: std::cell::RefCell<HashMap<String, Seen>> = Default::default();
+    static SCENE_LISTS: std::cell::RefCell<HashMap<String, Vec<SceneDestination>>> = Default::default();
 }
 
 /// Last program scene received from this explicit connection, without a request or a poll.
@@ -869,6 +958,21 @@ pub fn current_scene(connection: &str) -> Option<String> {
             .map(|(_, scene)| scene.clone())
             .filter(|scene| !scene.is_empty())
     })
+}
+
+/// All scenes known for a connection (populated on connect; empty until the catalog arrives).
+pub fn scenes_for(connection: &str) -> Vec<SceneDestination> {
+    SCENE_LISTS.with_borrow(|m| m.get(connection).cloned().unwrap_or_default())
+}
+
+#[cfg(test)]
+pub fn seed_scenes_for_test(connection: &str, scenes: Vec<SceneDestination>) {
+    SCENE_LISTS.with_borrow_mut(|m| m.insert(connection.to_owned(), scenes));
+}
+
+#[cfg(test)]
+pub fn seed_current_scene_for_test(connection: &str, scene: &str) {
+    SEEN.with_borrow_mut(|m| m.entry(connection.to_owned()).or_default().1 = scene.to_owned());
 }
 
 /// Streamer.bot's obs.* variables for a connection (and the old names Streamerz used).
@@ -905,7 +1009,31 @@ async fn publish_catalog(engine: Rc<Engine>, connection: String) {
         if let Some(scene) = v["currentProgramSceneName"].as_str() {
             SEEN.with_borrow_mut(|seen| seen.entry(connection.clone()).or_default().1 = scene.to_owned());
         }
+        let mut scenes = destinations(&v, &Value::Null);
         crate::catalog::set("obs.scenes", names(&v, "scenes", "sceneName"));
+        // The main catalog remains compatible with action pickers. Browser
+        // sources can also be placed on an OBS 33 auxiliary canvas.
+        let version = crate::core::obs_studio::generation(&connection);
+        if let Ok(all) = obs.send_request(Some(&connection), "GetCanvasList", json!({})).await {
+            for canvas in all["canvases"].as_array().into_iter().flatten() {
+                if crate::core::obs_studio::is_main_canvas(canvas) || !canvas["canvasUuid"].is_string() {
+                    continue;
+                }
+                if let Ok(other) = obs
+                    .send_request(
+                        Some(&connection),
+                        "GetSceneList",
+                        json!({"canvasUuid":canvas["canvasUuid"]}),
+                    )
+                    .await
+                {
+                    scenes.extend(destinations(&other, canvas));
+                }
+            }
+        }
+        if crate::core::obs_studio::generation(&connection) == version && obs.is_connected(Some(&connection)) {
+            SCENE_LISTS.with_borrow_mut(|m| m.insert(connection.clone(), scenes));
+        }
     }
     if let Ok(v) = obs.send_request(Some(&connection), "GetInputList", json!({})).await {
         crate::catalog::set("obs.sources", names(&v, "inputs", "inputName"));
@@ -919,12 +1047,16 @@ async fn publish_catalog(engine: Rc<Engine>, connection: String) {
 fn fire_disconnected(engine: &Rc<Engine>, info: &ObsConnInfo) {
     crate::core::outputs::reset_connection(&info.id);
     crate::core::outputs::forget_streaming(&info.id);
+    crate::core::obs_studio::disconnected(&info.id);
     crate::core::stream::obs_changed();
     let args = obs_args(info);
     SEEN.with_borrow_mut(|m| {
         if let Some(entry) = m.get_mut(&info.id) {
             entry.1.clear();
         }
+    });
+    SCENE_LISTS.with_borrow_mut(|m| {
+        m.remove(&info.id);
     });
     engine.fire(T_OBS_DISCONNECTED, "ObsDisconnected", "OBS Studio", "obs", &args, |t| {
         field_matches(t, "connectionId", &info.id)
@@ -939,6 +1071,33 @@ pub(crate) fn handle_obs_message(
     pending: &mut HashMap<String, oneshot::Sender<Result<Value, String>>>,
     batch_pending: &mut HashMap<String, oneshot::Sender<Result<Vec<Value>, String>>>,
 ) {
+    // High-volume audio never enters the general trigger or JSON event paths.
+    if txt.contains("InputVolumeMeters") {
+        #[derive(Deserialize)]
+        struct Packet<'a> {
+            op: u64,
+            #[serde(borrow)]
+            d: Event<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Event<'a> {
+            #[serde(rename = "eventType")]
+            kind: &'a str,
+            #[serde(rename = "eventData", borrow)]
+            data: Audio<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Audio<'a> {
+            #[serde(borrow)]
+            inputs: &'a serde_json::value::RawValue,
+        }
+        if let Ok(packet) = serde_json::from_str::<Packet>(txt) {
+            if packet.op == OP_EVENT && packet.d.kind == "InputVolumeMeters" {
+                crate::core::obs_studio::meter_event(&info.id, packet.d.data.inputs);
+                return;
+            }
+        }
+    }
     let v: Value = match serde_json::from_str(txt) {
         Ok(val) => val,
         Err(_) => return,
@@ -954,6 +1113,7 @@ pub(crate) fn handle_obs_message(
             let event_type = d.get("eventType").and_then(Value::as_str).unwrap_or("");
             let event_data = d.get("eventData").and_then(Value::as_object);
             crate::core::outputs::observe(&info.id, event_type, &d["eventData"]);
+            crate::core::obs_studio::observe(&info.id, event_type, &d["eventData"]);
             // A multistream or vertical output that started or stopped changes what is streamed.
             if event_type == "VendorEvent" {
                 let kind = d.pointer("/eventData/eventType").and_then(Value::as_str).unwrap_or("");
@@ -984,6 +1144,7 @@ pub(crate) fn handle_obs_message(
             // Specific triggers
             match event_type {
                 "CurrentProgramSceneChanged" => {
+                    crate::core::obs_studio::program_changed(engine, &info.id, &d["eventData"]);
                     let scene_name = d
                         .pointer("/eventData/sceneName")
                         .and_then(Value::as_str)
@@ -1011,8 +1172,14 @@ pub(crate) fn handle_obs_message(
                     engine.emit("Obs", "SceneChanged", || json!(scene_args));
                 }
                 // The scenes and sources the editors offer follow what OBS has.
-                "SceneListChanged" | "SceneCreated" | "SceneRemoved" | "SceneNameChanged" | "InputCreated"
-                | "InputRemoved" | "InputNameChanged" => {
+                "CurrentSceneCollectionChanged"
+                | "SceneListChanged"
+                | "SceneCreated"
+                | "SceneRemoved"
+                | "SceneNameChanged"
+                | "InputCreated"
+                | "InputRemoved"
+                | "InputNameChanged" => {
                     tokio::task::spawn_local(publish_catalog(engine.clone(), info.id.clone()));
                 }
                 "StreamStateChanged" => {
@@ -1133,44 +1300,157 @@ pub(crate) fn handle_obs_message(
             }
         }
         OP_REQUEST_RESPONSE => {
-            let req_id = d.get("requestId").and_then(Value::as_str).unwrap_or("");
-            if let Some(resp_tx) = pending.remove(req_id) {
-                let status = d.get("requestStatus");
-                let success = status
-                    .and_then(|s| s.get("result"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if success {
-                    let resp_data = d.get("responseData").cloned().unwrap_or(Value::Null);
-                    let _ = resp_tx.send(Ok(resp_data));
-                } else {
-                    let comment = status
-                        .and_then(|s| s.get("comment"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("OBS request returned error");
-                    let what = d.get("requestType").and_then(Value::as_str).unwrap_or("request");
-                    // An absent optional vendor is a capability result, returned to the caller.
-                    if what != "CallVendorRequest" || comment != "No vendor was found by that name." {
-                        crate::error(format!("OBS {what}: {comment}"));
-                    }
-                    let _ = resp_tx.send(Err(comment.to_string()));
-                }
-            }
+            answered(d, pending);
         }
         OP_REQUEST_BATCH_RESPONSE => {
             let req_id = d.get("requestId").and_then(Value::as_str).unwrap_or("");
             if let Some(resp_tx) = batch_pending.remove(req_id) {
                 let results = d.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
                 let _ = resp_tx.send(Ok(results));
+            } else {
+                // Questions that went together (`pack`).
+                for each in d.get("results").and_then(Value::as_array).into_iter().flatten() {
+                    answered(each, pending);
+                }
             }
         }
         _ => {}
     }
 }
 
+/// Hands OBS's answer to whoever asked.
+fn answered(d: &Value, pending: &mut HashMap<String, oneshot::Sender<Result<Value, String>>>) {
+    let req_id = d.get("requestId").and_then(Value::as_str).unwrap_or("");
+    if let Some(resp_tx) = pending.remove(req_id) {
+        let status = d.get("requestStatus");
+        let success = status
+            .and_then(|s| s.get("result"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if success {
+            let resp_data = d.get("responseData").cloned().unwrap_or(Value::Null);
+            let _ = resp_tx.send(Ok(resp_data));
+        } else {
+            let comment = status
+                .and_then(|s| s.get("comment"))
+                .and_then(Value::as_str)
+                .unwrap_or("OBS request returned error");
+            let what = d.get("requestType").and_then(Value::as_str).unwrap_or("request");
+            let code = status.and_then(|s| s.get("code")).and_then(Value::as_u64).unwrap_or(0);
+            if !is_capability_answer(what, code, comment) {
+                crate::error(format!("OBS {what}: {comment}"));
+            }
+            let _ = resp_tx.send(Err(comment.to_string()));
+        }
+    }
+}
+
+/// A failed request that only says what OBS can't do here, returned to the caller and never logged: a
+/// screenshot, an absent optional vendor, or a read of something this OBS doesn't have (604, invalid
+/// resource state: no virtual camera without v4l2loopback, a camera with no sound for GetInputVolume).
+fn is_capability_answer(what: &str, code: u64, comment: &str) -> bool {
+    const INVALID_RESOURCE_STATE: u64 = 604;
+    crate::core::obs_layout::is_screenshot(what)
+        || (what == "CallVendorRequest" && comment == "No vendor was found by that name.")
+        || (what.starts_with("Get") && code == INVALID_RESOURCE_STATE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn questions_asked_together_go_in_one_message_and_changes_alone_in_their_turn() {
+        let (line, mut rx) = mpsc::unbounded_channel();
+        let ask = |kind: &str, id: &str| {
+            let (resp, answer) = oneshot::channel();
+            let _ = line.send(ConnCmd::Request(ObsRequest {
+                request_type: kind.into(),
+                request_id: id.into(),
+                request_data: json!({"n": id}),
+                resp,
+            }));
+            answer
+        };
+        let next = |cmd: Option<ConnCmd>| match cmd {
+            Some(ConnCmd::Request(req)) => req,
+            _ => panic!("a request"),
+        };
+        let mut pending = HashMap::new();
+        let (first, second) = (ask("GetStats", "1"), ask("GetVersion", "2"));
+        let _change = ask("SetCurrentProgramScene", "3");
+        let _later = ask("GetSceneList", "4");
+        let _picture = ask("GetSourceScreenshot", "5");
+        let (message, held) = pack(next(rx.recv().await), &mut rx, &mut pending).await;
+        assert_eq!(message["op"], OP_REQUEST_BATCH);
+        let kinds = |m: &Value| -> Vec<String> {
+            let list = m["d"]["requests"].as_array().unwrap();
+            list.iter()
+                .map(|r| r["requestType"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(kinds(&message), ["GetStats", "GetVersion"]);
+        // The change waits for its turn, alone, and what was asked after it stays after it.
+        let (message, none) = pack(next(held), &mut rx, &mut pending).await;
+        assert_eq!((message["op"].as_u64(), none.is_none()), (Some(OP_REQUEST), true));
+        assert_eq!(message["d"]["requestType"], "SetCurrentProgramScene");
+        // A picture takes long: nothing waits for it.
+        let (message, held) = pack(next(rx.recv().await), &mut rx, &mut pending).await;
+        assert_eq!(message["d"]["requestType"], "GetSceneList");
+        assert_eq!(next(held).request_type, "GetSourceScreenshot");
+        // Each gets its own answer, also when OBS refused one of them.
+        let results = json!([
+            {"requestType": "GetStats", "requestId": "1", "requestStatus": {"result": true, "code": 100}, "responseData": {"cpuUsage": 1}},
+            {"requestType": "GetVersion", "requestId": "2", "requestStatus": {"result": false, "code": 604, "comment": "no"}},
+        ]);
+        let answer = json!({"op": OP_REQUEST_BATCH_RESPONSE, "d": {"requestId": "packed:1", "results": results}});
+        let info = ObsConnInfo {
+            id: "obs1".into(),
+            name: "OBS".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            password: String::new(),
+            auto_connect: true,
+            reconnect: true,
+            retry_interval: 5,
+            version: 5,
+        };
+        let engine = crate::engine::tests::engine(json!({}));
+        handle_obs_message(&engine, &info, &answer.to_string(), &mut pending, &mut HashMap::new());
+        assert_eq!(first.await.unwrap().unwrap()["cpuUsage"], 1);
+        assert_eq!(second.await.unwrap(), Err("no".into()));
+    }
+
+    #[test]
+    fn what_obs_cannot_do_here_is_not_logged_as_an_error() {
+        // OBS 33 without v4l2loopback, and a camera with no sound.
+        assert!(is_capability_answer(
+            "GetVirtualCamStatus",
+            604,
+            "VirtualCam is not available."
+        ));
+        assert!(is_capability_answer(
+            "GetInputVolume",
+            604,
+            "The specified input does not support audio."
+        ));
+        assert!(is_capability_answer(
+            "CallVendorRequest",
+            400,
+            "No vendor was found by that name."
+        ));
+        // A change that fails, or a read of something gone, is still an error.
+        assert!(!is_capability_answer(
+            "StartVirtualCam",
+            604,
+            "VirtualCam is not available."
+        ));
+        assert!(!is_capability_answer(
+            "GetInputVolume",
+            600,
+            "No source was found by the name of `x`."
+        ));
+    }
 
     #[test]
     fn obs_conn_info_defaults() {

@@ -505,7 +505,7 @@ pub fn act(engine: &Rc<Engine>, action: &str, id: &str) -> Result<Value, String>
         }
         "obs.backup" | "obs.online" | "obs.check" | "obs.restore" => {
             let (engine, action, id) = (engine.clone(), action.to_owned(), id.to_owned());
-            let task = tokio::task::spawn_local(async move {
+            let task = super::prompts::spawn(async move {
                 let result = match action.as_str() {
                     "obs.backup" => backup_flow(&engine).await,
                     "obs.online" => online_flow(&engine).await,

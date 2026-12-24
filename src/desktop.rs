@@ -315,9 +315,11 @@ pub async fn follow() {
     let watch = async {
         match source.as_ref().and_then(Source::folder) {
             Some(folder) => {
-                if let Err(error) = crate::fswatch::watch(folder.to_path_buf(), false, files_tx).await {
-                    crate::warn(format!("can't follow the desktop theme ({error})"));
-                }
+                let what = crate::fswatch::Follow::Folder { recursive: false };
+                crate::fswatch::follow(folder.to_path_buf(), what, files_tx, |why| {
+                    crate::warn(format!("can't follow the desktop theme for now ({why})"));
+                })
+                .await;
             }
             None => drop(files_tx),
         }

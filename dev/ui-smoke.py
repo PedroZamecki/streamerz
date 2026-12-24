@@ -4,13 +4,18 @@
 Build: cargo build --profile fast --features dev-ui
 Use VK_DRIVER_FILES for a software Vulkan ICD when Xvfb has no DRI3.
 Every bug fixed that only shows on screen adds a step here.
+
+On Windows itself: python -X utf8 dev/ui-smoke.py target/fast/Streamerz.exe (needs Pillow). Clicks and keys go in
+through the window's own input there, so the mouse and the keyboard stay with whoever uses the computer.
 """
 import sys
+sys.path.append(sys.path.pop(0))  # dev/locale.py would hide the standard module
 import locale
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness as smoke
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -34,7 +39,10 @@ def main():
     parser.add_argument("--wine", action="store_true", help="Run a Windows executable in a dedicated Wine prefix")
     parser.add_argument("--wine-bin", default="wine", help="Wine executable to run a Windows build with")
     parser.add_argument("--wine-prefix", type=Path, default=Path("target/ui-wine"))
+    parser.add_argument("--own-input", action="store_true", default=os.name == "nt", help="Click and type through the window's own input, not the desktop's")
     args = parser.parse_args()
+    on_windows = os.name == "nt"
+    windows_build = args.wine or on_windows
     if args.page and not args.layout_only:
         parser.error("--page requires --layout-only")
     out = args.out.resolve()
@@ -42,7 +50,7 @@ def main():
     smoke.PORT = int(os.environ.get("STREAMERZ_SMOKE_PORT", "8098"))
     smoke.require_free_port(smoke.PORT)
     name = "Streamerz UI test " + uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(prefix="streamerz-ui-source-") as source:
+    with tempfile.TemporaryDirectory(prefix="streamerz-ui-source-", ignore_cleanup_errors=on_windows) as source:
         config = Path(source) / "streamerz"
         config.mkdir()
         # The fixture deliberately has a non-default name, so the handshake also verifies --config.
@@ -55,6 +63,11 @@ def main():
             "updates": "ignore",
             "instance_name": name,
             "websockets": {"port": smoke.PORT},
+            # Ask AI talks to a pretend agent: the real app, broker and tools, and no provider.
+            "aiAssistant": {"defaultAgent": "custom:pretend", "sounds": False, "customAgents": [
+                {"id": "pretend", "name": "Pretend",
+                 "command": sys.executable if on_windows else str(Path(__file__).resolve().with_name("pretend-agent.py")),
+                 "args": ["-X", "utf8", str(Path(__file__).resolve().with_name("pretend-agent.py"))] if on_windows else []}]},
             "action_groups": {
                 "BrokenOverlay": {
                     "store": "broken-overlay",
@@ -68,14 +81,23 @@ def main():
         }))
         env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), XDG_CONFIG_HOME=source, STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(smoke.PORT))
         env.pop("WAYLAND_DISPLAY", None)
+        if on_windows:
+            # Its settings, logs and pictures stay in the test's folder, away from an installed Streamerz.
+            env.update(APPDATA=source, LOCALAPPDATA=source)
         if args.wine:
             # Upstream Wine stubs the DirectComposition swap chain, so GPUI draws without it under Wine.
             env.update(WINEPREFIX=str(args.wine_prefix.resolve()), WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=;", GPUI_DISABLE_DIRECT_COMPOSITION="1")
         def native_path(path):
             return "Z:" + str(Path(path).resolve()).replace("/", chr(92)) if args.wine else str(path)
+        def here(path):
+            # The other way: a file the Windows program names, where Wine keeps it.
+            if not args.wine:
+                return Path(path)
+            drive, _, rest = path.removeprefix(chr(92) * 2 + "?" + chr(92)).replace(chr(92), "/").partition(":/")
+            return (Path("/") if drive.lower() == "z" else args.wine_prefix.resolve() / f"drive_{drive.lower()}") / rest
         # The backend launches its renderer again from this path. A concurrent development build
         # may replace target/fast/Streamerz, so keep this test's executable reachable until it ends.
-        binary = Path(source) / ("Streamerz.exe" if args.wine else "Streamerz")
+        binary = Path(source) / ("Streamerz.exe" if windows_build else "Streamerz")
         try:
             os.link(args.binary.resolve(), binary)
         except OSError:
@@ -107,6 +129,41 @@ def main():
                     while ui("pageready") != "true":
                         if time.monotonic() >= deadline: raise RuntimeError(f"page did not load: {name}")
                         time.sleep(.05)
+                def at_rest(name):
+                    # A page nobody touches draws nothing: a timer or a read that redraws it would cost CPU all day.
+                    # The caret of a field blinks for 5 seconds, so that long is allowed.
+                    before, tries = ui("frames"), 0
+                    while True:
+                        time.sleep(.5)
+                        now = ui("frames")
+                        if now == before:
+                            return
+                        before, tries = now, tries + 1
+                        assert tries < 14, f"{name} goes on drawing with nothing to show"
+                def hands(*parts):
+                    if not args.own_input:
+                        subprocess.run(["xdotool", *parts], env=env, check=True)
+                        return
+                    parts = list(parts)
+                    while parts:
+                        do = parts.pop(0)
+                        if do == "windowfocus":
+                            parts.pop(0)
+                        elif do == "mousemove":
+                            x, y, count = parts.pop(0), parts.pop(0), "1"
+                            assert parts.pop(0) == "click"
+                            if parts[0] == "--repeat":
+                                count, parts = parts[1], parts[2:]
+                            assert ui(f"click {x} {y} {parts.pop(0)} {count}") == "ok"
+                        elif do == "key":
+                            for key in parts:
+                                assert ui("key " + {"Return": "enter"}.get(key, key).lower().replace("+", "-")) == "ok", key
+                            return
+                        elif do == "type":
+                            assert ui("type " + parts[-1]) == "ok"
+                            return
+                        else:
+                            raise RuntimeError(f"no such input: {do}")
                 def click(label, occurrence=0, role=None, button=1, count=1, min_height=0, stated=False):
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
@@ -123,7 +180,7 @@ def main():
                                 continue
                             x, y = round(entry["x"] + entry["w"] / 2), round(entry["y"] + entry["h"] / 2)
                             print(f"click {label}: {entry['role']} at {x},{y}", flush=True)
-                            subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "--repeat", str(count), str(button)], env=env, check=True)
+                            hands("mousemove", str(x), str(y), "click", "--repeat", str(count), str(button))
                             if label in ("Add", "Edit", "Cancel", "Save", "OK", "Edit JSON"):
                                 time.sleep(.3)
                             if label in (strings["dialogs.cancel"], strings["dialogs.close"]):
@@ -137,16 +194,16 @@ def main():
                     ui("shot " + native_path(out / "lookup-failure.png"))
                     raise RuntimeError(f"no control {label}: {found}")
                 def type_value(label, value):
-                    subprocess.run(["xdotool", "windowfocus", window], env=env, check=True)
-                    if label == "Search":
+                    hands("windowfocus", window)
+                    if label == "Search" and not args.own_input:
                         print(ui("windows"), subprocess.check_output(["xdotool", "getwindowgeometry", "--shell", window], env=env, text=True), flush=True)
                     click(label, role="TextInput")
                     if label == "Search":
                         shot("search-focused")
                         print("page after focus:", ui("currentpage"), flush=True)
-                    subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], env=env, check=True)
+                    hands("key", "ctrl+a", "BackSpace")
                     if value:
-                        subprocess.run(["xdotool", "type", "--clearmodifiers", value], env=env, check=True)
+                        hands("type", "--clearmodifiers", value)
                 def get(kind, name):
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
@@ -170,9 +227,10 @@ def main():
                     if not result.startswith("saved "):
                         raise RuntimeError(result)
                     (out / (stem + ".txt")).write_text(ui("tree"))
-                    return struct.unpack(">II", path.read_bytes()[16:24])
+                    size = struct.unpack(">II", path.read_bytes()[16:24])
+                    return tuple(round(side / scale) for side in size)
                 def children():
-                    if args.wine:
+                    if windows_build:
                         try:
                             response = ws.ask({"request":"StreamerzUi", "id":"renderer-process", "do":"process"})
                         except (TimeoutError, OSError):
@@ -190,6 +248,8 @@ def main():
                             pass
                     return list(dict.fromkeys(result))
                 def native_window(renderer):
+                    if on_windows:
+                        return ""
                     if not args.wine:
                         deadline = time.monotonic() + 10
                         while time.monotonic() < deadline:
@@ -208,11 +268,13 @@ def main():
                     if len(usable) != 1: raise RuntimeError(f"ambiguous test window: {usable}")
                     return usable[0]
                 def resize(width, height):
-                    if args.wine:
-                        # Wine on a bare Xvfb never reports X resizes to the app, so ask the app itself.
+                    if windows_build:
+                        # Windows has no tool for it, and Wine on a bare Xvfb never reports X resizes to the app, so ask the app itself.
                         assert ui(f"resize {width} {height}") == "ok"
                         time.sleep(.3)
-                        assert f" {width}x{height} " in ui("windows"), ui("windows")
+                        # No window on Windows is taller than its screen, where the hidden display has room to spare.
+                        fits = not on_windows or height <= ctypes.windll.user32.GetSystemMetrics(1) / scale - 40
+                        assert (f" {width}x{height} " if fits else f" {width}x") in ui("windows"), ui("windows")
                         return
                     subprocess.run(["xdotool", "windowsize", "--sync", window, str(width), str(height)], env=env, check=True)
                     if args.wine:
@@ -231,6 +293,11 @@ def main():
                 ui("windows")
                 (out / "renderer.txt").write_text(ui("renderer"))
                 window = native_window(renderer)
+                # Pictures come in the screen's pixels, everything else in the window's.
+                # A program that isn't DPI-aware is told 96 whatever the screen's scaling is.
+                if on_windows:
+                    ctypes.windll.user32.SetProcessDPIAware()
+                scale = ctypes.windll.user32.GetDpiForSystem() / 96 if on_windows else 1
                 strings = json.loads((Path(__file__).resolve().parent.parent / "assets" / "locales" / f"{args.locale}.json").read_text())
                 def no_overflow(where):
                     # Nothing on screen is pushed past its dialog, card or window (a button row too long for a
@@ -242,8 +309,18 @@ def main():
                 def footer_close():
                     close = strings["dialogs.close"]
                     return [e for e in json.loads(ui("bounds " + close)) if e["label"] == close and e["w"] > 30]
+                def close_dialog(name):
+                    # It centres itself again as its content comes: its button is clicked once it stands still.
+                    deadline, before = time.monotonic() + 10, None
+                    while (now := footer_close()) and time.monotonic() < deadline:
+                        if now == before:
+                            entry = now[0]
+                            hands("mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1")
+                        before = None if now == before else now
+                        time.sleep(.2)
+                    assert not footer_close(), f"Close left {name} open"
                 def layout_pass():
-                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
+                    for page in ("Accounts", "Commands", "Timers", "Files", "Stream Apps", "Servers", "Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Sounds", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                         if args.page and page.casefold() != args.page.casefold():
                             continue
                         for width, height in ((1100, 800), (540, 700)):
@@ -269,11 +346,13 @@ def main():
                                 span = headers[-1]["x"] + headers[-1]["w"] - headers[0]["x"]
                                 assert abs(span - expected_w) <= 2, (width, expected_w, span, headers)
                             if page == "Moderation" and args.locale == "en_US":
-                                # The Kick buttons were clipped when many list sections shared a page.
+                                # The Kick buttons were clipped when many list sections shared a page. Nobody is logged in here,
+                                # so the one section shown offers Accounts instead of buttons that can't work.
+                                first = "Log in to Twitch in Accounts to use this."
                                 deadline = time.monotonic() + 5
                                 while True:
-                                    visible = [entry for entry in json.loads(ui("bounds Ban or timeout"))
-                                               if entry.get("label") == "Ban or timeout" and entry.get("enabled", True)]
+                                    visible = [entry for entry in json.loads(ui("bounds " + first))
+                                               if entry.get("label") == first]
                                     if len(visible) == 1 or time.monotonic() >= deadline:
                                         break
                                     time.sleep(.05)
@@ -375,14 +454,14 @@ def main():
                                     search_boxes = [e for e in json.loads(ui("bounds " + search_hint)) if e["label"] == search_hint and "TextInput" in e["role"]]
                                     assert search_boxes, "Examples dialog search box missing"
                                     click(search_hint, occurrence=len(search_boxes) - 1, role="TextInput")
-                                    subprocess.run(["xdotool", "windowfocus", window], env=env, check=True)
-                                    subprocess.run(["xdotool", "type", "--clearmodifiers", "Spotify"], env=env, check=True)
+                                    hands("windowfocus", window)
+                                    hands("type", "--clearmodifiers", "Spotify")
                                     time.sleep(.2)
                                     assert any("Now playing" in e.get("label", "") or "Tocando agora" in e.get("label", "") for e in json.loads(ui("bounds "))), "Examples search did not filter to Now playing"
-                                    subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], env=env, check=True)
+                                    hands("key", "ctrl+a", "BackSpace")
                                     time.sleep(.2)
                                 entry = footer_close()[0]
-                                subprocess.run(["xdotool", "mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1"], env=env, check=True)
+                                hands("mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1")
                                 deadline = time.monotonic() + 10
                                 while footer_close() and time.monotonic() < deadline:
                                     time.sleep(.05)
@@ -404,7 +483,10 @@ def main():
                                 assert model["status"] == "ok", model
                                 options = model["tabs"]["options"]
                                 def select_section(option):
-                                    click(option["label"], role="Tab")
+                                    # Its platform first, then the section, when the platform has several.
+                                    click(next(group["label"] for group in model["tabs"]["groups"] if group["id"] == option["group"]), role="Tab")
+                                    if sum(other["group"] == option["group"] for other in options) > 1:
+                                        click(option["label"], role="Tab")
                                     deadline = time.monotonic() + 10
                                     while ui("pageready") != "true" or ui("visiblelists") != option["id"]:
                                         if time.monotonic() >= deadline:
@@ -467,12 +549,7 @@ def main():
                         time.sleep(.4)
                         no_overflow(f"tiktok-dialog-{attempt}-toggled")
                         shot(f"tiktok-dialog-{attempt}-toggled")
-                        entry = footer_close()[0]
-                        subprocess.run(["xdotool", "mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1"], env=env, check=True)
-                        deadline = time.monotonic() + 10
-                        while footer_close() and time.monotonic() < deadline:
-                            time.sleep(.05)
-                        assert not footer_close(), "Close left the TikTok dialog open"
+                        close_dialog("the TikTok dialog")
                     # A dialog whose model has no title takes its button's (Chat settings once had an empty header).
                     load_page("Chat")
                     label = strings["chat.options"]
@@ -482,8 +559,7 @@ def main():
                         time.sleep(.05)
                     titles = [e for e in json.loads(ui("bounds " + label)) if e["label"] == label and "dialog-title" in e.get("path", "")]
                     assert titles, "the Chat settings dialog has no title"
-                    entry = footer_close()[0]
-                    subprocess.run(["xdotool", "mousemove", str(round(entry["x"] + entry["w"] / 2)), str(round(entry["y"] + entry["h"] / 2)), "click", "1"], env=env, check=True)
+                    close_dialog("the Chat settings dialog")
                     action = ws.ask({"request": "StreamerzSave", "what": "action", "id": "chat-quick-fixture",
                                      "item": {"id": "chat-quick-fixture", "name": "Quick action fixture", "enabled": True, "chatQuickGlobal": True}})
                     assert action["status"] == "ok", action
@@ -491,9 +567,14 @@ def main():
                         resize(width, height)
                         load_page("Chat")
                         click(strings["chat.quick_actions"])
-                        assert "Quick action fixture" in ui("tree")
+                        deadline = time.monotonic() + 5
+                        while "Quick action fixture" not in ui("tree"):
+                            if time.monotonic() > deadline:
+                                shot("chat-quick-actions-missing")
+                                raise AssertionError("the quick actions did not open")
+                            time.sleep(.05)
                         assert shot(f"chat-quick-actions-{width}") == (width, height)
-                        subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
+                        hands("key", "Escape")
                     gone = ws.ask({"request": "StreamerzDelete", "what": "action", "itemId": "chat-quick-fixture", "id": "quick-fixture-delete"})
                     assert gone["status"] == "ok", gone
                 layout_pass()
@@ -509,14 +590,16 @@ def main():
                         assert shot(stem) == (width, height)
                         from PIL import Image
                         with Image.open(out / (stem + ".png")) as captured:
-                            red, green, blue = captured.convert("RGB").getpixel((width - 3, height // 2))
+                            red, green, blue = captured.convert("RGB").getpixel((captured.width - 3, captured.height // 2))
                             assert (min(red, green, blue) > 200) if args.theme == "light" else (max(red, green, blue) < 80), (args.theme, red, green, blue)
+                    at_rest(page)
                 # Pages built on the core's table and section models: each loads, draws and keeps its window size.
-                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
+                for page in ("Queues", "Globals", "History", "Backups", "Crashes", "Plugins", "Overlays", "Log", "Settings", "Addons", "MCP", "Groups", "Integrations", "Community", "Moderation", "Polls", "Rewards", "Stream", "Chat", "Actions", "Templates", "Quick Configure"):
                     for width, height in ((1100, 800), (540, 700)):
                         resize(width, height)
                         load_page(page)
                         assert shot(f"{page.lower()}-{width}") == (width, height), page
+                    at_rest(page)
                 # Provider settings open independently, including after returning from a dialog.
                 resize(1100, 800)
                 load_page("Integrations")
@@ -532,7 +615,110 @@ def main():
                 click("Webhooks")
                 click("Copy URL")
                 load_page("MCP")
+                click("Agents")
+                click("MCP Server")
                 assert any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))), "MCP port field"
+                click("Assistant")
+                # Command Palette opens via Ctrl+K even without a focused text input and closes on Escape.
+                hands("windowfocus", window, "key", "ctrl+k")
+                deadline = time.monotonic() + 5
+                while not [e for e in json.loads(ui("bounds Search commands")) if e["label"] == "Search commands"] and time.monotonic() < deadline:
+                    time.sleep(.05)
+                assert any(e["label"] == "Search commands" for e in json.loads(ui("bounds Search commands"))), "Command palette did not open on Ctrl+K"
+                hands("key", "Escape")
+                time.sleep(.2)
+                # Ask AI: a request streams, a change asks in the chat, Allow runs it, and nothing asks with full access.
+                if not args.wine:
+                    def assistant(action="", **value):
+                        if action:
+                            return ws.ask({"request": "StreamerzCoreAction", "domain": "ai_assistant", "action": action, "value": value, "id": "ai"})
+                        return ws.ask({"request": "StreamerzCoreView", "domain": "ai_assistant", "id": "ai"})
+                    def until(state):
+                        deadline = time.monotonic() + 20
+                        while (chat := assistant())["state"] != state:
+                            if time.monotonic() >= deadline:
+                                shot("ask-ai-failure")
+                                raise RuntimeError(f"Ask AI never got to {state}: {chat}")
+                            time.sleep(.05)
+                        return chat
+                    def commands():
+                        return [c for c in ws.ask({"request": "GetCommands", "id": "commands"})["commands"] if c["name"].startswith("Pretend")]
+                    assert assistant("set_enabled", enabled=True)["status"] == "ok"
+                    load_page("Commands")
+                    click("Ask AI", role="Button")
+                    click(strings["ai.composer.placeholder"], role="TextInput")
+                    hands("type", "--clearmodifiers", "make a command")
+                    hands("key", "Return")
+                    asked = [e for e in until("review")["timeline"] if e["kind"] == "confirmation"][-1]
+                    time.sleep(.3)
+                    shot("ask-ai-question")
+                    assert assistant("allow", promptId=asked["promptId"])["status"] == "error", "a client must not answer for the streamer"
+                    assert assistant("set_mode", mode="full")["status"] == "error", "a client must not give full access"
+                    assert not commands(), "it ran before it was allowed"
+                    click("Allow", role="Button")
+                    chat = until("ready")
+                    assert commands() and chat["activity"]["state"] in ("done", "idle"), chat
+                    time.sleep(.3)
+                    shot("ask-ai-answer")
+                    # Full access, given in the window: it makes a command and deletes it, and nothing asks.
+                    click(strings["ai.mode.ask"], role="Button")
+                    click(strings["ai.mode.full"])
+                    before, asked = len(commands()), len([e for e in chat["timeline"] if e["kind"] == "confirmation"])
+                    click(strings["ai.composer.placeholder"], role="TextInput")
+                    hands("type", "--clearmodifiers", "delete it")
+                    hands("key", "Return")
+                    deadline = time.monotonic() + 20
+                    while not ((chat := assistant())["state"] == "ready" and [e for e in chat["timeline"] if e.get("name") == "delete"]):
+                        assert time.monotonic() < deadline, f"full access never finished: {chat}"
+                        time.sleep(.05)
+                    assert chat["mode"] == "full" and chat["activity"]["state"] in ("done", "idle"), chat
+                    assert len([e for e in chat["timeline"] if e["kind"] == "confirmation"]) == asked, "full access still asked"
+                    assert len(commands()) == before, "the command it made wasn't deleted"
+                    shot("ask-ai-full")
+                    # What it built is on one card, opens on its page and is taken back in one press.
+                    def tell(words):
+                        click(strings["ai.composer.placeholder"], role="TextInput")
+                        hands("type", "--clearmodifiers", words)
+                        hands("key", "Return")
+                    def built():
+                        return [c for c in ws.ask({"request": "GetCommands", "id": "commands"})["commands"] if c["name"].startswith("Built")]
+                    def when(true, what):
+                        deadline = time.monotonic() + 20
+                        while not true():
+                            if time.monotonic() >= deadline:
+                                shot("ask-ai-failure")
+                                raise RuntimeError(f"Ask AI: {what}: {assistant()}")
+                            time.sleep(.05)
+                    tell("build it")
+                    when(lambda: len(built()) == 6 and assistant()["state"] == "ready", "it never built")
+                    time.sleep(.4)
+                    shot("ask-ai-built")
+                    click(strings["ai.end.undo_all"], role="Button")
+                    when(lambda: not built(), "Undo all left something")
+                    # A question of the agent is answered with buttons.
+                    tell("ask me")
+                    when(lambda: assistant()["state"] == "review", "it never asked")
+                    time.sleep(.3)
+                    shot("ask-ai-asks")
+                    click("Teal")
+                    click("Kick")
+                    click(strings["ai.question.send"], role="Button")
+                    when(lambda: assistant()["state"] == "ready", "the answer never arrived")
+                    said = [e for e in assistant()["timeline"] if e["kind"] == "assistant"][-1]["markdown"]
+                    assert "Teal" in said and "Kick" in said, said
+                    # The models open above the message box, and picking one closes them.
+                    click(strings["ai.ui.models"], role="Button")
+                    time.sleep(.3)
+                    shot("ask-ai-models")
+                    box = {e["label"]: e for e in json.loads(ui("bounds "))}
+                    large, message = box["Large"], box[strings["ai.composer.placeholder"]]
+                    assert large["y"] + large["h"] <= message["y"], f"the models cover the message box: {large}, {message}"
+                    click("Large")
+                    deadline = time.monotonic() + 5
+                    while assistant()["model"] != "large":
+                        assert time.monotonic() < deadline, assistant()["model"]
+                        time.sleep(.05)
+                    assert assistant("set_enabled", enabled=False)["status"] == "ok"
                 # Actions: the tree, the open action's editor, the pickers, the forms and the operations are the core's.
                 def actions_page(action=""):
                     return ws.ask({"request": "StreamerzCoreView", "domain": "actions", "actionId": action, "id": "actions"})["actions"]
@@ -557,7 +743,7 @@ def main():
                 # The sidebar's fold button stays on top when a short window scrolls the page list.
                 resize(1100, 320)
                 load_page("Actions")
-                subprocess.run(["xdotool", "mousemove", "60", "150", "click", "--repeat", "12", "5"], env=env, check=True)
+                hands("mousemove", "60", "150", "click", "--repeat", "12", "5")
                 time.sleep(.3)
                 fold = [e for e in json.loads(ui("bounds Show only the icons")) if e["label"] == "Show only the icons"]
                 top = int(re.search(r" at (-?\d+)\.?\d*,(-?\d+)", ui("windows"))[2])
@@ -721,7 +907,7 @@ def main():
                 click("Cancel")
                 click("Edit")
                 click("Edit JSON")
-                subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
+                hands("key", "Escape")
                 deadline = time.monotonic() + 10
                 while any("cancel-form" in entry.get("path", "") for entry in json.loads(ui("bounds "))):
                     if time.monotonic() >= deadline:
@@ -854,15 +1040,15 @@ def main():
                     click(strings["dialogs.cancel"])
                 # F2 renames the selected overlay directly with autofocus and Enter-to-save; Rename button works too.
                 click("BrokenOverlay", role="Cell")
-                subprocess.run(["xdotool", "key", "F2"], env=env, check=True)
+                hands("key", "F2")
                 deadline = time.monotonic() + 10
                 while not any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))):
                     if time.monotonic() >= deadline:
                         raise RuntimeError("F2 did not open the overlay rename dialog")
                     time.sleep(.05)
-                subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], env=env, check=True)
-                subprocess.run(["xdotool", "type", "--clearmodifiers", "RenamedOverlay"], env=env, check=True)
-                subprocess.run(["xdotool", "key", "Return"], env=env, check=True)
+                hands("key", "ctrl+a", "BackSpace")
+                hands("type", "--clearmodifiers", "RenamedOverlay")
+                hands("key", "Return")
                 deadline = time.monotonic() + 10
                 while any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))) or not any(
                     r["cells"][1] == "RenamedOverlay"
@@ -878,9 +1064,9 @@ def main():
                     if time.monotonic() >= deadline:
                         raise RuntimeError("Rename button did not open the overlay rename dialog")
                     time.sleep(.05)
-                subprocess.run(["xdotool", "key", "ctrl+a", "BackSpace"], env=env, check=True)
-                subprocess.run(["xdotool", "type", "--clearmodifiers", "BrokenOverlay"], env=env, check=True)
-                subprocess.run(["xdotool", "key", "Return"], env=env, check=True)
+                hands("key", "ctrl+a", "BackSpace")
+                hands("type", "--clearmodifiers", "BrokenOverlay")
+                hands("key", "Return")
                 deadline = time.monotonic() + 10
                 while any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))) or not any(
                     r["cells"][1] == "BrokenOverlay"
@@ -932,7 +1118,7 @@ def main():
                 assert any("simulated smoke ui crash" in row.get("detail", "") for row in crash_rows), crash_rows
                 assert any("UI page:" in row.get("detail", "") for row in crash_rows), crash_rows
                 ui_crash_rows = [row for row in crash_rows if "simulated smoke ui crash" in row.get("detail", "")]
-                context_txt = Path(ui_crash_rows[0]["id"]).with_name("context.txt").read_text()
+                context_txt = here(ui_crash_rows[0]["id"]).with_name("context.txt").read_text()
                 assert "[UI] navigated to Commands" in context_txt, context_txt
                 shot("ui-crash-crashes-page")
                 click(strings["crash.ui_view_log"])
@@ -979,34 +1165,39 @@ def main():
                 load_page("Commands")
                 click("Hide")
                 deadline = time.monotonic() + 15
-                while (bool(children()) if args.wine else Path(f"/proc/{renderer}").exists()) and time.monotonic() < deadline:
+                while (bool(children()) if windows_build else Path(f"/proc/{renderer}").exists()) and time.monotonic() < deadline:
                     time.sleep(.05)
-                assert not (bool(children()) if args.wine else Path(f"/proc/{renderer}").exists()), "hiding left the renderer alive"
+                assert not (bool(children()) if windows_build else Path(f"/proc/{renderer}").exists()), "hiding left the renderer alive"
                 assert app.poll() is None, "hiding stopped the backend"
                 reply = ws.ask({"request": "GetInfo", "id": "hidden"})
                 assert reply.get("status") == "ok", reply
                 time.sleep(3)
                 def ticks():
+                    if on_windows:
+                        return smoke.windows_use(app.pid)[0]
                     fields = Path(f"/proc/{app.pid}/stat").read_text().rsplit(")", 1)[1].split()
-                    return int(fields[11]) + int(fields[12])
+                    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
                 started, began = ticks(), time.monotonic()
                 time.sleep(5)
                 elapsed = time.monotonic() - began
-                cpu = 100 * (ticks() - started) / os.sysconf("SC_CLK_TCK") / elapsed
-                status = Path(f"/proc/{app.pid}/status").read_text().splitlines()
-                rss = int(next(line.split()[1] for line in status if line.startswith("VmRSS:")))
-                (out / "smaps-rollup.txt").write_text(Path(f"/proc/{app.pid}/smaps_rollup").read_text())
-                # Where the memory is, by what is mapped (the program, each library, the heap), largest first.
-                # The program's own pages are dropped when hidden only if no other running copy of the same
-                # file shares them (an MCP server started from this build does): measure with none running.
-                by_file, name = {}, ""
-                for line in Path(f"/proc/{app.pid}/smaps").read_text().splitlines():
-                    head = line.split()
-                    if head and "-" in head[0] and not head[0].endswith(":"):
-                        name = head[5] if len(head) > 5 else "(anonymous)"
-                    elif line.startswith("Rss:"):
-                        by_file[name] = by_file.get(name, 0) + int(head[1])
-                (out / "smaps-by-file.txt").write_text("".join(f"{kib:8} KiB  {name}\n" for name, kib in sorted(by_file.items(), key=lambda item: -item[1]) if kib))
+                cpu = 100 * (ticks() - started) / elapsed
+                if on_windows:
+                    rss = smoke.windows_use(app.pid)[1]
+                else:
+                    status = Path(f"/proc/{app.pid}/status").read_text().splitlines()
+                    rss = int(next(line.split()[1] for line in status if line.startswith("VmRSS:")))
+                    (out / "smaps-rollup.txt").write_text(Path(f"/proc/{app.pid}/smaps_rollup").read_text())
+                    # Where the memory is, by what is mapped (the program, each library, the heap), largest first.
+                    # The program's own pages are dropped when hidden only if no other running copy of the same
+                    # file shares them (an MCP server started from this build does): measure with none running.
+                    by_file, name = {}, ""
+                    for line in Path(f"/proc/{app.pid}/smaps").read_text().splitlines():
+                        head = line.split()
+                        if head and "-" in head[0] and not head[0].endswith(":"):
+                            name = head[5] if len(head) > 5 else "(anonymous)"
+                        elif line.startswith("Rss:"):
+                            by_file[name] = by_file.get(name, 0) + int(head[1])
+                    (out / "smaps-by-file.txt").write_text("".join(f"{kib:8} KiB  {name}\n" for name, kib in sorted(by_file.items(), key=lambda item: -item[1]) if kib))
                 (out / "measurements.json").write_text(json.dumps({"theme":args.theme, "hidden_rss_kib": rss, "idle_cpu_percent_one_core":cpu, "sample_seconds":elapsed, "setup": "isolated development backend after renderer exit, no live connections", "wine":args.wine}, indent=2) + "\n")
                 print(f"ok: shared forms, cancellation, toggle, native window captures, renderer exit, live backend; RSS {rss} KiB, idle CPU {cpu:.2f}%", flush=True)
             finally:

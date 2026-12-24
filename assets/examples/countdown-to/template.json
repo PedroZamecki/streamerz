@@ -35,7 +35,7 @@
         "kind": "textStyle",
         "section": "Look",
         "default": {
-          "font": "",
+          "font": "Caveat Brush",
           "size": 28,
           "weight": 600,
           "color": "#e4e4e7",
@@ -49,7 +49,7 @@
         "label": "Time",
         "kind": "textStyle",
         "default": {
-          "font": "",
+          "font": "Bowlby One",
           "size": 72,
           "weight": 800,
           "color": "#ffffff",
@@ -62,7 +62,7 @@
         "name": "background",
         "label": "Background",
         "kind": "gradient",
-        "default": "linear-gradient(135deg, #7c3aed, #db2777)"
+        "default": "linear-gradient(180deg, #f2a03d, #d9402a)"
       },
       {
         "name": "opacity",
@@ -97,7 +97,7 @@
         "kind": "sound",
         "section": "End",
         "default": {
-          "file": "sounds/chime.wav",
+          "file": "sounds/goal.wav",
           "volume": 70
         }
       },
@@ -112,9 +112,6 @@
     "files": [
       {
         "name": "index.html"
-      },
-      {
-        "name": "sounds/chime.wav"
       }
     ],
     "permissions": [
@@ -122,7 +119,7 @@
     ],
     "template": {
       "id": "streamerz.example.countdown-to",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

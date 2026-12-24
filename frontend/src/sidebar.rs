@@ -5,7 +5,7 @@ use crate::{i18n::tr, theme};
 use gpui_kit::base::Selectable;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
-    scroll::ScrollableElement,
+    scroll::Scrollbar,
     ActiveTheme, Disableable, Icon, Sizable,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -25,6 +25,9 @@ pub struct Sidebar {
     pub small: bool,
     /// Page already selected on mouse-down, so the matching mouse-up `on_click` skips a duplicate read.
     pub pressed: Option<String>,
+    pub scroll: ScrollHandle,
+    /// The page last scrolled to: one opened from elsewhere can be out of view in a short window.
+    pub shown: String,
 }
 
 impl Render for Sidebar {
@@ -35,10 +38,11 @@ impl Render for Sidebar {
             .id("navigation")
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .gap_0()
-            .overflow_y_scrollbar();
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
+        let mut row = 0;
         // Fixed above the list: it stays in view while the pages scroll.
         let fold_button = div().flex().flex_shrink_0().child(
             Button::new("fold")
@@ -133,9 +137,15 @@ impl Render for Sidebar {
                     .text_color(theme::quiet(cx))
                     .child(section["label"].as_str().unwrap_or_default().to_uppercase())
             });
+            row += 1;
             for page in section["pages"].as_array().into_iter().flatten() {
                 let id = page["id"].as_str().unwrap_or_default().to_owned();
                 let selected = self.selected == id;
+                if selected && self.shown != id {
+                    self.scroll.scroll_to_item(row);
+                    self.shown.clone_from(&id);
+                }
+                row += 1;
                 let label = page["label"].as_str().unwrap_or_default().to_owned();
                 let pressed = id.clone();
                 navigation = navigation.child(
@@ -275,7 +285,14 @@ impl Render for Sidebar {
             .border_r_1()
             .border_color(theme::sidebar_border(cx))
             .child(fold_button)
-            .child(navigation)
+            .child(
+                div().relative().flex_1().min_h_0().child(navigation).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(Scrollbar::vertical(&self.scroll).id("navigation-scrollbar")),
+                ),
+            )
             .child(footer)
     }
 }

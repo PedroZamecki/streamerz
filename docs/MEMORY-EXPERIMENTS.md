@@ -260,6 +260,10 @@ python3 dev/memory.py --binary target/release/Streamerz --out /tmp/memory-paced 
   --messages 10000 --cases unique --rate 1000
 ```
 
+Since 1.16 only the packed records are left in the program: the switches below work up to 1.15, and a save
+adds only what changed (`src/engine/community/journal.rs`, numbers in
+[the 1.16 performance pass](PERFORMANCE-1.16.md)).
+
 For the controlled matrix, always use `--env STREAMERZ_MEMORY_WRITE=buffered` and add these settings:
 
 | Variant | Additional `--env` values |

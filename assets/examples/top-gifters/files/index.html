@@ -5,10 +5,10 @@
 <title>Top gifters</title>
 <style>
   html, body { margin: 0; background: transparent; overflow: hidden; }
-  body { font: 22px var(--font, system-ui), system-ui, sans-serif; color: var(--color); }
-  #board { margin: 12px; padding: 22px; border-radius: 16px; background: var(--background); }
-  h1 { margin: 0 0 20px; font-size: 30px; }
-  .row { display: flex; gap: 16px; align-items: center; padding: 12px 0; border-top: 1px solid #ffffff20; }
+  body { font: 22px var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: var(--color); }
+  #board { margin: 12px; padding: 22px; border-radius: 6px; background: var(--background); box-shadow: 0 6px 0 rgba(0, 0, 0, .38); }
+  h1 { margin: 0 0 20px; font: 400 34px/1.1 "Caveat Brush", cursive; }
+  .row { display: flex; gap: 16px; align-items: center; padding: 12px 0; border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
   .rank { color: var(--accent); width: 1.5em; font-weight: 800; }
   .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .count { font-weight: 800; font-variant-numeric: tabular-nums; }
