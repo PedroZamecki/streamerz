@@ -9,6 +9,7 @@ On Windows itself: python -X utf8 dev/ui-smoke.py target/fast/Streamerz.exe (nee
 through the window's own input there, so the mouse and the keyboard stay with whoever uses the computer.
 """
 import sys
+sys.path.append(sys.path.pop(0))  # dev/locale.py would hide the standard module
 import locale
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -271,7 +272,9 @@ def main():
                         # Windows has no tool for it, and Wine on a bare Xvfb never reports X resizes to the app, so ask the app itself.
                         assert ui(f"resize {width} {height}") == "ok"
                         time.sleep(.3)
-                        assert f" {width}x{height} " in ui("windows"), ui("windows")
+                        # No window on Windows is taller than its screen, where the hidden display has room to spare.
+                        fits = not on_windows or height <= ctypes.windll.user32.GetSystemMetrics(1) / scale - 40
+                        assert (f" {width}x{height} " if fits else f" {width}x") in ui("windows"), ui("windows")
                         return
                     subprocess.run(["xdotool", "windowsize", "--sync", window, str(width), str(height)], env=env, check=True)
                     if args.wine:
@@ -291,6 +294,9 @@ def main():
                 (out / "renderer.txt").write_text(ui("renderer"))
                 window = native_window(renderer)
                 # Pictures come in the screen's pixels, everything else in the window's.
+                # A program that isn't DPI-aware is told 96 whatever the screen's scaling is.
+                if on_windows:
+                    ctypes.windll.user32.SetProcessDPIAware()
                 scale = ctypes.windll.user32.GetDpiForSystem() / 96 if on_windows else 1
                 strings = json.loads((Path(__file__).resolve().parent.parent / "assets" / "locales" / f"{args.locale}.json").read_text())
                 def no_overflow(where):

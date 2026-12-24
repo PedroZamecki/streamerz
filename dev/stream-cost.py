@@ -218,13 +218,14 @@ class App:
                 {"name": str(p.relative_to(group))} for p in sorted(group.rglob("*")) if p.is_file()]}},
             "obs": {"connections": [{"id": CONNECTION, "name": "Cost", "host": "127.0.0.1", "port": obs_port,
                                      "password": "", "version": 5, "autoConnect": True, "reconnect": True}]}}
-        (home / "fixture.json").write_text(json.dumps(settings))
+        # The name a release build looks for: it takes no other.
+        (home / "streamerz.json").write_text(json.dumps(settings))
         program = shutil.copy2(binary, folder / "Streamerz")
         env = dict(desktop.env, XDG_CONFIG_HOME=str(folder), XDG_CACHE_HOME=str(folder / "app-cache"),
                    XDG_DATA_HOME=str(folder / "data"), STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(port))
         self.desktop = desktop
         self.log = (folder / "app.log").open("w")
-        self.process = subprocess.Popen([program, "--config", str(home / "fixture.json")], env=env,
+        self.process = subprocess.Popen([program, "--config", str(home / "streamerz.json")], env=env,
                                         stdout=self.log, stderr=self.log)
         try:
             self.ws, self.port = connect(port), port

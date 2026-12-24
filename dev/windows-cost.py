@@ -115,6 +115,9 @@ def main():
                     time.sleep(1.5)
                     press("Turn on chat history")
                     time.sleep(1)
+                    # The click leaves the pointer over the list, which pauses it: move it to the header.
+                    left, top = map(float, ui("windows").split(" at ")[1].split()[0].split(","))
+                    ui(f"release {left + 500} {top + 20}")
                     if kind == "emotes":
                         for n in range(int(value or 12)):
                             inject(n, ws)
