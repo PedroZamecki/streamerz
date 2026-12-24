@@ -4248,6 +4248,7 @@
   "stream.setup_step_thumbnail": "Enviar miniatura",
   "stream.setup_step_playlist": "Adicionar à playlist",
   "stream.next_title_help": "A extensão do navegador aplica este título quando sua próxima live começar.",
+  "stream.obs_returning": "{name} está reconectando. Esta página volta sozinha quando o OBS estiver aberto.",
   "stream.obs_disconnected_notice": "Conecte o OBS em Apps de live para usar cenas, camadas, mixer de áudio e recortes de HUD.",
   "studio.platforms": "Plataformas",
   "studio.chat_alerts": "Chat e alertas",

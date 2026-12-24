@@ -3878,16 +3878,18 @@ impl Sections {
         if list(&st["canvases"]).is_empty() {
             let state = text(&st["state"]);
             let connect = !matches!(state, "loading" | "partial");
-            let message = tr(match state {
-                "loading" => "stream.checking",
-                "partial" => "studio.failed",
-                _ => "stream.obs_disconnected_notice",
-            });
+            let returning = state == "reconnecting";
+            let message = match state {
+                "loading" => tr("stream.checking").to_owned(),
+                "partial" => tr("studio.failed").to_owned(),
+                "reconnecting" => trf("stream.obs_returning", &[("name", text(&st["returning"]))]),
+                _ => tr("stream.obs_disconnected_notice").to_owned(),
+            };
             let mut choices = row().justify_center();
             if connect {
                 let mut setup =
                     json!({"id":"stream_apps","go":"Stream Apps","icon":"plug","label":tr("studio.connect")});
-                setup["primary"] = true.into();
+                setup["primary"] = (!returning).into();
                 choices = choices.child(button(setup, false, cx));
             } else {
                 choices = choices.child(button(local("studio.refresh", "btn.refresh", "refresh-cw"), false, cx));
@@ -3898,7 +3900,7 @@ impl Sections {
                 cx,
             ));
             return page
-                .child(notice::empty("video", "", message, cx).child(choices))
+                .child(notice::empty("video", "", &message, cx).child(choices))
                 .into_any_element();
         }
         let active = find(&st["canvases"], &self.studio.canvas);

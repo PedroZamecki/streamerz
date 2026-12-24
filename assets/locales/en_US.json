@@ -4248,6 +4248,7 @@
   "stream.setup_step_thumbnail": "Upload thumbnail",
   "stream.setup_step_playlist": "Add to playlist",
   "stream.next_title_help": "The browser extension applies this title when your next live starts.",
+  "stream.obs_returning": "{name} is reconnecting. This page comes back by itself when OBS is open.",
   "stream.obs_disconnected_notice": "Connect OBS in Stream Apps to use scenes, layers, audio mixer and HUD cutouts.",
   "studio.platforms": "Platforms",
   "studio.chat_alerts": "Chat & alerts",

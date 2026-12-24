@@ -2260,11 +2260,17 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         })
         .collect();
     let chosen = chosen(engine);
+    let returning = all
+        .iter()
+        .find(|c| super::status::passing(&engine.config(), &format!("obs:{}", c.id)))
+        .map(|c| c.name.clone());
     SNAP.with_borrow(|snapshots| {
     let snap = chosen.as_ref().and_then(|c| snapshots.get(&c.id))
         .filter(|s| chosen.as_ref().is_some_and(|c| s.generation == generation(&c.id)));
     let state = match (&chosen, &snap) {
         _ if all.is_empty() => "off",
+        // Lost, and tried again by itself: nothing to set up.
+        (None, _) if returning.is_some() => "reconnecting",
         (None, _) => "disconnected",
         (Some(c), None) if FAILED.with_borrow(|f| f.as_ref() == Some(&c.id)) => "partial",
         (Some(_), None) => "loading",
@@ -2322,7 +2328,7 @@ pub fn view(engine: &Rc<Engine>, extra_canvases: &[Value]) -> Value {
         "nativeLinks":snap.is_some_and(|s| s.native_links.is_some()),
         "profile":profiler::latest(conn_id.as_deref()),
         "lighter":conn_id.as_deref().map(|c| lighter::model(engine, c)),
-        "version": 1, "revision": snap.as_ref().map_or(0, |s| s.revision), "state": state,
+        "version": 1, "revision": snap.as_ref().map_or(0, |s| s.revision), "state": state, "returning": returning,
         "connections": conns, "connectionId": conn_id,
         "generation": conn_id.as_deref().map(generation),
         "canvasId": snap.as_ref().map(|_| "main"), "secondaryCanvasId": canvases.iter().skip(1)
@@ -5107,6 +5113,27 @@ mod tests {
             .filter(|r| r["requestType"] == "switch_scene")
             .map(|r| r["requestData"]["scene"].clone())
             .collect()
+    }
+
+    #[test]
+    fn an_obs_that_went_away_is_reconnecting_not_something_to_set_up() {
+        use crate::core::status::{record_failure, Failure};
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let config: crate::Config =
+                serde_json::from_value(json!({"obs": {"connections": [{"id": "gone", "name": "Main OBS"}]}})).unwrap();
+            let engine = Engine::new(std::sync::Arc::new(tokio::sync::watch::channel(config).0), |_| {});
+            assert_eq!(view(&engine, &[])["state"], "disconnected", "never tried");
+            record_failure("obs:gone", Failure::Closed);
+            let lost = view(&engine, &[]);
+            assert_eq!(
+                (&lost["state"], &lost["returning"]),
+                (&json!("reconnecting"), &json!("Main OBS"))
+            );
+            // A wrong password is for a person to fix.
+            record_failure("obs:gone", Failure::Handshake);
+            assert_eq!(view(&engine, &[])["state"], "disconnected");
+        });
     }
 
     #[test]
