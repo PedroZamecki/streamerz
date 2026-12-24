@@ -1642,6 +1642,18 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a platform is on and has a login or a channel.
+    fn streams_on(&self, platform: &str) -> bool {
+        use crate::automation::requirements::Service;
+        let service = match platform {
+            "twitch" => Service::Twitch,
+            "youtube" => Service::YouTube,
+            "kick" => Service::Kick,
+            _ => Service::TikTok,
+        };
+        self.uses(platform) && crate::core::requirements::platform_set_up(&self.cfg.borrow(), service)
+    }
+
     /// The platforms a sub-action of every platform acts on: those ticked, else the one its trigger
     /// came from.
     fn chosen_platforms(ctx: &Ctx, o: &Obj) -> Vec<String> {
@@ -1677,7 +1689,14 @@ impl Engine {
 
     /// A sub-action of every platform: the platform's own sub-action, run for each chosen platform.
     async fn every_platform(self: &Rc<Self>, ctx: &mut Ctx, o: &Obj, kind: u64) {
-        let platforms = Self::chosen_platforms(ctx, o);
+        let mut platforms = Self::chosen_platforms(ctx, o);
+        if kind != 99731 && platforms.len() > 1 && self.st.borrow().dev_out.is_none() {
+            // Ticked for whoever streams there: one nobody set up, or switched off, isn't a problem to tell.
+            let used: Vec<String> = platforms.iter().filter(|p| self.streams_on(p)).cloned().collect();
+            if !used.is_empty() {
+                platforms = used;
+            }
+        }
         if platforms.is_empty() {
             crate::warn(format!(
                 "{}: no platform ticked, and its trigger isn't from one",
@@ -2279,6 +2298,26 @@ mod tests {
             group: String::new(),
         };
         assert!(Engine::chosen_platforms(&elsewhere, &obj(json!({}))).is_empty());
+    }
+
+    /// A message for every platform goes to the ones in use, and says nothing about the rest.
+    #[test]
+    fn a_platform_nobody_set_up_is_skipped_quietly() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        super::super::tests::run(async {
+            let engine = super::super::tests::engine(json!({"actions": []}));
+            engine.st.borrow_mut().dev_out = None;
+            engine.change(|c| c.kick.channel = "ana".into());
+            assert!(engine.streams_on("kick") && !engine.streams_on("youtube"));
+            let o = obj(json!({"platforms": ["youtube", "tiktok", "twitch"], "text": "hi"}));
+            engine.change(|c| c.twitch.channel = "ana".into());
+            crate::capture(true);
+            engine.execute_with(99720, o, Obj::new(), String::new()).await;
+            let log = crate::capture(false).join("\n");
+            assert!(!log.contains("YouTube") && !log.contains("TikTok"), "{log}");
+            engine.change(|c| c.modules_off = vec!["kick".into()]);
+            assert!(!engine.streams_on("kick"), "switched off");
+        });
     }
 
     /// Stream info on several platforms: one that fails says nothing, instead of the platform

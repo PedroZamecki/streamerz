@@ -109,6 +109,7 @@ fn page_of(service: Service) -> (&'static str, &'static str) {
         Service::Obs | Service::Slobs => ("nav.page.stream_apps", "Stream Apps"),
         Service::Spotify | Service::Pear => ("nav.page.integrations", "Integrations"),
         Service::Twitch | Service::Kick | Service::YouTube | Service::TikTok => ("nav.page.accounts", "Accounts"),
+        Service::Agent => ("nav.page.mcp", "MCP"),
         _ => ("nav.page.integrations", "Integrations"),
     }
 }
@@ -156,6 +157,21 @@ fn automation_words(engine: &Engine, service: Service, code: &str) -> Option<Str
     (code == "tiktok_bridge_not_ready").then(|| tr("requirements.tiktok_bridge").to_owned())
 }
 
+/// Whether there is a login or a channel for a chat platform.
+pub fn platform_set_up(config: &crate::Config, service: Service) -> bool {
+    match service {
+        Service::Twitch => config.twitch.broadcaster.is_some() || !config.twitch.channel.trim().is_empty(),
+        Service::Kick => config.kick.broadcaster.is_some() || !config.kick.channel.trim().is_empty(),
+        Service::YouTube => {
+            config.youtube.broadcaster.is_some()
+                || !config.youtube.channel_id.trim().is_empty()
+                || !config.youtube.video_id.trim().is_empty()
+        }
+        Service::TikTok => crate::tiktok_bridge::set_up(config) || !config.tiktok.channel.trim().is_empty(),
+        _ => false,
+    }
+}
+
 impl Readiness {
     /// Read the live state of every service an automation may depend on.
     pub fn capture(engine: &Engine) -> Self {
@@ -165,28 +181,12 @@ impl Readiness {
             ..Self::default()
         };
         for service in [Service::Twitch, Service::Kick, Service::YouTube, Service::TikTok] {
-            let (set_up, up) = {
-                let config = engine.config();
-                match service {
-                    Service::Twitch => (
-                        config.twitch.broadcaster.is_some() || !config.twitch.channel.trim().is_empty(),
-                        engine.twitch_connected(),
-                    ),
-                    Service::Kick => (
-                        config.kick.broadcaster.is_some() || !config.kick.channel.trim().is_empty(),
-                        engine.kick_connected(),
-                    ),
-                    Service::YouTube => (
-                        config.youtube.broadcaster.is_some()
-                            || !config.youtube.channel_id.trim().is_empty()
-                            || !config.youtube.video_id.trim().is_empty(),
-                        engine.youtube_connected() || engine.youtube_standby(),
-                    ),
-                    _ => (
-                        crate::tiktok_bridge::set_up(&config) || !config.tiktok.channel.trim().is_empty(),
-                        engine.tiktok_connected() || engine.tiktok_standby(),
-                    ),
-                }
+            let set_up = platform_set_up(&engine.config(), service);
+            let up = match service {
+                Service::Twitch => engine.twitch_connected(),
+                Service::Kick => engine.kick_connected(),
+                Service::YouTube => engine.youtube_connected() || engine.youtube_standby(),
+                _ => engine.tiktok_connected() || engine.tiktok_standby(),
             };
             // Whether it is broadcasting, or its video is private, doesn't matter to an automation.
             let login = super::preflight::evaluate_platform(engine, service.id())
@@ -281,6 +281,20 @@ impl Readiness {
             ),
         ] {
             ready.others.push((service, Simple { set_up, up, login: up }));
+        }
+        // Looked for on the disk, so only when a step asks one.
+        let mut asks = false;
+        for action in &config.actions.actions {
+            edit::walk(&action.sub_actions, &mut |sub| asks |= edit::kind(sub) == 99341);
+        }
+        if asks {
+            let found = !super::ai_assistant::once::agents(&config).is_empty();
+            let agent = Simple {
+                set_up: found,
+                up: found,
+                login: found,
+            };
+            ready.others.push((Service::Agent, agent));
         }
         if engine.kick_connected() && engine.uses_trigger(crate::kick::T_KICK_FOLLOW) {
             let cfg = engine.config();
@@ -434,6 +448,7 @@ impl Readiness {
         let name = service.title();
         let not_set_up = || trf("requirements.service_not_set_up", &[("service", name)]);
         let (ok, message, what) = match (service, level) {
+            (Service::Agent, _) => (state.set_up, tr("requirements.agent").to_owned(), "not_set_up"),
             (Service::Spotify, Level::Login) => {
                 (state.login, tr("requirements.spotify_login").to_owned(), "not_set_up")
             }

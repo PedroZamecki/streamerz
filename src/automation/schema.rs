@@ -261,6 +261,7 @@ const ON_OFF_TOGGLE: &[&str] = &["tools.turn_on", "tools.turn_off", "tools.toggl
 const PLATFORM_CHECKS: &[&str] = &crate::engine::PLATFORMS;
 const WHO_FIELD: F = ("userLogin", "tools.who", Who);
 const PLATFORMS_FIELD: F = ("platforms", "tools.platforms", Checks(PLATFORM_CHECKS));
+const PLATFORMS_ANY_FIELD: F = ("platforms", "field.platforms_any", Checks(PLATFORM_CHECKS));
 const MESSAGE_FIELD: F = ("messageId", "tools.message", Message("%msgId%"));
 const TEXT_FIELD: F = ("text", "tools.text", Multi);
 const BOT_FIELD: F = ("useBot", "tools.use_bot", Bool);
@@ -727,6 +728,17 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
             ("tags", "tools.update_tags", Lines),
         ],
         99732 => &[PLATFORMS_FIELD, WHO_FIELD, ("text", "tools.shoutout_text", Multi)],
+        _ => return None,
+    })
+}
+
+/// A sub-action's field that only counts for some picks of another: that field, and which of its options.
+pub fn shown_with(kind: u64, key: &str) -> Option<(&'static str, &'static [u64])> {
+    Some(match (kind, key) {
+        (99340, "minutes") => ("which", &[1]),
+        (99341, "fields") => ("answer", &[3, 4]),
+        (99341, "least" | "most") => ("answer", &[2, 3, 4]),
+        (99341, "maxLength") => ("answer", &[0, 3, 4]),
         _ => return None,
     })
 }
@@ -1942,6 +1954,46 @@ pub fn sub_fields(kind: u64) -> Option<&'static [F]> {
             ("file", "field.speech_file", Text),
         ],
         99322 | 99323 | 99327 => &[],
+        99340 => &[
+            (
+                "which",
+                "field.chat_which",
+                Pick(&["field.chat_new", "field.chat_minutes"]),
+            ),
+            ("minutes", "field.chat_minutes_count", Num),
+            PLATFORMS_ANY_FIELD,
+            ("least", "field.chat_least", Int),
+            ("most", "field.chat_most", Int),
+            ("skipCommands", "field.speech_skip_commands", Bool),
+            ("streamer", "field.chat_streamer", Bool),
+            ("skipUsers", "field.chat_skip_users", Lines),
+            ("stopWithout", "field.chat_stop", Bool),
+        ],
+        99341 => &[
+            ("prompt", "field.ai_prompt", Multi),
+            ("reads", "field.ai_reads", Multi),
+            (
+                "answer",
+                "field.ai_shape",
+                Pick(&[
+                    "field.ai_text",
+                    "field.ai_yes_no",
+                    "field.ai_number",
+                    "field.ai_fields",
+                    "field.ai_list",
+                ]),
+            ),
+            ("fields", "field.ai_field_names", Multi),
+            ("least", "field.ai_least", Num),
+            ("most", "field.ai_most", Num),
+            ("maxLength", "field.ai_length", Int),
+            ("variableName", "field.ai_variable", Text),
+            ("agent", "field.ai_agent", Suggest("ai.agents")),
+            ("model", "field.ai_model", Suggest("ai.models")),
+            ("timeout", "field.ai_timeout", Duration(1000)),
+            ("stopWithout", "field.ai_stop", Bool),
+        ],
+        99342 => &[("input", "field.each_input", Multi), ("most", "field.each_most", Int)],
         99324 => &[(
             "state",
             "field.state",

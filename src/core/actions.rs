@@ -1127,6 +1127,7 @@ fn choices(config: &crate::Config, widget: &W) -> Option<(Vec<(String, String)>,
                 let voices = crate::voice::voices_with(&config.voices).unwrap_or_default();
                 crate::catalog::set("voices", voices.into_iter().map(|v| (v.id, v.name)).collect());
             }
+            crate::core::ai_assistant::once::list(config, key);
             typed(crate::catalog::choices(key))
         }
         W::Expression(values) => typed(values.iter().map(|v| ((*v).to_owned(), (*v).to_owned())).collect()),
@@ -1157,6 +1158,10 @@ fn label_hint(label: &str) -> (String, Option<String>) {
             let (when, means) = inner.split_once(':')?;
             let when = when.trim().to_lowercase();
             let means = means.trim();
+            // An example is shown as it is.
+            if ["e.g.", "ex."].contains(&when.as_str()) {
+                return Some((name.trim().to_owned(), means.to_owned()));
+            }
             (["blank", "empty", "none", "0", "vazio", "nenhum", "nenhuma"].contains(&when.as_str())
                 && !means.is_empty())
             .then(|| {
@@ -1416,6 +1421,17 @@ fn automation_form(
         .is_some_and(|kind| matches!(kind.as_str(), "trigger_add" | "sub_add"))
     {
         out["okLabel"] = tr("btn.add").into();
+    }
+    if !trigger {
+        // A field that only counts for one pick shows with it.
+        for (index, (key, _, _)) in fields.unwrap_or(&[]).iter().enumerate() {
+            let Some((by, picks)) = schema::shown_with(edit::kind(&item), key) else {
+                continue;
+            };
+            if let Some(at) = fields.unwrap_or(&[]).iter().position(|(key, _, _)| *key == by) {
+                out["fields"][index]["showIf"] = json!({"field": at, "equals": picks});
+            }
+        }
     }
     let mut notes = Vec::new();
     let warnings = super::requirements::Readiness::capture(engine)
@@ -3979,10 +3995,49 @@ mod tests {
             split("Presente (vazio: todos)"),
             ("Presente".into(), Some("Todos".into()))
         );
+        assert_eq!(
+            split("Text to read (e.g.: %chatText%)"),
+            ("Text to read".into(), Some("%chatText%".into()))
+        );
         // Anything else stays as it is.
         assert_eq!(split("Delay (ms)"), ("Delay (ms)".into(), None));
         assert_eq!(split("Run when"), ("Run when".into(), None));
         assert_eq!(split("Gift (blank:)"), ("Gift (blank:)".into(), None));
+    }
+
+    #[test]
+    fn ask_ai_shows_only_the_boxes_its_answer_uses() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let id = add_action(&engine, "Work", "");
+            let open = |code: &str| {
+                let request =
+                    json!({"request": "StreamerzEntityForm", "kind": "act:sub_add", "actionId": id, "code": code});
+                ask(&engine, request)
+            };
+            let form = open("99341");
+            let answer = field(&form, "answer");
+            let shows = |key: &str| form["fields"][field(&form, key)]["showIf"].clone();
+            assert_eq!(shows("fields"), json!({"field": answer, "equals": [3, 4]}));
+            assert_eq!(shows("least"), json!({"field": answer, "equals": [2, 3, 4]}));
+            assert!(shows("prompt").is_null());
+            let chat = open("99340");
+            let minutes = &chat["fields"][field(&chat, "minutes")];
+            assert_eq!(
+                minutes["showIf"],
+                json!({"field": field(&chat, "which"), "equals": [1]})
+            );
+            // Every rule names fields the form has, and options the pick has.
+            for code in [99340, 99341] {
+                let fields = schema::sub_fields(code).unwrap();
+                for (by, picks) in fields.iter().filter_map(|(key, _, _)| schema::shown_with(code, key)) {
+                    let (_, _, widget) = fields.iter().find(|(key, _, _)| *key == by).unwrap();
+                    let W::Pick(options) = widget else { panic!("{by}") };
+                    assert!(picks.iter().all(|pick| (*pick as usize) < options.len()));
+                }
+            }
+        });
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! decides on its calls, `ask` puts its questions in the chat, `work` keeps what it changed and takes it
 //! back, `files` holds what is attached, `chats` finds and reads what was said, `models` knows what each
 //! agent can run, `results` makes what a tool answered readable, `recipes` holds ready-made jobs, `starters`
-//! the suggestions of each page and `notify` the status, its sounds and its notifications.
+//! the suggestions of each page and `notify` the status, its sounds and its notifications. `once` is apart:
+//! one question from an action, with no chat and no tools.
 
 mod ask;
 mod chats;
@@ -16,6 +17,7 @@ mod files;
 mod gate;
 mod models;
 mod notify;
+pub mod once;
 mod queue;
 mod recipes;
 mod recovery;
@@ -175,7 +177,11 @@ pub struct Choice {
 
 /// The agents on this computer as the assistant sees them. Reads files only: nothing is started.
 pub fn choices(engine: &Rc<Engine>) -> Vec<Choice> {
-    let server = crate::agents::Server::this(mcp_url(engine));
+    choices_in(&engine.config())
+}
+
+fn choices_in(config: &crate::Config) -> Vec<Choice> {
+    let server = crate::agents::Server::this(mcp_url(config));
     let places = crate::agents::Places::here();
     let mut list: Vec<Choice> = crate::agents::found(&places, &server)
         .into_iter()
@@ -196,7 +202,7 @@ pub fn choices(engine: &Rc<Engine>) -> Vec<Choice> {
             }
         })
         .collect();
-    for custom in &engine.config().ai_assistant.custom_agents {
+    for custom in &config.ai_assistant.custom_agents {
         let program = std::path::PathBuf::from(&custom.command);
         let found =
             program.is_absolute() && crate::sandbox::host_has(&program) || places.find(&custom.command).is_some();
@@ -226,6 +232,12 @@ thread_local! {
     static STATE: RefCell<Option<Assistant>> = const { RefCell::new(None) };
 }
 
+/// A pretend agent as `use_backend` takes it.
+#[cfg(test)]
+pub fn ai_backend(name: &str, backend: impl Backend + 'static) -> (String, Rc<dyn Backend>) {
+    (name.to_owned(), Rc::new(backend))
+}
+
 #[cfg(test)]
 pub fn use_backend(factory: Option<Factory>) {
     FACTORY.set(factory);
@@ -246,8 +258,7 @@ fn backend(engine: &Rc<Engine>, id: &str) -> Option<(String, Rc<dyn Backend>)> {
         })
 }
 
-fn mcp_url(engine: &Rc<Engine>) -> String {
-    let config = engine.config();
+fn mcp_url(config: &crate::Config) -> String {
     let websocket = &config.websockets;
     super::read::mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
 }

@@ -37,7 +37,8 @@ const BUILT_IN: &[Recipe] = recipes! {
         "goal" "target", "socials" "at-sign", "gifts" "gift";
     "stream": "ready" "circle-check", "vertical" "smartphone", "transitions" "replace",
         "lighter" "feather";
-    "chat": "command" "terminal", "thanks" "heart", "timers" "clock", "songs" "music";
+    "chat": "command" "terminal", "thanks" "heart", "timers" "clock", "songs" "music",
+        "chat-ai" "sparkles";
     "fix": "doctor" "wrench";
 };
 

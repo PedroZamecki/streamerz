@@ -15,7 +15,7 @@ pub fn kind(o: &Obj) -> u64 {
 
 /// If/Else and Switch hold only their branches; these hold any sub-action.
 pub fn holds_any(kind: u64) -> bool {
-    matches!(kind, 128 | 99900..=99904)
+    matches!(kind, 128 | 99342 | 99900..=99904)
 }
 
 /// Branches are fixed parts of their If/Else or Switch: not moved or deleted on their own (Switch
@@ -147,6 +147,18 @@ pub fn new_sub(kind: u64) -> Obj {
             o.insert("subActions".into(), json!([branch(99904)]));
         }
         128 | 99900 => {
+            o.insert("subActions".into(), json!([]));
+        }
+        99340 => {
+            o.insert("minutes".into(), 5.into());
+            o.insert("skipCommands".into(), true.into());
+            o.insert("stopWithout".into(), true.into());
+        }
+        99341 => {
+            o.insert("stopWithout".into(), true.into());
+        }
+        99342 => {
+            o.insert("input".into(), "%aiAnswer%".into());
             o.insert("subActions".into(), json!([]));
         }
         99700 | 99702 => {

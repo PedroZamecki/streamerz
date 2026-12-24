@@ -47,6 +47,9 @@ Decided 2026-12-22 with the user.
   schedules, titles made by a model (they cost quota), voice, more MCP servers.
 - [x] **Usability audit of every page** (2026-12-23): the Ask AI button docks in the bottom bar, Moderation by platform,
   spans in minutes and hours, no empty columns, the sidebar follows the page, a warning before a template's second copy.
+- [x] **AI inside actions** (decided 2026-12-24, "I want the tools for that, not that in specific"): Get Recent Chat (99340),
+  Ask AI (99341) and For Each (99342), general steps to combine with all the others, and the template Nice or naughty
+  as an example. Only agents that can be kept from every tool (Claude Code, Codex) read what viewers wrote.
 - [ ] Later: split the main crate (1.17), tool names in Portuguese.
 
 ### Final run: recover by itself, parts kept up to date, only what you use

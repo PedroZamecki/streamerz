@@ -183,7 +183,7 @@ fn scope(engine: &Rc<Engine>, token: &str) -> ai_runtime::Scope {
         command,
         args: vec!["--mcp".into()],
         env: vec![
-            ("STREAMERZ_URL".into(), mcp_url(engine)),
+            ("STREAMERZ_URL".into(), mcp_url(&engine.config())),
             ("STREAMERZ_ASSISTANT".into(), token.to_owned()),
             // The testing tools are offered only where they work.
             ("STREAMERZ_DEV".into(), dev.to_owned()),
@@ -602,7 +602,7 @@ fn run(engine: &Rc<Engine>, ready: Ready) -> Value {
             system: SYSTEM.to_owned(),
             prompt: message.prompt,
             cwd: workspace.0.clone(),
-            mcp: scope,
+            mcp: Some(scope),
             resume: message.resume,
             model: message.model,
             effort: message.effort,

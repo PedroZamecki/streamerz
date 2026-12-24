@@ -149,7 +149,7 @@ fn active(engine: &Rc<Engine>, service: Service) -> bool {
         Service::StreamElements => engine.donations.borrow().streamelements.get(),
         Service::Streamlabs => engine.donations.borrow().streamlabs.get(),
         // These send to Streamerz: nothing is kept open for them.
-        Service::Kofi | Service::Patreon | Service::DonorDrive => false,
+        Service::Kofi | Service::Patreon | Service::DonorDrive | Service::Agent => false,
     }
 }
 
@@ -198,7 +198,7 @@ fn stop(engine: &Rc<Engine>, service: Service) {
         Service::Pear => crate::pear::turn_off(engine),
         Service::Streamlabs | Service::StreamElements => super::integrations::leave(service.id()),
         // Followed from the settings (`set`), or nothing is kept open for them.
-        Service::Slobs | Service::Kofi | Service::Patreon | Service::DonorDrive => {}
+        Service::Slobs | Service::Kofi | Service::Patreon | Service::DonorDrive | Service::Agent => {}
     }
 }
 

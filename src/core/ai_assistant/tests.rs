@@ -48,6 +48,8 @@ impl Backend for Fake {
             prompts.borrow_mut().push(turn.prompt.clone());
             let token = turn
                 .mcp
+                .as_ref()
+                .unwrap()
                 .env
                 .iter()
                 .find(|(k, _)| k == "STREAMERZ_ASSISTANT")
@@ -771,7 +773,7 @@ fn every_recipe_is_whole_and_names_only_tools_that_exist() {
     let engine = engine(false);
     let settings = Settings::default();
     let listed = recipes::list(&settings);
-    assert_eq!(listed.len(), 16);
+    assert_eq!(listed.len(), 17);
     for recipe in &listed {
         for key in ["label", "about", "categoryLabel", "prompt"] {
             assert!(!recipe[key].as_str().unwrap().is_empty(), "{}: {key}", recipe["id"]);
@@ -832,7 +834,7 @@ fn a_recipe_sends_its_steps_and_the_streamer_keeps_their_own() {
         act(&engine, "recipe_save", &changed, true).unwrap();
         let model = read(&engine, &json!({}));
         assert_eq!(model["recipes"][0]["label"], "Ours");
-        assert_eq!(model["recipes"].as_array().unwrap().len(), 17);
+        assert_eq!(model["recipes"].as_array().unwrap().len(), 18);
         assert_eq!(
             recipes_for_agents(&engine, id.as_str().unwrap()).unwrap()["steps"],
             "1. Do it."
@@ -1352,4 +1354,16 @@ fn a_chat_cut_off_long_ago_waits_for_the_streamer_and_a_damaged_file_is_kept_asi
         use_backend(None);
         shut_down();
     });
+}
+
+#[test]
+fn a_question_goes_to_the_quick_model_of_an_agent_without_tools() {
+    let known = json!([
+        {"id": "big", "about": "Our most capable model."},
+        {"id": "quick", "about": "Fast, go-to model for coding."},
+        {"id": "small", "about": "Fast and affordable model for easier tasks."}]);
+    let known = known.as_array().unwrap();
+    assert_eq!(once::quick_of(known).unwrap()["id"], "small");
+    assert_eq!(once::quick_of(&known[..2]).unwrap()["id"], "quick");
+    assert!(once::quick_of(&known[..1]).is_none(), "the agent's own choice");
 }

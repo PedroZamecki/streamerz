@@ -874,7 +874,7 @@ impl Form {
     }
 
     /// Whether a field is drawn: not hidden by the core, and the field it depends on (`showIf`) has
-    /// the value that calls for it.
+    /// the value that calls for it (`equals`, one or a list of them).
     fn choice_text(&self, key: &str, values: &str, cx: &App) -> Option<&str> {
         let by = &self.model[key];
         let selected = self.value(by["field"].as_u64()? as usize, cx)?;
@@ -888,9 +888,10 @@ impl Form {
         }
         let when = &field["showIf"];
         match when["field"].as_u64() {
-            Some(other) => self
-                .value(other as usize, cx)
-                .is_some_and(|value| value == when["equals"]),
+            Some(other) => self.value(other as usize, cx).is_some_and(|value| {
+                let wanted = &when["equals"];
+                value == *wanted || wanted.as_array().is_some_and(|any| any.contains(&value))
+            }),
             None => true,
         }
     }
@@ -2625,7 +2626,7 @@ mod tests {
                         "label": "Portuguese hint",
                         "value": false,
                         "widget": {"kind": "bool"},
-                        "showIf": {"field": 0, "equals": "pt"}
+                        "showIf": {"field": 0, "equals": ["pt", "es"]}
                     }
                 ]
             });

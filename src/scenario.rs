@@ -238,6 +238,7 @@ fn run_engine(s: &Value, name: String, http: Option<std::net::TcpListener>) -> O
         e.watchers();
         e.processes_sync();
         e.midi_sync();
+        e.recent_chat_sync();
         let mut failures = Vec::new();
         let mut sent: Vec<Value> = Vec::new();
         for (i, step) in s["steps"].as_array().into_iter().flatten().enumerate() {

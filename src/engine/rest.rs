@@ -256,6 +256,7 @@ impl Engine {
                 }
             }
         }
+        self.heard_chat(chat);
         self.log_chat(chat);
         self.spoke(chat);
         crate::core::moderation_rules::check(self, chat);
@@ -469,6 +470,8 @@ impl Engine {
         args.insert("userId".into(), id.into());
         args.insert("message".into(), text.into());
         args.insert("platform".into(), platform.into());
+        // Whose variables and replies these are, as every platform's own messages say.
+        args.insert("userType".into(), platform.into());
         // As Streamer.bot passes them: [{name, version, imageUrl}].
         if let Some(b) = badges.filter(Value::is_array) {
             args.insert("badges".into(), b);

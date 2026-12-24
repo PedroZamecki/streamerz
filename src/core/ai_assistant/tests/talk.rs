@@ -26,6 +26,8 @@ impl Backend for Maker {
         Box::pin(async move {
             let token = turn
                 .mcp
+                .as_ref()
+                .unwrap()
                 .env
                 .iter()
                 .find(|(key, _)| key == "STREAMERZ_ASSISTANT")

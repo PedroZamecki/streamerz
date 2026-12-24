@@ -208,7 +208,8 @@ A scenario is JSON (see the top of `src/scenario.rs` for every key). What it can
   an OS hook does: started, test, addGroup, removeGroup, setGlobal, deleteGlobal, watchers, hotkey, mouse,
   midi, speech, clipboard, toastClicked, webhook), `wait`;
   a step can say how many actions it starts (`ran`) or that it must fail (`error`);
-- `fakes`: twitch, kick, youtube, obs, streamlabsDesktop, spotify and http, answered from a table
+- `fakes`: twitch, kick, youtube, obs, streamlabsDesktop, spotify, http and ai (`"ask"`, what an agent would
+  answer Ask AI), answered from a table
   (`{"$seq": [a, b]}` for answers that change, `{"error": "..."}` for a failure);
 - placeholders: `{tmp}` (a folder of its own), `{http}` (the local web server); `"only": "linux"` or
   `"windows"`;

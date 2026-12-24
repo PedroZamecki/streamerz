@@ -4,7 +4,7 @@ use super::catalog as picker;
 use crate::edit;
 use crate::engine::plugins::{SUB_PLUGIN, T_PLUGIN};
 use crate::engine::DEFAULT_QUEUE;
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::model::Obj;
 use crate::types::{name, SUB_ACTION_INFO, TRIGGERS};
 use crate::Config;
@@ -128,6 +128,10 @@ pub fn sub_label(o: &Obj, names: &Names) -> String {
             other => other.to_string(),
         },
         1009 => v("value"),
+        99340 if o.get("which").and_then(Value::as_u64) == Some(1) => {
+            trf("field.chat_last", &[("minutes", &v("minutes"))])
+        }
+        99340 => tr("field.chat_new").to_string(),
         1020 => v("message"),
         99881 => {
             let (overlay, control) = (v("overlay"), v("control"));
@@ -212,7 +216,7 @@ pub fn sub_label(o: &Obj, names: &Names) -> String {
         format!("{what}: {}", short(&detail))
     };
     // Every platform: which ones, by name.
-    if (99720..=99749).contains(&k) {
+    if (99720..=99749).contains(&k) || k == 99340 {
         let picked: Vec<&str> = o
             .get("platforms")
             .and_then(Value::as_array)
@@ -417,6 +421,20 @@ mod tests {
         let mut sub99700 = edit::new_sub(99700);
         sub99700.insert("person".into(), "Troublemaker".into());
         assert_eq!(sub_label(&sub99700, &names), "Ban User: Troublemaker");
+
+        let mut chat = edit::new_sub(99340);
+        chat.insert("skipUsers".into(), serde_json::json!("%group.skipUsers%"));
+        assert_eq!(
+            sub_label(&chat, &names),
+            "Get Recent Chat: New since this step last ran"
+        );
+        chat.insert("which".into(), 1.into());
+        chat.insert("platforms".into(), serde_json::json!(["twitch", "kick"]));
+        assert_eq!(
+            sub_label(&chat, &names),
+            "Get Recent Chat: Last 5 minutes (Twitch, Kick)"
+        );
+        assert_eq!(sub_icon(99341), "sparkles");
 
         let mut sub99704 = edit::new_sub(99704);
         sub99704.insert("name".into(), "Alex".into());

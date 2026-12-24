@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
+mod ai;
 pub mod builtins;
 pub mod chatlog;
 mod chatters;
@@ -236,6 +237,8 @@ struct State {
     remotes: Vec<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>,
     /// Dev mode (`STREAMERZ_DEV=1`): chat lines kept here instead of sent, for `GetChatOut`.
     dev_out: Option<Vec<Value>>,
+    /// What was said lately, for Get Recent Chat (`ai.rs`).
+    recent_chat: ai::Recent,
     /// Every platform's chat, for the chat window.
     chat_log: chatlog::Log,
     chat_modes: [Option<ChatModes>; 2],
@@ -564,7 +567,7 @@ pub fn supported(kind: u32) -> bool {
             | 99450..=99454 | 99501..=99503 | 99513..=99523 | 99533..=99539 | 99541..=99545 | 99601..=99607 | 99654..=99666 | 99720 | 99721 | 99723 | 99724 | 99726 | 99729..=99734 | 99740..=99743 | 99750..=99769 | 99780..=99790
             | 203 | 209..=212 | 35104 | 35109..=35112 | 520..=531
             | 1000 | 1026 | 1027 | 1035..=1037 | 99800 | 99802 | 99803 | 99880 | 99881 | 99810..=99824 | 99827..=99837 | 99840..=99875
-            | 1 | 7 | 30001 | 30002 | 99300..=99306 | 99320..=99327
+            | 1 | 7 | 30001 | 30002 | 99300..=99306 | 99320..=99327 | 99340..=99342
     )
 }
 
@@ -1690,6 +1693,7 @@ impl Engine {
         if self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false) {
             return false;
         }
+        ai::shorten(&mut ctx.args);
         let mut st = self.st.borrow_mut();
         if st.history.len() == HISTORY {
             st.history.pop_front();
@@ -2295,6 +2299,7 @@ impl Engine {
                 }
                 k if sounds::handles(k) => self.sound_sub(ctx, o, k).await,
                 k if speech::handles(k) => self.speech_sub(ctx, o, k).await,
+                k if ai::handles(k) => return self.ai_sub(ctx, o, k).await,
                 plugins::SUB_PLUGIN => return self.plugin_sub(ctx, o),
                 99450..=99499 | 99500..=99699 | 99720..=99779 | 203 | 209..=212 | 35104 | 35109..=35112 | 520..=531 => {
                     if !self.tools(ctx, o, kind).await {

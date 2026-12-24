@@ -112,8 +112,40 @@ shows only your request.
 
 There are recipes for overlays (a whole look, alerts, a chat box, waiting screens, a goal, socials, TikTok
 gifts), the stream (a check before going live, vertical scenes, transitions), chat (a command, thanks, reminders, song
-requests) and fixing problems. Write your own with **New recipe**. Any other assistant reads the same ones
+requests, an action with AI in it) and fixing problems. Write your own with **New recipe**. Any other assistant reads the same ones
 with the MCP tool `recipes`.
+
+## In your actions
+
+The same agents can work inside your actions, with no chat open and no window. Three steps do it, and they go
+with every other step Streamerz has:
+
+| Step | What it gives |
+| --- | --- |
+| **Get Recent Chat** | What was said since it last ran, or in the last minutes |
+| **Ask AI** | An answer in variables: a text, yes or no, a number, several values, or a list |
+| **For Each** | Runs your steps for each item of a list, as the viewer the item is about |
+
+Some things they make:
+
+- **Every 5 minutes, kind viewers win points and rude ones lose them.** Timer, Get Recent Chat, Ask AI (a list,
+  `change = -10 to 10`), For Each with Global (Set) on the user. The template **Nice or naughty (AI)** is this one, ready to change.
+- **What did I miss?** `!recap`, Get Recent Chat (the last 10 minutes), Ask AI (a text, reading `%chatLog%`), Reply.
+- **The room follows the chat.** Timer, Get Recent Chat, Ask AI (one word for the mood), Switch, and a scene, a light or a sound for each.
+- **Is this a question for me?** For a small chat, on each message: Ask AI (yes or no, reading `%message%`), If/Else, and a pin or a sound.
+- **Best joke of the hour.** Timer, Get Recent Chat, Ask AI (a list with one item), For Each, and a shoutout.
+- **Name the stream.** Ask AI (several values: a title and a poll question), Update Stream, Create Poll.
+
+You can also just ask for it: the assistant knows these steps.
+
+What to know:
+
+- It works with Claude Code and Codex, which can be kept from every tool. What viewers write can ask for anything, so
+  the agent reads it with nothing in its hands, and only the values you asked for come back, inside your range.
+- `%chatText%` has numbers in place of names. `%chatLog%` has the names.
+- Each question counts towards your own limits with that agent. The quick model is used unless you pick one, and
+  nothing is asked while nobody writes.
+- When there is no answer, the action stops, says so once, and the chat waits for the next time.
 
 ## What it sees
 

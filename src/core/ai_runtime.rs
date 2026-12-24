@@ -63,7 +63,8 @@ pub struct Turn {
     pub prompt: String,
     /// An empty folder of its own: the agent starts there and finds nothing of the user's.
     pub cwd: PathBuf,
-    pub mcp: Scope,
+    /// Streamerz's tools, or none: then it only reads and answers, and leaves no conversation behind.
+    pub mcp: Option<Scope>,
     /// The agent's own handle of the conversation, when it gave one.
     pub resume: Option<String>,
     /// The model and effort picked, empty for the agent's own choice.
@@ -168,29 +169,24 @@ fn toml_text(text: &str) -> String {
 pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>) {
     match adapter {
         Adapter::Claude => {
-            let env: serde_json::Map<String, Value> = turn
-                .mcp
-                .env
-                .iter()
-                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                .collect();
-            let config = json!({"mcpServers": {"streamerz": {"type": "stdio", "command": turn.mcp.command,
-                "args": turn.mcp.args, "env": env}}});
+            let config = turn.mcp.as_ref().map(|mcp| {
+                let env: serde_json::Map<String, Value> = mcp
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                    .collect();
+                json!({"mcpServers": {"streamerz": {"type": "stdio", "command": mcp.command,
+                    "args": mcp.args, "env": env}}})
+            });
             let mut args: Vec<String> = [
                 "-p",
                 "--output-format",
                 "stream-json",
                 "--verbose",
-                "--mcp-config",
-                "mcp.json",
                 "--strict-mcp-config",
-                "--allowedTools",
-                "mcp__streamerz",
                 // None of its own tools, skills or hooks, and a prompt about this job alone: five times fewer
                 // tokens than Claude Code's own start, so it answers sooner. ToolSearch loads Streamerz's
                 // tools as they are needed. The user's settings stay (their account may be set up there).
-                "--tools",
-                "ToolSearch",
                 "--disable-slash-commands",
                 "--settings",
                 r#"{"disableAllHooks":true}"#,
@@ -198,6 +194,18 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
             ]
             .map(str::to_owned)
             .to_vec();
+            let tools: &[&str] = match config {
+                Some(_) => &[
+                    "--mcp-config",
+                    "mcp.json",
+                    "--allowedTools",
+                    "mcp__streamerz",
+                    "--tools",
+                    "ToolSearch",
+                ],
+                None => &["--tools", "", "--no-session-persistence"],
+            };
+            args.extend(tools.iter().map(|&arg| arg.to_owned()));
             args.extend(["--system-prompt".into(), turn.system.clone()]);
             for (flag, value) in [("--model", &turn.model), ("--effort", &turn.effort)] {
                 if !value.is_empty() {
@@ -212,16 +220,9 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
             if !turn.images.is_empty() {
                 args.extend(["--input-format".into(), "stream-json".into()]);
             }
-            (args, Some(config))
+            (args, config)
         }
         Adapter::Codex => {
-            let env = turn
-                .mcp
-                .env
-                .iter()
-                .map(|(key, value)| format!("{key} = {}", toml_text(value)))
-                .collect::<Vec<_>>()
-                .join(", ");
             // A resumed turn keeps the conversation; `resume` takes no `--sandbox`, so the config key.
             let mut args: Vec<String> = vec!["exec".into()];
             if turn.resume.is_some() {
@@ -234,28 +235,27 @@ pub fn arguments(adapter: &Adapter, turn: &Turn) -> (Vec<String>, Option<Value>)
                 "sandbox_mode=\"read-only\"".into(),
                 "-c".into(),
                 "approval_policy=\"never\"".into(),
-                // Codex asks before an MCP call and `never` turns that into a refusal: Streamerz's
-                // own gate already lets reads through and asks the user before changes.
-                "-c".into(),
-                "mcp_servers.streamerz.default_tools_approval_mode=\"approve\"".into(),
-                // A call can wait for the streamer to allow it: Codex's own minute is too short.
-                "-c".into(),
-                "mcp_servers.streamerz.tool_timeout_sec=43200".into(),
-                "-c".into(),
-                format!("mcp_servers.streamerz.command={}", toml_text(&turn.mcp.command)),
-                "-c".into(),
-                format!(
-                    "mcp_servers.streamerz.args=[{}]",
-                    turn.mcp
-                        .args
-                        .iter()
-                        .map(|a| toml_text(a))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                "-c".into(),
-                format!("mcp_servers.streamerz.env={{ {env} }}"),
             ]);
+            match &turn.mcp {
+                Some(mcp) => {
+                    let list = |items: Vec<String>| items.join(", ");
+                    let env = list(mcp.env.iter().map(|(k, v)| format!("{k} = {}", toml_text(v))).collect());
+                    let given = list(mcp.args.iter().map(|arg| toml_text(arg)).collect());
+                    for setting in [
+                        // Codex asks before an MCP call and `never` turns that into a refusal: Streamerz's
+                        // own gate already lets reads through and asks the user before changes.
+                        "default_tools_approval_mode=\"approve\"".to_owned(),
+                        // A call can wait for the streamer to allow it: Codex's own minute is too short.
+                        "tool_timeout_sec=43200".to_owned(),
+                        format!("command={}", toml_text(&mcp.command)),
+                        format!("args=[{given}]"),
+                        format!("env={{ {env} }}"),
+                    ] {
+                        args.extend(["-c".into(), format!("mcp_servers.streamerz.{setting}")]);
+                    }
+                }
+                None => args.push("--ephemeral".into()),
+            }
             for (key, value) in [("model", &turn.model), ("model_reasoning_effort", &turn.effort)] {
                 if !value.is_empty() {
                     args.extend(["-c".into(), format!("{key}={}", toml_text(value))]);
@@ -1105,13 +1105,19 @@ pub async fn acp<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<bool, String> {
     let mut reader = reader.lines();
     let hello = acp_hello(&mut reader, &mut writer).await?;
-    let env: Vec<Value> = turn
+    let servers: Vec<Value> = turn
         .mcp
-        .env
         .iter()
-        .map(|(name, value)| json!({"name": name, "value": value}))
+        .map(|mcp| {
+            let env: Vec<Value> = mcp
+                .env
+                .iter()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect();
+            json!({"name": "streamerz", "command": mcp.command, "args": mcp.args, "env": env})
+        })
         .collect();
-    let servers = json!([{"name": "streamerz", "command": turn.mcp.command, "args": turn.mcp.args, "env": env}]);
+    let servers = Value::Array(servers);
     let session = acp_session(&mut reader, &mut writer, &turn.cwd, servers).await?;
     known(&session);
     acp_choose(&mut reader, &mut writer, &session, turn).await?;
@@ -1237,12 +1243,26 @@ pub mod tests {
             system: "Be brief.".into(),
             prompt: "hello".into(),
             cwd: PathBuf::from("/tmp/x"),
-            mcp: scope(),
+            mcp: Some(scope()),
             resume: None,
             model: String::new(),
             effort: String::new(),
             images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_question_from_an_action_gets_no_tools_and_leaves_nothing_behind() {
+        let question = Turn { mcp: None, ..turn() };
+        let (args, config) = arguments(&Adapter::Claude, &question);
+        assert!(config.is_none() && !args.iter().any(|arg| arg.contains("mcp__") || arg == "--mcp-config"));
+        assert!(args
+            .windows(3)
+            .any(|a| a == ["--tools", "", "--no-session-persistence"]));
+        assert!(args.contains(&"--strict-mcp-config".to_owned()));
+        let (args, _) = arguments(&Adapter::Codex, &question);
+        assert!(args.contains(&"--ephemeral".to_owned()) && args.contains(&"sandbox_mode=\"read-only\"".to_owned()));
+        assert!(!args.iter().any(|arg| arg.contains("mcp_servers")));
     }
 
     #[test]

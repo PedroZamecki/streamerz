@@ -107,6 +107,36 @@ None set.
 - The comparison is checked before each pass, so the loop can end with no passes at all.
 - Streamerz lets other work run between passes. A loop that never ends still keeps the action busy, so add a Loop Break or make sure the comparison changes.
 
+## For Each
+
+- Kind: sub-action
+- Code: 99342
+- Type: LogicForEach
+- Category: Core/Logic
+- Needs: nothing
+
+Runs its sub-actions once for each item of a list. When the item is about a viewer of Get Recent Chat, they run as that viewer, so points, groups, timeouts and messages are theirs. This sub-action is Streamerz only: Streamer.bot does not have it, and skips it in an export.
+
+### Fields
+
+| Field | Key | What it holds |
+| --- | --- | --- |
+| List | `input` | A JSON list or object, a line for each item, or items between commas. Default `%aiAnswer%`. |
+| Most items | `most` | The rest are left out. Empty: 1000. |
+
+### Arguments
+
+- `item`: the item itself (JSON when it holds several values).
+- `itemIndex`: which one it is, from 1.
+- `itemCount`: how many there are.
+- Each value of an item is a variable by its name. For a JSON object as the list: `key` and `value`.
+- `user`, `userName`, `userId` and `userType`: the viewer, when the item has a `viewer` number of `%chatViewers%`.
+
+### Notes
+
+- After each item these variables go back to what they were. What the sub-actions set themselves stays.
+- Loop Break ends it, and Loop Continue goes on with the next item.
+
 ## Loop Break
 
 - Kind: sub-action
@@ -115,7 +145,7 @@ None set.
 - Category: Core/Logic
 - Needs: nothing
 
-Ends the While loop it is in.
+Ends the While or For Each loop it is in.
 
 ### Fields
 
@@ -137,7 +167,7 @@ None set.
 - Category: Core/Logic
 - Needs: nothing
 
-Skips the rest of the While loop's sub-actions for this pass, and starts the next pass.
+Skips the rest of the loop's sub-actions for this pass, and starts the next pass of the While or For Each.
 
 ### Fields
 

@@ -102,6 +102,9 @@ happens twice?
 | It crashes while the agent waits for an answer or a permission | the request goes on and asks again. Nothing is taken as a yes |
 | It crashes in the middle of its changes | the list of what it changed, and how to undo it, is saved as it works |
 | An attached file was moved or deleted | pictures and texts are copied when attached. For a sound or a video the agent is told the path, and says it isn't there |
+| Ask AI in an action gets no answer (no connection, too slow, not an answer) | the action stops there and says so once. The chat it was about is new again, so the next run has it. Nobody gets points twice |
+| Ask AI in an action meets a usage limit or a missing sign-in | the agent is left alone until the limit ends, or for 5 minutes and then twice as long up to an hour. Running the action by hand asks at once |
+| Streamerz closes or crashes while an action asks | the agent ends with it. The chat of those minutes is not judged, and points already given are on disk |
 
 The agent is told which of its calls finished and which may have, so it looks before it does one again.
 **Stop** ends the wait too. When a limit ends in the middle of a stream that started after you asked, it goes on
