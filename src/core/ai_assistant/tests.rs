@@ -1349,7 +1349,10 @@ fn a_chat_cut_off_long_ago_waits_for_the_streamer_and_a_damaged_file_is_kept_asi
         written();
         std::fs::write(&file, "{\"going\":true, broken").unwrap();
         resume_at_start(&engine);
-        assert_eq!(read(&engine, &json!({}))["state"], "ready");
+        // It opens anew, with nothing to go on with (a computer may have no agent installed).
+        let model = read(&engine, &json!({}));
+        assert!(model["state"] == "ready" || model["state"] == "no_agent", "{model}");
+        assert!(timeline(&engine).is_empty(), "{model}");
         assert!(disk.0.join("ai-chats.json.damaged").exists());
         use_backend(None);
         shut_down();
