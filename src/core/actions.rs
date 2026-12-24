@@ -2214,8 +2214,8 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
             }
             crate::groups::Kind::Lines => json!({"key": def.name, "label": label, "widget": {"kind": "multi"},
                 "holds": "text, one item per line", "value": value.as_str().unwrap_or_default()}),
-            crate::groups::Kind::Font => json!({"key": def.name, "label": label, "widget": {"kind": "font"},
-                "holds": "the name of an installed font, or empty for the system's",
+            crate::groups::Kind::Font => json!({"key": def.name, "label": label, "widget": super::fonts::widget(None),
+                "holds": "the name of a font that comes with Streamerz (overlay_look lists them) or is installed, or empty for the system's",
                 "value": value.as_str().unwrap_or_default()}),
             // One of the overlay's files, or one typed (a file of this computer to bring in, or a web
             // address): the list, with Other and Browse.

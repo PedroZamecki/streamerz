@@ -356,7 +356,7 @@ pub(super) fn field(
                     part(
                         "font",
                         tr("forms.text.font"),
-                        json!({"kind": "font"}),
+                        super::fonts::widget(None),
                         o["font"].clone(),
                         0,
                     ),

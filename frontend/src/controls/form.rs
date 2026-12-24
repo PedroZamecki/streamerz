@@ -78,10 +78,15 @@ impl FontItem {
     }
 }
 
-/// The font list: the system's first, then the installed fonts by name, and where the chosen one is.
-fn font_items(mut names: Vec<String>, chosen: &str, system: &str) -> (Vec<FontItem>, usize) {
+/// The font list: the system's first, then those that come with Streamerz (`own`) and the installed ones,
+/// each by name, and where the chosen one is.
+fn font_items(own: Vec<&str>, mut names: Vec<String>, chosen: &str, system: &str) -> (Vec<FontItem>, usize) {
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup();
+    // One that comes with Streamerz is drawn in its own face only when it is installed too.
+    let installed: Vec<bool> = own.iter().map(|own| names.iter().any(|name| name == own)).collect();
+    names.retain(|name| !own.contains(&name.as_str()));
+    names.splice(0..0, own.iter().map(|own| own.to_string()));
     // A dot at the start marks a font the system keeps for itself.
     names.retain(|name| !name.starts_with('.'));
     // One typed by hand before (in the JSON) that is not installed stays in the list,
@@ -93,8 +98,12 @@ fn font_items(mut names: Vec<String>, chosen: &str, system: &str) -> (Vec<FontIt
     let at = names.iter().position(|name| name == chosen).map_or(0, |at| at + 1);
     let mut items: Vec<FontItem> = names
         .into_iter()
-        .map(|name| FontItem {
-            own: !(missing && name == chosen),
+        .enumerate()
+        .map(|(at, name)| FontItem {
+            own: match at.checked_sub(usize::from(missing)) {
+                None => false,
+                Some(at) => installed.get(at).copied().unwrap_or(true),
+            },
             name,
         })
         .collect();
@@ -476,8 +485,13 @@ impl Form {
                     },
                     "button" => Field::Button(field["press"].clone()),
                     "font" => {
-                        let system = tr("forms.font.system").to_owned();
+                        let system = field["widget"]["empty"]
+                            .as_str()
+                            .unwrap_or(tr("forms.font.system"))
+                            .to_owned();
+                        let own = field["widget"]["own"].as_array().into_iter().flatten();
                         let (items, at) = font_items(
+                            own.filter_map(Value::as_str).collect(),
                             cx.text_system().all_font_names(),
                             value.as_str().unwrap_or_default(),
                             &system,
@@ -2166,13 +2180,25 @@ mod tests {
     fn each_font_is_listed_in_its_own_face() {
         let names = vec!["Zeta".to_owned(), ".Hidden".into(), "alpha".into(), "Zeta".into()];
         let font = |name: &str, own| FontItem { name: name.into(), own };
-        let (items, at) = font_items(names.clone(), "Zeta", "System");
+        let (items, at) = font_items(vec![], names.clone(), "Zeta", "System");
         assert_eq!(items, [font("System", false), font("alpha", true), font("Zeta", true)]);
         assert_eq!(at, 2);
         // One saved but not installed stays, drawn in the window's font.
-        let (items, at) = font_items(names, "Gone Sans", "System");
+        let (items, at) = font_items(vec![], names.clone(), "Gone Sans", "System");
         assert_eq!(items[..2], [font("System", false), font("Gone Sans", false)]);
         assert_eq!(at, 1);
+        // The ones that come with Streamerz go first, once each.
+        let (items, at) = font_items(vec!["Bungee", "Zeta"], names, "Zeta", "System");
+        assert_eq!(
+            items,
+            [
+                font("System", false),
+                font("Bungee", false),
+                font("Zeta", true),
+                font("alpha", true)
+            ]
+        );
+        assert_eq!(at, 2);
     }
     use gpui_kit::component::slider::SliderState;
     use serde_json::json;

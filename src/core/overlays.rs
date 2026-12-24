@@ -560,6 +560,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     "rows": rows, "empty": tr("overlays.empty"), "search": true, "showTitle": false,
     "actions": [
         examples,
+        top(form_button("look", "look.title", "palette", false)),
         if !server_on { top(button("enable_server", "overlays.enable_server", "power", false)) }
         else { icon(top(button("server_state", "overlays.server_state", "server", false))) },
         top(form_button("import", "btn.import", "download", false)),
@@ -1896,6 +1897,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let config = engine.config();
     match name.as_str() {
         "example_obs" | "obs_setup" => obs_setup_form(engine, &name, &id),
+        "look" => Ok(super::look::form(&config, kind)),
         "duplicate" => {
             let (group, _) = row(engine, &id)?;
             let suggested = super::overlay_generator::unique_name(&config, &format!("{group} copy"))
@@ -2232,6 +2234,7 @@ pub fn edit_form(engine: &Rc<Engine>, request: &Value, preview: bool) -> Result<
     }
     let text = |key: &str| item[key].as_str().unwrap_or_default().trim().to_owned();
     match name.as_str() {
+        "look" => super::look::save_form(engine, &item),
         "duplicate" => {
             let (group, _) = row(engine, &id)?;
             let wanted = text("name");
@@ -3017,6 +3020,8 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             }
             result
         }
+        "look" => super::look::request(engine, req),
+        "art" => super::overlay_art::request(engine, req).await,
         "palette" => super::overlay_generator::mcp_palette(engine, req).await,
         "generate" => super::overlay_generator::mcp_generate(engine, req).await,
         "duplicate" => {
@@ -4432,7 +4437,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(pal["source"], "preset");
-            assert_eq!(pal["preset"], "neon");
+            assert_eq!(pal["preset"], "arcade");
             assert!(pal["contrast"].as_array().unwrap().iter().all(|c| c["state"] == "pass"));
 
             // 2. generate op: suggestionsOnly + create in 9:16
@@ -4445,7 +4450,7 @@ mod tests {
                 &json!({
                     "op": "generate",
                     "type": "alerts",
-                    "preset": "glass",
+                    "preset": "scrapbook",
                     "name": "Brand Alerts",
                     "aspect": "9:16",
                     "solidBackground": true

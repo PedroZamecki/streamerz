@@ -925,15 +925,19 @@ pub fn page(html: &str, settings: &Value, group: &str, server: &str, token: &str
 
 /// The same, with the overlay's live controls as they are now (`streamerz.control`).
 pub fn page_with(html: &str, settings: &Value, controls: &Value, group: &str, server: &str, token: &str) -> String {
-    let mut config =
-        json!({"server": server, "settings": settings, "controls": controls, "group": group, "token": token});
+    let mut config = json!({"server": server, "settings": settings, "controls": controls, "group": group, "token": token,
+            "lang": crate::i18n::active().replace('_', "-")});
     // When Streamerz served it: a page that connects again after a file was saved loads again
     // (`served=` in its feed's address). A copy saved to disk has none, as it can't be served anew.
     if server.is_empty() {
         config["served"] = json!(now_ms());
     }
     let config = config.to_string().replace("</", "<\\/");
-    let script = format!("<script>{}</script>", CLIENT.replace("__STREAMERZ__", &config));
+    // The fonts that come with Streamerz, by name. Before the script and the page's own styles.
+    let script = format!(
+        "<link rel=\"stylesheet\" href=\"{server}/overlays/-/fonts.css\"><script>{}</script>",
+        CLIENT.replace("__STREAMERZ__", &config)
+    );
     let (before, after) = html.split_at(head_end(html));
     format!("{before}{script}{after}")
 }
@@ -1195,6 +1199,17 @@ fn built_in(name: &str) -> Option<Served> {
             "image/jpeg"
         };
         return Some(Served::Bytes(200, kind, bytes));
+    }
+    if name == "fonts.css" {
+        let css = crate::core::fonts::css().into_bytes();
+        return Some(Served::Bytes(200, "text/css; charset=utf-8", css));
+    }
+    if let Some(font) = name.strip_prefix("fonts/") {
+        return Some(Served::Bytes(
+            200,
+            "font/woff2",
+            crate::core::fonts::file(font)?.to_vec(),
+        ));
     }
     let (path, color) = match name.strip_prefix("icons/").and_then(|rest| rest.split_once('/')) {
         Some((hex, icon)) if groups::is_color(&format!("#{hex}")) => (format!("icons/{icon}"), hex),
@@ -1745,13 +1760,21 @@ mod tests {
             "t0k",
         );
         assert!(out.contains("\"token\":\"t0k\""));
-        assert!(out.starts_with("<html><head><script>"));
+        // As browsers want it: `toLocaleDateString("en_US")` throws.
+        assert!(
+            out.contains("\"lang\":\"en-US\"") || !out.contains("\"lang\":\"en_"),
+            "{out}"
+        );
+        let fonts = r#"<link rel="stylesheet" href="/overlays/-/fonts.css"><script>"#;
+        assert!(out.starts_with(&format!("<html><head>{fonts}")));
         assert!(out.contains("<title>x</title>"));
         assert!(!out.contains("\"</script>\""), "a setting can't close the script");
-        assert!(page("<p>hi</p>", &json!({}), "G", "http://h:1", "").starts_with("<script>"));
+        assert!(page("<p>hi</p>", &json!({}), "G", "http://h:1", "")
+            .starts_with(r#"<link rel="stylesheet" href="http://h:1/overlays/-/fonts.css"><script>"#));
         let header = page("<!DOCTYPE html><body><header>x</header>", &json!({}), "G", "", "");
-        assert!(header.starts_with("<!DOCTYPE html><script>"), "{header}");
-        assert!(page("<html><HEAD lang=en><p>", &json!({}), "G", "", "").starts_with("<html><HEAD lang=en><script>"));
+        assert!(header.starts_with(&format!("<!DOCTYPE html>{fonts}")), "{header}");
+        assert!(page("<html><HEAD lang=en><p>", &json!({}), "G", "", "")
+            .starts_with(&format!("<html><HEAD lang=en>{fonts}")));
     }
 
     #[test]

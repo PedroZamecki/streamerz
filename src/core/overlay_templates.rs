@@ -76,129 +76,93 @@ impl Colors {
     }
 }
 
-/// The six curated visual style presets.
+/// The six styles. Each has its own material, lettering and way in (`overlay_styles.css`), not a colour alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Preset {
-    Glass,
-    Broadcast,
-    Neon,
-    Cozy,
-    Minimal,
-    Game,
+    Poster,
+    Comic,
+    Arcade,
+    Scrapbook,
+    Film,
+    Deco,
 }
 
 impl Preset {
     pub const ALL: [Preset; 6] = [
-        Preset::Glass,
-        Preset::Broadcast,
-        Preset::Neon,
-        Preset::Cozy,
-        Preset::Minimal,
-        Preset::Game,
+        Preset::Poster,
+        Preset::Comic,
+        Preset::Arcade,
+        Preset::Scrapbook,
+        Preset::Film,
+        Preset::Deco,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
-            Preset::Glass => "glass",
-            Preset::Broadcast => "broadcast",
-            Preset::Neon => "neon",
-            Preset::Cozy => "cozy",
-            Preset::Minimal => "minimal",
-            Preset::Game => "game",
+            Preset::Poster => "poster",
+            Preset::Comic => "comic",
+            Preset::Arcade => "arcade",
+            Preset::Scrapbook => "scrapbook",
+            Preset::Film => "film",
+            Preset::Deco => "deco",
         }
     }
 
+    /// The names of before 1.16 (glass, neon...) still work, each as the nearest style of now.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().replace([' ', '-', '_'], "").as_str() {
-            "glass" | "liquidglass" => Some(Preset::Glass),
-            "broadcast" | "broadcastclean" => Some(Preset::Broadcast),
-            "neon" | "cyberneon" => Some(Preset::Neon),
-            "cozy" | "cozynight" => Some(Preset::Cozy),
-            "minimal" | "minimalpro" => Some(Preset::Minimal),
-            "game" | "gamematched" => Some(Preset::Game),
+            "poster" | "broadcast" | "broadcastclean" => Some(Preset::Poster),
+            "comic" => Some(Preset::Comic),
+            "arcade" | "pixel" | "neon" | "cyberneon" | "game" | "gamematched" => Some(Preset::Arcade),
+            "scrapbook" | "paper" | "cozy" | "cozynight" => Some(Preset::Scrapbook),
+            "film" | "cinema" | "glass" | "liquidglass" | "minimal" | "minimalpro" => Some(Preset::Film),
+            "deco" | "artdeco" => Some(Preset::Deco),
             _ => None,
         }
     }
 
     pub fn label_key(self) -> &'static str {
         match self {
-            Preset::Glass => "overlays.generate.preset.glass",
-            Preset::Broadcast => "overlays.generate.preset.broadcast",
-            Preset::Neon => "overlays.generate.preset.neon",
-            Preset::Cozy => "overlays.generate.preset.cozy",
-            Preset::Minimal => "overlays.generate.preset.minimal",
-            Preset::Game => "overlays.generate.preset.game",
+            Preset::Poster => "overlays.generate.preset.poster",
+            Preset::Comic => "overlays.generate.preset.comic",
+            Preset::Arcade => "overlays.generate.preset.arcade",
+            Preset::Scrapbook => "overlays.generate.preset.scrapbook",
+            Preset::Film => "overlays.generate.preset.film",
+            Preset::Deco => "overlays.generate.preset.deco",
         }
     }
 
-    /// Default panel opacity in `0.0..=1.0`.
+    /// Default panel opacity in `0.0..=1.0`: paper and ink cover what is behind, film only shades it.
     pub fn default_opacity(self) -> f32 {
         match self {
-            Preset::Glass => 0.78,
-            Preset::Broadcast => 1.0,
-            Preset::Neon => 0.92,
-            Preset::Cozy => 0.90,
-            Preset::Minimal => 0.96,
-            Preset::Game => 0.88,
+            Preset::Film => 0.78,
+            _ => 1.0,
         }
     }
 
     /// Whether the preset puts text on a Primary band (so Text-on-Primary contrast is checked).
     pub fn has_primary_band(self) -> bool {
-        matches!(self, Preset::Broadcast | Preset::Game)
-    }
-
-    /// Whether the preset renders a translucent panel over the scene by default.
-    pub fn is_translucent(self) -> bool {
-        self.default_opacity() < 0.995
+        matches!(self, Preset::Poster | Preset::Comic)
     }
 
     /// WCAG AA verified 5-role palette tuned for this style preset.
     pub fn verified_palette(self) -> Colors {
-        match self {
-            Preset::Glass => Colors {
-                primary: "#3b82f6".into(),
-                accent: "#7dd3fc".into(),
-                background: "#0b0f19".into(),
-                surface: "#182032".into(),
-                text: "#f8fafc".into(),
-            },
-            Preset::Broadcast => Colors {
-                primary: "#2563eb".into(),
-                accent: "#facc15".into(),
-                background: "#090d16".into(),
-                surface: "#141b2d".into(),
-                text: "#f8fafc".into(),
-            },
-            Preset::Neon => Colors {
-                primary: "#c026d3".into(),
-                accent: "#22d3ee".into(),
-                background: "#09090b".into(),
-                surface: "#18181b".into(),
-                text: "#fafafa".into(),
-            },
-            Preset::Cozy => Colors {
-                primary: "#d97706".into(),
-                accent: "#fcd34d".into(),
-                background: "#1c1412".into(),
-                surface: "#2a1f1c".into(),
-                text: "#fef3c7".into(),
-            },
-            Preset::Minimal => Colors {
-                primary: "#60a5fa".into(),
-                accent: "#93c5fd".into(),
-                background: "#111113".into(),
-                surface: "#1e1e22".into(),
-                text: "#f4f4f5".into(),
-            },
-            Preset::Game => Colors {
-                primary: "#059669".into(),
-                accent: "#34d399".into(),
-                background: "#090f0d".into(),
-                surface: "#12201b".into(),
-                text: "#ecfdf5".into(),
-            },
+        let [primary, accent, background, surface, text] = match self {
+            Preset::Poster => ["#cc3314", "#1f3fa8", "#f6c445", "#f4ecdc", "#17130f"],
+            Preset::Comic => ["#ffe14a", "#d0245c", "#2a84c7", "#ffffff", "#161314"],
+            Preset::Arcade => ["#d8345f", "#ffd447", "#12122b", "#262653", "#fdf6e3"],
+            Preset::Scrapbook => ["#236a62", "#b0333f", "#d9bd93", "#f7f0e0", "#352a20"],
+            Preset::Film => ["#c0502f", "#ecc98a", "#14100d", "#0b0908", "#f8f1e4"],
+            Preset::Deco => ["#b98f45", "#e0b863", "#0c1c1f", "#12292c", "#f6ecd6"],
+        }
+        .map(String::from);
+        Colors {
+            primary,
+            accent,
+            background,
+            surface,
+            text,
         }
     }
 }
@@ -424,6 +388,7 @@ pub fn page_widgets(extras: &BTreeMap<String, Value>) -> Vec<OverlayType> {
 pub struct Layout {
     pub width: u32,
     pub height: u32,
+    /// Empty: the style's own lettering.
     pub font: String,
     pub font_size: u32,
     pub anchor: String,
@@ -443,11 +408,11 @@ impl Layout {
         Self {
             width,
             height,
-            font: "Inter, system-ui, sans-serif".into(),
+            font: String::new(),
             font_size: match kind {
-                OverlayType::Starting => 52,
-                OverlayType::Alerts => 22,
-                _ => 18,
+                OverlayType::Starting => 40,
+                OverlayType::Alerts => 26,
+                _ => 22,
             },
             anchor: kind.default_anchor().into(),
             x: 0,
@@ -556,7 +521,7 @@ pub fn build(spec: &BuildSpec) -> GeneratedOverlay {
             "preset",
             "Style preset",
             spec.preset.id(),
-            &["glass", "broadcast", "neon", "cozy", "minimal", "game"],
+            &Preset::ALL.map(Preset::id),
             "Style",
         ),
         slider_def(
@@ -575,7 +540,8 @@ pub fn build(spec: &BuildSpec) -> GeneratedOverlay {
             json!(spec.solid_background),
             "",
         ),
-        def("fontFamily", "Font", Kind::Font, json!(spec.layout.font), "Layout"),
+        def("titleFont", "Title font", Kind::Font, json!(spec.layout.font), "Layout"),
+        def("fontFamily", "Text font", Kind::Font, json!(""), ""),
         slider_def(
             "fontSize",
             "Font size",
@@ -602,6 +568,17 @@ pub fn build(spec: &BuildSpec) -> GeneratedOverlay {
             "",
         ),
     ];
+
+    for (name, look) in [
+        ("primaryColor", "main"),
+        ("accentColor", "second"),
+        ("titleFont", "display"),
+        ("fontFamily", "text"),
+    ] {
+        if let Some(def) = variables.iter_mut().find(|def| def.name == name) {
+            def.look = look.into();
+        }
+    }
 
     let mut controls = vec![Control {
         name: "visible".into(),
@@ -738,7 +715,7 @@ fn widget_defs(kind: OverlayType, spec: &BuildSpec, variables: &mut Vec<Def>, co
                 "headline",
                 "Default headline",
                 Kind::Text,
-                json!(extra_str("headline", "New Stream Event")),
+                json!(extra_str("headline", "Something new")),
                 "Alerts",
             ));
             variables.push(slider_def(
@@ -809,13 +786,16 @@ fn widget_defs(kind: OverlayType, spec: &BuildSpec, variables: &mut Vec<Def>, co
                 "frameLabel",
                 "Camera label",
                 Kind::Text,
-                json!(extra_str("frameLabel", "LIVE CAM")),
+                json!(extra_str("frameLabel", "Your name")),
                 "Camera Frame",
             ));
+            if let Some(def) = variables.last_mut() {
+                def.look = "name".into();
+            }
             variables.push(slider_def(
                 "borderWidth",
                 "Border width",
-                extra_i64("borderWidth", 4).clamp(1, 24) as f64,
+                extra_i64("borderWidth", 8).clamp(1, 24) as f64,
                 1.0,
                 24.0,
                 1.0,
@@ -824,7 +804,7 @@ fn widget_defs(kind: OverlayType, spec: &BuildSpec, variables: &mut Vec<Def>, co
             variables.push(slider_def(
                 "cornerRadius",
                 "Corner radius",
-                extra_i64("cornerRadius", 20).clamp(0, 64) as f64,
+                extra_i64("cornerRadius", 0).clamp(0, 64) as f64,
                 0.0,
                 64.0,
                 2.0,
@@ -832,7 +812,7 @@ fn widget_defs(kind: OverlayType, spec: &BuildSpec, variables: &mut Vec<Def>, co
             ));
             variables.push(def(
                 "showBadge",
-                "Show live badge",
+                "Show the name",
                 Kind::Boolean,
                 json!(extra_bool("showBadge", true)),
                 "",
@@ -1071,11 +1051,10 @@ fn widget_html(kind: OverlayType) -> &'static str {
     match kind {
         OverlayType::Alerts => {
             r#"  <section id="alert-card" class="panel alert-card hidden" role="status" aria-live="polite">
-    <div class="band"></div>
     <div class="alert-row">
       <img id="alert-avatar" class="avatar hidden" alt="">
       <div class="alert-body">
-        <div id="alert-badge" class="kicker">ALERT</div>
+        <div id="alert-badge" class="kicker"></div>
         <h1 id="alert-user" class="headline"></h1>
         <p id="alert-text" class="subline"></p>
       </div>
@@ -1084,7 +1063,6 @@ fn widget_html(kind: OverlayType) -> &'static str {
         }
         OverlayType::Chat => {
             r#"  <section class="panel chat-shell">
-    <div class="band"></div>
     <div id="chat-list" class="chat-list" role="log" aria-live="polite"></div>
   </section>"#
         }
@@ -1092,14 +1070,12 @@ fn widget_html(kind: OverlayType) -> &'static str {
             r#"  <section id="cam-frame" class="cam-frame">
     <div class="cam-inner"></div>
     <div id="cam-badge" class="panel cam-badge">
-      <span class="dot"></span>
-      <span id="cam-label">LIVE CAM</span>
+      <span id="cam-label">Your name</span>
     </div>
   </section>"#
         }
         OverlayType::Goal => {
             r#"  <section class="panel goal-card">
-    <div class="band"></div>
     <div class="goal-head">
       <span id="goal-title" class="headline">Follower Goal</span>
       <span id="goal-count" class="goal-count">35 / 100</span>
@@ -1111,12 +1087,11 @@ fn widget_html(kind: OverlayType) -> &'static str {
         }
         OverlayType::Music => {
             r#"  <section id="music-card" class="panel music-card">
-    <div class="band"></div>
     <div class="music-row">
       <img id="music-cover" class="cover hidden" alt="">
       <div id="music-disc" class="disc"></div>
       <div class="music-meta">
-        <div class="kicker">NOW PLAYING</div>
+        <div class="kicker">Now playing</div>
         <div id="music-title" class="headline">Waiting for music</div>
         <div id="music-artist" class="subline"></div>
         <div id="music-track" class="goal-track"><div id="music-fill" class="goal-fill"></div></div>
@@ -1126,16 +1101,13 @@ fn widget_html(kind: OverlayType) -> &'static str {
         }
         OverlayType::Poll => {
             r#"  <section class="panel poll-card">
-    <div class="band"></div>
-    <div class="kicker">CHAT POLL (TYPE 1, 2 OR 3)</div>
+    <div class="kicker">Vote in chat: 1, 2 or 3</div>
     <h1 id="poll-question" class="headline">What should we play next?</h1>
     <div id="poll-options" class="poll-options"></div>
   </section>"#
         }
         OverlayType::Starting => {
             r#"  <section class="panel starting-card">
-    <div class="band"></div>
-    <div class="kicker">STREAMERZ</div>
     <h1 id="start-heading" class="headline">Starting Soon</h1>
     <p id="start-subtitle" class="subline">Grab a drink, we are going live shortly.</p>
     <div id="start-clock" class="clock">05:00</div>
@@ -1196,374 +1168,34 @@ fn render_html(spec: &BuildSpec) -> String {
 }
 
 fn render_css(spec: &BuildSpec) -> String {
-    let opacity = spec.surface_opacity.clamp(0.15, 1.0);
+    let (title, colors) = (font_value(&spec.layout.font), &spec.colors);
+    let title = match title.is_empty() {
+        true => title,
+        false => format!("  --sz-title: {title};\n"),
+    };
     format!(
-        r#":root {{
-  --sz-primary: {primary};
-  --sz-accent: {accent};
-  --sz-bg: {bg};
-  --sz-surface: {surface};
-  --sz-text: {text};
-  --sz-opacity: {opacity:.2};
-  --sz-font: {font};
-  --sz-size: {size}px;
-  --sz-margin: {margin}px;
-  --sz-align: {align};
-}}
-
-* {{ box-sizing: border-box; }}
-
-html, body {{
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: transparent;
-  color: var(--sz-text);
-  font-family: var(--sz-font), sans-serif;
-  font-size: var(--sz-size);
-  line-height: 1.35;
-  -webkit-font-smoothing: antialiased;
-}}
-
-body.solid-bg {{
-  background: var(--sz-bg);
-}}
-
-.stage {{
-  width: 100%;
-  height: 100%;
-  padding: var(--sz-margin);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  text-align: var(--sz-align);
-  transition: opacity 220ms ease;
-}}
-
-.stage.is-hidden {{
-  opacity: 0;
-  pointer-events: none;
-}}
-
-.hidden {{
-  display: none !important;
-}}
-
-/* Full page: each widget sits in its own box, in canvas pixels */
-.page {{
-  position: relative;
-  width: 100%;
-  height: 100%;
-  text-align: var(--sz-align);
-  transition: opacity 220ms ease;
-}}
-.page.is-hidden {{
-  opacity: 0;
-}}
-.widget {{
-  position: absolute;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  transition: opacity 220ms ease;
-}}
-.widget.is-off {{
-  opacity: 0;
-  pointer-events: none;
-}}
-.widget > .chat-shell,
-.widget > .cam-frame {{
-  flex: 1;
-  min-height: 0;
-}}
-
-.panel {{
-  position: relative;
-  width: 100%;
-  color: var(--sz-text);
-  background: color-mix(in srgb, var(--sz-surface) calc(var(--sz-opacity) * 100%), transparent);
-  border: 1px solid color-mix(in srgb, var(--sz-text) 16%, transparent);
-  border-radius: 16px;
-  padding: 18px 22px;
-  overflow: hidden;
-  transition: transform 240ms ease, opacity 240ms ease;
-}}
-
-.band {{
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 4px;
-  background: var(--sz-primary);
-}}
-
-.kicker {{
-  font-size: 0.68em;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--sz-accent);
-  margin-bottom: 4px;
-}}
-
-.headline {{
-  margin: 0;
-  font-size: 1.25em;
-  font-weight: 700;
-  color: var(--sz-text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}}
-
-.subline {{
-  margin: 4px 0 0;
-  font-size: 0.9em;
-  color: color-mix(in srgb, var(--sz-text) 84%, var(--sz-surface));
-  overflow-wrap: anywhere;
-}}
-
-/* Preset: Liquid Glass */
-body.preset-glass .panel {{
-  backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
-  border: 1px solid color-mix(in srgb, var(--sz-text) 24%, transparent);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
-}}
-
-/* Preset: Broadcast Clean */
-body.preset-broadcast .panel {{
-  border-radius: 6px;
-  background: var(--sz-surface);
-  border: 1px solid color-mix(in srgb, var(--sz-primary) 55%, var(--sz-surface));
-  padding-left: 26px;
-}}
-body.preset-broadcast .band {{
-  width: 8px;
-}}
-
-/* Preset: Cyber Neon */
-body.preset-neon .panel {{
-  border-radius: 10px;
-  border: 1.5px solid var(--sz-accent);
-  box-shadow: 0 0 18px color-mix(in srgb, var(--sz-accent) 42%, transparent);
-}}
-body.preset-neon .band {{
-  background: var(--sz-accent);
-}}
-
-/* Preset: Cozy Night */
-body.preset-cozy .panel {{
-  border-radius: 24px;
-  background: color-mix(in srgb, var(--sz-surface) 90%, var(--sz-primary) 10%);
-  border: 1px solid color-mix(in srgb, var(--sz-accent) 28%, transparent);
-}}
-
-/* Preset: Minimal Pro */
-body.preset-minimal .panel {{
-  border-radius: 8px;
-  box-shadow: none;
-  border: 1px solid color-mix(in srgb, var(--sz-text) 14%, transparent);
-  padding: 14px 18px;
-}}
-body.preset-minimal .band {{
-  width: 3px;
-  background: var(--sz-accent);
-}}
-
-/* Preset: Game Matched */
-body.preset-game .panel {{
-  border-radius: 12px;
-  border: 2px solid var(--sz-primary);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.34);
-}}
-body.preset-game .band {{
-  width: 6px;
-  background: linear-gradient(180deg, var(--sz-primary), var(--sz-accent));
-}}
-
-/* Alert Box */
-.alert-row {{
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}}
-.avatar {{
-  width: 56px;
-  height: 56px;
-  border-radius: 50%;
-  object-fit: cover;
-  border: 2px solid var(--sz-primary);
-  flex: none;
-}}
-.alert-body {{ min-width: 0; flex: 1; }}
-
-/* Multi-Platform Chat */
-.chat-shell {{
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-}}
-.chat-shell:has(.chat-list:empty) {{ visibility: hidden; }}
-.chat-list {{
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  overflow: hidden;
-}}
-.chat-item {{
-  display: block;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--sz-bg) 52%, transparent);
-  text-align: left;
-  overflow-wrap: anywhere;
-}}
-.chat-tag, .chat-user {{ margin-right: 8px; }}
-.chat-tag {{
-  font-size: 0.7em;
-  font-weight: 700;
-  text-transform: uppercase;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--sz-primary);
-  color: var(--sz-text);
-  flex: none;
-}}
-.chat-user {{
-  font-weight: 700;
-  color: var(--sz-accent);
-  flex: none;
-}}
-
-/* Vertical Cam Frame */
-.cam-frame {{
-  position: relative;
-  width: 100%;
-  height: 100%;
-  border: 4px solid var(--sz-primary);
-  border-radius: 20px;
-  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--sz-accent) 45%, transparent);
-}}
-.cam-inner {{
-  width: 100%;
-  height: 100%;
-}}
-.cam-badge {{
-  position: absolute;
-  left: 16px;
-  bottom: 16px;
-  width: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  font-size: 0.85em;
-  font-weight: 700;
-}}
-.dot {{
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--sz-accent);
-}}
-
-/* Goal Bar */
-.goal-head {{
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 12px;
-  margin-bottom: 10px;
-}}
-.goal-count {{
-  font-weight: 700;
-  color: var(--sz-accent);
-  flex: none;
-}}
-.goal-track {{
-  width: 100%;
-  height: 14px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--sz-bg) 75%, transparent);
-  overflow: hidden;
-}}
-.goal-fill {{
-  height: 100%;
-  width: 35%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--sz-primary), var(--sz-accent));
-  transition: width 320ms ease;
-}}
-
-/* Now Playing */
-.music-row {{
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  text-align: left;
-}}
-.cover, .disc {{
-  width: 68px;
-  height: 68px;
-  border-radius: 10px;
-  flex: none;
-  object-fit: cover;
-  background: linear-gradient(135deg, var(--sz-primary), var(--sz-accent));
-}}
-.music-meta {{ min-width: 0; flex: 1; }}
-.music-meta .goal-track {{ margin-top: 8px; height: 8px; }}
-
-/* Chat Poll */
-.poll-options {{
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-top: 12px;
-}}
-.poll-row {{
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  text-align: left;
-}}
-.poll-row-head {{
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 0.9em;
-}}
-
-/* Starting Soon */
-.starting-card {{
-  max-width: 960px;
-  padding: 40px 48px;
-}}
-.clock {{
-  margin-top: 18px;
-  font-size: 2.1em;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--sz-accent);
-}}
-
-@media (prefers-reduced-motion: reduce) {{
-  *, *::before, *::after {{ transition: none !important; animation: none !important; }}
-}}
-"#,
-        primary = spec.colors.primary,
-        accent = spec.colors.accent,
-        bg = spec.colors.background,
-        surface = spec.colors.surface,
-        text = spec.colors.text,
-        opacity = opacity,
-        font = spec.layout.font,
-        size = spec.layout.font_size,
-        margin = spec.layout.margin,
-        align = spec.layout.align,
+        ":root {{\n  --sz-primary: {};\n  --sz-accent: {};\n  --sz-bg: {};\n  --sz-surface: {};\n  --sz-text: {};\n  \
+         --sz-opacity: {:.2};\n{title}  --sz-size: {}px;\n  --sz-margin: {}px;\n  --sz-align: {};\n}}\n\n{}",
+        colors.primary,
+        colors.accent,
+        colors.background,
+        colors.surface,
+        colors.text,
+        spec.surface_opacity.clamp(0.15, 1.0),
+        spec.layout.font_size,
+        spec.layout.margin,
+        spec.layout.align,
+        include_str!("overlay_styles.css"),
     )
+}
+
+/// A font setting as CSS: one name in quotes ("Jersey 10" is no name without them), a list as it is.
+fn font_value(font: &str) -> String {
+    match font.trim() {
+        "" => String::new(),
+        list if list.contains([',', '"', '\'']) => list.chars().filter(|c| !"{};<>".contains(*c)).collect(),
+        name => format!("\"{}\"", name.replace(['\\', '\n', '{', '}', ';', '<', '>'], "")),
+    }
 }
 
 fn render_js(kind: OverlayType, widgets: &[OverlayType]) -> String {
@@ -1584,12 +1216,16 @@ fn render_js(kind: OverlayType, widgets: &[OverlayType]) -> String {
     if (typeof s.surfaceOpacity === "number") {
       style.setProperty("--sz-opacity", String(Math.max(0.15, Math.min(1, s.surfaceOpacity / 100))));
     }
-    if (s.fontFamily) style.setProperty("--sz-font", s.fontFamily);
+    // Empty: the style's own lettering.
+    for (const [name, font] of [["--sz-title", s.titleFont], ["--sz-font", s.fontFamily]]) {
+      if (font) style.setProperty(name, /[,"']/.test(font) ? font : JSON.stringify(font));
+      else style.removeProperty(name);
+    }
     if (typeof s.fontSize === "number") style.setProperty("--sz-size", s.fontSize + "px");
     if (typeof s.safeMargin === "number") style.setProperty("--sz-margin", s.safeMargin + "px");
     if (s.align) style.setProperty("--sz-align", s.align);
     document.body.classList.toggle("solid-bg", Boolean(s.solidBackground));
-    const presets = ["glass", "broadcast", "neon", "cozy", "minimal", "game"];
+    const presets = ["poster", "comic", "arcade", "scrapbook", "film", "deco"];
     for (const p of presets) document.body.classList.remove("preset-" + p);
     if (s.preset && presets.includes(s.preset)) document.body.classList.add("preset-" + s.preset);
   }
@@ -1663,9 +1299,9 @@ fn widget_js(kind: OverlayType) -> &'static str {
   function showNext() {
     if (paused || active || queue.length === 0) return;
     active = queue.shift();
-    if (badge) badge.textContent = String(active.kind || "alert").toUpperCase();
-    if (userEl) userEl.textContent = active.user || settings.headline || "New Alert";
-    if (textEl) textEl.textContent = active.event || active.text || "";
+    if (badge) badge.textContent = active.event || settings.headline || "";
+    if (userEl) userEl.textContent = active.user || "Someone";
+    if (textEl) textEl.textContent = active.text || "";
     if (avatar) {
       if (settings.showAvatar !== false && active.avatar) {
         avatar.src = active.avatar;
@@ -1674,7 +1310,12 @@ fn widget_js(kind: OverlayType) -> &'static str {
         avatar.classList.add("hidden");
       }
     }
-    if (card) card.classList.remove("hidden");
+    if (card) {
+      // Each alert comes in anew, also one right after another.
+      card.classList.add("hidden");
+      void card.offsetWidth;
+      card.classList.remove("hidden");
+    }
     const secs = Math.max(2, Number(settings.durationSecs || 5));
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -1693,12 +1334,12 @@ fn widget_js(kind: OverlayType) -> &'static str {
     sz.onSettings((s) => {
       applyBase(s);
       if (!active && sz.preview) {
-        enqueue({ user: "ana_plays", kind: "follow", event: s.headline || "Followed the channel" });
+        enqueue({ user: "ana_plays", kind: "follow", event: "followed the channel", text: "Love the stream!" });
       }
     });
   } else {
     applyBase(settings);
-    enqueue({ user: "ana_plays", kind: "follow", event: "Followed the channel" });
+    enqueue({ user: "ana_plays", kind: "follow", event: "followed the channel" });
   }
   if (sz && typeof sz.alerts === "function") window.streamerz.alerts(enqueue);
   if (sz && typeof sz.control === "function") {
@@ -1715,9 +1356,10 @@ fn widget_js(kind: OverlayType) -> &'static str {
     const row = document.createElement("div");
     row.className = "chat-item";
     if (settings.showPlatform !== false && line.platform) {
-      const tag = document.createElement("span");
+      const tag = document.createElement("img");
       tag.className = "chat-tag";
-      tag.textContent = String(line.platform);
+      tag.alt = String(line.platform);
+      if (sz && typeof sz.logo === "function") tag.src = sz.logo(line.platform);
       row.appendChild(tag);
     }
     const name = document.createElement("span");
@@ -1759,8 +1401,8 @@ fn widget_js(kind: OverlayType) -> &'static str {
       if (typeof s.borderWidth === "number") frame.style.borderWidth = s.borderWidth + "px";
       if (typeof s.cornerRadius === "number") frame.style.borderRadius = s.cornerRadius + "px";
     }
-    if (label) label.textContent = String(s.frameLabel || "LIVE CAM");
-    if (badge) badge.classList.toggle("hidden", s.showBadge === false);
+    if (label) label.textContent = String(s.frameLabel || "");
+    if (badge) badge.classList.toggle("hidden", s.showBadge === false || !s.frameLabel);
   }
   if (sz && typeof sz.onSettings === "function") sz.onSettings(applyCam);
   else applyCam(settings);
@@ -1852,7 +1494,8 @@ fn widget_js(kind: OverlayType) -> &'static str {
             r#"
   const questionEl = document.getElementById("poll-question");
   const optionsEl = document.getElementById("poll-options");
-  let votes = [12, 19, 7];
+  // Made up in a preview only: a real poll starts with none.
+  let votes = !sz || sz.preview ? [12, 19, 7] : [0, 0, 0];
 
   function drawPoll() {
     if (questionEl) questionEl.textContent = String(settings.pollQuestion || "What should we play next?");

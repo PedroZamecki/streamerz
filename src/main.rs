@@ -250,6 +250,9 @@ pub struct Config {
     /// How the voices speak by default (the Voices of the Sounds page).
     #[serde(default)]
     voices: voice::Settings,
+    /// My look: what overlays follow until one is changed there (`core::look`).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    look: model::Obj,
     /// The live controls of each overlay as they are now (`meta.template.controls`), by group then
     /// control. Kept apart from its settings, so sharing an overlay never carries them.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
@@ -382,6 +385,7 @@ impl Default for Config {
             actions: model::ActionsFile::default(),
             globals: Map::new(),
             action_group_variables: Map::new(),
+            look: Map::new(),
             action_group_icons: Map::new(),
             template_off: Default::default(),
             action_groups: Map::new(),

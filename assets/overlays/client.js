@@ -271,6 +271,8 @@
   const streamerz = {
     settings: C.settings,
     group: C.group,
+    // The language Streamerz is in: "en-US", "pt-BR", as the browser names them.
+    lang: C.lang || "en-US",
     // True while the page handles what Test sent (made up): a page that keeps a count skips keeping it.
     testing: false,
     state: last,

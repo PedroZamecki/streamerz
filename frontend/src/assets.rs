@@ -8,6 +8,15 @@ mod lucide;
 
 /// The badges and logos the app is built with, by the path the window loads them from.
 const BUNDLED: &[(&str, &[u8])] = &[
+    ("styles/poster.png", include_bytes!("../../assets/styles/poster.png")),
+    ("styles/comic.png", include_bytes!("../../assets/styles/comic.png")),
+    ("styles/arcade.png", include_bytes!("../../assets/styles/arcade.png")),
+    (
+        "styles/scrapbook.png",
+        include_bytes!("../../assets/styles/scrapbook.png"),
+    ),
+    ("styles/film.png", include_bytes!("../../assets/styles/film.png")),
+    ("styles/deco.png", include_bytes!("../../assets/styles/deco.png")),
     (
         "badges/kick-broadcaster.svg",
         include_bytes!("../../assets/badges/kick-broadcaster.svg"),

@@ -870,23 +870,48 @@ async fn drive_frames(profile: &std::path::Path, ask: &FramesAsk, ready: impl Fn
 /// Decodes a JPEG or WebP image into a small scaled PNG using headless Chromium's `<canvas>`
 /// (local data URL only, zero network).
 pub async fn transcode_to_png(bytes: &[u8], mime: &str, max_side: u32) -> Result<Vec<u8>, String> {
-    let browser = launch(max_side.max(64), max_side.max(64), true)?;
-    let res = tokio::time::timeout(
-        Duration::from_secs(15),
-        drive_transcode(&browser.profile, bytes, mime, max_side),
-    )
-    .await
-    .unwrap_or_else(|_| Err("image decode timed out".into()));
-    browser.close(Duration::ZERO).await;
-    res
+    let script = r#"const [img] = await pictures();
+        const scale = Math.min(1, input.side / Math.max(1, img.naturalWidth, img.naturalHeight));
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        return c.toDataURL("image/png");"#;
+    canvas(script, &[(mime, bytes)], json!({"side": max_side})).await
 }
 
-async fn drive_transcode(
-    profile: &std::path::Path,
-    bytes: &[u8],
-    mime: &str,
-    max_side: u32,
-) -> Result<Vec<u8>, String> {
+/// Runs `script` in an empty page of the headless browser and gives back the picture it returns as a data
+/// address. `await pictures()` is `images` (type, bytes) decoded, `input` what it is told. Nothing of it
+/// touches the network.
+pub async fn canvas(script: &str, images: &[(&str, &[u8])], input: Value) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let addresses: Vec<String> = images
+        .iter()
+        .map(|(mime, bytes)| {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            format!("data:{mime};base64,{data}")
+        })
+        .collect();
+    let script = format!(
+        r#"(async () => {{
+            const input = {input}, addresses = {};
+            const pictures = () => Promise.all(addresses.map(src => new Promise((resolve, reject) => {{
+                const img = new Image();
+                img.onload = () => resolve(img);
+                img.onerror = () => reject("broken image");
+                img.src = src;
+            }})));
+            {script}
+        }})()"#,
+        json!(addresses)
+    );
+    let browser = launch(64, 64, true)?;
+    let done = tokio::time::timeout(Duration::from_secs(20), evaluate(&browser.profile, &script)).await;
+    browser.close(Duration::ZERO).await;
+    done.unwrap_or_else(|_| Err("image decode timed out".into()))
+}
+
+async fn evaluate(profile: &std::path::Path, script: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
     let address = devtools_address(profile).await?;
     let (mut ws, _) = tokio_tungstenite::connect_async(address)
@@ -927,40 +952,21 @@ async fn drive_transcode(
     let session = attached["sessionId"].as_str().ok_or("no page session")?.to_owned();
     let page = Some(&session);
     call!(page, "Runtime.enable", json!({}))?;
-    let data_url = format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    );
-    let expr = format!(
-        r#"new Promise((resolve, reject) => {{
-            const img = new Image();
-            img.onload = () => {{
-                const scale = Math.min(1, {max_side} / Math.max(1, img.naturalWidth, img.naturalHeight));
-                const w = Math.max(1, Math.round(img.naturalWidth * scale));
-                const h = Math.max(1, Math.round(img.naturalHeight * scale));
-                const c = document.createElement('canvas');
-                c.width = w; c.height = h;
-                c.getContext('2d').drawImage(img, 0, 0, w, h);
-                resolve(c.toDataURL('image/png').split(',')[1] || '');
-            }};
-            img.onerror = () => reject('broken image');
-            img.src = {};
-        }})"#,
-        serde_json::to_string(&data_url).unwrap_or_default()
-    );
     let eval = call!(
         page,
         "Runtime.evaluate",
-        json!({"expression": expr, "awaitPromise": true, "returnByValue": true})
+        json!({"expression": script, "awaitPromise": true, "returnByValue": true})
     )?;
     let _ = call!(none, "Browser.close", json!({}));
-    let b64 = eval["result"]["value"]
+    let data = eval["result"]["value"]
         .as_str()
-        .filter(|s| !s.is_empty())
+        .and_then(|address| address.split_once("base64,"))
+        .map(|(_, data)| data)
+        .filter(|data| !data.is_empty())
         .ok_or("could not decode image")?;
     base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|_| "invalid decoded PNG".into())
+        .decode(data)
+        .map_err(|_| "the browser gave back a broken picture".into())
 }
 
 #[cfg(test)]

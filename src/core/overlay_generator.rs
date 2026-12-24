@@ -123,6 +123,22 @@ pub struct ExtractedPalette {
     pub note: String,
 }
 
+/// The colours an overlay starts with: its style's, with the main and second colour of My look when they are set.
+pub fn starting_palette(config: &crate::Config, preset: Preset) -> Colors {
+    let mut colors = preset.verified_palette();
+    let mut own = false;
+    for (key, role) in [("main", Role::Primary), ("second", Role::Accent)] {
+        if let Some(hex) = config.look.get(key).and_then(Value::as_str) {
+            colors.set(role, hex.to_owned());
+            own = true;
+        }
+    }
+    match own {
+        true => fix_palette_contrast(&colors, preset, preset.default_opacity(), true, Some(Role::Text)),
+        false => colors,
+    }
+}
+
 /// Resolved Streamerz desktop/zinc palette mapped directly to the five overlay roles.
 pub fn theme_palette(config: &crate::Config) -> ExtractedPalette {
     let appearance = crate::host::appearance(config);
@@ -1234,8 +1250,8 @@ struct Draft {
 }
 
 impl Draft {
-    fn new(id: String, theme: ExtractedPalette) -> Self {
-        let preset = Preset::Glass;
+    fn new(id: String, config: &crate::Config) -> Self {
+        let preset = Preset::Poster;
         Self {
             id,
             rev: 1,
@@ -1246,8 +1262,8 @@ impl Draft {
             source_ref: None,
             thumbnail_ref: None,
             extract_state: "ready".into(),
-            colors: theme.colors,
-            filled: theme.filled,
+            colors: starting_palette(config, preset),
+            filled: Vec::new(),
             palette_undo: Vec::new(),
             preset,
             surface_opacity: preset.default_opacity(),
@@ -1498,7 +1514,7 @@ pub fn customize_overlay_with_ai(engine: &Rc<Engine>, id: &str) -> Result<Value,
             "draftRef": clean,
             "draftRev": 1,
             "colors": extracted.colors,
-            "preset": Preset::Glass.id(),
+            "preset": Preset::Poster.id(),
             "type": OverlayType::Alerts.id(),
             "layout": layout,
             "requires": meta.template.requires,
@@ -1574,8 +1590,7 @@ fn ensure_draft(engine: &Rc<Engine>, wanted: Option<&str>) -> String {
         }
     }
     let id = next_id("draft");
-    let theme = theme_palette(&engine.config());
-    let draft = Draft::new(id.clone(), theme);
+    let draft = Draft::new(id.clone(), &engine.config());
     DRAFTS.with_borrow_mut(|map| {
         while map.len() >= MAX_DRAFTS {
             if let Some(oldest) = map.keys().next().cloned() {
@@ -1784,8 +1799,7 @@ pub fn act(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     let req_id = value["requestId"].as_str().map(str::to_owned);
     if action == "begin" {
         let id = next_id("draft");
-        let theme = theme_palette(&engine.config());
-        let draft = Draft::new(id.clone(), theme);
+        let draft = Draft::new(id.clone(), &engine.config());
         let rev = draft.rev;
         DRAFTS.with_borrow_mut(|map| {
             while map.len() >= MAX_DRAFTS {
@@ -2093,6 +2107,7 @@ pub fn act(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
             let changes = value.get("changes").unwrap_or(value);
             let mut rev = 0;
             let mut err: Option<String> = None;
+            let config = engine.config();
             DRAFTS.with_borrow_mut(|m| {
                 let Some(d) = m.get_mut(&draft_id) else {
                     err = Some("generator draft not found".into());
@@ -2127,6 +2142,10 @@ pub fn act(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
                 if let Some(preset_str) = changes["preset"].as_str() {
                     match Preset::parse(preset_str) {
                         Some(preset) => {
+                            // The colours come with the style until the person picks their own.
+                            if d.colors == starting_palette(&config, d.preset) {
+                                d.colors = starting_palette(&config, preset);
+                            }
                             d.preset = preset;
                             if changes.get("surfaceOpacity").is_none() {
                                 d.surface_opacity = preset.default_opacity();
@@ -2387,7 +2406,7 @@ pub async fn mcp_palette(engine: &Rc<Engine>, req: &Value) -> Result<Value, Stri
         .filter(|s| !s.is_empty())
         .map(|s| Preset::parse(s).ok_or_else(|| format!("unknown preset {s}")))
         .transpose()?
-        .unwrap_or(Preset::Glass);
+        .unwrap_or(Preset::Poster);
     let solid = req["solidBackground"].as_bool().unwrap_or(false);
     let opacity = req["surfaceOpacity"]
         .as_f64()
@@ -2515,8 +2534,8 @@ pub async fn mcp_generate(engine: &Rc<Engine>, req: &Value) -> Result<Value, Str
         .filter(|s| !s.is_empty())
         .map(|s| Preset::parse(s).ok_or_else(|| format!("unknown preset {s}")))
         .transpose()?
-        .unwrap_or(Preset::Glass);
-    let mut colors = theme_palette(&engine.config()).colors;
+        .unwrap_or(Preset::Poster);
+    let mut colors = starting_palette(&engine.config(), preset);
     if let Some(c_obj) = req.get("colors").and_then(Value::as_object) {
         for (k, v) in c_obj {
             let role = Role::parse(k).ok_or_else(|| format!("unknown color role {k}"))?;
@@ -2651,7 +2670,7 @@ mod tests {
             surface: "#000000".into(),
             text: "#747474".into(), // 116 -> ~4.49:1 on #000000
         };
-        let checks = evaluate_contrast(&fail_colors, Preset::Broadcast, 1.0, true);
+        let checks = evaluate_contrast(&fail_colors, Preset::Comic, 1.0, true);
         let text_on_bg = checks
             .iter()
             .find(|c| c.foreground == Role::Text && c.background == Role::Background)
@@ -2666,7 +2685,7 @@ mod tests {
             text: "#757575".into(), // 117 -> ~4.56:1 on #000000
             ..fail_colors.clone()
         };
-        let checks_pass = evaluate_contrast(&pass_colors, Preset::Broadcast, 1.0, true);
+        let checks_pass = evaluate_contrast(&pass_colors, Preset::Comic, 1.0, true);
         let text_on_bg_pass = checks_pass
             .iter()
             .find(|c| c.foreground == Role::Text && c.background == Role::Background)
@@ -2675,7 +2694,7 @@ mod tests {
         assert!(text_on_bg_pass.ratio.unwrap() >= 4.5);
 
         // Translucent glass over live video (solid_background = false) must report "unknown" (Depends on scene).
-        let glass_checks = evaluate_contrast(&pass_colors, Preset::Glass, 0.78, false);
+        let glass_checks = evaluate_contrast(&pass_colors, Preset::Poster, 0.78, false);
         let text_on_surface = glass_checks
             .iter()
             .find(|c| c.foreground == Role::Text && c.background == Role::Surface)
@@ -2684,7 +2703,7 @@ mod tests {
         assert!(text_on_surface.ratio.is_none());
 
         // Solid background composites surface and proves contrast.
-        let solid_checks = evaluate_contrast(&pass_colors, Preset::Glass, 0.78, true);
+        let solid_checks = evaluate_contrast(&pass_colors, Preset::Poster, 0.78, true);
         let text_on_solid = solid_checks
             .iter()
             .find(|c| c.foreground == Role::Text && c.background == Role::Surface)
@@ -2693,8 +2712,8 @@ mod tests {
         assert!(text_on_solid.ratio.is_some());
 
         // Fix contrast resolves the failing pair cleanly.
-        let fixed = fix_palette_contrast(&fail_colors, Preset::Broadcast, 1.0, true, None);
-        let after = evaluate_contrast(&fixed, Preset::Broadcast, 1.0, true);
+        let fixed = fix_palette_contrast(&fail_colors, Preset::Comic, 1.0, true, None);
+        let after = evaluate_contrast(&fixed, Preset::Comic, 1.0, true);
         assert!(
             after.iter().all(|c| c.state == "pass"),
             "all pairs pass after fix: {after:?}"
@@ -2781,6 +2800,105 @@ mod tests {
         });
     }
 
+    fn decoded(file: &groups::File) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(&file.content).unwrap()
+    }
+
+    /// Writes every style's pages for `dev/styles.mjs` to photograph: `STYLES_OUT=dir cargo test write_the_styles -- --ignored`.
+    #[test]
+    #[ignore = "writes files for dev/styles.mjs"]
+    fn write_the_styles() {
+        let out = std::path::PathBuf::from(std::env::var_os("STYLES_OUT").expect("STYLES_OUT says where"));
+        for (preset, kind) in Preset::ALL
+            .iter()
+            .flat_map(|preset| OverlayType::ALL.map(|kind| (*preset, kind)))
+        {
+            let mut layout = Layout::for_type(kind, None);
+            (layout.width, layout.height) = kind.aspect_dimensions(false);
+            let built = overlay_templates::build(&BuildSpec {
+                name: kind.default_name().into(),
+                kind,
+                preset,
+                colors: preset.verified_palette(),
+                layout,
+                solid_background: kind == OverlayType::Starting,
+                surface_opacity: preset.default_opacity(),
+                extras: BTreeMap::new(),
+            });
+            let folder = out.join(format!("{}-{}", preset.id(), kind.id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            for file in &built.meta.files {
+                std::fs::write(folder.join(&file.name), decoded(file)).unwrap();
+            }
+            let page = &built.meta.template.pages[0];
+            let about = json!({"settings": built.values, "width": page.width, "height": page.height});
+            std::fs::write(folder.join("about.json"), about.to_string()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_overlay_starts_in_its_style_s_colours_and_my_look_s() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions": []}));
+            let begun = act(&e, &json!({"action": "begin", "value": {}})).unwrap();
+            let id = begun["entityId"].as_str().unwrap().to_owned();
+            let after = |changes: Value| {
+                let patch = json!({"action": "patch", "value": {"draftId": id, "changes": changes}});
+                act(&e, &patch).unwrap();
+                read(&e, &json!({"draftId": id})).unwrap()["colors"].clone()
+            };
+            let colours = |preset: Preset| serde_json::to_value(preset.verified_palette()).unwrap();
+            assert_eq!(after(json!({"preset": "deco"})), colours(Preset::Deco));
+            assert_eq!(
+                after(json!({"preset": "neon"})),
+                colours(Preset::Arcade),
+                "the old names work"
+            );
+            // Colours the person picked stay when the style changes.
+            let mine = after(json!({"colors": {"primary": "#ff00aa"}}));
+            assert_eq!(after(json!({"preset": "comic"})), mine);
+            // My look's colours go in, and what is written over them stays readable.
+            e.change(|config| config.look = json!({"main": "#101010"}).as_object().unwrap().clone());
+            let own = starting_palette(&e.config(), Preset::Poster);
+            assert_eq!(own.primary, "#101010");
+            assert_eq!(own.accent, Preset::Poster.verified_palette().accent);
+        });
+    }
+
+    #[test]
+    fn a_font_goes_into_the_page_as_one_name_and_empty_is_the_style_s() {
+        let css = |font: &str| {
+            let mut layout = Layout::for_type(OverlayType::Goal, None);
+            layout.font = font.into();
+            let spec = BuildSpec {
+                name: "Goal".into(),
+                kind: OverlayType::Goal,
+                preset: Preset::Arcade,
+                colors: Preset::Arcade.verified_palette(),
+                layout,
+                solid_background: false,
+                surface_opacity: 1.0,
+                extras: BTreeMap::new(),
+            };
+            let files = overlay_templates::build(&spec).meta.files;
+            let file = files.iter().find(|f| f.name == "style.css").unwrap();
+            String::from_utf8(decoded(file)).unwrap()
+        };
+        assert!(!css("").contains("--sz-title:"));
+        assert!(css("Jersey 10").contains("--sz-title: \"Jersey 10\";"));
+        assert!(css("Inter, sans-serif").contains("--sz-title: Inter, sans-serif;"));
+        assert!(!css("x;} body{display:none").contains("body{display"));
+        // The lettering of every style comes with Streamerz.
+        let known: Vec<&str> = crate::core::fonts::names().collect();
+        for line in css("").lines().filter(|line| line.contains("--own-")) {
+            for name in line.split('"').skip(1).step_by(2) {
+                assert!(known.contains(&name), "{name} is not in the font library");
+            }
+        }
+    }
+
     #[test]
     fn a_full_page_holds_its_widgets_each_in_its_own_box_with_its_own_switch() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2792,7 +2910,7 @@ mod tests {
             let spec = BuildSpec {
                 name: "Layout".into(),
                 kind: OverlayType::Page,
-                preset: Preset::Neon,
+                preset: Preset::Arcade,
                 colors: theme_palette(&e.config()).colors,
                 layout: Layout::for_type(OverlayType::Page, None),
                 solid_background: false,
@@ -2926,7 +3044,7 @@ mod tests {
             let orig_primary = view["colors"]["primary"].as_str().unwrap().to_owned();
             act(
                 &e,
-                &json!({"action": "patch", "itemId": draft_id, "value": {"changes": {"colors": {"primary": "#ff00aa"}, "type": "alerts", "preset": "neon"}}}),
+                &json!({"action": "patch", "itemId": draft_id, "value": {"changes": {"colors": {"primary": "#ff00aa"}, "type": "alerts", "preset": "arcade"}}}),
             )
             .unwrap();
             let edited = read(&e, &json!({"draftId": draft_id})).unwrap();
@@ -2955,13 +3073,13 @@ mod tests {
                 .any(|action| action["id"] == "prepare_ai"));
             let prepared = act(&e, &json!({"action": "prepare_ai", "itemId": draft_id, "value": {}})).unwrap();
             assert_eq!(prepared["brief"]["type"], "alerts");
-            assert_eq!(prepared["brief"]["preset"], "neon");
+            assert_eq!(prepared["brief"]["preset"], "arcade");
             assert_eq!(prepared["intent"]["op"], "ask");
             let assistant_view = crate::core::ai_assistant::read(&e, &json!({}));
             assert_eq!(assistant_view["draft"]["brief"], true);
             assert!(assistant_view["draft"]["text"]
                 .as_str()
-                .is_some_and(|text| text.contains("neon")));
+                .is_some_and(|text| text.contains("arcade")));
 
             // Create overlay cleanly.
             let created = act(

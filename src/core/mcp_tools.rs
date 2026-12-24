@@ -191,6 +191,8 @@ const MIXED: &[&str] = &[
     "kick_follows",
     "overlay_preview",
     "overlay_generate",
+    "overlay_look",
+    "overlay_art",
     "overlay_history",
     "obs_transitions",
     "obs_lighter",
@@ -326,6 +328,8 @@ pub fn classify(name: &str, args: &Value) -> Class {
         // Drawn by a browser with no window from the overlay's own files or the scene's layout: never the
         // screen, a camera or what OBS shows.
         "obs_stage_shot" | "overlay_shot" | "overlay_frames" => return Class::Allow,
+        "overlay_look" if args["set"].is_null() && args["everywhere"] != true => return Class::Allow,
+        "overlay_art" if !args["query"].is_null() => return Class::Allow,
         "overlay_palette"
             if args["source"] == "image" || args["path"].as_str().is_some_and(|path| !path.trim().is_empty()) =>
         {

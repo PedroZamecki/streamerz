@@ -66,6 +66,33 @@ macro_rules! theme {
     };
 }
 
+// A set made with the kit: every page is the kit's one page, which reads its own name from the address. Only the
+// look (theme.js, theme.css and its pictures) is in the set's folder.
+macro_rules! set {
+    ($slug:literal, pages $extra:tt $(, $file:literal)*) => {
+        set!(@ $slug, ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", "background-vertical", "starting-vertical", "brb-vertical", "ending-vertical", "frame-vertical", "corner-vertical", "labels-vertical", "alerts-vertical", "chat-vertical"], $extra, [$($file),*])
+    };
+    ($slug:literal $(, $file:literal)*) => {
+        set!(@ $slug, ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", "background-vertical", "starting-vertical", "brb-vertical", "ending-vertical", "frame-vertical", "corner-vertical", "labels-vertical", "alerts-vertical", "chat-vertical"], [], [$($file),*])
+    };
+    (@ $slug:literal, [$($page:literal),*], [$($more:literal),*], [$($file:literal),*]) => {
+        Example {
+            slug: $slug,
+            files: &[
+                ("template.json", include_bytes!(concat!("../assets/examples/", $slug, "/template.json"))),
+                $((concat!("files/", $page, ".html"), include_bytes!("../assets/examples/kit/page.html")),)*
+                $((concat!("files/", $more, ".html"), include_bytes!("../assets/examples/kit/page.html")),)*
+                ("files/kit.js", include_bytes!("../assets/examples/kit/kit.js")),
+                ("files/kit.css", include_bytes!("../assets/examples/kit/kit.css")),
+                ("files/scenes.json", include_bytes!("../assets/examples/kit/scenes.json")),
+                ("files/instagram.svg", include_bytes!("../assets/examples/kit/instagram.svg")),
+                ("files/x.svg", include_bytes!("../assets/examples/kit/x.svg")),
+                $((concat!("files/", $file), include_bytes!(concat!("../assets/examples/", $slug, "/files/", $file))),)*
+            ],
+        }
+    };
+}
+
 /// In the order they are listed: the simplest to read first.
 pub const ALL: &[Example] = &[
     example!("clock", "index.html"),
@@ -101,6 +128,51 @@ pub const ALL: &[Example] = &[
         "studio.js",
         "style.css"
     ),
+    set!(
+        "theme-doodles",
+        "theme.js",
+        "theme.css",
+        "CREDITS.txt",
+        "cursor.svg",
+        "doodles.json"
+    ),
+    set!(
+        "theme-naturalist",
+        "theme.js",
+        "theme.css",
+        "CREDITS.txt",
+        "amanita.webp",
+        "bird.webp",
+        "blue.webp",
+        "coreopsis.webp",
+        "crumpled.webp",
+        "nemophila.webp",
+        "pineapple.webp",
+        "plain.webp",
+        "poppy.webp",
+        "roses.webp",
+        "teal.webp"
+    ),
+    set!(
+        "theme-arcana",
+        "theme.js",
+        "theme.css",
+        "CREDITS.txt",
+        "ace.webp",
+        "chariot.webp",
+        "cups.webp",
+        "empress.webp",
+        "fool.webp",
+        "hermit.webp",
+        "magician.webp",
+        "moon.webp",
+        "priestess.webp",
+        "raven.webp",
+        "six.webp",
+        "strength.webp",
+        "wands.webp"
+    ),
+    set!("theme-tiny-town", pages ["townsfolk", "townsfolk-vertical"], "theme.js", "theme.css", "CREDITS.txt", "tiles.png"),
     theme!("theme-matrix"),
     theme!("theme-afterglow"),
     theme!("theme-meadow"),

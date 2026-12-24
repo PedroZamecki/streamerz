@@ -1062,15 +1062,30 @@ impl Engine {
     /// Run `f` on the config, and save it soon (once for a burst of changes).
     pub fn change(self: &Rc<Self>, f: impl FnOnce(&mut Config)) {
         // Overlay pages follow their group's settings: only looked at while one listens.
-        let before = self
-            .listening_to("Settings")
-            .then(|| self.cfg.borrow().action_group_variables.clone());
+        let before = self.listening_to("Settings").then(|| {
+            (
+                self.cfg.borrow().action_group_variables.clone(),
+                self.cfg.borrow().look.clone(),
+            )
+        });
         self.cfg.send_modify(f);
         crate::twitch::use_app(&self.cfg.borrow());
-        if let Some(before) = before {
+        if let Some((before, look)) = before {
             let c = self.cfg.borrow();
-            for (group, values) in &c.action_group_variables {
-                if before.get(group) != Some(values) {
+            let followers = match look == c.look {
+                true => Vec::new(),
+                false => crate::core::look::followers(&c),
+            };
+            let changed = c
+                .action_group_variables
+                .iter()
+                .filter(|(group, values)| before.get(*group) != Some(*values));
+            let mut groups: Vec<&String> = changed.map(|(group, _)| group).collect();
+            groups.extend(followers.iter().map(|(group, _)| group));
+            groups.sort();
+            groups.dedup();
+            for group in groups {
+                {
                     self.emit("Settings", group, || crate::overlays::settings(&c, group));
                     // Preview pages follow the saved values with the editor's draft over them.
                     let draft = self.overlay_draft(group);

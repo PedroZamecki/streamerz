@@ -385,7 +385,7 @@ impl OverlayGeneratorPage {
         );
         let surface = hex_to_hsla(colors["surface"].as_str().unwrap_or("#27272a"), cx.theme().muted);
         let text = hex_to_hsla(colors["text"].as_str().unwrap_or("#f4f4f5"), cx.theme().foreground);
-        let preset = self.model["preset"].as_str().unwrap_or("glass");
+        let preset = self.model["preset"].as_str().unwrap_or("film");
         let kind = self.model["type"].as_str().unwrap_or("alerts");
         let solid = self.model["solidBackground"] == true;
         let opacity = (self.model["surfaceOpacity"].as_f64().unwrap_or(78.0) / 100.0).clamp(0.15, 1.0) as f32;
@@ -395,42 +395,39 @@ impl OverlayGeneratorPage {
         if kind == "page" {
             return self.page_preview(card_bg, primary, accent, if solid { Some(bg) } else { None }, cx);
         }
-        let radius = match preset {
-            "broadcast" => 6.,
-            "cozy" => 20.,
-            "minimal" => 8.,
-            _ => 12.,
-        };
-        let border_col = match preset {
-            "neon" => accent,
-            "game" => primary,
-            _ => text.opacity(0.22),
+        // The edge of each style: the page itself has the lettering and the material too.
+        let (radius, border, border_col) = match preset {
+            "comic" => (8., 3., text),
+            "arcade" => (0., 3., text),
+            "deco" => (0., 2., accent),
+            "film" | "scrapbook" | "poster" => (0., 0., text),
+            _ => (0., 1., text),
         };
         let kicker = match kind {
-            "chat" => "MULTI-PLATFORM CHAT",
-            "camera" => "LIVE CAM",
-            "goal" => "FOLLOWER GOAL",
-            "music" => "NOW PLAYING",
-            "poll" => "CHAT POLL",
-            "starting" => "STARTING SOON",
-            _ => "NEW FOLLOW",
+            "chat" => tr("overlays.generate.shown.chat"),
+            "camera" => tr("overlays.generate.shown.camera"),
+            "goal" => tr("overlays.generate.shown.goal"),
+            "music" => tr("overlays.generate.shown.music"),
+            "poll" => tr("overlays.generate.shown.poll"),
+            "starting" => tr("overlays.generate.shown.starting"),
+            _ => tr("overlays.generate.shown.alerts"),
         };
         let headline = match (kind, sample_id) {
             (_, "long_name") => "Alexandria_VeryLongStreamerHandle_2026",
-            ("chat", _) => "ana_plays: Audio and overlay look crisp!",
-            ("camera", _) => "1080 x 1920 Portrait Frame",
-            ("goal", _) => "42 / 100 Followers (42%)",
-            ("music", _) => "Midnight Broadcast",
-            ("poll", _) => "What should we play next?",
+            ("chat", _) => tr("overlays.generate.shown.chat_line"),
+            ("camera", _) => "1080 x 1920",
+            ("goal", _) => "42 / 100 (42%)",
+            ("music", _) => "Garota de Ipanema",
+            ("poll", _) => tr("overlays.generate.shown.poll_line"),
             ("starting", _) => "05:00",
-            (_, "burst") => "x5 Gifted Subs from Leo Martins",
-            _ => "ana_plays followed the channel",
+            (_, "burst") => "Leo Martins x5",
+            _ => "ana_plays",
         };
         let subline = match kind {
-            "music" => "Streamerz FM",
-            "poll" => "1. Ranked match (52%)  2. Viewer games (48%)",
-            "starting" => "Grab a drink, we are going live shortly.",
-            _ => "Preview only",
+            "music" => "Tom Jobim",
+            "poll" => tr("overlays.generate.shown.poll_answers"),
+            "starting" => tr("overlays.generate.shown.starting_line"),
+            _ => tr("overlays.generate.shown.only"),
         };
 
         div()
@@ -449,12 +446,12 @@ impl OverlayGeneratorPage {
                     .w_full()
                     .max_w(px(460.))
                     .rounded(px(radius))
-                    .border_1()
+                    .border(px(border))
                     .border_color(border_col)
                     .bg(card_bg)
                     .overflow_hidden()
                     .flex()
-                    .child(div().w(px(if preset == "broadcast" { 8. } else { 4. })).bg(primary))
+                    .when(preset == "poster", |card| card.child(div().w(px(18.)).bg(primary)))
                     .child(
                         div()
                             .flex_1()
@@ -860,48 +857,22 @@ impl OverlayGeneratorPage {
         }
 
         // Right: Sample preview + 6-tile Style Preset Gallery
-        let selected_preset = self.model["preset"].as_str().unwrap_or("glass");
+        let selected_preset = self.model["preset"].as_str().unwrap_or("film");
         let mut preset_grid = div().flex().flex_wrap().gap(px(SPACE_SM));
         for (idx, preset) in self.model["presets"].as_array().into_iter().flatten().enumerate() {
             let pid = preset["id"].as_str().unwrap_or_default().to_owned();
             let label = preset["label"].as_str().unwrap_or_default().to_owned();
             let active = pid == selected_preset;
             let pick_id = pid.clone();
-            let pcolors = &preset["colors"];
-            let c_bg = hex_to_hsla(pcolors["background"].as_str().unwrap_or("#18181b"), cx.theme().muted);
-            let c_surf = hex_to_hsla(pcolors["surface"].as_str().unwrap_or("#27272a"), cx.theme().muted);
-            let c_pri = hex_to_hsla(pcolors["primary"].as_str().unwrap_or("#6366f1"), cx.theme().primary);
-            let c_acc = hex_to_hsla(pcolors["accent"].as_str().unwrap_or("#22d3ee"), cx.theme().primary);
-            let c_txt = hex_to_hsla(pcolors["text"].as_str().unwrap_or("#fafafa"), cx.theme().foreground);
-            let thumb = div()
+            // The style itself in its own colours (`dev/styles.mjs` draws them).
+            let thumb = img(SharedString::from(format!("styles/{pid}.png")))
                 .w_full()
-                .h(px(28.))
-                .rounded(px(4.))
-                .bg(c_bg)
-                .border_1()
-                .border_color(theme::row_border(cx))
-                .p(px(4.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(div().w(px(3.)).h_full().rounded(px(2.)).bg(c_pri))
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .rounded(px(3.))
-                        .bg(c_surf)
-                        .px(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().w(px(38.)).h(px(4.)).rounded(px(2.)).bg(c_txt))
-                        .child(div().size(px(8.)).rounded_full().bg(c_acc)),
-                );
+                .h(px(122.))
+                .rounded(px(4.));
             preset_grid = preset_grid.child(
                 div()
                     .id(("gen-preset-tile", idx))
-                    .w(px(164.))
+                    .w(px(234.))
                     .p(px(SPACE_SM))
                     .rounded(px(6.))
                     .border_1()
@@ -1588,7 +1559,8 @@ impl Render for OverlayGeneratorPage {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .child(body),
+                    // Room for the scrollbar beside what it scrolls.
+                    .child(div().w_full().pr(px(SPACE_MD)).child(body)),
             )
             .child(footer)
     }
