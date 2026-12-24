@@ -171,6 +171,9 @@ pub fn start() {
         let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), body);
         keep(&dir, "crash-", ".txt", KEEP_CRASHES);
     }
+    // A fault writes its last words there (`comeback.rs`): they are of the last run only.
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(dir.join("stderr.log"));
     let _ = std::fs::write(&running, std::process::id().to_string());
     if let Ok(old) = std::fs::read(&latest) {
         if !old.is_empty() {

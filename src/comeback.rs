@@ -91,7 +91,7 @@ pub fn start(logs: &Path) {
         #[cfg(windows)]
         {
             windows_restart(true);
-            faults::watch();
+            faults::watch(logs);
         }
         READY.store(true, Ordering::Relaxed);
     }
@@ -294,16 +294,20 @@ mod faults {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::AtomicPtr;
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, WriteFile, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL};
     use windows_sys::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW};
 
     /// The program and its two command lines, made at start: nothing is allocated once it failed.
     static EXE: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
     static SHOWN: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
     static HIDDEN: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
+    /// Where its last words go: the next start puts them in its report (`crash.rs`).
+    static WORDS: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
 
-    pub fn watch() {
+    pub fn watch(logs: &Path) {
         let Some(exe) = crate::update::exe() else { return };
         // Kept for as long as the program runs. Windows may write in a command line, so each is its own.
         let keep = |text: &std::ffi::OsStr| Vec::leak(text.encode_wide().chain([0]).collect()).as_mut_ptr();
@@ -315,11 +319,54 @@ mod faults {
         EXE.store(keep(exe.as_os_str()), Ordering::Release);
         SHOWN.store(all(false), Ordering::Release);
         HIDDEN.store(all(true), Ordering::Release);
+        WORDS.store(keep(logs.join("stderr.log").as_os_str()), Ordering::Release);
         // SAFETY: the filter lives as long as the program.
         unsafe { SetUnhandledExceptionFilter(Some(fault)) };
     }
 
-    unsafe extern "system" fn fault(_: *const EXCEPTION_POINTERS) -> i32 {
+    /// Text on the stack: nothing may be allocated.
+    struct Words([u8; 160], usize);
+
+    impl std::fmt::Write for Words {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let room = self.0.get_mut(self.1..self.1 + text.len()).ok_or(std::fmt::Error)?;
+            room.copy_from_slice(text.as_bytes());
+            self.1 += text.len();
+            Ok(())
+        }
+    }
+
+    unsafe fn last_words(about: *const EXCEPTION_POINTERS) {
+        use std::fmt::Write;
+        let what = &*(*about).ExceptionRecord;
+        let mut words = Words([0; 160], 0);
+        let _ = writeln!(
+            words,
+            "Fault {:#x} at {:#x}, Streamerz is at {:#x}",
+            what.ExceptionCode as u32,
+            what.ExceptionAddress as usize,
+            GetModuleHandleW(std::ptr::null()) as usize
+        );
+        let path = WORDS.load(Ordering::Acquire);
+        let none = std::ptr::null();
+        let file = CreateFileW(
+            path,
+            GENERIC_WRITE,
+            0,
+            none,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if file != INVALID_HANDLE_VALUE {
+            WriteFile(file, words.0.as_ptr(), words.1 as u32, &mut 0, std::ptr::null_mut());
+            CloseHandle(file);
+        }
+    }
+
+    unsafe extern "system" fn fault(about: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows hands over what failed; the text is made on the stack.
+        unsafe { last_words(about) };
         if READY.swap(false, Ordering::SeqCst) {
             let line = if crate::host::attached() { &SHOWN } else { &HIDDEN };
             // SAFETY: texts that end in a null and are never freed; the two structures are plain data.
@@ -344,6 +391,9 @@ mod faults {
                     CloseHandle(made.hProcess);
                     // Windows would start one too.
                     windows_restart(false);
+                    // Ends here and now. Windows' own report would keep this one, and the port and files the
+                    // replacement waits for, some three seconds more.
+                    return 1;
                 }
             }
         }

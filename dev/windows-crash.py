@@ -86,7 +86,7 @@ def main():
         for key in ("STREAMERZ_CONFIG", "STREAMERZ_DEV"):
             env.pop(key, None)
         quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-        fake = subprocess.Popen([sys.executable, str(Path(__file__).with_name("fake_obs.py")), "--port", str(obs)], **quiet)
+        fake = subprocess.Popen([sys.executable, "-P", str(Path(__file__).with_name("fake_obs.py")), "--port", str(obs)], **quiet)
 
         def answers():
             try:
@@ -102,7 +102,7 @@ def main():
         try:
             pid = subprocess.Popen([str(binary), "--hidden"], env=env, **quiet).pid
             ready(pid)
-            time.sleep(5)
+            time.sleep(12)  # it gives back what starting took after 8
             began, before = time.monotonic(), harness.windows_use(pid)
             time.sleep(10)
             after = harness.windows_use(pid)
@@ -117,7 +117,10 @@ def main():
                 if "--hidden" not in line or "--after-crash" not in line:
                     raise RuntimeError(f"FAILED: started with {line}")
                 print(f"crash {n + 1}: back after {back:.1f} s, with OBS after {time.monotonic() - began:.1f} s", flush=True)
-            print(f"{len(list(Path(folder).glob('**/logs/crash-*.txt')))} crash reports", flush=True)
+            reports = list(Path(folder).glob("**/logs/crash-*.txt"))
+            print(f"{len(reports)} crash reports", flush=True)
+            if len(reports) != 3 or not all("Fault 0xc0000005 at 0x10," in report.read_text(encoding="utf-8") for report in reports):
+                raise RuntimeError("FAILED: a report doesn't say where it failed")
             fault(pid)
             until("the last one ends", lambda: running(binary)[0] is None)
             time.sleep(4)
