@@ -83,51 +83,53 @@ pub fn room(spots: &[Spot], had: Option<Room>, scale: f32, window: (i32, i32)) -
     Some(had.filter(fits).unwrap_or(new))
 }
 
+/// For each pixel of a side: the first one it is made of, and how much of each.
+fn weights(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+    let ratio = from as f32 / to as f32;
+    let reach = ratio.max(1.);
+    let one = |at: usize| {
+        let middle = (at as f32 + 0.5) * ratio - 0.5;
+        let first = (middle - reach).ceil().max(0.) as usize;
+        let last = ((middle + reach).floor() as usize).min(from - 1).max(first);
+        let all: Vec<f32> = (first..=last)
+            .map(|at| (1. - (at as f32 - middle).abs() / reach).max(1e-6))
+            .collect();
+        let sum: f32 = all.iter().sum();
+        (first, all.iter().map(|part| part / sum).collect())
+    };
+    (0..to).map(one).collect()
+}
+
 /// An image as large as it is shown, its colours as strong as they cover.
 fn fit(of: &Newest, width: usize, height: usize) -> Vec<u8> {
-    /// For each pixel of a side: the first one it is made of, and how much of each.
-    fn weights(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
-        let ratio = from as f32 / to as f32;
-        let reach = ratio.max(1.);
-        let one = |at: usize| {
-            let middle = (at as f32 + 0.5) * ratio - 0.5;
-            let first = (middle - reach).ceil().max(0.) as usize;
-            let last = ((middle + reach).floor() as usize).min(from - 1).max(first);
-            let all: Vec<f32> = (first..=last)
-                .map(|at| (1. - (at as f32 - middle).abs() / reach).max(1e-6))
-                .collect();
-            let sum: f32 = all.iter().sum();
-            (first, all.iter().map(|part| part / sum).collect())
-        };
-        (0..to).map(one).collect()
+    /// What `parts` of the pixels come to.
+    fn sum<'a>(parts: &[f32], pixels: impl Iterator<Item = &'a [f32; 4]>) -> [f32; 4] {
+        let mut sum = [0f32; 4];
+        for (part, pixel) in parts.iter().zip(pixels) {
+            for (to, from) in sum.iter_mut().zip(pixel) {
+                *to += from * part;
+            }
+        }
+        sum
     }
     let (wide, high) = (of.width as usize, of.height as usize);
     let across = weights(wide, width);
     let mut rows = Vec::with_capacity(high * width);
+    let mut strong = Vec::with_capacity(wide);
     for row in of.bytes.chunks_exact(wide * 4).take(high) {
-        let pixels = row.as_chunks::<4>().0;
-        for (first, parts) in &across {
-            let mut sum = [0f32; 4];
-            for (pixel, part) in pixels[*first..].iter().zip(parts) {
-                let cover = f32::from(pixel[3]) * part;
-                for n in 0..3 {
-                    sum[n] += f32::from(pixel[n]) * cover / 255.;
-                }
-                sum[3] += cover;
-            }
-            rows.push(sum);
-        }
+        strong.clear();
+        strong.extend(row.as_chunks::<4>().0.iter().map(|pixel| {
+            let [blue, green, red, alpha] = pixel.map(f32::from);
+            let cover = alpha / 255.;
+            [blue * cover, green * cover, red * cover, alpha]
+        }));
+        rows.extend(across.iter().map(|(first, parts)| sum(parts, strong[*first..].iter())));
     }
     let mut out = Vec::with_capacity(width * height * 4);
     for (first, parts) in weights(high, height) {
         for x in 0..width {
-            let mut sum = [0f32; 4];
-            for (n, part) in parts.iter().enumerate() {
-                for (to, from) in sum.iter_mut().zip(rows[(first + n) * width + x]) {
-                    *to += from * part;
-                }
-            }
-            out.extend(sum.map(|value| (value + 0.5) as u8));
+            let column = rows[first * width + x..].iter().step_by(width);
+            out.extend(sum(&parts, column).map(|value| (value + 0.5) as u8));
         }
     }
     out
@@ -166,6 +168,7 @@ impl Blocks {
         for y in part[1]..part[3] {
             out[line(part[0], y)..][..long].fill(0);
         }
+        let mut empty = true;
         for spot in spots {
             let Some(part) = meet(part, spot.seen).and_then(|part| meet(part, spot.all)) else {
                 continue;
@@ -180,6 +183,10 @@ impl Blocks {
                 let (Some(from), Some(to)) = (block.get(from..from + long), out.get_mut(line(part[0], y)..)) else {
                     continue;
                 };
+                if empty {
+                    to[..long].copy_from_slice(from);
+                    continue;
+                }
                 for (over, under) in from.as_chunks::<4>().0.iter().zip(to.as_chunks_mut::<4>().0) {
                     let rest = 255 - u32::from(over[3]);
                     for n in 0..4 {
@@ -187,6 +194,7 @@ impl Blocks {
                     }
                 }
             }
+            empty = false;
         }
     }
 }

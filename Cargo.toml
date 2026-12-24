@@ -60,6 +60,10 @@ opt-level = 2
 [profile.dev.package.streamerz-common]
 opt-level = 2
 
+# The same for the pixels of emotes, scaled and blended for every step of theirs.
+[profile.dev.package.streamerz-live]
+opt-level = 2
+
 # Fast local builds (`cargo fbuild` / `cargo frun`): incremental, no fat LTO, optimized dependencies.
 # Our own code isn't optimized: at opt-level 1 the main crate alone took 1700 s of processor time.
 # Without it all of our crates build in under 2 minutes, and what is heavy at work is a dependency.
@@ -86,6 +90,10 @@ strip = true
 
 # Making a film works through hundreds of megabytes of pixels; small code is three times slower at it.
 [profile.release.package.streamerz-common]
+opt-level = 3
+
+# Pixels again: fitting an emote took four times as long in small code.
+[profile.release.package.streamerz-live]
 opt-level = 3
 
 # Signals only end the program on Unix (main.rs `ended`); Windows has none to catch.
