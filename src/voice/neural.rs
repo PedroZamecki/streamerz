@@ -1019,7 +1019,7 @@ fn record_mic_wasapi(secs: u32) -> Result<PathBuf, String> {
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
     const RATE: u32 = 24_000;
@@ -1035,9 +1035,9 @@ fn record_mic_wasapi(secs: u32) -> Result<PathBuf, String> {
         cbSize: 0,
     };
 
+    crate::com::start();
     // SAFETY: COM interfaces and event handle are initialized and released on this blocking thread.
     let pcm = unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("no audio devices: {e}"))?;
         let device = enumerator

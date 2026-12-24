@@ -355,6 +355,7 @@ async fn speak_base(text: &str, voice: &str, speed: f64, pitch: f64) -> Result<V
 #[cfg(windows)]
 fn installed_voices() -> Result<Vec<windows::Media::SpeechSynthesis::VoiceInformation>, String> {
     let err = |e: windows::core::Error| e.to_string();
+    crate::com::start();
     let all = windows::Media::SpeechSynthesis::SpeechSynthesizer::AllVoices().map_err(err)?;
     Ok((0..all.Size().map_err(err)?)
         .filter_map(|n| all.GetAt(n).ok())
@@ -362,7 +363,7 @@ fn installed_voices() -> Result<Vec<windows::Media::SpeechSynthesis::VoiceInform
 }
 
 #[cfg(windows)]
-fn windows_voices() -> Result<Vec<Voice>, String> {
+pub fn windows_voices() -> Result<Vec<Voice>, String> {
     use windows::Media::SpeechSynthesis::VoiceGender;
     let mut out = Vec::new();
     for v in installed_voices()? {
@@ -389,6 +390,7 @@ async fn windows_speak(text: &str, voice: &str, speed: f64, pitch: f64) -> Resul
     use windows::Media::SpeechSynthesis::SpeechSynthesizer;
     use windows::Storage::Streams::DataReader;
     let err = |e: windows::core::Error| e.to_string();
+    crate::com::start();
     let synth = SpeechSynthesizer::new().map_err(err)?;
     if !voice.trim().is_empty() {
         for v in installed_voices()? {

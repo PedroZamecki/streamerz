@@ -15,6 +15,8 @@ mod browsers;
 mod cache;
 mod catalog;
 mod cloud;
+#[cfg(windows)]
+mod com;
 mod comeback;
 mod commands;
 pub mod core;

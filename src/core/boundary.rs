@@ -41,7 +41,7 @@ fn backend_modules_do_not_import_a_frontend_toolkit() {
 
 /// What a program must not do by itself, what to use instead, and the files that may: the one that does it for
 /// all, and those where nothing is lost (`docs/RECOVERY.md`).
-const BY_HAND: [(&str, &str, &[&str]); 5] = [
+const BY_HAND: [(&str, &str, &[&str]); 7] = [
     (
         "TcpListener::bind",
         "listen::until_bound",
@@ -62,6 +62,9 @@ const BY_HAND: [(&str, &str, &[&str]); 5] = [
         ],
     ),
     ("fswatch::watch", "fswatch::follow", &[]),
+    // Undone when its thread ends, which takes away what other threads still use.
+    ("CoInitialize", "com::start", &[]),
+    ("RoInitialize", "com::start", &[]),
     (
         "fs::write(",
         "fileio::replace",

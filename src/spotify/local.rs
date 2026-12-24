@@ -110,40 +110,9 @@ fn keep_cover(bytes: Vec<u8>) -> String {
 }
 
 #[cfg(windows)]
-struct Apartment {
-    uninit: bool,
-}
-
-#[cfg(windows)]
-impl Apartment {
-    fn new() -> Result<Self, String> {
-        // RPC_E_CHANGED_MODE (0x80010106): thread already initialized in another apartment mode.
-        const RPC_E_CHANGED_MODE: windows::core::HRESULT = windows::core::HRESULT(0x8001_0106_u32 as i32);
-        match unsafe {
-            windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED)
-        } {
-            Ok(()) => Ok(Self { uninit: true }),
-            Err(e) if e.code() == RPC_E_CHANGED_MODE => Ok(Self { uninit: false }),
-            Err(e) => Err(crate::fmt::win_error(&e)),
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        if self.uninit {
-            unsafe { windows::Win32::System::WinRT::RoUninitialize() }
-        }
-    }
-}
-
-#[cfg(windows)]
 pub async fn current() -> Result<Option<LocalTrack>, String> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
-    // The engine runs this future on its single-thread runtime, so initialization and cleanup
-    // happen on the same thread.
-    let _apartment = Apartment::new()?;
+    crate::com::start();
     let manager = Manager::RequestAsync()
         .map_err(|e| crate::fmt::win_error(&e))?
         .await
@@ -313,7 +282,7 @@ impl Subscriptions {
 pub async fn monitor(engine: std::rc::Rc<crate::engine::Engine>) -> Result<(), String> {
     use windows::Foundation::TypedEventHandler;
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
-    let _apartment = Apartment::new()?;
+    crate::com::start();
     let manager = Manager::RequestAsync()
         .map_err(|e| crate::fmt::win_error(&e))?
         .await

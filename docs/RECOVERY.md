@@ -68,6 +68,7 @@ happens twice?
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
 | MIDI | plugged in later, or unplugged and back | listened to |
 | Sound devices | the sound server restarts | followed again |
+| Voices, sound devices and what plays, on Windows | the thread that asked Windows first ends | nothing is taken away: `com::start` keeps it for the whole program |
 | File watchers, file tails, overlay folders, the desktop's theme | the folder goes away (a drive, a network folder) or isn't there yet | watched again when it is back; a tail reads the lines it missed |
 | Requests to a platform (chat, titles, moderation) | the network is gone for a moment | connects again within 2 seconds, before anything was sent |
 | Chat on Twitch and Kick | "slow down" | sent again after the wait they ask for, up to 5 seconds |
