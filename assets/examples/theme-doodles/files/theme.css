@@ -78,7 +78,8 @@ address img { width:34px; height:34px }
 .tray small { font-size:20px; line-height:1.3; color:var(--main) }
 .tray b { font:600 32px/1.15 var(--display); color:var(--dark) }
 
-.alert { left:50%; top:44px; width:760px; height:270px; margin-left:-380px; transform-origin:50% 0; animation:open .45s cubic-bezier(.2,1.7,.4,1) both, shut .22s 5.7s ease-in forwards }
+/* On the right, so it never lands on the face in the camera. */
+.alert { left:1120px; top:44px; width:760px; height:270px; transform-origin:50% 0; animation:open .45s cubic-bezier(.2,1.7,.4,1) both, shut .22s 5.7s ease-in forwards }
 .alert .pane { display:flex; align-items:center; gap:30px; padding:0 40px 0 210px }
 .alert .big { position:absolute; left:22px; bottom:12px; width:190px; animation:stamp .5s .25s cubic-bezier(.2,2,.4,1) both }
 .alert .user { width:100%; height:92px; display:flex; align-items:center; font-size:76px; padding:0 .1em }
@@ -110,7 +111,7 @@ address img { width:34px; height:34px }
 .vertical .mascot svg { width:360px }
 .vertical .pill.who { bottom:330px; max-width:960px }
 .vertical .tray { left:52px; right:52px; bottom:118px; height:270px; grid-template-columns:repeat(2,1fr); gap:20px }
-.vertical .alert { top:560px }
+.vertical .alert { left:160px; top:560px }
 .vertical .cursor { top:582px }
 .vertical .confetti { top:696px }
 .vertical .talk { left:52px; right:auto; top:870px; width:976px; height:600px }

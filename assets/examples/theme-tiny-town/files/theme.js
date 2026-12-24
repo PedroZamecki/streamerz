@@ -167,7 +167,7 @@ const theme = {
     const crowd = Math.min(22, amount || (kind === "raid" ? 14 : 0));
     for (let i = 0; i < crowd; i++) {
       const one = someone(scene, folk[(i * 5 + 2) % folk.length], 96, "march");
-      one.style.cssText = `animation-delay:${.9 + i * .16}s;top:${318 + i * 37 % 80}px`;
+      one.style.cssText = `animation-delay:${.9 + i * .16}s;top:${(vertical ? 318 : 740) + i * 37 % 80}px`;
     }
     for (let i = 0; i < 22; i++) add(scene, "s").style.cssText = `--x:${Math.round(Math.sin(i * 2.4) * (180 + i * 19) / 12) * 12}px;--y:${Math.round((-60 - i * 53 % 190) / 12) * 12}px;background:var(--c${i % 4})`;
     fit(name, 134, 50);

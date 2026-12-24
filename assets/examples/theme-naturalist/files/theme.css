@@ -78,7 +78,8 @@ section > .butterfly { left:96px; top:-92px; width:210px; rotate:12deg }
 .slip small { display:block; font:700 19px/1.2 var(--text); letter-spacing:-.02em; color:var(--second) }
 .slip b { display:block; font-weight:400; font-size:54px; line-height:.98 }
 
-.letter { position:absolute; left:50%; top:54px; width:900px; height:300px; margin-left:-450px; animation:arrive .8s cubic-bezier(.2,1.3,.4,1) both, leave .5s 6s cubic-bezier(.6,-.3,.8,.4) forwards }
+/* On the right, so it never lands on the face in the camera. */
+.letter { position:absolute; left:944px; top:54px; width:900px; height:300px; animation:arrive .8s cubic-bezier(.2,1.3,.4,1) both, leave .5s 6s cubic-bezier(.6,-.3,.8,.4) forwards }
 .letter .sheet { position:absolute; inset:0; padding:40px 62px 0 330px }
 .letter::before { content:""; position:absolute; inset:14px 12px 24px; box-shadow:0 26px 30px 6px #0008 }
 .letter figure { left:36px; top:6px; transform:rotate(-5deg); animation:stick .3s .55s cubic-bezier(.3,1.6,.5,1) both }
@@ -118,7 +119,7 @@ section > .butterfly { left:96px; top:-92px; width:210px; rotate:12deg }
 .vertical section:not(.corner) .caption strong { font-size:64px }
 .vertical section:not(.corner) .caption address { font-size:46px }
 .vertical .row { left:52px; right:52px; bottom:104px; height:290px; grid-template-columns:repeat(2,1fr); gap:18px 26px }
-.vertical .letter { top:560px; --from:-1000px }
+.vertical .letter { left:90px; top:560px; --from:-1000px }
 .vertical .notes { left:52px; right:auto; top:876px; width:976px; height:610px }
 .vertical .slip small { font-size:26px }
 .vertical .slip b { font-size:62px }

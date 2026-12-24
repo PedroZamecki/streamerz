@@ -59,19 +59,20 @@ strong { font-weight:400 }
 .row small { display:block; font-size:31px; line-height:1; color:var(--paper) }
 .row b { display:block; font-size:50px; line-height:1; font-weight:400; color:#fff; text-shadow:0 4px var(--dark) }
 
-.news { position:absolute; left:50%; top:40px; width:1180px; height:420px; margin-left:-590px; animation:come .9s steps(18) both,leave .9s 6.2s steps(18) forwards }
+/* On the right, so it never lands on the face in the camera. */
+.news { position:absolute; left:830px; top:40px; width:1120px; height:420px; animation:come .9s steps(18) both,leave .9s 6.2s steps(18) forwards }
 .banner { left:140px; right:140px; top:0; height:270px; padding:34px 50px 0; text-align:center }
 .banner small { display:block; font-size:50px; line-height:.9; color:var(--second); text-shadow:0 4px var(--dark) }
 .user { height:112px; display:flex; align-items:center; justify-content:center; padding:0 12px }
 .banner p { font-size:42px; line-height:.9; max-height:72px; overflow:hidden; color:var(--paper) }
 .bearer { position:absolute; top:176px }
 .bearer.left { left:62px } .bearer.right { right:62px }
-.march { position:absolute; left:-520px; opacity:0; animation:march 4.6s linear }
+.march { position:absolute; left:-980px; opacity:0; animation:march 4.6s linear }
 .march .tile { animation:hop .3s steps(1) infinite }
 .news s { position:absolute; left:50%; top:130px; width:12px; height:12px; opacity:0; z-index:-1; animation:bits 1.2s .85s steps(14) }
 @keyframes come { from { transform:translateX(-1580px) } }
 @keyframes leave { to { transform:translateX(1580px) } }
-@keyframes march { 0%,100% { opacity:1 } from { transform:none } to { transform:translateX(2200px) } }
+@keyframes march { 0%,100% { opacity:1 } from { transform:none } to { transform:translateX(2260px) } }
 @keyframes bits { 0% { opacity:1 } 45% { transform:translate(var(--x),var(--y)); opacity:1 } to { transform:translate(var(--x),360px); opacity:0 } }
 
 .talk { right:70px; top:122px; width:476px; height:728px; padding:22px 24px 24px; display:flex; flex-direction:column }
@@ -97,7 +98,7 @@ strong { font-weight:400 }
 .vertical .bubble { max-width:700px }
 .vertical .crowd { left:60px; right:60px; bottom:356px }
 .vertical .row { left:52px; right:52px; bottom:104px; height:280px; grid-template-columns:repeat(2,1fr); gap:32px 28px }
-.vertical .news { top:560px; left:0; width:1080px; margin-left:0 }
+.vertical .news { top:560px; left:0; width:1080px }
 .vertical .banner { left:110px; right:110px }
 .vertical .bearer.left { left:22px } .vertical .bearer.right { right:22px }
 .vertical .talk { left:46px; right:auto; top:876px; width:976px; height:610px }

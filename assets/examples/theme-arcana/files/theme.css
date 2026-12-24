@@ -75,7 +75,8 @@ time { position:absolute; left:1130px; top:884px; width:630px; font:120px/1.2 va
 .row small { display:block; font:italic 25px/1.3 var(--text); margin:-4px 0 -2px; color:var(--bone) }
 .row b { display:block; font:500 50px/1.02 var(--hand); color:var(--second) }
 
-.omen { position:absolute; left:50%; top:52px; width:930px; height:400px; margin-left:-465px; animation:gone .5s 6.2s ease-in forwards }
+/* On the right, so it never lands on the face in the camera. */
+.omen { position:absolute; left:952px; top:52px; width:930px; height:400px; animation:gone .5s 6.2s ease-in forwards }
 .omen .tarot { position:absolute; left:0; top:0; width:230px; rotate:-4deg; animation:deal .7s cubic-bezier(.2,.9,.3,1) both; z-index:1 }
 .omen .turn { animation:reveal .8s .8s cubic-bezier(.4,0,.2,1.2) both }
 .scroll { position:absolute; left:120px; right:0; top:44px; height:282px; padding:36px 70px 0 152px; animation:unroll .7s 1.05s cubic-bezier(.2,.9,.3,1) both }
@@ -104,7 +105,7 @@ time { position:absolute; left:1130px; top:884px; width:630px; font:120px/1.2 va
 .vertical time { left:410px; top:1722px; width:600px }
 .vertical .raven { height:150px }
 .vertical .row { left:52px; right:52px; bottom:104px; height:276px; grid-template-columns:repeat(2,1fr); gap:26px 22px }
-.vertical .omen { top:560px; --from:-1100px }
+.vertical .omen { left:75px; top:560px; --from:-1100px }
 .vertical .book { left:52px; right:auto; top:876px; width:976px; height:620px }
 .vertical .row small { font-size:32px }
 .vertical .row b { font-size:62px }
