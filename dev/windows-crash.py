@@ -106,7 +106,7 @@ def main():
             began, before = time.monotonic(), harness.windows_use(pid)
             time.sleep(10)
             after = harness.windows_use(pid)
-            print(f"hidden with OBS: {after[1] / 1024:.1f} MB in memory, {100 * (after[0] - before[0]) / (time.monotonic() - began):.2f}% of a core", flush=True)
+            print(f"hidden with OBS: {after[1] / 1024:.1f} MB in memory, {after[2] / 1024:.1f} MB of its own, {100 * (after[0] - before[0]) / (time.monotonic() - began):.2f}% of a core", flush=True)
             for n in range(3):
                 began = time.monotonic()
                 fault(pid)

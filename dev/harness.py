@@ -60,7 +60,8 @@ class Ws:
 
 
 def windows_use(pid):
-    """A process on Windows: the seconds of processor it took so far, and the memory it is in, in KiB."""
+    """A process on Windows: the seconds of processor it took so far, the memory it is in and the memory of its
+    own, in KiB. Windows takes the first back from an idle program, so only the second says what it holds."""
     import ctypes
     from ctypes import wintypes
 
@@ -78,7 +79,7 @@ def windows_use(pid):
         if not kernel.GetProcessTimes(process, *map(ctypes.byref, times)) or not kernel.K32GetProcessMemoryInfo(
                 process, ctypes.byref(memory), memory.size):
             raise ctypes.WinError(ctypes.get_last_error())
-        return sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in times[2:]) / 1e7, memory.working // 1024
+        return sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in times[2:]) / 1e7, memory.working // 1024, memory.pagefile // 1024
     finally:
         kernel.CloseHandle(process)
 
