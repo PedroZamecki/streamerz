@@ -38,7 +38,7 @@
     "permissions": ["chat.read", "alerts.read"],
     "template": {
       "id": "streamerz.example.studio",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {"file": "chat.html", "title": "Chat", "width": 520, "height": 352},

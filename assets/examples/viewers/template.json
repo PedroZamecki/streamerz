@@ -44,7 +44,8 @@
         "name": "accent",
         "label": "Total color",
         "kind": "color",
-        "default": "#a78bfa"
+        "default": "#f2b632",
+        "look": "main"
       },
       {
         "name": "textColor",
@@ -66,8 +67,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Titan One",
+        "description": "A font installed on this computer",
+        "look": "display"
       },
       {
         "name": "animationMs",
@@ -86,7 +88,7 @@
     ],
     "template": {
       "id": "streamerz.example.viewers",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "author": "Streamerz",
       "pages": [
         {

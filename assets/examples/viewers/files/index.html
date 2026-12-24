@@ -5,15 +5,15 @@
 <title>Viewer counter</title>
 <style>
   html, body { margin: 0; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; color: var(--text, #fff); }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: var(--text, #fff); }
   #row { display: flex; gap: 1.2em; align-items: flex-end; padding: .3em .4em; font-weight: 800;
     text-shadow: 0 .05em .15em rgba(0, 0, 0, .8); }
   .column #row { flex-direction: column; align-items: flex-start; gap: .25em; }
   .item { display: none; align-items: center; gap: .3em; font-variant-numeric: tabular-nums; }
   .item.on { display: flex; }
   .item img { height: .8em; width: auto; }
-  .item small { font-size: .38em; letter-spacing: .08em; text-transform: uppercase; opacity: .85; }
-  .total { color: var(--accent, #a78bfa); }
+  .item small { font-size: .42em; }
+  .total { color: var(--accent, #d9402a); }
 </style>
 </head>
 <body>
@@ -41,7 +41,7 @@ streamerz.onSettings(s => {
   settings = s;
   const root = document.documentElement.style;
   root.fontSize = (Number(s.size) || 56) + "px";
-  root.setProperty("--accent", s.accent || "#a78bfa");
+  root.setProperty("--accent", s.accent || "#d9402a");
   root.setProperty("--text", s.textColor || "#fff");
   root.setProperty("--font", s.font ? '"' + s.font + '"' : "system-ui");
   document.body.className = s.layout === "Column" ? "column" : "";

@@ -5,14 +5,14 @@
 <title>Now playing</title>
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; color: var(--text, #fff); }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: var(--text, #fff); }
   /* Everything is sized in em, so the Size setting scales the whole widget. */
   #stage { position: absolute; inset: 0; display: flex; align-items: center; padding: 1em; box-sizing: border-box; }
   #stage.right { justify-content: flex-end; }
 
   #card { position: relative; display: flex; align-items: center; gap: 1.1em; box-sizing: border-box;
     width: 100%; max-width: 30em; padding: .9em 1.3em .9em .9em; border-radius: var(--radius, 18px);
-    overflow: hidden; box-shadow: 0 .5em 1.6em rgba(0, 0, 0, .45);
+    overflow: hidden; box-shadow: 0 .22em 0 rgba(0, 0, 0, .38);
     transition: opacity .5s ease, transform .6s cubic-bezier(.2, .8, .2, 1); }
   .right #card { flex-direction: row-reverse; padding: .9em .9em .9em 1.3em; text-align: right; }
   /* Away: where it waits while nothing plays. Each animation hides it its own way. */
@@ -27,12 +27,13 @@
   #back i { position: absolute; inset: -30%; background: center / cover no-repeat; opacity: 0;
     filter: blur(1.6em) saturate(1.5) brightness(.5); transition: opacity .8s ease; }
   .blurred #back i.on { opacity: 1; }
+  .blurred #card, .bare #card { color: #fff; }
   .bare #back { display: none; }
   .bare #card { box-shadow: none; text-shadow: 0 1px 4px rgba(0, 0, 0, .9); }
 
   #cover { position: relative; z-index: 1; flex: none; width: 5.6em; height: 5.6em;
     border-radius: calc(var(--radius, 18px) * .6); background: rgba(255, 255, 255, .08) center / cover no-repeat;
-    box-shadow: 0 .2em .8em rgba(0, 0, 0, .5); transition: background-image .4s ease; }
+    transition: background-image .4s ease; }
   /* Vinyl: a round cover that turns while the song plays. */
   .vinyl #cover { border-radius: 50%; animation: turn 6s linear infinite; animation-play-state: paused; }
   .vinyl .playing #cover { animation-play-state: running; }
@@ -42,7 +43,7 @@
   .compact #card { padding-top: .55em; padding-bottom: .55em; max-width: 26em; }
 
   #words { position: relative; z-index: 1; flex: 1; min-width: 0; }
-  #label { font-size: .62em; font-weight: 700; letter-spacing: .14em; text-transform: uppercase;
+  #label { font: 400 .95em/1 "Caveat Brush", cursive;
     color: var(--accent, #1db954); margin-bottom: .25em; }
   .line { overflow: hidden; white-space: nowrap; }
   .line span { display: inline-block; }
@@ -57,7 +58,7 @@
 
   #progress { display: flex; align-items: center; gap: .6em; margin-top: .5em; font-size: .8em;
     font-variant-numeric: tabular-nums; }
-  #track { flex: 1; height: .5em; border-radius: 1em; background: rgba(255, 255, 255, .22); overflow: hidden; }
+  #track { flex: 1; height: .5em; border-radius: 1em; background: color-mix(in srgb, currentColor 22%, transparent); overflow: hidden; }
   #bar { height: 100%; width: 0; border-radius: 1em; background: var(--accent, #1db954); transition: width .5s linear; }
   [hidden] { display: none !important; }
 </style>

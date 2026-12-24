@@ -5,7 +5,7 @@
 <title>Prize wheel</title>
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; color: #fff; }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: #fff; }
   #stage { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: .8em; transition: opacity .6s ease, transform .6s cubic-bezier(.2, .8, .2, 1); }
   #stage.away { opacity: 0; transform: scale(.85); }
@@ -18,8 +18,8 @@
     background: #fff; clip-path: polygon(0 0, 100% 0, 50% 100%); filter: drop-shadow(0 .15em .3em rgba(0, 0, 0, .6)); z-index: 2; }
   #hub { position: absolute; left: 50%; top: 50%; width: 14%; aspect-ratio: 1; transform: translate(-50%, -50%);
     border-radius: 50%; background: #fff; box-shadow: 0 .2em .6em rgba(0, 0, 0, .5), inset 0 0 0 .35em rgba(0, 0, 0, .12); }
-  #result { font-size: 1.7em; font-weight: 800; padding: .25em .9em; border-radius: 2em; background: rgba(15, 15, 18, .85);
-    box-shadow: 0 .3em 1em rgba(0, 0, 0, .45); opacity: 0; transform: translateY(.6em) scale(.9);
+  #result { font-size: 1.7em; font-weight: 800; padding: .25em .9em; border-radius: .25em; background: #1d1a16;
+    box-shadow: 0 .22em 0 rgba(0, 0, 0, .38); opacity: 0; transform: translateY(.6em) scale(.9);
     transition: opacity .35s ease, transform .35s cubic-bezier(.3, 1.5, .5, 1); text-align: center; max-width: 90%; }
   #result.on { opacity: 1; transform: none; }
 </style>

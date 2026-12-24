@@ -30,8 +30,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Gabarito",
+        "description": "A font installed on this computer",
+        "look": "text"
       },
       {
         "name": "background",
@@ -50,16 +51,16 @@
         "name": "radius",
         "label": "Rounded corners",
         "kind": "slider",
-        "default": 12,
+        "default": 7,
         "min": 0,
         "max": 32,
         "step": 1
       },
       {
         "name": "platformColor",
-        "label": "Line in the platform's color",
+        "label": "In the platform's color",
         "kind": "boolean",
-        "default": true
+        "default": false
       },
       {
         "name": "newest",
@@ -223,7 +224,7 @@
     ],
     "template": {
       "id": "streamerz.example.chat",
-      "version": "2.3.0",
+      "version": "2.4.0",
       "author": "Streamerz",
       "pages": [
         {

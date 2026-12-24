@@ -127,8 +127,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Titan One",
+        "description": "A font installed on this computer",
+        "look": "display"
       }
     ],
     "files": [
@@ -141,7 +142,7 @@
     ],
     "template": {
       "id": "streamerz.example.wheel",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "author": "Streamerz",
       "pages": [
         {

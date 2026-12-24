@@ -79,7 +79,8 @@
         "name": "accent",
         "label": "Accent color",
         "kind": "color",
-        "default": "#a78bfa"
+        "default": "#f2b632",
+        "look": "main"
       },
       {
         "name": "scale",
@@ -94,8 +95,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Titan One",
+        "description": "A font installed on this computer",
+        "look": "display"
       }
     ],
     "files": [
@@ -108,7 +110,7 @@
     ],
     "template": {
       "id": "streamerz.example.starting-soon",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

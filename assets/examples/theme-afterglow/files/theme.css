@@ -69,23 +69,26 @@ div section { display:flex; flex-direction:column; flex:1; min-height:0; overflo
 }
 
 /* Chrome letters, hot pink edges and a turquoise reflection. */
-main { --ink:#fff9ff; --panel:linear-gradient(115deg,#341355fa,#150c38f7 75%) }
+main { font-family:"Barlow Condensed",sans-serif; --ink:#fff9ff; --panel:linear-gradient(115deg,#341355fa,#150c38f7 75%) }
 [data-page=background] main { background:#11082c }
 article { padding-top:15% }
 h1 {
-  font:italic 1000 154px/.82 "Arial Black",Arial,sans-serif; text-transform:uppercase;
-  letter-spacing:-.04em; word-spacing:.06em; transform:skewY(-6deg); filter:drop-shadow(0 9px #2c0b53) drop-shadow(0 0 20px #641048);
+  font:400 188px/.92 "Bungee",sans-serif; text-transform:uppercase;
+  letter-spacing:-.05em; word-spacing:.02em; transform:skewY(-6deg); filter:drop-shadow(0 9px #2c0b53) drop-shadow(0 0 20px #641048);
 }
 h1 span {
   background:linear-gradient(#d4ffff 10%,#fff 48%,#ab9bff 49%,#e1faff 92%);
   background-clip:text; color:transparent; -webkit-text-stroke:2px white;
 }
-em { display:block; font:italic bold 1.15em/.76 Georgia,serif; text-transform:lowercase;
-  color:#fff1fd; text-shadow:0 0 6px #ff6ab7,0 0 18px #ff2187,0 0 30px #ff2187; margin-left:1.25em }
-p { margin-top:46px; letter-spacing:3px; font-size:30px; text-shadow:0 3px 6px #100020 }
-.counting p { font:bold italic 72px/1 Arial,sans-serif; color:var(--accent); text-shadow:0 0 22px #00ccffa3,0 4px #31083b }
+em { display:block; font:400 1.25em/.62 "Damion",cursive; text-transform:none; letter-spacing:0;
+  color:#fff1fd; text-shadow:0 0 6px #ff6ab7,0 0 18px #ff2187,0 0 30px #ff2187; margin:0 0 0 1.05em; position:relative; z-index:1 }
+p { margin-top:46px; letter-spacing:4px; font-size:36px; text-shadow:0 3px 6px #100020 }
+.counting p { font:400 96px/1 "Monoton",sans-serif; color:var(--accent); text-shadow:0 0 22px #00ccffa3,0 4px #31083b }
 article footer { bottom:42px; text-shadow:0 3px 6px black }
-strong, b { font-style:italic; font-weight:900 }
+strong, section strong { font:400 38px/1.1 "Damion",cursive }
+b { font-size:33px; line-height:1.1 }
+aside b, [data-canvas=vertical] aside b { font:400 54px/1.1 "Damion",cursive }
+address, section address { font-family:inherit; font-size:27px }
 i { width:52px; height:52px; border-radius:50%; background:linear-gradient(#fff69c,#ff42a7);
   mask:linear-gradient(black 42%,transparent 42%),repeating-linear-gradient(black 0 5px,transparent 5px 8px) }
 header { display:none }
@@ -96,10 +99,12 @@ section footer, aside, nav div, main > div {
   box-shadow:0 4px 22px #19032770;
 }
 section footer, aside, nav div { clip-path:polygon(22px 0,100% 0,calc(100% - 22px) 100%,0 100%); padding-inline:46px }
-small, h2 { color:var(--accent); font-style:italic }
+small, h2 { color:var(--accent); font:600 20px/1.2 "Barlow Condensed",sans-serif; letter-spacing:3px }
+h2 { font:400 36px/1 "Monoton",sans-serif; letter-spacing:1px }
+.sz-line { font-size:1.12em }
 nav img, aside img { filter:drop-shadow(0 0 8px #ff39bc) drop-shadow(0 0 3px #ff39bc) }
 aside::after { content:""; width:26px; height:56px; background:repeating-linear-gradient(90deg,#ff58b9 0 5px,transparent 5px 10px); transform:skew(-14deg) }
 .sz-line:nth-child(even) .sz-head { color:#ff94d9 }
 [data-canvas=vertical] article { padding-top:300px }
-[data-canvas=vertical] h1 { font-size:135px }
+[data-canvas=vertical] h1 { font-size:165px }
 [data-canvas=vertical] article footer { bottom:225px }

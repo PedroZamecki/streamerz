@@ -5,7 +5,7 @@
 <title>Alerts</title>
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; }
   /* The cards are stacked from the top (or the bottom), each as wide as the Width setting. */
   #list { position: absolute; inset: 0; display: flex; flex-direction: column; gap: .7em; padding: 1em 1.6em;
     box-sizing: border-box; align-items: flex-start; }
@@ -17,13 +17,13 @@
     width: var(--width, 22em); max-width: 100%; padding: .55em 1em .55em .55em;
     border-radius: var(--radius, 18px); color: var(--text, #fff);
     /* The platform's colour, lighter at the top: --tint is set on each card. */
-    background: linear-gradient(180deg, color-mix(in srgb, var(--tint) 82%, #fff), var(--tint));
-    box-shadow: 0 .35em 1em rgba(0, 0, 0, .4), inset 0 1px 0 rgba(255, 255, 255, .25);
+    background: var(--tint);
+    box-shadow: 0 .22em 0 rgba(0, 0, 0, .38);
     transition: opacity .45s ease, transform .45s cubic-bezier(.2, .8, .2, 1), margin .45s ease; }
-  .dark .card { background: linear-gradient(180deg, #2a2a31, #1c1c21); }
-  .light .card { background: linear-gradient(180deg, #fff, #ececf1); color: #18181b; }
+  .dark .card { background: #1d1a16; }
+  .light .card { background: #f6efe0; color: #1d1a16; }
   .custom .card { background: var(--card, #27272a); }
-  .dark .card, .light .card, .custom .card { border-left: .3em solid var(--tint); }
+  .dark .face, .light .face, .custom .face { background: var(--tint); }
 
   /* Coming in and going out. */
   .card.new, .card.old { opacity: 0; }
@@ -36,7 +36,7 @@
 
   .face { flex: none; width: 3.3em; height: 3.3em; border-radius: calc(var(--radius, 18px) * .6); overflow: hidden;
     background: rgba(0, 0, 0, .3); display: grid; place-items: center; font-size: 1em; font-weight: 800;
-    box-shadow: 0 .1em .4em rgba(0, 0, 0, .35); }
+    }
   .face img { width: 100%; height: 100%; object-fit: cover; }
   .words { flex: 1; min-width: 0; }
   .name { font-size: 1.25em; font-weight: 700; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -47,7 +47,7 @@
   .gift { flex: none; height: 3em; max-width: 4em; object-fit: contain; filter: drop-shadow(0 .1em .3em rgba(0, 0, 0, .4)); }
   /* The platform's logo on a tile, hanging over the card's corner. */
   .logo { position: absolute; right: -1em; bottom: -.7em; width: 2em; height: 2em; border-radius: .5em;
-    background: #fff center / 70% no-repeat; box-shadow: 0 .15em .5em rgba(0, 0, 0, .45); }
+    background: #fff center / 70% no-repeat; box-shadow: 0 .12em 0 rgba(0, 0, 0, .38); }
   .logo.tiktok, .logo.kick { background-color: #000; }
   [hidden] { display: none !important; }
 </style>

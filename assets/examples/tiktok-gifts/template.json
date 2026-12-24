@@ -8,7 +8,7 @@
         "name": "look",
         "label": "Look",
         "kind": "choice",
-        "default": "TikTok",
+        "default": "Dark",
         "options": [
           "TikTok",
           "Dark",
@@ -61,8 +61,9 @@
         "name": "font",
         "label": "Font",
         "kind": "font",
-        "default": "",
-        "description": "A font installed on this computer"
+        "default": "Gabarito",
+        "description": "A font installed on this computer",
+        "look": "text"
       },
       {
         "name": "side",
@@ -144,7 +145,7 @@
     ],
     "template": {
       "id": "streamerz.example.tiktok-gifts",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

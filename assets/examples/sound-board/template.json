@@ -78,7 +78,7 @@
     ],
     "template": {
       "id": "streamerz.example.sound-board",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Streamerz",
       "pages": [
         {

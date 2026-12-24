@@ -69,13 +69,13 @@ div section { display:flex; flex-direction:column; flex:1; min-height:0; overflo
 }
 
 /* Warm paper and terracotta ink. */
-main { --ink:#403727; --paper:#fff7df; --logo:brightness(.22) }
+main { font-family:"Nunito",sans-serif; --ink:#403727; --paper:#fff7df; --logo:brightness(.22) }
 [data-page=background] main { background:#ffe9c9 }
 article { padding-bottom:165px }
-h1 { font:normal 176px/1 Georgia,"Times New Roman",serif; letter-spacing:-.055em }
+h1 { font:600 184px/.95 "Fraunces",serif; letter-spacing:-.03em }
 em { font-style:italic; color:var(--accent); margin-left:.2em }
-p { margin-top:32px; font-size:31px }
-.counting p { margin-top:20px; font-size:62px; letter-spacing:.04em }
+p { margin-top:32px; font:400 50px/1 "Caveat Brush",cursive }
+.counting p { margin-top:20px; font:600 70px/1 "Fraunces",serif; letter-spacing:.02em }
 p::before, p::after { content:""; display:inline-block; width:62px; height:2px; background:var(--accent); vertical-align:middle; margin:0 22px }
 i { position:relative; width:48px; height:48px; color:var(--accent) }
 i::before, i::after { content:""; position:absolute; width:34%; height:34%; left:33%; top:33%; border-radius:50%; background:#f5bb55;
@@ -83,7 +83,8 @@ i::before, i::after { content:""; position:absolute; width:34%; height:34%; left
 i::after { transform:rotate(45deg) }
 header { margin-bottom:24px; transform:scale(1.32) }
 article footer { bottom:74px; background:var(--paper); padding:16px 52px; border-radius:80px; box-shadow:0 6px 0 #5d331938 }
-strong, b { font-family:Georgia,serif }
+strong, b { font-family:"Fraunces",serif }
+address, section address { font-family:inherit; font-weight:700 }
 main > section { outline:9px solid var(--paper); box-shadow:0 0 0 13px var(--accent),0 12px 30px #3c34184d }
 [data-canvas=vertical] main > section { box-shadow:0 0 0 4px var(--accent) }
 nav div, main > div, aside, section footer {
@@ -94,7 +95,9 @@ section footer { border-radius:66px; border:3px solid var(--accent) }
 nav img, aside img { background:var(--accent); border-radius:50%; padding:12px; width:54px }
 aside img { width:64px; height:64px }
 small, h2, .sz-name { color:var(--accent) !important }
-h2 { font:bold italic 33px/1 Georgia,serif; letter-spacing:0; text-transform:none }
+small { font:400 25px/1.1 "Caveat Brush",cursive; letter-spacing:0; text-transform:none }
+aside small { font-size:30px }
+h2 { font:italic 700 38px/1 "Fraunces",serif; letter-spacing:0; text-transform:none }
 [data-canvas=vertical] h1 { font-size:182px }
 [data-canvas=vertical] em { display:block; margin:0 }
 [data-canvas=vertical] article { padding-bottom:340px }

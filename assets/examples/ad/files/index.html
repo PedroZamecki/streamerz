@@ -5,10 +5,10 @@
 <title>Ad break</title>
 <style>
   html, body { margin: 0; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; }
   #box { position: relative; display: flex; align-items: center; gap: .45em; width: max-content; margin: .3em;
-    padding: .35em .55em; overflow: hidden; border-radius: var(--radius, 12px); background: var(--back, #0a0a0eeb);
-    color: var(--text, #fff); font-weight: 800; box-shadow: 0 .2em .8em rgba(0, 0, 0, .4);
+    padding: .35em .55em; overflow: hidden; border-radius: var(--radius, 5px); background: var(--back, #0a0a0eeb);
+    color: var(--text, #fff); font-weight: 800; box-shadow: 0 .22em 0 rgba(0, 0, 0, .38);
     transition: opacity .35s ease, transform .35s cubic-bezier(.2, .8, .2, 1); }
   #box.away { opacity: 0; transform: translateY(.4em); }
   #badge { padding: .1em .45em; border-radius: calc(var(--radius, 12px) * .6); background: var(--accent, #fbbf24); color: #111; }

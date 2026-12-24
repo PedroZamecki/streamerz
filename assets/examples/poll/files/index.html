@@ -5,11 +5,11 @@
 <title>Poll</title>
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  body { font-family: var(--font, system-ui), system-ui, sans-serif; color: var(--text, #fff); }
+  body { font-family: var(--font, system-ui), system-ui, sans-serif; font-synthesis: none; color: var(--text, #fff); }
   #stage { position: absolute; inset: 0; display: grid; place-items: center; padding: 1em; box-sizing: border-box; }
   #poll { width: 100%; max-width: 26em; box-sizing: border-box; padding: 1.1em 1.3em 1.3em;
     border-radius: var(--radius, 14px); background: var(--back, #1f1f23e6);
-    box-shadow: 0 .5em 1.6em rgba(0, 0, 0, .45);
+    box-shadow: 0 .22em 0 rgba(0, 0, 0, .38);
     transition: opacity .5s ease, transform .5s cubic-bezier(.2, .8, .2, 1); }
   #poll.away { opacity: 0; transform: translateY(1.5em) scale(.96); }
   #clock { text-align: center; font-size: 2.4em; font-weight: 800; line-height: 1.1; margin-bottom: .25em;
@@ -17,20 +17,20 @@
   #question { font-size: 1.1em; font-weight: 700; margin-bottom: .6em; overflow-wrap: anywhere; }
   .choice { display: flex; align-items: center; gap: .6em; margin-top: .45em; }
   .number { flex: none; width: 1.7em; height: 1.7em; border-radius: 50%; display: grid; place-items: center;
-    font-weight: 800; background: rgba(255, 255, 255, .22); }
+    font-weight: 800; background: color-mix(in srgb, currentColor 16%, transparent); }
   /* The bar: the choice's words over it, and one piece per platform in that platform's colour. */
   .bar { position: relative; flex: 1; min-width: 0; height: 1.9em; border-radius: .4em; overflow: hidden;
-    background: rgba(255, 255, 255, .16); }
+    background: color-mix(in srgb, currentColor 13%, transparent); }
   .fill { position: absolute; inset: 0 auto 0 0; display: flex; width: 0; transition: width .5s ease; }
   .fill i { height: 100%; transition: flex-grow .5s ease; flex: 0 0 0; }
   .label { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between;
-    gap: .6em; padding: 0 .6em; font-size: .9em; text-shadow: 0 1px 2px rgba(0, 0, 0, .7); }
+    gap: .6em; padding: 0 .6em; font-size: .9em; font-weight: 600; }
   .label b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .label span { flex: none; font-size: .85em; font-variant-numeric: tabular-nums; }
   /* When it is over, the winner stays bright and the others dim. */
   .over .choice { opacity: .45; transition: opacity .4s ease; }
   .over .choice.won { opacity: 1; }
-  .over .won .number { background: var(--accent, #a78bfa); }
+  .over .won .number { background: var(--accent, #d9402a); }
   #how { margin-top: .9em; font-size: .78em; opacity: .7; text-align: center; }
   [hidden] { display: none !important; }
 </style>
@@ -66,7 +66,7 @@ streamerz.onSettings(s => {
   root.setProperty("--radius", (Number(s.radius) || 0) + "px");
   root.setProperty("--back", s.background || "#1f1f23e6");
   root.setProperty("--text", s.textColor || "#fff");
-  root.setProperty("--accent", s.accent || "#a78bfa");
+  root.setProperty("--accent", s.accent || "#d9402a");
   root.setProperty("--font", s.font ? '"' + s.font + '"' : "system-ui");
   clock.hidden = s.showTimer === false;
   draw();

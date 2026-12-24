@@ -8,7 +8,7 @@
   body { font: 14px var(--font, system-ui), system-ui, sans-serif; background: #18181b; color: #e4e4e7; }
   #grid { display: grid; grid-template-columns: repeat(var(--columns, 2), 1fr); gap: 8px; padding: 10px; }
   button { font: inherit; font-weight: 600; min-height: 46px; padding: 8px 10px; border: 0; border-radius: 8px; cursor: pointer;
-    color: #fff; background: var(--button, #7c3aed); text-align: center; overflow-wrap: anywhere;
+    color: #fff; background: var(--button, #d9402a); text-align: center; overflow-wrap: anywhere;
     transition: transform .08s ease, filter .15s ease; }
   button:hover { filter: brightness(1.12); }
   button:active { transform: scale(.97); }
@@ -48,7 +48,7 @@ streamerz.onSettings(s => {
   settings = s;
   const root = document.documentElement.style;
   root.setProperty("--columns", Number(s.columns) || 2);
-  root.setProperty("--button", s.buttonColor || "#7c3aed");
+  root.setProperty("--button", s.buttonColor || "#d9402a");
   root.setProperty("--font", s.font ? '"' + s.font + '"' : "system-ui");
   load();
 });

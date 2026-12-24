@@ -3,9 +3,9 @@ main {
   --ink:#071421; --edge:#efcc88; --light:#72f3ee; --cut:16px;
   --shape:polygon(var(--cut) 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%,0 var(--cut));
   position:absolute; width:1920px; height:1080px; transform-origin:0 0;
-  color:white; font:600 23px Arial,sans-serif;
+  color:white; font:600 23px "Barlow Condensed";
 }
-.world { --ink:#101c21; --edge:#a1fa70; --light:#5ae7d1; --cut:0px; font-family:monospace }
+.world { --ink:#101c21; --edge:#a1fa70; --light:#5ae7d1; --cut:0px; font-family:"VT323" }
 .frame, header, section, aside, footer { position:absolute }
 .frame {
   right:0; bottom:0; width:480px; height:278px; box-sizing:border-box;
@@ -21,7 +21,7 @@ header { right:0; bottom:274px; width:432px; height:58px }
 strong,b,small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 strong { font-size:26px }
 @media (orientation:landscape) { .world strong { font-size:22px } .world header { gap:12px } .world span { letter-spacing:2px; font-size:14px } }
-span,small { color:var(--edge); font:bold 15px Arial,sans-serif; letter-spacing:3px; text-transform:uppercase }
+span,small { color:var(--edge); font:700 17px "Barlow Condensed"; letter-spacing:3px; text-transform:uppercase }
 span { margin-left:auto; white-space:nowrap }
 i {
   display:block; flex:none; width:32px; height:32px; background:linear-gradient(135deg,white,var(--light) 52%,#198b9a 53%);
