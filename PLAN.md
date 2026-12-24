@@ -93,6 +93,10 @@ late rather than never, and speak up only when a person has to do something.
   With the module they are films of our own format, which cost OBS about a tenth of the page and may be see-through;
   without it, H.264. It asks first, everything can be put back, and the assistant offers it after making a look.
 - [x] **Transitions on the vertical canvas too**: they follow the main ones, with a tall film for each stinger.
+- [x] **What moves by itself never draws the window** (decided 2026-12-23): emotes, previews, meters, the ring of Ask AI
+  and OBS's picture go straight to the system's compositor or into their own texture. The rules are in one crate,
+  `crates/streamerz-live`, that both renderers ask: Wayland surfaces (small images share one), and textures changed
+  in place on X11 and Windows. With nothing to draw, Windows stops listening for the screen's refreshes.
 - [x] **Development builds use the add-ons built beside them** (`src/addons/local.rs`), labelled as such, with a switch
   and `STREAMERZ_ADDONS` for the released ones.
 - [x] **Performance pass** with measured before and after numbers, trade-offs written down (`docs/PERFORMANCE-1.16.md`).
