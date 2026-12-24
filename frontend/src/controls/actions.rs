@@ -470,6 +470,9 @@ impl Render for ActionsPage {
                 SIDEBAR_WIDTH
             };
         let stacked = content < 760.;
+        // Stacked, the sub-actions take the room the rest of the page leaves, and never less than a few rows
+        // under their search box and buttons.
+        let subs_height = (f32::from(window.viewport_size().height) - 640.).max(340.);
         let idle = !self.model["actions"]["editor"].is_object();
         // The frame's left and right padding is outside the page: widths follow from it.
         let inner = content - 2. * PAGE_PAD_X;
@@ -629,8 +632,13 @@ impl Render for ActionsPage {
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_h(px(if stacked { 100. } else { 200. }))
+                        .map(|subs| {
+                            if stacked {
+                                subs.h(px(subs_height)).flex_shrink_0()
+                            } else {
+                                subs.flex_1().min_h(px(200.))
+                            }
+                        })
                         .child(subs.clone()),
                 )
                 .when(!idle, |right| {
@@ -968,5 +976,62 @@ mod tests {
             assert_eq!(matching_ids(triggers_pane.read(cx), cx), vec!["t:1"]);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn in_a_narrow_window_the_sub_actions_are_still_seen(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let buttons: Vec<_> = ["add", "edit", "toggle", "delete", "undo", "redo", "help", "test"]
+            .map(|id| json!({"id": format!("sub-{id}"), "label": id}))
+            .into();
+        let model = json!({"actions": {
+            "tree": {"title": "Actions", "nodes": [{"id": "a:1", "kind": "action", "label": "Shoutout"}], "buttons": []},
+            "editor": {
+                "actionId": "1",
+                "title": "Shoutout",
+                "detail": {"title": "Shoutout", "text": "1 sub-action"},
+                "triggers": {"title": "Triggers", "nodes": [], "buttons": []},
+                "subs": {
+                    "title": "Sub-actions",
+                    "searchHint": "Search sub-actions…",
+                    "nodes": [{"id": "s:1", "kind": "sub", "label": "Send Message"}],
+                    "buttons": buttons
+                }
+            }
+        }});
+        for (width, height) in [(540., 700.), (900., 1000.)] {
+            let model = model.clone();
+            let window = cx.update(|cx| {
+                let bounds = Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(width), px(height)),
+                };
+                let (window, _) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        let page = cx.new(|cx| ActionsPage::new(model, "actions".into(), window, cx));
+                        cx.new(|_| ActionsHost(page))
+                    },
+                )
+                .expect("open test window");
+                window.downcast::<gpui_kit::base::Root>().expect("root window")
+            });
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                // A row is only drawn when the list has room for it; a few more fit before the buttons.
+                let row = window.find("subs-row-0").bounds();
+                let button = window.find("subs-sub-add-0").bounds();
+                assert!(button.top() - row.top() > px(140.), "{width}: {row:?}, {button:?}");
+            })
+            .unwrap();
+        }
     }
 }
