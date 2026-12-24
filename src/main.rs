@@ -1955,6 +1955,17 @@ fn under_wine() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The window ran out of its 1 MB on Windows and closed, or stayed open and froze.
+    #[cfg(windows)]
+    #[test]
+    fn the_main_thread_has_as_much_stack_as_on_linux() {
+        let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let header = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(exe[header..header + 4], *b"PE\0\0");
+        let reserved = u64::from_le_bytes(exe[header + 96..header + 104].try_into().unwrap());
+        assert_eq!(reserved, 8 << 20);
+    }
+
     /// The leaf crate's `fmt` is a dependency here, where its own `cfg!(test)` is off: its
     /// `test-support` feature keeps these tests in en-US on a machine with a decimal comma too.
     #[test]
