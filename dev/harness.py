@@ -3,6 +3,9 @@ port and instance checks that keep a test from driving an instance that is not i
 import base64, json, os, socket, struct
 
 PORT = int(os.environ.get("STREAMERZ_SMOKE_PORT", "8095"))
+# A test window never opens on the desktop someone is using: under a Wayland session it goes to the hidden display.
+if os.environ.get("WAYLAND_DISPLAY"):
+    os.environ["DISPLAY"] = ":99"
 env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(PORT))
 env.pop("WAYLAND_DISPLAY", None)
 
