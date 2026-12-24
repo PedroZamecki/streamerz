@@ -89,7 +89,10 @@ pub fn start(logs: &Path) {
         #[cfg(target_os = "linux")]
         faults::watch();
         #[cfg(windows)]
-        windows_restart(true);
+        {
+            windows_restart(true);
+            faults::watch();
+        }
         READY.store(true, Ordering::Relaxed);
     }
 }
@@ -138,7 +141,17 @@ pub fn tell() {
     }
 }
 
-/// Asks Windows to start Streamerz again when it ends badly without a panic (a fault in a library), or not to.
+/// The arguments of a replacement as Windows takes them: one line, each in quotes.
+#[cfg(any(windows, test))]
+fn line(args: &[std::ffi::OsString]) -> String {
+    args.iter()
+        .map(|arg| format!("\"{}\"", arg.to_string_lossy().replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Asks Windows to start Streamerz again when it ends badly without a panic, or not to. Windows does so only for a
+/// program that ran for a minute, so it is what is left when `faults` can't: a full stack, a damaged heap.
 #[cfg(windows)]
 fn windows_restart(on: bool) {
     use windows_sys::Win32::System::Recovery::{
@@ -147,11 +160,7 @@ fn windows_restart(on: bool) {
     // SAFETY: a NUL-terminated string that Windows copies.
     unsafe {
         if on {
-            let line = arguments(std::env::args_os().skip(1), true)
-                .iter()
-                .map(|arg| format!("\"{}\"", arg.to_string_lossy().replace('"', "")))
-                .collect::<Vec<_>>()
-                .join(" ");
+            let line = line(&arguments(std::env::args_os().skip(1), true));
             let line: Vec<u16> = line.encode_utf16().chain([0]).collect();
             RegisterApplicationRestart(line.as_ptr(), RESTART_NO_HANG | RESTART_NO_PATCH | RESTART_NO_REBOOT);
         } else {
@@ -279,9 +288,79 @@ mod faults {
     }
 }
 
+/// The same on Windows: the replacement is started by the thread that failed, before Windows closes the program.
+#[cfg(windows)]
+mod faults {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::AtomicPtr;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Threading::{CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW};
+
+    /// The program and its two command lines, made at start: nothing is allocated once it failed.
+    static EXE: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
+    static SHOWN: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
+    static HIDDEN: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub fn watch() {
+        let Some(exe) = crate::update::exe() else { return };
+        // Kept for as long as the program runs. Windows may write in a command line, so each is its own.
+        let keep = |text: &std::ffi::OsStr| Vec::leak(text.encode_wide().chain([0]).collect()).as_mut_ptr();
+        let all = |hidden| {
+            let mut args = vec![exe.as_os_str().to_owned()];
+            args.extend(arguments(std::env::args_os().skip(1), hidden));
+            keep(line(&args).as_ref())
+        };
+        EXE.store(keep(exe.as_os_str()), Ordering::Release);
+        SHOWN.store(all(false), Ordering::Release);
+        HIDDEN.store(all(true), Ordering::Release);
+        // SAFETY: the filter lives as long as the program.
+        unsafe { SetUnhandledExceptionFilter(Some(fault)) };
+    }
+
+    unsafe extern "system" fn fault(_: *const EXCEPTION_POINTERS) -> i32 {
+        if READY.swap(false, Ordering::SeqCst) {
+            let line = if crate::host::attached() { &SHOWN } else { &HIDDEN };
+            // SAFETY: texts that end in a null and are never freed; the two structures are plain data.
+            unsafe {
+                let mut start: STARTUPINFOW = std::mem::zeroed();
+                start.cb = size_of::<STARTUPINFOW>() as u32;
+                let mut made: PROCESS_INFORMATION = std::mem::zeroed();
+                let started = CreateProcessW(
+                    EXE.load(Ordering::Acquire),
+                    line.load(Ordering::Acquire),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    DETACHED_PROCESS,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &start,
+                    &mut made,
+                );
+                if started != 0 {
+                    CloseHandle(made.hThread);
+                    CloseHandle(made.hProcess);
+                    // Windows would start one too.
+                    windows_restart(false);
+                }
+            }
+        }
+        // Windows goes on as it would have: its report, then the end.
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_line_keeps_folders_with_spaces_whole() {
+        let args = [r"C:\Program Files\Streamerz.exe", "--config", "a b.json"].map(Into::into);
+        assert_eq!(line(&args), r#""C:\Program Files\Streamerz.exe" "--config" "a b.json""#);
+    }
 
     #[test]
     fn a_replacement_opens_as_this_one_was_and_waits_for_it() {

@@ -79,7 +79,7 @@ happens twice?
 | Community, chats with the assistant, the song queue | the same | a crash leaves the old file whole; a damaged one is kept aside and it starts anew |
 | The window | it crashes | opens again by itself, twice a minute at most; everything else keeps running |
 | | on Windows, the graphics driver restarts while nothing is drawn | noticed within a second, and every window is drawn again with the new one |
-| Streamerz | it crashes | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |
+| Streamerz | it crashes, or a driver or library faults inside it | starts itself again at once and says so, hidden if its window was; after 3 crashes in 10 minutes it stays closed |
 | Updates | a download fails, a new version doesn't start | the old version stays and it is tried later |
 | Relay (`streamerz-relay`) | it crashes, or one request does | started again by the system without a limit; events are on disk and one bad request doesn't stop the rest |
 
