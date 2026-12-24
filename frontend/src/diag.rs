@@ -232,6 +232,14 @@ pub fn fact(key: &str, value: impl Into<String>) {
     }
 }
 
+/// A crash was told already.
+static TOLD: AtomicBool = AtomicBool::new(false);
+
+/// A crash inside a call from Windows is followed by a second one, that it "cannot unwind": it would hide the first.
+fn echo(what: &str, told: &AtomicBool) -> bool {
+    told.swap(true, Ordering::AcqRel) && what.contains("cannot unwind")
+}
+
 fn handle_panic(info: &std::panic::PanicHookInfo<'_>) {
     let what = info
         .payload()
@@ -239,6 +247,9 @@ fn handle_panic(info: &std::panic::PanicHookInfo<'_>) {
         .map(|s| (*s).to_owned())
         .or_else(|| info.payload().downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "(no message)".to_owned());
+    if echo(&what, &TOLD) {
+        return;
+    }
     let at = info
         .location()
         .map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
@@ -383,6 +394,19 @@ fn format_hms(now: SystemTime) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The notice after a crash on Windows named the second one, which says nothing.
+    #[test]
+    fn a_crash_is_told_by_its_own_reason() {
+        let (told, second) = (super::AtomicBool::new(false), "panic in a function that cannot unwind");
+        assert!(!super::echo("index out of bounds", &told));
+        assert!(super::echo(second, &told));
+        assert!(!super::echo("another crash", &told));
+        assert!(
+            !super::echo(second, &super::AtomicBool::new(false)),
+            "alone it is all there is"
+        );
+    }
 
     #[test]
     fn utc_stamp_formats_known_epoch_dates() {
