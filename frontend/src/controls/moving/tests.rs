@@ -1,9 +1,9 @@
-use std::sync::Arc;
-
 /// Every step of an emote drew the whole chat again.
 #[cfg(feature = "test-support")]
 #[gpui_kit::test]
 fn an_animation_plays_without_its_page_and_stops_out_of_sight(cx: &mut gpui_kit::TestAppContext) {
+    use std::sync::Arc;
+
     use gpui_kit::{test::TestWindowExt, AppContext, Context, IntoElement, Render, RenderImage, Window};
     struct Page(Arc<RenderImage>, usize);
     impl Render for Page {

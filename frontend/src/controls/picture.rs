@@ -1068,6 +1068,7 @@ mod tests {
     }
 
     /// A page shown as last drawn doesn't draw its pictures, yet they are on screen.
+    #[cfg(feature = "test-support")]
     #[gpui_kit::test]
     fn a_kept_page_keeps_its_pictures(cx: &mut gpui_kit::TestAppContext) {
         let now = Instant::now();

@@ -246,14 +246,14 @@ impl Sections {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn test_picture(&mut self, canvas: &str, scene: &str, cx: &mut Context<Self>) {
         let image = RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(2, 2))]);
         self.show_picture(canvas, Arc::new(image), scene.into(), None, cx);
     }
 
     /// How many places the page left under and over it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn test_places(&self, cx: &App) -> [usize; 2] {
         let layers = self.studio.layers.as_ref().unwrap();
         [0, 1].map(|n| layers[n].read(cx).0.borrow().len())

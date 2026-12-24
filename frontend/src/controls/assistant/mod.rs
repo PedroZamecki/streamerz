@@ -275,7 +275,7 @@ impl AiDrawer {
         self.composer.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub fn message(&self, cx: &App) -> (String, Option<String>) {
         (self.composer.read(cx).value().to_string(), self.recipe.clone())
     }
