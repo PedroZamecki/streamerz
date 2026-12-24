@@ -275,9 +275,9 @@ def check_overlays(call, scratch, http_port):
     assert call('overlay_delete', overlay=new_name)['groupKept'] is False
     call('overlay_read', expected_error=f'no overlay named {new_name}', overlay=new_name)
 
-    palette = call('overlay_palette', source='preset', preset='glass', solidBackground=True)
+    palette = call('overlay_palette', source='preset', preset='poster', solidBackground=True)
     assert palette['contrast'] and all(pair['state'] == 'pass' for pair in palette['contrast']), palette
-    gen = call('overlay_generate', type='alerts', preset='glass', name='MCP Generated', aspect='9:16')
+    gen = call('overlay_generate', type='alerts', preset='poster', name='MCP Generated', aspect='9:16')
     assert gen['created'] is True and gen['overlay'] == 'MCP Generated', gen
     dup = call('overlay_duplicate', overlay='MCP Generated', name='MCP Generated Copy')
     assert dup['overlay'] == 'MCP Generated Copy', dup

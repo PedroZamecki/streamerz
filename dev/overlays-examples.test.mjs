@@ -1565,21 +1565,15 @@ test("Studio style and camera placement follow Settings unless pinned by the sou
 });
 
 const examples = new URL("../assets/examples/", import.meta.url);
-for (const theme of readdirSync(examples).filter(name => name.startsWith("theme-"))) {
+const themes = readdirSync(examples).filter(name => name.startsWith("theme-"));
+// A set draws with the shared kit; the three older themes have their pages in their own theme.js.
+const isSet = theme => /(?<![.\w])set\(/.test(readFileSync(new URL(theme + "/files/theme.js", examples), "utf8"));
+for (const theme of themes) {
   const read = file => readFileSync(new URL(theme + "/" + file, examples), "utf8");
   const { meta } = JSON.parse(read("template.json"));
-  const settings = Object.fromEntries(meta.variables.map(v => [v.name, v.default]));
-  function open(page) {
-    const h = harness({ settings });
-    h.document.body.dataset = { page, canvas: "horizontal" };
-    h.document.addEventListener = () => {};
-    h.ctx.addEventListener = h.document.body.addEventListener;
-    vm.runInContext(read("files/theme.js"), h.ctx);
-    return h;
-  }
 
   test(theme + ": each scene uses full-size pages and ends with alerts", () => {
-    const { scenes } = JSON.parse(read("files/scenes.json"));
+    const { scenes } = JSON.parse(isSet(theme) ? readFileSync(new URL("kit/scenes.json", examples), "utf8") : read("files/scenes.json"));
     assert.equal(scenes.length, 6);
     for (const scene of scenes) {
       for (const [layers, camera, suffix, width, height] of [
@@ -1598,6 +1592,31 @@ for (const theme of readdirSync(examples).filter(name => name.startsWith("theme-
       }
     }
   });
+
+  test(theme + ": follows My look and uses only fonts that come with Streamerz", () => {
+    const looks = Object.fromEntries(meta.variables.filter(v => v.look).map(v => [v.look, v.name]));
+    assert.ok(looks.name && looks.socials && looks.main);
+    const css = read("files/theme.css");
+    const fonts = [...css.matchAll(/"([A-Z][A-Za-z0-9 ]+)"/g)].map(m => m[1])
+      .concat(meta.variables.filter(v => v.widget?.kind === "font" || v.kind === "font").map(v => v.default));
+    const files = readdirSync(new URL("../assets/overlays/fonts/", import.meta.url));
+    const ours = fonts.filter(font => files.some(file => file.startsWith(font.toLowerCase().replaceAll(" ", "-"))));
+    assert.ok(ours.length > 0, theme + " names no font of the library: " + fonts);
+  });
+}
+
+for (const theme of themes.filter(theme => !isSet(theme))) {
+  const read = file => readFileSync(new URL(theme + "/" + file, examples), "utf8");
+  const { meta } = JSON.parse(read("template.json"));
+  const settings = Object.fromEntries(meta.variables.map(v => [v.name, v.default]));
+  function open(page) {
+    const h = harness({ settings });
+    h.document.body.dataset = { page, canvas: "horizontal" };
+    h.document.addEventListener = () => {};
+    h.ctx.addEventListener = h.document.body.addEventListener;
+    vm.runInContext(read("files/theme.js"), h.ctx);
+    return h;
+  }
 
   test(theme + ": the countdown finishes and restarts on activation", () => {
     const h = open("starting");
@@ -1634,3 +1653,155 @@ for (const theme of readdirSync(examples).filter(name => name.startsWith("theme-
       ["follow", "giftbomb", "cheer", "donation"]);
   });
 }
+
+const kitFile = file => readFileSync(new URL("kit/" + file, examples), "utf8");
+// One page of the kit with a drawing that only gives back elements, so the test is of the kit alone.
+function kit(page, { settings = {}, lang = "en", alert, ...options } = {}) {
+  const h = harness({ settings: { channel: "Ana", minutes: 5, volume: 0, ...settings }, ...options });
+  const events = new Map();
+  const listen = target => (type, fn) => events.set(target + type, [...(events.get(target + type) || []), fn]);
+  h.streamerz.lang = lang;
+  h.document.body.dataset = {};
+  h.document.addEventListener = listen("document:");
+  h.document.fonts = { ready: Promise.resolve() };
+  h.document.documentElement.classList.toggle = () => {};
+  h.ctx.addEventListener = listen("");
+  h.ctx.location = { pathname: "/overlays/Set/" + page + ".html" };
+  h.ctx.fetch = async () => ({ json: async () => JSON.parse(kitFile("scenes.json")) });
+  vm.runInContext(kitFile("kit.js"), h.ctx);
+  const el = () => { const e = makeEl("div"); h.document.body.querySelector("main").append(e); return e; };
+  const at = { title: el(), line: el(), clock: el(), who: el(), social: el(), left: part => { at.part = part; } };
+  const list = el();
+  list.scrollHeight = list.clientHeight = 100;
+  Object.defineProperty(list, "childElementCount", { get: () => list.children.length });
+  const names = {}, shown = [];
+  const theme = {
+    hero: () => at, frame: (box, size) => { at.box = box; at.size = size; return at; },
+    labels: rows => { for (const { kind } of rows) names[kind] = el(); return names; },
+    alert: a => { shown.push(a); return alert ? alert(a) : new Promise(done => { h.finish = done; }); },
+    chat: () => list, background() {},
+  };
+  h.ctx.theme = theme;
+  h.done = vm.runInContext("set(theme)", h.ctx);
+  h.fire = (type, detail) => { for (const fn of events.get(type) || []) fn({ detail }); };
+  return Object.assign(h, { at, names, shown, list });
+}
+const settle = () => new Promise(done => setImmediate(done));
+
+test("kit: every page of a set is one the kit knows, in the language and words of the streamer", () => {
+  for (const [lang, title, line] of [["en", "Be right back", "Just a short break"], ["pt-BR", "Já volto", "É só uma pausinha"], ["ja", "Be right back", "Just a short break"]]) {
+    const h = kit("brb-vertical", { lang });
+    assert.deepEqual([h.at.title.textContent, h.at.line.textContent, h.at.who.textContent], [title, line, "Ana"]);
+    h.emitSettings({ brb: " Coffee! " });
+    assert.equal(h.at.title.textContent, "Coffee!");
+    h.emitSettings({ brb: "" });
+    assert.equal(h.at.title.textContent, title);
+  }
+});
+
+test("kit: the countdown finishes, says so and starts again when the scene comes back", () => {
+  const h = kit("starting");
+  assert.equal(h.at.clock.textContent, "05:00");
+  assert.equal(h.at.part, 1);
+  h.advance(150000);
+  h.runDueTimers();
+  assert.deepEqual([h.at.clock.textContent, h.at.part], ["02:30", .5]);
+  h.advance(150000);
+  h.runDueTimers();
+  assert.equal(h.at.clock.textContent, "Here we go!");
+  assert.equal(h.timers.size, 0, "a finished countdown costs nothing");
+  h.fire("obsSourceActiveChanged", { active: false });
+  h.fire("obsSourceActiveChanged", { active: true });
+  assert.equal(h.at.clock.textContent, "05:00");
+});
+
+test("kit: alerts take turns, tests save no name and a name is kept by kind", async () => {
+  const h = kit("alerts");
+  h.streamerz.testing = true;
+  h.emitAlert({ platform: "kick", kind: "follow", user: "Test" });
+  h.streamerz.testing = false;
+  assert.deepEqual(h.sets, []);
+  h.emitAlert({ platform: "twitch", kind: "raid", user: "Bia", args: { viewers: 40 } });
+  h.emitAlert({ platform: "youtube", kind: "superchat", user: "Extra", cost: "R$ 5,00" });
+  h.emitAlert({ platform: "twitch", kind: "sub", user: "Skipped", args: { fromGiftBomb: true } });
+  assert.deepEqual(h.shown.map(a => a.user), ["Test"]);
+  for (let i = 0; i < 3; i++) { h.finish(); await settle(); }
+  assert.deepEqual(h.shown.map(a => a.title), ["New follower", "Raid: 40 viewers", "Super Chat: R$ 5,00"]);
+  assert.equal(h.shown[1].amount, 40);
+  assert.deepEqual(h.sets, [], "raids have no name to keep, and other platforms only when asked");
+  for (const [platform, kind, name] of [["twitch", "follow", "latestFollower"], ["kick", "giftbomb", "latestSubscriber"],
+    ["kick", "cheer", "latestCheerer"], ["twitch", "donation", "latestDonator"]]) {
+    h.emitAlert({ platform, kind, user: kind });
+    assert.deepEqual(h.sets.at(-1), { name, value: kind });
+  }
+  const labels = kit("labels");
+  assert.equal(labels.names.Follower.textContent, "Could be you");
+  labels.emitSettings(Object.fromEntries(h.sets.map(({ name, value }) => [name, value])));
+  assert.deepEqual(Object.values(labels.names).map(el => el.textContent), ["follow", "giftbomb", "cheer", "donation"]);
+});
+
+test("kit: an alert that breaks or never ends lets the next one in", async () => {
+  const h = kit("alerts", { alert: a => a.user === "Broken" ? Promise.reject(new Error("no picture")) : new Promise(() => {}) });
+  for (const user of ["Broken", "Stuck", "Next"]) h.emitAlert({ platform: "twitch", kind: "follow", user });
+  await settle();
+  assert.deepEqual(h.shown.map(a => a.user), ["Broken", "Stuck"]);
+  assert.deepEqual(h.logged, ["Alert: no picture"]);
+  h.advance(20000);
+  h.runDueTimers();
+  await settle();
+  assert.deepEqual(h.shown.map(a => a.user), ["Broken", "Stuck", "Next"]);
+  h.fire("obsSourceActiveChanged", { active: false });
+  h.emitAlert({ platform: "twitch", kind: "follow", user: "Hidden" });
+  h.advance(20000);
+  h.runDueTimers();
+  await settle();
+  assert.equal(h.shown.length, 3, "a source that is off keeps no line of alerts");
+});
+
+test("kit: chat stays inside its box and forgets what was removed", () => {
+  const h = kit("chat");
+  for (let i = 0; i < 40; i++) h.emitChat({ platform: "twitch", userId: String(i % 2), msgId: "m" + i, user: "u", text: "x" });
+  assert.equal(h.list.children.length, 14);
+  h.emitRemoved({ platform: "twitch", msgId: "m39" });
+  h.emitRemoved({ platform: "twitch", userId: "0" });
+  assert.equal(h.list.children.length, 6);
+});
+
+test("kit: the camera's frame sits where the scene builder puts the camera", async () => {
+  for (const [page, field] of [["frame", "camera"], ["corner-vertical", "verticalCamera"]]) {
+    const h = kit(page);
+    await h.done;
+    const layers = page.endsWith("vertical") ? "vertical" : "layers";
+    const { [field]: { x, y, w, h: height } } = JSON.parse(kitFile("scenes.json")).scenes.find(s => s[layers].includes(page + ".html"));
+    assert.equal(h.at.box.style.cssText, `position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${height}px`);
+  }
+});
+
+test("kit: a set that cannot draw says so instead of staying empty", async () => {
+  const h = kit("background");
+  h.ctx.theme.background = () => Promise.reject(new Error("could not load bird.webp"));
+  await assert.rejects(vm.runInContext("set(theme)", h.ctx));
+  assert.deepEqual(h.logged, ["background: could not load bird.webp"]);
+});
+
+test("kit: the small camera says who came last, at once, and a tall one only the name", async () => {
+  const socials = [{ platform: "Twitch", handle: "@ana" }, { platform: "TikTok", handle: "@ana.live" }];
+  const h = kit("corner", { settings: { socials } }), said = () => h.at.social.children.at(-1).textContent;
+  await h.done;
+  assert.equal(said(), "@ana");
+  h.emitSettings({ latestFollower: "River" });
+  assert.equal(said(), "River");
+  h.emitSettings({ latestFollower: "River", main: "#123456" });
+  assert.equal(said(), "River", "another setting starts nothing again");
+  h.advance(7000);
+  h.runDueTimers();
+  assert.equal(said(), "@ana");
+  h.emitSettings({ latestFollower: "River", latestCheerer: "Bia" });
+  assert.equal(said(), "Bia");
+  const tall = kit("corner-vertical", { settings: { socials, latestFollower: "River" } });
+  await tall.done;
+  assert.equal(tall.at.social.hidden, true);
+  const big = kit("frame", { settings: { socials: [], latestFollower: "River" } });
+  await big.done;
+  assert.equal(big.at.social.hidden, true, "the big camera has the names under it");
+});
