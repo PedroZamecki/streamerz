@@ -25,10 +25,18 @@ fn backend_modules_do_not_import_a_frontend_toolkit() {
             }
         }
     }
-    // The program and its leaf crates; the window (`frontend/`) is the one place a toolkit belongs.
+    // The program and its leaf crates. A toolkit belongs in the window alone: `frontend/`, and `streamerz-live`,
+    // which the window shares with GPUI's renderers and the program never sees.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     check(&root.join("src"));
-    check(&root.join("crates"));
+    for leaf in ["streamerz-common", "streamerz-schema"] {
+        check(&root.join("crates").join(leaf));
+    }
+    let program = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(
+        !program.contains("streamerz-live ="),
+        "the program depends on the window's crate"
+    );
 }
 
 /// What a program must not do by itself, what to use instead, and the files that may: the one that does it for
