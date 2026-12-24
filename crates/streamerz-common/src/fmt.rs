@@ -193,11 +193,18 @@ fn from_local_with(naive: i64, offset_at: impl Fn(i64) -> i32) -> i64 {
     naive - i64::from(offset_at(guess))
 }
 
+static LOCALE: OnceLock<Locale> = OnceLock::new();
+
+/// Reads and writes the same on every computer, whatever its language: for scenarios, which compare text. Only
+/// counts before anything was written.
+pub fn read_alike() {
+    let _ = LOCALE.set(Locale::en_us());
+}
+
 pub fn locale() -> &'static Locale {
-    static L: OnceLock<Locale> = OnceLock::new();
     // Tests read the same everywhere: a machine with a decimal comma (pt-BR, de-DE) once failed them.
     // The program's tests turn on `test-support` (a dev-dependency feature, off in every other build).
-    L.get_or_init(if cfg!(any(test, feature = "test-support")) {
+    LOCALE.get_or_init(if cfg!(any(test, feature = "test-support")) {
         Locale::en_us
     } else {
         os_locale

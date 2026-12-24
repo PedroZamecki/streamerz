@@ -568,6 +568,7 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Value>, String> {
 
 /// `Streamerz --scenario PATH...`: runs them all, prints each result; the exit code is how many failed.
 pub fn cli(paths: &[String]) -> i32 {
+    crate::fmt::read_alike();
     crate::set_quiet(true);
     let mut failed = 0;
     let mut total = 0;
