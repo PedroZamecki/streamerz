@@ -101,7 +101,7 @@ fn read(addon: &Addon, repo: &Path) -> Option<Package> {
             min: text(dir.join("minimum-obs"))?,
             max_major: 33,
         };
-        let version = text(dir.join("release")).unwrap_or_else(|| "0.0.0".into());
+        let version = text(dir.join("version")).unwrap_or_else(|| "0.0.0".into());
         (
             dir.clone(),
             version,
@@ -174,7 +174,11 @@ pub async fn build(addon: &Addon) -> Result<(), Failure> {
             ];
             commands.push(how.map(str::to_owned).into());
         }
-        commands.push(["cmake", "--build", &dir].map(str::to_owned).into());
+        commands.push(
+            ["cmake", "--build", &dir, "--config", "Release"]
+                .map(str::to_owned)
+                .into(),
+        );
         commands
     } else {
         vec![["node", "scripts/build.mjs"].map(str::to_owned).into()]
@@ -224,6 +228,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join(&name), build).unwrap();
             fs::write(dir.join("build-id"), build).unwrap();
+            fs::write(dir.join("version"), "1.1.0").unwrap();
             fs::write(dir.join("minimum-obs"), "32.0.0\n").unwrap();
             let made = std::time::SystemTime::now() - Duration::from_secs(age);
             fs::File::options()
@@ -237,7 +242,7 @@ mod tests {
         assert!(package.local);
         assert_eq!(
             (package.manifest.build.as_str(), package.manifest.version.as_str()),
-            ("two", "0.0.0")
+            ("two", "1.1.0")
         );
         assert_eq!(package.file(None).unwrap(), b"two");
         fs::remove_dir_all(base).unwrap();
