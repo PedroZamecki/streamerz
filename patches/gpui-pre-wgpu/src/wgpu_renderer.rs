@@ -1667,9 +1667,9 @@ impl WgpuRendererCore {
                         let pipelines = &self.resources().pipelines;
                         #[cfg(target_os = "linux")]
                         let pipeline = match self.atlas.hole(texture_id) {
-                            crate::external::Hole::None => &pipelines.poly_sprites,
-                            crate::external::Hole::Cut => &pipelines.holes,
-                            crate::external::Hole::Out => continue,
+                            streamerz_live::Hole::None => &pipelines.poly_sprites,
+                            streamerz_live::Hole::Cut => &pipelines.holes,
+                            streamerz_live::Hole::Out => continue,
                         };
                         #[cfg(not(target_os = "linux"))]
                         let pipeline = &pipelines.poly_sprites;

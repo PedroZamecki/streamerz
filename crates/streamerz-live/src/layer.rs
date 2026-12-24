@@ -48,9 +48,10 @@ pub struct Room {
 /// does, as a new one needs new memory. Its edges are where a unit of the window is a whole number of pixels, or
 /// the compositor would blur it.
 pub fn room(spots: &[Spot], had: Option<Room>, scale: f32, window: (i32, i32)) -> Option<Room> {
-    let need = spots.iter().map(|spot| spot.seen).reduce(|a, b| {
-        [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-    })?;
+    let need = spots
+        .iter()
+        .map(|spot| spot.seen)
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
     // Wayland's scales are in steps of 1/120.
     let whole = (f64::from(scale) * 120.).round().max(1.) as i32;
     let (mut unit, mut rest) = (120, whole);
@@ -71,7 +72,10 @@ pub fn room(spots: &[Spot], had: Option<Room>, scale: f32, window: (i32, i32)) -
     let (top, bottom) = axis(need[1], need[3], window.1);
     let at = [left, top, right, bottom];
     let unit = |at: i32| at / pixels * units;
-    let new = Room { at, units: [unit(left), unit(top), unit(right - left), unit(bottom - top)] };
+    let new = Room {
+        at,
+        units: [unit(left), unit(top), unit(right - left), unit(bottom - top)],
+    };
     let fits = |had: &Room| {
         let same = had.units[2] * pixels == (had.at[2] - had.at[0]) * units && had.at.iter().all(|at| at % pixels == 0);
         same && meet(had.at, need) == Some(need) && area(had.at) <= 2 * area(at)
@@ -89,7 +93,9 @@ fn fit(of: &Newest, width: usize, height: usize) -> Vec<u8> {
             let middle = (at as f32 + 0.5) * ratio - 0.5;
             let first = (middle - reach).ceil().max(0.) as usize;
             let last = ((middle + reach).floor() as usize).min(from - 1).max(first);
-            let all: Vec<f32> = (first..=last).map(|at| (1. - (at as f32 - middle).abs() / reach).max(1e-6)).collect();
+            let all: Vec<f32> = (first..=last)
+                .map(|at| (1. - (at as f32 - middle).abs() / reach).max(1e-6))
+                .collect();
             let sum: f32 = all.iter().sum();
             (first, all.iter().map(|part| part / sum).collect())
         };
@@ -146,9 +152,9 @@ impl Blocks {
     /// Forgets those that `spots` has no more.
     pub fn keep(&mut self, spots: &[Spot]) {
         self.0.retain(|(image, width, height), _| {
-            spots
-                .iter()
-                .any(|spot| (spot.image, spot.all[2] - spot.all[0], spot.all[3] - spot.all[1]) == (*image, *width, *height))
+            spots.iter().any(|spot| {
+                (spot.image, spot.all[2] - spot.all[0], spot.all[3] - spot.all[1]) == (*image, *width, *height)
+            })
         });
     }
 
@@ -161,13 +167,19 @@ impl Blocks {
             out[line(part[0], y)..][..long].fill(0);
         }
         for spot in spots {
-            let Some(part) = meet(part, spot.seen).and_then(|part| meet(part, spot.all)) else { continue };
+            let Some(part) = meet(part, spot.seen).and_then(|part| meet(part, spot.all)) else {
+                continue;
+            };
             let width = spot.all[2] - spot.all[0];
-            let Some((_, block)) = self.0.get(&(spot.image, width, spot.all[3] - spot.all[1])) else { continue };
+            let Some((_, block)) = self.0.get(&(spot.image, width, spot.all[3] - spot.all[1])) else {
+                continue;
+            };
             for y in part[1]..part[3] {
                 let from = ((y - spot.all[1]) * width + part[0] - spot.all[0]) as usize * 4;
                 let long = (part[2] - part[0]) as usize * 4;
-                let (Some(from), Some(to)) = (block.get(from..from + long), out.get_mut(line(part[0], y)..)) else { continue };
+                let (Some(from), Some(to)) = (block.get(from..from + long), out.get_mut(line(part[0], y)..)) else {
+                    continue;
+                };
                 for (over, under) in from.as_chunks::<4>().0.iter().zip(to.as_chunks_mut::<4>().0) {
                     let rest = 255 - u32::from(over[3]);
                     for n in 0..4 {

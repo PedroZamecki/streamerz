@@ -956,7 +956,7 @@ impl WaylandWindowStatePtr {
         let force_render = state.redraw_requested;
         // An image that changes by itself needs the same scene presented again (Streamerz patch).
         let require_presentation =
-            state.presentation.requires_presentation() || gpui_wgpu::external::turned();
+            state.presentation.requires_presentation() || streamerz_live::turned();
         drop(state);
 
         let mut callbacks = self.callbacks.borrow_mut();

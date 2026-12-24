@@ -130,6 +130,11 @@ features = [
     "const_new",
 ]
 
+# Images that change by themselves (Streamerz patch).
+[target.'cfg(target_os = "linux")'.dependencies.streamerz-live]
+version = "0.0.0"
+path = "../../crates/streamerz-live"
+
 [dependencies.swash]
 version = "0.2.6"
 

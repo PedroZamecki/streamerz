@@ -201,7 +201,7 @@ struct Fader {
 
 /// Sound levels, and the picture of them on screen.
 #[derive(Default)]
-struct Vu([u8; 4], #[cfg(target_os = "linux")] Option<live::Strip>);
+struct Vu([u8; 4], Option<live::Strip>);
 
 /// A menu of commands: `separator` entries split it, `submenu` ones (with `items`) open another,
 /// and `checked` ones show the choice in force.
@@ -1593,7 +1593,7 @@ impl Sections {
                 if other {
                     cx.notify();
                 }
-                self.redraw_layer(false, cx);
+                self.redraw_pictures(cx);
                 old
             }
             None => {

@@ -2,12 +2,9 @@
 //! its own, under and over the page, at the places the page left for it. A new picture then redraws only
 //! that: the page, which costs far more, is shown as last drawn (`app::page_body`).
 //!
-//! On Linux not even that is drawn again: what moves is an image whose texture changes by itself, and the
-//! window presents the scene it has (`gpui_wgpu::external`, `controls::moving`).
+//! Not even that is drawn again: what moves is an image that changes by itself (`controls::moving`).
 use super::*;
-use crate::controls::moving::paint;
-#[cfg(target_os = "linux")]
-use crate::controls::moving::{Sprite, Takes};
+use crate::controls::moving::{paint, Sprite, Takes};
 use std::cell::RefCell;
 
 #[derive(Clone)]
@@ -25,7 +22,6 @@ struct Place {
 }
 
 /// The height of a meter: a bar for each side, and the gap between them.
-#[cfg(target_os = "linux")]
 const METER: f32 = 14.;
 
 /// How much of a part's colour shows where no sound reaches.
@@ -37,7 +33,6 @@ fn level_colours(cx: &App) -> [Hsla; 3] {
 
 /// A row of a level bar: a part of its scale each, as dim as with no sound and lit. A bar is copied from the
 /// two, so a new level costs next to nothing.
-#[cfg(any(target_os = "linux", test))]
 struct Rows {
     dim: Vec<u8>,
     lit: Vec<u8>,
@@ -45,7 +40,6 @@ struct Rows {
     mark: usize,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl Rows {
     /// Of these colours for the three parts, on `ground`. Nothing is see-through: what is behind it is not the
     /// page.
@@ -82,7 +76,6 @@ impl Rows {
 }
 
 /// The picture of an input's levels, as large as it shows on screen.
-#[cfg(target_os = "linux")]
 pub(super) struct Strip {
     pub sprite: Sprite,
     /// Of its three parts, and of the card it is on.
@@ -92,7 +85,6 @@ pub(super) struct Strip {
     ground: Vec<u8>,
 }
 
-#[cfg(target_os = "linux")]
 impl Strip {
     fn new(width: u32, height: u32, colours: [Hsla; 4]) -> Self {
         let [low, middle, high, ground] = colours;
@@ -129,7 +121,6 @@ impl Strip {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn paint_meter(meter: &Entity<Vu>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let scale = window.scale_factor();
     let device = |length: f32| ((length * scale).round() as u32).clamp(1, 4096);
@@ -151,33 +142,10 @@ fn paint_meter(meter: &Entity<Vu>, bounds: Bounds<Pixels>, window: &mut Window, 
     paint(&image, bounds, Corners::default(), window);
 }
 
-#[cfg(not(target_os = "linux"))]
-fn paint_meter(meter: &Entity<Vu>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let colors = level_colours(cx);
-    let w = f32::from(bounds.size.width);
-    for (i, [mag, peak]) in meter.read(cx).0.as_chunks::<2>().0.iter().enumerate() {
-        let y = bounds.origin.y + px(i as f32 * 8.);
-        let bar = |a: f32, b: f32| Bounds::new(point(bounds.origin.x + px(a), y), size(px(b - a), px(6.)));
-        let end = w * f32::from(*mag) / 255.;
-        let marker = w * f32::from(*peak) / 255.;
-        for ((lo, hi), color) in [(0., 0.67), (0.67, 0.85), (0.85, 1.)].into_iter().zip(colors) {
-            let (x, r) = (lo * w, hi * w);
-            window.paint_quad(fill(bar(x, r), color.opacity(DIM)));
-            if end > x {
-                window.paint_quad(fill(bar(x, end.min(r)), color));
-            }
-            if marker > x && marker <= r {
-                window.paint_quad(fill(bar((marker - 2.).max(0.), marker), color));
-            }
-        }
-    }
-}
-
 /// An input's meter: its picture goes with it.
 pub(super) fn meter(cx: &mut App) -> Entity<Vu> {
-    cx.new(|_cx: &mut Context<Vu>| {
-        #[cfg(target_os = "linux")]
-        _cx.on_release(|vu, cx| {
+    cx.new(|cx: &mut Context<Vu>| {
+        cx.on_release(|vu, cx| {
             if let Some(strip) = vu.1.take() {
                 strip.sprite.let_go(cx);
             }
@@ -262,27 +230,19 @@ impl Sections {
 
     /// Shows the new sound levels. True when the window only has to present them.
     pub(super) fn show_levels(&self, cx: &mut Context<Self>) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let mut live = false;
-            for fader in self.studio.faders.values() {
-                let vu = fader.meter.read(cx);
-                // One not painted yet is painted with these levels.
-                live |= vu.1.as_ref().map(|strip| strip.show(vu.0)) == Some(Takes::Present);
-            }
-            live
+        let mut live = false;
+        for fader in self.studio.faders.values() {
+            let vu = fader.meter.read(cx);
+            // One not painted yet is painted with these levels.
+            live |= vu.1.as_ref().map(|strip| strip.show(vu.0)) == Some(Takes::Present);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.redraw_layer(true, cx);
-            false
-        }
+        live
     }
 
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
-    pub(super) fn redraw_layer(&self, over: bool, cx: &mut Context<Self>) {
-        if let Some(layers) = &self.studio.layers {
-            layers[usize::from(over)].update(cx, |_, cx| cx.notify());
+    /// Draws the pictures' layer again.
+    pub(super) fn redraw_pictures(&self, cx: &mut Context<Self>) {
+        if let Some([under, _]) = &self.studio.layers {
+            under.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -300,7 +260,7 @@ impl Sections {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::Rows;
 

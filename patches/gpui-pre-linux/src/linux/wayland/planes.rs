@@ -1,5 +1,5 @@
 //! Images that change by themselves, as surfaces of their own under or over the window (Streamerz patch, see
-//! `external.rs` of gpui-pre-wgpu).
+//! `crates/streamerz-live`).
 //!
 //! The window has a hole where such an image is, and the compositor shows both together. What the window
 //! draws over the image (an outline, a menu, a dialog) stays over it. A new picture is a few bytes written to
@@ -19,9 +19,9 @@ use std::{
 };
 
 use gpui::{ImageId, Scene};
-use gpui_wgpu::{
-    WgpuAtlas,
-    external::{self, Content, External, Images, Place, Plane, Sheet},
+use gpui_wgpu::WgpuAtlas;
+use streamerz_live::{
+    self as live, Content, External, Images, Place, Plane, Sheet,
     layer::{self, Blocks, Rect, Room, Spot},
 };
 use wayland_client::{
@@ -58,7 +58,7 @@ pub(super) fn start(globals: &Globals) {
     let can = globals.subcompositor.is_some() && globals.viewporter.is_some();
     // Both ways are measured and tested on one computer.
     if can && std::env::var_os("STREAMERZ_NO_PLANES").is_none() {
-        external::planes(readable);
+        live::planes(readable);
     }
 }
 
@@ -357,7 +357,7 @@ impl Plane for Surface {
                 (None, _) => view.it.attach(None, 0, 0),
                 (_, None) => continue,
                 (Some(Place { at: [x, y, width, height], part }), Some(buffer)) => {
-                    let [left, top, wide, high] = external::inside(part, self.size);
+                    let [left, top, wide, high] = live::inside(part, self.size);
                     view.sub.set_position(x, y);
                     view.viewport.set_source(left, top, wide, high);
                     view.viewport.set_destination(width, height);
@@ -744,7 +744,7 @@ impl Default for Planes {
 
 impl Drop for Planes {
     fn drop(&mut self) {
-        external::drop_sheet(self.key);
+        live::drop_sheet(self.key);
     }
 }
 
@@ -790,7 +790,7 @@ impl Planes {
     ) -> bool {
         let known = atlas.planes();
         if known.is_empty() && self.shown.is_empty() {
-            external::spread(self.key, || None, vec![], |_| None);
+            live::spread(self.key, || None, vec![], |_| None);
             return false;
         }
         let mut found: Vec<Found> = vec![];
@@ -800,7 +800,7 @@ impl Planes {
                 continue;
             };
             let (all, clip) = (sprite.bounds, sprite.content_mask.bounds);
-            let Some(place) = external::place_of(all, clip, sprite.tile.bounds, scale, !above) else { continue };
+            let Some(place) = live::place_of(all, clip, sprite.tile.bounds, scale, !above) else { continue };
             let at = found.iter().position(|one| one.image == *image).unwrap_or_else(|| {
                 found.push(Found { image: *image, above: *above, places: Some(vec![]), small: above.then(Vec::new) });
                 found.len() - 1
@@ -860,16 +860,16 @@ impl Planes {
             let make = |content: Content| Some(Box::new(surface(globals, parent, image, content)?) as Box<dyn Plane>);
             if above {
                 if small.is_none() {
-                    external::lift(image, make, places.as_deref());
+                    live::lift(image, make, places.as_deref());
                 }
                 shown.extend(places.map(|_| image));
                 continue;
             }
             let Some(places) = places else {
-                external::with_plane(image, |_| None, |plane| plane.place(&[]));
+                live::with_plane(image, |_| None, |plane| plane.place(&[]));
                 continue;
             };
-            external::with_plane(image, make, |plane| {
+            live::with_plane(image, make, |plane| {
                 plane.place(&places);
                 shown.push(image);
                 if plane.mapped() {
@@ -879,10 +879,10 @@ impl Planes {
         }
         let layer = || Some(Box::new(Layer::new(globals, parent, self.key)?) as Box<dyn Sheet>);
         let whole = spots.clone();
-        external::spread(self.key, layer, spots, |had| layer::room(&whole, had, scale, size));
+        live::spread(self.key, layer, spots, |had| layer::room(&whole, had, scale, size));
         if shown != self.shown {
             for image in &shown {
-                external::with_plane(*image, |_| None, |plane| plane.raise());
+                live::with_plane(*image, |_| None, |plane| plane.raise());
             }
             self.shown = shown;
         }
@@ -892,10 +892,10 @@ impl Planes {
     /// The window's frame is on its way: the planes go on by themselves, and those without an image go.
     pub fn follow(&self, atlas: &WgpuAtlas) {
         for (_, image, _) in atlas.planes() {
-            external::with_plane(image, |_| None, |plane| plane.follow());
+            live::with_plane(image, |_| None, |plane| plane.follow());
         }
-        external::with_sheets(Some(self.key), |sheet, _| sheet.follow());
-        drop(external::take_gone());
+        live::with_sheets(Some(self.key), |sheet, _| sheet.follow());
+        drop(live::take_gone());
     }
 }
 
@@ -906,8 +906,8 @@ impl Dispatch<WlCallback, PlaneFrame> for WaylandClientStatePtr {
     fn event(_: &mut Self, _: &WlCallback, event: wl_callback::Event, plane: &PlaneFrame, _: &Connection, _: &Queue) {
         if let wl_callback::Event::Done { .. } = event {
             match plane.0 {
-                Owner::Image(image) => external::ready(image),
-                Owner::Layer(key) => external::with_sheets(Some(key), |sheet, images| sheet.ready(images)),
+                Owner::Image(image) => live::ready(image),
+                Owner::Layer(key) => live::with_sheets(Some(key), |sheet, images| sheet.ready(images)),
             }
         }
     }
@@ -918,8 +918,8 @@ impl Dispatch<WlBuffer, Arc<Held>> for WaylandClientStatePtr {
         if let wl_buffer::Event::Release = event {
             held.0.store(false, Ordering::Release);
             match held.1 {
-                Some(Owner::Image(image)) => external::released(image),
-                Some(Owner::Layer(key)) => external::with_sheets(Some(key), |sheet, images| sheet.released(images)),
+                Some(Owner::Image(image)) => live::released(image),
+                Some(Owner::Layer(key)) => live::with_sheets(Some(key), |sheet, images| sheet.released(images)),
                 None => {}
             }
         }
@@ -941,7 +941,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, Arc<Making>> for WaylandClientStatePtr {
                     *made = Some(buffer);
                 }
             }
-            zwp_linux_buffer_params_v1::Event::Failed => external::refuse(making.image),
+            zwp_linux_buffer_params_v1::Event::Failed => live::refuse(making.image),
             _ => {}
         }
         params.destroy();

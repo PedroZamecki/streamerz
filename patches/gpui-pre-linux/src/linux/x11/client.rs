@@ -2117,7 +2117,7 @@ impl X11ClientState {
                             drop(state);
                             window.refresh(RequestFrameOptions {
                                 // An image changed by itself (Streamerz patch).
-                                require_presentation: gpui_wgpu::external::turned(),
+                                require_presentation: streamerz_live::turned(),
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,

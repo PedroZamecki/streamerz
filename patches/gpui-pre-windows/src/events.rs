@@ -1341,11 +1341,13 @@ impl WindowsWindowInner {
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        self.state.refresh.wake();
         Some(0)
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        self.state.refresh.wake();
         None
     }
 
@@ -1356,6 +1358,7 @@ impl WindowsWindowInner {
             if force_render {
                 self.state.force_render_pending.set(true);
             }
+            self.state.refresh.wake();
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
             // loop until the in-progress draw unwinds. The vsync thread
@@ -1370,6 +1373,10 @@ impl WindowsWindowInner {
         self.state.direct_manipulation.update();
 
         let events = self.state.direct_manipulation.drain_events();
+        if !events.is_empty() || self.state.direct_manipulation.busy() {
+            // It moves only while frames are asked for.
+            self.state.refresh.wake();
+        }
         if !events.is_empty() {
             if let Some(mut func) = self.state.callbacks.input.take() {
                 for event in events {
@@ -1390,7 +1397,8 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
-            require_presentation: false,
+            // An image changed by itself (Streamerz patch).
+            require_presentation: streamerz_live::turned(),
             force_render,
             signal_at,
             signal_source,

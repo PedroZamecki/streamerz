@@ -207,15 +207,16 @@ room) and lines up with its right edge when it would leave the window.
 ### What moves by itself
 
 GPUI draws the whole window for any change in it, which costs milliseconds of processor and of the graphics card.
-So what changes many times a second isn't drawn by the window (`controls/moving.rs`, `gpui_wgpu::external`):
+So what changes many times a second isn't drawn by the window (`controls/moving.rs`, and `crates/streamerz-live`,
+which GPUI's renderers ask how to show it):
 
 - On Wayland its image is a surface of its own, and a new picture is one message to the desktop. The window draws
   nothing. One that covers all of its box (OBS's picture, the meters, the Ask AI ring) goes under the window, seen
   through a hole in it, so menus and dialogs stay over it. A see-through one (an animated emote, the overlay editor's
   preview) goes over the window, and the mouse goes through it. All the small ones share one surface, as each costs the
   desktop its own work. While a menu or a dialog covers it, or it is faded, grey or round, the window draws it instead.
-- On X11 the image's texture changes in place, and the window presents the scene it already has.
-- On Windows it is still drawn by the window, so there it moves less often.
+- On X11 and Windows the image's texture changes in place, and the window presents the scene it already has: nothing
+  is laid out, built or shaped again.
 
 Rules: paint it once and change it with `Sprite::show`, `moving::play` (frames known beforehand) or
 `moving::Newest` (pictures that come in). Make the next picture only once the last was `seen`: a hidden window sees

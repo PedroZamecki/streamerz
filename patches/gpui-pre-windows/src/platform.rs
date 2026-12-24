@@ -50,6 +50,9 @@ impl TrackedWindow {
     }
 }
 
+/// How often it is checked that the GPU device is still there while nothing is drawn (Streamerz patch).
+const PARKED_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
@@ -69,6 +72,8 @@ pub struct WindowsPlatform {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     invalidate_devices: Arc<AtomicBool>,
+    /// Stops the `VSyncProvider` thread while there is nothing to draw (Streamerz patch).
+    refresh: Arc<streamerz_live::refresh::Refresh>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -295,6 +300,7 @@ impl WindowsPlatform {
             has_package_identity: has_package_identity(),
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
+            refresh: Arc::default(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(SystemNotificationState::new()),
         })
@@ -327,6 +333,7 @@ impl WindowsPlatform {
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
+            refresh: self.refresh.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         }
     }
@@ -436,6 +443,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.refresh.wake();
         }
         if let Some(text_system) = &self.direct_write_text_system {
             text_system.release_gpu();
@@ -458,6 +466,8 @@ impl WindowsPlatform {
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(direct_write_text_system);
         let invalidate_devices = self.invalidate_devices.clone();
+        let refresh = self.refresh.clone();
+        refresh.wake();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
@@ -465,7 +475,12 @@ impl WindowsPlatform {
                 let vsync_provider = VSyncProvider::new();
                 let mut losses = 0u32;
                 loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
+                    let awake = refresh.rest(PARKED_LOOK);
+                    let signal_source = if awake {
+                        vsync_provider.wait_for_vsync()
+                    } else {
+                        FrameRequestSource::LocalSchedule
+                    };
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -479,7 +494,11 @@ impl WindowsPlatform {
                             use_software_rendering();
                         }
                     }
-                    if lost || invalidate_devices.fetch_and(false, Ordering::Acquire) {
+                    let remake = lost || invalidate_devices.fetch_and(false, Ordering::Acquire);
+                    if !awake && !remake {
+                        continue;
+                    }
+                    if remake {
                         if let Err(err) = handle_gpu_device_lost(
                             &mut directx_device,
                             platform_window.as_raw(),
@@ -489,6 +508,7 @@ impl WindowsPlatform {
                         ) {
                             panic!("Device lost: {err}");
                         }
+                        refresh.wake();
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
@@ -1485,6 +1505,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.refresh.wake();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1516,6 +1537,7 @@ pub(crate) struct WindowCreationInfo {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     pub(crate) invalidate_devices: Arc<AtomicBool>,
+    pub(crate) refresh: Arc<streamerz_live::refresh::Refresh>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }

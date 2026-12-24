@@ -1,8 +1,6 @@
 mod cosmic_text_system;
 #[cfg(target_os = "linux")]
-pub mod external;
-#[cfg(target_os = "linux")]
-pub mod layer;
+mod external;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

@@ -92,7 +92,7 @@ impl WgpuAtlas {
         let texture = lock.backend.storage.get(id)?;
         #[cfg(target_os = "linux")]
         if let Some(live) = &texture.live {
-            let slot = crate::external::slot(live.id) % live.views.len();
+            let slot = streamerz_live::slot(live.id) % live.views.len();
             return Some(WgpuTextureInfo {
                 view: live.views[slot].clone(),
                 // Each has a number of its own (`push_external`).
@@ -114,17 +114,17 @@ impl WgpuAtlas {
         textures
             .filter_map(|texture| {
                 let id = texture.live.as_ref()?.id;
-                Some((texture.id, id, crate::external::above(id)?))
+                Some((texture.id, id, streamerz_live::above(id)?))
             })
             .collect()
     }
 
     /// What to do where this texture is.
     #[cfg(target_os = "linux")]
-    pub(crate) fn hole(&self, id: AtlasTextureId) -> crate::external::Hole {
+    pub(crate) fn hole(&self, id: AtlasTextureId) -> streamerz_live::Hole {
         let lock = self.0.lock();
         let live = lock.backend.storage.get(id).and_then(|texture| texture.live.as_ref());
-        live.map_or(crate::external::Hole::None, |live| crate::external::hole(live.id))
+        live.map_or(streamerz_live::Hole::None, |live| streamerz_live::hole(live.id))
     }
 
     /// Clears all cached textures and tiles, forcing them to be recreated.
@@ -312,21 +312,14 @@ impl WgpuAtlasTextures {
     /// Sends the new pixels of the images that have some.
     #[cfg(target_os = "linux")]
     fn update_live(&mut self) {
-        crate::external::begin();
+        streamerz_live::begin();
         let textures = self.storage.polychrome_textures.textures.iter().flatten();
-        let fresh: Vec<_> = textures
-            .filter_map(|texture| {
-                let data = crate::external::frame(texture.live.as_ref()?.id)?;
-                let size = texture.texture.size();
-                let size = Size {
-                    width: DevicePixels(size.width as i32),
-                    height: DevicePixels(size.height as i32),
-                };
-                Some((texture.id, Bounds { origin: Point::default(), size }, data))
-            })
-            .collect();
-        for (id, bounds, data) in fresh {
-            self.upload_texture(id, bounds, &data);
+        let live: Vec<_> = textures.filter_map(|texture| Some((texture.id, texture.live.as_ref()?.id))).collect();
+        for (id, image) in live {
+            streamerz_live::frame(image, |width, height, bytes| {
+                let size = Size { width: DevicePixels(width as i32), height: DevicePixels(height as i32) };
+                self.upload_texture(id, Bounds { origin: Point::default(), size }, bytes);
+            });
         }
     }
 

@@ -2890,6 +2890,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "smol",
+ "streamerz-live",
  "strum",
  "url",
  "uuid",
@@ -3135,6 +3136,7 @@ dependencies = [
  "profiling",
  "raw-window-handle",
  "smallvec",
+ "streamerz-live",
  "swash",
  "unicode-bidi",
  "unicode-segmentation",
@@ -3164,6 +3166,7 @@ dependencies = [
  "rand 0.9.5",
  "raw-window-handle",
  "smallvec",
+ "streamerz-live",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -6882,14 +6885,22 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "gpui-kit",
- "gpui-pre-wgpu",
  "image",
  "libc",
  "log",
  "raw-window-handle",
  "serde_json",
  "streamerz-common",
+ "streamerz-live",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "streamerz-live"
+version = "0.0.0"
+dependencies = [
+ "gpui-pre",
+ "parking_lot",
 ]
 
 [[package]]

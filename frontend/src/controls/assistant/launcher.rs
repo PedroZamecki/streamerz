@@ -2,7 +2,6 @@
 use super::*;
 use gpui_kit::{canvas, ease_out_quint, Animation, AnimationExt, PathBuilder};
 use std::time::Duration;
-#[cfg(target_os = "linux")]
 use {
     crate::controls::moving::{paint, present_again, seen, Sprite, Takes},
     std::{sync::Arc, time::Instant},
@@ -29,8 +28,6 @@ fn status_icon(state: &str) -> Option<&'static str> {
     }
 }
 
-/// How often the ring moves where each step draws the window.
-const RING_FPS: f32 = 10.;
 const RING: f32 = 2.;
 /// How long a turn takes, and how much of the button's edge it fills.
 const TURN: Duration = Duration::from_secs(2);
@@ -38,7 +35,6 @@ const PART: f32 = 0.3;
 
 /// The ring as a picture that changes by itself (`controls::moving`), with the button's own fill inside it: the
 /// window draws nothing while it turns.
-#[cfg(target_os = "linux")]
 struct Ring {
     sprite: Sprite,
     /// The state's, the button's border and its fill.
@@ -50,7 +46,6 @@ struct Ring {
     began: Instant,
 }
 
-#[cfg(target_os = "linux")]
 impl Ring {
     /// A step of it, and how often one is made when nobody sees it.
     const STEP: Duration = Duration::from_millis(50);
@@ -112,15 +107,15 @@ impl Ring {
     }
 }
 
-/// A part of the button's edge in the state's colour, `turn` (0 to 1) of the way around.
-fn ring(turn: f32, colour: Hsla) -> impl IntoElement {
+/// The ring standing still, for reduced motion: a part of the button's edge in the state's colour.
+fn ring(colour: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let radius = f32::from(bounds.size.width) / 2. - RING / 2.;
             let middle = bounds.center();
             let at = |part: f32| {
-                let angle = (turn + part) * std::f32::consts::TAU;
+                let angle = part * std::f32::consts::TAU;
                 middle + point(px(radius * angle.sin()), px(-radius * angle.cos()))
             };
             let mut path = PathBuilder::stroke(px(RING));
@@ -152,7 +147,6 @@ pub struct AiLauncher {
     pub(crate) status: Value,
     pub(super) panel: Size<f32>,
     pub(super) resize: Option<resize::Resize>,
-    #[cfg(target_os = "linux")]
     ring: Option<Ring>,
 }
 
@@ -225,7 +219,6 @@ impl AiLauncher {
     }
 
     /// The ring's picture, which turns by itself from here until the work ends.
-    #[cfg(target_os = "linux")]
     fn turning(&mut self, size: u32, scale: f32, colours: [Hsla; 3], cx: &mut Context<Self>) -> Arc<RenderImage> {
         let old = self
             .ring
@@ -251,7 +244,6 @@ impl AiLauncher {
     }
 
     /// The ring's next step, and how long until the one after it.
-    #[cfg(target_os = "linux")]
     fn turn(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
         if !self.moves() || cx.reduce_motion() {
             self.ring.take()?.sprite.let_go(cx);
@@ -311,18 +303,14 @@ impl Render for AiLauncher {
             tr("ai.ask_tooltip").to_owned()
         };
         // The ring that turns by itself, where it can.
-        #[cfg(target_os = "linux")]
         let ring_picture = colour.filter(|_| self.moves() && !cx.reduce_motion()).map(|colour| {
             let scale = window.scale_factor();
             let size = (if self.docked() { DOCKED } else { BUTTON } * scale).round() as u32;
             let fill = if open { accent } else { surface };
             self.turning(size, scale, [colour, cx.theme().border, fill], cx)
         });
-        #[cfg(not(target_os = "linux"))]
-        let ring_picture = None::<()>;
         let turns = ring_picture.is_some();
         // Under the icon, over the button's own fill and border.
-        #[cfg(target_os = "linux")]
         let ring_layer = ring_picture.map(|image| {
             canvas(
                 |_, _, _| (),
@@ -331,8 +319,6 @@ impl Render for AiLauncher {
             .absolute()
             .inset(px(-1.))
         });
-        #[cfg(not(target_os = "linux"))]
-        let ring_layer = ring_picture.map(|_| div());
         let mut layer = div().absolute().inset_0();
         if let Some(drawer) = &self.drawer {
             let layout = resize::Layout::new(chat_corner(self.anchor, viewport), viewport, self.panel);
@@ -432,11 +418,7 @@ impl Render for AiLauncher {
                 }
             })
             .when_some(colour.filter(|_| self.moves() && !turns), |fab, colour| {
-                fab.child(div().absolute().inset_0().with_animation(
-                    "ask-ai-ring",
-                    Animation::new(TURN).repeat().with_max_fps(RING_FPS),
-                    move |edge, turn| edge.child(ring(turn, colour)),
-                ))
+                fab.child(ring(colour))
             });
         layer
             .child(fab)
@@ -484,7 +466,6 @@ mod tests {
         assert!(super::status_icon("idle").is_none());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_ring_goes_around_the_edge_and_covers_everything() {
         let [tone, border, fill] = [gpui_kit::red(), gpui_kit::blue(), gpui_kit::black()];

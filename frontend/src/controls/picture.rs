@@ -514,7 +514,6 @@ fn playing(data: Arc<RenderImage>, still: bool, window: &mut Window, cx: &mut Ap
     if still || data.frame_count() < 2 {
         return (data, 0);
     }
-    #[cfg(target_os = "linux")]
     if let Some(image) = super::moving::play(&data, window, cx) {
         return (image, 0);
     }
