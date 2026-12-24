@@ -4,7 +4,7 @@
 //! readable on what it is drawn on (WCAG contrast). High contrast makes quiet text and lines stronger.
 use gpui_kit::component::{input::CursorBlink, Theme, ThemeMode};
 use gpui_kit::{px, rgb, App, Global, Hsla, Rgba};
-use streamerz_common::color::{mix, Rgb, Tones};
+use streamerz_common::color::{fix_contrast, mix, parse_hex, Rgb, Tones};
 
 pub use streamerz_common::color::Look;
 
@@ -178,6 +178,18 @@ pub fn quiet(cx: &App) -> gpui_kit::Hsla {
     hsla(tones(cx).quiet)
 }
 
+/// A colour somebody else picked (a viewer's name, a cheer), as text: the same hue, moved just enough to read on
+/// every row of a list. None when it isn't a colour.
+pub fn text_from(hex: &str, cx: &App) -> Option<gpui_kit::Hsla> {
+    name_tone(hex, &tones(cx)).map(hsla)
+}
+
+/// The pointed-at row is the hardest one: the darkest of the light rows and the lightest of the dark ones.
+fn name_tone(hex: &str, tones: &Tones) -> Option<Rgb> {
+    let ratio = if tones.look.contrast { 7. } else { 4.5 };
+    parse_hex(&format!("#{}", hex.trim_start_matches('#'))).map(|colour| fix_contrast(colour, tones.row_hover, ratio))
+}
+
 /// Muted icon tone inside buttons and headers.
 pub fn icon_tone(cx: &App) -> gpui_kit::Hsla {
     hsla(tones(cx).icon)
@@ -277,6 +289,27 @@ mod tests {
             &json!({"dark": true, "animations": true, "contrast": false, "accent": null, "palette": null}),
         );
         assert_eq!(look, Look::zinc(true));
+    }
+
+    // Lavender and mint names were nearly white on white in the light window.
+    #[test]
+    fn a_viewers_colour_reads_in_both_windows_and_a_good_one_stays() {
+        for dark in [true, false] {
+            let tones = Tones::of(&Look::zinc(dark));
+            for hex in [
+                "#e6e6fa", "#98ff98", "#ffff00", "#00ffff", "#ffffff", "#0000ff", "#000000", "5f9ea0",
+            ] {
+                let name = name_tone(hex, &tones).unwrap();
+                for on in [tones.table, tones.background, tones.row_hover] {
+                    assert!(contrast(name, on) >= 4.5, "{hex} on {on:?}");
+                }
+            }
+        }
+        assert_eq!(
+            name_tone("#b22222", &Tones::of(&Look::zinc(false))),
+            Some(from_hex(0xb22222))
+        );
+        assert_eq!(name_tone("", &Tones::of(&Look::zinc(true))), None);
     }
 
     #[test]

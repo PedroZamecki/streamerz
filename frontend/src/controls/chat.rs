@@ -2376,8 +2376,9 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     let muted = theme.muted_foreground;
     let seq = line["seq"].as_u64().unwrap_or(0);
     let deleted = line["deleted"] == true;
-    let accent = line["accent"].as_str().map(|hex| color(hex, theme.border));
-    let name_color = color(line["color"].as_str().unwrap_or_default(), theme.foreground);
+    let accent = line["accent"].as_str().and_then(|hex| crate::theme::text_from(hex, cx));
+    let name_color =
+        crate::theme::text_from(line["color"].as_str().unwrap_or_default(), cx).unwrap_or(theme.foreground);
     let text_color = if deleted { muted } else { theme.foreground };
     let mut body = div()
         .id(("line-content", at))
@@ -2573,7 +2574,10 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 .filter_map(|over| over["u"].as_str().and_then(|u| images.get(u).cloned()))
                 .collect();
             let bits = part["bits"].as_u64();
-            let cheer_color = part["color"].as_str().map(|hex| color(hex, tint)).unwrap_or(tint);
+            let cheer_color = part["color"]
+                .as_str()
+                .and_then(|hex| crate::theme::text_from(hex, cx))
+                .unwrap_or(tint);
             emotes += 1;
             body = body.child(match file {
                 Some(file) => {
@@ -2755,7 +2759,12 @@ impl ChatView {
                 div()
                     .id(("line-highlight", at))
                     .caption()
-                    .text_color(accent.unwrap_or(muted))
+                    .text_color(
+                        line["accent"]
+                            .as_str()
+                            .and_then(|hex| crate::theme::text_from(hex, cx))
+                            .unwrap_or(muted),
+                    )
                     .child(tag.to_owned())
                     .when_some(raid_tip, |el, tip| {
                         el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
