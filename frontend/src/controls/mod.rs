@@ -8,6 +8,7 @@ pub mod command_palette;
 pub mod dialog;
 pub mod emotes;
 pub mod find;
+pub mod flow;
 pub mod form;
 pub mod gallery;
 pub mod health;

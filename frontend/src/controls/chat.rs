@@ -5,6 +5,7 @@
 //! core for just the lines newer than the last one it has. Pictures are files the core downloaded:
 //! the page asks for the ones it shows and draws them when they land.
 use super::emotes::{EmotePicker, Picked};
+use super::flow::{Flow, Look};
 use super::images::{Pictures, MAX_PENDING};
 use super::layer::{OnHover, OnTop};
 use super::reads::Reads;
@@ -2422,18 +2423,11 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     let name_color =
         crate::theme::text_from(line["color"].as_str().unwrap_or_default(), cx).unwrap_or(theme.foreground);
     let text_color = if deleted { muted } else { theme.foreground };
-    let mut body = div()
-        .id(("line-content", at))
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .body()
-        .gap_x(px(SPACE_XS))
-        .flex_1()
-        .min_w_0();
+    let mut body = Flow::new(SPACE_XS);
+    let mut content = div().id(("line-content", at)).body().flex_1().min_w_0();
     if let Some(orig) = line["original"].as_str().filter(|_| deleted) {
         let orig = format!("Deleted: {orig}");
-        body = body.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
+        content = content.tooltip(move |window, cx| Tooltip::new(orig.clone()).build(window, cx));
     }
     if let Some(source) = line["sourceChannel"].as_object() {
         let ch_name = source
@@ -2553,6 +2547,11 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
         body = body.child(picture(Some(file), height));
     }
     let action = line["action"] == true;
+    let look = Look {
+        color: if action { name_color } else { text_color },
+        italic: action,
+        struck: deleted,
+    };
     let mut emotes = 0;
     let mut words = 0;
     for part in line["parts"].as_array().into_iter().flatten() {
@@ -2562,21 +2561,18 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                 let name = word.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
                 let is_mention = !deleted && name.len() > 1 && name.starts_with('@');
                 let ours = is_mention && me.iter().any(|mine| *mine == name[1..].to_lowercase());
-                let (chip, rest) = if is_mention {
-                    word.split_at(name.len())
-                } else {
-                    (word, "")
-                };
-                let target_user = if is_mention {
-                    name[1..].to_owned()
-                } else {
-                    String::new()
-                };
+                if !is_mention {
+                    body = body.word(word.to_owned(), look);
+                    continue;
+                }
+                let (chip, rest) = word.split_at(name.len());
+                let target_user = name[1..].to_owned();
                 let line_plat = line["platform"].as_str().unwrap_or("twitch").to_owned();
-                let word_el = div()
-                    .id(("word", at.wrapping_mul(1024).wrapping_add(words)))
-                    .when(is_mention, |el| {
-                        el.cursor_pointer().on_click(move |_, _, _| {
+                body = body.child(
+                    div()
+                        .id(("word", at.wrapping_mul(1024).wrapping_add(words)))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
                             send(json!({
                                 "request": "StreamerzChat",
                                 "op": "card",
@@ -2585,12 +2581,8 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                                 "id": "chat:card"
                             }));
                         })
-                    });
-                body = body.child(
-                    word_el
-                        .text_color(if action { name_color } else { text_color })
+                        .text_color(look.color)
                         .when(action, |word| word.italic())
-                        .when(deleted, |word| word.line_through())
                         .when(ours, |word| {
                             word.px(px(SPACE_XS))
                                 .rounded(theme.radius)
@@ -2601,7 +2593,14 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
                         .child(chip.to_owned()),
                 );
                 if !rest.is_empty() {
-                    body = body.child(div().text_color(text_color).child(rest.to_owned()));
+                    body = body.word(
+                        rest.to_owned(),
+                        Look {
+                            color: text_color,
+                            italic: false,
+                            struck: false,
+                        },
+                    );
                 }
             }
         } else if let Some(emote) = part["e"].as_str() {
@@ -2692,7 +2691,7 @@ fn line_content(line: &Value, images: &HashMap<String, PathBuf>, at: usize, me: 
     if let Some(file) = line["gif"].as_str().and_then(|url| images.get(url)) {
         body = body.child(picture(Some(file), 96.));
     }
-    body.into_any_element()
+    content.child(body).into_any_element()
 }
 
 impl ChatView {
