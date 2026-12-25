@@ -6882,15 +6882,20 @@ name = "streamerz-frontend"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "cosmic-text",
  "gpui-kit",
  "image",
  "libc",
  "log",
  "raw-window-handle",
+ "resvg 0.46.0",
  "serde_json",
  "streamerz-common",
  "streamerz-live",
+ "wayland-client",
+ "wayland-protocols-wlr",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

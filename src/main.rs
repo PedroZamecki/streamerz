@@ -1681,6 +1681,17 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    #[cfg(feature = "dev-ui")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--floating-proof") {
+        return streamerz_frontend::floating::proof::run();
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--floating-chat") {
+        if let Err(error) = streamerz_frontend::floating::run() {
+            eprintln!("Streamerz: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The audio process (sound.rs): plays what Streamerz pipes to it, nothing else is started.
     let mut args = std::env::args_os();
     if args.nth(1).is_some_and(|a| a == "--sound-output") {
