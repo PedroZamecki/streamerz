@@ -59,8 +59,8 @@ The wire additions use the field numbers and enum values in
 [connector's schema](https://ttlc.docs.isaackogan.com/schema/). Regression tests cover packed and unpacked
 64-bit deletion IDs, pin and control decoding, the real event handler, request authentication and signed
 room replies. These additions have fixture coverage; a live moderator deletion, timed pin, pause and
-public-challenge fallback have not been observed in this audit. Earlier real chat sending and signed
-search results are recorded in [TESTING.md](TESTING.md).
+public-challenge fallback have not been observed in this audit (see
+[UNTESTED.md](UNTESTED.md)). Sending to a real chat and the signed search were tested.
 
 ## Browser setup verification
 

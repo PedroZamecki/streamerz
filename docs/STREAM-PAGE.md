@@ -169,7 +169,7 @@ Sources checked for these additions on 2026-11-15:
 ## Live acceptance
 
 Live testing is deferred at the owner's request. The implementation and fixture tests do not count as
-live acceptance. The owner will fill in the platform checklist in [TESTING.md](TESTING.md) after testing.
+live acceptance. The owner will fill in the platform checklist in [UNTESTED.md](UNTESTED.md) after testing.
 Kick live tags, TikTok's room title/paused/title writes, YouTube's testing/live stream health and
 live-only actions remain unverified against a live broadcast.
 
