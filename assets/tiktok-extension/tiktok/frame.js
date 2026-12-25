@@ -51,6 +51,8 @@
   let relay = null;
   const base64 = buffer => {
     const bytes = new Uint8Array(buffer);
+    // The browser's own, where it has one (Chromium 140, Firefox 133).
+    if (bytes.toBase64) return bytes.toBase64();
     let text = "";
     for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     return btoa(text);
@@ -117,9 +119,10 @@
     const fromExt = extension(e.origin);
     if (e.source !== parent || (e.origin !== parentOrigin && !fromExt) || e.data?.streamerz !== true) return;
     if (fromExt) parentOrigin = fromExt;
+    // Heartbeats and acks come without an id: nobody waits for an answer.
     let result;
     try { result = await request(e.data.request); } catch (err) { result = { error: String(err.message || err), code: err.code || undefined }; }
-    send({ id: e.data.id, result });
+    if (e.data.id != null) send({ id: e.data.id, result });
   });
   // Only while loading, never an idle poll.
   (async () => {
