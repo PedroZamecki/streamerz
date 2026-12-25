@@ -196,13 +196,41 @@ fn columns(chat: &Value) -> Vec<(usize, Option<&Value>)> {
     }
 }
 
+/// The core leaves out the parts of the page (and its texts) the window has already: they move from `old` to
+/// `new`. Whether something of the page came with this answer.
+fn keep_unsent(old: &mut Value, new: &mut Value) -> bool {
+    let (Some(old), Some(new)) = (old["chat"].as_object_mut(), new["chat"].as_object_mut()) else {
+        return true;
+    };
+    let (page, texts) = (new.contains_key("platforms"), new.contains_key("texts"));
+    if !page {
+        for (key, value) in std::mem::take(old) {
+            if !new.contains_key(&key) {
+                new.insert(key, value);
+            }
+        }
+    } else if !texts {
+        if let Some(texts) = old.remove("texts") {
+            new.insert("texts".into(), texts);
+        }
+    }
+    page || texts
+}
+
 /// Whether two reads of the page differ only in how far they read.
 fn same_page(before: &Value, now: &Value) -> bool {
     let (Some(before), Some(now)) = (before["chat"].as_object(), now["chat"].as_object()) else {
         return false;
     };
-    let far = |key: &str| matches!(key, "seq" | "gen" | "reset" | "lines" | "gone" | "trimmed");
+    let far = |key: &str| {
+        matches!(
+            key,
+            "seq" | "gen" | "reset" | "lines" | "gone" | "trimmed" | "look" | "page"
+        )
+    };
     now.iter()
+        // The texts come once: `words` tells when they change.
+        .filter(|(key, _)| *key != "texts" || !now.contains_key("words"))
         .all(|(key, value)| far(key) || before.get(key) == Some(value))
 }
 
@@ -372,6 +400,7 @@ impl ChatView {
         send(
             json!({"request": "StreamerzCoreView", "domain": "chat", "gen": self.generation, "seq": self.seq,
             "have": self.lines.len(), "look": self.model["chat"]["look"], "trimmed": self.trimmed,
+            "page": self.model["chat"]["page"], "words": self.model["chat"]["words"],
             "id": format!("chat:read:{}", self.read_token)}),
         );
     }
@@ -446,8 +475,20 @@ impl ChatView {
             Some(Value::Array(lines)) => lines,
             _ => Vec::new(),
         };
-        let chat = &value["chat"];
+        let rows = self.rows();
+        let paged = keep_unsent(&mut self.model, &mut value);
+        let same = !paged || same_page(&self.model, &value);
+        self.model = value;
+        let chat = &self.model["chat"];
         let replaced = chat["reset"] == true;
+        let gone: HashSet<u64> = chat["gone"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect();
+        let (trimmed_total, generation) = (chat["trimmed"].as_u64().unwrap_or(0), chat["gen"].as_u64().unwrap_or(0));
+        let next_seq = chat["seq"].as_u64().unwrap_or(0);
         if replaced {
             self.read_token = self.read_token.wrapping_add(1);
             self.lines.clear();
@@ -480,9 +521,7 @@ impl ChatView {
         }
         // The lines the core trimmed off for its limits since the last read go here too.
         let before = self.lines.len();
-        let rows = self.rows();
-        if let Some(gone) = chat["gone"].as_array().filter(|gone| !gone.is_empty()) {
-            let gone: HashSet<u64> = gone.iter().filter_map(Value::as_u64).collect();
+        if !gone.is_empty() {
             self.lines
                 .retain(|line| !line["seq"].as_u64().is_some_and(|seq| gone.contains(&seq)));
         }
@@ -500,21 +539,21 @@ impl ChatView {
         } else if !fresh_empty {
             self.append_panes(before, cx);
         }
-        self.trimmed = chat["trimmed"].as_u64().unwrap_or(0);
-        self.generation = chat["gen"].as_u64().unwrap_or(0);
-        let next_seq = chat["seq"].as_u64().unwrap_or(0);
+        self.trimmed = trimmed_total;
+        self.generation = generation;
         self.seq = if replaced { next_seq } else { self.seq.max(next_seq) };
         // Under the mouse, a busy chat holds its new lines: only their count changes.
-        let still = !replaced && !trimmed && !unpaused && rows == self.rows() && same_page(&self.model, &value);
-        self.model = value;
-        if *self.line_texts != self.model["chat"]["texts"] {
-            let texts = self.model["chat"]["texts"].clone();
-            self.tiktok_texts = std::rc::Rc::new(tiktok_texts(&texts));
-            self.line_texts = std::rc::Rc::new(texts);
+        let still = !replaced && !trimmed && !unpaused && same && rows == self.rows();
+        if !same {
+            if *self.line_texts != self.model["chat"]["texts"] {
+                let texts = self.model["chat"]["texts"].clone();
+                self.tiktok_texts = std::rc::Rc::new(tiktok_texts(&texts));
+                self.line_texts = std::rc::Rc::new(texts);
+            }
+            self.me = value_me(&self.model);
+            self.wants_pictures = self.platforms_wait();
+            self.sync_view(window, cx);
         }
-        self.me = value_me(&self.model);
-        self.wants_pictures = self.platforms_wait();
-        self.sync_view(window, cx);
         if let Some(reply) = &self.reply {
             if !self.lines.iter().any(|line| line["seq"] == reply.0) {
                 self.reply = None;
@@ -4645,6 +4684,43 @@ mod tests {
                     "texts": {"sendPlaceholder": "Send"}
                 }
             })
+        }
+
+        // The core leaves out what the window has: it stays, and what comes takes its place.
+        #[gpui_kit::test]
+        fn what_the_core_leaves_out_stays_as_it_was(cx: &mut TestAppContext) {
+            let (window, chat) = new_chat(cx);
+            let line = |seq: u64| json!({"seq": seq, "platform": "twitch", "user": "alice", "parts": [{"t": "hi"}]});
+            let mut whole = base_chat(vec![line(1)], true, 1);
+            whole["chat"]["page"] = 7.into();
+            whole["chat"]["words"] = 8.into();
+            whole["chat"]["hoverPause"] = false.into();
+            cx.update_window(window.into(), |_, window, cx| {
+                chat.update(cx, |view, cx| {
+                    view.update_model(whole.clone(), window, cx);
+                    let news = json!({"domain": "chat", "chat": {"gen": 1, "reset": false, "seq": 2, "lines": [line(2)],
+                        "gone": [], "page": 7, "words": 8}});
+                    view.update_model(news, window, cx);
+                    assert_eq!(view.panes[0].seqs, [1, 2]);
+                    for key in ["platforms", "texts", "view", "hoverPause"] {
+                        assert_eq!(view.model["chat"][key], whole["chat"][key], "{key}");
+                    }
+                    let mut page = whole.clone();
+                    page["chat"].as_object_mut().unwrap().remove("texts");
+                    page["chat"]["reset"] = false.into();
+                    page["chat"]["view"] = "side".into();
+                    page["chat"]["page"] = 9.into();
+                    view.update_model(page, window, cx);
+                    assert_eq!(view.model["chat"]["view"], "side");
+                    assert_eq!(view.model["chat"]["texts"], whole["chat"]["texts"]);
+                    crate::SENT.with_borrow_mut(Vec::clear);
+                    view.reads = Default::default();
+                    view.refresh();
+                    let asked = crate::SENT.with_borrow(|sent| sent[0].clone());
+                    assert_eq!((&asked["page"], &asked["words"]), (&json!(9), &json!(8)));
+                });
+            })
+            .unwrap();
         }
 
         fn new_chat(cx: &mut TestAppContext) -> (WindowHandle<gpui_kit::base::Root>, Entity<ChatView>) {

@@ -167,6 +167,11 @@ impl Bridge {
             .map(|(_, name)| name.clone())
     }
 
+    /// Every channel a raid is known to come from, by its id.
+    pub fn raid_channels(&self) -> std::collections::VecDeque<(String, String)> {
+        self.raid_channels.borrow().clone()
+    }
+
     pub fn held(&self) -> Vec<Value> {
         self.links
             .borrow()

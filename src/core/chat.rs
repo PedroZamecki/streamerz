@@ -8,7 +8,7 @@
 
 use crate::{
     engine::{
-        chatlog::{Line, Moderate, PLATFORMS},
+        chatlog::{Line, Moderate, SourceChannel, PLATFORMS},
         Engine,
     },
     i18n::{tr, trf},
@@ -581,6 +581,46 @@ fn actions(line: &Line, can_reply: bool) -> Vec<&'static str> {
     list
 }
 
+/// The picture of a Shared Chat's channel, when it is on disk.
+fn source_avatar(engine: &Rc<Engine>, platform: &str, source: &SourceChannel) -> Option<String> {
+    let name = if source.login.is_empty() {
+        &source.name
+    } else {
+        &source.login
+    };
+    super::accounts::cached_channel_picture(platform, name).or_else(|| {
+        engine
+            .chatter_cached(platform, &source.id)
+            .and_then(|facts| facts.into_iter().find(|(k, _)| k == "Picture").map(|(_, v)| v))
+            .and_then(|url| super::images::lookup_on_disk(&url))
+            .map(|file| file.to_string_lossy().into_owned())
+    })
+}
+
+/// A number for all that lines are drawn with besides themselves: the options, what our role allows, the badge
+/// sets, the emotes and the names and pictures found later. A view drawn with another one starts over.
+fn look(engine: &Rc<Engine>, config: &crate::Config) -> u64 {
+    let window = &config.window;
+    let roles = PLATFORMS.map(|platform| {
+        let (role, me) = crate::roles::get(platform);
+        (role as u8, me)
+    });
+    let sources: Vec<_> = engine
+        .chat_sources()
+        .iter()
+        .map(|(platform, source)| source_avatar(engine, platform, source))
+        .collect();
+    super::protocol::fingerprint(&(
+        (&window.chat_hidden, window.chat_no_time, window.chat_no_badges),
+        (window.chat_youtube_tag, window.chat.save_history, crate::memory_saver()),
+        crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed),
+        crate::i18n::active(),
+        (roles, crate::core::moderation_tiktok::chat_rights()),
+        crate::twitch::badge_changes(),
+        (engine.moderator_bridge.raid_channels(), sources),
+    ))
+}
+
 /// One line for a frontend.
 fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bool, show: &Show) -> Value {
     if line.welcome {
@@ -633,19 +673,7 @@ fn line_model(engine: &Rc<Engine>, line: &Line, youtube_tag: bool, can_reply: bo
         if !source.login.is_empty() {
             ch["login"] = source.login.clone().into();
         }
-        let lookup_name = if !source.login.is_empty() {
-            source.login.as_str()
-        } else {
-            source.name.as_str()
-        };
-        let avatar = super::accounts::cached_channel_picture(&line.platform, lookup_name).or_else(|| {
-            engine
-                .chatter_cached(&line.platform, &source.id)
-                .and_then(|facts| facts.into_iter().find(|(k, _)| k == "Picture").map(|(_, v)| v))
-                .and_then(|url| super::images::lookup_on_disk(&url))
-                .map(|file| file.to_string_lossy().into_owned())
-        });
-        if let Some(avatar) = avatar {
+        if let Some(avatar) = source_avatar(engine, &line.platform, source) {
             ch["avatar"] = avatar.into();
         }
         put("sourceChannel", ch);
@@ -1253,7 +1281,8 @@ fn texts() -> Value {
 /// The page: the platforms and the lines newer than the frontend's `seq` (or all of them).
 ///
 /// A request carries `gen` and `seq` (where the frontend is), `have` (how many lines it holds, to
-/// notice a line that left the log without a reset) and nothing else.
+/// notice a line that left the log without a reset), `look` (what they were drawn with), and `page` and
+/// `words` (the rest of the page and its texts, as it last got them: the same ones aren't sent again).
 pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let config = engine.config();
     crate::emotes::load_local(&config);
@@ -1263,16 +1292,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let head = engine.chat_last_seq();
     let asked = request.get("seq").and_then(Value::as_u64).filter(|seq| *seq <= head);
     let client_gen = request.get("gen").and_then(Value::as_u64).unwrap_or(0);
-    // What lines look like changes with the options: a view drawn with other ones starts over.
-    let visibility = PLATFORMS.iter().enumerate().fold(0, |mask, (at, p)| {
-        mask | (u64::from(hidden_ids.contains(p)) << (at + 3))
-    });
-    let emote_rev = crate::emotes::REV.load(std::sync::atomic::Ordering::Relaxed) as u64;
-    let look = visibility
-        | u64::from(!config.window.chat_no_time)
-        | u64::from(!config.window.chat_no_badges) << 1
-        | u64::from(config.window.chat_youtube_tag) << 2
-        | (emote_rev << 16);
+    let look = look(engine, &config);
     let (generation, mut reset, mut lines) = engine.chat_sync(client_gen, asked.unwrap_or(0).max(cleared));
     // The lines the view holds that were trimmed off for the limits since its last read: it drops just
     // those (a busy chat trims at every read; filling the view again each time cost the whole log).
@@ -1325,15 +1345,24 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .iter()
         .any(|platform| platform["present"] == true && platform["connected"] == true);
     let history_off = !config.window.chat.save_history || crate::memory_saver();
-    let mut texts = texts();
-    // An empty chat offers the setup too, where the window has it.
-    if config.workspace.is_automation() {
-        texts["quickConfigure"] = tr("nav.page.quick_configure").into();
-    }
-    // A connected chat with nothing to show isn't missing a login: its lines just aren't kept.
-    if connected && history_off {
-        texts["empty"] = tr("chat.history_disabled_title").into();
-    }
+    // All the texts depend on.
+    let words = super::protocol::fingerprint(&(
+        crate::i18n::active(),
+        config.workspace.is_automation(),
+        connected && history_off,
+    ));
+    let texts = (request["words"] != words).then(|| {
+        let mut texts = texts();
+        // An empty chat offers the setup too, where the window has it.
+        if config.workspace.is_automation() {
+            texts["quickConfigure"] = tr("nav.page.quick_configure").into();
+        }
+        // A connected chat with nothing to show isn't missing a login: its lines just aren't kept.
+        if connected && history_off {
+            texts["empty"] = tr("chat.history_disabled_title").into();
+        }
+        texts
+    });
     let now_ms = crate::fmt::now_ms();
     let twitch_mods = crate::roles::get("twitch").0.moderates();
     let pins: Vec<Value> = engine
@@ -1420,9 +1449,15 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         .enumerate()
         .filter_map(|(idx, &count)| count.map(|c| (name(PLATFORMS[idx]).to_string(), compact_viewers(c))))
         .collect();
-    Ok(json!({"domain": "chat", "chat": {
+    let mut chat = json!({
         "gen": generation, "reset": reset, "look": look, "seq": last.max(asked.unwrap_or(0)), "lines": models,
         "trimmed": trimmed, "gone": if reset { Vec::new() } else { gone.unwrap_or_default() },
+        "words": words,
+    });
+    if let Some(texts) = texts {
+        chat["texts"] = texts;
+    }
+    let mut page = json!({
         "platforms": list, "connected": connected, "history": config.window.chat.save_history && !crate::memory_saver(),
         "historyDisabled": history_off,
         "canEnableHistory": !crate::memory_saver(),
@@ -1430,9 +1465,17 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "browserFeeds": {"twitch": engine.moderator_bridge.feed("twitch"), "youtube": engine.moderator_bridge.feed("youtube")},
         "quickActions": {"global": quick_actions(&config, QUICK_SCOPES[0]), "message": quick_actions(&config, QUICK_SCOPES[2]), "event": quick_actions(&config, QUICK_SCOPES[3])},
         "pins": pins, "polls": polls, "held": held, "totalViewers": total_viewers, "viewersBreakdown": viewers_breakdown,
-        "modes": modes(engine), "texts": texts, "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "hoverPause": !config.window.chat_no_hover_pause, "me": my_names(&config),
+        "modes": modes(engine), "fadeIn": config.window.chat.fade_in, "stillEmotes": config.window.chat_still_emotes, "hoverPause": !config.window.chat_no_hover_pause, "me": my_names(&config),
         "view": view(&config, &list.iter().filter(|platform| platform["present"] == true).filter_map(|platform| platform["id"].as_str()).collect::<Vec<_>>()),
-    }}))
+    });
+    let print = super::protocol::fingerprint(&page);
+    chat["page"] = print.into();
+    if request["page"] != print {
+        if let (Some(chat), Some(page)) = (chat.as_object_mut(), page.as_object_mut()) {
+            chat.append(page);
+        }
+    }
+    Ok(json!({"domain": "chat", "chat": chat}))
 }
 
 /// Which line a request means: by its `seq`.
@@ -3143,6 +3186,53 @@ mod tests {
                 .is_empty());
             assert!(engine.chat_has("twitch"));
             CLEARED.set(0);
+        });
+    }
+
+    // Every action that ran made the open chat send all its lines and texts again.
+    #[test]
+    fn a_read_sends_only_what_changed_and_all_the_lines_when_they_look_different() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            engine.dev_mode();
+            engine.change(|config| config.window.chat.save_history = true);
+            engine
+                .inject_chat("twitch", "ana", "ana", "viewer", "hi", &json!({}))
+                .unwrap();
+            let ask = |chat: &Value| {
+                json!({"gen": chat["gen"], "seq": chat["seq"], "have": 1, "look": chat["look"],
+                "trimmed": chat["trimmed"], "page": chat["page"], "words": chat["words"]})
+            };
+            let next = |held: &Value| read(&engine, &ask(held)).unwrap()["chat"].clone();
+            let first = read(&engine, &json!({})).unwrap()["chat"].clone();
+            assert!(first["platforms"].is_array() && first["texts"]["send"].is_string());
+            let same = next(&first);
+            assert_eq!(same["reset"], false);
+            assert_eq!(
+                same.as_object()
+                    .unwrap()
+                    .keys()
+                    .filter(|key| first[key.as_str()].is_null())
+                    .count(),
+                0
+            );
+            assert!(same["platforms"].is_null() && same["texts"].is_null() && same["view"].is_null());
+            // Something of the page: all of it, without the texts or the lines.
+            engine.change(|config| config.window.chat.fade_in = 250);
+            let faded = next(&first);
+            assert_eq!(faded["fadeIn"], 250);
+            assert!(faded["platforms"].is_array() && faded["texts"].is_null());
+            assert_eq!(faded["reset"], false);
+            assert!(next(&faded)["fadeIn"].is_null());
+            // What the lines are drawn with: they all come again.
+            crate::roles::set("twitch", crate::roles::Role::Broadcaster, "me");
+            let ours = next(&faded);
+            crate::roles::clear("twitch");
+            assert_eq!(ours["reset"], true);
+            assert!(ours["lines"][0]["acts"].as_array().unwrap().contains(&json!("ban")));
+            engine.change(|config| config.window.chat_no_badges = true);
+            assert_eq!(next(&faded)["reset"], true);
         });
     }
 

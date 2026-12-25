@@ -1460,6 +1460,23 @@ impl Engine {
             .collect()
     }
 
+    /// The channels of a Shared Chat in the log, each once, with their platform.
+    pub fn chat_sources(&self) -> Vec<(String, SourceChannel)> {
+        let mut found: Vec<(String, SourceChannel)> = Vec::new();
+        for line in &self.st.borrow().chat_log.lines {
+            let Some(source) = line.source_channel.as_deref() else {
+                continue;
+            };
+            if !found
+                .iter()
+                .any(|(platform, known)| *platform == line.platform && known.id == source.id)
+            {
+                found.push((line.platform.clone(), source.clone()));
+            }
+        }
+        found
+    }
+
     /// The `seq` of the newest line (0: none yet).
     pub fn chat_last_seq(&self) -> u64 {
         self.st.borrow().chat_log.seq

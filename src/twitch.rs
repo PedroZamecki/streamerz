@@ -4959,6 +4959,8 @@ struct Seen {
     channel_badges_for: String,
     /// Their names ("Moderator", "1-Year Subscriber"), by "set/version".
     badge_titles: HashMap<String, String>,
+    /// How many times the badges above changed.
+    badge_changes: u64,
 }
 
 /// A gift bomb waiting for its gifts: trigger, arguments, how many, recipients so far.
@@ -5068,6 +5070,9 @@ fn pyramid(user: (&str, &str, &str), text: &str) -> Option<(bool, Who, String, u
 /// Clears channel-specific Twitch badges when disconnecting or switching rooms, keeping globals.
 fn clear_channel_badges() {
     SEEN.with_borrow_mut(|s| {
+        if !s.channel_badges.is_empty() {
+            s.badge_changes += 1;
+        }
         s.channel_badges.clear();
         s.channel_badges_for.clear();
     });
@@ -5077,6 +5082,9 @@ fn clear_channel_badges() {
 fn prepare_channel_badges(channel_id: &str) {
     SEEN.with_borrow_mut(|s| {
         if s.channel_badges_for != channel_id {
+            if !s.channel_badges.is_empty() {
+                s.badge_changes += 1;
+            }
             s.channel_badges.clear();
             s.channel_badges_for.clear();
             s.channel_badges_for.push_str(channel_id);
@@ -5113,6 +5121,7 @@ pub async fn load_public_badges(channel_id: &str) {
             continue;
         };
         SEEN.with_borrow_mut(|s| {
+            s.badge_changes += 1;
             let map = if is_channel {
                 &mut s.channel_badges
             } else {
@@ -5154,6 +5163,11 @@ pub fn global_badge_url(key: &str) -> Option<String> {
 /// A badge's name ("1-Year Subscriber") by its "set/version", once the badge sets are read.
 pub fn badge_title(key: &str) -> Option<String> {
     SEEN.with_borrow(|s| s.badge_titles.get(key).cloned())
+}
+
+/// How many times the badges' pictures and names changed: what was drawn with them is made again.
+pub fn badge_changes() -> u64 {
+    SEEN.with_borrow(|s| s.badge_changes)
 }
 
 /// What twitch.tv's viewer card shows of a user, read without a login: their profile banner (the
@@ -5510,6 +5524,7 @@ async fn seed(engine: &Rc<Engine>) {
     SEEN.with_borrow_mut(|s| {
         for (is_channel, sets) in [(false, global), (true, own)] {
             let Ok(sets) = sets else { continue };
+            s.badge_changes += 1;
             let map = if is_channel {
                 s.channel_badges_for.clone_from(&chan);
                 &mut s.channel_badges

@@ -51,6 +51,26 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
     }
 }
 
+/// A number that changes when `value` does: a window tells the one of what it holds, and isn't sent the same again.
+/// It fits a JSON number any reader keeps whole.
+pub fn fingerprint(value: &impl serde::Serialize) -> u64 {
+    use std::hash::Hasher;
+    struct Sink(std::hash::DefaultHasher);
+    impl io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Default::default());
+    // Only a map with odd keys can fail, and the models have none.
+    let _ = serde_json::to_writer(&mut sink, value);
+    sink.0.finish() >> 11
+}
+
 pub async fn write(writer: &mut (impl AsyncWrite + Unpin), value: &Value) -> io::Result<()> {
     if !value.is_object() {
         return Err(io::Error::new(

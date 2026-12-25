@@ -534,17 +534,17 @@ impl Frontend {
         }
     }
     /// The chat streams: its view asks the core for what is new, with no full page read. Returns
-    /// whether the change was handled (settings changes still re-read the whole page).
+    /// whether the change was handled.
     pub fn chat_changed(&mut self, topics: Option<&Vec<Value>>, cx: &mut Context<Self>) -> bool {
         let (Some(chat), Some(topics)) = (self.chat.clone(), topics) else {
             return false;
         };
-        if self.selected != "Chat" || topics.iter().any(|topic| topic == "config") {
+        if self.selected != "Chat" {
             return false;
         }
         for topic in topics {
             match topic.as_str() {
-                Some("chat") => chat.update(cx, |chat, _| chat.refresh()),
+                Some("chat" | "config") => chat.update(cx, |chat, _| chat.refresh()),
                 Some("images") => chat.update(cx, |chat, cx| chat.images_arrived(cx)),
                 _ => {}
             }
