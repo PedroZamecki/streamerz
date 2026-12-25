@@ -616,13 +616,13 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         "editor": open.map(|action| {
             let mut model = editor(&config, action, &ready);
             if let Some(run) = engine.history().iter().rev().find(|record|
-                record.action_id == action.id && record.args.get("isTest") == Some(&Value::Bool(true))) {
+                record.action_id == action.id && record.arg("isTest") == Some(Value::Bool(true))) {
                 let key = match run.outcome.status() {
                     "failed" => "automation.failed",
                     "completed_with_skips" => "automation.completed_with_skips",
                     _ => "automation.completed",
                 };
-                model["lastTest"] = json!({"id": run.args.get("runningActionId"),
+                model["lastTest"] = json!({"id": run.run_id,
                     "text": trf("automation.last_test", &[("when", &crate::fmt::shown_iso(&run.queued_at, true)),
                         ("result", tr(key))]), "outcome": run.outcome,
                     "hint": tr("automation.completed_hint"), "details": tr("automation.run_details")});
@@ -2884,7 +2884,7 @@ fn test_sub(engine: &Rc<Engine>, action_id: &str, sub: Obj, label: String, group
         .iter()
         .rev()
         .find(|record| record.action_id == action_id)
-        .map(|record| record.args.clone())
+        .map(|record| record.args())
         .unwrap_or_default();
     args.insert("isTest".into(), true.into());
     let engine = engine.clone();
@@ -3021,13 +3021,10 @@ pub fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
         }
         "run_details" => {
             let runs = engine.history();
-            let run = runs
-                .iter()
-                .find(|record| record.args.get("runningActionId").and_then(Value::as_str) == Some(item))
-                .ok_or_else(item_gone)?;
+            let run = runs.iter().find(|record| record.run_id == item).ok_or_else(item_gone)?;
             Ok(json!({"values": {"title": run.name,
                 "hint": run.outcome.error.as_deref().unwrap_or(tr("automation.completed_hint")),
-                "rows": run.after.iter().map(|(name, value)| json!({"name": name, "value": crate::vars::text(value)})).collect::<Vec<_>>()}}))
+                "rows": run.after().iter().map(|(name, value)| json!({"name": name, "value": crate::vars::text(value)})).collect::<Vec<_>>()}}))
         }
         "refresh" => accepted(),
         "action_toggle" => {

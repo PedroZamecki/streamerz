@@ -521,7 +521,7 @@ fn check_runs(e: &Rc<Engine>, want: &Value, failures: &mut Vec<String>) {
     let h = e.history();
     let runs: Vec<Value> = h
         .iter()
-        .map(|r| json!({"action": r.name, "args": r.args, "after": r.after}))
+        .map(|r| json!({"action": r.name, "args": r.args(), "after": r.after()}))
         .collect();
     let mut from = 0;
     for w in want["runs"].as_array().into_iter().flatten() {

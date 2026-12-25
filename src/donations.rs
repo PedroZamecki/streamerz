@@ -2469,8 +2469,8 @@ mod tests {
             crate::engine::tests::settle().await;
             let history = e.history();
             assert_eq!(history.len(), 1);
-            assert_eq!(history[0].args["userId"], 101);
-            assert_eq!(history[0].args["messageId"], "one:0");
+            assert_eq!(history[0].args()["userId"], 101);
+            assert_eq!(history[0].args()["messageId"], "one:0");
         });
     }
 

@@ -59,6 +59,7 @@ mod overlay_preview;
 mod overlay_shot;
 mod overlays;
 mod package;
+mod packed;
 mod pear;
 mod platform_args;
 pub mod ports;

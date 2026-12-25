@@ -83,7 +83,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         "community" => json!(engine.user_rows()),
         "history" => json!(engine.history().iter().rev().map(|record| json!({
             "actionId": record.action_id, "name": record.name, "queuedAt": record.queued_at,
-            "durationMs": record.ms, "args": record.args, "after": record.after, "outcome": record.outcome,
+            "durationMs": record.ms, "args": record.args(), "after": record.after(), "outcome": record.outcome,
         })).collect::<Vec<_>>()),
         "chat" => {
             let (generation, reset, lines) = engine.chat_sync(0, 0);

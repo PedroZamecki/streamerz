@@ -1400,8 +1400,8 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                     let mut run = json!({"actionId":record.action_id,"name":record.name,"queuedAt":record.queued_at,
                         "durationMs":record.ms,"outcome":record.outcome,"executionStatus":record.outcome.status()});
                     if with_args {
-                        run["args"] = Value::Object(record.args.clone());
-                        run["after"] = Value::Object(record.after.clone());
+                        run["args"] = Value::Object(record.args());
+                        run["after"] = Value::Object(record.after());
                     }
                     run
                 }).collect::<Vec<_>>()}),

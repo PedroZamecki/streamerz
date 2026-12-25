@@ -215,7 +215,7 @@ fn trace_snapshot(engine: &Engine, trace: &TestTrace) -> Value {
         let mut fail = 0usize;
         let mut err: Option<String> = None;
         for rec in history.iter() {
-            if rec.args.get("testCorrelationId").and_then(Value::as_str) == Some(trace.id.as_str()) {
+            if rec.arg("testCorrelationId").as_ref().and_then(Value::as_str) == Some(trace.id.as_str()) {
                 if rec.outcome.errors == 0 {
                     comp += 1;
                 } else {
@@ -1923,8 +1923,8 @@ mod tests {
             );
             crate::engine::tests::settle().await;
             assert!(engine.history().iter().any(|h| h.name == "SE Redeem"
-                && h.args["redemptionItem"] == "VIP Hat"
-                && h.args["redemptionAmount"] == 500.0));
+                && h.args()["redemptionItem"] == "VIP Hat"
+                && h.args()["redemptionAmount"] == 500.0));
             for prompt in super::super::prompts::list() {
                 let _ = super::super::prompts::answer(prompt.id, Value::Null);
             }

@@ -350,16 +350,7 @@ pub fn delete_global(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
 // History
 
 fn run_id(record: &crate::engine::Record) -> String {
-    format!(
-        "{}|{}|{}",
-        record.queued_at,
-        record.action_id,
-        record
-            .args
-            .get("runningActionId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    )
+    format!("{}|{}|{}", record.queued_at, record.action_id, record.run_id)
 }
 
 fn history(engine: &Rc<Engine>) -> Value {
@@ -375,7 +366,7 @@ fn history(engine: &Rc<Engine>) -> Value {
             };
             json!({"id": run_id(record), "name": record.name, "enabled": true, "cells": [
                 crate::fmt::shown_iso(&record.queued_at, true), record.name, format!("{:.0} ms", record.ms),
-                record.after.len().to_string(), tr(result)]})
+                record.values.to_string(), tr(result)]})
         })
         .collect();
     let any = !runs.is_empty();
@@ -1927,7 +1918,7 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
                 .cloned()
                 .ok_or("that run is no longer in the history")?;
             match action {
-                "values_before" => Ok(values(&record.name, tr("automation.completed_hint"), &record.args)),
+                "values_before" => Ok(values(&record.name, tr("automation.completed_hint"), &record.args())),
                 "values_after" => Ok(values(
                     &record.name,
                     record
@@ -1935,10 +1926,10 @@ pub fn act(engine: &Rc<Engine>, domain: &str, action: &str, id: &str) -> Result<
                         .error
                         .as_deref()
                         .unwrap_or(tr("automation.completed_hint")),
-                    &record.after,
+                    &record.after(),
                 )),
                 _ => {
-                    let mut args = record.args.clone();
+                    let mut args = record.args();
                     args.shift_remove("runningActionId");
                     args.shift_remove("actionQueuedAt");
                     engine.queue(&record.action_id, args);

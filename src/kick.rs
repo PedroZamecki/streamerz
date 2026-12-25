@@ -3295,8 +3295,8 @@ mod tests {
         assert_eq!(ran, ["authed", "down", "follow", "pin", "up"]);
         let history = engine.history();
         let follow = history.iter().find(|r| r.name == "follow").unwrap();
-        assert_eq!(follow.args["user"], "Follower1");
-        assert_eq!(follow.args["userId"], 55);
+        assert_eq!(follow.args()["user"], "Follower1");
+        assert_eq!(follow.args()["userId"], 55);
     }
 
     /// A socket that goes quiet (no close, no pong) is dropped and opened again: chat didn't just stop.
@@ -3886,12 +3886,12 @@ mod tests {
             let history = engine.history();
             assert_eq!(history.len(), 2);
             let del = history.iter().find(|h| h.name == "Del").unwrap();
-            assert_eq!(del.args["aiModerated"], true);
-            assert!(del.args.get("deletedBy").is_none());
+            assert_eq!(del.args()["aiModerated"], true);
+            assert!(del.args().get("deletedBy").is_none());
             let ban = history.iter().find(|h| h.name == "Ban").unwrap();
-            assert_eq!(ban.args["bannedBy"], "");
-            assert_eq!(ban.args["createdByDisplayName"], "");
-            assert_eq!(ban.args["createdById"], Value::Null);
+            assert_eq!(ban.args()["bannedBy"], "");
+            assert_eq!(ban.args()["createdByDisplayName"], "");
+            assert_eq!(ban.args()["createdById"], Value::Null);
         });
     }
 

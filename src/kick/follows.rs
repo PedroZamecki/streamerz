@@ -2527,9 +2527,9 @@ pub(crate) mod tests {
             crate::engine::tests::settle().await;
             let history = engine.history();
             assert_eq!(history.len(), 1);
-            assert_eq!(history[0].args["user"], "Follower");
-            assert_eq!(history[0].args["userId"], 123);
-            assert_eq!(history[0].args["messageId"], id);
+            assert_eq!(history[0].args()["user"], "Follower");
+            assert_eq!(history[0].args()["userId"], 123);
+            assert_eq!(history[0].args()["messageId"], id);
         });
     }
 
@@ -2587,9 +2587,9 @@ pub(crate) mod tests {
             crate::engine::tests::settle().await;
             let history = engine.history();
             assert_eq!(history.len(), 4);
-            assert_eq!(history.iter().filter(|h| h.args["isTest"] == true).count(), 1);
+            assert_eq!(history.iter().filter(|h| h.args()["isTest"] == true).count(), 1);
             assert_eq!(
-                history.iter().filter(|h| h.args["followSource"] == "webhook").count(),
+                history.iter().filter(|h| h.args()["followSource"] == "webhook").count(),
                 1
             );
             let ready = crate::core::requirements::Readiness::capture(&engine);
@@ -2644,8 +2644,8 @@ pub(crate) mod tests {
                 .iter()
                 .map(|h| {
                     (
-                        h.args["userId"].to_string(),
-                        h.args["followSource"].as_str().unwrap().to_owned(),
+                        h.args()["userId"].to_string(),
+                        h.args()["followSource"].as_str().unwrap().to_owned(),
                     )
                 })
                 .collect();
@@ -2660,8 +2660,8 @@ pub(crate) mod tests {
             let recent = engine.kick_follows.recent_json(10);
             let fan701 = recent.iter().find(|r| r["userId"] == 701).unwrap();
             assert_eq!(fan701["sources"].as_array().unwrap().len(), 2);
-            let ran = history.iter().find(|h| h.args["userId"] == 701).unwrap();
-            assert_eq!(ran.args["eventKey"], fan701["eventKey"]);
+            let ran = history.iter().find(|h| h.args()["userId"] == 701).unwrap();
+            assert_eq!(ran.args()["eventKey"], fan701["eventKey"]);
             drop(history);
             // A fallback can't be the main source, Automatic or Off.
             assert!(request(&engine, "set_fallback", "auto").is_err());
@@ -2710,15 +2710,15 @@ pub(crate) mod tests {
                 history.len(),
                 2,
                 "{:?}",
-                history.iter().map(|h| &h.args).collect::<Vec<_>>()
+                history.iter().map(|h| h.args()).collect::<Vec<_>>()
             );
-            let real = history.iter().find(|h| h.args["isTest"] == false).unwrap();
-            assert_eq!(real.args["followSource"], "streamelements");
-            assert_eq!(real.args["userId"], 601);
-            let key = real.args["eventKey"].as_str().unwrap().to_owned();
+            let real = history.iter().find(|h| h.args()["isTest"] == false).unwrap();
+            assert_eq!(real.args()["followSource"], "streamelements");
+            assert_eq!(real.args()["userId"], 601);
+            let key = real.args()["eventKey"].as_str().unwrap().to_owned();
             assert!(key.starts_with("kick-follow-42-601-"), "{key}");
-            let test = history.iter().find(|h| h.args["isTest"] == true).unwrap();
-            assert!(test.args["eventKey"]
+            let test = history.iter().find(|h| h.args()["isTest"] == true).unwrap();
+            assert!(test.args()["eventKey"]
                 .as_str()
                 .unwrap()
                 .starts_with("kick-follow-test-42-"));
@@ -2761,8 +2761,8 @@ pub(crate) mod tests {
             crate::engine::tests::settle().await;
             let history = engine.history();
             assert_eq!(history.len(), 1);
-            assert_eq!(history[0].args["user"], "Follower");
-            assert_eq!(history[0].args["userId"], 123);
+            assert_eq!(history[0].args()["user"], "Follower");
+            assert_eq!(history[0].args()["userId"], 123);
         });
     }
 
@@ -2807,7 +2807,7 @@ pub(crate) mod tests {
                     let h=e.history();
                     assert_eq!(h.len(),16);
                     for id in 1..=16 {
-                        assert!(h.iter().any(|r|r.name=="Test" && r.args["userId"]==id && r.args["user"]==format!("Fan{id}") && r.args["broadcastUserId"]==42));
+                        assert!(h.iter().any(|r|r.name=="Test" && r.args()["userId"]==id && r.args()["user"]==format!("Fan{id}") && r.args()["broadcastUserId"]==42));
                     }
                 } => {}
             }
@@ -2998,8 +2998,8 @@ pub(crate) mod tests {
                 2,
                 "only the valid >64KiB kicks event and valid live event run"
             );
-            assert!(history.iter().any(|h| h.name == "Kicks" && h.args["amount"] == 500));
-            assert!(history.iter().any(|h| h.name == "Live" && h.args["isLive"] == true));
+            assert!(history.iter().any(|h| h.name == "Kicks" && h.args()["amount"] == 500));
+            assert!(history.iter().any(|h| h.name == "Live" && h.args()["isLive"] == true));
         });
     }
 

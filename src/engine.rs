@@ -4,6 +4,7 @@
 //! persisted globals live in the config, so the window and the file see the same thing.
 
 use crate::model::{Action, Obj};
+use crate::packed::Packed;
 use crate::types::{name, SUB_ACTIONS, TRIGGERS};
 use crate::vars::{self, auto_type, text, Names};
 use crate::Config;
@@ -72,11 +73,29 @@ pub struct Record {
     pub outcome: RunOutcome,
     pub action_id: String,
     pub name: String,
+    /// The run's own id (`runningActionId`), and how many arguments it ended with.
+    pub run_id: String,
+    pub values: usize,
     /// The arguments it started with, and those it ended with.
-    pub args: Obj,
-    pub after: Obj,
+    args: Packed,
+    after: Packed,
     pub queued_at: String,
     pub ms: f64,
+}
+
+impl Record {
+    pub fn args(&self) -> Obj {
+        self.args.read()
+    }
+
+    /// One of the arguments it started with.
+    pub fn arg(&self, name: &str) -> Option<Value> {
+        self.args.get(name)
+    }
+
+    pub fn after(&self) -> Obj {
+        self.after.read()
+    }
 }
 
 /// Observed execution errors, separate from the action's public arguments.
@@ -1529,7 +1548,7 @@ impl Engine {
             a.insert("triggerCategory".into(), category.into());
             a.insert("eventSource".into(), source.into());
             a.insert("__source".into(), name(TRIGGERS, kind).unwrap_or("").into());
-            self.queue(action, a);
+            self.start_action(action, a, None);
         }
         hits.len()
     }
@@ -1579,25 +1598,31 @@ impl Engine {
     /// Queue an action (by id or name) with these arguments; it starts now unless its queue is
     /// busy (blocking) or paused. Its arguments as queued (with actionId, actionName, queueName,
     /// runningActionId and actionQueuedAt); None when there's no such enabled action.
-    pub fn queue(self: &Rc<Self>, action: &str, mut args: Obj) -> Option<Obj> {
-        let (id, aname, queue, concurrent) = {
+    pub fn queue(self: &Rc<Self>, action: &str, args: Obj) -> Option<Obj> {
+        let mut queued = Obj::new();
+        self.start_action(action, args, Some(&mut queued)).then_some(queued)
+    }
+
+    /// `queue` for one who doesn't read the arguments as queued (they go to `queued` when given): whether
+    /// the action was.
+    pub fn start_action(self: &Rc<Self>, action: &str, mut args: Obj, queued: Option<&mut Obj>) -> bool {
+        let found = {
             let c = self.cfg.borrow();
             let a = c
                 .actions
                 .actions
                 .iter()
                 .find(|a| a.id == action)
-                .or_else(|| c.actions.actions.iter().find(|a| a.name == action))?;
+                .or_else(|| c.actions.actions.iter().find(|a| a.name == action));
             // A template switched off starts nothing of its own (its actions keep their own switch).
-            if !a.enabled || crate::groups::template_off(&c, &a.group) {
-                return None;
-            }
-            let q = a
-                .queue
-                .clone()
-                .filter(|q| !q.is_empty())
-                .unwrap_or(DEFAULT_QUEUE.into());
-            (a.id.clone(), a.name.clone(), q, a.concurrent)
+            a.filter(|a| a.enabled && !crate::groups::template_off(&c, &a.group))
+                .map(|a| {
+                    let queue = a.queue.as_deref().filter(|q| !q.is_empty()).unwrap_or(DEFAULT_QUEUE);
+                    (a.id.clone(), a.name.clone(), queue.to_owned(), a.concurrent)
+                })
+        };
+        let Some((id, aname, queue, concurrent)) = found else {
+            return false;
         };
         let queue_name = if queue == DEFAULT_QUEUE {
             "Default".to_string()
@@ -1622,7 +1647,9 @@ impl Engine {
         ] {
             args.entry(k).or_insert_with(|| v.as_str().into());
         }
-        let out = args.clone();
+        if let Some(queued) = queued {
+            queued.clone_from(&args);
+        }
         let run = Run {
             id: rid,
             action: id,
@@ -1638,7 +1665,7 @@ impl Engine {
                     crate::host::changed();
                 }
             });
-            return Some(out);
+            return true;
         }
         self.st
             .borrow_mut()
@@ -1649,7 +1676,7 @@ impl Engine {
             .push_back(run);
         self.pump(&queue);
         crate::host::changed();
-        Some(out)
+        true
     }
 
     fn blocking(&self, queue: &str) -> bool {
@@ -1697,17 +1724,24 @@ impl Engine {
 
     /// Run an action's sub-actions. Return whether a history record was added.
     async fn execute(self: &Rc<Self>, run: Run) -> bool {
-        let Some((subs, random, group)) = self.action(&run.action, |a| {
-            (a.sub_actions.clone(), a.random_action, a.group.clone())
+        let Some((subs, random, group, excluded)) = self.action(&run.action, |a| {
+            (
+                a.sub_actions.clone(),
+                a.random_action,
+                a.group.clone(),
+                a.exclude_from_history,
+            )
         }) else {
             return false;
         };
         let mut ctx = Ctx { args: run.args, group };
-        let start = ctx.args.clone();
+        let run_id = s(&ctx.args, "runningActionId").to_owned();
+        // The history keeps what it started with, unless the action is left out of it.
+        let start = (!excluded).then(|| Packed::new(&ctx.args));
         let started = (std::time::Instant::now(), globals::iso_now());
         self.emit("Raw", "Action", || {
             let head = json!({"id": run.id, "actionId": run.action, "name": run.name});
-            events::WithArguments(head, &start)
+            events::WithArguments(head, &ctx.args)
         });
         let outcome = RUN_OUTCOME
             .scope(RefCell::new(RunOutcome::default()), async {
@@ -1723,9 +1757,10 @@ impl Engine {
                 "id": run.id, "actionId": run.action, "name": run.name});
             events::WithArguments(head, &ctx.args)
         });
-        if self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false) {
+        let excluded = self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false);
+        let Some(args) = start.filter(|_| !excluded) else {
             return false;
-        }
+        };
         ai::shorten(&mut ctx.args);
         let mut st = self.st.borrow_mut();
         if st.history.len() == HISTORY {
@@ -1735,8 +1770,10 @@ impl Engine {
             outcome,
             action_id: run.action,
             name: run.name,
-            args: start,
-            after: ctx.args,
+            run_id,
+            values: ctx.args.len(),
+            args,
+            after: Packed::new(&ctx.args),
             queued_at: run.queued_at,
             ms: started.0.elapsed().as_secs_f64() * 1000.0,
         });
@@ -1827,7 +1864,7 @@ impl Engine {
                             }
                         }
                     } else {
-                        self.queue(&id, ctx.args.clone());
+                        self.start_action(&id, ctx.args.clone(), None);
                     }
                 }
                 2
@@ -2679,7 +2716,7 @@ pub(crate) mod tests {
             assert_eq!(history[1].outcome.skipped, 1);
             assert_eq!(history[2].outcome.status(), "completed");
             assert_eq!(history[2].outcome.errors, 0);
-            assert_eq!(history[2].after["value"], "ok");
+            assert_eq!(history[2].after()["value"], "ok");
         });
     }
 
@@ -3008,7 +3045,7 @@ pub(crate) mod tests {
             assert!(e.pending().is_empty() && e.paused().is_empty());
             let h = e.history();
             assert_eq!(h.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["quick"]);
-            assert_eq!(h[0].after["actionName"], "quick");
+            assert_eq!(h[0].after()["actionName"], "quick");
         });
         assert_eq!(out, ["T hidden", "T quick"]);
     }
@@ -3446,7 +3483,7 @@ rust
             assert_eq!(looped.outcome.status(), "failed");
             assert_eq!(looped.outcome.failed_step, Some(4));
             assert!(looped.outcome.error.as_deref().unwrap_or("").contains("deep"));
-            assert_eq!(looped.after["n"], MAX_NESTING + 1);
+            assert_eq!(looped.after()["n"], MAX_NESTING + 1);
         });
         assert_eq!(out, ["T other"]);
     }
