@@ -421,6 +421,7 @@ Hidden memory and CPU with the real connections, asked for by several versions:
 - [ ] 15. Hotkeys, inputs and MIDI: keyboard simulation, mouse click trigger and MIDI In/Out. Speech recognition and voice control were retired for 1.6.0.
 - [ ] 16. Streamer.bot Decks, Stream Deck, HTML overlay and chat window: Stream Deck sub-actions and triggers, Decks item/page controls, and multi-platform chat window action triggers.
 - [ ] 17. File I/O, file tail, watcher and process triggers: File sub-actions (write, read lines, read specific/random line, file/folder exists, set file tail state), file watcher triggers, file tail trigger, process started/stopped triggers.
+- [ ] Undecided: a Learn button on the MIDI trigger, which fills in the device and note from the next message.
 - [ ] 45+. Later extras, one phase each, order chosen then (see Decisions).
 - [ ] Review the remaining gaps against Streamer.bot's current list of triggers, sub-actions and requests, check each on
   the real thing, and agree priorities with the owner before adding phases. (The audit of 2026-10-31 asked for it; what

@@ -119,13 +119,16 @@ server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
     only while a Mouse Click trigger is used.
   - Mouse Click's **Button** is caught like the keys: click the field, then click with the button you want
     (or **Any button**). `mouse.button` is 1 left, 2 right, 3 middle, 4 back, 5 forward.
-- **MIDI**: Input and output are not implemented yet. MIDI output sub-actions only log their values.
-- **Voice Control**: Speech input is not implemented yet. The command and input sub-actions only update in-memory state.
+- **MIDI**: the MIDI Message trigger reads every input while an enabled action uses it, and the MIDI Out sub-actions send
+  to the device they name. Linux uses the system's raw MIDI devices, Windows uses winmm.
+- **Voice Control**: retired in 1.6.0.
 
 ## Decks, Stream Deck, and Chat Window
 
-- **Streamer.bot Decks**: Deck state is kept in memory. Integration with a real Deck needs verification.
-- **Elgato Stream Deck**: State is kept in memory, but Stream Deck key presses and connection events are not read yet.
+- **Streamer.bot Decks**: not supported, as they need Streamer.bot's website. Their sub-actions are kept on import and
+  skipped with a log line.
+- **Elgato Stream Deck**: once turned on in Servers, Streamer.bot's Stream Deck plugin connects on port 8059. Its key
+  presses and connection start triggers. Not tested with a real Stream Deck yet.
 - **Chat Window**: multi-platform chat window action trigger (`ChatWindowAction`) with platform, user, message, and action arguments.
 
 ## File I/O, file tail, watcher and process triggers
