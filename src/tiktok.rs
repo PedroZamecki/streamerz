@@ -218,7 +218,6 @@ pub enum TikTokStatus {
 pub enum TikTokCmd {
     Connect,
     Disconnect,
-    RefreshGifts,
 }
 
 /// Where one way of reading the live is.
@@ -401,18 +400,8 @@ impl Runner {
         {
             self.connect();
         }
-        let mut queued = None;
-        while let Some(cmd) = match queued.take() {
-            Some(cmd) => Some(cmd),
-            None => self.rx.recv().await,
-        } {
+        while let Some(cmd) = self.rx.recv().await {
             match cmd {
-                TikTokCmd::RefreshGifts => {
-                    queued = refresh_command(gifts::refresh(&self.engine), &mut self.rx).await;
-                    if queued.is_some() {
-                        gifts::invalidate();
-                    }
-                }
                 TikTokCmd::Connect if !self.engine.uses("tiktok") => {}
                 TikTokCmd::Connect => self.connect(),
                 TikTokCmd::Disconnect => {
@@ -603,23 +592,6 @@ fn reconnect_wait(base: u64, consecutive_errors: u32) -> u64 {
     }
     let shift = (consecutive_errors - 1).min(5);
     base.saturating_mul(1u64 << shift).min(60.max(base))
-}
-
-/// A catalog read must not delay Connect or Disconnect. Repeated refresh clicks share the read.
-async fn refresh_command(
-    refresh: impl std::future::Future<Output = Result<Value, String>>,
-    commands: &mut mpsc::UnboundedReceiver<TikTokCmd>,
-) -> Option<TikTokCmd> {
-    tokio::pin!(refresh);
-    loop {
-        tokio::select! {
-            _ = &mut refresh => return None,
-            command = commands.recv() => match command {
-                Some(TikTokCmd::RefreshGifts) => {},
-                command => return command,
-            },
-        }
-    }
 }
 
 /// How long each way waits before it is tried again, by how many times in a row it failed.
@@ -1647,26 +1619,6 @@ pub mod tests {
             String::new()
         });
         assert_eq!(said, 2, "again for a new stream");
-    }
-
-    #[test]
-    fn disconnect_interrupts_a_slow_catalog_read_and_refresh_clicks_are_coalesced() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (send, mut commands) = mpsc::unbounded_channel();
-                send.send(TikTokCmd::RefreshGifts).unwrap();
-                send.send(TikTokCmd::Disconnect).unwrap();
-                let next = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    refresh_command(std::future::pending(), &mut commands),
-                )
-                .await
-                .unwrap();
-                assert!(matches!(next, Some(TikTokCmd::Disconnect)));
-            });
     }
 
     #[test]
