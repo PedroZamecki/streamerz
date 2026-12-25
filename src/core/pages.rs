@@ -662,35 +662,46 @@ pub const USER_GROUP_FIELDS: &[crate::automation::schema::F] = &[("name", "Name"
 /// How many people the page lists (the most recent first); the rest stay in the engine.
 const USERS_SHOWN: usize = 500;
 
-fn sort_community_users(users: &mut [crate::engine::community::UserRow], by_column: &str, desc: bool) {
-    if by_column == "first" || !["platform", "name", "role"].contains(&by_column) {
-        users.sort_by_cached_key(|user| {
-            let date = if by_column == "first" {
-                &user.first_message
-            } else {
-                &user.last_active
+/// Puts the first `shown` people in order and lets the others go (a long community is mostly people not shown).
+fn sort_community_users(users: &mut Vec<crate::engine::community::UserRow>, by_column: &str, desc: bool, shown: usize) {
+    let dated = !["platform", "name", "role"].contains(&by_column);
+    let mut keyed: Vec<_> = (users.drain(..))
+        .map(|user| {
+            let date = match by_column {
+                "first" => &user.first_message,
+                _ => &user.last_active,
             };
-            (crate::fmt::parse_iso(date), user.display.clone(), user.id.clone())
-        });
-        if desc {
-            users.reverse();
-        }
-    } else {
-        users.sort_by(|a, b| {
-            let by = match by_column {
-                "platform" => a.platform.cmp(&b.platform),
-                "name" => a.display.to_lowercase().cmp(&b.display.to_lowercase()),
-                _ => a.role.cmp(&b.role),
-            }
-            .then_with(|| a.display.cmp(&b.display))
-            .then_with(|| a.id.cmp(&b.id));
-            if desc {
-                by.reverse()
+            let date = dated.then(|| crate::fmt::parse_iso(date));
+            let name = if by_column == "name" {
+                user.display.to_lowercase()
             } else {
-                by
-            }
-        });
+                String::new()
+            };
+            (date, name, user)
+        })
+        .collect();
+    let order = |(a_date, a_name, a): &(_, String, _), (b_date, b_name, b): &(_, String, _)| {
+        let (a, b): (&crate::engine::community::UserRow, &crate::engine::community::UserRow) = (a, b);
+        let by = match by_column {
+            "platform" => a.platform.cmp(&b.platform),
+            "name" => a_name.cmp(b_name),
+            "role" => a.role.cmp(&b.role),
+            _ => Ord::cmp(a_date, b_date),
+        }
+        .then_with(|| a.display.cmp(&b.display))
+        .then_with(|| a.id.cmp(&b.id));
+        if desc {
+            by.reverse()
+        } else {
+            by
+        }
+    };
+    if keyed.len() > shown {
+        keyed.select_nth_unstable_by(shown, order);
+        keyed.truncate(shown);
     }
+    keyed.sort_unstable_by(order);
+    users.extend(keyed.into_iter().map(|(_, _, user)| user));
 }
 
 fn role_name(role: u64) -> &'static str {
@@ -739,9 +750,8 @@ fn users_table(engine: &Rc<Engine>, view: &Value) -> Value {
     users.retain(|user| !hidden.contains(&user.platform));
     let by_column = view["sort"]["column"].as_str().unwrap_or("last");
     let desc = view["sort"]["desc"].as_bool().unwrap_or(true);
-    sort_community_users(&mut users, by_column, desc);
     let total = users.len();
-    users.truncate(USERS_SHOWN);
+    sort_community_users(&mut users, by_column, desc, USERS_SHOWN);
     let rows = users
         .into_iter()
         .map(|user| {
@@ -2146,17 +2156,20 @@ mod tests {
             },
         ];
         for column in ["first", "last"] {
-            sort_community_users(&mut users, column, false);
+            sort_community_users(&mut users, column, false, 10);
             assert_eq!(
                 users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
                 ["early", "late"]
             );
-            sort_community_users(&mut users, column, true);
+            sort_community_users(&mut users, column, true, 10);
             assert_eq!(
                 users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
                 ["late", "early"]
             );
         }
+        // More than the page shows: the first ones of all, whatever order they came in.
+        sort_community_users(&mut users, "last", false, 1);
+        assert_eq!(users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["early"]);
     }
 
     #[test]
