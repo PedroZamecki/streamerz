@@ -639,7 +639,7 @@ async fn probe_embed(user: &str) -> (EmbedProbe, Option<String>, Option<String>)
     let url = format!("https://www.tiktok.com/embed/@{}", crate::commands::url_encode(user));
     let mut saw_not_found = false;
     for attempt in 0..3 {
-        match crate::http::request("GET", &url, &[("User-Agent".into(), UA.into())], b"").await {
+        match crate::http::read("GET", &url, &[("User-Agent".into(), UA.into())], b"").await {
             Ok(r) if r.status == 200 => {
                 let page = r.text();
                 if let Some(avatar) = json_string(&page, "avatarThumbUrl").filter(|a| a.starts_with("https://")) {
@@ -703,7 +703,7 @@ async fn fetch_user_room_raw(channel: &str, ttwid: &str) -> Result<Value, String
         ("Referer".into(), "https://www.tiktok.com/".into()),
         ("Cookie".into(), format!("ttwid={ttwid}")),
     ];
-    let r = crate::http::request("GET", &url, &h, b"").await?;
+    let r = crate::http::read("GET", &url, &h, b"").await?;
     if r.status == 429 {
         TTWID_CACHE.with_borrow_mut(|slot| *slot = None);
         return Err("TikTok rate limit reached; backing off".into());

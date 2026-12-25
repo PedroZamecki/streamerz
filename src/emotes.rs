@@ -1523,7 +1523,7 @@ fn stale_params(config: &Config) -> Option<LoadParams> {
 }
 
 async fn get_json(url: &str, headers: &[(String, String)]) -> (u16, Value) {
-    match crate::http::request("GET", url, headers, b"").await {
+    match crate::http::read("GET", url, headers, b"").await {
         Ok(r) => (r.status, serde_json::from_slice(&r.body).unwrap_or_default()),
         Err(_) => (0, Value::Null),
     }
@@ -1971,7 +1971,7 @@ async fn fetch_kick_native(
 async fn gql_7tv(query: &str) -> Option<Value> {
     let headers = [("Content-Type".to_string(), "application/json".to_string())];
     let body = json!({ "query": query }).to_string();
-    let r = crate::http::request("POST", "https://7tv.io/v4/gql", &headers, body.as_bytes())
+    let r = crate::http::read("POST", "https://7tv.io/v4/gql", &headers, body.as_bytes())
         .await
         .ok()?;
     if r.status == 429 {

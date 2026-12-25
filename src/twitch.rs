@@ -655,7 +655,7 @@ pub async fn fetch_user(client_id: &str, access_token: &str, login: Option<&str>
         ("Client-Id".into(), client_id.into()),
         ("Authorization".into(), format!("Bearer {access_token}")),
     ];
-    let res = crate::http::request("GET", &url, &headers, b"").await?;
+    let res = crate::http::read("GET", &url, &headers, b"").await?;
     if res.status != 200 {
         return Err(format!("Helix users failed: HTTP {} {}", res.status, res.text()));
     }
@@ -1274,7 +1274,7 @@ impl Runner {
             ("Client-Id".into(), client_id()),
             ("Authorization".into(), format!("Bearer {token}")),
         ];
-        let r = crate::http::request("GET", &url, &headers, b"").await?;
+        let r = crate::http::read("GET", &url, &headers, b"").await?;
         let user = serde_json::from_slice::<Value>(&r.body).unwrap_or_default()["data"][0].clone();
         let to_id = user["id"]
             .as_str()
@@ -1292,7 +1292,7 @@ impl Runner {
                 Some(n) => n,
                 None => {
                     let url = format!("{HELIX_URL}/streams?user_id={from_id}");
-                    match crate::http::request("GET", &url, &headers, b"").await {
+                    match crate::http::read("GET", &url, &headers, b"").await {
                         Ok(r) => live_viewers(&serde_json::from_slice(&r.body).unwrap_or_default()).unwrap_or(0),
                         Err(_) => 0,
                     }
@@ -1417,7 +1417,7 @@ impl Runner {
         } else {
             Vec::new()
         };
-        let res = crate::http::request(method, &url, &headers, &bytes).await?;
+        let res = crate::http::call(method, &url, &headers, &bytes).await?;
         if res.status >= 200 && res.status < 300 {
             if res.body.is_empty() {
                 Ok(Value::Null)
@@ -2230,7 +2230,7 @@ async fn missed_follows(
         "{HELIX_URL}/channels/followers?broadcaster_id={}&first=100",
         broadcaster.user_id
     );
-    let list = match crate::http::request("GET", &url, &headers, &[]).await {
+    let list = match crate::http::read("GET", &url, &headers, &[]).await {
         Ok(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body).unwrap_or_default(),
         _ => return,
     };
@@ -2260,7 +2260,7 @@ async fn channel_role(token: &str, bid: &str, me: &str, login: &str) -> crate::r
         ];
         // Twitch's own list of the channel's moderators, asked for us: a yes or no from Twitch.
         let url = format!("{HELIX_URL}/moderation/moderators?broadcaster_id={bid}&user_id={me}");
-        let listed = match crate::http::request("GET", &url, &headers, &[]).await {
+        let listed = match crate::http::read("GET", &url, &headers, &[]).await {
             Ok(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body)
                 .ok()
                 .map(|v| v["data"].as_array().is_some_and(|d| !d.is_empty())),
@@ -2272,7 +2272,7 @@ async fn channel_role(token: &str, bid: &str, me: &str, login: &str) -> crate::r
             // The list refused us (a scope the login lacks): only moderators may list the chatters.
             None => {
                 let url = format!("{HELIX_URL}/chat/chatters?broadcaster_id={bid}&moderator_id={me}&first=1");
-                match crate::http::request("GET", &url, &headers, &[]).await {
+                match crate::http::read("GET", &url, &headers, &[]).await {
                     Ok(r) if r.status == 200 => Role::Moderator,
                     _ => Role::Viewer,
                 }
@@ -5093,7 +5093,7 @@ pub async fn load_public_badges(channel_id: &str) {
     }
     for (q, at, is_channel) in queries {
         let body = json!({ "query": q }).to_string();
-        let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
+        let Ok(r) = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
             continue;
         };
         let Ok(v) = serde_json::from_slice::<Value>(&r.body) else {
@@ -5157,7 +5157,7 @@ pub async fn public_profile(user_id: &str) -> Option<Value> {
     let q = json!({
         "query": format!("{{ user(id: \"{user_id}\") {{ bannerImageURL createdAt profileImageURL(width: 150) }} }}")
     });
-    let r = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes())
+    let r = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, q.to_string().as_bytes())
         .await
         .ok()?;
     let v: Value = serde_json::from_slice(&r.body).ok()?;
@@ -5249,7 +5249,7 @@ pub async fn load_public_rewards(channel_id: &str) {
     );
     let body = json!({ "query": q }).to_string();
     SEEN.with_borrow_mut(|s| s.rewards_asked = Some(std::time::Instant::now()));
-    let Ok(r) = crate::http::request("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
+    let Ok(r) = crate::http::read("POST", "https://gql.twitch.tv/gql", &headers, body.as_bytes()).await else {
         return;
     };
     if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {

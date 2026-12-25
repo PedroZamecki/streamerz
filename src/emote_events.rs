@@ -46,7 +46,7 @@ fn fire(e: &Rc<Engine>, c: &Codes, code: u32, name: &str, ev: &str, emote: &str,
 }
 
 async fn get(url: &str) -> Value {
-    match crate::http::request("GET", url, &[], b"").await {
+    match crate::http::read("GET", url, &[], b"").await {
         Ok(r) if r.status == 200 => serde_json::from_slice(&r.body).unwrap_or_default(),
         _ => Value::Null,
     }

@@ -1867,7 +1867,7 @@ async fn call(token: &str, method: &str, path: &str, body: Option<&[u8]>) -> Res
     } else {
         &headers[..1]
     };
-    crate::http::request(method, &url, headers, body.unwrap_or_default()).await
+    crate::http::call(method, &url, headers, body.unwrap_or_default()).await
 }
 
 /// One Data API GET as the broadcaster: the JSON answer, or YouTube's own error message.
@@ -2220,7 +2220,7 @@ pub async fn read_chat_with_standby(
         loop {
             let body =
                 json!({"context": {"client": {"clientName": "WEB", "clientVersion": version}}, "continuation": cont});
-            let r = crate::http::request(
+            let r = crate::http::read(
                 "POST",
                 &url,
                 &json_headers,
