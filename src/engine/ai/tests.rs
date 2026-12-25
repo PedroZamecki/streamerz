@@ -73,12 +73,11 @@ impl Bench {
     /// Runs the steps as a trigger does, and gives the variables they end with.
     async fn run(&self) -> Obj {
         let steps = self.e.action("a", |a| a.sub_actions.clone()).unwrap();
-        let steps: Vec<Value> = steps.into_iter().map(Value::Object).collect();
         let mut ctx = Ctx {
             args: Obj::from_iter([("triggerId".to_owned(), "t".into())]),
             group: String::new(),
         };
-        self.e.list(&mut ctx, &steps, false).await;
+        self.e.list(&mut ctx, steps.iter(), false).await;
         ctx.args
     }
 
@@ -242,7 +241,8 @@ fn a_missing_sign_in_isnt_asked_in_a_loop() {
             args: Obj::new(),
             group: String::new(),
         };
-        b.e.list(&mut ctx, &steps, false).await;
+        b.e.list(&mut ctx, steps.iter().filter_map(Value::as_object), false)
+            .await;
         assert_eq!(ctx.args["aiOk"], true);
     });
 }
@@ -391,13 +391,12 @@ fn nice_or_naughty_gives_and_takes_points_and_says_so() {
         let judge = b.e.config().actions.actions[1].clone();
         assert_eq!(judge.triggers[0]["timerId"], b.e.config().timers[0]["id"]);
         assert_eq!(b.e.config().timers[0]["interval"], 300);
-        let steps: Vec<Value> = judge.sub_actions.into_iter().map(Value::Object).collect();
         let run = async || {
             let mut ctx = Ctx {
                 args: Obj::new(),
                 group: judge.group.clone(),
             };
-            b.e.list(&mut ctx, &steps, false).await;
+            b.e.list(&mut ctx, judge.sub_actions.iter(), false).await;
             let said: Vec<Value> = b.e.dev_take().unwrap_or_default();
             let said = said.iter().filter(|line| line["platform"] == "twitch");
             said.map(|line| line["text"].as_str().unwrap().to_owned())

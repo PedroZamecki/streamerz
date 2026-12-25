@@ -154,7 +154,7 @@ fn localized_name(name: &str) -> &str {
 fn action(name: &str, triggers: &[u32], subs: Vec<Obj>) -> Action {
     let mut a = new_action(localized_name(name), crate::i18n::tr("btn.templates"));
     a.triggers = triggers.iter().map(|&t| new_trigger(t)).collect();
-    a.sub_actions = subs;
+    a.sub_actions = subs.into();
     crate::edit::renumber(&mut a.sub_actions);
     a
 }

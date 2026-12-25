@@ -6,6 +6,8 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::io::{Read, Write};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// A JSON object, in Streamer.bot's key order. Sub-actions and triggers are these: their fields
 /// depend on their `type` (see types.rs).
@@ -42,10 +44,75 @@ pub struct Action {
     pub random_action: bool,
     pub concurrent: bool,
     pub triggers: Vec<Obj>,
-    pub sub_actions: Vec<Obj>,
+    pub sub_actions: Steps,
     pub collapsed_groups: Vec<Value>,
     #[serde(flatten)]
     pub rest: Obj,
+}
+
+/// An action's sub-actions. A copy shares them until one side changes them: every run takes a copy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Steps(Arc<Vec<Obj>>);
+
+impl Deref for Steps {
+    type Target = Vec<Obj>;
+    fn deref(&self) -> &Vec<Obj> {
+        &self.0
+    }
+}
+
+impl DerefMut for Steps {
+    fn deref_mut(&mut self) -> &mut Vec<Obj> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Obj>> for Steps {
+    fn from(list: Vec<Obj>) -> Self {
+        Steps(Arc::new(list))
+    }
+}
+
+impl FromIterator<Obj> for Steps {
+    fn from_iter<I: IntoIterator<Item = Obj>>(list: I) -> Self {
+        list.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl IntoIterator for Steps {
+    type Item = Obj;
+    type IntoIter = std::vec::IntoIter<Obj>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Steps {
+    type Item = &'a Obj;
+    type IntoIter = std::slice::Iter<'a, Obj>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Steps {
+    type Item = &'a mut Obj;
+    type IntoIter = std::slice::IterMut<'a, Obj>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl Serialize for Steps {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(to)
+    }
+}
+
+impl<'de> Deserialize<'de> for Steps {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        Vec::deserialize(from).map(Self::from)
+    }
 }
 
 const BOM: &[u8] = b"\xef\xbb\xbf";

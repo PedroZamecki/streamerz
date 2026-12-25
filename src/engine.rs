@@ -410,8 +410,9 @@ fn n(o: &Obj, k: &str) -> f64 {
     }
 }
 
-fn subs(o: &Obj) -> &[Value] {
-    o.get("subActions").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+fn subs(o: &Obj) -> impl Iterator<Item = &Obj> {
+    let list = o.get("subActions").and_then(Value::as_array);
+    list.into_iter().flatten().filter_map(Value::as_object)
 }
 
 /// What the window asks of the engine: run this on the engine's thread.
@@ -1676,10 +1677,9 @@ impl Engine {
             "Action",
             || json!({"id": run.id, "actionId": run.action, "name": run.name, "arguments": start}),
         );
-        let subs: Vec<Value> = subs.into_iter().map(Value::Object).collect();
         let outcome = RUN_OUTCOME
             .scope(RefCell::new(RunOutcome::default()), async {
-                self.list(&mut ctx, &subs, random).await;
+                self.list(&mut ctx, subs.iter(), random).await;
                 RUN_OUTCOME.with(|state| state.borrow().clone())
             })
             .await;
@@ -1711,13 +1711,14 @@ impl Engine {
     }
 
     /// Run a sub-action list: in order, or one of the enabled ones at random (by weight).
-    fn list<'a>(self: &'a Rc<Self>, ctx: &'a mut Ctx, subs: &'a [Value], random: bool) -> Fut<'a, Flow> {
+    fn list<'a>(
+        self: &'a Rc<Self>,
+        ctx: &'a mut Ctx,
+        subs: impl Iterator<Item = &'a Obj>,
+        random: bool,
+    ) -> Fut<'a, Flow> {
+        let on: Vec<&Obj> = subs.filter(|o| b(o, "enabled", true)).collect();
         Box::pin(async move {
-            let on: Vec<&Obj> = subs
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|o| b(o, "enabled", true))
-                .collect();
             if random {
                 let total: f64 = on.iter().map(|o| n(o, "weight").max(0.0)).sum();
                 let pick = if total > 0.0 {
@@ -1784,9 +1785,8 @@ impl Engine {
                                 crate::error(why);
                                 return Flow::BreakToRoot;
                             }
-                            let subs: Vec<Value> = subs.into_iter().map(Value::Object).collect();
                             let previous = std::mem::replace(&mut ctx.group, group);
-                            let flow = self.list(ctx, &subs, random).await;
+                            let flow = self.list(ctx, subs.iter(), random).await;
                             ctx.group = previous;
                             nest_out();
                             if flow == Flow::BreakToRoot {
@@ -1895,10 +1895,7 @@ impl Engine {
                 120 => {
                     let ok = self.condition(ctx, o);
                     let want = if ok { 99901 } else { 99902 };
-                    let branch = subs(o)
-                        .iter()
-                        .filter_map(Value::as_object)
-                        .find(|c| c.get("type").and_then(Value::as_u64) == Some(want));
+                    let branch = subs(o).find(|c| c.get("type").and_then(Value::as_u64) == Some(want));
                     if let Some(c) = branch {
                         return self.branch(ctx, c).await;
                     }
@@ -1924,7 +1921,7 @@ impl Engine {
                     let input = self.expand(ctx, s(o, "input"));
                     let auto = b(o, "autoType", false);
                     let mut default = None;
-                    for c in subs(o).iter().filter_map(Value::as_object) {
+                    for c in subs(o) {
                         match c.get("type").and_then(Value::as_u64) {
                             Some(99903) => {
                                 let cs = b(c, "caseSensitive", false);
@@ -2716,7 +2713,7 @@ pub(crate) mod tests {
                 group: "one".into(),
             };
             let operation = json!({"type": 123, "variableName": "group.count", "value": "12", "autoType": true});
-            e.list(&mut first, &[operation], false).await;
+            e.list(&mut first, operation.as_object().into_iter(), false).await;
             let second = Ctx {
                 args: Obj::new(),
                 group: "one".into(),

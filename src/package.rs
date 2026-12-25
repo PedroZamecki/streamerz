@@ -1672,7 +1672,7 @@ mod tests {
         m.files.push(text_file("notes.txt", "token oauth:abcdef"));
         groups::set_meta(&mut c, "Wheel", m).unwrap();
         c.actions.actions[0].sub_actions =
-            vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()];
+            vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()].into();
         let found = checks(&c, "Wheel").join("\n");
         for part in [
             "version",
@@ -1732,7 +1732,7 @@ mod tests {
             // A program inside has to be confirmed.
             e.change(|c| {
                 c.actions.actions[0].sub_actions =
-                    vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()]
+                    vec![serde_json::from_value(json!({"type": 6, "command": "calc.exe"})).unwrap()].into()
             });
             let risky = ask(json!({"request": "StreamerzTemplateExport", "group": "Wheel"}))
                 .await

@@ -4430,7 +4430,7 @@ mod tree_tests {
         edit::renumber(&mut subs);
         Action {
             id: "act".into(),
-            sub_actions: subs,
+            sub_actions: subs.into(),
             ..Default::default()
         }
     }
@@ -4632,7 +4632,7 @@ mod tree_tests {
     fn index_ids_count_places_as_the_tree_does() {
         // One entry of the inner list isn't an object: the ids by place still find what they show.
         let action = Action {
-            sub_actions: vec![obj(json!({"type": 99900, "subActions": ["junk", {"type": 1009}]}))],
+            sub_actions: vec![obj(json!({"type": 99900, "subActions": ["junk", {"type": 1009}]}))].into(),
             ..Default::default()
         };
         let rows = sub_nodes(
