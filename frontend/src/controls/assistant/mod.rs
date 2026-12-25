@@ -94,10 +94,18 @@ pub struct AiDrawer {
     expanded: bool,
     seen: bool,
     reads: super::reads::Reads,
-    /// Moves the live line while a turn runs.
-    beating: Option<Task<()>>,
-    /// When the live line was last drawn.
-    drawn: std::cell::Cell<u64>,
+    /// The live status line while a turn runs, isolated so its beat doesn't redraw the chat.
+    live_line: Entity<live::LiveLine>,
+    /// The conversation and workspace sidebar as cached sub-views so typing and beats leave them alone.
+    timeline_view: Entity<super::slot::Slot<Self>>,
+    side_view: Entity<super::slot::Slot<Self>>,
+    composer_empty: bool,
+    instead_empty: bool,
+    last_room: Size<Pixels>,
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) timeline_renders: std::cell::Cell<usize>,
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) side_renders: std::cell::Cell<usize>,
     /// The agent already asked which models it has.
     asked: String,
     /// Files on the message, how many are still being read, and their small pictures.
@@ -178,8 +186,12 @@ impl AiDrawer {
                 InputEvent::Change => {
                     drawer.follow_name(cx);
                     drawer.keep(cx);
-                    // Send and Stop trade places as the box fills and empties.
-                    cx.notify();
+                    let empty = input.read(cx).value().trim().is_empty() && drawer.files.is_empty();
+                    if empty != drawer.composer_empty {
+                        drawer.composer_empty = empty;
+                        // Send and Stop trade places as the box fills and empties.
+                        cx.notify();
+                    }
                 }
                 InputEvent::PressEnter { shift: false, .. } if drawer.picks_name() => {
                     drawer.take_name(None, window, cx)
@@ -197,11 +209,21 @@ impl AiDrawer {
             subscription,
             cx.observe_window_activation(window, |drawer, window, cx| drawer.mark_seen(window, cx)),
             cx.observe_window_visibility(window, |drawer, _, window, cx| drawer.mark_seen(window, cx)),
-            cx.subscribe_in(&instead, window, |drawer, _, event: &InputEvent, _, cx| match event {
-                InputEvent::PressEnter { .. } => drawer.decline(cx),
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            }),
+            cx.subscribe_in(
+                &instead,
+                window,
+                |drawer, input, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => drawer.decline(cx),
+                    InputEvent::Change => {
+                        let empty = input.read(cx).value().trim().is_empty();
+                        if empty != drawer.instead_empty {
+                            drawer.instead_empty = empty;
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                },
+            ),
             // The chat closes, or the window does: what was typed is kept.
             cx.on_release(|drawer, cx| {
                 drawer.flush(cx);
@@ -222,6 +244,23 @@ impl AiDrawer {
         if !workspace {
             composer.update(cx, |input, cx| input.focus(window, cx));
         }
+        let live_line = cx.new(|_| live::LiveLine::default());
+        let timeline_view = super::slot::Slot::new(
+            |drawer: &mut Self, _, cx| {
+                #[cfg(all(test, feature = "test-support"))]
+                drawer.timeline_renders.set(drawer.timeline_renders.get() + 1);
+                drawer.timeline(cx)
+            },
+            cx,
+        );
+        let side_view = super::slot::Slot::new(
+            |drawer: &mut Self, _, cx| {
+                #[cfg(all(test, feature = "test-support"))]
+                drawer.side_renders.set(drawer.side_renders.get() + 1);
+                drawer.side(cx).unwrap_or_else(|| div().into_any_element())
+            },
+            cx,
+        );
         let mut drawer = Self {
             model: Value::Null,
             answers: Default::default(),
@@ -244,8 +283,16 @@ impl AiDrawer {
             expanded: false,
             seen: false,
             reads: Default::default(),
-            beating: None,
-            drawn: Default::default(),
+            live_line,
+            timeline_view,
+            side_view,
+            composer_empty: true,
+            instead_empty: true,
+            last_room: Default::default(),
+            #[cfg(all(test, feature = "test-support"))]
+            timeline_renders: Default::default(),
+            #[cfg(all(test, feature = "test-support"))]
+            side_renders: Default::default(),
             asked: String::new(),
             files: Vec::new(),
             attaching: 0,
@@ -364,7 +411,10 @@ impl AiDrawer {
                     self.recipe = None;
                 }
                 self.know_models();
-                self.beat(window, cx);
+                let busy = self.busy();
+                let live = &self.model["activity"]["live"];
+                self.live_line
+                    .update(cx, |line, cx| line.sync(busy, live, !only_words, window, cx));
                 self.mark_seen(window, cx);
                 if !only_words {
                     cx.notify();
@@ -574,6 +624,9 @@ impl AiDrawer {
 impl Render for AiDrawer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.mark_seen(window, cx);
+        self.composer_empty = self.composer.read(cx).value().trim().is_empty() && self.files.is_empty();
+        self.instead_empty = self.instead.read(cx).value().trim().is_empty();
+        let prev_following = self.following;
         if std::mem::take(&mut self.stay) {
             self.following = false;
         } else if self.at_end(px(2.)) {
@@ -582,6 +635,11 @@ impl Render for AiDrawer {
         if self.following {
             self.scroll.scroll_to_bottom();
         }
+        let room = self.host_size.get();
+        let resized = room != self.last_room;
+        self.last_room = room;
+        let keep_timeline = !resized && self.following == prev_following;
+        let keep_side = !resized;
         let shell = div()
             .id(if self.workspace { "ai-workspace" } else { "ai-drawer" })
             .test_support()
@@ -618,6 +676,18 @@ impl Render for AiDrawer {
         if let Some(editor) = &self.editor {
             return shell.child(self.editor(editor, cx));
         }
+        let timeline_el = if keep_timeline {
+            self.timeline_view
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_h_0())
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(self.timeline_view.clone())
+                .into_any_element()
+        };
         let mut chat = div()
             .relative()
             .flex_1()
@@ -626,7 +696,7 @@ impl Render for AiDrawer {
             .flex()
             .flex_col()
             .child(self.header(cx))
-            .child(self.timeline(cx));
+            .child(timeline_el);
         let menu = self.menu();
         let foot = if let Some(entry) = self.pending() {
             Some(self.approval(entry, cx).into_any_element())
@@ -653,7 +723,9 @@ impl Render for AiDrawer {
             None
         };
         chat = chat
-            .children(self.live(cx).map(|live| self.column(live)))
+            .when(self.live_line.read(cx).visible(), |chat| {
+                chat.child(self.column(self.live_line.clone()))
+            })
             .children(foot.map(|foot| self.column(foot)));
         if menu.is_some() {
             let view = cx.entity().downgrade();
@@ -667,10 +739,20 @@ impl Render for AiDrawer {
         if let Some(picker) = self.picker.as_ref().filter(|p| p.kind == Menu::Chats) {
             chat = chat.child(self.popover(picker, cx));
         }
+        let side_el = self.has_side().then(|| {
+            if keep_side {
+                self.side_view
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(250.)).h_full().flex_shrink_0())
+                    .into_any_element()
+            } else {
+                self.side_view.clone().into_any_element()
+            }
+        });
         shell
             .on_drop(cx.listener(|drawer, paths: &ExternalPaths, _, cx| drawer.attach(paths.paths(), cx)))
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().primary))
-            .child(div().size_full().flex().min_h_0().children(self.side(cx)).child(chat))
+            .child(div().size_full().flex().min_h_0().children(side_el).child(chat))
     }
 }
 

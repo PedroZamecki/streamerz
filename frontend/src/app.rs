@@ -87,6 +87,12 @@ pub struct Frontend {
     window_save_task: Option<Task<()>>,
     /// The navigation, drawn again only when it changes (not on every frame of the page).
     sidebar: Option<Entity<Sidebar>>,
+    /// The bottom status bar, drawn again only when status or window size changes.
+    status_bar: Option<Entity<StatusBar>>,
+    /// The last status update only touched the bottom bar: keep the active page cached for that frame.
+    status_tick: bool,
+    /// Last measured content room: a resize invalidates cached pages.
+    last_room: Size<Pixels>,
     /// Only allocated while enabled. The launcher owns the chat while it is open.
     assistant: Option<Entity<AiLauncher>>,
     /// The embedded assistant workspace shown on AI & MCP -> Assistant while enabled.
@@ -216,6 +222,9 @@ impl Frontend {
             last_window: None,
             window_save_task: None,
             sidebar: None,
+            status_bar: None,
+            status_tick: false,
+            last_room: Default::default(),
             assistant: None,
             assistant_workspace: None,
             find_row: None,
@@ -761,6 +770,51 @@ impl Frontend {
             .cached(StyleRefinement::default().w(px(width)).flex_shrink_0().h_full())
             .into_any_element()
     }
+    /// Copies the latest status/error into the bottom bar view, redrawing only the bar.
+    fn sync_status_bar(&self, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.status_bar {
+            let health = self.status["health"].as_str().unwrap_or("off").to_owned();
+            let text = self.status["text"].as_str().unwrap_or_default().to_owned();
+            let error = self.status_error.clone();
+            bar.update(cx, |bar, cx| {
+                if bar.health != health || bar.text != text || bar.error != error {
+                    bar.health = health;
+                    bar.text = text;
+                    bar.error = error;
+                    cx.notify();
+                }
+            });
+        }
+    }
+    /// The bottom status bar as its own cached view so status ticks leave pages untouched.
+    fn status_bar(&mut self, small: bool, ask_room: bool, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.entity().downgrade();
+        let bar = self.status_bar.get_or_insert_with(|| {
+            cx.new(|_| StatusBar {
+                owner,
+                health: self.status["health"].as_str().unwrap_or("off").to_owned(),
+                text: self.status["text"].as_str().unwrap_or_default().to_owned(),
+                error: self.status_error.clone(),
+                small,
+                ask_room,
+            })
+        });
+        if bar.read(cx).small != small || bar.read(cx).ask_room != ask_room {
+            bar.update(cx, |bar, cx| {
+                bar.small = small;
+                bar.ask_room = ask_room;
+                cx.notify();
+            });
+        }
+        bar.clone()
+            .cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(px(theme::CONTROL_HEIGHT + 2. * theme::SPACE_SM))
+                    .flex_shrink_0(),
+            )
+            .into_any_element()
+    }
     pub fn select(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
         // "back": the page before this one (Done in Quick Configure), else the chat.
         if page == "back" {
@@ -982,8 +1036,25 @@ impl Frontend {
             return;
         }
         if id == "status" {
+            let had_errors: Vec<_> = self
+                .active_errors
+                .iter()
+                .map(|e| (e.key.clone(), e.timestamp))
+                .collect();
+            let prev_errors = self.status["activeErrors"].clone();
             if self.take_status(value) {
-                cx.notify();
+                let now_errors: Vec<_> = self
+                    .active_errors
+                    .iter()
+                    .map(|e| (e.key.clone(), e.timestamp))
+                    .collect();
+                let banners_changed = had_errors != now_errors || self.status["activeErrors"] != prev_errors;
+                self.sync_status_bar(cx);
+                if banners_changed || window.has_active_dialog(cx) {
+                    cx.notify();
+                } else {
+                    self.status_tick = true;
+                }
             }
             return;
         }
@@ -994,7 +1065,8 @@ impl Frontend {
                 self.status_error = None;
                 window.push_notification(tr("ui.saved"), cx);
             }
-            cx.notify();
+            self.sync_status_bar(cx);
+            self.status_tick = true;
             return;
         }
         // A button of a settings form (a `button` setting, Play): what it did, or why it didn't.
@@ -1461,6 +1533,95 @@ fn page_title(navigation: &Value, selected: &str) -> (String, Option<String>) {
         .unwrap_or_else(|| (selected.to_owned(), None))
 }
 
+/// The bottom bar (Save, connection summary, Hide, Quit): its own view so status updates don't
+/// redraw the active page or the navigation sidebar.
+struct StatusBar {
+    owner: WeakEntity<Frontend>,
+    health: String,
+    text: String,
+    error: Option<crate::error::StreamerzError>,
+    small: bool,
+    ask_room: bool,
+}
+
+impl Render for StatusBar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon, color) = crate::controls::health::appearance(&self.health, cx);
+        let (status_text, status_tip) = if let Some(err) = &self.error {
+            (err.summary_line(), err.full_label())
+        } else {
+            (self.text.clone(), self.text.clone())
+        };
+        let small = self.small;
+        let show_owner = self.owner.clone();
+        let hide_owner = self.owner.clone();
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::PAGE_PAD_X))
+            .py(px(theme::SPACE_SM))
+            .child(
+                Button::new("save")
+                    .h(px(theme::CONTROL_HEIGHT))
+                    .map(|button| bar_content(button, "save", tr("btn.save"), true, cx))
+                    .accessibility_label(tr("btn.save"))
+                    .tooltip(tr("ui.save_tooltip"))
+                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreSave", "id": "save"}))),
+            )
+            .child(
+                div()
+                    .id("connections-status")
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_SM))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .text_color(if self.error.is_none() { color } else { cx.theme().danger })
+                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
+                    .child({
+                        div()
+                            .id("status-text")
+                            .truncate()
+                            .child(status_text)
+                            .when(!status_tip.is_empty(), |el| {
+                                el.tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)
+                                })
+                            })
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = show_owner.update(cx, |this, cx| this.show_connections(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("hide")
+                    .h(px(theme::CONTROL_HEIGHT))
+                    .when(!small, |button| button.min_w(px(110.)))
+                    .map(|button| bar_content(button, "eye-off", tr("btn.hide"), small, cx))
+                    .accessibility_label(tr("btn.hide"))
+                    .on_click(move |_, window, cx| {
+                        let _ = hide_owner.update(cx, |this, cx| this.hide(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("quit")
+                    .h(px(theme::CONTROL_HEIGHT))
+                    .when(!small, |button| button.min_w(px(110.)))
+                    .map(|button| bar_content(button, "log-out", tr("btn.quit"), small, cx))
+                    .accessibility_label(tr("btn.quit"))
+                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
+            )
+            // Room for the Ask AI button, which is drawn over the page so it can be dragged out.
+            .when(self.ask_room, |bar| {
+                let button = crate::controls::assistant::DOCKED;
+                bar.child(div().id("ask-ai-room").test_support().w(px(button)).flex_shrink_0())
+            })
+    }
+}
+
 /// The inside of a bottom bar button: a 14px icon and its label (the label hides when the window is small).
 fn bar_content(button: Button, icon: &'static str, label: &'static str, small: bool, cx: &App) -> Button {
     crate::controls::body::with_body(button, Some(icon), (!small).then(|| label.to_owned()), cx)
@@ -1477,14 +1638,19 @@ impl Render for Frontend {
         window.set_rem_size(px(16.));
         self.news_subscription
             .get_or_insert_with(|| cx.observe_self(|this, _| this.news = true));
+        let small = f32::from(window.viewport_size().width) < 700.;
+        let room = size(px(self.content_width(window)), window.viewport_size().height);
+        let resized = room != self.last_room;
+        self.last_room = room;
+        let status_tick = std::mem::take(&mut self.status_tick);
         let kept = !std::mem::take(&mut self.news)
-            && (self.drawer(cx).is_some()
+            && !resized
+            && (status_tick
+                || self.drawer(cx).is_some()
                 || self.assistant.as_ref().is_some_and(|a| a.read(cx).moves())
                 || self.sections.as_ref().is_some_and(|s| s.read(cx).is_live()));
         crate::controls::picture::keep_page(kept, cx);
         crate::controls::picture::trim_after_page_left(window, cx);
-        let small = f32::from(window.viewport_size().width) < 700.;
-        let room = size(px(self.content_width(window)), window.viewport_size().height);
         let (title, page_icon) = page_title(&self.navigation, &self.selected);
         let navigation = self.sidebar(window, cx);
         if let Some(drawer) = self.drawer(cx) {
@@ -1862,84 +2028,12 @@ impl Render for Frontend {
             content = content.child(head);
         }
         content = content.child(body_view.unwrap_or_else(|| div().flex_1().into_any_element()));
-        let (icon, color) = crate::controls::health::appearance(self.status["health"].as_str().unwrap_or("off"), cx);
-        let (status_text, status_tip) = if let Some(err) = &self.status_error {
-            (err.summary_line(), err.full_label())
-        } else {
-            let text = self.status["text"].as_str().unwrap_or_default().to_owned();
-            (text.clone(), text)
-        };
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap(px(theme::SPACE_SM))
-            .px(px(theme::PAGE_PAD_X))
-            .py(px(theme::SPACE_SM))
-            .flex_shrink_0()
-            .child(
-                Button::new("save")
-                    .h(px(theme::CONTROL_HEIGHT))
-                    .map(|button| bar_content(button, "save", tr("btn.save"), true, cx))
-                    .accessibility_label(tr("btn.save"))
-                    .tooltip(tr("ui.save_tooltip"))
-                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreSave", "id": "save"}))),
-            )
-            .child(
-                div()
-                    .id("connections-status")
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::SPACE_SM))
-                    .flex_1()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .text_color(if self.status_error.is_none() {
-                        color
-                    } else {
-                        cx.theme().danger
-                    })
-                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
-                    .child({
-                        div()
-                            .id("status-text")
-                            .truncate()
-                            .child(status_text)
-                            .when(!status_tip.is_empty(), |el| {
-                                el.tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)
-                                })
-                            })
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.show_connections(window, cx))),
-            )
-            .child(
-                Button::new("hide")
-                    .h(px(theme::CONTROL_HEIGHT))
-                    .when(!small, |button| button.min_w(px(110.)))
-                    .map(|button| bar_content(button, "eye-off", tr("btn.hide"), small, cx))
-                    .accessibility_label(tr("btn.hide"))
-                    .on_click(cx.listener(|this, _, window, cx| this.hide(window, cx))),
-            )
-            .child(
-                Button::new("quit")
-                    .h(px(theme::CONTROL_HEIGHT))
-                    .when(!small, |button| button.min_w(px(110.)))
-                    .map(|button| bar_content(button, "log-out", tr("btn.quit"), small, cx))
-                    .accessibility_label(tr("btn.quit"))
-                    .on_click(|_, _, _| send(json!({"request": "StreamerzCoreQuit", "id": "quit"}))),
-            )
-            // Room for the Ask AI button, which is drawn over the page so it can be dragged out.
-            .when(
-                self.assistant_workspace.is_none()
-                    && self
-                        .assistant
-                        .as_ref()
-                        .is_some_and(|launcher| launcher.read(cx).docked()),
-                |bar| {
-                    let button = crate::controls::assistant::DOCKED;
-                    bar.child(div().id("ask-ai-room").test_support().w(px(button)).flex_shrink_0())
-                },
-            );
+        let ask_room = self.assistant_workspace.is_none()
+            && self
+                .assistant
+                .as_ref()
+                .is_some_and(|launcher| launcher.read(cx).docked());
+        let bar = self.status_bar(small, ask_room, cx);
         // Every downloaded picture in the window comes from one cache with a budget.
         let pictures = crate::controls::picture::cache(cx);
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
@@ -2876,6 +2970,75 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn status_updates_leave_the_active_page_cached(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let navigation = json!([{"label": "Live", "pages": [
+            {"id": "Chat", "label": "Chat", "icon": "message-square"},
+            {"id": "Commands", "label": "Commands", "icon": "terminal", "view": true}]}]);
+        let (window, frontend) = open_with(cx, 1000., navigation);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |this, cx| {
+                this.select("Commands", window, cx);
+                let gen = this.generation;
+                this.apply(
+                    json!({
+                        "id": format!("page:{gen}"),
+                        "domain": "commands",
+                        "tables": [{
+                            "kind": "command",
+                            "columns": [{"key": "name", "label": "Name"}],
+                            "rows": [{"id": "c1", "cells": ["!hello"]}]
+                        }]
+                    }),
+                    window,
+                    cx,
+                );
+                // The first status brings the list of errors, so the page is drawn with it once.
+                this.apply(
+                    json!({"id": "status", "health": "up", "text": "0 of 10 connected", "activeErrors": []}),
+                    window,
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let list = frontend.read_with(cx, |this, _| this.lists[0].clone());
+        let list_notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let count = list_notified.clone();
+        let _watch_list = cx.update(|cx| cx.observe(&list, move |_, _| count.set(count.get() + 1)));
+        let page_news = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let pcount = page_news.clone();
+        let _watch_app = cx.update(|cx| cx.observe(&frontend, move |_, _| pcount.set(pcount.get() + 1)));
+        cx.update_window(window, |_, window, cx| {
+            for i in 1..=10 {
+                frontend.update(cx, |this, cx| {
+                    this.apply(
+                        json!({"id": "status", "health": "up", "text": format!("{i} of 10 connected"), "activeErrors": []}),
+                        window,
+                        cx,
+                    );
+                });
+                window.draw(cx).clear(cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(page_news.get(), 0, "status text changes must not notify Frontend");
+        assert_eq!(
+            list_notified.get(),
+            0,
+            "status text changes must not notify the active page"
+        );
+        assert_eq!(
+            frontend.read_with(cx, |this, cx| this.status_bar.as_ref().unwrap().read(cx).text.clone()),
+            "10 of 10 connected"
+        );
     }
 
     #[test]
