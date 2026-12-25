@@ -33,6 +33,8 @@ RULES = {
     "A person's home folder": r"/home/(?!someone\b|user\b|runner\b|you\b|name\b)[a-z][a-z0-9_-]{2,}/|C:\\\\Users\\\\(?!Public|Default|you|user|name)[A-Za-z][A-Za-z0-9_-]+",
 }
 PATTERNS = {name: re.compile(pattern) for name, pattern in RULES.items()}
+# Every ref but refs/t3: T3 Code keeps its checkpoints there on this computer, and they are never pushed.
+HISTORY_REFS = ("--exclude=refs/t3/*", "--all")
 SKIP_FILES = ("Cargo.lock", ".png", ".jpg", ".svg", ".ico", ".gz", ".wasm")
 
 
@@ -113,7 +115,7 @@ def scan(lines, allow, baseline=frozenset(), reviewed=None):
 def main():
     allow = allowed()
     history = "--history" in sys.argv
-    scope = ("log", "--all") if history else ("diff", "--cached")
+    scope = ("log", *HISTORY_REFS) if history else ("diff", "--cached")
     diff = git_command(*scope, "-p", "--no-color", "--no-ext-diff", "--no-textconv",
                        "--src-prefix=a/", "--dst-prefix=b/", *(("--format=commit %H",) if history else ()))
     reviewed = []

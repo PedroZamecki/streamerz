@@ -116,6 +116,32 @@ class HistoryScanTests(unittest.TestCase):
                 scanner.main()
         report.assert_any_call("A private file: 'test data/.env'")
 
+    def test_history_covers_every_branch_and_tag_but_not_local_checkpoints(self):
+        def run(*args):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                                  cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+
+        def commit(ref, name):
+            (self.root / name).write_text('token = "' + "ghp_" + "a" * 36 + '"\n')
+            run("add", name)
+            run("update-ref", ref, run("commit-tree", run("write-tree"), "-m", name))
+            run("rm", "-q", "--cached", name)
+
+        def scan():
+            with patch.object(sys, "argv", ["scan_secrets.py", "--history"]), patch("builtins.print") as report:
+                try:
+                    scanner.main()
+                except SystemExit:
+                    pass
+            return " ".join(str(call.args[0]) for call in report.call_args_list)
+
+        run("init", "-q")
+        commit("refs/t3/checkpoints/thread/turn/1", "checkpoint.txt")
+        self.assertIn("no secrets found", scan())
+        for ref in ["refs/heads/feat/one", "refs/tags/v1", "refs/remotes/origin/two", "refs/pull/3/head"]:
+            commit(ref, ref.replace("/", "-") + ".txt")
+            self.assertIn(ref.replace("/", "-") + ".txt", scan())
+
 
 if __name__ == "__main__":
     unittest.main()
