@@ -1,6 +1,6 @@
 //! The chat window's side of the engine: every platform's chat (through `Engine::chat`) kept in one
 //! bounded log, recent history from the platform (memory only) merged before a divider,
-//! the emotes seen per platform, and sending to one platform or several with each platform's emote format.
+//! the Kick emotes seen, and sending to one platform or several with each platform's emote format.
 
 use super::Engine;
 use crate::commands::Chat;
@@ -17,7 +17,7 @@ pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 /// Historical lines kept per platform across restarts / on room join.
 const KEEP_HISTORY: usize = 100;
-/// Emotes remembered per platform (the most recent).
+/// Kick emotes remembered (the most recent).
 const EMOTES: usize = 300;
 
 fn is_false(b: &bool) -> bool {
@@ -487,9 +487,8 @@ pub struct Log {
     seen_seq: u64,
     /// Incremented when room history / welcome lines are spliced in so UI panes resync cleanly.
     reset_gen: u64,
-    /// Per platform, each emote's raw token (Twitch "Kappa", YouTube ":yt:", Kick "[emote:1:KEKW]") and
-    /// picture URL.
-    emotes: [VecDeque<(String, String)>; 4],
+    /// The Kick emotes seen, as Kick writes them ("[emote:1:KEKW]"): what a name typed here is sent as.
+    kick_emotes: VecDeque<String>,
     /// What each chatter's messages said about them, indexed by platform then user id.
     users: [HashMap<String, Seen>; 4],
     /// Min-heap of `(last_seen, platform_idx, user_id)` for O(log N) exact LRU eviction of `users`.
@@ -654,7 +653,7 @@ pub fn shown(token: &str) -> &str {
 
 /// `text` written for `platform`: Kick emotes as Kick's tags (from `known` or Kick's loaded emote
 /// catalog), Kick tags pasted for another platform as their names. Unicode emoji go as they are.
-pub fn for_platform(text: &str, platform: &str, kick_known: &[String]) -> String {
+pub fn for_platform(text: &str, platform: &str, kick_known: &VecDeque<String>) -> String {
     text.split(' ')
         .map(|w| {
             if platform == "kick" {
@@ -854,14 +853,26 @@ impl Log {
         removed
     }
 
-    fn remember_emote(&mut self, i: usize, token: String, url: String) {
-        let seen = &mut self.emotes[i];
-        if let Some(at) = seen.iter().position(|x| x.0 == token) {
+    fn remember_kick_emote(&mut self, name: &str, url: &str) {
+        let token = if let Some(tag) = crate::emotes::kick_tag(name) {
+            tag
+        } else if let Some(id) = url
+            .strip_prefix("https://files.kick.com/emotes/")
+            .and_then(|s| s.strip_suffix("/fullsize"))
+        {
+            let name = shown(name);
+            crate::emotes::remember_kick_tag(name, id);
+            format!("[emote:{id}:{name}]")
+        } else {
+            name.to_owned()
+        };
+        let seen = &mut self.kick_emotes;
+        if let Some(at) = seen.iter().position(|x| *x == token) {
             seen.remove(at);
         } else if seen.len() == EMOTES {
             seen.pop_front();
         }
-        seen.push_back((token, url));
+        seen.push_back(token);
     }
 }
 
@@ -979,6 +990,7 @@ impl Engine {
             let mut st = self.st.borrow_mut();
             st.kick_chatters = None;
             st.kick_chatters_failed = false;
+            st.chat_log.kick_emotes.clear();
         }
         {
             let log = &mut self.st.borrow_mut().chat_log;
@@ -988,7 +1000,6 @@ impl Engine {
             log.ended.retain(|p| p != platform);
             if let Some(i) = index(platform) {
                 log.viewers[i] = None;
-                log.emotes[i].clear();
                 log.users[i].clear();
                 log.user_lru.retain(|e| usize::from(e.0 .1) != i);
             }
@@ -1006,7 +1017,9 @@ impl Engine {
         if self.memory_saver {
             return;
         }
-        let Some(p_idx) = index(platform) else { return };
+        if index(platform).is_none() {
+            return;
+        }
         self.role_from_history(platform, &fetched);
         {
             let mut guard = self.chat_log_mut();
@@ -1033,23 +1046,10 @@ impl Engine {
                 f.historical = true;
                 f.note = false;
                 f.welcome = false;
-                for (name, url) in &f.emotes {
-                    let tok = if platform == "kick" {
-                        if let Some(tag) = crate::emotes::kick_tag(name) {
-                            tag
-                        } else if let Some(id) = url
-                            .strip_prefix("https://files.kick.com/emotes/")
-                            .and_then(|s| s.strip_suffix("/fullsize"))
-                        {
-                            crate::emotes::remember_kick_tag(name, id);
-                            format!("[emote:{id}:{name}]")
-                        } else {
-                            name.clone()
-                        }
-                    } else {
-                        name.clone()
-                    };
-                    log.remember_emote(p_idx, tok, url.clone());
+                if platform == "kick" {
+                    for (name, url) in &f.emotes {
+                        log.remember_kick_emote(name, url);
+                    }
                 }
                 if !history.iter().any(|m| same_msg(m, &f)) && !live.iter().any(|lv| same_msg(lv, &f)) {
                     seen.push(f.clone());
@@ -1128,24 +1128,10 @@ impl Engine {
             let mut guard = self.chat_log_mut();
             let log = &mut *guard;
             let Some(i) = index(&c.platform) else { return };
-            for e in &c.emotes {
-                let tok = if c.platform == "kick" {
-                    if let Some(tag) = crate::emotes::kick_tag(&e.0) {
-                        tag
-                    } else if let Some(id) =
-                        e.1.strip_prefix("https://files.kick.com/emotes/")
-                            .and_then(|s| s.strip_suffix("/fullsize"))
-                    {
-                        let name = self::shown(&e.0);
-                        crate::emotes::remember_kick_tag(name, id);
-                        format!("[emote:{id}:{name}]")
-                    } else {
-                        e.0.clone()
-                    }
-                } else {
-                    e.0.clone()
-                };
-                log.remember_emote(i, tok, e.1.clone());
+            if c.platform == "kick" {
+                for (name, url) in &c.emotes {
+                    log.remember_kick_emote(name, url);
+                }
             }
             let listening = self.listening("Chat", "Line");
             // With no history and no line left there is nothing below to match, confirm or keep.
@@ -1828,24 +1814,6 @@ impl Engine {
             }
         }
         seen
-    }
-
-    /// The emotes seen on `platform`, most recent first: display name and picture URL.
-    pub fn chat_emotes(&self, platform: &str) -> Vec<(String, String)> {
-        let Some(i) = index(platform) else {
-            return Vec::new();
-        };
-        let st = self.st.borrow();
-        let mut seen = std::collections::HashSet::<(&str, &str)>::new();
-        st.chat_log.emotes[i]
-            .iter()
-            .rev()
-            .filter_map(|e| {
-                let name = shown(&e.0);
-                seen.insert((name, e.1.as_str()))
-                    .then(|| (name.to_string(), e.1.clone()))
-            })
-            .collect()
     }
 
     /// Whether a platform is reading chat.
@@ -2665,14 +2633,10 @@ impl Engine {
             self.chat_note("twitch", "nothing connected to send to".into());
             return Vec::new();
         }
-        let kick_known: Vec<String> = self.st.borrow().chat_log.emotes[2]
-            .iter()
-            .map(|e| e.0.clone())
-            .collect();
         let mut queued = Vec::with_capacity(to.len());
         for &p in to {
             let bot = bot && p != "tiktok";
-            let text = for_platform(text, p, &kick_known);
+            let text = for_platform(text, p, &self.st.borrow().chat_log.kick_emotes);
             // A reply where the platform has them; a mention elsewhere.
             let reply_target = reply.filter(|l| l.platform == p);
             let reply_id = reply_target.filter(|l| !l.msg_id.is_empty() && matches!(p, "twitch" | "kick"));
@@ -4171,7 +4135,7 @@ mod tests {
 
     #[test]
     fn emotes_per_platform() {
-        let known = vec!["[emote:37226:KEKW]".to_string()];
+        let known = VecDeque::from(["[emote:37226:KEKW]".to_string()]);
         assert_eq!(shown("[emote:37226:KEKW]"), "KEKW");
         assert_eq!(shown(":yt:"), ":yt:");
         assert_eq!(for_platform("hi KEKW 😀", "kick", &known), "hi [emote:37226:KEKW] 😀");
@@ -4687,7 +4651,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_emotes_unknown_platform_and_non_adjacent_dedup_and_local_without_history() {
+    fn kick_emotes_are_kept_once_and_forgotten_with_the_channel_and_local_needs_history() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::engine::tests::run(async {
             let mut c = crate::Config::default();
@@ -4700,26 +4664,17 @@ mod tests {
             let cfg = std::sync::Arc::new(tx);
             let e = Engine::new(cfg.clone(), |_| {});
 
-            // Unknown platform returns empty instead of Twitch's emotes.
-            {
-                let mut log = e.chat_log_mut();
-                log.remember_emote(0, "Kappa".into(), "https://x/k.png".into());
-                log.remember_emote(2, "[emote:1:KEKW]".into(), "https://x/kekw.png".into());
-                log.remember_emote(2, "[emote:2:LUL]".into(), "https://x/lul.png".into());
-                log.remember_emote(2, "KEKW".into(), "https://x/kekw.png".into());
+            // Said again, an emote is the most recent, not a second one.
+            for (name, id) in [("ZKEKW", "1"), ("ZLUL", "2"), ("ZKEKW", "1")] {
+                let url = format!("https://files.kick.com/emotes/{id}/fullsize");
+                e.chat_log_mut().remember_kick_emote(name, &url);
             }
-            assert!(e.chat_emotes("unknown").is_empty());
-            // Non-adjacent duplicate ("KEKW" + "[emote:1:KEKW]") is deduplicated, keeping most recent order.
             assert_eq!(
-                e.chat_emotes("kick"),
-                vec![
-                    ("KEKW".to_string(), "https://x/kekw.png".to_string()),
-                    ("LUL".to_string(), "https://x/lul.png".to_string()),
-                ]
+                e.st.borrow().chat_log.kick_emotes,
+                ["[emote:2:ZLUL]", "[emote:1:ZKEKW]"]
             );
-            // chat_forget clears emotes of that platform too.
             e.chat_forget("kick");
-            assert!(e.chat_emotes("kick").is_empty());
+            assert!(e.st.borrow().chat_log.kick_emotes.is_empty());
 
             // chat_local returns None when save_history is disabled.
             cfg.send_modify(|c| c.window.chat.save_history = false);

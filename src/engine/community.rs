@@ -1016,7 +1016,6 @@ mod tests {
             assert!(e.st.borrow().community.speakers.is_empty());
             assert!(e.chat_sync(0, 0).2.is_empty());
             assert!(e.chatters("twitch").is_empty());
-            assert!(e.chat_emotes("twitch").is_empty());
             assert_eq!(e.st.borrow().chat_lines, 10000);
             // A pending disable does not partially change the running policy.
             cfg.send_modify(|c| c.memory_saver = false);
