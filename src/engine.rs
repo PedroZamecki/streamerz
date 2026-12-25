@@ -3,7 +3,7 @@
 //! signals, history and pending runs. It all runs on the runtime thread (a LocalSet); actions and
 //! persisted globals live in the config, so the window and the file see the same thing.
 
-use crate::model::{Action, Obj};
+use crate::model::{s, Action, Obj};
 use crate::packed::Packed;
 use crate::types::{name, SUB_ACTIONS, TRIGGERS};
 use crate::vars::{self, auto_type, text, Names};
@@ -424,10 +424,6 @@ struct GroupSettings {
 }
 
 use crate::ports::Fut;
-
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
-}
 
 fn b(o: &Obj, k: &str, default: bool) -> bool {
     o.get(k).and_then(Value::as_bool).unwrap_or(default)

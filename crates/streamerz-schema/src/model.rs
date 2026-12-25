@@ -13,6 +13,11 @@ use std::sync::Arc;
 /// depend on their `type` (see types.rs).
 pub type Obj = Map<String, Value>;
 
+/// A text of an object, empty when it has none.
+pub fn s<'a>(o: &'a Obj, key: &str) -> &'a str {
+    o.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
 /// Streamer.bot's `data/actions.json`.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

@@ -6,7 +6,12 @@
 //! the engine already holds and a few known local files (OBS's and Pear Desktop's own settings).
 //! Passwords found in those files never leave this module.
 
-use crate::{agents::Places, engine::Engine, model::Obj, Config};
+use crate::{
+    agents::Places,
+    engine::Engine,
+    model::{s, Obj},
+    Config,
+};
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::path::Path;
@@ -55,10 +60,6 @@ fn fixes(mut item: Value, ui: Value, mcp: Value) -> Value {
         item["mcpFix"] = mcp;
     }
     item
-}
-
-fn s<'a>(o: &'a Obj, key: &str) -> &'a str {
-    o.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 fn on(o: &Obj, key: &str) -> bool {

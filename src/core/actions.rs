@@ -9,7 +9,7 @@ use crate::automation::{catalog as picker, edits, entities, labels, schema};
 use crate::edit::{self, Path};
 use crate::engine::Engine;
 use crate::i18n::{tr, trf};
-use crate::model::{Action, Obj};
+use crate::model::{s as field, Action, Obj};
 use crate::types::{name, SUB_ACTION_INFO, TRIGGERS};
 use schema::{F, W};
 use serde_json::{json, Value};
@@ -361,10 +361,6 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
     };
     json!({"title": tr("actions.heading"), "searchHint": tr("actions.search_actions"), "empty": empty, "perRow": 6,
         "nodes": nodes, "buttons": buttons.into_iter().map(plain).collect::<Vec<_>>()})
-}
-
-fn field<'a>(object: &'a Obj, key: &str) -> &'a str {
-    object.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 pub(super) fn trigger_id(trigger: &Obj, index: usize) -> String {

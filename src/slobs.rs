@@ -4,7 +4,7 @@
 //! set to connect at start or connected by hand.
 
 use crate::engine::Engine;
-use crate::model::Obj;
+use crate::model::{s, Obj};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,10 +41,6 @@ struct Conn {
 #[derive(Default)]
 pub struct Slobs {
     conns: RefCell<HashMap<String, Conn>>,
-}
-
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 fn flag(o: &Obj, k: &str) -> bool {

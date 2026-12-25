@@ -2,6 +2,7 @@
 
 use crate::engine::Engine;
 use crate::i18n::{tr, trf};
+pub(super) use crate::model::s as text;
 use crate::model::Obj;
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -11,9 +12,6 @@ fn number(item: &Obj, key: &str) -> u64 {
 }
 fn signed(item: &Obj, key: &str) -> i64 {
     item.get(key).and_then(Value::as_i64).unwrap_or(0)
-}
-pub(super) fn text<'a>(item: &'a Obj, key: &str) -> &'a str {
-    item.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 pub(super) fn flag(item: &Obj, key: &str) -> bool {
     item.get(key).and_then(Value::as_bool).unwrap_or(false)
