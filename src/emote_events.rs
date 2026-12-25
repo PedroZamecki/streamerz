@@ -42,7 +42,7 @@ fn fire(e: &Rc<Engine>, c: &Codes, code: u32, name: &str, ev: &str, emote: &str,
     args.insert("emote".into(), emote.into());
     args.insert("imageUrl".into(), url.into());
     e.fire(code, name, c.source, c.platform, &args, |_| true);
-    e.emit(c.source, ev, || json!(args));
+    e.emit(c.source, ev, || &args);
 }
 
 async fn get(url: &str) -> Value {

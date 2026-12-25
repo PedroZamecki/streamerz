@@ -961,7 +961,7 @@ impl Engine {
             )
         });
         self.fire(T_QUOTE_ADDED, "Quote Added", "Core/Quotes", "Quote", &args, |_| true);
-        self.emit("Quote", "Added", || json!(args));
+        self.emit("Quote", "Added", || &args);
         q
     }
 }

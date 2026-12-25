@@ -1340,7 +1340,7 @@ impl Runner {
                 &args,
                 |_| true,
             );
-            self.engine.emit("Twitch", "RaidCancelled", || json!(args));
+            self.engine.emit("Twitch", "RaidCancelled", || &args);
             Ok(())
         } else {
             Err(format!("Cancel raid failed: HTTP {} {}", res.status, res.text()))
@@ -1770,9 +1770,9 @@ async fn run_eventsub_loop(
                     &args,
                     |_| true,
                 );
-                engine.emit("Twitch", "BroadcasterAuthenticated", || json!(args));
-                engine.emit("Twitch", "BroadcasterEventSubConnected", || json!(args));
-                engine.emit("Twitch", "BroadcasterChatConnected", || json!(args));
+                engine.emit("Twitch", "BroadcasterAuthenticated", || &args);
+                engine.emit("Twitch", "BroadcasterEventSubConnected", || &args);
+                engine.emit("Twitch", "BroadcasterChatConnected", || &args);
 
                 // Create subscriptions via Helix, seed channel metadata + badges, and load pre-join history.
                 let token = broadcaster.token.access_token.clone();
@@ -1914,8 +1914,8 @@ async fn run_eventsub_loop(
         &args,
         |_| true,
     );
-    engine.emit("Twitch", "BroadcasterEventSubDisconnected", || json!(args));
-    engine.emit("Twitch", "BroadcasterChatDisconnected", || json!(args));
+    engine.emit("Twitch", "BroadcasterEventSubDisconnected", || &args);
+    engine.emit("Twitch", "BroadcasterChatDisconnected", || &args);
     if cfg.borrow().twitch.bot.is_some() {
         engine.fire(
             T_BOT_EVENTSUB_DISCONNECTED,
@@ -1925,8 +1925,8 @@ async fn run_eventsub_loop(
             &args,
             |_| true,
         );
-        engine.emit("Twitch", "BotEventSubDisconnected", || json!(args));
-        engine.emit("Twitch", "BotChatDisconnected", || json!(args));
+        engine.emit("Twitch", "BotEventSubDisconnected", || &args);
+        engine.emit("Twitch", "BotChatDisconnected", || &args);
     }
     crate::host::changed();
     heard
@@ -2099,8 +2099,8 @@ async fn run_bot_eventsub_loop(
                     &args,
                     |_| true,
                 );
-                engine.emit("Twitch", "BotEventSubConnected", || json!(args));
-                engine.emit("Twitch", "BotChatConnected", || json!(args));
+                engine.emit("Twitch", "BotEventSubConnected", || &args);
+                engine.emit("Twitch", "BotChatConnected", || &args);
 
                 // One subscription, asked here: a refused token ends the session (renewed, or the bot is
                 // asked to log in again) instead of opening it again and again with the same token.
@@ -2167,8 +2167,8 @@ async fn run_bot_eventsub_loop(
         &args,
         |_| true,
     );
-    engine.emit("Twitch", "BotEventSubDisconnected", || json!(args));
-    engine.emit("Twitch", "BotChatDisconnected", || json!(args));
+    engine.emit("Twitch", "BotEventSubDisconnected", || &args);
+    engine.emit("Twitch", "BotChatDisconnected", || &args);
     end
 }
 
@@ -2942,7 +2942,7 @@ pub(crate) fn handle_notification(
                     let user_filter = t.get("userLogon").and_then(Value::as_str).unwrap_or("");
                     user_filter.is_empty() || user_filter.eq_ignore_ascii_case(chatter_login)
                 });
-                engine.emit("Twitch", "FirstWord", || json!(fw_args));
+                engine.emit("Twitch", "FirstWord", || &fw_args);
             }
 
             // Command runner
@@ -2999,7 +2999,7 @@ pub(crate) fn handle_notification(
                 let contains = t.get("contains").and_then(Value::as_str).unwrap_or("");
                 contains.is_empty() || text.to_lowercase().contains(&contains.to_lowercase())
             });
-            engine.emit("Twitch", "ChatMessage", || json!(args));
+            engine.emit("Twitch", "ChatMessage", || &args);
 
             // If bits cheer
             if cheer_bits > 0 {
@@ -3008,7 +3008,7 @@ pub(crate) fn handle_notification(
                     let max = t.get("bitsMax").and_then(Value::as_u64).unwrap_or(0);
                     cheer_bits >= min && (max == 0 || cheer_bits <= max)
                 });
-                engine.emit("Twitch", "Cheer", || json!(args));
+                engine.emit("Twitch", "Cheer", || &args);
             }
         }
         "channel.chat.notification" => {
@@ -3294,7 +3294,7 @@ pub(crate) fn handle_notification(
             populate_broadcaster_vars(&mut args, broadcaster);
             populate_user_vars(&mut args, uid, ulogin, uname, 1, false);
             engine.fire(T_FOLLOW, "Follow", "Twitch/Channel", "twitch", &args, |_| true);
-            engine.emit("Twitch", "Follow", || json!(args));
+            engine.emit("Twitch", "Follow", || &args);
         }
         "channel.raid" => {
             // Raids sent: incoming ones come as chat notifications (with more in them).
@@ -3354,7 +3354,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "StreamOnline", || json!(args));
+            engine.emit("Twitch", "StreamOnline", || &args);
         }
         "stream.offline" => {
             // A pin "until the stream ends" ends here.
@@ -3378,7 +3378,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "StreamOffline", || json!(args));
+            engine.emit("Twitch", "StreamOffline", || &args);
         }
         "user.whisper.message" => {
             let from_id = event.pointer("/from_user_id").and_then(Value::as_str).unwrap_or("");
@@ -3402,10 +3402,10 @@ pub(crate) fn handle_notification(
 
             if is_bot {
                 engine.fire(T_BOT_WHISPER, "Bot Whisper", "Twitch/Chat", "twitch", &args, |_| true);
-                engine.emit("Twitch", "BotWhisper", || json!(args));
+                engine.emit("Twitch", "BotWhisper", || &args);
             } else {
                 engine.fire(T_WHISPER, "Whisper", "Twitch/Chat", "twitch", &args, |_| true);
-                engine.emit("Twitch", "Whisper", || json!(args));
+                engine.emit("Twitch", "Whisper", || &args);
             }
         }
         "channel.channel_points_custom_reward_redemption.add"
@@ -3904,7 +3904,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ModeratorAdded", || json!(args));
+            engine.emit("Twitch", "ModeratorAdded", || &args);
         }
         "channel.moderator.remove" => {
             let mut args = Obj::new();
@@ -3921,7 +3921,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ModeratorRemoved", || json!(args));
+            engine.emit("Twitch", "ModeratorRemoved", || &args);
         }
         "channel.vip.add" => {
             let mut args = Obj::new();
@@ -3931,7 +3931,7 @@ pub(crate) fn handle_notification(
             let uname = event.pointer("/user_name").and_then(Value::as_str).unwrap_or("");
             populate_user_vars(&mut args, uid, ulogin, uname, 2, false);
             engine.fire(T_VIP_ADDED, "VIP Added", "Twitch/Moderation", "twitch", &args, |_| true);
-            engine.emit("Twitch", "VipAdded", || json!(args));
+            engine.emit("Twitch", "VipAdded", || &args);
         }
         "channel.vip.remove" => {
             let mut args = Obj::new();
@@ -3948,7 +3948,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "VipRemoved", || json!(args));
+            engine.emit("Twitch", "VipRemoved", || &args);
         }
         "channel.shield_mode.begin" => {
             engine.set_twitch_shield_mode(true);
@@ -3963,7 +3963,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ShieldModeBegin", || json!(args));
+            engine.emit("Twitch", "ShieldModeBegin", || &args);
         }
         "channel.shield_mode.end" => {
             engine.set_twitch_shield_mode(false);
@@ -3978,7 +3978,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ShieldModeEnd", || json!(args));
+            engine.emit("Twitch", "ShieldModeEnd", || &args);
         }
         "channel.shoutout.create" => {
             let mut args = Obj::new();
@@ -4038,7 +4038,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ShoutoutReceived", || json!(args));
+            engine.emit("Twitch", "ShoutoutReceived", || &args);
         }
         "channel.chat.clear_user_messages" => engine.chat_remove("twitch", "", es(event, "/target_user_id")),
         "channel.chat.clear" => {
@@ -4053,7 +4053,7 @@ pub(crate) fn handle_notification(
                 &args,
                 |_| true,
             );
-            engine.emit("Twitch", "ChatCleared", || json!(args));
+            engine.emit("Twitch", "ChatCleared", || &args);
         }
         "channel.chat_settings.update" => {
             if let Some(modes) = twitch_chat_modes(event) {
@@ -4714,7 +4714,7 @@ fn go(engine: &Rc<Engine>, code: u32, name: &str, cat: &str, ev: &str, args: &Ob
                 &title,
             )
     });
-    engine.emit("Twitch", ev, || json!(args));
+    engine.emit("Twitch", ev, || args);
 }
 
 /// The event's `user_*` (or `{who}_user_*`) as the user arguments.

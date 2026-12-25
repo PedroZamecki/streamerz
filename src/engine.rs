@@ -1672,11 +1672,10 @@ impl Engine {
         let mut ctx = Ctx { args: run.args, group };
         let start = ctx.args.clone();
         let started = (std::time::Instant::now(), globals::iso_now());
-        self.emit(
-            "Raw",
-            "Action",
-            || json!({"id": run.id, "actionId": run.action, "name": run.name, "arguments": start}),
-        );
+        self.emit("Raw", "Action", || {
+            let head = json!({"id": run.id, "actionId": run.action, "name": run.name});
+            events::WithArguments(head, &start)
+        });
         let outcome = RUN_OUTCOME
             .scope(RefCell::new(RunOutcome::default()), async {
                 self.list(&mut ctx, subs.iter(), random).await;
@@ -1684,11 +1683,12 @@ impl Engine {
             })
             .await;
         self.emit("Raw", "ActionCompleted", || {
-            json!({"duration": started.0.elapsed().as_secs_f64() * 1000.0, "queuedAt": run.queued_at,
+            let head = json!({"duration": started.0.elapsed().as_secs_f64() * 1000.0, "queuedAt": run.queued_at,
                 "startedAt": started.1, "completedAt": globals::iso_now(), "success": outcome.errors == 0,
                 "outcome": outcome, "executionStatus": outcome.status(),
                 "excludeFromHistory": self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false),
-                "id": run.id, "actionId": run.action, "name": run.name, "arguments": ctx.args})
+                "id": run.id, "actionId": run.action, "name": run.name});
+            events::WithArguments(head, &ctx.args)
         });
         if self.action(&run.action, |a| a.exclude_from_history).unwrap_or(false) {
             return false;
@@ -1758,9 +1758,9 @@ impl Engine {
                     .binary_search_by_key(&(kind as u32), |x| x.0)
                     .map_or("", |i| crate::types::SUB_ACTION_INFO[i].1);
                 let a = &ctx.args;
-                let data = json!({"parentId": a.get("actionId"), "parentName": a.get("actionName"), "type": kind,
-                    "id": a.get("runningActionId"), "actionId": o.get("id"), "name": what, "arguments": a});
-                self.emit("Raw", "SubAction", || data);
+                let head = json!({"parentId": a.get("actionId"), "parentName": a.get("actionName"), "type": kind,
+                    "id": a.get("runningActionId"), "actionId": o.get("id"), "name": what});
+                self.emit("Raw", "SubAction", || events::WithArguments(head, a));
             }
             let step = crate::automation::requirements::Kind::SubAction;
             let off = crate::core::modules::missing(&self.cfg.borrow(), step, kind as u32);

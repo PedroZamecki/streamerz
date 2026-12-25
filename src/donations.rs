@@ -264,7 +264,7 @@ impl DonationsConfig {
 /// Fire a donation/shop trigger and emit the matching WebSocket event.
 fn fire_event(engine: &Rc<Engine>, platform: &str, source: &str, (code, trigger, ev): (u32, &str, &str), args: &Obj) {
     engine.fire(code, trigger, platform, source, args, |_| true);
-    engine.emit(platform, ev, || json!(args));
+    engine.emit(platform, ev, || args);
 }
 
 pub fn handle_kofi(engine: &Rc<Engine>, data: &Value) {
@@ -383,7 +383,7 @@ fn se_fire(engine: &Rc<Engine>, code: u32, name: &str, args: &Obj, amount: Optio
     engine.fire(code, name, "StreamElements", "streamelements", args, |t| {
         amount.is_none_or(|a| in_range(t, a))
     });
-    engine.emit("StreamElements", name, || json!(args));
+    engine.emit("StreamElements", name, || args);
 }
 
 /// A StreamElements event: its type ("tip", "merch", "redemption", "connected", ...) and its `data`.
@@ -479,7 +479,7 @@ fn sl_fire(engine: &Rc<Engine>, code: u32, name: &str, args: &Obj, amount: Optio
     engine.fire(code, name, "Streamlabs", "streamlabs", args, |t| {
         amount.is_none_or(|a| in_range(t, a))
     });
-    engine.emit("Streamlabs", name, || json!(args));
+    engine.emit("Streamlabs", name, || args);
 }
 
 /// A Streamlabs event: its type ("donation", "merch", "streamlabscharitydonation", "connected", ...)
@@ -906,7 +906,7 @@ pub fn handle_donordrive(engine: &Rc<Engine>, event: &str, data: &Value) {
     let profile = dd_profile(&data["profile"], &data["profile"]["donations"]);
     let fire = |code: u32, name: &str, args: &Obj| {
         engine.fire(code, name, "DonorDrive", "donordrive", args, |_| true);
-        engine.emit("DonorDrive", name, || json!(args));
+        engine.emit("DonorDrive", name, || args);
     };
     if event.eq_ignore_ascii_case("profileupdated") || event == "profile" {
         return fire(

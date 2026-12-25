@@ -965,7 +965,7 @@ fn disconnect_pusher(engine: &Rc<Engine>, connected: &AtomicBool) {
             &args,
             |_| true,
         );
-        engine.emit("Kick", "BroadcasterChatDisconnected", || json!(args));
+        engine.emit("Kick", "BroadcasterChatDisconnected", || &args);
     }
 }
 
@@ -1519,7 +1519,7 @@ pub async fn run_pusher_loop_url(
                     &args,
                     |_| true,
                 );
-                engine.emit("Kick", "BroadcasterChatConnected", || json!(args));
+                engine.emit("Kick", "BroadcasterChatConnected", || &args);
                 let broadcaster = cfg.borrow().kick.broadcaster.clone();
                 if let Some(b) = broadcaster {
                     let mut a = Obj::new();
@@ -1964,11 +1964,11 @@ fn kick(engine: &Rc<Engine>, code: u32, name: &str, ev: &str, args: &Obj) {
                 &title,
             )
         });
-        engine.emit("Kick", ev, || json!(args));
+        engine.emit("Kick", ev, || args);
         return;
     }
     engine.fire(code, name, "Kick", "kick", args, |_| true);
-    engine.emit("Kick", ev, || json!(args));
+    engine.emit("Kick", ev, || args);
 }
 
 /// Streamer.bot's KickUser variables from a Kick user object (`id`, `username`, `slug`).

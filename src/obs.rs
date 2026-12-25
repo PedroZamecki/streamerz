@@ -750,7 +750,7 @@ async fn run_conn_loop(
                                             engine.fire(T_OBS_CONNECTED, "ObsConnected", "OBS Studio", "obs", &args, |t| {
                                                 field_matches(t, "connectionId", &info.id)
                                             });
-                                            engine.emit("Obs", "Connected", || json!(args));
+                                            engine.emit("Obs", "Connected", || &args);
                                             crate::core::preflight::on_obs_connected(&engine, &info.id);
                                             tokio::task::spawn_local(publish_catalog(engine.clone(), info.id.clone()));
                                             // Already streaming when it connected (or when Streamerz started).
@@ -1061,7 +1061,7 @@ fn fire_disconnected(engine: &Rc<Engine>, info: &ObsConnInfo) {
     engine.fire(T_OBS_DISCONNECTED, "ObsDisconnected", "OBS Studio", "obs", &args, |t| {
         field_matches(t, "connectionId", &info.id)
     });
-    engine.emit("Obs", "Disconnected", || json!(args));
+    engine.emit("Obs", "Disconnected", || &args);
 }
 
 pub(crate) fn handle_obs_message(
@@ -1139,7 +1139,7 @@ pub(crate) fn handle_obs_message(
             engine.fire(T_OBS_EVENT, "ObsEvent", "OBS Studio", "obs", &args, move |t| {
                 field_matches(t, "connectionId", &info_id) && field_matches(t, "eventType", &ev_type_owned)
             });
-            engine.emit("Obs", "Event", || json!(args));
+            engine.emit("Obs", "Event", || &args);
 
             // Specific triggers
             match event_type {
@@ -1169,7 +1169,7 @@ pub(crate) fn handle_obs_message(
                             field_matches(t, "connectionId", &info_id) && field_matches(t, "sceneName", &scene_clone)
                         },
                     );
-                    engine.emit("Obs", "SceneChanged", || json!(scene_args));
+                    engine.emit("Obs", "SceneChanged", || &scene_args);
                 }
                 // The scenes and sources the editors offer follow what OBS has.
                 "CurrentSceneCollectionChanged"
@@ -1209,7 +1209,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("Obs", "StreamingStarted", || json!(args));
+                        engine.emit("Obs", "StreamingStarted", || &args);
                     } else {
                         crate::core::stream::obs_changed();
                         engine.fire(
@@ -1220,7 +1220,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("Obs", "StreamingStopped", || json!(args));
+                        engine.emit("Obs", "StreamingStopped", || &args);
                     }
                 }
                 "RecordStateChanged" => {
@@ -1243,7 +1243,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("Obs", "RecordingStarted", || json!(args));
+                        engine.emit("Obs", "RecordingStarted", || &args);
                     } else {
                         engine.fire(
                             T_OBS_RECORDING_STOPPED,
@@ -1253,7 +1253,7 @@ pub(crate) fn handle_obs_message(
                             &args,
                             move |t| field_matches(t, "connectionId", &info_id),
                         );
-                        engine.emit("Obs", "RecordingStopped", || json!(args));
+                        engine.emit("Obs", "RecordingStopped", || &args);
                     }
                 }
                 "VendorEvent" => {
@@ -1294,7 +1294,7 @@ pub(crate) fn handle_obs_message(
                                 && field_matches(t, "eventType", &v_type_clone)
                         },
                     );
-                    engine.emit("Obs", "VendorEvent", || json!(args));
+                    engine.emit("Obs", "VendorEvent", || &args);
                 }
                 _ => {}
             }

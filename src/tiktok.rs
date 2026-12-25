@@ -1083,7 +1083,7 @@ async fn live(
                                 let mut args = stream_info(false);
                                 args.insert("channel".into(), channel.into());
                                 engine.fire(T_TIKTOK_STREAM_OFFLINE, "TikTokStreamOffline", "TikTok", "tiktok", &args, |_| true);
-                                engine.emit("TikTok", "StreamOffline", || json!(args));
+                                engine.emit("TikTok", "StreamOffline", || &args);
                                 return Err(LiveEnd::Standby { never_live: false });
                             }
                             if joining && name == "chat" && is_prejoin_comment(&data, way_joined) {
@@ -1137,14 +1137,14 @@ fn joined(engine: &Rc<Engine>, channel: &str, room: u64, shared: &Shared) {
             &args,
             |_| true,
         );
-        engine.emit("TikTok", "StreamOnline", || json!(args));
+        engine.emit("TikTok", "StreamOnline", || &args);
         engine.reset_first_words(Some("tiktok"));
         crate::core::stream::tiktok_live_started(engine);
     }
     engine.fire(T_TIKTOK_CONNECTED, "TikTokConnected", "TikTok", "tiktok", &args, |_| {
         true
     });
-    engine.emit("TikTok", "Connected", || json!(args));
+    engine.emit("TikTok", "Connected", || &args);
 }
 
 /// Reuse the browser's existing device cookie instead of downloading an anonymous page each lookup.
@@ -1334,7 +1334,7 @@ fn disconnected(engine: &Rc<Engine>, channel: &str) {
         &args,
         |_| true,
     );
-    engine.emit("TikTok", "Disconnected", || json!(args));
+    engine.emit("TikTok", "Disconnected", || &args);
 }
 
 /// One TikTok event (TikTok-Live-Connector names and fields, as webcast.rs makes them): its
@@ -1427,7 +1427,7 @@ pub fn handle_tiktok_event(engine: &Rc<Engine>, channel: &str, event: &str, d: &
     engine.fire(kind, name, "TikTok", "tiktok", &args, |t| {
         event != "gift" || gifts::matches_args(t, &args)
     });
-    engine.emit("TikTok", ev, || json!(args));
+    engine.emit("TikTok", ev, || &args);
     if event == "chat" {
         let flag = |k: &str| d[k].as_bool().unwrap_or(false);
         engine.chat(&Chat {

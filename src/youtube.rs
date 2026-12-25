@@ -844,9 +844,7 @@ pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> YouTubeHan
                             &args,
                             |_| true,
                         );
-                        runner
-                            .engine
-                            .emit("YouTube", "BroadcastMonitoringStarted", || json!(args));
+                        runner.engine.emit("YouTube", "BroadcastMonitoringStarted", || &args);
 
                         let logout = broadcaster_logout(&runner.cfg);
                         let runner_clone = runner.clone();
@@ -1171,7 +1169,7 @@ impl YouTubeRunner {
                 &args,
                 |_| true,
             );
-            self.engine.emit("YouTube", "BroadcastMonitoringEnded", || json!(args));
+            self.engine.emit("YouTube", "BroadcastMonitoringEnded", || &args);
         }
     }
 
@@ -2713,7 +2711,7 @@ thread_local! {
 /// Fire a YouTube trigger and its WebSocket event.
 fn yt(engine: &Rc<Engine>, code: u32, name: &str, ev: &str, args: &Obj) {
     engine.fire(code, name, "YouTube", "youtube", args, |_| true);
-    engine.emit("YouTube", ev, || json!(args));
+    engine.emit("YouTube", ev, || args);
 }
 
 /// A poll panel as Streamer.bot's poll.* arguments (InnerTube gives each option's share, not its votes).

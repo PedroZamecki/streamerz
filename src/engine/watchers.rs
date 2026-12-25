@@ -4,7 +4,7 @@
 
 use super::{s, Engine, Obj};
 use crate::fswatch::{self, Change};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -236,7 +236,7 @@ impl Engine {
         self.fire(T_TAIL, "Changed", "Core/File IO/File Tail", "filetail", &args, |x| {
             picked(x, "tailId", &id)
         });
-        self.emit("FileTail", "Changed", || json!(args));
+        self.emit("FileTail", "Changed", || &args);
     }
 }
 
@@ -317,6 +317,7 @@ fn read_from(path: &Path, from: u64) -> Option<(u64, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("streamerz-watchers-{name}-{}", std::process::id()));

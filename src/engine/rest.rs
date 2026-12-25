@@ -346,7 +346,7 @@ impl Engine {
             };
             commands::input_args(&raw, &words, &mut args);
             args.extend(matched);
-            self.emit("Command", "Triggered", || Value::Object(args.clone()));
+            self.emit("Command", "Triggered", || &args);
             ran += self.fire(T_COMMAND, "Command Triggered", "Core/Commands", "command", &args, |t| {
                 s(t, "commandId") == id
             });
