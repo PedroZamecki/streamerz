@@ -3,6 +3,7 @@
 //! poll their APIs.
 
 use std::borrow::Cow;
+use std::io::Write;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -257,10 +258,9 @@ pub async fn download(
     max: u64,
 ) -> Result<Download, String> {
     use sha2::Digest;
-    use std::io::Write;
     let (mut url, mut headers) = (url.to_string(), Cow::Borrowed(headers));
     for _ in 0..6 {
-        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &headers, b""))
+        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &headers, b"", false))
             .await
             .map_err(|_| format!("{}: timed out", site(&url)))??;
         if let Some(next) = follow(&url, open.status, &open.headers, &mut headers)? {
@@ -310,7 +310,7 @@ pub async fn download_resumable(
     mut on_progress: impl FnMut(u64, Option<u64>) -> bool,
 ) -> Result<Download, String> {
     use sha2::Digest;
-    use std::io::{Read, Write};
+    use std::io::Read;
     let mut have = std::fs::metadata(to).map(|m| m.len()).unwrap_or(0);
     if have > max {
         have = 0;
@@ -321,7 +321,7 @@ pub async fn download_resumable(
         if have > 0 && !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range")) {
             req_headers.push(("Range".into(), format!("bytes={have}-")));
         }
-        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &req_headers, b""))
+        let mut open = tokio::time::timeout(TIMEOUT, open("GET", &url, &req_headers, b"", false))
             .await
             .map_err(|_| format!("{}: timed out", site(&url)))??;
         if let Some(next) = follow(&url, open.status, &open.headers, &mut headers)? {
@@ -503,14 +503,56 @@ struct Open {
     rest: Vec<u8>,
 }
 
+/// A body kept in memory, up to [`MAX_BODY`]: a few KB of gzip can hold gigabytes.
+#[derive(Default)]
+struct Whole(Vec<u8>);
+
+impl Write for Whole {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        if piece.len() > MAX_BODY - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(piece);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn once(method: &str, url: &str, headers: &[(String, String)], body_bytes: &[u8]) -> Result<Response, String> {
-    let mut open = open(method, url, headers, body_bytes).await?;
-    let mut out = Vec::new();
-    let (_, complete) = body(&mut open, method, MAX_BODY, &mut |piece: &[u8]| {
-        out.extend_from_slice(piece);
-        true
-    })
-    .await?;
+    // Whoever asks for a coding gets the bytes as they came.
+    let gzip = !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
+    let mut open = open(method, url, headers, body_bytes, gzip).await?;
+    let coded = |(k, v): &(String, String)| {
+        k.eq_ignore_ascii_case("content-encoding")
+            && (v.eq_ignore_ascii_case("gzip") || v.eq_ignore_ascii_case("x-gzip"))
+    };
+    let mut out = Whole::default();
+    let complete = if gzip && open.headers.iter().any(coded) {
+        let mut gz = flate2::write::MultiGzDecoder::new(out);
+        let mut unzip = |piece: &[u8]| gz.write_all(piece).is_ok();
+        let (len, complete) = body(&mut open, method, MAX_BODY, &mut unzip).await?;
+        // The headers of the bytes sent, not of the body handed on.
+        open.headers
+            .retain(|header| !coded(header) && !header.0.eq_ignore_ascii_case("content-length"));
+        // An answer without a body (to a HEAD, a 304) may still name its coding.
+        out = match gz.finish() {
+            Ok(out) => out,
+            Err(_) if len == 0 => Whole::default(),
+            Err(_) => {
+                return Err(format!(
+                    "{}: the answer's gzip is cut short, broken or over 16 MB",
+                    site(url)
+                ))
+            }
+        };
+        complete
+    } else {
+        let mut add = |piece: &[u8]| out.write_all(piece).is_ok();
+        body(&mut open, method, MAX_BODY, &mut add).await?.1
+    };
     // Half an answer would pass for the whole one (a JSON cut short, a file missing its end).
     if !complete {
         return Err(format!("{}: the answer was cut short or is over 16 MB", site(url)));
@@ -518,7 +560,7 @@ async fn once(method: &str, url: &str, headers: &[(String, String)], body_bytes:
     Ok(Response {
         status: open.status,
         headers: open.headers,
-        body: out,
+        body: out.0,
     })
 }
 
@@ -529,6 +571,7 @@ fn request_head(
     path: &str,
     headers: &[(String, String)],
     len: usize,
+    gzip: bool,
 ) -> Result<String, String> {
     // A line break in a name or value would start another header (or another request).
     let broken = |s: &str| s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
@@ -542,6 +585,9 @@ fn request_head(
     let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     if !has("user-agent") {
         req += "User-Agent: Streamerz\r\n";
+    }
+    if gzip {
+        req += "Accept-Encoding: gzip\r\n";
     }
     for (k, v) in headers {
         req += &format!("{k}: {v}\r\n");
@@ -577,8 +623,8 @@ async fn reach(host: &str, port: u16) -> std::io::Result<TcpStream> {
     TcpStream::connect((host, port)).await
 }
 
-/// Sends the request and reads the response's head.
-async fn open(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Open, String> {
+/// Sends the request (saying a gzipped answer will do, with `gzip`) and reads the response's head.
+async fn open(method: &str, url: &str, headers: &[(String, String)], body: &[u8], gzip: bool) -> Result<Open, String> {
     let (tls, host, port, path) = parse(url)?;
     let tcp = reach(&host, port).await.map_err(|e| format!("{host}:{port}: {e}"))?;
     let mut io: Box<dyn Io> = if tls {
@@ -587,7 +633,7 @@ async fn open(method: &str, url: &str, headers: &[(String, String)], body: &[u8]
     } else {
         Box::new(tcp)
     };
-    let req = request_head(method, &authority(tls, &host, port), &path, headers, body.len())?;
+    let req = request_head(method, &authority(tls, &host, port), &path, headers, body.len(), gzip)?;
     io.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
     io.write_all(body).await.map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
@@ -826,7 +872,7 @@ mod tests {
         assert_eq!(authority(true, "::1", 443), "[::1]");
         assert_eq!(authority(true, "a.com", 8443), "a.com:8443");
         assert_eq!(
-            request_head("GET", "[::1]:8080", "/a", &[], 0).unwrap(),
+            request_head("GET", "[::1]:8080", "/a", &[], 0, false).unwrap(),
             "GET /a HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\nUser-Agent: Streamerz\r\n\r\n"
         );
     }
@@ -1051,6 +1097,127 @@ mod tests {
         });
     }
 
+    /// What a local server that sends each of `answers` in turn gives one GET each, and what it was asked.
+    fn answered(answers: Vec<Vec<u8>>) -> Vec<(String, Result<Response, String>)> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+            let mut got = Vec::new();
+            for answer in answers {
+                let serve = async {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap();
+                    // The client may hang up halfway: that is what some answers are about.
+                    let _ = s.write_all(&answer).await;
+                    String::from_utf8_lossy(&buf[..n]).into_owned()
+                };
+                let (asked, r) = tokio::join!(serve, request("GET", &url, &[], b""));
+                got.push((asked, r));
+            }
+            got
+        })
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(body).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn zipped(body: &[u8]) -> Vec<u8> {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nETag: 1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), body].concat()
+    }
+
+    #[test]
+    fn a_gzipped_answer_is_handed_on_unzipped() {
+        let page = "<p>live</p>".repeat(20_000);
+        let mut two = gzip(b"first, ");
+        two.extend(gzip(b"second"));
+        let got = answered(vec![
+            zipped(&gzip(page.as_bytes())),
+            zipped(&two),
+            zipped(b""),
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nxy".to_vec(),
+        ]);
+        assert!(got[0].0.contains("\r\nAccept-Encoding: gzip\r\n"));
+        let first = got[0].1.as_ref().unwrap();
+        assert_eq!(first.text(), page);
+        assert_eq!(first.headers, [("ETag".to_string(), "1".to_string())]);
+        let text = |i: usize| got[i].1.as_ref().unwrap().text();
+        assert_eq!(
+            (text(1).as_str(), text(2).as_str(), text(3).as_str()),
+            ("first, second", "", "xy")
+        );
+    }
+
+    /// A gzip that ends early, has a wrong byte or grows without end is a failed request, never half a page.
+    #[test]
+    fn a_broken_or_endless_gzip_is_a_failed_request() {
+        let whole = gzip(&b"some words, some words".repeat(50));
+        let mut wrong = whole.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let bomb = gzip(&vec![0; MAX_BODY + 1]);
+        assert!(bomb.len() < 20_000);
+        let cut = [
+            &b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n"[..],
+            &whole[..whole.len() / 2],
+        ]
+        .concat();
+        for (asked, r) in answered(vec![
+            zipped(&whole[..whole.len() - 3]),
+            zipped(&wrong),
+            zipped(b"not gzip at all"),
+            zipped(&bomb),
+            cut,
+        ]) {
+            assert!(r.is_err(), "{asked}");
+        }
+    }
+
+    /// Whoever asks for a coding, and a download, gets the bytes as they were sent.
+    #[test]
+    fn a_download_and_a_coding_asked_for_are_left_alone() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+            let body = gzip(b"signed");
+            let answer = zipped(&body);
+            let server = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                for _ in 0..2 {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap();
+                    asked.push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                    s.write_all(&answer).await.unwrap();
+                }
+                asked
+            });
+            let own = [("Accept-encoding".to_string(), "gzip, br".to_string())];
+            assert_eq!(request("GET", &url, &own, b"").await.unwrap().body, body);
+            let file = std::env::temp_dir().join(format!("streamerz-gz-{}", crate::engine::uuid()));
+            let got = download(&url, &[], &file, 1 << 20).await.unwrap();
+            assert!(got.complete);
+            assert_eq!(std::fs::read(&file).unwrap(), body);
+            std::fs::remove_file(file).unwrap();
+            let asked = server.await.unwrap();
+            assert!(asked[0].contains("gzip, br") && !asked[1].contains("accept-encoding"));
+        });
+    }
+
     /// Text from chat often lands in a Fetch URL address: it must reach the server as one request.
     #[test]
     fn request_targets_are_encoded_and_lines_cannot_be_injected() {
@@ -1066,14 +1233,14 @@ mod tests {
         assert_eq!(path("http://h/?q=a%2Bb&r=[1]").unwrap(), "/?q=a%2Bb&r=[1]");
         assert!(path("http://h/x\r\nHost: evil").is_err());
         assert!(path("http://h/x\ty").is_err());
-        let ok = |k: &str, v: &str| request_head("GET", "h", "/", &[(k.into(), v.into())], 0);
+        let ok = |k: &str, v: &str| request_head("GET", "h", "/", &[(k.into(), v.into())], 0, false);
         assert!(ok("X-Test", "a b").unwrap().contains("X-Test: a b\r\n"));
         assert!(ok("X-Test", "a\r\nX-Evil: 1").is_err());
         assert!(ok("X-Test\n", "a").is_err());
         assert!(ok("X:Test", "a").is_err());
-        assert!(request_head("GET /x HTTP/1.1\r\n", "h", "/", &[], 0).is_err());
-        let post = request_head("POST", "h", "/", &[("User-Agent".into(), "Mine".into())], 0).unwrap();
-        assert!(post.ends_with("User-Agent: Mine\r\nContent-Length: 0\r\n\r\n"));
+        assert!(request_head("GET /x HTTP/1.1\r\n", "h", "/", &[], 0, false).is_err());
+        let post = request_head("POST", "h", "/", &[("User-Agent".into(), "Mine".into())], 0, true).unwrap();
+        assert!(post.ends_with("Accept-Encoding: gzip\r\nUser-Agent: Mine\r\nContent-Length: 0\r\n\r\n"));
         assert!(!post.contains("Streamerz"));
     }
 

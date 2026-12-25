@@ -96,6 +96,10 @@ opt-level = 3
 [profile.release.package.streamerz-live]
 opt-level = 3
 
+# Every web page and list comes gzipped: small code took twice the instructions to unzip one, and isn't smaller.
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
 # Signals only end the program on Unix (main.rs `ended`); Windows has none to catch.
 [target.'cfg(unix)'.dependencies]
 tokio = { version = "1.53.3", features = ["signal"] }
