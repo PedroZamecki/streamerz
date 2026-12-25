@@ -297,26 +297,26 @@ fn set_user_value(key: &str, name: &str, value: &str) -> std::io::Result<()> {
 /// A toast's XML: its title, text and, when given, a quieter line and a picture.
 #[cfg(any(windows, test))]
 fn toast_xml(title: &str, text: &str, attribution: &str, icon: &str) -> String {
-    fn esc(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    }
     let attribution = if attribution.is_empty() {
         String::new()
     } else {
-        format!(r#"<text placement="attribution">{}</text>"#, esc(attribution))
+        format!(
+            r#"<text placement="attribution">{}</text>"#,
+            crate::fmt::escape_html(attribution)
+        )
     };
     let image = if !icon.is_empty() && std::path::Path::new(icon).is_file() {
-        format!(r#"<image placement="appLogoOverride" src="{}"/>"#, esc(icon))
+        format!(
+            r#"<image placement="appLogoOverride" src="{}"/>"#,
+            crate::fmt::escape_html(icon)
+        )
     } else {
         String::new()
     };
     format!(
         r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{attribution}{image}</binding></visual></toast>"#,
-        esc(title),
-        esc(text)
+        crate::fmt::escape_html(title),
+        crate::fmt::escape_html(text)
     )
 }
 

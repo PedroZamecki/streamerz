@@ -88,9 +88,8 @@ pub fn reward_removed(id: &str) {
     known_rewards(&json!({"data": []}));
 }
 
-/// Public Pusher app key used by kick.com (rotated 2026-10; a dead key answers `pusher:error` 4001).
+/// With the public app key kick.com uses (rotated 2026-10; a dead key answers `pusher:error` 4001).
 // ponytail: hardcoded; ask web.kick.com/api/v1/realtime/connection if it keeps rotating.
-pub const KICK_PUSHER_KEY: &str = "34bf7a0ff419a2a775b9";
 pub const KICK_PUSHER_URL: &str =
     "wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=7.6.0&flash=false";
 pub const KICK_API_BASE: &str = "https://api.kick.com/public/v1";
@@ -181,11 +180,6 @@ impl KickConfig {
     /// Whether the Custom VPS relay includes the `follows` group.
     pub fn relay_wants_follows(&self) -> bool {
         self.effective_relay_events().iter().any(|g| g == "follows")
-    }
-
-    /// Kick v1 webhook event names requested by the active Custom VPS relay groups.
-    pub fn relay_kick_event_names(&self) -> Vec<&'static str> {
-        follows::expand_relay_event_groups(&self.effective_relay_events())
     }
 
     /// The fallback for follows, when it is a source other than the main one (none for Automatic,
@@ -324,15 +318,6 @@ pub enum KickCmd {
         message_id: String,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    GetStatus(oneshot::Sender<KickStatus>),
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct KickStatus {
-    pub connected: bool,
-    pub channel: String,
-    pub channel_id: Option<u64>,
-    pub chatroom_id: Option<u64>,
 }
 
 pub type KickHandle = Handle<KickCmd>;
@@ -549,14 +534,6 @@ impl KickHandle {
         })
         .await
     }
-
-    pub async fn get_status(&self) -> KickStatus {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        if self.tx.send(KickCmd::GetStatus(resp_tx)).is_err() {
-            return KickStatus::default();
-        }
-        resp_rx.await.unwrap_or_default()
-    }
 }
 
 pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> KickHandle {
@@ -703,16 +680,6 @@ impl Runner {
                 KickCmd::DeleteMessage { message_id, resp } => {
                     let res = delete_message(&self.engine, &self.cfg, &message_id).await;
                     let _ = resp.send(res);
-                }
-                KickCmd::GetStatus(resp) => {
-                    let c = self.cfg.borrow();
-                    let status = KickStatus {
-                        connected: self.connected.load(Ordering::Relaxed),
-                        channel: c.kick.channel.clone(),
-                        channel_id: c.kick.channel_id,
-                        chatroom_id: c.kick.chatroom_id,
-                    };
-                    let _ = resp.send(status);
                 }
             }
         }

@@ -21,7 +21,6 @@ mod comeback;
 mod commands;
 pub mod core;
 mod crash;
-pub mod decks;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(not(windows))]
@@ -794,10 +793,6 @@ pub fn set_debug_log(on: bool) {
     DEBUG_LOG.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn debug_log() -> bool {
-    DEBUG_LOG.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// What the window and tray show. Shared by the tasks.
 struct Status {
     /// The last LOG_LINES log lines (level, when in unix seconds, text), and how many were ever logged
@@ -807,20 +802,6 @@ struct Status {
 }
 
 const LOG_LINES: usize = 200;
-
-/// How many lines were ever logged (to tell which lines came after a moment).
-pub fn log_count() -> u64 {
-    let mut n = 0;
-    status(|s| n = s.logged);
-    n
-}
-
-/// The log's last `n` lines, without their levels.
-pub fn log_tail(n: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    status(|s| out = s.log.iter().rev().take(n).rev().map(|(_, _, l)| l.clone()).collect());
-    out
-}
 
 /// The log's last `n` lines with their levels: "[WARN] text" (the dev WebSocket's GetLog).
 pub fn log_tail_tagged(n: usize) -> Vec<String> {

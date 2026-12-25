@@ -17,12 +17,6 @@ pub trait ObsPort {
         request_type: &'a str,
         request_data: Value,
     ) -> Fut<'a, Result<Value, String>>;
-    fn send_batch<'a>(
-        &'a self,
-        connection_id: Option<&'a str>,
-        halt_on_failure: bool,
-        requests: Vec<Value>,
-    ) -> Fut<'a, Result<Vec<Value>, String>>;
     fn is_connected(&self, connection_id: Option<&str>) -> bool;
     fn connect(&self, connection_id: Option<&str>);
     fn disconnect(&self, connection_id: Option<&str>);
@@ -145,14 +139,6 @@ pub mod fakes {
                 .or_else(|| answers.get(request_type))
                 .cloned();
             Box::pin(async move { answer.ok_or_else(|| format!("no answer for {request_type}")) })
-        }
-        fn send_batch<'a>(
-            &'a self,
-            _: Option<&'a str>,
-            _: bool,
-            requests: Vec<Value>,
-        ) -> Fut<'a, Result<Vec<Value>, String>> {
-            Box::pin(async move { Ok(requests) })
         }
         fn is_connected(&self, _: Option<&str>) -> bool {
             self.connected.get()

@@ -35,7 +35,6 @@ static STATE: Mutex<DiagState> = Mutex::new(DiagState {
 });
 
 static READY: AtomicBool = AtomicBool::new(false);
-static DEBUG: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 
 pub fn init() {
@@ -63,8 +62,7 @@ pub fn init() {
     });
 }
 
-pub fn mark_ready(log_dir: Option<&str>, version: Option<&str>, debug: bool) {
-    DEBUG.store(debug, Ordering::Relaxed);
+pub fn mark_ready(log_dir: Option<&str>, version: Option<&str>) {
     let (logs, steps, facts) = {
         let Ok(mut s) = STATE.lock() else {
             READY.store(true, Ordering::Release);
@@ -148,22 +146,6 @@ pub fn forward_gpui_log() {
     if log::set_logger(&GPUI).is_ok() {
         log::set_max_level(log::LevelFilter::Warn);
     }
-}
-
-pub fn set_debug(debug: bool) {
-    DEBUG.store(debug, Ordering::Relaxed);
-}
-
-#[allow(dead_code)]
-pub fn log_debug(text: impl Into<String>) {
-    if DEBUG.load(Ordering::Relaxed) {
-        emit_log("debug", text.into());
-    }
-}
-
-#[allow(dead_code)]
-pub fn log_info(text: impl Into<String>) {
-    emit_log("info", text.into());
 }
 
 pub fn log_warn(text: impl Into<String>) {

@@ -65,7 +65,6 @@ fn intern_name(name: &str) -> &'static str {
 }
 
 impl Browser {
-    #[allow(dead_code)]
     pub fn is_firefox_based(&self) -> bool {
         self.engine == BrowserEngine::Firefox
     }
@@ -81,7 +80,6 @@ impl Browser {
     }
 
     /// Brand icon name for this browser (maps to brands/{name}.svg).
-    #[allow(dead_code)]
     pub fn icon(&self) -> &'static str {
         match self.name {
             "Google Chrome" => "googlechrome",

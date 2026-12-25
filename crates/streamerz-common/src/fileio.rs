@@ -22,22 +22,6 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub const S_WRITE_TO_FILE: u32 = 3;
-pub const S_READ_RANDOM_LINE: u32 = 5;
-pub const S_READ_LINES: u32 = 1006;
-pub const S_READ_SPECIFIC_LINE: u32 = 1021;
-pub const S_SET_FILE_TAIL_STATE: u32 = 1030;
-pub const S_FILE_EXISTS: u32 = 1039;
-pub const S_FOLDER_EXISTS: u32 = 1040;
-
-pub const T_FILE_WATCHER_CHANGED: u32 = 501;
-pub const T_FILE_WATCHER_CREATED: u32 = 502;
-pub const T_FILE_WATCHER_DELETED: u32 = 503;
-pub const T_FILE_WATCHER_RENAMED: u32 = 504;
-pub const T_FILE_TAIL_CHANGED: u32 = 511;
-pub const T_PROCESS_STARTED: u32 = 703;
-pub const T_PROCESS_STOPPED: u32 = 704;
-
 /// The line break Append puts before its text: Windows' own there (as Streamer.bot writes it), `\n` here.
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 

@@ -183,17 +183,8 @@ async fn pack(
     (message, held)
 }
 
-pub struct ObsBatchRequest {
-    pub request_id: String,
-    pub halt_on_failure: bool,
-    pub execution_type: u8,
-    pub requests: Vec<Value>,
-    pub resp: oneshot::Sender<Result<Vec<Value>, String>>,
-}
-
 pub enum ConnCmd {
     Request(ObsRequest),
-    Batch(ObsBatchRequest),
     Disconnect,
 }
 
@@ -203,13 +194,6 @@ pub enum ObsCmd {
         request_type: String,
         request_data: Value,
         resp: oneshot::Sender<Result<Value, String>>,
-    },
-    BatchRequest {
-        connection_id: Option<String>,
-        halt_on_failure: bool,
-        execution_type: u8,
-        requests: Vec<Value>,
-        resp: oneshot::Sender<Result<Vec<Value>, String>>,
     },
     Connect {
         connection_id: Option<String>,
@@ -245,32 +229,6 @@ impl crate::ports::ObsPort for ObsHandle {
                     connection_id: connection_id.map(String::from),
                     request_type: request_type.to_string(),
                     request_data,
-                    resp,
-                },
-            )
-            .await
-        })
-    }
-
-    fn send_batch<'a>(
-        &'a self,
-        connection_id: Option<&'a str>,
-        halt_on_failure: bool,
-        requests: Vec<Value>,
-    ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
-        Box::pin(async move {
-            crate::runner::ask(
-                &self.tx,
-                crate::runner::ReplyErrors {
-                    down: "OBS runner is down",
-                    cancelled: "OBS batch request cancelled",
-                    timeout: Some((Duration::from_secs(30), "OBS batch request timed out")),
-                },
-                |resp| ObsCmd::BatchRequest {
-                    connection_id: connection_id.map(String::from),
-                    halt_on_failure,
-                    execution_type: 0,
-                    requests,
                     resp,
                 },
             )
@@ -371,21 +329,6 @@ impl Runner {
                     resp,
                 } => {
                     self.dispatch_request(connection_id.as_deref(), request_type, request_data, resp);
-                }
-                ObsCmd::BatchRequest {
-                    connection_id,
-                    halt_on_failure,
-                    execution_type,
-                    requests,
-                    resp,
-                } => {
-                    self.dispatch_batch(
-                        connection_id.as_deref(),
-                        halt_on_failure,
-                        execution_type,
-                        requests,
-                        resp,
-                    );
                 }
                 ObsCmd::Connect { connection_id } => {
                     self.sync_connections(false);
@@ -594,41 +537,12 @@ impl Runner {
             let _ = resp.send(Err("No configured OBS connection".to_string()));
         }
     }
-
-    fn dispatch_batch(
-        &self,
-        connection_id: Option<&str>,
-        halt_on_failure: bool,
-        execution_type: u8,
-        requests: Vec<Value>,
-        resp: oneshot::Sender<Result<Vec<Value>, String>>,
-    ) {
-        let req_id = crate::engine::uuid();
-        if let Some(h) = self.select_connection(connection_id) {
-            let req = ObsBatchRequest {
-                request_id: req_id,
-                halt_on_failure,
-                execution_type,
-                requests,
-                resp,
-            };
-            if let Err(mpsc::error::SendError(ConnCmd::Batch(req))) = h.cmd_tx.send(ConnCmd::Batch(req)) {
-                let _ = req.resp.send(Err("OBS is not connected".to_string()));
-            }
-        } else {
-            let _ = resp.send(Err("No configured OBS connection".to_string()));
-        }
-    }
 }
 
 /// Replies immediately to a request received while OBS is not ready; returns true if the task should exit.
 fn handle_offline_cmd(cmd: Option<ConnCmd>) -> bool {
     match cmd {
         Some(ConnCmd::Request(req)) => {
-            let _ = req.resp.send(Err("OBS is not connected".to_string()));
-            false
-        }
-        Some(ConnCmd::Batch(req)) => {
             let _ = req.resp.send(Err("OBS is not connected".to_string()));
             false
         }
@@ -666,7 +580,6 @@ async fn run_conn_loop(
                 let (mut sink, mut stream) = ws.split();
                 let mut identified = false;
                 let mut pending: HashMap<String, oneshot::Sender<Result<Value, String>>> = HashMap::new();
-                let mut batch_pending: HashMap<String, oneshot::Sender<Result<Vec<Value>, String>>> = HashMap::new();
 
                 // Step 1: Wait for Op 0 (Hello) and Op 2 (Identified) with a handshake timeout.
                 let handshake_deadline = tokio::time::sleep(Duration::from_secs(15));
@@ -805,27 +718,9 @@ async fn run_conn_loop(
                                             break;
                                         }
                                     }
-                                    Some(ConnCmd::Batch(req)) => {
-                                        let batch_msg = json!({
-                                            "op": OP_REQUEST_BATCH,
-                                            "d": {
-                                                "requestId": req.request_id,
-                                                "haltOnFailure": req.halt_on_failure,
-                                                "executionType": req.execution_type,
-                                                "requests": req.requests,
-                                            }
-                                        });
-                                        batch_pending.insert(req.request_id, req.resp);
-                                        if sink.send(Message::Text(batch_msg.to_string().into())).await.is_err() {
-                                            break;
-                                        }
-                                    }
                                     Some(ConnCmd::Disconnect) | None => {
                                         let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
                                         for (_, tx) in pending.drain() {
-                                            let _ = tx.send(Err("OBS connection closed".to_string()));
-                                        }
-                                        for (_, tx) in batch_pending.drain() {
                                             let _ = tx.send(Err("OBS connection closed".to_string()));
                                         }
                                         crate::say(format!("OBS '{}': disconnected by user request", info.name));
@@ -838,13 +733,7 @@ async fn run_conn_loop(
                             msg_opt = stream.next() => {
                                 match msg_opt {
                                     Some(Ok(Message::Text(txt))) => {
-                                        handle_obs_message(
-                                            &engine,
-                                            &info,
-                                            &txt,
-                                            &mut pending,
-                                            &mut batch_pending,
-                                        );
+                                        handle_obs_message(&engine, &info, &txt, &mut pending);
                                     }
                                     Some(Ok(Message::Ping(data))) => {
                                         let _ = sink.send(Message::Pong(data)).await;
@@ -864,9 +753,6 @@ async fn run_conn_loop(
                 // Cleanup on disconnect
                 is_connected.store(false, Ordering::Relaxed);
                 for (_, tx) in pending.drain() {
-                    let _ = tx.send(Err("OBS connection closed".to_string()));
-                }
-                for (_, tx) in batch_pending.drain() {
                     let _ = tx.send(Err("OBS connection closed".to_string()));
                 }
                 if identified {
@@ -1069,7 +955,6 @@ pub(crate) fn handle_obs_message(
     info: &ObsConnInfo,
     txt: &str,
     pending: &mut HashMap<String, oneshot::Sender<Result<Value, String>>>,
-    batch_pending: &mut HashMap<String, oneshot::Sender<Result<Vec<Value>, String>>>,
 ) {
     // High-volume audio never enters the general trigger or JSON event paths.
     if txt.contains("InputVolumeMeters") {
@@ -1310,15 +1195,9 @@ pub(crate) fn handle_obs_message(
             answered(d, pending);
         }
         OP_REQUEST_BATCH_RESPONSE => {
-            let req_id = d.get("requestId").and_then(Value::as_str).unwrap_or("");
-            if let Some(resp_tx) = batch_pending.remove(req_id) {
-                let results = d.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-                let _ = resp_tx.send(Ok(results));
-            } else {
-                // Questions that went together (`pack`).
-                for each in d.get("results").and_then(Value::as_array).into_iter().flatten() {
-                    answered(each, pending);
-                }
+            // Questions that went together (`pack`).
+            for each in d.get("results").and_then(Value::as_array).into_iter().flatten() {
+                answered(each, pending);
             }
         }
         _ => {}
@@ -1423,7 +1302,7 @@ mod tests {
             version: 5,
         };
         let engine = crate::engine::tests::engine(json!({}));
-        handle_obs_message(&engine, &info, &answer.to_string(), &mut pending, &mut HashMap::new());
+        handle_obs_message(&engine, &info, &answer.to_string(), &mut pending);
         assert_eq!(first.await.unwrap().unwrap()["cpuUsage"], 1);
         assert_eq!(second.await.unwrap(), Err("no".into()));
     }
@@ -1536,19 +1415,20 @@ mod tests {
     }
 
     #[test]
-    fn request_and_batch_response_matching() {
+    fn responses_reach_who_asked() {
         let (tx, _rx) = watch::channel(Config::default());
         let engine = Engine::new(Arc::new(tx), |_| {});
         let info = ObsConnInfo::from_obj(&Obj::new());
         let mut pending = HashMap::new();
-        let mut batch_pending = HashMap::new();
 
         let (ok_tx, mut ok_rx) = oneshot::channel();
         let (err_tx, mut err_rx) = oneshot::channel();
-        let (batch_tx, mut batch_rx) = oneshot::channel();
         pending.insert("r1".into(), ok_tx);
         pending.insert("r2".into(), err_tx);
-        batch_pending.insert("b1".into(), batch_tx);
+        let (third_tx, mut third) = oneshot::channel();
+        let (fourth_tx, mut fourth) = oneshot::channel();
+        pending.insert("r3".into(), third_tx);
+        pending.insert("r4".into(), fourth_tx);
 
         // Unknown request id leaves real pending requests untouched.
         handle_obs_message(
@@ -1557,9 +1437,8 @@ mod tests {
             &json!({"op": OP_REQUEST_RESPONSE, "d": {"requestId": "other", "requestStatus": {"result": true}}})
                 .to_string(),
             &mut pending,
-            &mut batch_pending,
         );
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 4);
 
         handle_obs_message(
             &engine,
@@ -1575,7 +1454,6 @@ mod tests {
             })
             .to_string(),
             &mut pending,
-            &mut batch_pending,
         );
         assert_eq!(ok_rx.try_recv().unwrap().unwrap()["obsVersion"], "31.0.0");
 
@@ -1592,7 +1470,6 @@ mod tests {
             })
             .to_string(),
             &mut pending,
-            &mut batch_pending,
         );
         assert_eq!(err_rx.try_recv().unwrap().unwrap_err(), "No scene found");
 
@@ -1602,16 +1479,19 @@ mod tests {
             &json!({
                 "op": OP_REQUEST_BATCH_RESPONSE,
                 "d": {
-                    "requestId": "b1",
-                    "results": [{"requestStatus": {"result": true}}, {"requestStatus": {"result": false}}]
+                    "requestId": "packed:r3",
+                    "results": [
+                        {"requestId": "r3", "requestStatus": {"result": true}, "responseData": {"n": 3}},
+                        {"requestId": "r4", "requestStatus": {"result": false, "comment": "No source"}}
+                    ]
                 }
             })
             .to_string(),
             &mut pending,
-            &mut batch_pending,
         );
-        assert_eq!(batch_rx.try_recv().unwrap().unwrap().len(), 2);
-        assert!(pending.is_empty() && batch_pending.is_empty());
+        assert_eq!(third.try_recv().unwrap().unwrap()["n"], 3);
+        assert_eq!(fourth.try_recv().unwrap().unwrap_err(), "No source");
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -1646,14 +1526,13 @@ mod tests {
             version: 5,
         };
         let out = run(async move {
-            let (mut p, mut b) = (HashMap::new(), HashMap::new());
+            let mut p = HashMap::new();
             let ev = |t: &str, d: Value| json!({"op": OP_EVENT, "d": {"eventType": t, "eventData": d}}).to_string();
             handle_obs_message(
                 &e,
                 &info,
                 &ev("CurrentProgramSceneChanged", json!({"sceneName": "Live"})),
                 &mut p,
-                &mut b,
             );
             assert_eq!(current_scene("obs-v").as_deref(), Some("Live"));
             for st in ["STARTING", "STARTED", "PAUSED", "RESUMED", "STOPPING", "STOPPED"] {
@@ -1665,7 +1544,6 @@ mod tests {
                         json!({"outputState": format!("OBS_WEBSOCKET_OUTPUT_{st}")}),
                     ),
                     &mut p,
-                    &mut b,
                 );
             }
             handle_obs_message(
@@ -1673,7 +1551,6 @@ mod tests {
                 &info,
                 &ev("VendorEvent", json!({"vendorName": "my-plugin", "eventType": "cue"})),
                 &mut p,
-                &mut b,
             );
             fire_disconnected(&e, &info);
             assert_eq!(current_scene("obs-v"), None, "disconnect clears cached scene");
@@ -1683,7 +1560,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mock_obs_no_auth_null_batch_and_backoff_offline_requests() {
+    async fn mock_obs_no_auth_null_and_backoff_offline_requests() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -1711,10 +1588,10 @@ mod tests {
             .unwrap();
             if let Some(Ok(Message::Text(txt))) = ws.next().await {
                 let v: Value = serde_json::from_str(&txt).unwrap();
-                assert_eq!(v["op"].as_u64(), Some(OP_REQUEST_BATCH));
+                assert_eq!(v["op"].as_u64(), Some(OP_REQUEST));
                 let id = v["d"]["requestId"].as_str().unwrap();
                 ws.send(Message::Text(
-                    json!({"op": OP_REQUEST_BATCH_RESPONSE, "d": {"requestId": id, "results": [{"requestStatus": {"result": true}}]}})
+                    json!({"op": OP_REQUEST_RESPONSE, "d": {"requestId": id, "requestStatus": {"result": true}, "responseData": {"n": 1}}})
                         .to_string()
                         .into(),
                 ))
@@ -1753,18 +1630,16 @@ mod tests {
                 }
                 assert!(connected.load(Ordering::Relaxed));
 
-                let (btx, brx) = oneshot::channel();
+                let (atx, arx) = oneshot::channel();
                 cmd_tx
-                    .send(ConnCmd::Batch(ObsBatchRequest {
-                        request_id: "batch-1".into(),
-                        halt_on_failure: false,
-                        execution_type: 0,
-                        requests: vec![json!({"requestType": "GetVersion"})],
-                        resp: btx,
+                    .send(ConnCmd::Request(ObsRequest {
+                        request_type: "GetVersion".into(),
+                        request_id: "first".into(),
+                        request_data: json!({}),
+                        resp: atx,
                     }))
                     .unwrap();
-                let res = brx.await.unwrap().unwrap();
-                assert_eq!(res.len(), 1);
+                assert_eq!(arx.await.unwrap().unwrap()["n"], 1);
 
                 // Wait for close so the loop enters its 10s reconnect wait.
                 let start = std::time::Instant::now();
@@ -1886,7 +1761,7 @@ mod tests {
             version: 5,
         };
         let out = run(async move {
-            let (mut p, mut b) = (HashMap::new(), HashMap::new());
+            let mut p = HashMap::new();
             let ev = |t: &str, d: Value| json!({"op": OP_EVENT, "d": {"eventType": t, "eventData": d}}).to_string();
             for (state, active) in [
                 ("STARTING", false),
@@ -1895,7 +1770,7 @@ mod tests {
                 ("STOPPED", false),
             ] {
                 let d = json!({"outputActive": active, "outputState": format!("OBS_WEBSOCKET_OUTPUT_{state}")});
-                handle_obs_message(&e, &info, &ev("StreamStateChanged", d), &mut p, &mut b);
+                handle_obs_message(&e, &info, &ev("StreamStateChanged", d), &mut p);
             }
             for scene in ["Intro", "Game"] {
                 handle_obs_message(
@@ -1903,7 +1778,6 @@ mod tests {
                     &info,
                     &ev("CurrentProgramSceneChanged", json!({"sceneName": scene})),
                     &mut p,
-                    &mut b,
                 );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

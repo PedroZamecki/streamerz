@@ -4,6 +4,14 @@
 
 use std::sync::OnceLock;
 
+/// Text safe inside HTML or XML, attributes too.
+pub fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// What formatting needs from the OS locale. Patterns are .NET custom date/time patterns.
 pub struct Locale {
     dec: String,

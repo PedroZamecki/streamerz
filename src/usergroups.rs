@@ -2,11 +2,9 @@
 //! changes when they rename themselves, and the platform keeps the same number on two platforms apart.
 //! Their name as last seen is kept beside it (`names`), only to show it.
 
+use crate::engine::PLATFORMS;
 use crate::model::Obj;
 use serde_json::Value;
-
-/// The platforms a member can be from.
-pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 /// A member's key: `twitch-152674150`. An empty platform is Twitch (Streamer.bot's groups were).
 pub fn key(platform: &str, id: &str) -> String {

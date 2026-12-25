@@ -643,10 +643,6 @@ impl StreamerzError {
         None
     }
 
-    pub fn wire_message(&self) -> &str {
-        &self.description
-    }
-
     pub fn to_json_response(&self, id: &Value) -> Value {
         json!({
             "id": id,

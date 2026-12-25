@@ -5,6 +5,7 @@
 //! one table of inbound URLs (`kind: "endpoints"`) behind the shared HTTP server. A new service is one
 //! more card pushed in `cards`. Reading the page never starts a connection, and no card carries a secret.
 
+use super::view::{button, state};
 use crate::{
     donations::{auth::Provider, AuthMethod},
     engine::Engine,
@@ -79,14 +80,6 @@ fn http_state(config: &crate::Config) -> (&'static str, String) {
         (true, None) => ("up", tr("integrations.http.running").into()),
         (false, _) => ("off", tr("conns.off").into()),
     }
-}
-
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
-}
-
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
 }
 
 fn settings_button(form: &str, service: &str) -> Value {

@@ -12,7 +12,7 @@ use crate::{
     automation::schema::{F, W},
     engine::Engine,
     i18n::{tr, trf},
-    model::Obj,
+    model::{s, Obj},
 };
 use serde_json::{json, Value};
 use std::{
@@ -111,10 +111,6 @@ thread_local! {
 
 fn seen() -> Seen {
     SEEN.with(|seen| seen.borrow().clone())
-}
-
-fn s<'a>(o: &'a Obj, k: &str) -> &'a str {
-    o.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 fn num(o: &Obj, k: &str) -> String {

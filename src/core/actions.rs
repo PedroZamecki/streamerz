@@ -7,9 +7,9 @@
 use crate::automation::requirements::Kind;
 use crate::automation::{catalog as picker, edits, entities, labels, schema};
 use crate::edit::{self, Path};
-use crate::engine::Engine;
+use crate::engine::{platform_name, Engine, PLATFORMS};
 use crate::i18n::{tr, trf};
-use crate::model::{Action, Obj};
+use crate::model::{s as field, Action, Obj};
 use crate::types::{name, SUB_ACTION_INFO, TRIGGERS};
 use schema::{F, W};
 use serde_json::{json, Value};
@@ -361,10 +361,6 @@ fn action_tree(config: &crate::Config, ready: &super::requirements::Readiness) -
     };
     json!({"title": tr("actions.heading"), "searchHint": tr("actions.search_actions"), "empty": empty, "perRow": 6,
         "nodes": nodes, "buttons": buttons.into_iter().map(plain).collect::<Vec<_>>()})
-}
-
-fn field<'a>(object: &'a Obj, key: &str) -> &'a str {
-    object.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 pub(super) fn trigger_id(trigger: &Obj, index: usize) -> String {
@@ -875,20 +871,20 @@ fn trigger_platform(code: u32) -> Option<&'static str> {
     labels::trigger_logo(code)?
         .strip_prefix("brands/")?
         .strip_suffix(".svg")
-        .filter(|p| ["twitch", "youtube", "kick", "tiktok"].contains(p))
+        .filter(|p| PLATFORMS.contains(p))
 }
 
 fn template_platforms(made: &crate::templates::Made) -> Vec<&'static str> {
     let mut platforms = Vec::new();
     for trigger in made.actions.iter().flat_map(|a| &a.triggers) {
         if let Some(p) = trigger_platform(edit::kind(trigger) as u32) {
-            if ["twitch", "youtube", "kick", "tiktok"].contains(&p) && !platforms.contains(&p) {
+            if PLATFORMS.contains(&p) && !platforms.contains(&p) {
                 platforms.push(p);
             }
         }
     }
     if !made.commands.is_empty() || !made.timers.is_empty() {
-        for p in ["twitch", "youtube", "kick", "tiktok"] {
+        for p in PLATFORMS {
             if !platforms.contains(&p) {
                 platforms.push(p);
             }
@@ -945,9 +941,7 @@ pub(crate) fn add_template_with(
         if let Some(options) = options {
             let enabled = options.get("enable").and_then(Value::as_bool) == Some(true);
             let selected = |p: &str| options.get(p).and_then(Value::as_bool) == Some(true);
-            if !template_platforms(&made).is_empty()
-                && !["twitch", "youtube", "kick", "tiktok"].iter().any(|p| selected(p))
-            {
+            if !template_platforms(&made).is_empty() && !PLATFORMS.iter().any(|p| selected(p)) {
                 return Err(tr("automation.recipe_platform_required").into());
             }
             if enabled && template.name == "automation.template_gifts" && field(options, "reply").trim().is_empty() {
@@ -963,8 +957,7 @@ pub(crate) fn add_template_with(
             }
             made.actions.retain(|action| {
                 action.triggers.iter().all(|t| {
-                    trigger_platform(edit::kind(t) as u32)
-                        .is_none_or(|p| !["twitch", "youtube", "kick", "tiktok"].contains(&p) || selected(p))
+                    trigger_platform(edit::kind(t) as u32).is_none_or(|p| !PLATFORMS.contains(&p) || selected(p))
                 })
             });
             for action in &mut made.actions {
@@ -1207,7 +1200,7 @@ fn form_fields(config: &crate::Config, fields: &[F], item: &Obj) -> Vec<Value> {
                 W::Checks(options) => {
                     let options: Vec<Value> = options
                         .iter()
-                        .map(|id| match crate::engine::PLATFORMS.contains(id) {
+                        .map(|id| match PLATFORMS.contains(id) {
                             true => json!({"id": id, "label": platform_name(id), "brand": id}),
                             false => json!({"id": id, "label": schema::check_label(id)}),
                         })
@@ -1601,7 +1594,7 @@ pub fn form_for(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
             let any = platforms.iter().any(|p| configured(p));
             let mut item =
                 obj(json!({"id":"", "enable":false, "reply":"", "giftId":"", "rewardId":"", "scene":"", "source":""}));
-            for p in ["twitch", "youtube", "kick", "tiktok"] {
+            for p in PLATFORMS {
                 item.insert(p.into(), json!(platforms.contains(&p) && (!any || configured(p))));
             }
             if let Some((_, meta)) = made.groups.first() {
@@ -2304,7 +2297,7 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
                 field
             }
             crate::groups::Kind::Platforms => {
-                let options: Vec<Value> = crate::groups::PLATFORMS
+                let options: Vec<Value> = PLATFORMS
                     .iter()
                     .map(|p| json!({"id": p, "label": platform_name(p), "brand": p}))
                     .collect();
@@ -2430,15 +2423,6 @@ pub(super) fn group_settings_form_with(config: &crate::Config, group: &str, over
         out["warnings"] = json!(deduped);
     }
     out
-}
-
-fn platform_name(platform: &str) -> &'static str {
-    match platform {
-        "twitch" => "Twitch",
-        "youtube" => "YouTube",
-        "kick" => "Kick",
-        _ => "TikTok",
-    }
 }
 
 /// A file of this computer picked for a `file` setting, as a file of the group: its name made

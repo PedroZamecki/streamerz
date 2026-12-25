@@ -94,11 +94,7 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
     diag::forward_gpui_log();
     (texts.choose)(ready["locale"].as_str().unwrap_or_default());
     i18n::init(texts.lookup).map_err(|error| Box::new(StreamerzError::from(error)))?;
-    diag::mark_ready(
-        ready["logDir"].as_str(),
-        ready["version"].as_str(),
-        ready["debugLog"].as_bool().unwrap_or(false),
-    );
+    diag::mark_ready(ready["logDir"].as_str(), ready["version"].as_str());
     let recovered_crash = ready["recoveredCrash"]
         .is_object()
         .then(|| ready["recoveredCrash"].clone());
@@ -261,9 +257,6 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         #[cfg(not(feature = "test-support"))]
                         send(json!({"request": "FrontendDevResult", "commandId": value["commandId"], "result": "frontend instrumentation requires dev-ui"}));
                     } else if value["event"] == "core.changed" {
-                        if let Some(debug) = value["debugLog"].as_bool() {
-                            diag::set_debug(debug);
-                        }
                         if value["appearance"].is_object() {
                             cx.update(|cx| theme::follow(&value["appearance"], cx));
                         }

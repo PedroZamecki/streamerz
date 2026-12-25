@@ -1368,14 +1368,6 @@ mod tests {
             };
             Box::pin(async move { answer.ok_or_else(|| format!("{kind} failed")) })
         }
-        fn send_batch<'a>(
-            &'a self,
-            _: Option<&'a str>,
-            _: bool,
-            requests: Vec<Value>,
-        ) -> crate::ports::Fut<'a, Result<Vec<Value>, String>> {
-            Box::pin(async move { Ok(requests) })
-        }
         fn is_connected(&self, _: Option<&str>) -> bool {
             true
         }

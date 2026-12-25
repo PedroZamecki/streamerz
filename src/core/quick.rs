@@ -4,7 +4,12 @@
 //! work (an alias already in use, a timer that isn't there) and build items exactly as the editor saves
 //! them, so the doctor's checks pass on what they make.
 
-use crate::{edit, engine::Engine, model::Obj, Config};
+use crate::{
+    edit,
+    engine::Engine,
+    model::{s, Obj},
+    Config,
+};
 use serde_json::{json, Map, Value};
 use std::rc::Rc;
 
@@ -40,10 +45,6 @@ pub const PERMISSIONS: &[&str] = &["everyone", "subscribers", "vips", "moderator
 
 fn text<'a>(req: &'a Value, key: &str) -> &'a str {
     req.get(key).and_then(Value::as_str).unwrap_or_default().trim()
-}
-
-fn s<'a>(o: &'a Obj, key: &str) -> &'a str {
-    o.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 fn object(v: Value) -> Obj {

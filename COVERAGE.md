@@ -750,7 +750,7 @@ Every documented Streamer.bot trigger and sub-action in scope, from docs.streame
 
 **Triggers: chat window** (1)
 
-- [x] Chat Window Action
+- [x] ~~Chat Window Action~~ (Streamer.bot 1.0.7 dropped it from its actions, nothing fires it: kept on import)
 
 ## Phase 17: File I/O, file tail, watcher and process triggers
 

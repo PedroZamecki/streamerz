@@ -6,7 +6,7 @@ use super::view::{column, note};
 use crate::automation::schema::{F, W};
 use crate::engine::Engine;
 use crate::i18n::{tr, trf};
-use crate::model::Obj;
+use crate::model::{s, Obj};
 use serde_json::{json, Value};
 use std::rc::Rc;
 
@@ -428,10 +428,6 @@ pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, St
     }))
 }
 
-fn get<'a>(item: &'a Obj, key: &str) -> &'a str {
-    item.get(key).and_then(Value::as_str).unwrap_or_default()
-}
-
 fn parse_cost(value: Option<&Value>, platform: &str) -> Result<u64, String> {
     let raw = value
         .and_then(|v| {
@@ -477,17 +473,17 @@ fn normalize_color(color: &str) -> Option<String> {
 pub fn save_external(engine: &Rc<Engine>, kind: &str, item: Obj) -> Option<Result<Value, String>> {
     external_fields(kind)?;
     let key = kind.split_once(':').map_or("", |(_, key)| key).to_string();
-    let group = get(&item, "group").trim().to_string();
+    let group = s(&item, "group").trim().to_string();
     if kind.starts_with("reward_group:") {
         return Some(find(engine, &key).map(|r| {
             engine.change(|c| c.rewards.set_group(&r.key, &group));
             json!({"saved": r.key})
         }));
     }
-    let title = get(&item, "title").trim().to_string();
+    let title = s(&item, "title").trim().to_string();
     let flag = |k: &str| item.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let prompt = get(&item, "prompt").to_string();
-    let color = get(&item, "backgroundColor").to_string();
+    let prompt = s(&item, "prompt").to_string();
+    let color = s(&item, "backgroundColor").to_string();
     if kind.starts_with("reward_new:") {
         let kick = item.get("platform").and_then(Value::as_u64) == Some(1);
         let platform = if kick { "kick" } else { "twitch" };

@@ -6,6 +6,7 @@
 use crate::commands::uri_component;
 use crate::engine::events::{EventQueue, Subs};
 use crate::engine::Engine;
+use crate::fmt::escape_html;
 use crate::groups;
 use crate::Config;
 use serde_json::{json, Value};
@@ -749,13 +750,6 @@ const CLIENT: &str = include_str!("../assets/overlays/client.js");
 /// Listener ids above the WebSocket connections' (they count up from 1).
 static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// The overlay files of every group: (group, file name).
 pub fn list(c: &Config) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -1000,8 +994,8 @@ fn index(c: &Config) -> String {
         rows += &format!(
             "<li><a href=\"{}\">{} / {}</a></li>",
             url_at("", &g, &f),
-            escape(&g),
-            escape(&f)
+            escape_html(&g),
+            escape_html(&f)
         );
     }
     if rows.is_empty() {
@@ -1125,7 +1119,7 @@ pub fn controls_dock(c: &Config, group: &str) -> String {
             def
         })
         .collect();
-    let html = CONTROLS_DOCK.replace("__TITLE__", &escape(group)).replace(
+    let html = CONTROLS_DOCK.replace("__TITLE__", &escape_html(group)).replace(
         "__DEFS__",
         &serde_json::to_string(&defs).unwrap_or_default().replace("</", "<\\/"),
     );

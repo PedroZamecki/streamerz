@@ -4,6 +4,7 @@
 //! The page's clock moves one frame at a time (`assets/stingers/clock.js`), so nothing is dropped on a
 //! slow computer. The browser encodes too: nothing else has to be installed. It is gone when it is done.
 
+use crate::fmt::escape_html;
 use crate::webm;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
@@ -66,16 +67,10 @@ pub fn page(look: &Look) -> Result<String, String> {
     };
     let script = source.find("<script>").unwrap_or(source.len());
     let body = source.find("</style>").map_or("", |at| &source[at + 8..script]);
-    let escape = |text: &str| {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    };
     let badge = if !look.logo.is_empty() {
-        format!("<img src=\"{}\" alt=\"\">", escape(look.logo))
+        format!("<img src=\"{}\" alt=\"\">", escape_html(look.logo))
     } else if !look.text.trim().is_empty() {
-        format!("<b>{}</b>", escape(look.text.trim()))
+        format!("<b>{}</b>", escape_html(look.text.trim()))
     } else {
         String::new()
     };

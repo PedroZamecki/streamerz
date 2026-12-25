@@ -216,8 +216,6 @@ pub const T_REWARD_REDEMPTION: u32 = 112;
 pub const T_REWARD_CREATED: u32 = 113;
 pub const T_REWARD_UPDATED: u32 = 114;
 pub const T_REWARD_DELETED: u32 = 115;
-pub const T_COMMUNITY_GOAL_CONTRIBUTION: u32 = 116;
-pub const T_COMMUNITY_GOAL_ENDED: u32 = 117;
 pub const T_STREAM_UPDATE: u32 = 118;
 pub const T_POLL_CREATED: u32 = 125;
 pub const T_POLL_UPDATED: u32 = 126;
@@ -318,8 +316,6 @@ pub const T_SHARED_CHAT_USER_TIMED_OUT: u32 = 492;
 pub const T_SHARED_CHAT_USER_UNTIMED_OUT: u32 = 493;
 pub const T_SHARED_CHAT_MESSAGE_DELETED: u32 = 494;
 pub const T_SUSPICIOUS_USER_MESSAGE: u32 = 495;
-pub const T_MODIVERSARY: u32 = 497;
-pub const T_SHARED_MODIVERSARY: u32 = 498;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -484,15 +480,6 @@ pub enum TwitchCmd {
     },
     Connect,
     Disconnect,
-    GetStatus(oneshot::Sender<TwitchStatus>),
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TwitchStatus {
-    pub connected: bool,
-    pub broadcaster: Option<String>,
-    pub bot: Option<String>,
-    pub session_id: Option<String>,
 }
 
 /// A cloneable handle to communicate with the Twitch task.
@@ -583,12 +570,6 @@ impl TwitchHandle {
             resp,
         })
         .await
-    }
-
-    pub async fn status(&self) -> TwitchStatus {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.send(TwitchCmd::GetStatus(resp_tx));
-        resp_rx.await.unwrap_or_default()
     }
 }
 
@@ -730,11 +711,7 @@ pub fn default_user_color(login_or_name: &str) -> &'static str {
 }
 
 /// Streamer.bot's `badges` (Name, Version, ImageUrl) and `badgeCount`, from a message's badges.
-pub fn set_badges(args: &mut Obj, badges: &[Value]) {
-    set_badges_with(args, badges, false);
-}
-
-fn set_badges_with(args: &mut Obj, badges: &[Value], global_only: bool) {
+fn set_badges(args: &mut Obj, badges: &[Value], global_only: bool) {
     let list: Vec<Value> = badges
         .iter()
         .map(|b| {
@@ -1037,10 +1014,7 @@ impl Runner {
     }
 
     async fn handle_cmd(&mut self, cmd: TwitchCmd) {
-        if !matches!(
-            cmd,
-            TwitchCmd::Connect | TwitchCmd::Disconnect | TwitchCmd::GetStatus(_)
-        ) {
+        if !matches!(cmd, TwitchCmd::Connect | TwitchCmd::Disconnect) {
             self.refresh_if_needed().await;
         }
         match cmd {
@@ -1050,16 +1024,6 @@ impl Runner {
             }
             TwitchCmd::Disconnect => {
                 self.disconnect();
-            }
-            TwitchCmd::GetStatus(resp) => {
-                let c = self.cfg.borrow();
-                let status = TwitchStatus {
-                    connected: self.is_connected.load(Ordering::Relaxed),
-                    broadcaster: c.twitch.broadcaster.as_ref().map(|b| b.login.clone()),
-                    bot: c.twitch.bot.as_ref().map(|b| b.login.clone()),
-                    session_id: self.session_id.clone(),
-                };
-                let _ = resp.send(status);
             }
             TwitchCmd::SendMessage {
                 text,
@@ -2854,7 +2818,7 @@ pub(crate) fn handle_notification(
             let mut args = Obj::new();
             populate_broadcaster_vars(&mut args, broadcaster);
             populate_user_vars(&mut args, chatter_id, chatter_login, chatter_name, role, sub);
-            set_badges_with(&mut args, source_badges.unwrap_or(local_badges), is_shared);
+            set_badges(&mut args, source_badges.unwrap_or(local_badges), is_shared);
             if is_shared {
                 args.insert("fromSharedChat".into(), true.into());
                 event_by(&mut args, event, "source_broadcaster", "sourceBroadcaster");
@@ -5259,11 +5223,6 @@ pub fn points_icon() -> String {
     SEEN.with_borrow(|s| s.points_icon.clone())
 }
 
-/// The primary brand colour of the channel, if known (#RRGGBB).
-pub fn channel_primary_color() -> String {
-    SEEN.with_borrow(|s| s.primary_color.clone())
-}
-
 /// Sets the channel's primary brand colour.
 pub fn set_channel_primary_color(hex: &str) {
     let clean = hex.trim().trim_start_matches('#');
@@ -6268,7 +6227,7 @@ pub(crate) mod tests {
         absorb_public_rewards(&json!({"customRewards": [{"id": "r7", "title": "Public", "cost": 2}]}));
         assert_eq!(reward_look("r7").unwrap().title, "Own");
         set_channel_primary_color("FFB4CB");
-        assert_eq!(channel_primary_color(), "#FFB4CB");
+        assert_eq!(SEEN.with_borrow(|s| s.primary_color.clone()), "#FFB4CB");
     }
 
     #[test]
