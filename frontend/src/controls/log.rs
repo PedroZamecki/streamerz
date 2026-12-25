@@ -4,6 +4,7 @@ use crate::theme::{CONTROL_HEIGHT, FONT_BODY, LINE_BODY, SPACE_MD, SPACE_SM, SPA
 use gpui_kit::component::{
     button::Button,
     input::{Input, InputEvent, InputState},
+    message_scroller::{MessageScroller, MessageScrollerState},
     select::{Select, SelectEvent, SelectState},
     ActiveTheme, Icon, IndexPath, Sizable,
 };
@@ -19,17 +20,19 @@ pub struct Filter {
 impl EventEmitter<Filter> for LogView {}
 
 pub struct LogView {
+    /// The words and filters of the page.
     model: Value,
+    lines: Vec<Value>,
     level: Option<Entity<SelectState<Vec<String>>>>,
     search: Entity<InputState>,
-    scroll: ScrollHandle,
-    stick: bool,
+    /// Follows the newest line until the reader scrolls up.
+    scroller: Entity<MessageScrollerState>,
     _subscriptions: Vec<Subscription>,
 }
 impl LogView {
     pub fn new(model: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let hint = model["log"]["searchHint"].as_str().unwrap_or_default().to_owned();
-        let initial_search = model["log"]["search"].as_str().unwrap_or_default().to_owned();
+        let hint = model["searchHint"].as_str().unwrap_or_default().to_owned();
+        let initial_search = model["search"].as_str().unwrap_or_default().to_owned();
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(initial_search)
@@ -44,8 +47,8 @@ impl LogView {
             model: Value::Null,
             level: None,
             search,
-            scroll: ScrollHandle::new(),
-            stick: true,
+            lines: Vec::new(),
+            scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             _subscriptions: subscriptions,
         };
         view.update_model(model, window, cx);
@@ -59,9 +62,10 @@ impl LogView {
             .map_or(1, |index| index.row);
         cx.emit(Filter { level, search });
     }
-    pub fn update_model(&mut self, model: Value, window: &mut Window, cx: &mut Context<Self>) {
+    /// All the lines, or with `more` the ones logged since and the oldest still kept.
+    pub fn update_model(&mut self, mut model: Value, window: &mut Window, cx: &mut Context<Self>) {
         if self.level.is_none() {
-            let options: Vec<String> = model["log"]["levels"]
+            let options: Vec<String> = model["levels"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -71,7 +75,7 @@ impl LogView {
             let level = cx.new(|cx| {
                 SelectState::new(
                     options,
-                    Some(IndexPath::new(model["log"]["level"].as_u64().unwrap_or(1) as usize)),
+                    Some(IndexPath::new(model["level"].as_u64().unwrap_or(1) as usize)),
                     window,
                     cx,
                 )
@@ -84,25 +88,72 @@ impl LogView {
                 }));
             self.level = Some(level);
         }
-        // New lines keep the view at the bottom, unless it was scrolled up to read older ones.
-        // Another filter shows other lines: they start at the bottom.
-        let filtered = self.model["log"]["level"] != model["log"]["level"]
-            || self.model["log"]["search"] != model["log"]["search"];
-        self.stick |= filtered || at_bottom(f32::from(self.scroll.offset().y), f32::from(self.scroll.max_offset().y));
-        self.model = model;
+        let Value::Array(mut lines) = model["lines"].take() else {
+            return;
+        };
+        if model["more"] == true {
+            let first = model["first"].as_u64().unwrap_or(0);
+            let gone = self
+                .lines
+                .partition_point(|line| line["n"].as_u64().unwrap_or(0) < first);
+            self.lines.drain(..gone);
+            self.scroller.update(cx, |scroller, cx| {
+                if gone > 0 {
+                    scroller.splice(0..gone, 0, cx);
+                }
+                scroller.append(lines.len(), cx);
+            });
+            self.lines.append(&mut lines);
+        } else {
+            // Another filter shows other lines: they start at the bottom.
+            self.scroller.update(cx, |scroller, cx| scroller.reset(lines.len(), cx));
+            self.lines = lines;
+            self.model = model;
+        }
         cx.notify();
     }
-}
-/// Whether a list scrolled by `offset` (0 or less, as the toolkit counts it) shows its last line: a
-/// few pixels short counts, and so does a list too short to scroll.
-fn at_bottom(offset: f32, max: f32) -> bool {
-    -offset >= max - 4.
+
+    fn row(&self, at: usize, cx: &App) -> AnyElement {
+        let line = &self.lines[at];
+        let color: Hsla = match line["level"].as_str().unwrap_or_default() {
+            "debug" => crate::theme::quiet(cx),
+            "warn" => cx.theme().warning,
+            "error" | "fatal" => cx.theme().danger,
+            _ => cx.theme().info,
+        };
+        div()
+            .flex()
+            .gap(px(SPACE_SM))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .min_w(px(72.))
+                    .whitespace_nowrap()
+                    .text_color(crate::theme::quiet(cx))
+                    .child(line["time"].as_str().unwrap_or_default().to_owned()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(47.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(color)
+                    .child(line["tag"].as_str().unwrap_or_default().to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(line["text"].as_str().unwrap_or_default().to_owned()),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for LogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = f32::from(window.viewport_size().width) < 600.;
-        let log = &self.model["log"];
+        let log = &self.model;
         let mut bar = div().flex().items_center().gap(px(SPACE_SM)).flex_shrink_0();
         if !narrow {
             bar = bar.child(
@@ -139,58 +190,27 @@ impl Render for LogView {
                 .accessibility_label(log["folder"].as_str().unwrap_or_default().to_owned())
                 .on_click(|_, _, _| send(json!({"request": "StreamerzCoreAction", "domain": "log", "action": "open_folder", "id": "log:open"}))),
         );
-        let mut lines = div()
-            .id("log-lines")
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
+        let edge = StyleRefinement::default().pt(px(SPACE_XS)).pb(px(SPACE_XS));
+        let view = cx.entity();
+        let lines = div()
             .flex_1()
             .min_h_0()
             .px(px(SPACE_MD))
-            .py(px(SPACE_XS))
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().input)
             .bg(cx.theme().table)
             .text_size(px(FONT_BODY))
-            .line_height(px(LINE_BODY));
-        for line in log["lines"].as_array().into_iter().flatten() {
-            let color: Hsla = match line["level"].as_str().unwrap_or_default() {
-                "debug" => crate::theme::quiet(cx),
-                "warn" => cx.theme().warning,
-                "error" | "fatal" => cx.theme().danger,
-                _ => cx.theme().info,
-            };
-            lines = lines.child(
-                div()
-                    .flex()
-                    .gap(px(SPACE_SM))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .min_w(px(72.))
-                            .whitespace_nowrap()
-                            .text_color(crate::theme::quiet(cx))
-                            .child(line["time"].as_str().unwrap_or_default().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(47.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(color)
-                            .child(line["tag"].as_str().unwrap_or_default().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(line["text"].as_str().unwrap_or_default().to_owned()),
-                    ),
+            .line_height(px(LINE_BODY))
+            .child(
+                MessageScroller::new("log-lines", self.scroller.clone(), move |at, _, cx| {
+                    view.read(cx).row(at, cx)
+                })
+                .with_row_style(StyleRefinement::default().px_0().pb_0())
+                .with_list_style(edge)
+                .scrollbar(false)
+                .jump_button(false),
             );
-        }
-        if std::mem::take(&mut self.stick) {
-            self.scroll.scroll_to_bottom();
-        }
         div()
             .size_full()
             .flex()
@@ -218,13 +238,58 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_log_follows_new_lines_only_from_its_bottom() {
-        assert!(super::at_bottom(0., 0.));
-        assert!(super::at_bottom(-500., 500.));
-        assert!(super::at_bottom(-497., 500.));
-        assert!(!super::at_bottom(-200., 500.));
-        assert!(!super::at_bottom(0., 500.));
+    // Every new line made the page build all 200 again, and a reader further up must stay there.
+    #[gpui_kit::test]
+    fn new_lines_join_the_others_and_only_the_end_follows_them(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(true, cx);
+        });
+        let line =
+            |n: u64| json!({"n": n, "time": "12:00:00", "level": "info", "tag": "INFO ", "text": format!("line {n}")});
+        let all = json!({"levels": ["All"], "level": 0, "first": 0, "lines": (0..100).map(line).collect::<Vec<_>>()});
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = slot.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| LogView::new(all, window, cx));
+                *keep.borrow_mut() = Some(view.clone());
+                cx.new(|_| LogHost(view))
+            })
+            .expect("open test window")
+        });
+        let view: Entity<LogView> = slot.borrow().clone().expect("log view created");
+        let more = |first: u64, lines: std::ops::Range<u64>| json!({"more": true, "first": first, "lines": lines.map(line).collect::<Vec<_>>()});
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let follows = |cx: &gpui_kit::App| !view.read(cx).scroller.read(cx).is_scrolled_up();
+            assert!(follows(cx), "it opens on the newest line");
+            view.update(cx, |view, cx| view.update_model(more(2, 100..102), window, cx));
+            window.render_frame(cx);
+            assert!(follows(cx));
+            let held: Vec<u64> = view
+                .read(cx)
+                .lines
+                .iter()
+                .filter_map(|line| line["n"].as_u64())
+                .collect();
+            assert_eq!(held, (2..102).collect::<Vec<_>>());
+            assert_eq!(view.read(cx).scroller.read(cx).item_count(), 100);
+            view.update(cx, |view, cx| {
+                view.scroller.update(cx, |scroller, cx| {
+                    scroller.scroll_to_item(10, cx);
+                });
+                view.update_model(more(5, 102..105), window, cx);
+            });
+            window.render_frame(cx);
+            assert!(!follows(cx), "the reader was further up");
+            assert_eq!(
+                view.read(cx).scroller.read(cx).logical_scroll_top().item_ix,
+                7,
+                "the same line on top"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -234,14 +299,12 @@ mod tests {
             crate::theme::apply(true, cx);
         });
         let model = json!({
-            "log": {
                 "show": "Show",
                 "levels": ["Debug", "Info", "Warn", "Error"],
                 "level": 1,
                 "searchHint": "Filter logs",
                 "folder": "Open folder",
                 "lines": []
-            }
         });
         let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<LogView>>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -313,7 +376,6 @@ mod tests {
             crate::theme::apply(true, cx);
         });
         let model = json!({
-            "log": {
                 "show": "Show",
                 "levels": ["Debug", "Info", "Warn", "Error"],
                 "level": 2,
@@ -323,7 +385,6 @@ mod tests {
                 "lines": [
                     {"time": "12:00:00", "level": "warn", "tag": "WARN ", "text": "twitch reconnect"}
                 ]
-            }
         });
         let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<LogView>>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));

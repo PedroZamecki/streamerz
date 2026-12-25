@@ -204,10 +204,7 @@ pub fn open_page(engine: &Rc<Engine>, domain: &str) {
 /// The model a request asks for, with no page-open effects.
 fn read_model(engine: &Rc<Engine>, domain: &str, request: &Value) -> Result<Value, String> {
     if domain == "log" {
-        return Ok(super::log::read(
-            request["level"].as_u64().unwrap_or(1) as usize,
-            request["search"].as_str().unwrap_or_default(),
-        ));
+        return Ok(super::log::read(request));
     }
     if domain == "chat" {
         return super::chat::read(engine, request);

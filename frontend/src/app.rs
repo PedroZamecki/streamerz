@@ -430,9 +430,15 @@ impl Frontend {
         self.reading_workspace = matches!(self.selected.as_str(), "Accounts" | "Integrations" | "Quick Configure")
             .then(|| self.view.clone());
         let mut request = self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone());
-        // The answer already on screen isn't sent again. The chat has its own way.
-        if self.selected != "Chat" {
-            request["print"] = self.held_print().into();
+        // What is already on screen isn't sent again. The chat has its own way.
+        match self.selected.as_str() {
+            "Chat" => {}
+            "Log" if self.leaving => {}
+            "Log" => {
+                (request["look"], request["after"]) =
+                    (self.data["log"]["look"].clone(), self.data["log"]["next"].clone())
+            }
+            _ => request["print"] = self.held_print().into(),
         }
         send(request);
     }
@@ -845,7 +851,7 @@ impl Frontend {
     fn drop_page(&mut self) {
         self.leaving = false;
         // Nothing is shown: the next answer comes whole, whatever it says.
-        self.data["print"].take();
+        (self.data["print"], self.data["log"]) = Default::default();
         crate::controls::picture::page_left();
         self.lists.clear();
         self.list_subscriptions.clear();
@@ -1135,10 +1141,13 @@ impl Frontend {
             crate::controls::notice::raise(&err, window, cx);
         } else if value["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str()) {
             if value["log"].is_object() {
+                // What the next read asks from stays here; the page keeps the lines.
+                let model = value["log"].take();
+                value["log"] = json!({"look": model["look"], "next": model["next"]});
                 match &self.log {
-                    Some(log) => log.update(cx, |log, cx| log.update_model(value.clone(), window, cx)),
+                    Some(log) => log.update(cx, |log, cx| log.update_model(model, window, cx)),
                     None => {
-                        let log = cx.new(|cx| LogView::new(value.clone(), window, cx));
+                        let log = cx.new(|cx| LogView::new(model, window, cx));
                         self.log_subscription = Some(cx.subscribe(&log, |this, _, filter: &Filter, cx| {
                             this.log_filter = (filter.level, filter.search.clone());
                             this.request_read();
