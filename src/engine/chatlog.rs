@@ -13,7 +13,18 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+/// Every platform, in the order they are listed.
 pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
+
+/// A platform's name as people read it.
+pub fn platform_name(platform: &str) -> &'static str {
+    match platform {
+        "twitch" => "Twitch",
+        "youtube" => "YouTube",
+        "kick" => "Kick",
+        _ => "TikTok",
+    }
+}
 
 /// Historical lines kept per platform across restarts / on room join.
 const KEEP_HISTORY: usize = 100;

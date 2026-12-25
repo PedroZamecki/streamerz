@@ -2,7 +2,7 @@
 //! act on every platform at once (PLAN.md). Streamerz-only codes: 99450-99499 TikTok,
 //! 99500-99599 Twitch, 99600-99649 Kick, 99650-99699 YouTube, 99720-99749 every platform.
 
-use super::{b, n, new_state, s, Ctx, Engine};
+use super::{b, n, new_state, s, Ctx, Engine, PLATFORMS};
 use crate::model::Obj;
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -11,9 +11,6 @@ thread_local! {
     /// What AutoMod holds now (see `Engine::note_held`).
     static HELD: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-
-/// The platforms a sub-action can reach, in the order they're tried.
-pub const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 /// The Helix query that says whose channel and who moderates it.
 const MODERATES: [(&str, &str); 2] = [

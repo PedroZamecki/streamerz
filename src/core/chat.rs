@@ -8,7 +8,7 @@
 
 use crate::{
     engine::{
-        chatlog::{Line, Moderate, SourceChannel, PLATFORMS},
+        chatlog::{platform_name, Line, Moderate, SourceChannel, PLATFORMS},
         Engine,
     },
     i18n::{tr, trf},
@@ -31,15 +31,6 @@ thread_local! {
 
 pub fn supports(domain: &str) -> bool {
     domain == "chat"
-}
-
-pub fn name(platform: &str) -> &'static str {
-    match platform {
-        "twitch" => "Twitch",
-        "youtube" => "YouTube",
-        "kick" => "Kick",
-        _ => "TikTok",
-    }
 }
 
 /// 1200 as "1.2k": what the viewer counter shows.
@@ -921,7 +912,7 @@ fn view(config: &crate::Config, present: &[&str]) -> String {
         "all"
     } else if saved == "side" || saved == tr("chat.view_side_by_side") {
         "side"
-    } else if let Some(id) = PLATFORMS.iter().find(|id| **id == saved || name(id) == saved) {
+    } else if let Some(id) = PLATFORMS.iter().find(|id| **id == saved || platform_name(id) == saved) {
         id
     } else {
         "all"
@@ -995,7 +986,7 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 .collect();
             let mut plat = json!({
                 "sender": sender, "senders": senders, "room": super::accounts::room_with(engine, platform, peek),
-                "id": platform, "name": name(platform), "connected": connected, "send": sends && connected,
+                "id": platform, "name": platform_name(platform), "connected": connected, "send": sends && connected,
                 "present": (connected || engine.chat_has(platform)) && !hidden.iter().any(|shown| shown == platform),
                 "shown": !hidden.iter().any(|shown| shown == platform),
                 "viewers": viewers[at].map(compact_viewers),
@@ -1005,7 +996,7 @@ fn platforms(engine: &Rc<Engine>, peek: bool) -> Vec<Value> {
                 "modeIcon": mode_icon,
                 "modeItems": items_json,
                 "canModerateModes": can_moderate_modes,
-                "tip": if sends { String::new() } else if platform == "tiktok" { tr("chat.tiktok_read_only_tip").to_owned() } else { trf("chat.nobody_logged_in_tip", &[("platform", name(platform))]) },
+                "tip": if sends { String::new() } else if platform == "tiktok" { tr("chat.tiktok_read_only_tip").to_owned() } else { trf("chat.nobody_logged_in_tip", &[("platform", platform_name(platform))]) },
             });
             if let Some(state) = mode_state {
                 plat["modeState"] = state;
@@ -1055,7 +1046,7 @@ fn sender(engine: &Rc<Engine>, config: &crate::Config, platform: &str) -> (Value
         Some(who) => trf(
             "chat.sending_as_tip",
             &[
-                ("platform", name(platform)),
+                ("platform", platform_name(platform)),
                 ("name", who),
                 (
                     "role",
@@ -1067,7 +1058,7 @@ fn sender(engine: &Rc<Engine>, config: &crate::Config, platform: &str) -> (Value
                 ),
             ],
         ),
-        None => trf("chat.nobody_logged_in_tip", &[("platform", name(platform))]),
+        None => trf("chat.nobody_logged_in_tip", &[("platform", platform_name(platform))]),
     };
     (
         json!({"name": account, "role": if account.is_some() { role } else { "" }, "tip": tip}),
@@ -1207,7 +1198,7 @@ fn modes(engine: &Rc<Engine>) -> Vec<String> {
         .filter(|platform| engine.chat_connected(platform) && !hidden.iter().any(|shown| shown == platform))
         .filter_map(|platform| {
             let (label, _) = platform_mode_status(engine, platform)?;
-            Some(format!("{}: {label}", name(platform)))
+            Some(format!("{}: {label}", platform_name(platform)))
         })
         .collect()
 }
@@ -1447,7 +1438,7 @@ pub fn read(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let viewers_breakdown: Vec<(String, String)> = viewers_raw
         .iter()
         .enumerate()
-        .filter_map(|(idx, &count)| count.map(|c| (name(PLATFORMS[idx]).to_string(), compact_viewers(c))))
+        .filter_map(|(idx, &count)| count.map(|c| (platform_name(PLATFORMS[idx]).to_string(), compact_viewers(c))))
         .collect();
     let mut chat = json!({
         "gen": generation, "reset": reset, "look": look, "seq": last.max(asked.unwrap_or(0)), "lines": models,
@@ -2067,10 +2058,10 @@ fn unavailable(engine: &Rc<Engine>, platform: &str) -> String {
         if platform == "tiktok" {
             tr("chat.msg_all_needs_tiktok").to_owned()
         } else {
-            trf("chat.msg_all_needs_login", &[("platform", name(platform))])
+            trf("chat.msg_all_needs_login", &[("platform", platform_name(platform))])
         }
     } else {
-        trf("chat.state_down_title", &[("platform", name(platform))])
+        trf("chat.state_down_title", &[("platform", platform_name(platform))])
     }
 }
 
@@ -2447,7 +2438,7 @@ fn act(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     if matches!(moderation, Moderate::Ban) && request["confirmed"] != true {
         let question = trf(
             "chat.ban_confirm",
-            &[("user", &line.user), ("platform", name(&line.platform))],
+            &[("user", &line.user), ("platform", platform_name(&line.platform))],
         );
         let answer = crate::host::confirm(question, tr("dialogs.cancel"), tr("btn.ban"));
         let engine = engine.clone();
@@ -2626,7 +2617,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     Ok(json!({"card": {
         "details": details, "detailsLabel": tr("card.details"), "recentShort": tr("card.recent_short"), "copied": tr("chat.copied"),
         "id": id, "seq": line.seq, "loading": !lookup, "pending": pending, "user": shown_name(&line, true), "userId": line.user_id,
-        "platform": platform, "platformName": name(&platform), "color": name_color(&line), "role": role,
+        "platform": platform, "platformName": platform_name(&platform), "color": name_color(&line), "role": role,
         "quickActions": quick_actions(&config, QUICK_SCOPES[1]),
         "picture": picture, "banner": banner, "created": created, "facts": shown, "messages": messages, "groups": groups,
         "badges": badges(engine, &line), "acts": actions(&line, false).into_iter().filter(|act| !matches!(*act, "copy" | "pin" | "unpin")).chain(card_extras(engine, &line)).collect::<Vec<_>>(),
@@ -2704,7 +2695,7 @@ pub fn options(engine: &Rc<Engine>) -> Vec<Value> {
     for platform in PLATFORMS {
         rows.push(row(
             &format!("show_{platform}"),
-            &trf("chat.opt_show_chat", &[("platform", name(platform))]),
+            &trf("chat.opt_show_chat", &[("platform", platform_name(platform))]),
             "",
             json!({"type": "switch", "value": !window.chat_hidden.iter().any(|hidden| hidden == platform)}),
         ));

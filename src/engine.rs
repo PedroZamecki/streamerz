@@ -599,9 +599,10 @@ pub fn supported(kind: u32) -> bool {
     )
 }
 
+pub use chatlog::{platform_name, PLATFORMS};
 pub(crate) use rest::{poll_args, prediction_args};
 pub use speech::wav_length_ms;
-pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOPES};
+pub use tools::{twitch_extra_scope, CONTENT_LABELS, TWITCH_EXTRA_SCOPES};
 
 /// A random version 4 UUID.
 /// Dev mode is on for `STREAMERZ_DEV=1` (any value but empty or `0`): `STREAMERZ_DEV=0` leaves it off.

@@ -6,6 +6,7 @@
 //! reaches both without a frontend.
 
 use super::view::{column, flag, note, text};
+use crate::engine::PLATFORMS;
 use crate::{
     engine::{Engine, DEFAULT_QUEUE},
     i18n::{tr, trf},
@@ -720,9 +721,6 @@ fn platform_label(platform: &str) -> &str {
         .find(|name| name.eq_ignore_ascii_case(platform))
         .unwrap_or(platform)
 }
-
-/// The platforms people can come from, in the order they are listed.
-const PLATFORMS: [&str; 4] = ["twitch", "youtube", "kick", "tiktok"];
 
 /// The Users table: sorted by the view's column (newest activity first by default), with the
 /// platforms the view hides left out (one is always left showing).
