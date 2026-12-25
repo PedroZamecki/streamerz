@@ -7,7 +7,7 @@
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
-use crate::runner::{ask, ConnectionCommand, Handle, ReplyErrors};
+use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
 use crate::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -829,7 +829,7 @@ pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> YouTubeHan
                             .engine
                             .emit("YouTube", "BroadcastMonitoringStarted", || json!(args));
 
-                        let logout = broadcaster_logout(&runner.cfg);
+                        let logout = signed_out(&runner.cfg, |c| c.youtube.broadcaster.is_some());
                         let runner_clone = runner.clone();
                         poll_task = Some(crate::emote_events::Abort(tokio::task::spawn_local(async move {
                             runner_clone.monitor(logout, runner_clone.run_poll_loop()).await;
@@ -1089,21 +1089,6 @@ pub async fn login(cfg: &Arc<watch::Sender<Config>>) -> Result<YouTubeAccount, S
             expires_at: t.expires_at,
         },
     })
-}
-
-/// A broadcaster logout stops the active reader without requiring an extra command or a timer.
-fn broadcaster_logout(cfg: &watch::Sender<Config>) -> impl Future<Output = ()> {
-    let mut config = cfg.subscribe();
-    let mut signed_in = config.borrow().youtube.broadcaster.is_some();
-    async move {
-        let _ = config
-            .wait_for(|c| {
-                let was_signed_in = signed_in;
-                signed_in = c.youtube.broadcaster.is_some();
-                was_signed_in && !signed_in
-            })
-            .await;
-    }
 }
 
 #[derive(Clone)]
@@ -3759,7 +3744,7 @@ mod tests {
             let reader = async move {
                 let _ = recv.await;
             };
-            let logout = broadcaster_logout(&cfg);
+            let logout = signed_out(&cfg, |c| c.youtube.broadcaster.is_some());
             let mut monitor = std::pin::pin!(runner.monitor(logout, reader));
             assert!(futures_util::poll!(&mut monitor).is_pending());
             cfg.send_modify(|c| c.youtube.broadcaster = None);

@@ -11,7 +11,7 @@ pub(crate) mod session;
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
-use crate::runner::{ask, ConnectionCommand, Handle, ReplyErrors};
+use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
 use crate::Config;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -927,18 +927,8 @@ fn monitor_pusher(
     connected: Arc<AtomicBool>,
     reader: impl Future<Output = ()>,
 ) -> impl Future<Output = ()> {
-    let mut config = cfg.subscribe();
-    let mut signed_in = config.borrow().kick.broadcaster.is_some();
+    let logout = signed_out(cfg, |c| c.kick.broadcaster.is_some());
     async move {
-        let logout = async {
-            let _ = config
-                .wait_for(|c| {
-                    let was_signed_in = signed_in;
-                    signed_in = c.kick.broadcaster.is_some();
-                    was_signed_in && !signed_in
-                })
-                .await;
-        };
         tokio::select! {
             biased;
             () = logout => disconnect_pusher(&engine, &connected),
