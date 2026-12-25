@@ -3294,20 +3294,20 @@ pub(crate) mod tests {
             "triggers": [],
             "subActions": [
                 // Write file
-                json!({"type": crate::fileio::S_WRITE_TO_FILE, "file": test_file_str, "text": "hello
+                json!({"type": 3, "file": test_file_str, "text": "hello
 world
 rust
 ", "append": false}),
                 // File Exists
-                json!({"type": crate::fileio::S_FILE_EXISTS, "file": test_file_str, "variableName": "f_exists"}),
+                json!({"type": 1039, "file": test_file_str, "variableName": "f_exists"}),
                 // Folder Exists
-                json!({"type": crate::fileio::S_FOLDER_EXISTS, "folder": dir_str, "variableName": "d_exists"}),
+                json!({"type": 1040, "folder": dir_str, "variableName": "d_exists"}),
                 // Read Specific Line
-                json!({"type": crate::fileio::S_READ_SPECIFIC_LINE, "file": test_file_str, "count": 2, "variableName": "line_two", "autoType": false, "parseVariables": false}),
+                json!({"type": 1021, "file": test_file_str, "count": 2, "variableName": "line_two", "autoType": false, "parseVariables": false}),
                 // Read Lines
-                json!({"type": crate::fileio::S_READ_LINES, "file": test_file_str, "variableName": "all_lines", "autoType": false, "parseVariables": false}),
+                json!({"type": 1006, "file": test_file_str, "variableName": "all_lines", "autoType": false, "parseVariables": false}),
                 // Read Random Line
-                json!({"type": crate::fileio::S_READ_RANDOM_LINE, "file": test_file_str, "variableName": "rand_line", "autoType": false, "parseVariables": false}),
+                json!({"type": 5, "file": test_file_str, "variableName": "rand_line", "autoType": false, "parseVariables": false}),
                 log("T file f_exists=%f_exists% d_exists=%d_exists% l2=%line_two% count=%all_lines.count%")
             ]
         });
@@ -3320,7 +3320,7 @@ rust
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_pstart",
-                "type": crate::fileio::T_PROCESS_STARTED,
+                "type": 703,
                 "enabled": true,
                 "processName": "obs64.exe"
             }],
@@ -3335,7 +3335,7 @@ rust
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_pstop",
-                "type": crate::fileio::T_PROCESS_STOPPED,
+                "type": 704,
                 "enabled": true,
                 "processName": "obs64.exe"
             }],
