@@ -340,18 +340,18 @@ fields, add any files, and export it for others to import and configure.
 
 ## Other pages
 
-- **Live** (**Stream**, **Accounts**, **Community**, **Polls**): edit stream title, category, tags, ad
-  breaks, Twitch markers/clips and YouTube description/thumbnail across platforms in **Stream**; manage
-  platform/bot logins in **Accounts**; inspect viewer stats, quotes and end credits in **Community**; and
-  run Twitch/YouTube polls or Twitch predictions in **Polls**.
-- **Automation** (**Commands**, **Timers**, **Files**, **Queues**, **Groups**, **Plugins**): configure
-  chat commands (including quick **Reply text** answers across platforms), recurring timers, file watchers
-  and file tails, blocking/concurrent queues, user groups, and sandboxed WebAssembly plugins.
-- **Connections** (**Stream Apps**, **Integrations**, **Donations**): connect OBS Studio and Streamlabs
-  Desktop, configure Spotify, and wire up StreamElements, Streamlabs and DonorDrive alerts.
-- **Data & App** (**Globals**, **History**, **Settings**, **MCP**, **Log**, **Crashes**, **Backups**):
-  inspect global variables, recent action runs and arguments, color-coded logs, crash reports and automatic
-  or manual backups.
+- **Live**: change title, category and tags on every platform at once, and run ads, markers and clips
+  (**Stream**); log in the platforms and the bots (**Accounts**); see viewers, quotes and the end credits
+  (**Community**); review and moderate chat (**Moderation**); run polls and predictions (**Polls**) and channel
+  rewards (**Rewards**).
+- **Automation**: ready-made automations (**Templates**), chat commands with quick **Reply text** answers
+  (**Commands**), **Timers**, file watchers and tails (**Files**), sounds and voices (**Sounds**), **Queues**, user
+  **Groups** and sandboxed WebAssembly **Plugins**.
+- **Connections**: the WebSocket, HTTP and UDP servers (**Servers**), OBS Studio and Streamlabs Desktop
+  (**Stream Apps**), and Spotify, donations and other services (**Integrations**).
+- **Data**: global variables (**Globals**) and the last action runs with their arguments (**History**).
+- **App**: a guided setup (**Quick Configure**), **Settings**, the OBS module and browser extension (**Add-ons**), AI
+  assistants (**AI & MCP**), the **Log**, **Crashes** and **Backups**.
 
 ## Contributing
 
@@ -364,7 +364,7 @@ word in your language, a fix, a feature.
 - **Test it:** [docs/UNTESTED.md](docs/UNTESTED.md) lists what hasn't been tried on the real thing yet
   (Windows, MIDI and Stream Deck hardware, some live events).
 - **Write code:** [CONTRIBUTING.md](CONTRIBUTING.md) has how to build, test and send a pull request;
-  [DEVELOPING.md](DEVELOPING.md) has how it works inside; [PLAN.md](PLAN.md) is what comes next.
+  [DEVELOPING.md](DEVELOPING.md) has how it works inside; [PLAN.md](PLAN.md) has the decisions and what comes next.
 - **Found a security problem?** Please don't post it: [SECURITY.md](SECURITY.md).
 
 More guides: [Chat](docs/CHAT.md), [Built-in chat commands](docs/COMMANDS.md), [Overlays](docs/OVERLAYS.md),
@@ -393,9 +393,9 @@ Every name below is a person who made Streamerz better.
 drives a running Streamerz through its WebSocket server: status, log, actions, run an action, list and
 fire triggers, test offline scenarios, build overlays, inject chat messages and read what would have been
 sent. Start Streamerz with `STREAMERZ_DEV=1` for the testing tools (it then keeps chat replies instead of
-sending them). It connects to the address in `streamerz.json` next to the exe, or `STREAMERZ_URL`.
+sending them). It connects to the address in your settings (see [Where things live](#where-things-live)), or `STREAMERZ_URL`.
 
-The **MCP** page (under **App**) does the setup for you. It lists the AI agents installed on this computer
+The **AI & MCP** page (under **App**) does the setup for you. It lists the AI agents installed on this computer
 (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Cursor, Windsurf, VS Code, GitHub Copilot CLI,
 Claude Desktop, Qwen Code, Kiro, Crush, Amp, LM Studio) and adds Streamerz to one's own config with a click,
 keeping everything else in the file. **Open chat** opens a terminal agent in your terminal, already set up,
@@ -405,4 +405,4 @@ inside Streamerz.
 
 - By hand, Claude Code: `claude mcp add Streamerz -- /path/to/Streamerz --mcp` (this repo's `.mcp.json`
   points at `target/release/Streamerz` and a dev instance on port 8090).
-- Other clients: command `/path/to/Streamerz`, argument `--mcp` (**Copy config** on the MCP page gives it).
+- Other clients: command `/path/to/Streamerz`, argument `--mcp` (**Copy config** on the AI & MCP page gives it).
