@@ -1,5 +1,6 @@
 //! Twitch AutoMod settings: read before editing and reject changes made by another moderator.
 use super::moderation::account;
+use super::twitch_settings::{begin, finish, follow_account, ready, Held};
 use crate::{
     automation::schema::{F, W},
     engine::Engine,
@@ -30,41 +31,7 @@ const LABELS: [&str; 8] = [
     "moderation.swearing",
 ];
 
-#[derive(Default)]
-struct State {
-    account: String,
-    generation: u64,
-    busy: bool,
-    settings: Option<Value>,
-    error: String,
-}
-thread_local! { static STATE: RefCell<State> = RefCell::default(); }
-
-fn begin(engine: &Rc<Engine>) -> Result<(u64, crate::twitch::TwitchHandle), String> {
-    let twitch = engine
-        .twitch()
-        .ok_or_else(|| tr("moderation.twitch_disconnected").to_string())?;
-    let key = account(engine);
-    if STATE.with_borrow(|s| s.account == key && s.busy) {
-        return Err(tr("moderation.working").into());
-    }
-    let generation = STATE.with_borrow_mut(|s| {
-        if s.account != key {
-            let generation = s.generation;
-            *s = State {
-                account: key,
-                generation,
-                ..State::default()
-            };
-        }
-        s.generation = s.generation.wrapping_add(1);
-        s.busy = true;
-        s.error.clear();
-        s.generation
-    });
-    crate::host::changed();
-    Ok((generation, twitch))
-}
+thread_local! { static STATE: RefCell<Held> = RefCell::default(); }
 
 fn values(response: &Value) -> Result<Value, String> {
     let source = &response["data"][0];
@@ -97,32 +64,11 @@ async fn get(twitch: &crate::twitch::TwitchHandle) -> Result<Value, String> {
     )
 }
 
-fn finish(engine: &Engine, generation: u64, result: Result<Value, String>) {
-    let key = account(engine);
-    STATE.with_borrow_mut(|s| {
-        if s.account != key || s.generation != generation {
-            return;
-        }
-        s.busy = false;
-        match result {
-            Ok(value) => {
-                s.settings = Some(value);
-                s.error.clear();
-            }
-            Err(error) => {
-                s.settings = None;
-                s.error = error;
-            }
-        }
-    });
-    crate::host::changed();
-}
-
 pub fn refresh(engine: &Rc<Engine>) -> Result<Value, String> {
-    let (generation, twitch) = begin(engine)?;
+    let (generation, twitch) = begin(&STATE, engine)?;
     let engine = engine.clone();
     tokio::task::spawn_local(async move {
-        finish(&engine, generation, get(&twitch).await);
+        finish(&STATE, &engine, generation, get(&twitch).await);
     });
     Ok(json!({"accepted": true}))
 }
@@ -133,15 +79,7 @@ pub fn external_fields(kind: &str) -> Option<&'static [F]> {
 
 pub fn external_form(engine: &Rc<Engine>, kind: &str) -> Option<Result<Value, String>> {
     external_fields(kind)?;
-    let key = account(engine);
-    let snapshot = STATE.with_borrow(|s| {
-        if s.account == key && !s.busy {
-            s.settings.clone().map(|v| (s.generation, v))
-        } else {
-            None
-        }
-    });
-    let Some((generation, settings)) = snapshot else {
+    let Some((generation, settings)) = ready(&STATE, engine) else {
         return Some(Err(tr("moderation.settings_refresh_first").into()));
     };
     if let Some(version) = kind.strip_prefix("moderation_automod_settings:") {
@@ -179,7 +117,7 @@ fn save(engine: &Rc<Engine>, item: &Obj) -> Result<Value, String> {
         .cloned()
         .ok_or_else(|| tr("moderation.settings_refresh_first").to_string())?;
     let key = account(engine);
-    if !STATE.with_borrow(|s| s.account == key && !s.busy && s.settings.as_ref() == Some(&baseline)) {
+    if !ready(&STATE, engine).is_some_and(|(_, settings)| settings == baseline) {
         return Err(tr("moderation.settings_refresh_first").into());
     }
     let mut desired = serde_json::Map::new();
@@ -194,7 +132,7 @@ fn save(engine: &Rc<Engine>, item: &Obj) -> Result<Value, String> {
     if Value::Object(desired.clone()) == baseline {
         return Ok(json!({"unchanged": true}));
     }
-    let (generation, twitch) = begin(engine)?;
+    let (generation, twitch) = begin(&STATE, engine)?;
     let engine = engine.clone();
     tokio::task::spawn_local(async move {
         let result = async {
@@ -221,22 +159,13 @@ fn save(engine: &Rc<Engine>, item: &Obj) -> Result<Value, String> {
             values(&response)
         }
         .await;
-        finish(&engine, generation, result);
+        finish(&STATE, &engine, generation, result);
     });
     Ok(json!({"accepted": true}))
 }
 
 pub fn table(engine: &Rc<Engine>) -> Value {
-    let key = account(engine);
-    STATE.with_borrow_mut(|s| {
-        if s.account != key {
-            *s = State {
-                account: key,
-                generation: s.generation.wrapping_add(1),
-                ..State::default()
-            };
-        }
-    });
+    follow_account(&STATE, engine);
     STATE.with_borrow(|s| {
         let rows: Vec<Value> = s.settings.as_ref().into_iter().flat_map(|settings| FIELDS.iter().zip(LABELS).map(|((key, _, _), label)| json!({"id": key, "name": tr(label), "cells": [tr(label), settings[*key]], "enabled": true}))).collect();
         json!({"kind": "moderation_settings", "domain": "moderation", "title": tr("moderation.settings_title"), "showTitle": true, "icon": "settings", "intro": tr("moderation.settings_note"),
@@ -267,7 +196,7 @@ mod tests {
                 &json!({"twitch": {"GET moderation/automod/settings": {"$seq": [initial, changed]}}}),
                 None,
             );
-            STATE.with_borrow_mut(|s| *s = State::default());
+            STATE.with_borrow_mut(|s| *s = Held::default());
             refresh(&engine).unwrap();
             for _ in 0..10 {
                 tokio::task::yield_now().await;
@@ -297,7 +226,7 @@ mod tests {
             .unwrap();
             assert_eq!(stale["status"], "error");
             crate::scenario::fakes::uninstall();
-            STATE.with_borrow_mut(|s| *s = State::default());
+            STATE.with_borrow_mut(|s| *s = Held::default());
         });
     }
 }
