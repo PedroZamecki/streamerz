@@ -88,9 +88,8 @@ pub fn reward_removed(id: &str) {
     known_rewards(&json!({"data": []}));
 }
 
-/// Public Pusher app key used by kick.com (rotated 2026-10; a dead key answers `pusher:error` 4001).
+/// With the public app key kick.com uses (rotated 2026-10; a dead key answers `pusher:error` 4001).
 // ponytail: hardcoded; ask web.kick.com/api/v1/realtime/connection if it keeps rotating.
-pub const KICK_PUSHER_KEY: &str = "34bf7a0ff419a2a775b9";
 pub const KICK_PUSHER_URL: &str =
     "wss://ws-us2.pusher.com/app/34bf7a0ff419a2a775b9?protocol=7&client=js&version=7.6.0&flash=false";
 pub const KICK_API_BASE: &str = "https://api.kick.com/public/v1";

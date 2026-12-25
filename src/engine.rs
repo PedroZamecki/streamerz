@@ -3207,7 +3207,7 @@ pub(crate) mod tests {
             "queue": crate::engine::DEFAULT_QUEUE,
             "triggers": [{
                 "id": "t_midi",
-                "type": crate::inputs::T_MIDI_MESSAGE,
+                "type": 15001,
                 "enabled": true,
                 "channel": 1,
                 "commandCode": "NoteOn",
@@ -3216,10 +3216,10 @@ pub(crate) mod tests {
             "subActions": [
                 log("T midi %deviceName% %channel% %noteName% %velocity%"),
                 // MIDI subactions and keyboard press
-                json!({"type": crate::inputs::S_MIDI_NOTE_ON, "device": "Launchpad", "name": "L1", "channel": 1, "note": 60, "velocity": 127, "sendNoteOff": true, "duration": 100}),
-                json!({"type": crate::inputs::S_MIDI_CONTROL_CHANGE, "device": "Launchpad", "name": "L1", "channel": 1, "controller": 7, "value": 100}),
-                json!({"type": crate::inputs::S_MIDI_GENERIC, "device": "Launchpad", "name": "L1", "command": "PitchBend", "channel": 1, "data1": 0, "data2": 64}),
-                json!({"type": crate::inputs::S_KEYBOARD_PRESS, "key": "F13", "modifiers": 2})
+                json!({"type": 9001, "device": "Launchpad", "name": "L1", "channel": 1, "note": 60, "velocity": 127, "sendNoteOff": true, "duration": 100}),
+                json!({"type": 9002, "device": "Launchpad", "name": "L1", "channel": 1, "controller": 7, "value": 100}),
+                json!({"type": 9003, "device": "Launchpad", "name": "L1", "command": "PitchBend", "channel": 1, "data1": 0, "data2": 64}),
+                json!({"type": 1012, "key": "F13", "modifiers": 2})
             ]
         });
 

@@ -72,11 +72,8 @@ pub const T_THRONE_GIFT_CROWDFUNDED: u32 = 37003;
 // 7. TipeeeStream Trigger (10001)
 pub const T_TIPEEESTREAM_DONATION: u32 = 10001;
 
-// 8. TreatStream Triggers (11001..=11004)
+// 8. TreatStream Trigger (11001)
 pub const T_TREATSTREAM_TREAT: u32 = 11001;
-pub const T_TREATSTREAM_AUTHENTICATED: u32 = 11002;
-pub const T_TREATSTREAM_CONNECTED: u32 = 11003;
-pub const T_TREATSTREAM_DISCONNECTED: u32 = 11004;
 
 // 9. DonorDrive Triggers (3001..=3003)
 pub const T_DONORDRIVE_DONATION: u32 = 3001;

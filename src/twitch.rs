@@ -216,8 +216,6 @@ pub const T_REWARD_REDEMPTION: u32 = 112;
 pub const T_REWARD_CREATED: u32 = 113;
 pub const T_REWARD_UPDATED: u32 = 114;
 pub const T_REWARD_DELETED: u32 = 115;
-pub const T_COMMUNITY_GOAL_CONTRIBUTION: u32 = 116;
-pub const T_COMMUNITY_GOAL_ENDED: u32 = 117;
 pub const T_STREAM_UPDATE: u32 = 118;
 pub const T_POLL_CREATED: u32 = 125;
 pub const T_POLL_UPDATED: u32 = 126;
@@ -318,8 +316,6 @@ pub const T_SHARED_CHAT_USER_TIMED_OUT: u32 = 492;
 pub const T_SHARED_CHAT_USER_UNTIMED_OUT: u32 = 493;
 pub const T_SHARED_CHAT_MESSAGE_DELETED: u32 = 494;
 pub const T_SUSPICIOUS_USER_MESSAGE: u32 = 495;
-pub const T_MODIVERSARY: u32 = 497;
-pub const T_SHARED_MODIVERSARY: u32 = 498;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]

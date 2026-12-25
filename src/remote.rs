@@ -11,15 +11,6 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-// Sub-action IDs
-pub const S_DISCORD_WEBHOOK: u64 = 7001;
-pub const S_IFTTT_BASIC: u64 = 8001;
-pub const S_IFTTT_ADVANCED: u64 = 8002;
-pub const S_PRONOUNS_ADD_FOR_USER: u64 = 15001;
-pub const S_REMOTE_SEND_TRIGGER: u64 = 20001;
-pub const S_REMOTE_SEND_SIGNAL: u64 = 20002;
-pub const S_REMOTE_WAIT_FOR_SIGNAL: u64 = 20003;
-
 // Trigger IDs
 pub const T_REMOTE_CONNECTED: u32 = 29001;
 pub const T_REMOTE_DISCONNECTED: u32 = 29002;
