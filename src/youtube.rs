@@ -109,7 +109,6 @@ pub const T_YT_MEMBER_MILESTONE: u32 = 4009;
 pub const T_YT_SPONSOR_ONLY_STARTED: u32 = 4010;
 pub const T_YT_SPONSOR_ONLY_ENDED: u32 = 4011;
 pub const T_YT_STATISTICS_UPDATED: u32 = 4012;
-pub const T_YT_BROADCAST_UPDATED: u32 = 4013;
 pub const T_YT_MEMBERSHIP_GIFT: u32 = 4014;
 pub const T_YT_GIFT_MEMBERSHIP_RECEIVED: u32 = 4015;
 pub const T_YT_FIRST_WORDS: u32 = 4016;
@@ -117,8 +116,6 @@ pub const T_YT_PRESENT_VIEWERS: u32 = 4017;
 pub const T_YT_NEW_SUBSCRIBER: u32 = 4018;
 pub const T_YT_BROADCAST_MONITORING_STARTED: u32 = 4019;
 pub const T_YT_BROADCAST_MONITORING_ENDED: u32 = 4020;
-pub const T_YT_BROADCAST_ADDED: u32 = 4021;
-pub const T_YT_BROADCAST_REMOVED: u32 = 4022;
 pub const T_YT_SEVENTV_EMOTE_ADDED: u32 = 4023;
 pub const T_YT_SEVENTV_EMOTE_REMOVED: u32 = 4024;
 pub const T_YT_BTTV_EMOTE_ADDED: u32 = 4025;
@@ -127,10 +124,8 @@ pub const T_YT_POLL_CLOSED: u32 = 4027;
 pub const T_YT_POLL_STARTED: u32 = 4028;
 pub const T_YT_POLL_UPDATED: u32 = 4029;
 pub const T_YT_JEWELS_GIFTED: u32 = 4030;
-pub const T_YT_USER_TIMEDOUT: u32 = 4031;
 
 pub const YOUTUBE_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
-pub const YOUTUBE_INNERTUBE_URL: &str = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat";
 
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
@@ -379,8 +374,6 @@ pub enum YouTubeCmd {
     Connect,
     /// The live video being read ("" when none).
     LiveVideo(oneshot::Sender<String>),
-    /// The channel's live broadcast, else its next one, as (video id, title).
-    NextBroadcast(oneshot::Sender<Result<Option<(String, String)>, String>>),
     /// One Data API GET as the broadcaster (path and query under /youtube/v3), the JSON answer.
     Api {
         path: String,
@@ -695,12 +688,6 @@ impl YouTubeHandle {
         Ok(self.live_page().await?.0)
     }
 
-    /// The channel's live broadcast, else its next one (scheduled, or the ready one its next live
-    /// uses), as (video id, title); None when there is neither.
-    pub async fn next_broadcast(&self) -> Result<Option<(String, String)>, String> {
-        ask(&self.tx, REPLY_ERRORS, YouTubeCmd::NextBroadcast).await
-    }
-
     /// One Data API read as the broadcaster: `path` is under /youtube/v3, with its query
     /// (`videos?part=snippet&id=x`). Each read costs 1 unit of quota.
     pub async fn api(&self, path: &str) -> Result<Value, String> {
@@ -804,9 +791,6 @@ pub fn start(engine: Rc<Engine>, cfg: &Arc<watch::Sender<Config>>) -> YouTubeHan
             match cmd {
                 YouTubeCmd::LiveVideo(resp) => {
                     let _ = resp.send(runner.live.borrow().0.clone());
-                }
-                YouTubeCmd::NextBroadcast(resp) => {
-                    let _ = resp.send(find_next_broadcast(&runner.engine, &runner.cfg).await);
                 }
                 YouTubeCmd::Api { path, resp } => {
                     let _ = resp.send(api_get(&runner.engine, &runner.cfg, &path).await);
@@ -1976,7 +1960,8 @@ async fn oauth_broadcast_hint(
 /// Failed reads in a row before a chat session is given up and looked up again.
 const RETRIES: u32 = 8;
 
-pub async fn read_chat(
+#[cfg(test)]
+async fn read_chat(
     engine: &Rc<Engine>,
     cfg: &Arc<watch::Sender<Config>>,
     connected: &Arc<AtomicBool>,

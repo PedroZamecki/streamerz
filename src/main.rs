@@ -1356,7 +1356,7 @@ fn mark_setup_done(value: &mut serde_json::Value) -> bool {
     true
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn load_from(path: &Path) -> Config {
     let (config, corrupt) = load_from_with_report(path);
     if let Some(corrupt) = corrupt {
