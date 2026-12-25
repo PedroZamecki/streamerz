@@ -442,12 +442,13 @@ impl Frontend {
         }
         send(request);
     }
-    /// The number the page on screen came with, 0 when it is not the one wanted.
+    /// The number the page on screen came with, 0 when it is not the one wanted, or when a row is still to be
+    /// picked in it: "the same" would bring no rows to find it in.
     fn held_print(&self) -> u64 {
         let shown = self.data["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str());
         self.data["print"]
             .as_u64()
-            .filter(|_| shown && !self.leaving)
+            .filter(|_| shown && !self.leaving && self.find_row.is_none())
             .unwrap_or(0)
     }
     /// The request that reads `page` (its model when the core has one).
