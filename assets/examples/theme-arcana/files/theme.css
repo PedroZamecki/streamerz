@@ -50,7 +50,7 @@ address img { width:34px; height:34px; padding:3px; background:var(--bone); bord
 time { position:absolute; left:1130px; top:884px; width:630px; font:120px/1.2 var(--display); font-variant-numeric:tabular-nums; color:var(--bone); text-shadow:0 0 40px var(--second) }
 /* The candle burns down with the countdown. */
 .candle { --left:.3; position:absolute; left:985px; top:752px; width:120px; height:260px }
-.wax { position:absolute; left:26px; width:68px; bottom:20px; height:calc(26px + 150px*var(--left)); border-radius:16px 20px 4px 4px; background:linear-gradient(90deg,#c9b48c,#fdf3d8 35%,#e6d2a6 70%,#a98d5c); transition:height 1s linear }
+.wax { position:absolute; left:26px; width:68px; bottom:20px; height:calc(26px + 150px*var(--left)); border-radius:16px 20px 4px 4px; background:linear-gradient(90deg,#c9b48c,#fdf3d8 35%,#e6d2a6 70%,#a98d5c); transition:height 1s steps(4) }
 .wax::after { content:""; position:absolute; left:-5px; top:8px; width:15px; height:44%; border-radius:9px; background:#f6e9c8 }
 .wax i { position:absolute; left:32px; top:-14px; width:4px; height:18px; background:#2a1a10 }
 .wax b { position:absolute; left:16px; top:-70px; width:36px; height:64px; border-radius:50% 50% 48% 48%/68% 68% 32% 32%; background:radial-gradient(60% 45% at 50% 78%,#5f86c988,transparent),radial-gradient(closest-side at 50% 68%,#fff,#ffe28a 45%,#f79a2d); box-shadow:0 0 60px 26px #ffb54a66; transform-origin:50% 100%; animation:flame 1.7s ease-in-out infinite }
