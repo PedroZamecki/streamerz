@@ -3,198 +3,107 @@
 //! when unpacked). They are there to be added, read and changed.
 
 use crate::package::{self, Package};
+use streamerz_common::pack::Pack;
 
 pub struct Example {
     /// Its folder in `assets/examples`.
     pub slug: &'static str,
-    files: &'static [(&'static str, &'static [u8])],
+    /// Made with the kit (`assets/examples/kit`): every page is the kit's one page, which reads its own name from the
+    /// address, and only the look (theme.js, theme.css and its pictures) is in the folder. These are the pages it has
+    /// besides [`PAGES`].
+    kit: Option<&'static [&'static str]>,
 }
 
-macro_rules! example {
-    // With actions: the folder also has an `actions.json` (the group's actions and commands).
-    ($slug:literal, actions $(, $file:literal)*) => {
-        Example {
-            slug: $slug,
-            files: &[
-                ("template.json", include_bytes!(concat!("../assets/examples/", $slug, "/template.json"))),
-                $((concat!("files/", $file), include_bytes!(concat!("../assets/examples/", $slug, "/files/", $file))),)*
-                ("actions.json", include_bytes!(concat!("../assets/examples/", $slug, "/actions.json"))),
-            ],
-        }
-    };
-    ($slug:literal $(, $file:literal)*) => {
-        Example {
-            slug: $slug,
-            files: &[
-                ("template.json", include_bytes!(concat!("../assets/examples/", $slug, "/template.json"))),
-                $((concat!("files/", $file), include_bytes!(concat!("../assets/examples/", $slug, "/files/", $file))),)*
-            ],
-        }
-    };
+const fn example(slug: &'static str) -> Example {
+    Example { slug, kit: None }
 }
 
-// Each theme installs as a self-contained set of browser sources.
-macro_rules! theme {
-    ($slug:literal) => {
-        example!(
-            $slug,
-            "background.html",
-            "starting.html",
-            "brb.html",
-            "ending.html",
-            "frame.html",
-            "corner.html",
-            "labels.html",
-            "alerts.html",
-            "chat.html",
-            "background-vertical.html",
-            "starting-vertical.html",
-            "brb-vertical.html",
-            "ending-vertical.html",
-            "frame-vertical.html",
-            "corner-vertical.html",
-            "labels-vertical.html",
-            "alerts-vertical.html",
-            "chat-vertical.html",
-            "scenes.json",
-            "theme.js",
-            "theme.css",
-            "sky.js",
-            "instagram.svg",
-            "x.svg"
-        )
-    };
+const fn set(slug: &'static str, more_pages: &'static [&'static str]) -> Example {
+    Example {
+        slug,
+        kit: Some(more_pages),
+    }
 }
 
-// A set made with the kit: every page is the kit's one page, which reads its own name from the address. Only the
-// look (theme.js, theme.css and its pictures) is in the set's folder.
-macro_rules! set {
-    ($slug:literal, pages $extra:tt $(, $file:literal)*) => {
-        set!(@ $slug, ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", "background-vertical", "starting-vertical", "brb-vertical", "ending-vertical", "frame-vertical", "corner-vertical", "labels-vertical", "alerts-vertical", "chat-vertical"], $extra, [$($file),*])
-    };
-    ($slug:literal $(, $file:literal)*) => {
-        set!(@ $slug, ["background", "starting", "brb", "ending", "frame", "corner", "labels", "alerts", "chat", "background-vertical", "starting-vertical", "brb-vertical", "ending-vertical", "frame-vertical", "corner-vertical", "labels-vertical", "alerts-vertical", "chat-vertical"], [], [$($file),*])
-    };
-    (@ $slug:literal, [$($page:literal),*], [$($more:literal),*], [$($file:literal),*]) => {
-        Example {
-            slug: $slug,
-            files: &[
-                ("template.json", include_bytes!(concat!("../assets/examples/", $slug, "/template.json"))),
-                $((concat!("files/", $page, ".html"), include_bytes!("../assets/examples/kit/page.html")),)*
-                $((concat!("files/", $more, ".html"), include_bytes!("../assets/examples/kit/page.html")),)*
-                ("files/kit.js", include_bytes!("../assets/examples/kit/kit.js")),
-                ("files/kit.css", include_bytes!("../assets/examples/kit/kit.css")),
-                ("files/scenes.json", include_bytes!("../assets/examples/kit/scenes.json")),
-                ("files/instagram.svg", include_bytes!("../assets/examples/kit/instagram.svg")),
-                ("files/x.svg", include_bytes!("../assets/examples/kit/x.svg")),
-                $((concat!("files/", $file), include_bytes!(concat!("../assets/examples/", $slug, "/files/", $file))),)*
-            ],
-        }
-    };
-}
+/// The pages of every set, each also as `<name>-vertical`.
+const PAGES: &[&str] = &[
+    "background",
+    "starting",
+    "brb",
+    "ending",
+    "frame",
+    "corner",
+    "labels",
+    "alerts",
+    "chat",
+];
 
 /// In the order they are listed: the simplest to read first.
 pub const ALL: &[Example] = &[
-    example!("clock", "index.html"),
-    example!("subathon", actions, "index.html"),
-    example!("viewers", "index.html"),
-    example!("ad", "index.html"),
-    example!("now-playing", "index.html"),
-    example!("chat", "index.html"),
-    example!("danmaku", "index.html"),
-    example!("alerts", "index.html"),
-    example!("alert-box", "index.html", "img/star.svg"),
-    example!("emote-wall", "index.html"),
-    example!("top-gifters", actions, "index.html"),
-    example!("credits", "index.html"),
-    example!("song-queue", "index.html"),
-    example!("tiktok-gifts", "index.html"),
-    example!("poll", actions, "index.html", "dock.html"),
-    example!("wheel", actions, "index.html"),
-    example!("chat-dock", "index.html"),
-    example!("goal", "index.html"),
-    example!("starting-soon", "index.html", "img/background.svg"),
-    example!("control-dock", actions, "dock.html", "banner.html"),
-    example!("countdown-to", "index.html"),
-    example!("scene-banner", "index.html"),
-    example!("sound-board", "dock.html", "player.html"),
-    example!("chat-aloud", "index.html"),
-    example!(
-        "studio",
-        "chat.html",
-        "alerts.html",
-        "frame.html",
-        "index.html",
-        "studio.js",
-        "style.css",
-        "CREDITS.txt",
-        "gilt.webp",
-        "velvet.webp",
-        "beading.webp",
-        "athena.webp",
-        "apollo.webp",
-        "lion.webp",
-        "brass.webp",
-        "logs.png",
-        "plants.png",
-        "plants-right.png",
-        "planks.png",
-        "chain.png",
-        "flower.png",
-        "gem.png",
-        "cake.png",
-        "sword.png",
-        "coin.png"
-    ),
-    set!(
-        "theme-doodles",
-        "theme.js",
-        "theme.css",
-        "CREDITS.txt",
-        "cursor.svg",
-        "doodles.json"
-    ),
-    set!(
-        "theme-naturalist",
-        "theme.js",
-        "theme.css",
-        "CREDITS.txt",
-        "amanita.webp",
-        "bird.webp",
-        "blue.webp",
-        "coreopsis.webp",
-        "crumpled.webp",
-        "nemophila.webp",
-        "pineapple.webp",
-        "plain.webp",
-        "poppy.webp",
-        "roses.webp",
-        "teal.webp"
-    ),
-    set!(
-        "theme-arcana",
-        "theme.js",
-        "theme.css",
-        "CREDITS.txt",
-        "ace.webp",
-        "chariot.webp",
-        "cups.webp",
-        "empress.webp",
-        "fool.webp",
-        "hermit.webp",
-        "magician.webp",
-        "moon.webp",
-        "priestess.webp",
-        "raven.webp",
-        "six.webp",
-        "strength.webp",
-        "wands.webp"
-    ),
-    set!("theme-tiny-town", pages ["townsfolk", "townsfolk-vertical"], "theme.js", "theme.css", "CREDITS.txt", "tiles.png"),
-    theme!("theme-matrix"),
-    theme!("theme-afterglow"),
-    theme!("theme-meadow"),
+    example("clock"),
+    example("subathon"),
+    example("viewers"),
+    example("ad"),
+    example("now-playing"),
+    example("chat"),
+    example("danmaku"),
+    example("alerts"),
+    example("alert-box"),
+    example("emote-wall"),
+    example("top-gifters"),
+    example("credits"),
+    example("song-queue"),
+    example("tiktok-gifts"),
+    example("poll"),
+    example("wheel"),
+    example("chat-dock"),
+    example("goal"),
+    example("starting-soon"),
+    example("control-dock"),
+    example("countdown-to"),
+    example("scene-banner"),
+    example("sound-board"),
+    example("chat-aloud"),
+    example("studio"),
+    set("theme-doodles", &[]),
+    set("theme-naturalist", &[]),
+    set("theme-arcana", &[]),
+    set("theme-tiny-town", &["townsfolk"]),
+    example("theme-matrix"),
+    example("theme-afterglow"),
+    example("theme-meadow"),
 ];
+
+// `PICTURES`: every picture of the folders (slug, path in the folder, contents), found by build.rs.
+include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+
+/// All the other files of the folders, a group for each.
+static TEXTS: Pack = Pack(include_bytes!(concat!(env!("OUT_DIR"), "/examples.pack")));
+
+impl Example {
+    /// Its files, by their path in the folder.
+    fn files(&self) -> Vec<(String, Vec<u8>)> {
+        let mut files = TEXTS.group(self.slug);
+        files.extend(
+            PICTURES
+                .iter()
+                .filter(|(slug, ..)| *slug == self.slug)
+                .map(|(_, name, bytes)| (name.to_string(), bytes.to_vec())),
+        );
+        let Some(more) = self.kit else { return files };
+        for (name, bytes) in TEXTS.group("kit") {
+            if name != "page.html" {
+                files.push((format!("files/{name}"), bytes));
+                continue;
+            }
+            for page in PAGES.iter().chain(more) {
+                files.push((format!("files/{page}.html"), bytes.clone()));
+                files.push((format!("files/{page}-vertical.html"), bytes.clone()));
+            }
+        }
+        files
+    }
+}
 
 /// The last bundled Chat pages shipped before package imports recorded file digests.
 pub(crate) fn prior_file_digest(id: &str, version: &str, file: &str) -> Option<&'static str> {
@@ -211,12 +120,7 @@ pub fn package(slug: &str) -> Result<Package, String> {
         .iter()
         .find(|e| e.slug == slug)
         .ok_or_else(|| format!("no example named {slug}"))?;
-    let entries: Vec<(String, Vec<u8>)> = example
-        .files
-        .iter()
-        .map(|(name, bytes)| (name.to_string(), bytes.to_vec()))
-        .collect();
-    package::unpacked(&entries)
+    package::unpacked(&example.files())
 }
 
 #[cfg(test)]
@@ -272,9 +176,9 @@ mod tests {
             assert!(!t.pages.is_empty(), "{}", example.slug);
             // Every setting is used by a page or an action, so none is there for nothing.
             let html: String = example
-                .files
+                .files()
                 .iter()
-                .filter(|(name, _)| name.ends_with(".html") || name.ends_with(".js") || *name == "actions.json")
+                .filter(|(name, _)| name.ends_with(".html") || name.ends_with(".js") || name == "actions.json")
                 .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
                 .collect();
             for v in &p.meta.variables {
@@ -291,7 +195,7 @@ mod tests {
             let (group, unsupported) = package::install(&mut c, &p).unwrap();
             assert!(unsupported.is_empty());
             // The ones with actions come connected to them; the rest make no group of actions.
-            let with_actions = example.files.iter().any(|f| f.0 == "actions.json");
+            let with_actions = example.files().iter().any(|f| f.0 == "actions.json");
             assert_eq!(c.actions.actions.iter().any(|a| a.group == group), with_actions);
             assert_eq!(groups::listed(&c, &group), with_actions, "{}", example.slug);
             // A command comes with the action it starts.

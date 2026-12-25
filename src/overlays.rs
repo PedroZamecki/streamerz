@@ -1178,7 +1178,7 @@ pub const BUILT_IN: &str = "-";
 fn built_in(name: &str) -> Option<Served> {
     // The guide (docs/OVERLAYS.md, as the MCP tool `guide` gives it), drawn as a page.
     if name == "guide" {
-        let text = serde_json::to_string(crate::docs::guide("OVERLAYS")?)
+        let text = serde_json::to_string(&crate::docs::guide("OVERLAYS")?)
             .ok()?
             .replace("</", "<\\/");
         let page = include_str!("../assets/overlays/guide.html").replace("__GUIDE__", &text);

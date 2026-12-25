@@ -143,6 +143,8 @@ windows-sys = { workspace = true, features = [
 
 [build-dependencies]
 embed-resource = "3.0.11"
+# Packs the guides and the examples (build.rs).
+flate2 = { workspace = true }
 
 [dev-dependencies]
 # Its tests read numbers and dates the same on every machine (fmt::locale).
