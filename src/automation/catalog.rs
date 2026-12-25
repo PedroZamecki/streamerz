@@ -230,8 +230,6 @@ pub fn trigger_categorize(name: &str) -> String {
     // Inputs & MIDI
     else if name.starts_with("Midi") {
         "Inputs & MIDI/MIDI Controller".into()
-    } else if name.starts_with("SpeechToText") {
-        "Inputs & MIDI/Voice Control".into()
     } else if name.starts_with("Key") || name.starts_with("Mouse") || name.starts_with("Input") {
         "Inputs & MIDI/Hotkeys & Mouse".into()
     }
