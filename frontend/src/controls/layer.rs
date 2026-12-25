@@ -2,7 +2,10 @@
 //! order). GPUI hands a press to every element under the pointer that listens, from the front back, until
 //! one stops it; and a panel that closes "on a press outside" measures its own rectangle, not what is in
 //! front of it. These keep one press to one thing everywhere.
-use gpui_kit::{div, App, Div, InteractiveElement, MouseButton, MouseDownEvent, Styled, Window};
+use gpui_kit::{
+    div, px, AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId, InteractiveElement,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Position, Style, Styled, Window,
+};
 
 /// Something that sits over or inside another thing that takes clicks: a line's hover bar over the
 /// sender's name, a button in a table row that selects on a click and edits on a double click.
@@ -27,6 +30,94 @@ pub fn dismiss_layer(on_dismiss: impl Fn(&mut Window, &mut App) + 'static) -> Di
         .absolute()
         .inset_0()
         .on_any_mouse_down(move |_: &MouseDownEvent, window, cx| on_dismiss(window, cx))
+}
+
+type Build = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;
+
+/// What a row shows only while the pointer is over it (its buttons, hidden the rest of the time): built only
+/// then, so a list of many rows doesn't build and lay out every row's on every draw. It lies over the
+/// element it is put in, and what `build` gives still hides itself (`invisible` with a `group_hover`), as
+/// something in front may have the pointer.
+pub struct OnHover {
+    /// Built wherever the pointer is: something of it is open.
+    kept: bool,
+    build: Option<Build>,
+}
+impl OnHover {
+    pub fn new(kept: bool, build: impl FnOnce(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        Self {
+            kept,
+            build: Some(Box::new(build)),
+        }
+    }
+}
+impl IntoElement for OnHover {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+impl Element for OnHover {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Style::default()
+        };
+        let edge = px(0.).into();
+        (style.inset.top, style.inset.right) = (edge, edge);
+        (style.inset.bottom, style.inset.left) = (edge, edge);
+        (window.request_layout(style, None, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if !self.kept && !bounds.contains(&window.mouse_position()) {
+            return None;
+        }
+        let inside = (self.build.take()?)(window, cx);
+        let mut inside = div()
+            .relative()
+            .w(bounds.size.width)
+            .h(bounds.size.height)
+            .child(inside)
+            .into_any_element();
+        inside.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+        Some(inside)
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        inside: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(inside) = inside {
+            inside.paint(window, cx);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "test-support"))]
