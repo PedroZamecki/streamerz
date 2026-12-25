@@ -5,9 +5,10 @@
 
 use crate::model::{Action, Obj};
 use crate::types::{name, SUB_ACTIONS, TRIGGERS};
-use crate::vars::{self, auto_type, text};
+use crate::vars::{self, auto_type, text, Names};
 use crate::Config;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -295,6 +296,7 @@ pub struct Engine {
     /// Writes the config (a no-op in tests).
     save: fn(&Config),
     st: RefCell<State>,
+    group_settings: RefCell<Option<GroupSettings>>,
     /// WebSocket connections listening to events.
     hub: RefCell<Vec<events::Listener>>,
     twitch: RefCell<Option<crate::twitch::TwitchHandle>>,
@@ -376,20 +378,30 @@ struct Ctx {
 /// The action's arguments plus its group's settings as `group.name`. A text setting with variables in
 /// it (a reply such as `@%user% added %spotifyTitle%`) is filled in once, with this run's arguments;
 /// what the variables hold is never read as variables again.
-fn group_args<'a>(ctx: &'a Ctx, c: &crate::Config) -> std::borrow::Cow<'a, Obj> {
-    let values = crate::groups::values(c, &ctx.group);
-    if values.is_empty() {
-        return std::borrow::Cow::Borrowed(&ctx.args);
-    }
-    let mut args = ctx.args.clone();
-    for (name, value) in values {
-        let value = match value {
-            Value::String(t) if t.contains('%') => Value::String(vars::expand(&t, &ctx.args, &c.globals)),
-            v => v,
+struct Grouped<'a> {
+    args: &'a Obj,
+    group: &'a Obj,
+    globals: &'a Obj,
+}
+
+impl vars::Names for Grouped<'_> {
+    fn value(&self, name: &str) -> Option<Cow<'_, Value>> {
+        let Some(setting) = name.strip_prefix("group.").and_then(|name| self.group.get(name)) else {
+            return self.args.value(name);
         };
-        args.insert(format!("group.{name}"), value);
+        Some(match setting {
+            Value::String(t) if t.contains('%') => Cow::Owned(vars::expand(t, self.args, self.globals).into()),
+            v => Cow::Borrowed(v),
+        })
     }
-    std::borrow::Cow::Owned(args)
+}
+
+/// The settings of the group whose texts were filled in last, until any setting changes: working them out
+/// takes reading the group's whole declaration, and each text of a run asks for them.
+struct GroupSettings {
+    changes: watch::Receiver<Config>,
+    group: String,
+    values: Rc<Obj>,
 }
 
 use crate::ports::Fut;
@@ -761,6 +773,7 @@ impl Engine {
                 dev_out: dev_mode(std::env::var_os("STREAMERZ_DEV").as_deref()).then(Vec::new),
                 ..Default::default()
             }),
+            group_settings: RefCell::default(),
             hub: RefCell::default(),
             twitch: RefCell::default(),
             obs: RefCell::default(),
@@ -1416,12 +1429,25 @@ impl Engine {
     }
 
     fn expand(&self, ctx: &Ctx, t: &str) -> String {
+        self.fill(ctx, t, vars::expand)
+    }
+
+    fn simple(&self, ctx: &Ctx, t: &str) -> String {
+        self.fill(ctx, t, vars::simple)
+    }
+
+    fn fill(&self, ctx: &Ctx, t: &str, with: fn(&str, &dyn Names, &Obj) -> String) -> String {
         let c = self.cfg.borrow();
         if !t.contains("%group.") {
-            return vars::expand(t, &ctx.args, &c.globals);
+            return with(t, &ctx.args, &c.globals);
         }
-        let args = group_args(ctx, &c);
-        vars::expand(t, &args, &c.globals)
+        let group = self.group_settings(&c, &ctx.group);
+        let names = Grouped {
+            args: &ctx.args,
+            group: &group,
+            globals: &c.globals,
+        };
+        with(t, &names, &c.globals)
     }
 
     fn duration_number(&self, ctx: &Ctx, object: &Obj, key: &str) -> f64 {
@@ -1437,13 +1463,20 @@ impl Engine {
         }
     }
 
-    fn simple(&self, ctx: &Ctx, t: &str) -> String {
-        let c = self.cfg.borrow();
-        if !t.contains("%group.") {
-            return vars::simple(t, &ctx.args, &c.globals);
+    fn group_settings(&self, c: &Config, group: &str) -> Rc<Obj> {
+        let mut kept = self.group_settings.borrow_mut();
+        if let Some(kept) = kept.as_ref() {
+            if kept.group == group && !kept.changes.has_changed().unwrap_or(true) {
+                return kept.values.clone();
+            }
         }
-        let args = group_args(ctx, &c);
-        vars::simple(t, &args, &c.globals)
+        let values = Rc::new(crate::groups::values(c, group));
+        *kept = Some(GroupSettings {
+            changes: self.cfg.subscribe(),
+            group: group.to_owned(),
+            values: values.clone(),
+        });
+        values
     }
 
     /// Fire a trigger: every enabled action with an enabled trigger of this type that `matches`
@@ -2724,6 +2757,19 @@ pub(crate) mod tests {
             };
             assert_eq!(e.expand(&second, "%group.count%"), "12");
             assert_eq!(e.expand(&other, "%group.count%"), "%group.count%");
+            // What is kept between texts follows every change, one the window makes too, and a text setting
+            // is filled in with the arguments of the run that asks.
+            assert_eq!(e.expand(&second, "%group.count%"), "12");
+            e.config_sender()
+                .send_modify(|c| c.action_group_variables["one"]["count"] = "%who% won".into());
+            let third = Ctx {
+                args: obj(json!({"who": "Ana"})),
+                group: "one".into(),
+            };
+            assert_eq!(e.expand(&second, "%group.count%"), "%who% won");
+            assert_eq!(e.simple(&third, "%group.count% %group.no%"), "Ana won %group.no%");
+            e.config_sender()
+                .send_modify(|c| c.action_group_variables["one"]["count"] = 12.into());
             let saved = serde_json::to_value(&*e.config()).unwrap();
             let restored: crate::Config = serde_json::from_value(saved).unwrap();
             assert_eq!(restored.action_group_variables["one"]["count"], 12);
