@@ -922,7 +922,8 @@ impl Form {
     }
 
     /// Sends a button's request; one that wants the form's value (Play a sound) gets it, and one
-    /// that fills a field from its async reply (`fillField`) locks the form until the reply returns.
+    /// that fills a field from its async reply (`fillField`), or waits for one that may change the
+    /// button itself (`wait`), locks the form until the reply returns.
     fn press(&mut self, index: usize, press: &Value, cx: &mut Context<Self>) {
         if self.pending {
             return;
@@ -934,7 +935,7 @@ impl Form {
         if press["withValue"] == true {
             request["value"] = Value::Object(self.by_key(cx));
         }
-        if press["fillField"].is_string() {
+        if press["fillField"].is_string() || press["wait"] == true {
             request["id"] = sub_route(&self.route, &format!("press:{index}")).into();
             self.pending = true;
             self.busy_button = Some(index);
@@ -953,6 +954,13 @@ impl Form {
             self.error = Some(err);
             cx.notify();
             return;
+        }
+        // The button after what it did: another note, another label, or none.
+        if let Some(now) = reply["field"].as_object() {
+            if let Some(field) = self.model["fields"][index].as_object_mut() {
+                field.extend(now.clone());
+            }
+            self.fields[index] = Field::Button(now.get("press").cloned().unwrap_or_default());
         }
         let press = &self.model["fields"][index]["press"];
         if let Some(field_key) = press["fillField"].as_str() {
@@ -1893,20 +1901,42 @@ impl Form {
                     model["buttonLabel"].as_str().unwrap_or(&label).to_owned()
                 };
                 let icon = model["widget"]["icon"].as_str().unwrap_or("zap").to_owned();
+                // What the button is about, over it; a note alone when there is nothing to press.
+                let note = model["note"].as_str().filter(|note| !note.is_empty());
+                let width = (f32::from(window.viewport_size().width).min(560.) - 80. - 150. - SPACE_SM).max(100.);
+                let mut height = note.map_or(0., |note| wrapped(note, LINE_CAPTION, width));
+                let alone = press.is_null() && note.is_some();
+                if !alone {
+                    height += CONTROL_HEIGHT + if note.is_some() { SPACE_XS } else { 0. };
+                }
+                let note = note.map(|note| {
+                    div()
+                        .text_size(px(FONT_CAPTION))
+                        .line_height(px(LINE_CAPTION))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note.to_owned())
+                });
                 (
                     div()
                         .flex()
-                        .child(
-                            Button::new(("field-button", index))
-                                .small()
-                                .h(px(CONTROL_HEIGHT))
-                                .icon(gpui_kit::component::Icon::empty().path(format!("icons/{icon}.svg")))
-                                .label(text)
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |form, _, _, cx| form.press(index, &press, cx))),
-                        )
+                        .flex_col()
+                        .items_start()
+                        .gap(px(SPACE_XS))
+                        .min_w_0()
+                        .children(note)
+                        .when(!alone, |field| {
+                            field.child(
+                                Button::new(("field-button", index))
+                                    .small()
+                                    .h(px(CONTROL_HEIGHT))
+                                    .icon(gpui_kit::component::Icon::empty().path(format!("icons/{icon}.svg")))
+                                    .label(text)
+                                    .disabled(self.pending)
+                                    .on_click(cx.listener(move |form, _, _, cx| form.press(index, &press, cx))),
+                            )
+                        })
                         .into_any_element(),
-                    CONTROL_HEIGHT,
+                    height,
                 )
             }
             Field::Bool(_) => unreachable!(),
@@ -2926,6 +2956,38 @@ mod tests {
                 window.render_frame(cx);
                 assert!(!form.read(cx).pending);
                 assert!(form.read(cx).error.is_some());
+            })
+            .unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn a_button_shows_what_it_changed_and_a_note_can_stand_alone(cx: &mut TestAppContext) {
+            let press = json!({"wait": true, "request": {"request": "StreamerzInputAccess"}});
+            let model = json!({"title": "Mouse Click", "fields": [
+                {"key": "", "label": "Access", "widget": {"kind": "button"}, "note": "Not yet.",
+                 "buttonLabel": "Allow", "busyLabel": "Waiting", "press": press}]});
+            let (window, form) = open_form(model, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                form.update(cx, |form, cx| form.press(0, &press, cx));
+                window.render_frame(cx);
+                assert!(form.read(cx).pending, "the form waits for the answer");
+                // Refused: the button stays, to try again.
+                form.update(cx, |form, cx| {
+                    form.press_reply(0, &json!({"status": "error", "error": "Cancelled"}), window, cx)
+                });
+                window.render_frame(cx);
+                assert!(!form.read(cx).pending && form.read(cx).error.is_some());
+                assert_eq!(form.read(cx).model["fields"][0]["buttonLabel"], "Allow");
+                form.update(cx, |form, cx| {
+                    let now = json!({"note": "Works.", "press": null, "buttonLabel": null});
+                    form.press_reply(0, &json!({"status": "ok", "field": now}), window, cx)
+                });
+                window.render_frame(cx);
+                let form = form.read(cx);
+                assert_eq!(form.model["fields"][0]["note"], "Works.");
+                assert!(matches!(&form.fields[0], Field::Button(press) if press.is_null()));
+                assert!(form.changes(cx).is_empty());
             })
             .unwrap();
         }

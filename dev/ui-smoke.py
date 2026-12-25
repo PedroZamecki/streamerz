@@ -81,6 +81,8 @@ def main():
         }))
         env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":99"), XDG_CONFIG_HOME=source, STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(smoke.PORT))
         env.pop("WAYLAND_DISPLAY", None)
+        # Mouse Click's form as Wayland has it, with its note and button.
+        env["XDG_SESSION_TYPE"] = "wayland"
         if on_windows:
             # Its settings, logs and pictures stay in the test's folder, away from an installed Streamerz.
             env.update(APPDATA=source, LOCALAPPDATA=source)
@@ -410,6 +412,19 @@ def main():
                                         time.sleep(.05)
                                     no_overflow(f"kick-{code}-{width}")
                                     shot(f"kick-{code}-{width}")
+                                    click(strings["dialogs.cancel"])
+                                # A key and a mouse button are picked, and the form says how they are caught here.
+                                for code, widget in (("16001", "parts"), ("16002", "pick")):
+                                    model = ws.ask({"request": "StreamerzEntityForm", "kind": "act:trigger_add", "actionId": action, "code": code, "id": "input-form"})
+                                    assert model["fields"][0]["widget"]["kind"] == widget and model["fields"][1]["note"], model
+                                    assert ui("form " + model["kind"]) == "ok"
+                                    deadline = time.monotonic() + 10
+                                    while not any("cancel-form" in e.get("path", "") for e in json.loads(ui("bounds "))):
+                                        if time.monotonic() >= deadline:
+                                            raise RuntimeError("input form did not open")
+                                        time.sleep(.05)
+                                    no_overflow(f"input-{code}-{width}")
+                                    shot(f"input-{code}-{width}")
                                     click(strings["dialogs.cancel"])
                             if page == "Accounts":
                                 click("Kick", stated=True)

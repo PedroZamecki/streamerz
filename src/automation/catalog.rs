@@ -483,8 +483,8 @@ not one you made). clipUrl holds the clip's address."
         14007 => "Fires when OBS Studio begins video recording.".into(),
         14008 => "Fires when OBS Studio stops video recording.".into(),
         15001 => "Fires when an incoming MIDI message (note or CC) is received from a device.".into(),
-        16001 => "Fires when its key combination is pressed, whichever program has focus. Set it by \
-            pressing the keys; on Wayland the desktop may ask you to allow it."
+        16001 => "Fires when its key combination is pressed, whichever program has focus. Pick its key \
+            and tick its modifiers; on Wayland the desktop may ask you to allow it."
             .into(),
         16002 => "Fires on a mouse click anywhere (mouse.button: 1 left, 2 right, 3 middle, 4 back, \
             5 forward). On Wayland, allow mouse access once in the trigger."

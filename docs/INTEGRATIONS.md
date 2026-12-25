@@ -99,7 +99,7 @@ server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
 
 - **Inputs & Hotkeys**: On Windows, the Keyboard Press sub-action sends a key and optional modifiers.
   Keyboard simulation is not implemented on Linux. Key Press and Mouse Click triggers, stored as Streamer.bot stores them (SharpHook's `keyCode` and `modifierMask`).
-  Set a trigger's keys by clicking **Keys** and pressing the combination. They work whichever program has
+  Pick a trigger's key in the list and tick Ctrl, Alt, Shift or Win. They work whichever program has
   focus, and listen only while an enabled action uses them:
   - Linux on X11: the X server gives both (key grabs and XInput2's clicks). Nothing to set up.
   - Linux on Wayland, keys: the desktop's Global Shortcuts portal (xdg-desktop-portal), with no root and no
@@ -117,8 +117,7 @@ server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
     touchpad's taps aren't clicks the device sees.
   - Windows: RegisterHotKey (a combination another program already holds can't be taken), and a mouse hook
     only while a Mouse Click trigger is used.
-  - Mouse Click's **Button** is caught like the keys: click the field, then click with the button you want
-    (or **Any button**). `mouse.button` is 1 left, 2 right, 3 middle, 4 back, 5 forward.
+  - Mouse Click's **Button** is one of the five, or **Any button**. `mouse.button` is 1 left, 2 right, 3 middle, 4 back, 5 forward.
 - **MIDI**: the MIDI Message trigger reads every input while an enabled action uses it, and the MIDI Out sub-actions send
   to the device they name. Linux uses the system's raw MIDI devices, Windows uses winmm.
 - **Voice Control**: retired in 1.6.0.

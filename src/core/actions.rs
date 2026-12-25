@@ -1215,13 +1215,30 @@ fn form_fields(config: &crate::Config, fields: &[F], item: &Obj) -> Vec<Value> {
                     value["widget"] = json!({"kind": "checks", "options": options});
                 }
                 W::Color => value["widget"] = json!({"kind": "color"}),
+                W::Keys => {
+                    let number = |key: &str| item.get(key).and_then(Value::as_i64).unwrap_or(0);
+                    let (widget, now) = crate::hotkeys::keys_field(number(key), number("modifierMask"));
+                    (value["widget"], value["value"]) = (widget, now);
+                }
+                W::MouseButton => {
+                    let names: Vec<&str> = (0..=5).map(crate::hotkeys::button_name).collect();
+                    value["widget"] = json!({"kind": "pick", "options": names});
+                }
+                W::Access(mouse) => {
+                    if let Value::Object(access) = crate::hotkeys::access_field(*mouse) {
+                        value
+                            .as_object_mut()
+                            .into_iter()
+                            .for_each(|field| field.extend(access.clone()));
+                    }
+                }
                 W::Who | W::Message(_) => {
                     value["widget"] = json!({"kind": "text"});
                     value["other"] = true.into();
                 }
                 _ => {}
             }
-            if key.is_empty() {
+            if key.is_empty() && !matches!(widget, W::Access(_)) {
                 value["hidden"] = true.into();
             }
             if let Some((list, strict)) = choices(config, widget) {
@@ -3368,6 +3385,71 @@ mod tests {
             assert_eq!(std::fs::read(file).unwrap(), b"\x89PNG\r\n\x1a\nbytes");
             assert!(node("Plain")["iconFile"].is_null());
             let _ = std::fs::remove_file(file);
+        });
+    }
+
+    #[test]
+    fn a_key_or_a_mouse_button_is_picked_in_the_triggers_form() {
+        crate::engine::tests::run(async {
+            let engine = crate::engine::tests::engine(json!({"actions": []}));
+            let action = add_action(&engine, "Work", "");
+            let id = action.strip_prefix("a:").unwrap().to_owned();
+            let form = |kind: &str, code: &str, item: &str| {
+                ask(
+                    &engine,
+                    json!({"request": "StreamerzEntityForm", "kind": kind, "actionId": id, "code": code, "itemId": item}),
+                )
+            };
+            let save = |form: &Value, item: &str, value: Value| {
+                ask(
+                    &engine,
+                    json!({"request": "StreamerzEditEntity", "kind": form["kind"], "itemId": item,
+                        "changes": [{"field": 0, "value": value}]}),
+                )
+            };
+            let trigger = |at: usize| Value::Object(engine.config().actions.actions[0].triggers[at].clone());
+
+            let keys = form("act:trigger_add", "16001", "");
+            let mut value = keys["fields"][0]["value"].clone();
+            assert_eq!(keys["fields"][0]["widget"]["kind"], "parts", "{keys}");
+            assert_eq!(value["key"], "");
+            assert_eq!(
+                save(&keys, "", value.clone())["status"],
+                "error",
+                "a combination needs a key"
+            );
+            value["ctrl"] = true.into();
+            value["shift"] = true.into();
+            value["key"] = "-4095".into();
+            let saved = save(&keys, "", value);
+            assert_eq!(saved["status"], "ok", "{saved}");
+            assert_eq!(trigger(0)["keyCode"], -4095);
+            assert_eq!(trigger(0)["modifierMask"], 3);
+            let item = saved["saved"].as_str().unwrap();
+            let again = form("act:trigger_edit", "", item);
+            let shown = &again["fields"][0]["value"];
+            assert_eq!(
+                shown,
+                &json!({"ctrl": true, "shift": true, "alt": false, "win": false, "key": "-4095"})
+            );
+            // An assistant sends the mask as it is saved.
+            assert_eq!(save(&again, item, json!({"key": 112, "modifiers": 8}))["status"], "ok");
+            assert_eq!(
+                (&trigger(0)["keyCode"], &trigger(0)["modifierMask"]),
+                (&json!(112), &json!(8))
+            );
+
+            let mouse = form("act:trigger_add", "16002", "");
+            assert_eq!(
+                mouse["fields"][0]["widget"]["options"].as_array().map(Vec::len),
+                Some(6)
+            );
+            assert_eq!(mouse["fields"][0]["value"], 0);
+            assert_eq!(save(&mouse, "", json!(2))["status"], "ok");
+            assert_eq!(trigger(1)["button"], 2);
+            // How it is caught here is said under the button, never saved.
+            assert!(mouse["fields"][1]["note"].as_str().is_some_and(|note| !note.is_empty()));
+            assert_ne!(mouse["fields"][1]["hidden"], true);
         });
     }
 

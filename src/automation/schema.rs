@@ -54,9 +54,9 @@ pub enum W {
     Map,
     /// A list of texts, one per line.
     Lines,
-    /// A key combination, captured: SharpHook's key code here, its modifier mask in `modifierMask`.
+    /// A key combination: SharpHook's key code here, its modifier mask in `modifierMask`.
     Keys,
-    /// A mouse button, caught by clicking it on the field (SharpHook's numbers; 0: any).
+    /// A mouse button (SharpHook's numbers; 0: any).
     MouseButton,
     /// Not a value (its key is empty): how this computer catches the Key Press (false) or Mouse Click
     /// (true) trigger, what it needs and why, with the button that gives or takes back the access.
@@ -115,7 +115,7 @@ impl W {
             CommandGroup => "command group name".into(),
             Map => "object of texts".into(),
             Lines => "list of texts".into(),
-            Keys => "key code (modifiers in modifierMask)".into(),
+            Keys => "an object: key (its code) and modifiers (a mask: 1 shift, 2 ctrl, 4 win, 8 alt)".into(),
             MouseButton => "mouse button: 0 any, 1 left, 2 right, 3 middle, 4 back, 5 forward".into(),
             Access(_) => "nothing (a note)".into(),
             Who => "text: a user name (%userName% is who started the action, %input0% a name typed after the command)"

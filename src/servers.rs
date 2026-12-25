@@ -2579,6 +2579,18 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
                 }
             }
         }
+        // It asks for the person's password, so only their own window can.
+        #[cfg(not(windows))]
+        "StreamerzInputAccess" => {
+            if !private_pipe || req["from"] == "mcp" || req["mcp"] == true {
+                error(&id, "StreamerzInputAccess is only available on the local window pipe")
+            } else {
+                match crate::hotkeys::change_access(req).await {
+                    Ok(fields) => ok(&id, fields),
+                    Err(message) => error(&id, &message),
+                }
+            }
+        }
         "StreamerzCoreAction"
             if req["domain"] == "overlays" && matches!(req["action"].as_str(), Some("test" | "send_open")) =>
         {

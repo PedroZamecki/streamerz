@@ -68,6 +68,7 @@ happens twice?
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
 | Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |
 | Hotkeys | Hyprland loads its settings again, the desktop's portal restarts | given to the desktop again |
+| Allow button of Key Press and Mouse Click (Wayland) | the password window is closed, or there is none to ask with | nothing changes, the form says so and the button stays; without polkit it asks in a terminal |
 | MIDI | plugged in later, or unplugged and back | listened to |
 | Sound devices | the sound server restarts | followed again |
 | Voices, sound devices and what plays, on Windows | the thread that asked Windows first ends | nothing is taken away: `com::start` keeps it for the whole program |
