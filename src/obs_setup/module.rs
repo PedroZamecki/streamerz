@@ -43,6 +43,10 @@ fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     Ok(Some(Sha256::digest(fs::read(path)?).into()))
 }
 
+fn is_face(package: &Option<Package>) -> bool {
+    package.as_ref().is_some_and(|p| p.manifest.id == addons::FACE.id)
+}
+
 fn inspect(root: &Path, package: Option<Package>, binary: Option<&[u8]>, disabled: bool) -> io::Result<Plan> {
     let file = |name: &str| {
         root.join("plugins")
@@ -50,14 +54,15 @@ fn inspect(root: &Path, package: Option<Package>, binary: Option<&[u8]>, disable
             .join("bin/64bit")
             .join(format!("{name}.{EXT}"))
     };
-    let target = file("streamerz-obs");
+    let face = is_face(&package);
+    let target = file(if face { "streamerz-face" } else { "streamerz-obs" });
     let legacy = file("streamerz-profiler");
     let backup = root.join("streamerz-backups");
     for dir in [target.parent().unwrap(), legacy.parent().unwrap(), &backup] {
         unlinked_dirs(root, dir)?;
     }
     let previous = digest(&target)?;
-    let profiler = digest(&legacy)?;
+    let profiler = if face { None } else { digest(&legacy)? };
     let current = previous.is_some() && previous == binary.map(|binary| Sha256::digest(binary).into());
     Ok(Plan {
         target,
@@ -118,13 +123,12 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
     if !compatible(version, minimum(package.as_ref()), max_major) {
         return Err("module.incompatible");
     }
+    let face = is_face(&package);
+    let module = if face { "streamerz-face" } else { "streamerz-obs" };
     let disabled = fs::read(obs.root.join("plugin_manager/modules.json"))
         .ok()
         .and_then(|data| serde_json::from_slice::<Vec<serde_json::Value>>(&data).ok())
-        .is_some_and(|rows| {
-            rows.iter()
-                .any(|m| m["module_name"] == "streamerz-obs" && m["enabled"] == false)
-        });
+        .is_some_and(|rows| rows.iter().any(|m| m["module_name"] == module && m["enabled"] == false));
     #[cfg(windows)]
     let root = std::env::var_os("ProgramData")
         .map(PathBuf::from)
@@ -143,7 +147,10 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
         .join("obs-studio");
     #[cfg(not(target_os = "linux"))]
     let modern = root.clone();
-    for name in ["streamerz-obs", "streamerz-profiler"] {
+    for name in [Some(module), (!face).then_some("streamerz-profiler")]
+        .into_iter()
+        .flatten()
+    {
         let path = modern.join("plugins").join(name).join(format!("{name}.{EXT}"));
         if unlinked(&path).map_err(|_| "module.unsafe")?.is_some() {
             return Err("module.ambiguous");
@@ -151,7 +158,7 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
     }
     let binary = package.as_ref().and_then(|package| package.file(None));
     let mut plan = inspect(&root, package, binary.as_deref(), disabled).map_err(|_| "module.unsafe")?;
-    if !plan.current {
+    if !face && !plan.current {
         plan.installed = plan.previous.and_then(|there| addons::version_of(&addons::OBS, &there));
     }
     Ok(plan)
@@ -209,7 +216,15 @@ impl Plan {
         };
         self.write(&binary).map_err(|_| tr("module.failed").to_owned())?;
         if let Some(package) = &self.package {
-            addons::placed(&addons::OBS, &package.manifest.version, &binary);
+            addons::placed(
+                if is_face(&self.package) {
+                    &addons::FACE
+                } else {
+                    &addons::OBS
+                },
+                &package.manifest.version,
+                &binary,
+            );
         }
         Ok(())
     }
@@ -225,7 +240,7 @@ impl Plan {
             drop(file);
             if digest(&tmp)? != Some(Sha256::digest(binary).into())
                 || digest(&self.target)? != self.previous
-                || digest(&self.legacy)? != self.profiler
+                || (!is_face(&self.package) && digest(&self.legacy)? != self.profiler)
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -276,6 +291,24 @@ mod tests {
         assert!(!compatible(33 << 24 | 2, "33.0.3", 33));
         assert!(!compatible(0, "32.0.0", 33));
         assert!(!compatible(34 << 24, "32.0.0", 33));
+    }
+
+    #[test]
+    fn installing_face_only_touches_its_own_binary() {
+        let root = std::env::temp_dir().join(crate::engine::uuid());
+        let main = inspect(&root, None, Some(b"obs"), false).unwrap();
+        main.write(b"obs").unwrap();
+        fs::create_dir_all(main.legacy.parent().unwrap()).unwrap();
+        fs::write(&main.legacy, b"legacy").unwrap();
+        let mut package = addons::fixture("1.0.0", "local");
+        package.manifest.id = addons::FACE.id.into();
+        let plan = inspect(&root, Some(package), Some(b"face"), false).unwrap();
+        assert_ne!(plan.target, main.target);
+        plan.write(b"face").unwrap();
+        assert_eq!(fs::read(plan.target).unwrap(), b"face");
+        assert_eq!(fs::read(main.target).unwrap(), b"obs");
+        assert_eq!(fs::read(main.legacy).unwrap(), b"legacy");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

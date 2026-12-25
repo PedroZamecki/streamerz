@@ -390,6 +390,17 @@ For every item:
 
 ## Open items
 
+### Optional OBS face filters
+
+- [ ] Finish the separate, opt-in camera filter on Windows and Linux. Keep inference inside OBS,
+  off when hidden and separate from the normal module. Use only a local camera input already
+  configured in OBS. No identity, age or gender inference. Never retain or export camera samples,
+  landmark positions or scores.
+- [ ] Validate the detector and cropped landmark runner on synthetic heads. Compare CPU and integrated
+  graphics at 720p30, including OBS frame times, memory, lag, reacquisition and false positives.
+- [ ] Verify installation, the gallery and controls, actions 99770 to 99773, triggers 99774 to 99779,
+  MCP and synthetic pictures on both platforms before distributing the add-on.
+
 ### Releases and measurements
 
 - [ ] Later: split the main crate (planned for 1.17), tool names in Portuguese.

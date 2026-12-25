@@ -320,3 +320,19 @@ form on the current sections page, allowing offline layout checks without connec
 - `kick_follows` adds `test_relay` and `forget_relay_secret` for the Custom VPS relay, and `core_action`
   on domain `integrations` exposes `streamlabs.test_alert`, `streamlabs.test_result`,
   `streamlabs.recent_activity` and `streamelements.loyalty_lookup`.
+
+## Optional OBS face filters
+
+`obs_face` works on an already connected, local OBS. `gallery` lists preset IDs without
+contacting OBS. `list` reads input names and kinds, including cameras and images.
+`install` opens a private review. The caller cannot supply a binary, destination or approval.
+`status`, `set`, `next` and `off` take a camera `source` and optional `connectionId`.
+`set` requires a `preset`, for example `royal,midnight`, or `picture` with the `picture`
+name from the image list and `point` from 0 to 477. Options include size, x, y, angle,
+opacity, tint (#rrggbb), faces (1 to 3) and seconds (0 to 3600). A timed effect ends in
+OBS. If a reply goes missing, use status before deciding what to do. Never replay next blindly.
+
+Sub-actions 99770 to 99773 set, remove, cycle or time an effect. Triggers 99774 to 99779
+are mouth open, eyebrows raised, smile, blink, found and lost. The module requests no
+events by default. There is no camera screenshot, score or face coordinate in this tool.
+The rendering test uses synthetic inputs while the tracking backend is pending.

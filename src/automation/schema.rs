@@ -573,6 +573,21 @@ fn tool_fields(kind: u64) -> Option<&'static [F]> {
             ("inputName", "field.source", Suggest("obs.sources")),
             ("balance", "tools.obs_balance", Text),
         ],
+        99770 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera", Suggest("obs.sources")),
+            ("preset", "face.preset", Expression(crate::core::face::PRESETS)),
+        ],
+        99771 | 99772 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera", Suggest("obs.sources")),
+        ],
+        99773 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera", Suggest("obs.sources")),
+            ("preset", "face.preset", Expression(crate::core::face::PRESETS)),
+            ("seconds", "face.seconds", Int),
+        ],
         99780 => &[
             ("input", "tools.td_input", Multi),
             ("pattern", "tools.td_pattern", Text),
@@ -2153,6 +2168,10 @@ pub fn trigger_fields(kind: u64) -> Option<&'static [F]> {
         14004 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),
             ("sceneName", "field.scene_empty_any", Text),
+        ],
+        99774..=99779 => &[
+            ("connectionId", "field.connection_empty_any", ObsConnection),
+            ("sourceName", "face.camera", Suggest("obs.sources")),
         ],
         14009 => &[
             ("connectionId", "field.connection_empty_any", ObsConnection),

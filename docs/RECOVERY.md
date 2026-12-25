@@ -65,6 +65,9 @@ happens twice?
 | an overlay page made a film (Make OBS lighter) | Streamerz or OBS ends halfway, or OBS refuses a step | what is done is on disk before OBS hears of it: a swap that fails is put back at once, or later with "Put it back". A film that was never finished is deleted |
 | | its overlay changes | OBS shows the older look, and the Stream page says so with a button that makes it again |
 | the OBS module, in a development build | a build stops halfway, or is still being written | it is taken once nothing changed for 3 seconds, checked after it is copied, and put in place in one step. The one before stays as a backup |
+| optional OBS camera filter | OBS disconnects, an answer is lost, or an effect is timed | do not repeat a mutation. Read status after reconnect. The deadline is in OBS and a restart clears the choice |
+| tracking and rendering | hidden or resized camera, stalled device, slow worker or missing runner | bypass when unavailable, dispose on hide and resize, skip busy samples, expire stale points and retry device or worker failures with increasing waits. A missing runner needs a compatible build |
+| face add-on installation | OBS is open, the reviewed path changes, the signature fails or the disk fills | require private approval with OBS closed, verify the signed file, recheck before replacement and keep the earlier binary |
 | a film the OBS module plays | its file is missing, cut short or damaged | the last picture stays, and the file is tried again after 2 seconds, then 4, up to a minute |
 | Own servers (WebSocket, HTTP, UDP, Stream Deck, custom) | another program holds the port | shown as an error, taken as soon as it is free, the error goes away |
 | Browser extension | the browser, a tab or Streamerz restarts | connects again and follows the same live |

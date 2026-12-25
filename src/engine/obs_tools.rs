@@ -94,6 +94,22 @@ impl Engine {
     pub(super) async fn obs_tool(self: &Rc<Self>, ctx: &mut Ctx, o: &Obj, kind: u64) -> Result<(), String> {
         let text = |ctx: &Ctx, key: &str| self.expand(ctx, s(o, key)).trim().to_string();
         match kind {
+            99770..=99773 => {
+                let op = match kind {
+                    99771 => "off",
+                    99772 => "next",
+                    _ => "set",
+                };
+                let mut req = json!({"op":op,"source":text(ctx,"sourceName"),"connectionId":s(o,"connectionId"),"preset":text(ctx,"preset")});
+                if kind == 99773 {
+                    let seconds = n(o, "seconds");
+                    if !(1.0..=3600.0).contains(&seconds) || seconds.fract() != 0.0 {
+                        return Err(crate::i18n::tr("face.invalid").into());
+                    }
+                    req["seconds"] = (seconds as u32).into();
+                }
+                crate::core::face::request(self, &req).await?;
+            }
             // Move, size, rotate or crop a source: what is filled in changes, the rest stays.
             99750 => {
                 let (scene, id) = self.obs_item(ctx, o).await?;

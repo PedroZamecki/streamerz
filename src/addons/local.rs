@@ -20,7 +20,7 @@ struct Repo {
 }
 
 fn repo(addon: &Addon) -> Repo {
-    if addon.id == OBS.id {
+    if addon.id == OBS.id || addon.id == FACE.id {
         Repo {
             dir: "streamerz-obs",
             has: "CMakeLists.txt",
@@ -83,8 +83,13 @@ pub fn package(addon: &Addon) -> Option<Package> {
 
 fn read(addon: &Addon, repo: &Path) -> Option<Package> {
     let text = |path: PathBuf| fs::read_to_string(path).ok().map(|text| text.trim().to_owned());
-    let (dir, version, build, obs, files) = if addon.id == OBS.id {
-        let name = format!("streamerz-obs.{}", if cfg!(windows) { "dll" } else { "so" });
+    let (dir, version, build, obs, files) = if addon.id == OBS.id || addon.id == FACE.id {
+        let module = if addon.id == FACE.id {
+            "streamerz-face"
+        } else {
+            "streamerz-obs"
+        };
+        let name = format!("{module}.{}", if cfg!(windows) { "dll" } else { "so" });
         // `build`, `build-sdk`...: the one built last.
         let dir = fs::read_dir(repo)
             .ok()?

@@ -2546,6 +2546,10 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
+        "StreamerzObsFace" => match crate::core::face::request(e, req).await {
+            Ok(fields) => ok(&id, fields),
+            Err(message) => error(&id, &message),
+        },
         "StreamerzObsLayout" => match crate::core::obs_layout::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
