@@ -330,6 +330,10 @@ impl Engine {
                 let mut st = self.st.borrow_mut();
                 for (k, secs) in [(&id, n(c, "globalCooldown")), (&user_key, n(c, "userCooldown"))] {
                     if secs > 0.0 {
+                        // Instead of growing, it first forgets the ones that are over.
+                        if st.cooldowns.len() == st.cooldowns.capacity() {
+                            st.cooldowns.retain(|_, until| *until > now);
+                        }
                         st.cooldowns.insert(k.clone(), now + seconds(secs));
                     }
                 }
@@ -6147,6 +6151,22 @@ mod tests {
                 1
             );
             assert_eq!(e.chat(&viewer("!hiya")), 0);
+            // Those whose cooldown is over are forgotten before more room is made.
+            let over = Instant::now();
+            for i in 0..1000 {
+                e.st.borrow_mut().cooldowns.insert(format!("gone:{i}"), over);
+            }
+            e.cfg
+                .send_modify(|c| drop(c.commands[0].insert("userCooldown".into(), 100.into())));
+            for i in 0..1000 {
+                let mut someone = viewer("!hey");
+                (someone.broadcaster, someone.user_id) = (true, i.to_string());
+                assert_eq!(e.chat(&someone), 1);
+            }
+            let kept = e.st.borrow().cooldowns.keys().filter(|k| k.starts_with("c1:")).count();
+            assert_eq!((kept, e.st.borrow().cooldowns.len()), (1000, 1001));
+            e.cfg
+                .send_modify(|c| drop(c.commands[0].insert("userCooldown".into(), 0.into())));
             e.timers();
             e.queue("a5", Obj::new());
             tokio::time::sleep(Duration::from_millis(1300)).await;
