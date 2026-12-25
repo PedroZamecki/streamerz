@@ -1130,11 +1130,26 @@ impl Engine {
             }
         }
         crate::host::changed();
+        self.save_soon();
+    }
+
+    /// `change` for what actions write as they run: globals and counters. Nothing that waits for the
+    /// settings to change (the servers, the accounts, an overlay's settings) reads them, so none is woken.
+    pub(crate) fn change_values(self: &Rc<Self>, f: impl FnOnce(&mut Config)) {
+        self.cfg.send_if_modified(|config| {
+            f(config);
+            false
+        });
+        crate::host::changed();
+        self.save_soon();
+    }
+
+    /// Saves in a second, once for all that changes meanwhile.
+    fn save_soon(self: &Rc<Self>) {
         let mut st = self.st.borrow_mut();
-        if st.save_pending {
+        if std::mem::replace(&mut st.save_pending, true) {
             return;
         }
-        st.save_pending = true;
         let me = self.clone();
         tokio::task::spawn_local(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1152,20 +1167,10 @@ impl Engine {
             changed = f(&mut config.window);
             false
         });
-        if !changed {
-            return false;
+        if changed {
+            self.save_soon();
         }
-        let mut st = self.st.borrow_mut();
-        if !st.save_pending {
-            st.save_pending = true;
-            let me = self.clone();
-            tokio::task::spawn_local(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                me.st.borrow_mut().save_pending = false;
-                (me.save)(&me.cfg.borrow());
-            });
-        }
-        true
+        changed
     }
 
     /// The settings' sender, for code that takes it (platform event handlers in scenarios).
@@ -1551,6 +1556,11 @@ impl Engine {
             self.start_action(action, a, None);
         }
         hits.len()
+    }
+
+    /// Whether `fire` of `kind` would reach an action or a plugin, to skip what is only made for them.
+    pub(super) fn fires(&self, kind: u32) -> bool {
+        !self.plugins.borrow().is_empty() || self.uses_trigger(kind)
     }
 
     /// Whether an enabled action has an enabled trigger of `kind` (what's polled only when used).

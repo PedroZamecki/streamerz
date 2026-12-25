@@ -4888,7 +4888,7 @@ fn count_subs(engine: &Rc<Engine>, cfg: &Arc<watch::Sender<Config>>, broadcaster
     let rollover = cfg.borrow().twitch.sub_counter_rollover;
     let get = |c: &Config, k: &str| c.counters.get(k).and_then(Value::as_u64).unwrap_or(0);
     let mut hit = None;
-    engine.change(|c| {
+    engine.change_values(|c| {
         let (mut count, mut times) = (get(c, "twitch:subCounter") + n, get(c, "twitch:subCounterRollovers"));
         if rollover > 0 && count >= rollover {
             count %= rollover;

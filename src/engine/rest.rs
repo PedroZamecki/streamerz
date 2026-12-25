@@ -542,7 +542,7 @@ impl Engine {
         };
         if persisted {
             let mut v = 0;
-            self.change(|c| v = bump(&mut c.counters));
+            self.change_values(|c| v = bump(&mut c.counters));
             v
         } else {
             bump(&mut self.st.borrow_mut().counters)
@@ -2493,7 +2493,7 @@ impl Engine {
                 let v = self.expand(ctx, s(o, "value")).trim().parse::<i64>();
                 ctx.args.insert("setResult".into(), v.is_ok().into());
                 if let Ok(v) = v {
-                    self.change(|c| drop(c.counters.insert("twitch:subCounter".into(), v.into())));
+                    self.change_values(|c| drop(c.counters.insert("twitch:subCounter".into(), v.into())));
                 }
             }
             // User groups from each platform: Add (553, 4005, 35020), Remove (554, 4006, 35021),

@@ -212,7 +212,7 @@ impl Engine {
             e.insert("lastWrite".into(), writes.into());
         };
         if persisted {
-            self.change(|c| match user {
+            self.change_values(|c| match user {
                 None => put(&mut c.globals, &mut c.global_writes, name, &v, &now),
                 Some(u) => in_user(&mut c.user_globals, u),
             });
@@ -226,6 +226,14 @@ impl Engine {
             crate::host::changed();
         }
 
+        let (kind, event) = match (user, &old) {
+            (Some(_), _) => (T_USER_GLOBAL_UPDATED, "UserGlobalVariableUpdated"),
+            (None, None) => (T_GLOBAL_CREATED, "GlobalVariableCreated"),
+            (None, Some(_)) => (T_GLOBAL_UPDATED, "GlobalVariableUpdated"),
+        };
+        if !self.fires(kind) && !self.listening("Misc", event) {
+            return;
+        }
         let mut args = Obj::new();
         args.insert("global.name".into(), name.into());
         args.insert("global.persisted".into(), persisted.into());
@@ -327,7 +335,7 @@ impl Engine {
         };
         let now = iso_now();
         if persisted {
-            self.change(|c| put(&mut c.globals, &mut c.global_writes, name, &None, &now));
+            self.change_values(|c| put(&mut c.globals, &mut c.global_writes, name, &None, &now));
         } else {
             let mut st = self.st.borrow_mut();
             let st = &mut *st;
@@ -426,6 +434,29 @@ impl Engine {
 mod tests {
     use super::super::tests::{action, engine, log, run};
     use super::*;
+
+    // A counter that goes up with every message must not make each of them look at the settings again.
+    #[test]
+    fn a_kept_global_is_saved_as_soon_and_wakes_nobody() {
+        use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+        static SAVED: AtomicI64 = AtomicI64::new(0);
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let config = std::sync::Arc::new(tokio::sync::watch::channel(crate::Config::default()).0);
+            let e = Engine::new(config, |c| SAVED.store(c.globals["hits"].as_i64().unwrap(), SeqCst));
+            let mut watcher = e.subscribe();
+            e.put_global("hits", 1.into(), true);
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            e.put_global("hits", 2.into(), true);
+            assert_eq!(e.config().globals["hits"], 2);
+            assert!(!watcher.has_changed().unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            assert_eq!(SAVED.load(SeqCst), 2, "a second after the first change");
+            e.change(|c| c.instance_id = "x".into());
+            assert!(watcher.has_changed().unwrap());
+            assert_eq!(watcher.borrow_and_update().globals["hits"], 2);
+        });
+    }
 
     #[test]
     fn triggers_like_streamerbot() {

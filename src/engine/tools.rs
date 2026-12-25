@@ -275,7 +275,7 @@ impl Engine {
         }
         let key = crate::rewards::key(platform, &reward);
         let mut counts = (0, 0);
-        self.change(|c| counts = c.rewards.redeemed(&key, &get("userId")));
+        self.change_values(|c| counts = c.rewards.redeemed(&key, &get("userId")));
         let mut out = args.clone();
         out.insert("counter".into(), counts.0.into());
         out.insert("userCounter".into(), counts.1.into());
