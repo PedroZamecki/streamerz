@@ -210,16 +210,7 @@ fn result_page(shown: &Shown) -> String {
             "detail" => detail,
             _ => "",
         };
-        for c in value.chars() {
-            match c {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                '\'' => out.push_str("&#39;"),
-                c => out.push(c),
-            }
-        }
+        out.push_str(&crate::fmt::escape_html(value).replace('\'', "&#39;"));
         rest = &rest[start + end + 2..];
     }
     out.push_str(rest);

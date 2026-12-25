@@ -2,6 +2,7 @@
 //! generator types (one of them a full page holding several of the others) and six style presets. Every generated page is self-contained, works offline
 //! with zero network fetches, and uses `textContent` for untrusted viewer text.
 
+use crate::fmt::escape_html;
 use crate::groups::{self, Control, Def, Kind, Page, Template};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1037,13 +1038,6 @@ fn sample_test_data(kind: OverlayType) -> Value {
         }),
         OverlayType::Camera | OverlayType::Starting | OverlayType::Page => json!({}),
     }
-}
-
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 /// A type's own markup, the same alone and inside a full page.
