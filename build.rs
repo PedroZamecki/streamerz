@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 // Puts assets/brand/streamerz.ico into the Windows exe (Explorer, taskbar); no-op on other targets.
@@ -23,44 +24,49 @@ fn main() {
         .collect();
     // en_US first: it is the default and the fallback.
     codes.sort_by_key(|c| (c != "en_US", c.clone()));
-    // Each language's texts as one string (every key, sorted, then every text) and an index of where each
-    // starts: nothing to parse or copy at run time (i18n.rs).
+    // Every key once, sorted, as one string, then each language's texts in the keys' order, each with where they
+    // start: nothing to parse or copy at run time (i18n.rs).
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let mut out = String::from("const LOCALES: &[Catalog] = &[\n");
-    for c in codes {
-        let json = std::fs::read_to_string(dir.join(format!("{c}.json"))).unwrap();
-        let mut pairs = flat_json(&json).unwrap_or_else(|e| panic!("assets/locales/{c}.json: {e}"));
-        // A key written twice: the last one counts, as with any JSON reader.
-        pairs.reverse();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        pairs.dedup_by(|a, b| a.0 == b.0);
-        let mut text = String::new();
-        let mut index = Vec::with_capacity(pairs.len());
-        for (key, _) in &pairs {
-            index.push([text.len(), key.len(), 0, 0]);
-            text.push_str(key);
-        }
-        for (entry, (_, value)) in index.iter_mut().zip(&pairs) {
-            entry[2] = text.len();
-            entry[3] = value.len();
-            text.push_str(value);
-        }
-        let file = out_dir.join(format!("locale-{c}.txt"));
-        std::fs::write(&file, &text).unwrap();
-        write!(
-            out,
-            "    Catalog {{ code: {c:?}, text: include_str!({:?}), index: &[",
-            file.display()
-        )
-        .unwrap();
-        for [a, b, c, d] in index {
-            write!(out, "[{a},{b},{c},{d}],").unwrap();
-        }
-        out.push_str("] },\n");
+    let texts: Vec<BTreeMap<String, String>> = codes
+        .iter()
+        .map(|c| {
+            let json = std::fs::read_to_string(dir.join(format!("{c}.json"))).unwrap();
+            // A key written twice: the last one counts, as with any JSON reader.
+            let pairs = flat_json(&json).unwrap_or_else(|e| panic!("assets/locales/{c}.json: {e}"));
+            pairs.into_iter().collect()
+        })
+        .collect();
+    let keys: std::collections::BTreeSet<&String> = texts.iter().flat_map(BTreeMap::keys).collect();
+    let mut out = String::new();
+    let list = table(&out_dir.join("locale-keys.txt"), keys.iter().map(|k| Some(k.as_str())));
+    writeln!(out, "static KEYS: Texts = {list};\nstatic LOCALES: &[Catalog] = &[").unwrap();
+    for (c, texts) in codes.iter().zip(&texts) {
+        let list = table(
+            &out_dir.join(format!("locale-{c}.txt")),
+            keys.iter().map(|k| texts.get(*k).map(String::as_str)),
+        );
+        writeln!(out, "    Catalog {{ code: {c:?}, texts: {list} }},").unwrap();
     }
     out.push_str("];\n");
     std::fs::write(out_dir.join("locales.rs"), out).unwrap();
     docs();
+}
+
+/// Writes `texts` to `file`, one after the other, and gives them as the `Texts` of src/i18n.rs.
+fn table<'a>(file: &std::path::Path, texts: impl Iterator<Item = Option<&'a str>>) -> String {
+    let (mut all, mut starts) = (String::new(), String::new());
+    for text in texts {
+        // The top bit: this language lacks it.
+        let missing = if text.is_none() { 1 << 31 } else { 0 };
+        write!(starts, "{},", all.len() as u32 | missing).unwrap();
+        all.push_str(text.unwrap_or_default());
+    }
+    write!(starts, "{}", all.len()).unwrap();
+    std::fs::write(file, all).unwrap();
+    format!(
+        "Texts {{ text: include_str!({:?}), starts: &[{starts}] }}",
+        file.display()
+    )
 }
 
 // Windows file metadata uses the same release version as the app and GitHub artifact.

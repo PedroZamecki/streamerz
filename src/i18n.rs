@@ -9,38 +9,55 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg_attr(not(test), allow(dead_code))]
 pub const DEFAULT: &str = "en_US";
 
-// `LOCALES`: every `assets/locales/<code>.json` as a `Catalog`, en_US first (made by build.rs).
+// `KEYS`, and `LOCALES`: every `assets/locales/<code>.json` as a `Catalog`, en_US first (made by build.rs).
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
-/// A language's texts, laid out at build time: `text` holds every key (sorted) and then every text, and
-/// `index` where each key and its text start and how long they are. Nothing is parsed or copied at run
-/// time: the texts stay in the program file, read from it only when shown.
+/// Texts laid out at build time: `text` holds them one after the other, `starts` where each begins (and, last, where
+/// they end). Nothing is parsed or copied at run time: they stay in the program file, read from it only when shown.
+struct Texts {
+    text: &'static str,
+    starts: &'static [u32],
+}
+
+/// On a start: the language lacks this text.
+const MISSING: u32 = 1 << 31;
+
+impl Texts {
+    fn get(&self, i: usize) -> Option<&'static str> {
+        let text: &'static str = self.text;
+        let (start, end) = (self.starts[i], self.starts[i + 1] & !MISSING);
+        (start & MISSING == 0).then(|| &text[start as usize..end as usize])
+    }
+}
+
+/// Where a key is in `KEYS`: its text is at the same place in every language.
+fn place(key: &str) -> Option<usize> {
+    let (mut low, mut high) = (0, KEYS.starts.len() - 1);
+    while low < high {
+        let mid = (low + high) / 2;
+        match KEYS.get(mid)?.cmp(key) {
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+            std::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
+
+/// A language's texts, in the order of `KEYS`.
 struct Catalog {
     code: &'static str,
-    text: &'static str,
-    index: &'static [[u32; 4]],
+    texts: Texts,
 }
 
 impl Catalog {
-    fn at(&self, start: u32, len: u32) -> &'static str {
-        let text: &'static str = self.text;
-        &text[start as usize..(start + len) as usize]
-    }
-
     fn get(&self, key: &str) -> Option<&'static str> {
-        let i = self
-            .index
-            .binary_search_by(|[k, n, _, _]| self.at(*k, *n).cmp(key))
-            .ok()?;
-        let [_, _, v, n] = self.index[i];
-        Some(self.at(v, n))
+        self.texts.get(place(key)?)
     }
 
     #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
-        self.index
-            .iter()
-            .map(|&[k, kn, v, vn]| (self.at(k, kn), self.at(v, vn)))
+        (0..KEYS.starts.len() - 1).filter_map(|i| Some((KEYS.get(i)?, self.texts.get(i)?)))
     }
 }
 
@@ -135,13 +152,15 @@ pub fn tr(key: &'static str) -> &'static str {
 /// The text of `key` in the language in use, English when that language lacks it, none when nobody has it.
 /// The window reads its texts with it too.
 pub fn lookup(key: &str) -> Option<&'static str> {
-    let i = ACTIVE.load(Ordering::Relaxed);
-    catalog(i).get(key).or_else(|| catalog(0).get(key))
+    let at = place(key)?;
+    let texts = |i: usize| catalog(i).texts.get(at);
+    texts(ACTIVE.load(Ordering::Relaxed)).or_else(|| texts(0))
 }
 
 /// All translations of a key, for reading a cached label written under a different locale.
 pub fn translations(key: &str) -> impl Iterator<Item = &'static str> + '_ {
-    LOCALES.iter().filter_map(move |locale| locale.get(key))
+    let at = place(key);
+    LOCALES.iter().filter_map(move |locale| locale.texts.get(at?))
 }
 
 /// The text of `key` with each `{name}` in it replaced by its value in `args`.
@@ -257,6 +276,16 @@ mod tests {
             });
             assert!(formatted, "\"{key}\" is in en_US.json but unused");
         }
+    }
+
+    #[test]
+    fn a_text_a_language_lacks_is_told_from_an_empty_one() {
+        let texts = Texts {
+            text: "onethree",
+            starts: &[0, 3 | MISSING, 3, 3, 8],
+        };
+        let all: Vec<_> = (0..4).map(|i| texts.get(i)).collect();
+        assert_eq!(all, [Some("one"), None, Some(""), Some("three")]);
     }
 
     #[test]
