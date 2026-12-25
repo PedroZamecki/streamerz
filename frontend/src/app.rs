@@ -1128,7 +1128,7 @@ impl Frontend {
             self.view["tab"] = kind.into();
         }
         // The same answer again (a change somewhere the page doesn't show): nothing to draw.
-        if same || (!self.leaving && value == self.data) {
+        if same {
             if std::mem::take(&mut self.read_again) {
                 self.request_read();
             }
@@ -1158,11 +1158,12 @@ impl Frontend {
                 }
             }
             if value["actions"].is_object() {
+                let model = json!({"actions": value["actions"].take()});
                 match &self.actions {
-                    Some(actions) => actions.update(cx, |actions, cx| actions.update_model(value.clone(), window, cx)),
+                    Some(actions) => actions.update(cx, |actions, cx| actions.update_model(model, window, cx)),
                     None => {
                         let route = format!("actions:{}", self.generation);
-                        let actions = cx.new(|cx| ActionsPage::new(value.clone(), route, window, cx));
+                        let actions = cx.new(|cx| ActionsPage::new(model, route, window, cx));
                         self.actions_subscription =
                             Some(cx.subscribe_in(&actions, window, |this, _, opened: &Opened, _, _| {
                                 this.view["actionId"] = opened.0.clone().into();
@@ -1177,9 +1178,7 @@ impl Frontend {
                 }
             }
             if value["chat"].is_object() {
-                let lines = std::mem::replace(&mut value["chat"]["lines"], Value::Array(Vec::new()));
-                let mut model = value.clone();
-                model["chat"]["lines"] = lines;
+                let model = json!({"chat": value["chat"].take()});
                 match &self.chat {
                     Some(chat) => chat.update(cx, |chat, cx| chat.update_model(model, window, cx)),
                     None => {
@@ -1193,7 +1192,7 @@ impl Frontend {
                 }
             }
             if value["overlayGenerator"].is_object() {
-                let model = value["overlayGenerator"].clone();
+                let model = value["overlayGenerator"].take();
                 if let Some(draft_id) = model["draftId"].as_str().filter(|s| !s.is_empty()) {
                     self.view["overlay_generator"] = draft_id.into();
                 }
@@ -1236,7 +1235,7 @@ impl Frontend {
                 self.overlay_generator_subscription = None;
             }
             if value["overlay"].is_object() {
-                let model = value["overlay"].clone();
+                let model = value["overlay"].take();
                 match &self.overlay {
                     Some(overlay) => overlay.update(cx, |overlay, cx| overlay.update_model(model, window, cx)),
                     None => {
@@ -1274,24 +1273,29 @@ impl Frontend {
                 self.overlay = None;
                 self.overlay_subscription = None;
             }
+            // The page keeps what its own frame shows; the rest goes to what draws it.
+            let mut tables = value["tables"].take();
+            let mut frame = json!({});
+            for key in ["domain", "print", "tabs", "query", "banner", "guide", "log"] {
+                frame[key] = value[key].clone();
+            }
             if value["sections"].is_array() {
                 if value["appearance"].is_object() {
                     crate::theme::follow(&value["appearance"], cx);
                 }
+                let core_search = value["coreSearch"] == true;
                 match &self.sections {
-                    Some(sections) => {
-                        sections.update(cx, |sections, cx| sections.update_model(value.clone(), window, cx))
-                    }
+                    Some(sections) => sections.update(cx, |sections, cx| sections.update_model(value, window, cx)),
                     None => {
                         let route = format!("sections:{}", self.generation);
-                        let sections = cx.new(|cx| Sections::new(value.clone(), route, window, cx));
+                        let sections = cx.new(|cx| Sections::new(value, route, window, cx));
                         self.sections_subscription =
                             Some(
                                 cx.subscribe_in(&sections, window, |this, _, event: &Navigate, window, cx| {
                                     this.select(&event.0, window, cx);
                                 }),
                             );
-                        if value["coreSearch"] == true {
+                        if core_search {
                             self.query_subscription = Some(cx.subscribe(
                                 &sections,
                                 |this, _, query: &crate::controls::sections::Query, cx| {
@@ -1310,14 +1314,14 @@ impl Frontend {
             }
             let content_width = self.content_width(window);
             // A table the answer no longer has goes (a tabbed page sends only its shown tab's).
-            if let Some(tables) = value["tables"].as_array() {
+            if let Some(tables) = tables.as_array() {
                 self.lists
                     .retain(|list| tables.iter().any(|table| table["kind"] == list.read(cx).kind()));
                 self.list_subscriptions
                     .retain(|kind, _| tables.iter().any(|table| table["kind"] == kind.as_str()));
             }
-            for model in value["tables"].as_array().into_iter().flatten() {
-                let kind = model["kind"].as_str().unwrap_or_default();
+            for model in tables.as_array_mut().into_iter().flatten().map(Value::take) {
+                let kind = model["kind"].as_str().unwrap_or_default().to_owned();
                 let wanted = self.find_row.take_if(|id| {
                     let rows = model["rows"].as_array();
                     rows.is_some_and(|rows| rows.iter().any(|row| row["id"] == id.as_str()))
@@ -1327,13 +1331,13 @@ impl Frontend {
                         if let Some(id) = wanted {
                             list.pick(id, window, cx);
                         }
-                        list.update_model(model.clone(), window, cx);
+                        list.update_model(model, window, cx);
                         list.set_fit(content_width, cx);
                     });
                 } else {
                     let route = format!("list:{}:{kind}", self.generation);
                     let list = cx.new(|cx| {
-                        let mut list = List::new(model.clone(), route, window, cx);
+                        let mut list = List::new(model, route, window, cx);
                         if let Some(id) = wanted {
                             list.pick(id, window, cx);
                         }
@@ -1352,11 +1356,11 @@ impl Frontend {
                         this.request_read();
                         cx.notify();
                     });
-                    self.list_subscriptions.insert(kind.to_owned(), [nav_sub, view_sub]);
+                    self.list_subscriptions.insert(kind, [nav_sub, view_sub]);
                     self.lists.push(list);
                 }
             }
-            self.data = value;
+            self.data = frame;
             self.show_tabs(cx);
         }
         if std::mem::take(&mut self.read_again) {

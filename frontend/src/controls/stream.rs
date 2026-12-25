@@ -1020,10 +1020,10 @@ impl Sections {
                 })
             })
             .clone();
-        if table.read(cx).delegate().model != model || table.read(cx).delegate().fit != width {
+        if table.read(cx).delegate().model.as_ref() != &model || table.read(cx).delegate().fit != width {
             table.update(cx, |table, cx| {
                 let rows = table.delegate_mut();
-                rows.model = model;
+                rows.model = model.into();
                 rows.fit = width;
                 rows.layout();
                 let selected = list(&rows.model["rows"]).iter().position(|r| r["selected"] == true);

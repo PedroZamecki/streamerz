@@ -425,7 +425,8 @@ pub struct Rows {
     order: Vec<usize>,
     pinned: bool,
     movable: bool,
-    pub model: Value,
+    /// Shared with the list it shows, unless a search leaves rows out.
+    pub model: Rc<Value>,
     pub action: Handler,
     pub sort: Sorter,
     /// The width the table has to draw in (0 until it is known): columns shrink to fit it and the
@@ -438,14 +439,14 @@ pub struct Rows {
     key_row: Option<usize>,
 }
 impl Rows {
-    pub fn new(model: Value, action: Handler, sort: Sorter) -> Self {
+    pub fn new(model: impl Into<Rc<Value>>, action: Handler, sort: Sorter) -> Self {
         let mut rows = Self {
             ops: Rc::default(),
             projection: None,
             order: Vec::new(),
             pinned: false,
             movable: false,
-            model,
+            model: model.into(),
             action,
             sort,
             fit: 0.,

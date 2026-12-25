@@ -1297,7 +1297,9 @@ impl Render for Sections {
         // Settings is laid out roomier than the other pages.
         let roomy = matches!(self.domain.as_str(), "settings" | "addons");
         let mut parts: Vec<(Part, AnyElement)> = Vec::new();
-        let mut sections = self.model["sections"].as_array().cloned().unwrap_or_default();
+        let model = self.model.clone();
+        let mut sections = model["sections"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut found = Vec::new();
         if let Some(search) = self.search.as_ref().filter(|_| self.model["coreSearch"] != true) {
             parts.push((
                 Part::Toolbar,
@@ -1310,7 +1312,8 @@ impl Render for Sections {
             ));
             let query = search.read(cx).value().trim().to_lowercase();
             if !query.is_empty() {
-                for section in &mut sections {
+                found.extend_from_slice(sections);
+                for section in &mut found {
                     let title_matches = section["title"]
                         .as_str()
                         .is_some_and(|title| title.to_lowercase().contains(&query));
@@ -1326,7 +1329,8 @@ impl Render for Sections {
                         }
                     }
                 }
-                sections.retain(|section| section["rows"].as_array().is_some_and(|rows| !rows.is_empty()));
+                found.retain(|section| section["rows"].as_array().is_some_and(|rows| !rows.is_empty()));
+                sections = &found;
                 if sections.is_empty() {
                     let msg = crate::i18n::tr("lists.no_matches");
                     parts.push((

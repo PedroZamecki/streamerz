@@ -50,11 +50,13 @@ pub struct ActionsPage {
 }
 
 impl ActionsPage {
-    pub fn new(model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Each pane keeps its own part of the page: the rest stays here.
+        let tree = model["actions"]["tree"].take();
         let actions = cx.new(|cx| {
             TreePane::new(
                 "actions",
-                model["actions"]["tree"].clone(),
+                tree,
                 true,
                 Options {
                     in_header: true,
@@ -103,13 +105,13 @@ impl ActionsPage {
         }
     }
 
-    pub fn update_model(&mut self, model: Value, window: &mut Window, cx: &mut Context<Self>) {
-        self.actions
-            .update(cx, |pane, cx| pane.set_model(model["actions"]["tree"].clone(), cx));
+    pub fn update_model(&mut self, mut model: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let tree = model["actions"]["tree"].take();
         // The group Inspect actions asked for (on the Templates page) is selected once.
-        if let Some(focus) = model["actions"]["tree"]["focus"].as_str().filter(|id| !id.is_empty()) {
+        if let Some(focus) = tree["focus"].as_str().filter(|id| !id.is_empty()) {
             self.select_after = Some(focus.to_owned());
         }
+        self.actions.update(cx, |pane, cx| pane.set_model(tree, cx));
         self.model = model;
         self.sync_editor(window, cx);
         if let Some(id) = self.select_after.take() {
@@ -125,26 +127,18 @@ impl ActionsPage {
 
     /// The panes of the open action exist while the core sends its editor.
     fn sync_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.model["actions"]["editor"].clone();
+        let editor = &mut self.model["actions"]["editor"];
         if !editor.is_object() {
             self.triggers = None;
             self.subs = None;
             self.editor_subscriptions.clear();
             return;
         }
+        let (triggers, subs) = (editor["triggers"].take(), editor["subs"].take());
         match &self.triggers {
-            Some(pane) => pane.update(cx, |pane, cx| pane.set_model(editor["triggers"].clone(), cx)),
+            Some(pane) => pane.update(cx, |pane, cx| pane.set_model(triggers, cx)),
             None => {
-                let pane = cx.new(|cx| {
-                    TreePane::new(
-                        "triggers",
-                        editor["triggers"].clone(),
-                        false,
-                        Options::default(),
-                        window,
-                        cx,
-                    )
-                });
+                let pane = cx.new(|cx| TreePane::new("triggers", triggers, false, Options::default(), window, cx));
                 self.editor_subscriptions.push(cx.subscribe_in(
                     &pane,
                     window,
@@ -154,10 +148,9 @@ impl ActionsPage {
             }
         }
         match &self.subs {
-            Some(pane) => pane.update(cx, |pane, cx| pane.set_model(editor["subs"].clone(), cx)),
+            Some(pane) => pane.update(cx, |pane, cx| pane.set_model(subs, cx)),
             None => {
-                let pane =
-                    cx.new(|cx| TreePane::new("subs", editor["subs"].clone(), true, Options::default(), window, cx));
+                let pane = cx.new(|cx| TreePane::new("subs", subs, true, Options::default(), window, cx));
                 self.editor_subscriptions.push(cx.subscribe_in(
                     &pane,
                     window,
