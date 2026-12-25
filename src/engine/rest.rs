@@ -262,7 +262,7 @@ impl Engine {
         crate::core::moderation_rules::check(self, chat);
         // Keep a snapshot of matching commands only. Ordinary messages must not clone every
         // command and all of its fields; release the config borrow before any command can edit it.
-        let cmds: Vec<Obj> = {
+        let cmds: Vec<(Obj, _)> = {
             let cfg = self.cfg.borrow();
             cfg.commands
                 .iter()
@@ -277,18 +277,13 @@ impl Engine {
                     {
                         return None;
                     }
-                    commands::matches(c, &chat.text).map(|_| c.clone())
+                    commands::matches(c, &chat.text).map(|matched| (c.clone(), matched))
                 })
                 .collect()
         };
         let mut ran = 0;
-        for c in &cmds {
-            // Keep captures for only the command being executed, rather than accumulating them
-            // across every matching command. The second match trades a little CPU for bounded scratch data.
-            let Some((alias, raw, matched)) = commands::matches(c, &chat.text) else {
-                continue;
-            };
-
+        for (c, (alias, raw, matched)) in cmds {
+            let c = &c;
             if !commands::permitted(c, chat, &|g| self.user_in_group(g, &chat.platform, &chat.user_id)) {
                 continue;
             }

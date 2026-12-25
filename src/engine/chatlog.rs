@@ -724,16 +724,18 @@ impl Log {
     fn record_seen(&mut self, i: usize, user_id: &str, name: &str, args: &Obj) {
         self.seen_seq += 1;
         let last_seen = self.seen_seq;
-        let about = Packed::new(
-            args.iter()
-                .filter(|(k, v)| about_user(k) && !v.is_array() && !v.is_object()),
-        );
+        let about = args
+            .iter()
+            .filter(|(k, v)| about_user(k) && !v.is_array() && !v.is_object());
         if let Some(seen) = self.users[i].get_mut(user_id) {
             seen.messages += 1;
             seen.last = last_seen;
             seen.name.clear();
             seen.name.push_str(name);
-            seen.args = about;
+            // Almost always what they said before.
+            if !seen.args.is(about.clone()) {
+                seen.args = Packed::new(about);
+            }
             return;
         }
         let user_cap = self.limits.total.max(256);
@@ -756,7 +758,7 @@ impl Log {
         self.users[i].insert(
             user_id.to_owned(),
             Seen {
-                args: about,
+                args: Packed::new(about),
                 name: name.to_owned(),
                 messages: 1,
                 last: last_seen,
