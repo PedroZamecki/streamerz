@@ -1124,7 +1124,14 @@ pub(crate) fn handle_obs_message(
 
             let mut args = obs_args(info);
             args.insert("eventType".into(), event_type.to_string().into());
-            if let Some(data) = event_data {
+            // Every field twice, and OBS says a lot while a scene is arranged: only when they are read, by an
+            // event with a trigger of its own (below) or by whoever hears them all.
+            let read = matches!(
+                event_type,
+                "CurrentProgramSceneChanged" | "StreamStateChanged" | "RecordStateChanged" | "VendorEvent"
+            ) || engine.fires(T_OBS_EVENT)
+                || engine.listening("Obs", "Event");
+            if let Some(data) = event_data.filter(|_| read) {
                 for (k, val) in data {
                     args.insert(k.clone(), val.clone());
                     args.insert(format!("obsEvent.{k}"), val.clone());
