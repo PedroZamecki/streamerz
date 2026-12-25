@@ -2883,8 +2883,6 @@ dependencies = [
  "gpui-pre-wgpu",
  "libc",
  "log",
- "notify-rust",
- "oo7",
  "open",
  "parking_lot",
  "raw-window-handle",
