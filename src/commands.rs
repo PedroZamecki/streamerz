@@ -305,6 +305,11 @@ pub fn input_args(raw: &str, words_from: &str, args: &mut Obj) {
     }
 }
 
+/// The same for a message whose words nobody reads (`Engine::reads_words`): rawInput alone.
+pub fn raw_input(raw: &str, args: &mut Obj) {
+    args.insert("rawInput".into(), raw.into());
+}
+
 const USER_KEYS: [&str; 8] = [
     "id",
     "userId",

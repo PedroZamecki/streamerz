@@ -2867,7 +2867,12 @@ pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
                 seen_sender(author, owner || moderator);
             }
             let (text, emotes) = runs_text(msg.pointer("/message/runs"));
-            crate::commands::input_args(&text, &text, &mut args);
+            let tells = [(T_YT_MESSAGE, "Message"), (T_YT_FIRST_WORDS, "FirstWords")];
+            if engine.reads_words(&text, "YouTube", &tells) {
+                crate::commands::input_args(&text, &text, &mut args);
+            } else {
+                crate::commands::raw_input(&text, &mut args);
+            }
             args.insert("message".into(), text.clone().into());
             let parts: Vec<Value> = msg["message"]["runs"]
                 .as_array()
@@ -2915,7 +2920,7 @@ pub fn handle_innertube_actions(engine: &Rc<Engine>, actions: &[Value]) {
                 broadcaster: owner,
                 moderator,
                 subscriber: member,
-                args: args.clone(),
+                args,
                 ..Default::default()
             });
         }

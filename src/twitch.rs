@@ -772,6 +772,8 @@ pub struct ChatContext<'a> {
     pub color: &'a str,
     pub reply: Option<&'a ReplyInfo>,
     pub internal: bool,
+    /// Nobody reads its words (`Engine::reads_words`): they are left out.
+    pub unread: bool,
 }
 
 pub fn populate_chat_vars(args: &mut Obj, ctx: &ChatContext) {
@@ -802,7 +804,11 @@ pub fn populate_chat_vars(args: &mut Obj, ctx: &ChatContext) {
     args.insert("isHighlight".into(), false.into());
     args.insert("isAction".into(), false.into());
     args.insert("internal".into(), ctx.internal.into());
-    commands::input_args(text, text, args);
+    if ctx.unread {
+        commands::raw_input(text, args);
+    } else {
+        commands::input_args(text, text, args);
+    }
     if let Some(rep) = ctx.reply {
         args.insert("isReply".into(), true.into());
         args.insert("reply.msgId".into(), rep.msg_id.as_str().into());
@@ -1858,8 +1864,8 @@ async fn run_eventsub_loop(
                     .pointer("/metadata/subscription_type")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let event = val.pointer("/payload/event").cloned().unwrap_or_default();
-                handle_notification(&engine, &broadcaster, &cfg, sub_type, &event);
+                let event = val.pointer("/payload/event").unwrap_or(&Value::Null);
+                handle_notification(&engine, &broadcaster, &cfg, sub_type, event);
             }
             "session_reconnect" => {
                 let url = val
@@ -2125,8 +2131,8 @@ async fn run_bot_eventsub_loop(
                     .pointer("/metadata/subscription_type")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let event = val.pointer("/payload/event").cloned().unwrap_or_default();
-                handle_notification(&engine, &broadcaster, &cfg, sub_type, &event);
+                let event = val.pointer("/payload/event").unwrap_or(&Value::Null);
+                handle_notification(&engine, &broadcaster, &cfg, sub_type, event);
             }
             "session_reconnect" => {
                 let url = val
@@ -2845,6 +2851,18 @@ pub(crate) fn handle_notification(
                     args.insert("sourceMessageId".into(), source_msg_id.into());
                 }
             }
+            // A cheer is kept with its arguments, to be played again (overlay_test.rs).
+            let unread = cheer_bits == 0
+                && !engine.reads_words(
+                    text,
+                    "Twitch",
+                    &[
+                        (T_CHAT_MESSAGE, "ChatMessage"),
+                        (T_FIRST_WORDS, "FirstWord"),
+                        (T_PYRAMID_SUCCESS, "PyramidSuccess"),
+                        (T_PYRAMID_BROKEN, "PyramidBroken"),
+                    ],
+                );
             populate_chat_vars(
                 &mut args,
                 &ChatContext {
@@ -2855,6 +2873,7 @@ pub(crate) fn handle_notification(
                     color,
                     reply: reply_info.as_ref(),
                     internal: false,
+                    unread,
                 },
             );
 
@@ -2990,25 +3009,26 @@ pub(crate) fn handle_notification(
                         _ => None,
                     })
                     .collect(),
-                args: args.clone(),
+                args,
             };
             engine.chat(&chat_cmd);
+            let args = &chat_cmd.args;
 
             // Fire Twitch Chat Message trigger
-            engine.fire(T_CHAT_MESSAGE, "Chat Message", "Twitch/Chat", "twitch", &args, |t| {
+            engine.fire(T_CHAT_MESSAGE, "Chat Message", "Twitch/Chat", "twitch", args, |t| {
                 let contains = t.get("contains").and_then(Value::as_str).unwrap_or("");
                 contains.is_empty() || text.to_lowercase().contains(&contains.to_lowercase())
             });
-            engine.emit("Twitch", "ChatMessage", || &args);
+            engine.emit("Twitch", "ChatMessage", || args);
 
             // If bits cheer
             if cheer_bits > 0 {
-                engine.fire(T_CHEER, "Cheer", "Twitch/Chat", "twitch", &args, |t| {
+                engine.fire(T_CHEER, "Cheer", "Twitch/Chat", "twitch", args, |t| {
                     let min = t.get("bitsMin").and_then(Value::as_u64).unwrap_or(0);
                     let max = t.get("bitsMax").and_then(Value::as_u64).unwrap_or(0);
                     cheer_bits >= min && (max == 0 || cheer_bits <= max)
                 });
-                engine.emit("Twitch", "Cheer", || &args);
+                engine.emit("Twitch", "Cheer", || args);
             }
         }
         "channel.chat.notification" => {
@@ -4696,22 +4716,15 @@ fn go(engine: &Rc<Engine>, code: u32, name: &str, cat: &str, ev: &str, args: &Ob
         code,
         T_REWARD_REDEMPTION | T_REWARD_CREATED | T_REWARD_UPDATED | T_REWARD_DELETED | T_REWARD_REDEMPTION_UPDATED
     );
-    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let (id, title) = (
-        text("rewardId"),
-        if text("rewardTitle").is_empty() {
-            text("rewardName")
-        } else {
-            text("rewardTitle")
-        },
-    );
+    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    let title = Some(text("rewardTitle")).filter(|t| !t.is_empty());
     engine.fire(code, name, cat, "twitch", args, |t| {
         !reward
             || crate::catalog::matches(
                 "twitch.rewards",
                 t.get("rewardId").and_then(Value::as_str).unwrap_or(""),
-                &id,
-                &title,
+                text("rewardId"),
+                title.unwrap_or_else(|| text("rewardName")),
             )
     });
     engine.emit("Twitch", ev, || args);
@@ -6740,6 +6753,59 @@ pub(crate) mod tests {
             );
             runner.disconnect();
         });
+    }
+
+    // The words of a message (`input0`...) are only made when something reads them, and a command's own then
+    // take the place of the first ones: those past them are still the message's.
+    #[test]
+    fn the_words_of_a_message_are_there_for_whoever_reads_them() {
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let words = json!([{"type": 1020, "logLevel": 1, "message": "T %actionName% %input0% %input1% %input2% %inputEscaped3%"}]);
+        let act = |name: &str, on: bool, trigger: Value| json!({"id": name, "name": name, "enabled": on, "triggers": [trigger], "subActions": words});
+        let engine = crate::engine::tests::engine(json!({"actions": [
+            act("command", true, json!({"type": 401, "commandId": "c", "enabled": true})),
+            act("message", false, json!({"type": 133, "enabled": true}))]}));
+        let said = |text: &str| {
+            let event = json!({"chatter_user_id": "2", "chatter_user_login": "ana", "chatter_user_name": "Ana",
+                "message_id": text, "message": {"text": text}});
+            handle_notification(
+                &engine,
+                &Default::default(),
+                engine.cfg_tx(),
+                "channel.chat.message",
+                &event,
+            );
+        };
+        let tells = [(T_CHAT_MESSAGE, "ChatMessage")];
+        let reads = |text: &str| engine.reads_words(text, "Twitch", &tells);
+        let out = crate::engine::tests::run(async {
+            assert!(!reads("!hi"));
+            engine.change(|c| {
+                c.commands = serde_json::from_value(json!([{"id": "c", "name": "hi", "enabled": true, "mode": 0,
+                    "command": "!hi", "location": 0, "sources": 1}]))
+                .unwrap();
+            });
+            assert!(reads("!hi") && !reads("hi"));
+            said("!hi there my friend");
+            crate::engine::tests::settle().await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let page = [("Twitch".to_owned(), ["ChatMessage".to_owned()].into())].into();
+            engine.listen(1, &page, &tx);
+            assert!(reads("hi"));
+            said("hello page");
+            let heard: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(heard["data"]["input1"], "page");
+            engine.unlisten(1);
+            assert!(!reads("hi"));
+            engine.change(|c| c.actions.actions[1].enabled = true);
+            assert!(reads("hi"));
+            said("a b c");
+            crate::engine::tests::settle().await;
+        });
+        assert_eq!(
+            out,
+            ["T command there my friend friend", "T message a b c %inputEscaped3%"]
+        );
     }
 
     #[test]

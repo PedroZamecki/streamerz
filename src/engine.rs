@@ -1565,6 +1565,25 @@ impl Engine {
 
     /// Whether an enabled action has an enabled trigger of `kind` (what's polled only when used).
     pub fn uses_trigger(&self, kind: u32) -> bool {
+        self.uses_any(|k| k == u64::from(kind))
+    }
+
+    /// Whether anything may read the words of a chat message (`input0`, `inputEscaped0`...): an action on one
+    /// of the triggers it fires, a page or a program that hears the events it sends (`tells`: both), a
+    /// command it may run or a plugin. Three arguments a word are too many to make for nobody.
+    pub(crate) fn reads_words(&self, text: &str, source: &str, tells: &[(u32, &str)]) -> bool {
+        !self.plugins.borrow().is_empty()
+            || tells.iter().any(|(_, event)| self.listening(source, event))
+            || self.uses_any(|kind| tells.iter().any(|(k, _)| u64::from(*k) == kind))
+            || self
+                .cfg
+                .borrow()
+                .commands
+                .iter()
+                .any(|c| b(c, "enabled", true) && crate::commands::may_match(c, text))
+    }
+
+    fn uses_any(&self, wanted: impl Fn(u64) -> bool) -> bool {
         let c = self.cfg.borrow();
         c.actions
             .actions
@@ -1573,7 +1592,7 @@ impl Engine {
             .any(|a| {
                 a.triggers
                     .iter()
-                    .any(|t| t.get("type").and_then(Value::as_u64) == Some(kind as u64) && b(t, "enabled", true))
+                    .any(|t| t.get("type").and_then(Value::as_u64).is_some_and(&wanted) && b(t, "enabled", true))
             })
     }
 

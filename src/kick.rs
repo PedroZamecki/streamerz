@@ -1954,14 +1954,13 @@ pub fn kick_pin(d: &Value) -> Option<crate::engine::chatlog::Pin> {
 /// Fire a Kick trigger and its WebSocket event.
 fn kick(engine: &Rc<Engine>, code: u32, name: &str, ev: &str, args: &Obj) {
     if code == T_KICK_REWARD_REDEMPTION {
-        let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let (id, title) = (text("rewardId"), text("reward.title"));
+        let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         engine.fire(code, name, "Kick", "kick", args, |t| {
             crate::catalog::matches(
                 "kick.rewards",
                 t.get("rewardId").and_then(Value::as_str).unwrap_or(""),
-                &id,
-                &title,
+                text("rewardId"),
+                text("reward.title"),
             )
         });
         engine.emit("Kick", ev, || args);
@@ -2154,7 +2153,12 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 .iter()
                 .map(|(tag, url)| json!({"name": crate::engine::chatlog::shown(tag), "imageUrl": url}))
                 .collect();
-            crate::commands::input_args(&content, &content, &mut args);
+            let tells = [(T_KICK_CHAT_MESSAGE, "ChatMessage"), (T_KICK_FIRST_WORDS, "FirstWords")];
+            if engine.reads_words(&content, "Kick", &tells) {
+                crate::commands::input_args(&content, &content, &mut args);
+            } else {
+                crate::commands::raw_input(&content, &mut args);
+            }
             for (k, v) in [
                 ("userSlug", sender["slug"].clone()),
                 ("color", color.into()),
@@ -2239,7 +2243,7 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                 moderator: is_moderator,
                 subscriber: is_subscriber,
                 vip: is_vip,
-                args: args.clone(),
+                args,
                 ..Default::default()
             });
         }
