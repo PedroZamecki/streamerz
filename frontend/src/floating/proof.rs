@@ -6,11 +6,17 @@ use std::{collections::VecDeque, io::BufRead};
 struct Proof {
     rows: VecDeque<String>,
     frames: u64,
+    report: bool,
 }
 impl Render for Proof {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.frames == 0 {
+            eprintln!("GPUI adapter {:?}", window.gpu_specs());
+        }
         self.frames += 1;
-        println!("{}", serde_json::json!({"frame":self.frames}));
+        if self.report {
+            println!("{}", serde_json::json!({"frame":self.frames}));
+        }
         div()
             .size_full()
             .flex()
@@ -36,27 +42,14 @@ pub fn run() {
         let _ = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
             include_bytes!("../../../assets/fonts/StreamerzSans-Regular.ttf").as_slice(),
         )]);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(32.), px(32.)),
-                size(px(400.), px(480.)),
-            ))),
-            focus: false,
-            titlebar: None,
-            window_background: WindowBackgroundAppearance::Transparent,
-            #[cfg(target_os = "linux")]
-            kind: if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                WindowKind::LayerShell(layer_shell::LayerShellOptions {
-                    namespace: "Streamerz Chat".into(),
-                    keyboard_interactivity: layer_shell::KeyboardInteractivity::None,
+        let window = cx
+            .open_window(options(), |_, cx| {
+                cx.new(|_| Proof {
+                    report: true,
                     ..Default::default()
                 })
-            } else {
-                WindowKind::PopUp
-            },
-            ..Default::default()
-        };
-        let window = cx.open_window(options, |_, cx| cx.new(|_| Proof::default())).unwrap();
+            })
+            .unwrap();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |cx| loop {
             let line = executor.spawn(async { std::io::stdin().lock().lines().next() }).await;
@@ -77,4 +70,38 @@ pub fn run() {
         })
         .detach();
     });
+}
+
+fn options() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(32.), px(32.)),
+            size(px(400.), px(480.)),
+        ))),
+        focus: false,
+        titlebar: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        #[cfg(target_os = "linux")]
+        kind: if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            WindowKind::LayerShell(layer_shell::LayerShellOptions {
+                namespace: "Streamerz Chat".into(),
+                keyboard_interactivity: layer_shell::KeyboardInteractivity::None,
+                ..Default::default()
+            })
+        } else {
+            WindowKind::PopUp
+        },
+        ..Default::default()
+    }
+}
+
+/// Measure what a second window keeps resident after the main window closes.
+pub(crate) fn compare(cx: &mut App) -> String {
+    cx.open_window(options(), |_, cx| {
+        cx.new(|_| Proof {
+            rows: (0..12).map(|i| format!("Sam  Welcome to the stream {i}")).collect(),
+            ..Default::default()
+        })
+    })
+    .map_or_else(|e| e.to_string(), |_| "ok".into())
 }

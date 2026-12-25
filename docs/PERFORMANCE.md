@@ -219,3 +219,35 @@ the window reads into (14.1 to 13.6 ms), fewer copies in the Community record of
   check again before building on it.
 - A long session that opens and works every user card with real pictures was never run.
 - OBS's own process took 4 to 5 points more with one 1.16 build than before. The cause was not looked into.
+
+## Floating chat
+
+Run `python3 -P dev/floating.py` after `cargo build --profile fast --features dev-ui`.
+It opens two windows in turn on a private headless Sway display, warms each with 15 lines,
+then sends short messages at each rate for eight seconds. The GPUI prototype uses a transparent
+layer with the same font and 400 by 480 size. The second window draws the actual chat.
+The fast profile optimizes dependencies but leaves the app's code unoptimized. This tests
+the cost of rendering, with no network, game or OBS. Repeat on an otherwise quiet machine.
+
+First run on the Intel laptop with `--renderer pixman`, a software compositor, during other builds.
+Memory is RSS and its anonymous part from Linux. CPU is percent of one core.
+Frames count calls to render. Delay is the median from sending a line to starting its frame.
+A dash means no messages or several updates went into one frame. The GPU column is milliseconds
+of the process's DRM render engine for the entire sample. The compositor is outside that count.
+The software run reported zero throughout and cannot establish the cost on hardware.
+
+| Window | Lines/s | RSS MiB | Own MiB | CPU % | GPU ms | Frames | Delay ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPUI | 0 | 170.3 | 67.5 | 0.00 | 0 | 0 | - |
+| GPUI | 2 | 170.3 | 67.5 | 6.62 | 0 | 16 | 2.71 |
+| GPUI | 20 | 170.3 | 67.5 | 33.88 | 0 | 121 | - |
+| Native | 0 | 26.7 | 7.6 | 0.00 | 0 | 0 | - |
+| Native | 2 | 26.7 | 7.6 | 0.75 | 0 | 16 | 0.45 |
+| Native | 20 | 26.6 | 7.5 | 8.25 | 0 | 160 | 0.46 |
+
+Keep the settings in GPUI and give floating chat a separate process. Keeping the main window
+process alive would keep its graphics device, font caches and page state even while the streamer
+uses just chat. The small child shapes text with cosmic-text and caches the visible rows.
+It sends premultiplied pixels to the desktop compositor, which can use its own acceleration.
+The child owns no GPU context. A line fades in three steps over its last 240 ms. There is no
+animation clock between changes. Closing the child frees the font, image and row caches.
