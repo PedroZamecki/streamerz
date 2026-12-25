@@ -279,7 +279,7 @@ const HOOK_FIELD: F = ("webhookUrl", "tools.dc_hook", Text);
 // Typed, or picked by title from the broadcasts YouTube listed (empty: the live one).
 const BROADCAST_FIELD: F = ("broadcast", "tools.broadcast", Suggest("youtube.broadcasts"));
 
-/// The fields of the Streamerz platform tools (PLAN.md, Version 1.9.0).
+/// The fields of the Streamerz platform tools (PLAN.md, Streamer.bot and its codes).
 fn tool_fields(kind: u64) -> Option<&'static [F]> {
     Some(match kind {
         203 => &[

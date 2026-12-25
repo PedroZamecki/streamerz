@@ -1,5 +1,5 @@
 //! Platform tools: what Streamer.bot only offers as C# methods or not at all, and the sub-actions that
-//! act on every platform at once (PLAN.md, Version 1.9.0). Streamerz-only codes: 99450-99499 TikTok,
+//! act on every platform at once (PLAN.md). Streamerz-only codes: 99450-99499 TikTok,
 //! 99500-99599 Twitch, 99600-99649 Kick, 99650-99699 YouTube, 99720-99749 every platform.
 
 use super::{b, n, new_state, s, Ctx, Engine};

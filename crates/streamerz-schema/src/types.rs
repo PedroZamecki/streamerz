@@ -3532,7 +3532,7 @@ mod tests {
         }
     }
 
-    /// Streamerz's own codes live in ranges by platform (CLAUDE.md); a code in the wrong range
+    /// Streamerz's own codes live in ranges by platform (PLAN.md); a code in the wrong range
     /// takes a number another platform will need.
     #[test]
     fn streamerz_codes_sit_in_their_platform_range() {

@@ -1,6 +1,6 @@
 # Streamerz coverage
 
-Every documented Streamer.bot trigger and sub-action in scope, from docs.streamer.bot (Streamerbot/docs). Each phase in `PLAN.md` ticks its own list here; nothing is dropped silently: an item that can't be done is struck through (`~~name~~`) with the reason.
+Every documented Streamer.bot trigger and sub-action in scope, from docs.streamer.bot (Streamerbot/docs). The phases are the order it was first built in. Nothing is dropped silently: an item that can't be done is struck through (`~~name~~`) with the reason.
 
 ## Phase 3: engine core
 
