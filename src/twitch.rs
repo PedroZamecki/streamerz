@@ -2309,6 +2309,7 @@ async fn create_all_subscriptions(
     role: crate::roles::Role,
     auth_refused: &AtomicBool,
 ) {
+    use futures_util::StreamExt;
     let subs = [
         (
             "channel.chat.message",
@@ -2520,8 +2521,15 @@ async fn create_all_subscriptions(
     // Twitch says what this account may have: nothing is assumed. What it refuses is told once, below.
     let mut refused = Vec::new();
     MODERATE_ON.set(false);
-    for (stype, ver, cond) in subs {
-        match create_sub(sid, token, stype, ver, cond, auth_refused).await {
+    let make =
+        |(stype, ver, cond)| async move { (stype, create_sub(sid, token, stype, ver, cond, auth_refused).await) };
+    // The chat's messages first, on their own; the rest a few at a time, told in this order.
+    let mut subs = subs.into_iter();
+    let chat = subs.next().map(make);
+    let rest = futures_util::stream::iter(subs).map(make).buffered(SUBS_AT_ONCE);
+    let mut made = std::pin::pin!(futures_util::stream::iter(chat).then(|chat| chat).chain(rest));
+    while let Some((stype, sub)) = made.next().await {
+        match sub {
             Sub::Made => MODERATE_ON.set(MODERATE_ON.get() || stype == "channel.moderate"),
             Sub::Refused => refused.push(stype),
             Sub::Stop => break,
@@ -2536,6 +2544,9 @@ async fn create_all_subscriptions(
         ));
     }
 }
+
+/// Subscriptions asked for together: each takes Twitch a tenth of a second or two, and there are over 60.
+const SUBS_AT_ONCE: usize = 4;
 
 /// How a subscription went.
 enum Sub {
@@ -2590,7 +2601,8 @@ async fn create_sub(
         }
     }))
     .unwrap();
-    let res = match crate::http::request("POST", &url, &headers, &body).await {
+    // Asked twice, it is there once (409).
+    let res = match crate::http::read("POST", &url, &headers, &body).await {
         Ok(r) => r,
         Err(e) => {
             crate::error(format!("Twitch: create sub {sub_type}: {e}"));
@@ -2612,7 +2624,7 @@ async fn create_sub(
         crate::debug(format!("Twitch: {sub_type} refused: {}", res.text()));
         return Sub::Refused;
     }
-    if res.status != 202 && res.status != 200 {
+    if !matches!(res.status, 200 | 202 | 409) {
         crate::error(format!(
             "Twitch: create sub {sub_type} HTTP {}: {}",
             res.status,
@@ -6683,6 +6695,62 @@ pub(crate) mod tests {
             }
         });
         url
+    }
+
+    /// The chat's messages first and alone, then the rest a few at a time; none after the login was refused.
+    #[test]
+    fn events_are_asked_for_a_few_at_a_time_and_stop_with_the_login() {
+        use std::cell::Cell;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (refused_at, asked) in [(usize::MAX, 64..=64), (0, 1..=1), (10, 11..=14)] {
+            crate::engine::tests::run(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/eventsub/subscriptions", listener.local_addr().unwrap());
+                let (kinds, now, most) = (
+                    Rc::new(RefCell::new(Vec::new())),
+                    Rc::new(Cell::new(0)),
+                    Rc::new(Cell::new(0)),
+                );
+                let (seen, busy, peak) = (kinds.clone(), now.clone(), most.clone());
+                tokio::task::spawn_local(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let (seen, busy, peak) = (seen.clone(), busy.clone(), peak.clone());
+                        tokio::task::spawn_local(async move {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                                let at = seen.borrow().len();
+                                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                let body: Value = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                                seen.borrow_mut().push(body["type"].as_str().unwrap().to_owned());
+                                busy.set(busy.get() + 1);
+                                if at > 0 {
+                                    peak.set(peak.get().max(busy.get()));
+                                } else {
+                                    assert_eq!(busy.get(), 1);
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                assert!(at > 0 || seen.borrow().len() == 1, "the chat waits for nothing else");
+                                busy.set(busy.get() - 1);
+                                let status = if at >= refused_at { 401 } else { 202 };
+                                let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\n\r\n{{}}");
+                                if stream.write_all(reply.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
+                SUBS_URL.with_borrow_mut(|s| *s = url);
+                let refused = AtomicBool::new(false);
+                create_all_subscriptions("s", "t", "1", "1", crate::roles::Role::Broadcaster, &refused).await;
+                SUBS_URL.with_borrow_mut(|s| *s = format!("{HELIX_URL}/eventsub/subscriptions"));
+                let kinds = kinds.borrow();
+                assert_eq!(kinds[0], "channel.chat.message");
+                assert!(asked.contains(&kinds.len()), "{}", kinds.len());
+                assert_eq!(refused.load(Ordering::Relaxed), refused_at < 64);
+                assert!(most.get() <= SUBS_AT_ONCE && (refused_at == 0 || most.get() > 1));
+            });
+        }
     }
 
     #[test]
