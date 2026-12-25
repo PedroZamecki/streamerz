@@ -542,15 +542,6 @@ pub struct Poll {
     pub over: Option<u64>,
 }
 
-/// What a platform's chat is doing, for the notice over it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChatState {
-    /// Chat is connected, regardless of whether the stream is live.
-    Connected,
-    /// Not connected.
-    Down,
-}
-
 /// How long a finished poll's card stays.
 const POLL_AFTER: u64 = 20_000;
 
@@ -594,14 +585,6 @@ const ASK_FOR: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long a user card's lookup is reused.
 const CARD_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// One thing a chatter said: when, the words, and the emotes in them (name and picture).
-#[derive(Clone, Default)]
-pub struct Said {
-    pub time: String,
-    pub text: String,
-    pub emotes: Vec<(String, String)>,
-}
-
 /// A chatter, as seen in chat this session.
 #[derive(Clone, Default)]
 pub struct Seen {
@@ -610,8 +593,7 @@ pub struct Seen {
     /// Display name or TikTok handle as seen in chat.
     pub name: String,
     pub messages: u32,
-    /// When they first chatted (a time of day), and the recency counter of their latest message.
-    pub first: String,
+    /// The recency counter of their latest message.
     last: u64,
 }
 
@@ -729,7 +711,7 @@ impl Log {
         self.trimmed_total += 1;
     }
 
-    fn record_seen(&mut self, i: usize, user_id: &str, name: &str, args: &Obj, time_fn: impl FnOnce() -> String) {
+    fn record_seen(&mut self, i: usize, user_id: &str, name: &str, args: &Obj) {
         self.seen_seq += 1;
         let last_seen = self.seen_seq;
         let about = Packed::new(
@@ -767,7 +749,6 @@ impl Log {
                 args: about,
                 name: name.to_owned(),
                 messages: 1,
-                first: time_fn(),
                 last: last_seen,
             },
         );
@@ -1173,9 +1154,7 @@ impl Engine {
                 let handle = (c.platform == "tiktok")
                     .then(|| c.args.get("uniqueId").and_then(Value::as_str).filter(|s| !s.is_empty()))
                     .flatten();
-                log.record_seen(i, &c.user_id, handle.unwrap_or(&c.user), &c.args, || {
-                    crate::fmt::shown_time(&crate::fmt::now())
-                });
+                log.record_seen(i, &c.user_id, handle.unwrap_or(&c.user), &c.args);
                 drop(guard);
                 crate::host::chat();
                 return;
@@ -1184,13 +1163,7 @@ impl Engine {
             if c.platform == "twitch" {
                 line.raid_source = self.moderator_bridge.take_raider(&c.msg_id).map(String::into_boxed_str);
             }
-            log.record_seen(
-                i,
-                &c.user_id,
-                line.handle.as_deref().unwrap_or(&c.user),
-                &c.args,
-                || line.time.clone(),
-            );
+            log.record_seen(i, &c.user_id, line.handle.as_deref().unwrap_or(&c.user), &c.args);
             if only_seen {
                 drop(guard);
                 self.chat_to_overlays(&line, &avatar_of(&c.args));
@@ -1511,26 +1484,6 @@ impl Engine {
         }
     }
 
-    /// What chat said about a chatter this session.
-    /// What a chatter said, oldest first: time and text (this session's, and the history read when joining).
-    pub fn chatter_lines(&self, platform: &str, user_id: &str) -> Vec<Said> {
-        let st = self.st.borrow();
-        let mut v: Vec<Said> = st
-            .chat_log
-            .lines
-            .iter()
-            .filter(|l| l.platform == platform && l.user_id == user_id && !l.note && !l.deleted)
-            .map(|l| Said {
-                time: l.time.clone(),
-                text: l.text.clone(),
-                emotes: l.emotes.clone(),
-            })
-            .collect();
-        let drop = v.len().saturating_sub(100);
-        v.drain(..drop);
-        v
-    }
-
     /// Like `chat_sync`, for one chatter's messages (a user card's).
     pub fn chatter_sync(&self, platform: &str, user_id: &str, client_gen: u64, seq: u64) -> (u64, bool, Vec<Line>) {
         let st = self.st.borrow();
@@ -1544,51 +1497,6 @@ impl Engine {
             .cloned()
             .collect();
         (g, full, lines)
-    }
-
-    /// The badges a chatter wore in their last message here, and their names.
-    pub fn chatter_badges(&self, platform: &str, user_id: &str) -> Vec<(String, String, String)> {
-        let st = self.st.borrow();
-        let Some(l) = st
-            .chat_log
-            .lines
-            .iter()
-            .rev()
-            .find(|l| l.platform == platform && l.user_id == user_id && !l.note)
-        else {
-            return Vec::new();
-        };
-        // No badge list from the platform: their roles, drawn as the chat draws them.
-        let roles: Vec<(String, String)> = [
-            ("broadcaster", l.broadcaster),
-            ("moderator", l.moderator && !l.broadcaster),
-            ("vip", l.vip),
-            ("subscriber", l.subscriber),
-        ]
-        .into_iter()
-        .filter(|r| r.1)
-        .map(|r| (r.0.to_string(), String::new()))
-        .collect();
-        let badges = if l.badges.is_empty() { &roles } else { &l.badges };
-        badges
-            .iter()
-            .map(|(k, url)| {
-                // Twitch's pictures come from its badge sets, by set and version.
-                let url = if url.is_empty() && platform == "twitch" {
-                    crate::twitch::badge_url(k)
-                        .or_else(|| crate::twitch::badge_url(&format!("{k}/1")))
-                        .unwrap_or_default()
-                } else {
-                    url.clone()
-                };
-                let title = match platform {
-                    "twitch" => crate::twitch::badge_title(k),
-                    _ => None,
-                }
-                .unwrap_or_else(|| badge_name(k));
-                (k.clone(), url, title)
-            })
-            .collect()
     }
 
     /// A badge's name as the user reads it ("1-Year Subscriber" where the platform says it).
@@ -2194,25 +2102,6 @@ impl Engine {
     /// Whether the platform has reported that its stream ended.
     pub fn chat_stream_ended(&self, platform: &str) -> bool {
         self.st.borrow().chat_log.ended.iter().any(|p| p == platform)
-    }
-
-    /// What `platform`'s chat is doing now, independently of its stream.
-    pub fn chat_state(&self, platform: &str) -> ChatState {
-        if self.chat_connected(platform) {
-            ChatState::Connected
-        } else {
-            ChatState::Down
-        }
-    }
-
-    /// Connects `platform`'s chat (the notice's Reconnect).
-    pub fn chat_reconnect(self: &Rc<Self>, platform: &str) {
-        match platform {
-            "twitch" => self.twitch_start().connect(),
-            "youtube" => self.youtube_start().connect(),
-            "kick" => self.kick_start().connect(),
-            _ => self.tiktok_start().send(crate::tiktok::TikTokCmd::Connect),
-        }
     }
 
     /// The polls and predictions to show now.
@@ -3466,7 +3355,7 @@ mod tests {
             for i in 0..11 {
                 e.send_chat_list(&["tiktok"], &format!("reply {i}"), false, false, None);
             }
-            assert_eq!(e.tiktok_waiting(), 10);
+            assert_eq!(e.st.borrow().tiktok_out.len(), 10);
             let notes = |e: &Rc<Engine>| {
                 let (_, _, lines) = e.chat_sync(0, 0);
                 lines
@@ -3483,7 +3372,11 @@ mod tests {
             assert_eq!(notes(&e).len(), 2, "the first goes at once");
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             assert_eq!(notes(&e).len(), 3, "the next one half a second later");
-            assert_eq!(e.tiktok_waiting(), 7, "the third waits its half second out of the line");
+            assert_eq!(
+                e.st.borrow().tiktok_out.len(),
+                7,
+                "the third waits its half second out of the line"
+            );
             let said = notes(&e);
             assert!(said[1].starts_with("not sent: TikTok isn't connected"), "{said:?}");
             let (_, _, lines) = e.chat_sync(0, 0);
@@ -4502,7 +4395,7 @@ mod tests {
         for _ in 0..5000 {
             roll = roll.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             let who = ((roll >> 16) as usize % 4, format!("u{}", (roll >> 18) % 150));
-            log.record_seen(who.0, &who.1, "n", &args, String::new);
+            log.record_seen(who.0, &who.1, "n", &args);
             order.retain(|o| *o != who);
             order.push(who);
             if order.len() > 256 {
@@ -4612,9 +4505,9 @@ mod tests {
                 e.chat_stream(platform, false);
                 assert_eq!(e.chat_viewers()[i], None);
                 assert!(e.chat_stream_ended(platform));
-                assert_eq!(e.chat_state(platform), ChatState::Connected);
+                assert!(e.chat_connected(platform));
                 e.simulate_chat_connection(platform, Some(false));
-                assert_eq!(e.chat_state(platform), ChatState::Down);
+                assert!(!e.chat_connected(platform));
                 assert!(e
                     .chat_sync(u64::MAX, 0)
                     .2
@@ -4622,7 +4515,7 @@ mod tests {
                     .any(|line| line.platform == platform && line.text == "hello"));
                 e.chat_stream(platform, true);
                 assert!(!e.chat_stream_ended(platform));
-                assert_eq!(e.chat_state(platform), ChatState::Down);
+                assert!(!e.chat_connected(platform));
                 e.chat_stream(platform, false);
                 e.chat_forget(platform);
                 assert!(!e.chat_stream_ended(platform));

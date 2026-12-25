@@ -245,11 +245,6 @@ impl Engine {
         trf("chat.tiktok_late", &[("seconds", &secs), ("why", why)])
     }
 
-    /// How many TikTok messages wait to be sent.
-    pub fn tiktok_waiting(&self) -> usize {
-        self.st.borrow().tiktok_out.len()
-    }
-
     /// Snapshot of the TikTok send queue for bridge `desktop_state` telemetry:
     /// `(depth, limit, state, next_send_at_unix_ms)`.
     pub fn tiktok_queue_telemetry(&self) -> (usize, usize, &'static str, Option<u64>) {

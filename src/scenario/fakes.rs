@@ -191,10 +191,6 @@ async fn twitch(f: Rc<Fakes>, mut rx: UnboundedReceiver<crate::twitch::TwitchCmd
             }
             C::Connect => drop(f.unit(P, "connect", json!({}))),
             C::Disconnect => drop(f.unit(P, "disconnect", json!({}))),
-            C::GetStatus(resp) => drop(resp.send(crate::twitch::TwitchStatus {
-                connected: true,
-                ..Default::default()
-            })),
         }
     }
 }
@@ -273,10 +269,6 @@ async fn kick(f: Rc<Fakes>, mut rx: UnboundedReceiver<crate::kick::KickCmd>) {
             }
             C::Connect => drop(f.unit(P, "connect", json!({}))),
             C::Disconnect => drop(f.unit(P, "disconnect", json!({}))),
-            C::GetStatus(resp) => drop(resp.send(crate::kick::KickStatus {
-                connected: true,
-                ..Default::default()
-            })),
         }
     }
 }

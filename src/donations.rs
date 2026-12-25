@@ -2089,24 +2089,6 @@ impl Engine {
         }
     }
 
-    /// Connect all donation services again now.
-    pub fn donations_retry(self: &Rc<Self>) {
-        let cfg = self.config().donations.clone();
-        let mut live = self.donations.borrow_mut();
-        let changed = self.sync_provider(&mut live, &cfg, auth::Provider::StreamElements, true)
-            | self.sync_provider(&mut live, &cfg, auth::Provider::Streamlabs, true);
-        self.sync_donordrive(
-            &mut live,
-            &cfg.donordrive_instance,
-            &cfg.donordrive_participant_id,
-            true,
-        );
-        drop(live);
-        if changed {
-            crate::host::changed();
-        }
-    }
-
     /// Start, restart or stop the donation connections to match the settings.
     pub fn donations_sync(self: &Rc<Self>) {
         let cfg = self.config().donations.clone();
@@ -2925,13 +2907,13 @@ mod tests {
             drop(task);
             sl2_srv.await.unwrap();
 
-            // 4. donations_retry clears stale failures even when config is unchanged.
+            // 4. Trying one again clears its stale failure even when the settings are unchanged.
             e.donations_sync();
-            crate::core::status::record_failure("streamelements", crate::core::status::Failure::Handshake);
-            crate::core::status::record_failure("streamlabs", crate::core::status::Failure::Handshake);
-            e.donations_retry();
-            assert!(crate::core::status::failure("streamelements").is_none());
-            assert!(crate::core::status::failure("streamlabs").is_none());
+            for provider in ["streamelements", "streamlabs"] {
+                crate::core::status::record_failure(provider, crate::core::status::Failure::Handshake);
+                e.donations_retry_one(provider);
+                assert!(crate::core::status::failure(provider).is_none());
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
         assert!(out.iter().any(|x| x == "T SL_DOWN"), "{out:?}");

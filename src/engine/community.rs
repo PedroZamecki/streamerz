@@ -135,9 +135,6 @@ pub struct Community {
     /// Changes since the last save.
     #[serde(skip)]
     unsaved: u32,
-    /// Changes since start, so the Community tab reloads only when something changed.
-    #[serde(skip)]
-    rev: u64,
     /// When it was last written (unix seconds).
     #[serde(skip)]
     saved_at: u64,
@@ -436,7 +433,6 @@ impl Engine {
         }
         let due = {
             let c = &mut self.st.borrow_mut().community;
-            c.rev += 1;
             c.unsaved = (c.unsaved + 1) % 50;
             due(c.unsaved, c.saved_at, unix())
         };
@@ -533,11 +529,6 @@ impl Engine {
         }
         self.community_changed();
         self.credits()
-    }
-
-    /// Bumped on every change to users or credits.
-    pub fn community_rev(&self) -> u64 {
-        self.st.borrow().community.rev
     }
 
     /// Only list columns cross to the window; opening a card fetches its full record separately.
@@ -1022,7 +1013,6 @@ mod tests {
                 e.record(112, &json!({"user":format!("viewer{i}")}).as_object().unwrap().clone());
             }
             assert!(e.users().is_empty());
-            assert_eq!(e.community_rev(), 0);
             assert!(e.st.borrow().community.speakers.is_empty());
             assert!(e.chat_sync(0, 0).2.is_empty());
             assert!(e.chatters("twitch").is_empty());
@@ -1043,7 +1033,6 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&rt, async {
             let e = engine();
             let args = |v: Value| v.as_object().cloned().unwrap();
-            assert_eq!(e.community_rev(), 0);
             e.record(101, &args(json!({"user": "Ana"})));
             e.record(101, &args(json!({"user": "Ana"})));
             e.record(112, &args(json!({"user": "Bo"})));
@@ -1054,8 +1043,6 @@ mod tests {
                 moderator: true,
                 ..Default::default()
             });
-            // Every change moves the revision, so the Community tab knows to reload.
-            assert_eq!(e.community_rev(), 4);
             let c = e.credits();
             assert_eq!(c["events"]["follows"], json!(["Ana"]));
             assert_eq!(c["top"]["channelRewards"], json!(["Bo"]));

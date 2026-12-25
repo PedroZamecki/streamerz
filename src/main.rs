@@ -807,20 +807,6 @@ struct Status {
 
 const LOG_LINES: usize = 200;
 
-/// How many lines were ever logged (to tell which lines came after a moment).
-pub fn log_count() -> u64 {
-    let mut n = 0;
-    status(|s| n = s.logged);
-    n
-}
-
-/// The log's last `n` lines, without their levels.
-pub fn log_tail(n: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    status(|s| out = s.log.iter().rev().take(n).rev().map(|(_, _, l)| l.clone()).collect());
-    out
-}
-
 /// The log's last `n` lines with their levels: "[WARN] text" (the dev WebSocket's GetLog).
 pub fn log_tail_tagged(n: usize) -> Vec<String> {
     let mut out = Vec::new();

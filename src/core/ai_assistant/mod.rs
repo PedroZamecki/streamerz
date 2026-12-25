@@ -554,8 +554,9 @@ fn with_existing<T>(f: impl FnOnce(&mut Assistant) -> T) -> Option<T> {
     STATE.with_borrow_mut(|state| state.as_mut().map(f))
 }
 
-/// Whether anything of the assistant is held in memory (the tests check it is nothing while off).
-pub fn allocated() -> bool {
+/// Whether anything of the assistant is held in memory: nothing while off.
+#[cfg(test)]
+fn allocated() -> bool {
     STATE.with_borrow(Option::is_some)
 }
 

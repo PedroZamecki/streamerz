@@ -660,12 +660,8 @@ pub fn first_page(engine: &Rc<Engine>, group: &str) -> Result<String, String> {
 }
 
 /// An overlay's own page: what the window draws in place of the list once a row is opened, and what
-/// MCP reads as `overlay:<group>`. `tab` is the one shown (empty: the last one, else Settings).
-pub fn page(engine: &Rc<Engine>, id: &str, tab: &str) -> Result<Value, String> {
-    page_with(engine, id, tab, false)
-}
-
-/// `page`; a `peek` only looks: the tab the window shows next stays as it was.
+/// MCP reads as `overlay:<group>`. `tab` is the one shown (empty: the last one, else Settings). A `peek`
+/// only looks: the tab the window shows next stays as it was.
 pub fn page_with(engine: &Rc<Engine>, id: &str, tab: &str, peek: bool) -> Result<Value, String> {
     page_with_file(engine, id, tab, None, peek)
 }
@@ -3767,7 +3763,7 @@ mod tests {
             );
             // An assistant's look at another tab leaves the one the window comes back to.
             assert_eq!(page_with(&e, &id, "test", true).unwrap()["overlay"]["tab"], "test");
-            assert_eq!(super::page(&e, &id, "").unwrap()["overlay"]["tab"], "code");
+            assert_eq!(page_with(&e, &id, "", false).unwrap()["overlay"]["tab"], "code");
             let again =
                 super::super::view::read_request(&e, &json!({"domain": DOMAIN, "view": {"overlay": id}})).unwrap();
             assert_eq!(again["overlay"]["tab"], "code", "the tab shown last comes back");

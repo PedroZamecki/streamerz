@@ -4,6 +4,8 @@ use crate::engine::Engine;
 use serde_json::{json, Value};
 use std::rc::Rc;
 
+/// What `read` answers, for the test of its MCP tool.
+#[cfg(test)]
 pub const DOMAINS: &[&str] = &[
     "actions",
     "commands",

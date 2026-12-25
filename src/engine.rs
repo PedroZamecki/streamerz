@@ -605,7 +605,7 @@ pub fn supported(kind: u32) -> bool {
 
 pub(crate) use rest::{poll_args, prediction_args};
 pub use speech::wav_length_ms;
-pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOPES, YOUTUBE_CATEGORIES};
+pub use tools::{twitch_extra_scope, CONTENT_LABELS, PLATFORMS, TWITCH_EXTRA_SCOPES};
 
 /// A random version 4 UUID.
 /// Dev mode is on for `STREAMERZ_DEV=1` (any value but empty or `0`): `STREAMERZ_DEV=0` leaves it off.
@@ -1062,37 +1062,6 @@ impl Engine {
 
     pub fn twitch_broadcaster(&self) -> Option<crate::twitch::TwitchAccount> {
         self.cfg.borrow().twitch.broadcaster.clone()
-    }
-
-    pub fn send_twitch_message(
-        &self,
-        text: &str,
-        reply_id: Option<&str>,
-        use_bot: bool,
-        fallback: bool,
-    ) -> Result<(), String> {
-        let chunks = crate::twitch::split_chat_message(text);
-        if chunks
-            .first()
-            .is_some_and(|chunk| self.dev_out("twitch", chunk, use_bot))
-        {
-            for chunk in chunks.iter().skip(1) {
-                self.dev_out("twitch", chunk, use_bot);
-            }
-            return Ok(());
-        }
-        let tw = self.twitch().ok_or("Twitch is not connected")?;
-        let reply_id = reply_id.map(String::from);
-        tokio::task::spawn_local(async move {
-            for (i, chunk) in chunks.into_iter().enumerate() {
-                let parent = (i == 0).then(|| reply_id.clone()).flatten();
-                if let Err(e) = tw.send_message(chunk, parent, use_bot, fallback).await {
-                    crate::error(e);
-                    break;
-                }
-            }
-        });
-        Ok(())
     }
 
     /// Run `f` on the config, and save it soon (once for a burst of changes).

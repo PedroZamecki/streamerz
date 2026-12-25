@@ -300,19 +300,6 @@ pub fn category(name: &str) -> &'static str {
     "automation"
 }
 
-/// The categories in the order the explorer shows them, with their label keys.
-pub const CATEGORIES: &[(&str, &str)] = &[
-    ("setup", "mcp.category.setup"),
-    ("automation", "mcp.category.automation"),
-    ("core", "mcp.category.core"),
-    ("chat", "mcp.category.chat"),
-    ("obs", "mcp.category.obs"),
-    ("overlays", "mcp.category.overlays"),
-    ("media", "mcp.category.media"),
-    ("assistant", "mcp.category.assistant"),
-    ("advanced", "mcp.category.advanced"),
-];
-
 fn op(args: &Value) -> &str {
     args["op"].as_str().unwrap_or_default()
 }
@@ -513,7 +500,8 @@ mod tests {
     fn every_registered_tool_has_an_effect_and_a_category() {
         for name in names() {
             assert_ne!(effect(name), Effect::Unknown, "{name} is not classified");
-            assert!(CATEGORIES.iter().any(|(id, _)| *id == category(name)), "{name}");
+            let label = format!("mcp.category.{}", category(name));
+            assert!(crate::i18n::lookup(&label).is_some(), "{name}: {label}");
             assert!(describe(name).is_some());
         }
         for name in TESTABLE {

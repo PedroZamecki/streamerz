@@ -819,12 +819,6 @@ fn channel_card(engine: &Rc<Engine>, p: P, name: &str, peek: bool) -> (Option<St
     (Some(known).filter(|known| !known.is_empty()), file)
 }
 
-/// The chat room a platform's column shows: the channel's name (the logged-in broadcaster's own when no
-/// other is set) and its picture file.
-pub fn room(engine: &Rc<Engine>, platform: &str) -> Value {
-    room_with(engine, platform, false)
-}
-
 pub fn room_with(engine: &Rc<Engine>, platform: &str, peek: bool) -> Value {
     let Some(p) = P::from_slug(platform) else {
         return json!({"name": "", "picture": ""});
@@ -923,11 +917,6 @@ fn tiktok_account_file(engine: &Rc<Engine>, peek: bool) -> String {
         }
     }
     String::new()
-}
-
-/// An account's picture file for the chat's send box (`bot` picks the slot; TikTok has the browser account).
-pub fn account_picture(engine: &Rc<Engine>, platform: &str, bot: bool) -> String {
-    account_picture_with(engine, platform, bot, false)
 }
 
 pub fn account_picture_with(engine: &Rc<Engine>, platform: &str, bot: bool, peek: bool) -> String {

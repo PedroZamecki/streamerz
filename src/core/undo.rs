@@ -44,7 +44,8 @@ fn record(item: UndoItem) {
     });
 }
 
-/// Clear undo and redo stacks (useful for tests or state resets).
+/// Clear undo and redo stacks.
+#[cfg(test)]
 pub fn clear() {
     STACKS.with_borrow_mut(|stacks| {
         stacks.undo.clear();
@@ -52,18 +53,15 @@ pub fn clear() {
     });
 }
 
-/// How many edits can be undone: an edit recorded later sits above this depth.
-pub fn depth() -> usize {
-    STACKS.with_borrow(|stacks| stacks.undo.len())
-}
-
 /// Returns whether there are items in the undo stack.
-pub fn can_undo() -> bool {
+#[cfg(test)]
+fn can_undo() -> bool {
     STACKS.with_borrow(|stacks| !stacks.undo.is_empty())
 }
 
 /// Returns whether there are items in the redo stack.
-pub fn can_redo() -> bool {
+#[cfg(test)]
+fn can_redo() -> bool {
     STACKS.with_borrow(|stacks| !stacks.redo.is_empty())
 }
 

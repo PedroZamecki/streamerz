@@ -407,16 +407,6 @@ pub enum TokenCheck {
     ReadyToCheck,
 }
 
-impl TokenCheck {
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Empty => "empty",
-            Self::InvalidFormat => "invalid_format",
-            Self::ReadyToCheck => "ready_to_check",
-        }
-    }
-}
-
 /// Pure structural validation for a pasted provider token.
 /// Streamlabs socket tokens are opaque (do not impose JWT format); StreamElements tokens are JWTs.
 pub fn validate_token_structure(provider: Provider, raw: &str) -> TokenCheck {
