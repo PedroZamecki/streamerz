@@ -5,6 +5,7 @@
 
 use crate::engine::Engine;
 use crate::model::{s, Obj};
+use crate::obs::reconnect_delay;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -83,13 +84,6 @@ pub(crate) fn ws_url(o: &Obj) -> String {
     } else {
         format!("ws://{host}:{port}/api/websocket")
     }
-}
-
-pub(crate) fn reconnect_delay(base_secs: u64, attempt: u32) -> Duration {
-    let base = base_secs.max(1);
-    let cap = base.max(60);
-    let factor = 1u64 << attempt.saturating_sub(1).min(4);
-    Duration::from_secs(base.saturating_mul(factor).min(cap))
 }
 
 /// The connection a sub-action means: its id; empty or all zeros, the default one (else the first).
@@ -712,8 +706,6 @@ mod tests {
             ws_url(&obj(json!({"host": "localhost", "port": 99999}))),
             "ws://localhost:59650/api/websocket"
         );
-        let seq: Vec<u64> = (1..=5).map(|n| reconnect_delay(10, n).as_secs()).collect();
-        assert_eq!(seq, [10, 20, 40, 60, 60]);
     }
 
     #[test]

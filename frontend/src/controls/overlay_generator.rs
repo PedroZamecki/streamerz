@@ -71,28 +71,6 @@ fn hex_to_hsla(hex: &str, fallback: Hsla) -> Hsla {
     .into()
 }
 
-fn decode_base64(text: &str) -> Vec<u8> {
-    let val = |c: u8| match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut buf, mut bits) = (0u32, 0u32);
-    for v in text.bytes().filter_map(val) {
-        buf = (buf << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    out
-}
-
 impl OverlayGeneratorPage {
     pub fn new(model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
@@ -227,7 +205,7 @@ impl OverlayGeneratorPage {
             }
             self.thumb_ref = next_thumb;
             if let Some(b64) = model["thumbnailPng"].as_str().filter(|s| !s.is_empty()) {
-                let image = Image::from_bytes(ImageFormat::Png, decode_base64(b64));
+                let image = Image::from_bytes(ImageFormat::Png, super::overlay::base64(b64));
                 if let Ok(render) = image.to_image_data(cx.svg_renderer()) {
                     self.thumb = Some(render);
                 }

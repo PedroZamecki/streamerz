@@ -1006,7 +1006,8 @@ impl Engine {
     }
 }
 
-fn number(o: &Obj, key: &str, or: f64) -> f64 {
+/// A number written as one or as text, else `or`.
+pub(crate) fn number(o: &Obj, key: &str, or: f64) -> f64 {
     o.get(key)
         .and_then(|v| {
             v.as_f64()
