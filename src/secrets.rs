@@ -69,6 +69,13 @@ pub fn split(v: &mut Value) -> Obj {
     out
 }
 
+/// Whether `v` still holds a secret as plain text, outside its `secrets` value.
+pub fn any_plain(v: &mut Value) -> bool {
+    let plain = split(v);
+    restore(v, &plain);
+    !plain.is_empty()
+}
+
 /// Put secrets back where `split` took them, unless the file has a newer one there (a login made
 /// while the key couldn't be read).
 pub fn merge(v: &mut Value, secrets: &Obj) {
