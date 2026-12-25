@@ -1303,8 +1303,10 @@ fn load_from_with_report(path: &Path) -> (Config, Option<CorruptedConfig>) {
         drop(text);
         let whole = !mark_setup_done(&mut value) && !secrets::any_plain(&mut value);
         secrets::open(&mut value);
-        let config = Config::deserialize(&value).map_err(ReadConfigError::Parse)?;
-        Ok((config, whole.then_some(value)))
+        // A copy: reading from a borrowed value would be all of the settings' reading code once more (180 KB).
+        let saved = whole.then(|| value.clone());
+        let config = serde_json::from_value(value).map_err(ReadConfigError::Parse)?;
+        Ok((config, saved))
     };
     let recover = |detail: String| -> (Config, Option<CorruptedConfig>) {
         SAVING
