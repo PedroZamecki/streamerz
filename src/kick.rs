@@ -11,7 +11,7 @@ pub(crate) mod session;
 use crate::commands::Chat;
 use crate::engine::Engine;
 use crate::model::Obj;
-use crate::runner::{ask, ConnectionCommand, Handle, ReplyErrors};
+use crate::runner::{ask, signed_out, ConnectionCommand, Handle, ReplyErrors};
 use crate::Config;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -927,18 +927,8 @@ fn monitor_pusher(
     connected: Arc<AtomicBool>,
     reader: impl Future<Output = ()>,
 ) -> impl Future<Output = ()> {
-    let mut config = cfg.subscribe();
-    let mut signed_in = config.borrow().kick.broadcaster.is_some();
+    let logout = signed_out(cfg, |c| c.kick.broadcaster.is_some());
     async move {
-        let logout = async {
-            let _ = config
-                .wait_for(|c| {
-                    let was_signed_in = signed_in;
-                    signed_in = c.kick.broadcaster.is_some();
-                    was_signed_in && !signed_in
-                })
-                .await;
-        };
         tokio::select! {
             biased;
             () = logout => disconnect_pusher(&engine, &connected),
@@ -1259,7 +1249,7 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
         None => Vec::new(),
     };
     let url = api_url(path)?;
-    let r = crate::http::request(method, &url, &headers, &body).await?;
+    let r = crate::http::call(method, &url, &headers, &body).await?;
     api_answer(method, path, &r)
 }
 
@@ -1334,7 +1324,7 @@ pub async fn fetch_kick_user(token: &str) -> Result<(u64, String), String> {
         ("Authorization".into(), format!("Bearer {token}")),
         ("Accept".into(), "application/json".into()),
     ];
-    let resp = crate::http::request("GET", &url, &headers, b"").await?;
+    let resp = crate::http::read("GET", &url, &headers, b"").await?;
     if (200..300).contains(&resp.status) {
         let val = serde_json::from_slice::<Value>(&resp.body)
             .map_err(|e| format!("Invalid JSON from Kick users API: {e}"))?;
@@ -1386,7 +1376,7 @@ pub async fn run_pusher_loop_url(
             engine.set_chat_modes("kick", None);
             let url = format!("https://kick.com/api/v2/channels/{channel}");
             let headers = [("Accept".to_string(), "application/json".to_string())];
-            crate::http::request("GET", &url, &headers, b"")
+            crate::http::read("GET", &url, &headers, b"")
                 .await
                 .ok()
                 .filter(|r| r.status == 200)
@@ -1479,7 +1469,7 @@ pub async fn run_pusher_loop_url(
                     crate::emote_events::Abort(tokio::task::spawn_local(async move {
                         let h = [("Accept".to_string(), "application/json".to_string())];
                         let url = format!("https://kick.com/api/v2/channels/{channel}/rewards");
-                        if let Some(r) = crate::http::request("GET", &url, &h, b"")
+                        if let Some(r) = crate::http::read("GET", &url, &h, b"")
                             .await
                             .ok()
                             .filter(|r| r.status == 200)
@@ -1889,7 +1879,7 @@ async fn fetch_kick_recent_messages(
     }
     let url = format!("https://kick.com/api/v2/channels/{channel_id}/messages");
     let headers = [("Accept".to_string(), "application/json".to_string())];
-    let Ok(res) = crate::http::request("GET", &url, &headers, b"").await else {
+    let Ok(res) = crate::http::read("GET", &url, &headers, b"").await else {
         return (Vec::new(), None);
     };
     if res.status != 200 {
@@ -2600,7 +2590,7 @@ pub async fn kick_extras(engine: Rc<Engine>, channel: String, user_id: Option<u6
             continue;
         }
         let h = [("Accept".to_string(), "application/json".to_string())];
-        let Ok(r) = crate::http::request("GET", &format!("https://kick.com/api/v2/channels/{channel}"), &h, b"").await
+        let Ok(r) = crate::http::read("GET", &format!("https://kick.com/api/v2/channels/{channel}"), &h, b"").await
         else {
             engine.set_chat_viewers("kick", None);
             continue;
@@ -2714,7 +2704,7 @@ pub async fn last_live(channel: &str) -> Option<LastLive> {
         "https://kick.com/api/v2/channels/{}/videos",
         crate::commands::url_encode(channel)
     );
-    let r = crate::http::request("GET", &url, &h, b"").await.ok()?;
+    let r = crate::http::read("GET", &url, &h, b"").await.ok()?;
     let live = serde_json::from_slice::<Value>(&r.body)
         .ok()
         .and_then(|v| last_live_from(&v));
