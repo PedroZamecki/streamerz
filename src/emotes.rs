@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -202,9 +203,10 @@ struct Store {
     loaded_at: Option<std::time::Instant>,
     /// Last failed key and when it failed (retried after `FAIL_RETRY`).
     failed: Option<(String, std::time::Instant)>,
-    /// Fast lookup maps for chat line rendering: `[twitch, kick, youtube]`.
-    lookup: [HashMap<String, String>; 3],
-    kick_tags: HashMap<String, String>,
+    /// Fast lookups in `cat` for chat line rendering: `[twitch, kick, youtube]`.
+    lookup: [Lookup; 3],
+    /// The tags of `seen_kick`.
+    seen_kick_tags: HashMap<String, String>,
     /// Kick emotes seen in chat that the catalog doesn't have: drawn in the lines they came in, not
     /// offered as the user's own.
     seen_kick: HashMap<String, String>,
@@ -223,8 +225,8 @@ fn store() -> &'static Mutex<Store> {
             in_flight: None,
             loaded_at: None,
             failed: None,
-            lookup: [HashMap::new(), HashMap::new(), HashMap::new()],
-            kick_tags: HashMap::new(),
+            lookup: Default::default(),
+            seen_kick_tags: HashMap::new(),
             seen_kick: HashMap::new(),
             cat: Catalog::default(),
         })
@@ -365,14 +367,10 @@ pub fn sendable(platform: &str, word: &str) -> Option<String> {
 
 fn catalog(s: &Store, platform: &str, word: &str) -> Option<String> {
     if platform == "all" {
-        return s.lookup[0]
-            .get(word)
-            .or_else(|| s.lookup[1].get(word))
-            .or_else(|| s.lookup[2].get(word))
-            .cloned();
+        return (0..3).find_map(|i| s.lookup[i].get(&s.cat, i, word)).map(str::to_owned);
     }
     let i = platform_index(platform)?;
-    s.lookup[i].get(word).cloned()
+    s.lookup[i].get(&s.cat, i, word).map(str::to_owned)
 }
 
 /// A `kind` bit: the emote is drawn on top of the one before it (7TV's and BTTV's zero-width emotes).
@@ -875,7 +873,12 @@ fn parse_7tv_personal(v: &Value, x: u8, kinds: &mut HashMap<String, u32>) -> Vec
 
 /// Kick's native `[emote:id:name]` tag for `word`, if loaded from Kick's emote catalog.
 pub fn kick_tag(word: &str) -> Option<String> {
-    store().lock().ok()?.kick_tags.get(word).cloned()
+    let st = store().lock().ok()?;
+    st.cat
+        .kick_tags
+        .get(word)
+        .or_else(|| st.seen_kick_tags.get(word))
+        .cloned()
 }
 
 /// Kick emotes seen in chat that are kept, before the oldest are forgotten.
@@ -888,15 +891,16 @@ pub fn remember_kick_tag(name: &str, id: &str) {
         return;
     }
     if let Ok(mut st) = store().lock() {
-        if st.lookup[1].contains_key(name) {
+        if st.lookup[1].get(&st.cat, 1, name).is_some() {
             return;
         }
         if st.seen_kick.len() >= SEEN_KICK {
             st.seen_kick.clear();
+            st.seen_kick_tags.clear();
         }
         let tag = format!("[emote:{id}:{name}]");
         let url = format!("https://files.kick.com/emotes/{id}/fullsize");
-        st.kick_tags.entry(name.to_string()).or_insert(tag);
+        st.seen_kick_tags.entry(name.to_string()).or_insert(tag);
         st.seen_kick.entry(name.to_string()).or_insert(url);
         HAS_SEEN_KICK.store(true, Ordering::Relaxed);
     }
@@ -1169,39 +1173,59 @@ fn youtube_image(url: &str) -> bool {
         .is_some_and(|host| host == "ggpht.com" || host.ends_with(".ggpht.com"))
 }
 
-fn rebuild_lookups(cat: &Catalog) -> [HashMap<String, String>; 3] {
-    let mut tw = HashMap::new();
-    let put = |m: &mut HashMap<String, String>, secs: &[EmoteSection]| {
-        for s in secs {
-            for (k, u) in &s.emotes {
-                m.entry(k.clone()).or_insert_with(|| u.clone());
+/// A platform's sections (see `Store::lookup`), those whose emotes win first: the channel's and third-party
+/// sets come before the globals.
+fn sets(cat: &Catalog, platform: usize) -> impl Iterator<Item = &EmoteSection> {
+    let none = &[][..];
+    let sets = match platform {
+        0 => [
+            &cat.twitch_7tv[0][..],
+            &cat.twitch_7tv[1],
+            &cat.twitch_bttv,
+            &cat.twitch_ffz,
+            &cat.twitch_native[0],
+            &cat.twitch_native[1],
+        ],
+        1 => [&cat.kick_7tv[..], &cat.kick_native, none, none, none, none],
+        _ => [&cat.youtube_7tv[..], &cat.youtube_bttv, none, none, none, none],
+    };
+    sets.into_iter().flatten()
+}
+
+/// Where each emote is in a platform's `sets` (section, place), by its name's hash: the names and addresses,
+/// thousands for some accounts, are in the catalog alone.
+#[derive(Default)]
+struct Lookup(HashMap<u64, (u32, u32)>);
+
+impl Lookup {
+    fn new(cat: &Catalog, platform: usize) -> Self {
+        let mut places = HashMap::with_capacity(sets(cat, platform).map(|s| s.emotes.len()).sum());
+        for (section, set) in sets(cat, platform).enumerate() {
+            for (at, (name, _)) in set.emotes.iter().enumerate() {
+                let key = places.hasher().hash_one(name.as_str());
+                places.entry(key).or_insert((section as u32, at as u32));
             }
         }
-    };
-    // Channel & third-party sets first so channel overrides take precedence over globals.
-    put(&mut tw, &cat.twitch_7tv[0]);
-    put(&mut tw, &cat.twitch_7tv[1]);
-    put(&mut tw, &cat.twitch_bttv);
-    put(&mut tw, &cat.twitch_ffz);
-    put(&mut tw, &cat.twitch_native[0]);
-    put(&mut tw, &cat.twitch_native[1]);
+        // Most names of a second set are often in the first.
+        places.shrink_to_fit();
+        Self(places)
+    }
 
-    let mut kick = HashMap::new();
-    put(&mut kick, &cat.kick_7tv);
-    put(&mut kick, &cat.kick_native);
-
-    let mut yt = HashMap::new();
-    put(&mut yt, &cat.youtube_7tv);
-    put(&mut yt, &cat.youtube_bttv);
-
-    [tw, kick, yt]
+    /// The picture of the emote called `name`.
+    fn get<'a>(&self, cat: &'a Catalog, platform: usize, name: &str) -> Option<&'a str> {
+        let (section, at) = *self.0.get(&self.0.hasher().hash_one(name))?;
+        let (found, url) = sets(cat, platform).nth(section as usize)?.emotes.get(at as usize)?;
+        (found == name).then_some(url)
+    }
 }
 
 /// The emotes the picker can show, in the order it shows them (the platforms' own first), put on disk in
 /// the background while the chat keeps lines: the picker opens with them drawn. Emoji are left to the
 /// picker (about 1,900 pictures, 8 in 10 of what was fetched ahead, for a tab few open).
 fn warm(cat: &Catalog) {
-    crate::core::images::warm(warm_urls(cat), crate::engine::chat_keeps_lines);
+    if crate::engine::chat_keeps_lines() {
+        crate::core::images::warm(warm_urls(cat), crate::engine::chat_keeps_lines);
+    }
 }
 
 fn warm_urls(cat: &Catalog) -> Vec<String> {
@@ -1220,8 +1244,9 @@ fn warm_urls(cat: &Catalog) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     sets.into_iter()
         .flatten()
-        .flat_map(|section| section.emotes.iter().map(|emote| emote.1.clone()))
-        .filter(|url| seen.insert(url.clone()))
+        .flat_map(|section| section.emotes.iter().map(|emote| emote.1.as_str()))
+        .filter(|url| seen.insert(*url))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -1232,11 +1257,11 @@ fn apply_catalog(mut cat: Catalog) {
         }
     }
     warm(&cat);
-    let lookup = rebuild_lookups(&cat);
-    let has_catalog = lookup.iter().any(|m| !m.is_empty());
+    let lookup = [0, 1, 2].map(|platform| Lookup::new(&cat, platform));
+    let has_catalog = lookup.iter().any(|l| !l.0.is_empty());
     if let Ok(mut st) = store().lock() {
         st.lookup = lookup;
-        st.kick_tags.clone_from(&cat.kick_tags);
+        st.seen_kick_tags.clear();
         st.cat = cat;
         HAS_CATALOG.store(has_catalog, Ordering::Relaxed);
     }
@@ -2704,11 +2729,11 @@ mod tests {
             youtube_bttv: sec("yt", "https://bttv/yt"),
             ..Default::default()
         };
-        let [tw, kick, yt] = rebuild_lookups(&cat);
-        assert_eq!(tw["EZ"], "https://7tv/channel");
-        assert_eq!(kick["KEKW"], "https://kick/1");
-        assert_eq!(yt["yt"], "https://bttv/yt");
-        assert!(!tw.contains_key("KEKW") && !kick.contains_key("EZ"));
+        let get = |platform, name| Lookup::new(&cat, platform).get(&cat, platform, name);
+        assert_eq!(get(0, "EZ"), Some("https://7tv/channel"));
+        assert_eq!(get(1, "KEKW"), Some("https://kick/1"));
+        assert_eq!(get(2, "yt"), Some("https://bttv/yt"));
+        assert_eq!((get(0, "KEKW"), get(1, "EZ"), get(0, "")), (None, None, None));
         assert!(youtube_image("https://yt3.ggpht.com/a") && youtube_image("https://ggpht.com/a"));
         assert!(!youtube_image("https://evilggpht.com/a") && !youtube_image("ggpht.com"));
     }
