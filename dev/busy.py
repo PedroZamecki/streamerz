@@ -4,7 +4,7 @@
     python3 -P dev/busy.py 1.15.0=/tmp/old/Streamerz 1.16.0=target/release/Streamerz
 
 Each build runs hidden in its own folders on this disk (not /tmp, which is memory), with 30 commands and
-messages sent through the development WebSocket. The builds take turns on one fast core, and the table
+messages sent through the development WebSocket; in the last case they run an action and a client hears it all. The builds take turns on one fast core, and the table
 shows the median. CPU is the kernel's own count for every thread; "written" is what reached the disk.
 Same private D-Bus and stand-in tray as dev/hidden.py. Needs STREAMERZ_VERSION set in the builds.
 """
@@ -18,6 +18,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,11 +26,23 @@ spec = importlib.util.spec_from_file_location("hidden", ROOT / "dev/hidden.py")
 hidden = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hidden)
 
-# name: people already saved, people talking, messages
+# name: people already saved, people talking, messages, whether each message is a long one that runs an action
+# (which keeps a count) while a client listens to every event
 CASES = {
-    "new chat": (0, 25, 4000),
-    "20,000 people saved": (20000, 500, 1500),
+    "new chat": (0, 25, 4000, False),
+    "20,000 people saved": (20000, 500, 1500, False),
+    "actions and a client": (0, 200, 1500, True),
 }
+LONG = " and it goes on for as long as the messages of people who have a lot to say, who are more than one thinks"
+ACTION = {"id": "a0000000-0000-4000-8000-000000000001", "name": "Count", "enabled": True,
+          "triggers": [{"id": "t", "type": 401, "enabled": True, "commandId": "c0000000-0000-4000-8000-000000000001"}],
+          "subActions": [
+              {"id": "s1", "type": 122, "enabled": True, "variableName": "hits", "destination": 0, "persisted": True,
+               "source": 1, "value": "1"},
+              {"id": "s2", "type": 123, "enabled": True, "variableName": "said", "value": "%user% said %rawInput%"},
+              {"id": "s3", "type": 120, "enabled": True, "input": "%said%", "operation": 0, "value": "nothing",
+               "subActions": [{"id": "s4", "type": 99901, "subActions": []}, {"id": "s5", "type": 99902, "subActions": [
+                   {"id": "s6", "type": 123, "enabled": True, "variableName": "total", "value": "~hits~"}]}]}]}
 
 
 class Socket:
@@ -60,6 +73,17 @@ class Socket:
             if answer.get("id") == "b":
                 assert answer.get("status") == "ok", answer
                 return answer
+
+    def hear_all(self):
+        """Subscribes to every event and reads them away, as a browser page does."""
+        events = self.ask(request="GetEvents")["events"]
+        self.ask(request="Subscribe", events=events)
+        self.heard = 0
+
+        def drain():
+            while got := self.s.recv(1 << 16):
+                self.heard += len(got)
+        threading.Thread(target=drain, daemon=True).start()
 
 
 def cpu(pid):
@@ -94,7 +118,7 @@ def fastest():
 
 
 def run(binary, case, display):
-    saved, talking, messages = CASES[case]
+    saved, talking, messages, acting = CASES[case]
     folder = Path(tempfile.mkdtemp(prefix="busy-", dir=ROOT / "target"))
     # The same kind of copy for every build: how a file came to the disk changes how much of it is mapped.
     binary = shutil.copy2(binary, folder / "Streamerz")
@@ -106,6 +130,8 @@ def run(binary, case, display):
                   "commands": [{"id": f"c{i:07}-0000-4000-8000-000000000001", "name": f"Command {i}", "enabled": True,
                                 "commands": [f"!command{i}"], "command": f"!command{i}", "mode": 0, "sources": 1}
                                for i in range(30)]}
+        if acting:
+            config["actions"] = {"actions": [ACTION]}
         (folder / "streamerz/streamerz.json").write_text(json.dumps(config))
         if saved:
             (folder / "streamerz/community.json").write_text(
@@ -132,14 +158,20 @@ def run(binary, case, display):
                 time.sleep(0.002)
         ready = (time.monotonic() - begin) * 1000
         time.sleep(1.5)
+        if acting:
+            listener = Socket(port)
+            listener.hear_all()
         start = cpu(app.pid)
         disk = written(app.pid)
         slowest = 0
         for i in range(messages):
             who = i * 7 % talking
+            text = f"message number {i} of a busy chat, about as long as people write"
+            if acting:
+                text = f"!command0 {text}{LONG}"
             asked = time.monotonic()
             socket.ask(request="InjectChat", platform="twitch", user=f"Viewer{who}", userId=str(who),
-                       text=f"message number {i} of a busy chat, about as long as people write")
+                       text=text)
             slowest = max(slowest, time.monotonic() - asked)
         busy = (cpu(app.pid) - start) / messages * 1000
         subprocess.run(["sync", "-f", str(folder)])
@@ -150,6 +182,10 @@ def run(binary, case, display):
         kept = json.loads((folder / "streamerz/community.json").read_text())["users"]
         expected = sum(person(i)["messages"] for i in range(saved)) + messages
         assert sum(u.get("messages", 0) for u in kept) == expected, "messages were lost"
+        if acting:
+            hits = json.loads((folder / "streamerz/streamerz.json").read_text())["globals"]["hits"]
+            assert hits == messages, f"{hits} runs of {messages} were counted"
+            assert listener.heard > messages * 1000, "the client heard little"
         return ready, start, busy, slowest * 1000, disk, total, own
     finally:
         if app and app.poll() is None:
