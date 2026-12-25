@@ -5,6 +5,7 @@
 //! so MCP and any frontend reach exactly the same behaviour. Credentials never enter a model: it names
 //! who is logged in, never their token.
 
+use super::view::{button, buttons, state};
 use crate::{
     automation::schema::{F, W::*},
     engine::{community::Leftover, Engine},
@@ -937,12 +938,6 @@ pub fn account_picture_with(engine: &Rc<Engine>, platform: &str, bot: bool, peek
 
 // Model
 
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
-}
-fn buttons(list: Vec<Value>) -> Value {
-    json!({"type": "buttons", "buttons": list})
-}
 fn section(title: &str, brand: &str, rows: Vec<Value>) -> Value {
     let mut section = json!({"title": title, "icon": "", "rows": rows});
     if !brand.is_empty() {
@@ -952,9 +947,6 @@ fn section(title: &str, brand: &str, rows: Vec<Value>) -> Value {
         section["card"] = true.into();
     }
     section
-}
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
 }
 
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {

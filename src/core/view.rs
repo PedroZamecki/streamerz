@@ -13,6 +13,17 @@ fn number(item: &Obj, key: &str) -> u64 {
 fn signed(item: &Obj, key: &str) -> i64 {
     item.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
+/// A row's or a section's state: how it goes (`Health`) and in words.
+pub(super) fn state(health: &str, text: &str) -> Value {
+    json!({"health": health, "text": text})
+}
+pub(super) fn button(id: &str, label: &str, icon: &str) -> Value {
+    json!({"id": id, "label": label, "icon": icon})
+}
+/// A row's buttons, side by side.
+pub(super) fn buttons(list: Vec<Value>) -> Value {
+    json!({"type": "buttons", "buttons": list})
+}
 pub(super) fn flag(item: &Obj, key: &str) -> bool {
     item.get(key).and_then(Value::as_bool).unwrap_or(false)
 }

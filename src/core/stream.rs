@@ -22,6 +22,7 @@
 //! asked: this page opens no connection by itself. The study behind it is `docs/STREAM-PAGE.md`.
 
 use super::accounts::same_account as same;
+use super::view::{button, buttons, state};
 use crate::oauth::token_ready;
 use crate::{
     automation::schema::{F, W},
@@ -2080,9 +2081,6 @@ pub fn read_request(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
 
 // The page
 
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
-}
 /// A button that opens a form; off with the reason on hover when it can't run.
 fn form_button(id: &str, kind: &str, label: &str, icon: &str, why: &str) -> Value {
     let mut button = button(id, label, icon);
@@ -2095,12 +2093,6 @@ fn off_unless(mut button: Value, why: &str) -> Value {
         button["tooltip"] = why.into();
     }
     button
-}
-fn buttons(list: Vec<Value>) -> Value {
-    json!({"type": "buttons", "buttons": list})
-}
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
 }
 /// Why nothing that takes this can run: busy, else the first platform's reason (off air, for what
 /// needs a live), else "".

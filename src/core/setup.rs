@@ -6,6 +6,7 @@
 //! that names every file. The steps reuse the Accounts, Integrations, Overlays and MCP actions as they
 //! are, so a fix here is the same fix as on its own page.
 
+use super::view::{button, state};
 use crate::{
     agents::{Places, State as AgentState},
     engine::Engine,
@@ -89,14 +90,6 @@ fn union(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
         }
     }
     a
-}
-
-fn state(health: &str, text: &str) -> Value {
-    json!({"health": health, "text": text})
-}
-
-fn button(id: &str, label: &str, icon: &str) -> Value {
-    json!({"id": id, "label": label, "icon": icon})
 }
 
 fn primary(mut b: Value) -> Value {
