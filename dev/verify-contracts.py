@@ -700,11 +700,14 @@ def check_studio_format1_contract(web_dir: Path | None) -> CheckResult:
         return CheckResult("studio-format1", "SKIP", f"node_modules/fflate not installed in {web_dir}")
 
     node_script = (
-        "import { KINDS, createDraft, buildManifest, packageOverlay } from './src/lib/templates.js';"
+        "import { readFileSync } from 'node:fs';"
+        "import { KINDS, FONT_FILES, createDraft, buildManifest, packageOverlay } from './src/lib/templates.js';"
+        # The fonts the site puts in every package.
+        "const fonts = Object.fromEntries(FONT_FILES.map((name) => [name, readFileSync('public/studio-fonts/' + name)]));"
         "const out = { kinds: KINDS, packages: {} };"
         "for (const kind of KINDS) {"
         "  const draft = createDraft(kind);"
-        "  const zip = packageOverlay(draft);"
+        "  const zip = packageOverlay(draft, fonts);"
         "  out.packages[kind] = {"
         "    manifest: buildManifest(draft),"
         "    zipBase64: Buffer.from(zip).toString('base64')"
