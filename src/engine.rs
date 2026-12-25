@@ -1384,46 +1384,6 @@ impl Engine {
         });
     }
 
-    pub fn fire_chat_window_action(
-        self: &Rc<Self>,
-        platform: &str,
-        user: &str,
-        user_id: &str,
-        text: &str,
-        message_id: &str,
-        action_name: &str,
-    ) {
-        let mut args = Obj::new();
-        args.insert("platform".into(), platform.into());
-        args.insert("user".into(), user.into());
-        args.insert("userId".into(), user_id.into());
-        args.insert("text".into(), text.into());
-        args.insert("messageId".into(), message_id.into());
-        args.insert("actionName".into(), action_name.into());
-        let act_str = action_name.to_string();
-        self.fire(
-            crate::decks::T_CHAT_WINDOW_ACTION,
-            "Chat Window Action",
-            "Misc",
-            "misc",
-            &args,
-            |t| {
-                let want = s(t, "actionName");
-                want.is_empty() || want == act_str
-            },
-        );
-        self.emit("Misc", "ChatWindowAction", || {
-            json!({
-                "platform": platform,
-                "user": user,
-                "userId": user_id,
-                "text": text,
-                "messageId": message_id,
-                "actionName": action_name
-            })
-        });
-    }
-
     pub fn remote_disconnected(self: &Rc<Self>, instance_id: &str, instance_name: &str) {
         let mut args = Obj::new();
         args.insert("instanceId".into(), instance_id.into());
@@ -3328,59 +3288,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decks_stream_deck_and_chat_window_actions() {
+    fn stream_deck_sub_actions_with_no_plugin_let_the_action_go_on() {
         let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let a_chat = json!({
-            "id": "a_chat",
-            "name": "Chat Action",
-            "enabled": true,
-            "group": "",
-            "queue": crate::engine::DEFAULT_QUEUE,
-            "triggers": [{
-                "id": "t_chat",
-                "type": crate::decks::T_CHAT_WINDOW_ACTION,
-                "enabled": true,
-                "actionName": "shoutout"
-            }],
-            "subActions": [log("T chat %platform% %user% %actionName%")]
-        });
-
-        let a_sd = json!({
-            "id": "a_sd",
-            "name": "Stream Deck Action",
-            "enabled": true,
-            "group": "",
-            "queue": crate::engine::DEFAULT_QUEUE,
-            "triggers": [],
-            "subActions": [
-                log("T sd ran"),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_TITLE, "buttonId": "btn_1", "title": "Active", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_BACKGROUND, "buttonId": "btn_1", "image": "bg.png", "color": "#ff0000", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_STATE, "buttonId": "btn_1", "state": 0}),
-                json!({"type": crate::decks::S_STREAM_DECK_SHOW_ALERT, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_SHOW_OK, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_TOGGLE_STATE, "buttonId": "btn_1"}),
-                json!({"type": crate::decks::S_STREAM_DECK_SET_VALUE, "buttonId": "btn_1", "value": "100"})
-            ]
-        });
-
-        let e = engine(json!({
-            "blocking": false,
-            "queues": [],
-            "actions": [a_chat, a_sd]
-        }));
+        let mut subs: Vec<Value> = [11001, 11002, 11004, 11005, 11006, 11007, 11008]
+            .map(|code| json!({"type": code, "buttonId": "btn_1", "title": "Active", "color": "#ff0000", "value": "100", "state": 0}))
+            .into();
+        subs.push(log("T sd ran"));
+        let e =
+            engine(json!({"blocking": false, "queues": [], "actions": [action("a_sd", "Stream Deck", json!(subs))]}));
 
         let out = run(async {
-            e.fire_chat_window_action("twitch", "alice", "123", "hello", "m1", "shoutout");
-            // The Stream Deck sub-actions push to the plugins (none here).
             e.queue("a_sd", Obj::new());
-
             settle().await;
         });
 
-        assert!(out.contains(&"T chat twitch alice shoutout".to_string()));
-        assert!(out.contains(&"T sd ran".to_string()));
+        assert!(out.contains(&"T sd ran".to_string()), "{out:?}");
     }
 
     #[test]

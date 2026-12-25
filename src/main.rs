@@ -21,7 +21,6 @@ mod comeback;
 mod commands;
 pub mod core;
 mod crash;
-pub mod decks;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(not(windows))]

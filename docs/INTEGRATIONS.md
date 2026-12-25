@@ -123,13 +123,12 @@ server. `kick_follows` in MCP has `test_relay` and `forget_relay_secret`.
   to the device they name. Linux uses the system's raw MIDI devices, Windows uses winmm.
 - **Voice Control**: retired in 1.6.0.
 
-## Decks, Stream Deck, and Chat Window
+## Decks and Stream Deck
 
 - **Streamer.bot Decks**: not supported, as they need Streamer.bot's website. Their sub-actions are kept on import and
   skipped with a log line.
 - **Elgato Stream Deck**: once turned on in Servers, Streamer.bot's Stream Deck plugin connects on port 8059. Its key
   presses and connection start triggers. Not tested with a real Stream Deck yet.
-- **Chat Window**: multi-platform chat window action trigger (`ChatWindowAction`) with platform, user, message, and action arguments.
 
 ## File I/O, file tail, watcher and process triggers
 
