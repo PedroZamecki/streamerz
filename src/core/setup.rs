@@ -650,18 +650,8 @@ fn wants_guide(progress: &Progress, id: &str, guide: &str) -> bool {
     matches!(guide, "available" | "outdated") && progress.guides.get(id).copied().unwrap_or(true)
 }
 
-/// Where an assistant reaches this Streamerz.
-fn mcp_url(engine: &Rc<Engine>) -> String {
-    let config = engine.config();
-    super::read::mcp_url(
-        &config.websockets.address,
-        config.websockets.port.into(),
-        &config.websockets.endpoint,
-    )
-}
-
 fn server(engine: &Rc<Engine>) -> crate::agents::Server {
-    crate::agents::Server::this(mcp_url(engine))
+    crate::agents::Server::this(super::read::own_mcp_url(&engine.config()))
 }
 
 fn ai_sections(agents: &[Value], progress: &Progress, report: &Value) -> Vec<Value> {
@@ -938,7 +928,13 @@ fn review_agent(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
     let plan = crate::agents::plan_setup(kind, &places, &server, true, guide);
     let update = agent.state == AgentState::Outdated;
     let question = super::prompts::confirm(
-        review_text(kind.name, &plan, &server.command, &mcp_url(engine), update),
+        review_text(
+            kind.name,
+            &plan,
+            &server.command,
+            &super::read::own_mcp_url(&engine.config()),
+            update,
+        ),
         tr("dialogs.cancel"),
         tr(if update {
             "setup.ai.apply_update"

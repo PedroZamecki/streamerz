@@ -50,6 +50,12 @@ pub(crate) fn mcp_url(host: &str, port: u64, path: &str) -> String {
     }
 }
 
+/// `mcp_url` of this Streamerz.
+pub(crate) fn own_mcp_url(config: &crate::Config) -> String {
+    let websocket = &config.websockets;
+    mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
+}
+
 pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     // These are read as their pages show them (nothing is fetched to read them).
     let page = match domain {
@@ -116,8 +122,7 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
         })).collect::<Vec<_>>()),
         "backups" => json!(crate::backup::list().iter().map(|backup| json!({"name": backup.name(), "info": backup.info, "size": backup.size})).collect::<Vec<_>>()),
         "mcp" => {
-            let websocket = &config.websockets;
-            let server = crate::agents::Server::this(mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint));
+            let server = crate::agents::Server::this(own_mcp_url(&config));
             json!(crate::agents::found(&crate::agents::Places::here(), &server).iter().map(|agent| json!({
                 "id": agent.kind.id, "name": agent.kind.name, "state": format!("{:?}", agent.state).to_lowercase(), "config": agent.file,
                 "terminal": agent.cli.is_some(),

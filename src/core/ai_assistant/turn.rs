@@ -183,7 +183,7 @@ fn scope(engine: &Rc<Engine>, token: &str) -> ai_runtime::Scope {
         command,
         args: vec!["--mcp".into()],
         env: vec![
-            ("STREAMERZ_URL".into(), mcp_url(&engine.config())),
+            ("STREAMERZ_URL".into(), crate::core::read::own_mcp_url(&engine.config())),
             ("STREAMERZ_ASSISTANT".into(), token.to_owned()),
             // The testing tools are offered only where they work.
             ("STREAMERZ_DEV".into(), dev.to_owned()),

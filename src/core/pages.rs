@@ -1125,14 +1125,8 @@ fn card_group(engine: &Rc<Engine>, id: &str) -> Result<Value, String> {
 
 // MCP agents
 
-/// Where an agent's MCP server reaches this Streamerz (what `Streamerz --mcp` reads from the config).
-fn mcp_url(config: &crate::Config) -> String {
-    let websocket = &config.websockets;
-    super::read::mcp_url(&websocket.address, websocket.port.into(), &websocket.endpoint)
-}
-
 fn mcp_server(engine: &Rc<Engine>) -> crate::agents::Server {
-    crate::agents::Server::this(mcp_url(&engine.config()))
+    crate::agents::Server::this(super::read::own_mcp_url(&engine.config()))
 }
 
 /// The logo file of an agent, when it has one.
@@ -1372,7 +1366,7 @@ fn format_tool_detail(name: &str) -> String {
 /// Streamerz's own MCP server: where it listens, and the tools it offers, each testable when it only reads.
 fn mcp_server_tab(engine: &Rc<Engine>, view: &Value) -> (Value, Value) {
     let server = mcp_server(engine);
-    let url = mcp_url(&engine.config());
+    let url = super::read::own_mcp_url(&engine.config());
     let connection = json!({"kind": "mcp_connection", "presentation": "settings", "domain": "mcp", "title": tr("agents.cfg.title"),
         "showTitle": true, "icon": "plug", "guide": "", "columns": [], "actions": [],
         "inline": super::sections::mcp_connection(&engine.config(), &trf("agents.cfg.about", &[("url", &url), ("command", &server.command)])),
