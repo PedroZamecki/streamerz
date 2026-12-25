@@ -1624,10 +1624,11 @@ impl Engine {
             .seen_id(platform, who)
             .ok_or_else(|| format!("{who} hasn't chatted this session"))?;
         let seen = self.chatter(platform, &id);
-        let get = |k: &str| seen.as_ref().and_then(|s| s.args.get(k).cloned()).unwrap_or_default();
-        let name = seen
-            .as_ref()
-            .and_then(|s| s.args.get("user").map(crate::vars::text))
+        let about = seen.as_ref().map(|s| s.args()).unwrap_or_default();
+        let get = |k: &str| about.get(k).cloned().unwrap_or_default();
+        let name = about
+            .get("user")
+            .map(crate::vars::text)
             .unwrap_or_else(|| who.to_string());
         let mut put = |k: &str, v: Value| drop(ctx.args.insert(k.into(), v));
         put("addTargetResult", true.into());

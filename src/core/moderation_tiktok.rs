@@ -288,7 +288,7 @@ fn record(target: &str, result: &Result<(), String>, done: String) {
 async fn sec_uid(engine: &Rc<Engine>, user_id: &str) -> Result<String, String> {
     let seen = engine
         .chatter("tiktok", user_id)
-        .and_then(|c| c.args.get("secUid").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|c| c.text("secUid"))
         .filter(|s| !s.is_empty());
     if let Some(sec) = seen {
         return Ok(sec);

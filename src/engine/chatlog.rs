@@ -6,6 +6,7 @@ use super::Engine;
 use crate::commands::Chat;
 use crate::i18n::tr;
 use crate::model::Obj;
+use crate::packed::Packed;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -605,13 +606,24 @@ pub struct Said {
 #[derive(Clone, Default)]
 pub struct Seen {
     /// Their latest message's arguments about them (userName, isSubscribed, pronouns...).
-    pub args: Obj,
+    args: Packed,
     /// Display name or TikTok handle as seen in chat.
     pub name: String,
     pub messages: u32,
     /// When they first chatted (a time of day), and the recency counter of their latest message.
     pub first: String,
     last: u64,
+}
+
+impl Seen {
+    pub fn args(&self) -> Obj {
+        self.args.read()
+    }
+
+    /// One of them, when it is a text.
+    pub fn text(&self, name: &str) -> Option<String> {
+        self.args.get(name)?.as_str().map(str::to_owned)
+    }
 }
 
 /// Unix seconds as a chat line's time, as the user reads times.
@@ -621,28 +633,28 @@ pub fn local_hhmm(unix_secs: i64) -> String {
 
 /// Whether an argument is about the user rather than the message.
 fn about_user(k: &str) -> bool {
-    const ABOUT: [&str; 19] = [
-        "user",
-        "uniqueId",
-        "isSubscribed",
-        "isModerator",
-        "isVip",
-        "isVerified",
-        "isMember",
-        "isSponsor",
-        "isOwner",
-        "isFollow",
-        "pronoun",
-        "follow",
-        "gifter",
-        "member",
-        "months",
-        "subscri",
-        "tier",
-        "profile",
-        "team",
-    ];
-    ABOUT.iter().any(|p| k.starts_with(p))
+    // By their first letter: every argument of every message is asked about.
+    let about: &[&str] = match k.as_bytes().first() {
+        Some(b'u') => &["user", "uniqueId"],
+        Some(b'i') => &[
+            "isSubscribed",
+            "isModerator",
+            "isVip",
+            "isVerified",
+            "isMember",
+            "isSponsor",
+            "isOwner",
+            "isFollow",
+        ],
+        Some(b'p') => &["pronoun", "profile"],
+        Some(b'f') => &["follow"],
+        Some(b'g') => &["gifter"],
+        Some(b'm') => &["member", "months"],
+        Some(b's') => &["subscri"],
+        Some(b't') => &["tier", "team"],
+        _ => &[],
+    };
+    about.iter().any(|p| k.starts_with(p))
 }
 
 fn index(platform: &str) -> Option<usize> {
@@ -720,17 +732,16 @@ impl Log {
     fn record_seen(&mut self, i: usize, user_id: &str, name: &str, args: &Obj, time_fn: impl FnOnce() -> String) {
         self.seen_seq += 1;
         let last_seen = self.seen_seq;
+        let about = Packed::new(
+            args.iter()
+                .filter(|(k, v)| about_user(k) && !v.is_array() && !v.is_object()),
+        );
         if let Some(seen) = self.users[i].get_mut(user_id) {
             seen.messages += 1;
             seen.last = last_seen;
             seen.name.clear();
             seen.name.push_str(name);
-            seen.args.clear();
-            for (k, v) in args {
-                if about_user(k) && !v.is_array() && !v.is_object() {
-                    seen.args.insert(k.clone(), v.clone());
-                }
-            }
+            seen.args = about;
             return;
         }
         let user_cap = self.limits.total.max(256);
@@ -750,16 +761,10 @@ impl Log {
                 }
             }
         }
-        let mut kept_args = Obj::new();
-        for (k, v) in args {
-            if about_user(k) && !v.is_array() && !v.is_object() {
-                kept_args.insert(k.clone(), v.clone());
-            }
-        }
         self.users[i].insert(
             user_id.to_owned(),
             Seen {
-                args: kept_args,
+                args: about,
                 name: name.to_owned(),
                 messages: 1,
                 first: time_fn(),
@@ -1820,12 +1825,7 @@ impl Engine {
             "tiktok" => {
                 let mut pic = self
                     .chatter(platform, user_id)
-                    .and_then(|seen| {
-                        seen.args
-                            .get("profilePictureUrl")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
+                    .and_then(|seen| seen.text("profilePictureUrl"))
                     .filter(|u| !u.is_empty());
                 let now = crate::fmt::now_secs();
                 let needs_refresh = match pic.as_deref() {
@@ -1839,9 +1839,8 @@ impl Engine {
                         let st = self.st.borrow();
                         st.chat_log.users[index("tiktok").unwrap()]
                             .get(user_id)
-                            .and_then(|u| u.args.get("uniqueId").and_then(Value::as_str))
+                            .and_then(|u| u.text("uniqueId"))
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
                             .or_else(|| {
                                 st.chat_log
                                     .lines
@@ -2736,7 +2735,7 @@ impl Engine {
         let remembered = (platform == "tiktok" && line.handle.is_none())
             .then(|| self.chatter(platform, &line.user_id))
             .flatten()
-            .and_then(|s| s.args.get("uniqueId").and_then(Value::as_str).map(str::to_string));
+            .and_then(|s| s.text("uniqueId"));
         format!(
             "@{} {text}",
             line.handle

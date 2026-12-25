@@ -1736,7 +1736,7 @@ fn run_quick_action(engine: &Rc<Engine>, request: &Value) -> Result<Value, Strin
         };
         if scope == "user" {
             if let Some(seen) = engine.chatter(&line.platform, &line.user_id) {
-                args.extend(seen.args);
+                args.extend(seen.args());
             }
         }
         let login = line.handle.as_deref().unwrap_or(&line.user);
@@ -2563,7 +2563,7 @@ async fn card(engine: &Rc<Engine>, request: &Value) -> Result<Value, String> {
     let mut details: Vec<Value> = seen
         .as_ref()
         .map(|seen| {
-            seen.args
+            seen.args()
                 .iter()
                 .filter(|(key, _)| key.as_str() != "user")
                 .map(|(key, value)| {
