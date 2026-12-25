@@ -632,7 +632,11 @@ def main():
                 load_page("MCP")
                 click("Agents")
                 click("MCP Server")
-                assert any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))), "MCP port field"
+                # The tab before stays on screen until the picked one is read.
+                deadline = time.monotonic() + 10
+                while not any(entry["label"] == "Port" for entry in json.loads(ui("bounds Port"))):
+                    assert time.monotonic() < deadline, "MCP port field"
+                    time.sleep(.05)
                 click("Assistant")
                 # Command Palette opens via Ctrl+K even without a focused text input and closes on Escape.
                 hands("windowfocus", window, "key", "ctrl+k")
