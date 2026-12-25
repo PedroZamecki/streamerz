@@ -387,13 +387,13 @@ mod tests {
             Some(include_str!("../docs/reference/README.md"))
         );
         for internal in [
-            "REVIEW_1.6.0",
-            "EXTENSIONS_PLAN",
-            "MEMORY-EXPERIMENTS",
+            "PLAN",
+            "RECOVERY",
+            "PERFORMANCE",
             "UNTESTED",
-            "FEATURE-AUDIT",
+            "MODERATION-FEASIBILITY",
             "TESTING",
-            "UI-REVIEW-1.7.1",
+            "UI",
             "no such guide",
         ] {
             assert!(guide(internal).is_none(), "{internal}");

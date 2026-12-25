@@ -2,13 +2,14 @@
 """Inventory authoring gaps from the current compiled type dump and source tables.
 
 First run: cargo test --profile fast docs::tests::dump_types -- --ignored --exact
-Then run: python3 -P dev/automation-audit.py
+Then run: python3 -P dev/automation-audit.py [file.csv]     (default target/automation-inventory.csv)
 This reads project files only. Flags are review candidates, not live-service evidence.
 """
 
 import csv
 import json
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -84,7 +85,7 @@ def main():
     keys = {(row["kind"], row["code"]) for row in rows}
     assert len(keys) == len(rows), "duplicate type"
     assert keys == set(docs), f"catalog/reference mismatch: {keys ^ set(docs)}"
-    out = ROOT / "docs/AUTOMATION-INVENTORY.csv"
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target/automation-inventory.csv"
     with out.open("w", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -93,7 +94,7 @@ def main():
         items = [row for row in rows if row["kind"] == kind]
         print(kind, len(items), dict(Counter(row["form_state"] for row in items)))
     print("Sub-actions declared supported:", sum(row["engine_declares_supported"] == "yes" for row in rows))
-    print("Wrote", out.relative_to(ROOT))
+    print("Wrote", out)
 
 
 if __name__ == "__main__":
