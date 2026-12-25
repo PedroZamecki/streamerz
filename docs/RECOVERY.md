@@ -44,6 +44,7 @@ happens twice?
 | Part | What goes wrong | What happens |
 |---|---|---|
 | Twitch, YouTube, Kick, TikTok | the connection drops or goes quiet, no network at start | connects again with growing waits; chat history fills the gap where the platform has it |
+| Twitch events | asking for one fails: no answer, "slow down", a problem at Twitch | told once and asked again with growing waits while the session lasts; the bot's session is opened again |
 | Twitch follows | follows while it was disconnected | read from the follower list after connecting again, up to an hour back, each told once |
 | Kick through the relay | the relay or the connection drops | goes on after the last event it got |
 | YouTube with several lives | the chat drops | goes on with the live that was picked, without asking again |
