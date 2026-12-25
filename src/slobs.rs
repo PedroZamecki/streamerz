@@ -344,16 +344,16 @@ impl Engine {
                         }
                         Message::Close(_) => return Ok(()),
                         Message::Text(t) => {
-                            let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                            let result = v.get("result").unwrap_or(&Value::Null);
+                            let Ok(mut v) = serde_json::from_str::<Value>(&t) else { continue };
                             let err = v["error"]["message"].as_str().map(String::from);
-                            let id_str = v["id"].as_str();
+                            let id_str = v["id"].as_str().map(str::to_owned);
                             let id_num = id_str
+                                .as_deref()
                                 .and_then(|x| x.parse::<u64>().ok())
                                 .or_else(|| v["id"].as_u64());
-                            match id_str {
+                            match id_str.as_deref() {
                                 Some("auth") => {
-                                    if err.is_some() || result != &Value::Bool(true) {
+                                    if err.is_some() || v.get("result") != Some(&Value::Bool(true)) {
                                         return Err((Failure::Handshake, format!("refused the token ({})", err.unwrap_or_default())));
                                     }
                                     // Subscribe to the events our triggers need only after auth succeeds.
@@ -374,10 +374,14 @@ impl Engine {
                                 Some("sub") => {}
                                 _ if id_num.is_some() => {
                                     if let Some(reply) = id_num.and_then(|id| pending.remove(&id)) {
-                                        let _ = reply.send(err.map_or_else(|| Ok(result.clone()), Err));
+                                        let answer = match err {
+                                            Some(e) => Err(e),
+                                            None => Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
+                                        };
+                                        let _ = reply.send(answer);
                                     }
                                 }
-                                None if result["_type"] == "EVENT" => self.slobs_heard(o, result),
+                                None if v["result"]["_type"] == "EVENT" => self.slobs_heard(o, &v["result"]),
                                 _ => {}
                             }
                         }

@@ -203,13 +203,24 @@ impl Output {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StreamStatus {
+    pub active: bool,
+    pub reconnecting: bool,
+    pub congestion: f64,
+    pub skipped_frames: u64,
+    pub total_frames: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Inventory {
     pub connection_id: String,
     pub outputs: Vec<Output>,
     pub canvases: Vec<Value>,
     pub capabilities: Vec<Value>,
+    #[serde(skip)]
+    pub stream_status: Option<StreamStatus>,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -306,22 +317,55 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
     if !port.is_connected(Some(conn)) {
         return Err("OBS is not connected".into());
     }
+    let suite = async {
+        let outputs = vendor(port, conn, SUITE, "get_outputs", json!({})).await;
+        let canvas = if outputs.as_ref().is_ok_and(|data| data["outputs"].is_array()) {
+            vendor(port, conn, SUITE, "get_canvas", json!({})).await.ok()
+        } else {
+            None
+        };
+        (outputs, canvas)
+    };
+    let (
+        stream_status,
+        service_settings,
+        canvas_list,
+        (suite_outputs, suite_canvas),
+        multi_outputs,
+        rtmp_targets,
+        vertical_status,
+        output_list,
+    ) = tokio::join!(
+        ask(port, conn, "GetStreamStatus", json!({})),
+        ask(port, conn, "GetStreamServiceSettings", json!({})),
+        ask(port, conn, "GetCanvasList", json!({})),
+        suite,
+        vendor(port, conn, MULTI, "get_outputs", json!({})),
+        vendor(port, conn, RTMP, "list_targets", json!({})),
+        vendor(port, conn, VERTICAL, "status", json!({})),
+        ask(port, conn, "GetOutputList", json!({})),
+    );
     let mut inventory = Inventory {
         connection_id: conn.into(),
-        outputs: Vec::new(),
-        canvases: Vec::new(),
-        capabilities: Vec::new(),
+        ..Inventory::default()
     };
     let mut main = output(conn, "obs", "main", "Main stream");
-    match ask(port, conn, "GetStreamStatus", json!({})).await {
+    match stream_status {
         Ok(s) => {
             main.active = s["outputActive"].as_bool();
             main.reconnecting = s["outputReconnecting"].as_bool();
+            inventory.stream_status = Some(StreamStatus {
+                active: s["outputActive"].as_bool() == Some(true),
+                reconnecting: s["outputReconnecting"].as_bool() == Some(true),
+                congestion: s["outputCongestion"].as_f64().unwrap_or(0.0),
+                skipped_frames: s["outputSkippedFrames"].as_u64().unwrap_or(0),
+                total_frames: s["outputTotalFrames"].as_u64().unwrap_or(0),
+            });
         }
         Err(e) => main.limitation = Some(e),
     }
     // Service settings can contain a stream key. Only keep an allowlisted platform identifier.
-    if let Ok(s) = ask(port, conn, "GetStreamServiceSettings", json!({})).await {
+    if let Ok(s) = service_settings {
         let settings = &s["streamServiceSettings"];
         if let Some(p) = platform(text(settings, "service")) {
             main.platform = Some(p);
@@ -332,16 +376,16 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
         }
     }
     inventory.outputs.push(main);
-    if let Ok(c) = ask(port, conn, "GetCanvasList", json!({})).await {
+    if let Ok(c) = canvas_list {
         inventory.canvases = c["canvases"].as_array().cloned().unwrap_or_default();
     }
-    for (source, request, array) in [
-        (SUITE, "get_outputs", "outputs"),
-        (MULTI, "get_outputs", "outputs"),
-        (RTMP, "list_targets", "targets"),
-        (VERTICAL, "status", ""),
+    for (source, array, reply) in [
+        (SUITE, "outputs", suite_outputs),
+        (MULTI, "outputs", multi_outputs),
+        (RTMP, "targets", rtmp_targets),
+        (VERTICAL, "", vertical_status),
     ] {
-        let data = match vendor(port, conn, source, request, json!({})).await {
+        let data = match reply {
             Ok(data) => data,
             Err(e) => {
                 inventory
@@ -406,7 +450,7 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
             inventory.outputs.push(o);
         }
         if source == SUITE {
-            if let Ok(c) = vendor(port, conn, source, "get_canvas", json!({})).await {
+            if let Some(c) = &suite_canvas {
                 for canvas in c["canvas"].as_array().into_iter().flatten() {
                     let id = text(canvas, "uuid");
                     if id.is_empty()
@@ -423,7 +467,7 @@ pub async fn discover(port: &dyn ObsPort, conn: &str) -> Result<Inventory, Strin
     }
     // OBS also exposes instantiated outputs from plugins without a vendor API. Service outputs
     // exclude recordings and virtual cameras. Do not duplicate outputs owned by the adapters above.
-    if let Ok(data) = ask(port, conn, "GetOutputList", json!({})).await {
+    if let Ok(data) = output_list {
         for item in data["outputs"].as_array().into_iter().flatten() {
             if item["outputFlags"]["OBS_OUTPUT_SERVICE"] != true {
                 continue;
@@ -727,8 +771,7 @@ mod tests {
                     active: Some(true),
                     ..output("over", "obs", "Main", "Main")
                 }],
-                canvases: Vec::new(),
-                capabilities: Vec::new(),
+                ..Inventory::default()
             };
             set_streaming("over", &inventory, std::time::Instant::now());
             let waiting = tokio::task::spawn_local(streaming_over());
@@ -753,8 +796,7 @@ mod tests {
                     ..output(conn, "obs", name, name)
                 })
                 .collect(),
-            canvases: Vec::new(),
-            capabilities: Vec::new(),
+            ..Inventory::default()
         };
         let t0 = std::time::Instant::now();
         // A stopped or unknown output streams nothing; one with no platform is left out.
@@ -939,14 +981,13 @@ mod tests {
             let e = engine();
             let inventory = Inventory {
                 connection_id: "a".into(),
-                canvases: vec![],
-                capabilities: vec![],
                 outputs: vec![
                     output("a", "obs", "main", "Main"),
                     output("a", SUITE, "YouTube", "YouTube"),
                     output("a", MULTI, "Kick", "Kick"),
                     output("a", RTMP, "target-1", "TikTok"),
                 ],
+                ..Inventory::default()
             };
             obs.reply(
                 "aitum-stream-suite/start_output",
@@ -974,9 +1015,8 @@ mod tests {
             let e = engine();
             let inventory = Inventory {
                 connection_id: "a".into(),
-                canvases: vec![],
-                capabilities: vec![],
                 outputs: vec![output("a", MULTI, "Kick", "Kick"), output("a", "obs", "main", "Main")],
+                ..Inventory::default()
             };
             let ids: Vec<_> = inventory.outputs.iter().map(|o| o.id.clone()).collect();
             obs.reply("StartStream", json!({}));
@@ -1119,8 +1159,7 @@ mod tests {
             let inventory = Inventory {
                 connection_id: "a".into(),
                 outputs: vec![main.clone()],
-                canvases: vec![],
-                capabilities: vec![],
+                ..Inventory::default()
             };
             let obs_clone = obs.clone();
             let engine_clone = e.clone();
