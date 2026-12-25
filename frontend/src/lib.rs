@@ -300,7 +300,7 @@ pub fn run(texts: Texts) -> Result<(), Box<StreamerzError>> {
                         view.update(cx, |view, cx| {
                             let topics = value["topics"].as_array();
                             if status_may_change(topics.map(Vec::as_slice)) {
-                                view.request_status();
+                                view.status_changed(cx);
                             }
                             view.images_for_forms(topics, cx);
                             if topics.is_some_and(|topics| topics.iter().any(|topic| topic == "preview")) {

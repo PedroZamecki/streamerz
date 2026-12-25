@@ -3,6 +3,7 @@
 //! it). They run on the engine's thread and restart when their settings change; a server that's off
 //! opens nothing.
 
+use crate::core::protocol::unless_held;
 use crate::engine::{events, Engine};
 use crate::model::Obj;
 use base64::Engine as _;
@@ -825,7 +826,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
                 Err(message) => error(&id, &message),
             }
         }
-        "StreamerzCoreStatus" => ok(&id, crate::core::status::summary(e)),
+        "StreamerzCoreStatus" => ok(&id, unless_held(crate::core::status::summary(e), req)),
         "StreamerzSetupOverview" | "StreamerzDoctor" => match crate::core::doctor::request(e, req) {
             Ok(value) => ok(&id, value),
             Err(message) => error(&id, &message),
@@ -1001,7 +1002,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             Err(message) => error(&id, &message),
         },
         "StreamerzCoreView" => match crate::core::view::read_request(e, req) {
-            Ok(value) => ok(&id, value),
+            Ok(value) => ok(&id, unless_held(value, req)),
             Err(message) => error(&id, &message),
         },
         "StreamerzPageOpened" => {
@@ -1009,7 +1010,7 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             ok(&id, json!({}))
         }
         "StreamerzCoreRead" => match crate::core::read::read(e, get("domain")) {
-            Ok(value) => ok(&id, value),
+            Ok(value) => ok(&id, unless_held(value, req)),
             Err(message) => error(&id, &message),
         },
         "StreamerzFirstWords" if e.dev() => ok(&id, json!({"first":e.first_words(get("platform"), get("user"))})),

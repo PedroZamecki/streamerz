@@ -79,6 +79,9 @@ pub struct Frontend {
     /// When the page was last read for a change the core told of, and whether a read waits for its turn.
     changed_read: Option<std::time::Instant>,
     changed_waiting: bool,
+    /// The same for the connection summary.
+    status_read: Option<std::time::Instant>,
+    status_waiting: bool,
     /// The window state last sent to the core.
     last_window: Option<Value>,
     window_save_task: Option<Task<()>>,
@@ -135,7 +138,7 @@ fn tall_page<T: Render>(view: &Entity<T>, kept: bool, room: Size<Pixels>, height
     .child(view.clone())
 }
 
-/// Reads for changes the core tells of come at most this often (see `page_changed`).
+/// Reads for changes the core tells of come at most this often (see `page_changed` and `status_changed`).
 const CHANGED_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long a read for a change waits: none if the last one was long enough ago.
@@ -208,6 +211,8 @@ impl Frontend {
             read_again: false,
             changed_read: None,
             changed_waiting: false,
+            status_read: None,
+            status_waiting: false,
             last_window: None,
             window_save_task: None,
             sidebar: None,
@@ -424,7 +429,20 @@ impl Frontend {
         self.read_pending = true;
         self.reading_workspace = matches!(self.selected.as_str(), "Accounts" | "Integrations" | "Quick Configure")
             .then(|| self.view.clone());
-        send(self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone()));
+        let mut request = self.read_for(&self.selected, format!("page:{}", self.generation), self.view.clone());
+        // The answer already on screen isn't sent again. The chat has its own way.
+        if self.selected != "Chat" {
+            request["print"] = self.held_print().into();
+        }
+        send(request);
+    }
+    /// The number the page on screen came with, 0 when it is not the one wanted.
+    fn held_print(&self) -> u64 {
+        let shown = self.data["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str());
+        self.data["print"]
+            .as_u64()
+            .filter(|_| shown && !self.leaving)
+            .unwrap_or(0)
     }
     /// The request that reads `page` (its model when the core has one).
     /// The page is read as a view model (the rest are plain reads, with nothing started on open).
@@ -552,7 +570,29 @@ impl Frontend {
         true
     }
     pub fn request_status(&self) {
-        send(json!({"request": "StreamerzCoreStatus", "id": "status"}));
+        let print = self.status["print"].as_u64().unwrap_or(0);
+        send(json!({"request": "StreamerzCoreStatus", "id": "status", "print": print}));
+    }
+    /// The connection summary may have changed (a log line, an action that ran): asked for now, and at most
+    /// every `CHANGED_EVERY` while more come, the last one always.
+    pub fn status_changed(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let Some(wait) = changed_wait(self.status_read, now) else {
+            self.status_read = Some(now);
+            return self.request_status();
+        };
+        if std::mem::replace(&mut self.status_waiting, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, _| {
+                this.status_waiting = false;
+                this.status_read = Some(std::time::Instant::now());
+                this.request_status();
+            });
+        })
+        .detach();
     }
     fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity().downgrade();
@@ -804,6 +844,8 @@ impl Frontend {
     /// Lets go of the page shown, before the next one is built.
     fn drop_page(&mut self) {
         self.leaving = false;
+        // Nothing is shown: the next answer comes whole, whatever it says.
+        self.data["print"].take();
         crate::controls::picture::page_left();
         self.lists.clear();
         self.list_subscriptions.clear();
@@ -893,7 +935,7 @@ impl Frontend {
     }
     /// Keep a changed status without redrawing when the core returns the one already shown.
     fn take_status(&mut self, value: Value) -> bool {
-        if self.status == value {
+        if value["same"] == true || self.status == value {
             return false;
         }
         self.active_errors = crate::error::ActiveError::list_from_value(&value["activeErrors"]);
@@ -1072,11 +1114,15 @@ impl Frontend {
             self.request_read();
             return;
         }
-        if let Some(kind) = answered_tab(&self.view["tab"], &value["tabs"]) {
+        let same = value["same"] == true;
+        if let Some(kind) = answered_tab(
+            &self.view["tab"],
+            if same { &self.data["tabs"] } else { &value["tabs"] },
+        ) {
             self.view["tab"] = kind.into();
         }
         // The same answer again (a change somewhere the page doesn't show): nothing to draw.
-        if !self.leaving && value == self.data {
+        if same || (!self.leaving && value == self.data) {
             if std::mem::take(&mut self.read_again) {
                 self.request_read();
             }
@@ -2467,6 +2513,47 @@ mod tests {
         .unwrap();
     }
 
+    // A page nothing changed on came whole up to four times a second, and the connections with every log line.
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn what_is_on_screen_is_asked_for_by_its_number(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let (window, frontend) = open_wide(cx, 900.);
+        let asked = || crate::SENT.with_borrow_mut(std::mem::take);
+        cx.update_window(window, |_, window, cx| {
+            frontend.update(cx, |frontend, cx| {
+                frontend.select("Commands", window, cx);
+                let id = format!("page:{}", frontend.generation);
+                asked();
+                let page = |print: u64| json!({"id": id, "domain": "commands", "print": print, "tables": [
+                    {"kind": "command", "columns": [{"key": "name", "label": "Name"}], "rows": [{"id": "a", "cells": ["Hi"]}]}]});
+                frontend.apply(page(7), window, cx);
+                frontend.request_read();
+                assert_eq!(asked()[0]["print"], 7);
+                frontend.apply(json!({"id": id, "same": true}), window, cx);
+                assert!(!frontend.read_pending && frontend.lists.len() == 1);
+                assert_eq!(frontend.data["domain"], "commands");
+                // Another page: it comes whole, and so does this one when it is opened again.
+                frontend.select("Timers", window, cx);
+                assert_eq!(asked().iter().find(|sent| sent["domain"] == "timers").unwrap()["print"], 0);
+                frontend.select("Commands", window, cx);
+                assert_eq!(asked().iter().find(|sent| sent["domain"] == "commands").unwrap()["print"], 0);
+                // The connections: at once, then one more for however many changes come right after.
+                for _ in 0..5 {
+                    frontend.status_changed(cx);
+                }
+                assert_eq!(asked().iter().filter(|sent| sent["id"] == "status").count(), 1);
+                assert!(frontend.status_waiting);
+                assert!(frontend.take_status(json!({"id": "status", "text": "2 of 2", "print": 9})));
+                assert!(!frontend.take_status(json!({"id": "status", "same": true})));
+                assert_eq!(frontend.status["text"], "2 of 2");
+                frontend.request_status();
+                assert_eq!(asked()[0]["print"], 9);
+            })
+        })
+        .unwrap();
+    }
+
     // A tab whose answer came back the same as before showed its table under the old tab's name.
     #[cfg(feature = "test-support")]
     #[gpui_kit::test]
@@ -2538,8 +2625,8 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             frontend.update(cx, |frontend, cx| {
                 frontend.request_read();
-                let generation = frontend.generation;
-                frontend.apply(answer(generation, "hello"), window, cx);
+                let id = format!("page:{}", frontend.generation);
+                frontend.apply(json!({"id": id, "same": true}), window, cx);
                 assert!(!frontend.read_pending);
             })
         })
