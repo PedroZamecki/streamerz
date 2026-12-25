@@ -1487,6 +1487,10 @@ async fn fetch_and_keep(p: LoadParams) {
     if apply {
         apply_catalog(cat);
     }
+    // The answers took megabytes that are free now; with a window open they are soon used again.
+    if !crate::host::attached() {
+        crate::trim_memory();
+    }
 }
 
 /// What to fetch for `config`, or `None` when the catalog in use is the right one and fresh enough.
