@@ -284,6 +284,12 @@ To take one in, press **Import** and give the file's path or its `https` address
 changes you read what it holds, what its pages may do, and whether it is new, updates one you have
 (what you set there stays) or replaces one of the same name.
 
+An update keeps your values, and whatever you changed yourself: files, actions, commands and timers you didn't touch
+take the new version, and new ones come in turned off. An older version than yours is only installed after asking.
+
+If a new version of yours renames a setting, say so in `meta.template.migrations`, once for each older version:
+`{"1.0.0": {"addedReply": "msgAdded"}}` moves what someone on 1.0.0 had in `addedReply` to `msgAdded`.
+
 ## In the page
 
 Streamerz adds `window.streamerz` to the top of the page:
