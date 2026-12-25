@@ -499,7 +499,6 @@ impl Frontend {
             "setupCompleted": engine.config().setup_completed,
             "logDir": crate::crash::folder(),
             "version": crate::brand::VERSION,
-            "debugLog": crate::debug_log(),
             "activeErrors": crate::error::active_list(),
             "software": software_plan(engine.config().software_render),
         });
@@ -564,7 +563,6 @@ impl Frontend {
                         if !names.is_empty() {
                             let mut notification = json!({"event":"core.changed", "topics":names});
                             if topics & 17 != 0 { notification["appearance"] = crate::host::appearance(&engine.config()); }
-                            if topics & 1 != 0 { notification["debugLog"] = json!(crate::debug_log()); }
                             let now = engine.config().workspace;
                             if topics & 1 != 0 && now != workspace {
                                 workspace = now;

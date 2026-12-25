@@ -793,10 +793,6 @@ pub fn set_debug_log(on: bool) {
     DEBUG_LOG.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn debug_log() -> bool {
-    DEBUG_LOG.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// What the window and tray show. Shared by the tasks.
 struct Status {
     /// The last LOG_LINES log lines (level, when in unix seconds, text), and how many were ever logged
