@@ -160,7 +160,8 @@ def picture(folder, name, chat, scale, opts, also=None):
             top = above(top, 3)
 
     check()
-    screen = getdc(game)
+    # The screen itself: the game's own surface doesn't have the windows over it.
+    screen = getdc(None)
     dc = compatible(screen)
     data = handle()
     header = c.create_string_buffer(struct.pack("<IiiHH6I", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0))
@@ -176,7 +177,7 @@ def picture(folder, name, chat, scale, opts, also=None):
         select(dc, old)
         delete(bitmap)
         delete_dc(dc)
-        release(game, screen)
+        release(None, screen)
     # Compress after releasing the mouse so writing a file never delays a drag.
     captures.append((folder / (name + ".png"), width, height, raw))
 
@@ -607,7 +608,7 @@ def web(binary, env, folder, out):
         pump(5)  # The scroll bar fades away first.
         still = cost("a still page", app, 5)
         page.write_text(MOVING_PAGE)
-        app.send(settings=opts, page=dict(shows, url=page.as_uri() + "#moving", css="#none{}"), title="Page")
+        app.send(settings=opts, page=dict(shows, url=page.as_uri() + "?moving", css="#none{}"), title="Page")
         pump(3)
         cost("a moving page", app, 5)
         picture(out, "web-moving", chat, scale, opts, also)

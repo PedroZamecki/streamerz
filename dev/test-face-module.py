@@ -265,6 +265,19 @@ def main():
             assert keys() == ["crown", "shades", "love+"], keys()
             until("one for 2 seconds goes by itself", lambda: keys() == ["crown", "shades"], 5)
 
+            # What is behind the person. Only a real graphics card does it, and another says why not.
+            for look in ("soft_room", "no_room"):
+                said = face("add", look=look)
+                if said["status"] == "ok":
+                    time.sleep(1.5)
+                    (out / f"{look}.png").write_bytes(obs.picture())
+                    print(f"ok   {look}, over it {keys()}")
+                    assert keys() == ["crown", "shades", look], keys()
+                else:
+                    assert "graphics card" in json.dumps(said), said
+                    print("ok   this card can't, and says so")
+            face("remove", look="no_room")
+
             # OBS crashes with looks on, and comes back without them.
             obs.process.send_signal(signal.SIGKILL)
             obs.process.wait()

@@ -172,7 +172,7 @@ def main():
             # OBS closes with a look on, and comes back without it.
             fake.terminate()
             fake.wait(10)
-            until("the page says OBS is gone", lambda: shown(text["studio.connect"]), 20)
+            until("the page says OBS is gone", lambda: not shown(text["face.try.start"]), 20)
             shot("gone")
             fake = obs()
             until("the look goes on again", lambda: on() == ["dog"], 40)
