@@ -400,6 +400,13 @@ For every item:
 - [x] Drawn, failing, recovering and measured with Direct3D 11 on the Windows laptop.
 - [ ] By hand on Windows: in a whole OBS, with the real compiler's build (docs/TESTING.md).
 - [ ] With a real camera and real people: glasses, beards, darker rooms, moving fast.
+- [ ] As quick as the computer allows, with the choice left to the user: Automatic, Fastest, Lightest, or Glued (the
+  picture waits for the look).
+- [ ] Your own effects: 3D models (.glb), pictures, sprites, shaders, springs, triggers and values from Streamerz, in an
+  open format an assistant can write, check and see through MCP. "Make your own" on the page.
+- [ ] Try a look on your own camera before viewers see it.
+- [ ] Remove, blur or replace the background, with a small model on the same path.
+- [ ] Better looks in place of the first ones.
 - No recognising of who someone is, no age and no gender, now or later.
 
 ### Releases and measurements
@@ -510,6 +517,8 @@ Moderator on TikTok, captured from TikTok's own request on the user's live and t
 - [x] Floating chat for 1.17.0. Show existing Chat messages and events above other windows
   in a separate process. Lock it to pass clicks through. Control it from Chat, the tray,
   a shortcut, actions and MCP. See [Floating chat](docs/FLOATING.md).
+- [ ] Floating windows for 1.17.0: as many as the user wants, each with its own place and content (chat, any alerts and
+  events, an overlay, any web page with their own CSS, text), every setting open, by page, actions and MCP.
 - [ ] Check floating chat on physical Windows displays with different scaling and graphics
   adapters, capture exclusion and sleep. Check GNOME's XWayland fallback on a real session.
 
