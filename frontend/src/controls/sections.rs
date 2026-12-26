@@ -296,6 +296,7 @@ impl Sections {
         }
         if self.domain == "faces" {
             self.sync_camera(&model, window, cx);
+            self.sync_maker(&model, cx);
         }
         self.model = std::rc::Rc::new(model);
         // An open dialog follows the core too (a login finishing, an extension connecting).

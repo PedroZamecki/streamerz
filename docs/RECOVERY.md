@@ -74,7 +74,7 @@ happens twice?
 | | the tracker is slow or the computer busy | OBS never waits: it looks less often, and an old answer is dropped after 0.3 seconds |
 | | the tracker or the graphics card fails, or the card is reset | the camera shows as it is, and it is tried again after 1 second, then 2, up to a minute. The page says so |
 | | a look or a picture is wrong or gone | a wrong one is refused with the reason and what was on stays. A picture source that goes away takes only itself off |
-| face filters: make your own | OBS closes or crashes, or is too slow to answer | the look being made stays open with what is wrong above its settings, and Save works again once OBS is back. A saved look is replaced only after OBS drew the new one |
+| face filters: make your own | OBS closes or crashes, or is too slow to answer | the look being made stays open with what is wrong above its settings, and once OBS is back that goes away, the picture is drawn again and Save works. A look that can't be copied (an older add-on) leaves the start of a new one, with the reason. A saved look is replaced only after OBS drew the new one |
 | | Streamerz crashes, or closes with a look not saved | every change is on disk. The page offers to go on with it, and what nobody goes on with is swept away an hour later, when another is made |
 | | a shared file is damaged, made by a newer Streamerz, or names files outside of it | it says which, and nothing of it is kept |
 | | the file is not one it can read, or is too large | it says why and what to do, and what was there stays |

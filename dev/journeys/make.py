@@ -84,7 +84,9 @@ def share(w, pick, mine, on):
     w.click("Use on stream", "It is on stream.", lambda: on() == [f"own:{mine}"])
     w.begin("Scroll down to the camera's settings", "How it follows you says what Automatic does.")
     w.desk.hand("to", *w.at("Blurred room", role="Button"))
-    w.respond(lambda: w.desk.run("xdotool", "click", "--repeat", "120", "--delay", "4", "5"))
+    # The first turn of the wheel is the one to answer: the rest only go further.
+    w.respond(lambda: w.desk.run("xdotool", "click", "5"))
+    w.desk.run("xdotool", "click", "--repeat", "120", "--delay", "4", "5")
     w.check("How it follows you")
     w.click("How it follows you", "Four ways to choose from.", None, role="ComboBox")
     w.begin("Pick Glued, the last one, with the keyboard", "It says what that costs, and how much later the camera shows now.")
@@ -181,10 +183,10 @@ def make(w):
         obs.process.send_signal(signal.SIGKILL)
         obs.process.wait()
         w.observe("OBS crashes", "Nothing is lost: the look and its settings are still there.", "Save")
-        w.click("Save", "It says that OBS is not there. The look stays open.", "Save", role="Button")
+        w.click("Save", "It says that OBS is not there. The look stays open.", "Connect to OBS on this computer first.")
         module, obs = private_obs(w, again=True)
-        w.observe("Start OBS again", "Streamerz connects to it again.",
-                  lambda: w.log.read_text().count("connected and identified") > 1, 25)
+        w.observe("Start OBS again", "Streamerz connects to it again, and what it said about OBS goes away.",
+                  lambda: w.log.read_text().count("connected and identified") > 1 and not w.has("Connect to OBS on this computer first."), 25)
     w.click("Save", "Back in the gallery, with it first, under Your own.", mine, role="Button", seconds=10)
     if on():
         w.fail("Saving put it on stream")

@@ -228,6 +228,15 @@ impl Sections {
         true
     }
 
+    /// OBS came back: what it couldn't do is said no more, and the picture is drawn again.
+    pub(in crate::controls) fn sync_maker(&mut self, model: &Value, cx: &mut Context<Self>) {
+        let ready = |model: &Value| model["sections"][0]["mirror"].is_object();
+        let open = self.studio.maker.as_ref().is_some_and(|maker| !maker.model.is_null());
+        if open && ready(model) && !ready(&self.model) {
+            self.redraw(cx);
+        }
+    }
+
     fn redraw(&mut self, cx: &mut Context<Self>) {
         self.ask_maker(json!({"op": "change"}), cx);
     }
