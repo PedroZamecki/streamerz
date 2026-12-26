@@ -1,7 +1,8 @@
 # Looks of your own
 
-A look is a small JSON text: what a face wears. It is only numbers and names: it can't open a file or run anything. One
-that isn't right is refused with the reason, and what was on stays on.
+A look is a small JSON text: what a face wears. It is only numbers and names: it can't run anything, and
+opens only the pictures and models beside it. One that isn't right is refused with the
+reason, and what was on stays on.
 
 Start from a look of the gallery and change it: `obs_face` in the MCP server gives its text (`art`), shows a changed one
 on a drawn head (`picture` with `art`) and keeps it (`save_look`). It is then a file in the `faces` folder beside
@@ -104,3 +105,69 @@ It needs a card with OpenGL 4.3 or Direct3D 11. On another one it's refused with
 ## Limits
 
 64 KiB of text, 96 pieces, 60,000 corners, 16 bends and 8 effects in a look, 12 looks at once.
+
+## Bringing a model
+
+For a first test, export a rigid object as a binary glTF 2 file. Put its origin where the bridge of the glasses
+touches the nose. Positions are metres, so a pair of glasses is about 0.14 wide. The look is then
+`{"id": "mine", "group": "glasses", "model": "shades.glb", "on": "eyes"}`, with the file beside it. Position, angle,
+opacity and size work on it like on any other.
+
+Use one embedded buffer, triangle meshes, float positions and normals, unsigned indices, and the first UV set
+(float pairs). Normals are calculated if absent. Material colour, metallic, roughness, occlusion, emission, alpha
+and tangent space normal maps are sampled at **vertices** on load. This trades fine texture detail on sparse
+surfaces for no extra texture reads while drawing. Export tangents for normal maps. The shader uses the light
+level from the face, its room reflection and the depth of the head. A static model gets a soft contact shadow
+estimated from its vertices. It cannot see individual hairs.
+
+The first animation loops. Animate translation, rotation or uniform positive scale of a single root with no
+initial transform. Use STEP or LINEAR and up to 1024 keys per channel. Put static parts under that root.
+Skins, morph targets, separate files, compression and required extensions are unsupported.
+
+Keep the whole animation within 60 cm of its anchor, the GLB under 8 MiB, JSON under 512 KiB, 256 nodes,
+24 levels, 60000 vertices and 100000 triangles. Embed at most eight PNG or JPEG images up to 2048 by 2048
+and 32 MiB decoded in total. A refused model leaves the previous look on.
+
+## Files, variables and movement
+
+A look is `look.json` in a folder of its own, with the pictures and models it uses beside it.
+
+```json
+{
+  "id": "orbit", "group": "hats", "on": "forehead",
+  "variables": {
+    "size": {"min": 0.2, "max": 1.5, "default": 0.65},
+    "ink": {"default": "#e9af51"}
+  },
+  "parts": [
+    {"shape": "ball", "size": "$size", "at": [0, 11, 3], "metal": 0.8, "color": "$ink", "sway": 0.4}
+  ],
+  "keys": [
+    {"seconds": 0, "move": [0, 0, 0], "scale": 1},
+    {"seconds": 1, "move": [0, 0.5, 0], "scale": 1.1},
+    {"seconds": 2, "move": [0, 0, 0], "scale": 1}
+  ]
+}
+```
+
+A reference replaces one value. Numbers have a minimum and maximum. Colours use six hex digits.
+Send `values` with the layer to override defaults. A gift can change size by replacing a layer with the same key.
+Keys loop, with linear interpolation in seconds. Move is in centimetres, scale is uniform and turn is in degrees
+about the three axes. Use `when` for expression triggers and `sway` for springs on parts.
+
+For a model use `"model":"shades.glb"`. For a picture use `"image":"ears.png"`. Put files beside the JSON,
+with no path or URL. A sprite sheet lays its frames out in one horizontal row. Set `frames` and `fps`.
+
+## A shader for the whole picture
+
+The last active `shader` runs after tone. This example shifts the colour and sweeps a faint band across the picture.
+
+```json
+{"shader":{"red":[1.04,0,0,0.02],"blue":[0.05,0,0.95,0],"wave":[6,3,-2,0],"gain":[0.05,0.01,-0.02,-0.12]}}
+```
+
+Each of `red`, `green` and `blue` is a row multiplying [red, green, blue, 1]. Missing rows leave their channel alone.
+The wave is the sine of the dot product of `wave` and [u, v, seconds, 1], with UVs from 0 to 1. Its amplitude is
+the first three values of `gain`. The last adds a multiple of squared distance to the centre. Results stay between
+0 and 1 and keep the original alpha. Each row has four numbers from -4 to 4, or -100 to 100 for wave.
+The program has a fixed instruction budget. It cannot loop, open other textures or compile driver code.
