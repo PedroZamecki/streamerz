@@ -653,6 +653,27 @@ test("danmaku and emote-wall: handle zero-width sources, fallback cleanup, and m
   assert.equal(h2.byId.wall.children.length, 0);
 });
 
+test("danmaku: a long message never runs into the short one ahead of it", () => {
+  const h = harness({ ids: ["sky"], settings: { platforms: ["twitch"], speed: 10, most: 40 } });
+  Object.assign(h.byId.sky, { clientWidth: 1000, clientHeight: 130 });
+  vm.runInContext(readExample("danmaku/files/index.html").script, h.ctx);
+  const line = h.streamerz.line;
+  let width = 0;
+  h.streamerz.line = l => { const el = line(l); el.offsetWidth = width; return el; };
+  const send = (wide) => {
+    width = wide;
+    h.emitChat({ platform: "twitch", user: "a", userId: "1", msgId: String(Math.random()), text: "hi" });
+    return h.byId.sky.children.at(-1).style.top;
+  };
+  // Two lanes: the short one takes a lane, and is clear of the edge two seconds later.
+  const short = send(100);
+  h.advance(2000);
+  // A long message would catch it before the left edge, so it takes the other lane.
+  assert.notEqual(send(1000), short);
+  // One as slow as it can follow in the same lane.
+  assert.equal(send(100), short);
+});
+
 test("now-playing: runs progress interval only while playing and ignores stale cover loads", () => {
   const { script } = readExample("now-playing/files/index.html");
   const h = harness({

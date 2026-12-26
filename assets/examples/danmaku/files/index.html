@@ -29,11 +29,11 @@
 <div id="sky"></div>
 <script>
 // Chat messages fly across the screen, right to left, as on Niconico ("danmaku"). The page keeps a
-// few lanes and gives each message the lane that has been free the longest, so they don't overlap.
+// few lanes and gives each message one where it can't touch the message ahead of it.
 // It reads the chat, so its group has the permission "Read the chat".
 let settings = streamerz.settings;
 let ignored = new Set();
-let lanes = []; // When each lane's last message has moved clear of the right edge (ms).
+let lanes = []; // When each lane's last message is clear of the right edge, and when it is gone (ms).
 const EVENT_KINDS = new Set(["sub", "resub", "giftsub", "giftbomb", "member", "gift", "raid"]);
 
 function allowedEvent(line) {
@@ -83,17 +83,19 @@ function fly(line) {
   // line with an emote in it, so a message never touches the ones above and below.
   const tall = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.9;
   const count = Math.max(1, Math.floor(sky.clientHeight / tall));
-  if (lanes.length !== count) lanes = Array(count).fill(0);
+  if (lanes.length !== count) lanes = Array.from({ length: count }, () => ({ clear: 0, gone: 0 }));
   const now = performance.now();
-  let lane = 0;
-  for (let i = 1; i < count; i++) if (lanes[i] < lanes[lane]) lane = i;
+  // Everything crosses in the same time, so a long message is faster than a short one: it also has to
+  // reach the left edge after the message ahead has left it.
+  const speed = (sky.clientWidth + el.offsetWidth) / (seconds * 1000);
+  const crossing = speed > 0 ? sky.clientWidth / speed : 0;
+  const ready = lanes.map(({ clear, gone }) => Math.max(clear, gone - crossing));
+  let lane = ready.indexOf(Math.min(...ready));
   // Free lanes are picked at random, so the top isn't always the fullest.
-  const free = lanes.map((t, i) => (t <= now ? i : -1)).filter(i => i >= 0);
+  const free = ready.map((t, i) => (t <= now ? i : -1)).filter(i => i >= 0);
   if (free.length) lane = free[Math.floor(Math.random() * free.length)];
   el.style.top = lane * tall + "px";
-  // It is clear of the right edge once it has moved its own width.
-  const speed = (sky.clientWidth + el.offsetWidth) / (seconds * 1000);
-  if (speed > 0) lanes[lane] = now + (el.offsetWidth + 40) / speed;
+  if (speed > 0) lanes[lane] = { clear: now + (el.offsetWidth + 40) / speed, gone: now + seconds * 1000 };
 
   const clean = () => { clearTimeout(el._timer); el.remove(); };
   el._timer = setTimeout(clean, (seconds + 1) * 1000);

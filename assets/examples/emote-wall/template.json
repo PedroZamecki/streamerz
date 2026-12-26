@@ -78,27 +78,27 @@
               "parts": [
                 {
                   "e": "Test emote",
-                  "u": "/overlays/-/brands/twitch.svg"
+                  "u": "/overlays/-/icons/ff5c8a/heart.svg"
                 },
                 {
                   "e": "Test emote",
-                  "u": "/overlays/-/brands/twitch.svg"
+                  "u": "/overlays/-/icons/ffc83d/star.svg"
                 },
                 {
                   "e": "Test emote",
-                  "u": "/overlays/-/brands/twitch.svg"
+                  "u": "/overlays/-/icons/ff7a3d/flame.svg"
                 },
                 {
                   "e": "Test emote",
-                  "u": "/overlays/-/brands/twitch.svg"
+                  "u": "/overlays/-/icons/b16cff/party-popper.svg"
                 },
                 {
                   "e": "Test emote",
-                  "u": "/overlays/-/brands/twitch.svg"
+                  "u": "/overlays/-/icons/ffd84d/smile.svg"
                 },
                 {
                   "e": "Test emote",
-                  "u": "/overlays/-/brands/twitch.svg"
+                  "u": "/overlays/-/icons/5ad1ff/zap.svg"
                 }
               ]
             }
