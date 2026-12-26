@@ -765,8 +765,8 @@ fn show(
             Some(viewport) => viewport.set_destination(place.w, place.h),
             None => surface.surface.set_buffer_scale(chat.scale as i32),
         }
+        let top = chat.top();
         if let (Some((_, part)), Some(web)) = (&surface.page, &mut chat.web) {
-            let top = if chat.locked { 0 } else { BAR };
             part.set_position(x, y + top);
             web.place((place.w, (place.h - top).max(1)), None, 1.);
         }

@@ -1,6 +1,6 @@
 //! X11, and XWayland where the desktop has no overlay layer (GNOME). A window the window manager leaves alone, with
 //! a see-through visual and an input shape. Without a compositor it is cut to the lines instead.
-use crate::paint::{pixels, BAR};
+use crate::paint::pixels;
 use crate::pixels::{Area, Canvas};
 use crate::{say, wait, web::Web, Chat, Hold, Result, EDGE};
 use serde_json::json;
@@ -128,8 +128,8 @@ impl Window<'_> {
                 0,
                 clicks,
             )?;
+            let top = chat.top();
             if let (Some(page), Some(web)) = (self.page, &mut chat.web) {
-                let top = if chat.locked { 0 } else { BAR };
                 let size = (chat.place.w, (chat.place.h - top).max(1));
                 let at = |n: i32| (n as f32 * chat.scale).round() as i32;
                 // GTK counts in whole scales, which X11 has none of here.
@@ -147,6 +147,11 @@ impl Window<'_> {
                 for kind in [shape::SK::INPUT, shape::SK::BOUNDING] {
                     c.shape_rectangles(shape::SO::SET, kind, ClipOrdering::UNSORTED, page, 0, 0, &[inner])?;
                 }
+                // Locked, the place of the bar is empty: what it showed goes with its part of the window.
+                let gone = if chat.locked { at(top) } else { 0 };
+                let left = all(area.w, (area.h - gone).max(1));
+                let kind = shape::SK::BOUNDING;
+                c.shape_rectangles(shape::SO::SET, kind, ClipOrdering::UNSORTED, id, 0, gone as i16, &left)?;
             }
         }
         if !self.blends && !damage.is_empty() && self.page.is_none() {

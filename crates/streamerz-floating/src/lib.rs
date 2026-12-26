@@ -243,6 +243,16 @@ impl Chat {
         (self.dirty, self.urgent) = (true, true);
     }
 
+    /// Where the web page starts in the window. Locked, it stays where it was under the bar, except at the top of the
+    /// screen, where it goes up to the edge.
+    fn top(&self) -> i32 {
+        if self.locked && self.place.y == 0 {
+            0
+        } else {
+            paint::BAR
+        }
+    }
+
     fn hold(&self, x: i32, y: i32) -> Hold {
         if let Some(button) = self.paint.button(x, y) {
             return Hold::Button(button);

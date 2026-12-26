@@ -570,7 +570,12 @@ def web(binary, env, folder, out):
             owner(one, c.byref(pid))
             assert pid.value == app.app.pid, "another floating window is open: close it first"
         until("the page isn't on the screen", lambda: sample(left) == red)
-        assert sample(empty) == 0xFFFFFF, f"the page isn't see-through: {sample(empty):06x}"
+        # A white page would look see-through over the white scene: a black square under it tells.
+        mark = window(0, "STATIC", "", 0x50000004, empty.x - 10, empty.y - 10, 20, 20, game, None, None, None)
+        assert mark
+        until("the page isn't see-through", lambda: sample(empty) == 0)
+        user.DestroyWindow(w.HWND(mark))
+        until("the page keeps what was behind it", lambda: sample(empty) == 0xFFFFFF)
         picture(out, "web-open", chat, scale, opts, also)
         print("passed: shows a page, see-through", flush=True)
 
@@ -596,7 +601,8 @@ def web(binary, env, folder, out):
         assert tuple(opts[k] for k in ("x", "y")) == (32, 32), f"it did not come back with the mouse: {opts}"
 
         send(locked=True)
-        until("the page is gone once locked", lambda: sample(left) == green)
+        # Both ends of the box, which is 60 high: where it was before.
+        until("the page is gone or moved once locked", lambda: sample(on(30, 23)) == sample(on(30, 77)) == green)
         pump(.3)
         picture(out, "web-locked", chat, scale, opts, also)
         assert top(left) == game, "the locked page takes the mouse"

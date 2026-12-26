@@ -1,7 +1,7 @@
 //! Windows: a layered window on top of the others, which never takes the focus, stays out of the taskbar and Alt+Tab,
 //! and lets every click through while locked. Its picture is in the computer's memory, so it is right with two
 //! graphics cards, and Windows puts it together with the game.
-use crate::paint::{pixels, BAR};
+use crate::paint::pixels;
 use crate::pixels::Area;
 use crate::webview::{self, Web};
 use crate::{say, Chat, Hold, Result};
@@ -344,12 +344,9 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                     }
                     let frame = chat.frame();
                     let area = pixels(chat.place, chat.scale);
+                    let top = chat.top();
                     if let Some(web) = &mut chat.web {
-                        let bar = if chat.locked {
-                            0
-                        } else {
-                            (BAR as f32 * chat.scale).round() as i32
-                        };
+                        let bar = (top as f32 * chat.scale).round() as i32;
                         let (left, top) = (m.area.left + area.x, m.area.top + area.y);
                         let at = RECT {
                             left,

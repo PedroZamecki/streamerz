@@ -45,7 +45,8 @@ pick what it shows:
 - **Streamerz overlay**: one of your overlays. Streamerz turns its HTTP server on for it.
 
 Unlocked, a page works as in a browser: click, scroll and type in it. Its bar moves it and its edges resize it. Press
-**Lock** and the clicks and keys go to the game. Unlock it on the Floating page, or with a shortcut of its own.
+**Lock** and the clicks and keys go to the game. The page stays where it was, without the bar above it; at the top of
+the screen it goes up to the edge. Unlock it on the Floating page, or with a shortcut of its own.
 
 Web pages and overlays use the web engine of the system: WebKitGTK 4.1 on Linux, WebView2 on Windows. Streamerz says
 so when it is missing. Its processes exist only while such a window is open. Actions can control any window by name with

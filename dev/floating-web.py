@@ -134,9 +134,15 @@ def run(args, kind):
         assert shot("scrolled").getpixel(at(240, 50)) == (255, 0, 255), "the wheel did not reach the page"
         send(locked=True)
         locked = shot("locked")
-        assert locked.getpixel((125, 105)) == (0, 255, 0), "the page is gone once locked"
-        desk.hand("to", 150, 120); desk.hand("down"); desk.hand("up")
-        assert shot("through").getpixel((125, 105)) == (0, 255, 0), "a click reached the locked page"
+        # Both ends of the box, which is 60 high: where it was before.
+        ends = [at(25, 22), at(25, 77)]
+        assert all(locked.getpixel(p) == (0, 255, 0) for p in ends), "the page is gone or moved once locked"
+        assert locked.getpixel((300, 90)) == empty, "something is left of the bar"
+        desk.hand("to", *at(50, 50)); desk.hand("down"); desk.hand("up")
+        assert shot("through").getpixel(at(25, 25)) == (0, 255, 0), "a click reached the locked page"
+        send(y=0)
+        assert shot("top").getpixel((125, 25)) == (0, 255, 0), "the page does not reach the top of the screen"
+        send(y=80)
         time.sleep(6)  # The scroll bar fades away first.
         assert measure(args, kind, app, "still") < .5, "a still page costs something"
 
