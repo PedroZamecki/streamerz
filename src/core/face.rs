@@ -608,7 +608,7 @@ fn layers(req: &Value) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-fn group_of(layer: &Value) -> Option<&'static str> {
+pub(super) fn group_of(layer: &Value) -> Option<&'static str> {
     streamerz_common::faces::look(layer["look"].as_str()?).map(|look| look.group)
 }
 

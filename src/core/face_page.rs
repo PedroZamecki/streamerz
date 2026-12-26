@@ -337,6 +337,8 @@ pub fn form(kind: &str, key: &str) -> Result<Value, String> {
     let picture = fresh || layer["file"].is_string() || layer["picture"].is_string();
     let id = key.strip_suffix('+').unwrap_or(key);
     let colours = picture || id.starts_with("own:") || COLOURED.contains(&id);
+    // One for the whole picture has no place on a face.
+    let whole = matches!(face::group_of(&layer), Some("colour" | "room"));
     let fields: Vec<(&F, String)> = FIELDS
         .iter()
         .map(|field| {
@@ -344,6 +346,7 @@ pub fn form(kind: &str, key: &str) -> Result<Value, String> {
                 "file" => fresh || layer["file"].is_string(),
                 "picture" => (fresh && !images.is_empty()) || layer["picture"].is_string(),
                 "on" => picture,
+                "size" | "x" | "y" | "angle" => !whole,
                 "recolor" | "color" => colours,
                 "seconds" => fresh,
                 _ => true,

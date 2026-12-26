@@ -29,6 +29,7 @@ looks! {
     "shape": "alien", "big_eyes", "big_mouth", "chipmunk", "tiny_face";
     "season": "reindeer", "santa", "skull", "snow";
     "colour": "golden", "noir";
+    "room": "dark_room", "gray_room", "no_room", "soft_room";
 }
 
 /// Those with a part that can take a colour of one's own.
