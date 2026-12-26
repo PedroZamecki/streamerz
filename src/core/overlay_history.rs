@@ -77,6 +77,11 @@ fn next_change_id() -> String {
 /// Validates that `name` is a safe relative overlay file path (rejecting absolute paths, `..`
 /// traversal, backslashes, null bytes and symlink escapes).
 pub fn validate_relative_file(config: &crate::Config, group: &str, name: &str) -> Result<String, String> {
+    let meta = groups::meta(config, group);
+    validate_relative_file_with_meta(&meta, name)
+}
+
+fn validate_relative_file_with_meta(meta: &groups::Meta, name: &str) -> Result<String, String> {
     let clean = name.trim();
     if clean.is_empty()
         || clean.starts_with('/')
@@ -92,7 +97,8 @@ pub fn validate_relative_file(config: &crate::Config, group: &str, name: &str) -
         return Err(tr("overlays.code.invalid_path").into());
     }
     // Check symlink escape if the folder already exists on disk.
-    if let Some(folder) = groups::folder(config, group) {
+    if groups::valid_file_name(&meta.store) {
+        let folder = groups::root().join(&meta.store);
         if let Ok(canon_root) = folder.canonicalize() {
             let candidate = folder.join(clean);
             if candidate.exists() {
@@ -107,6 +113,26 @@ pub fn validate_relative_file(config: &crate::Config, group: &str, name: &str) -
     Ok(clean.to_owned())
 }
 
+fn read_file_with_meta(meta: &groups::Meta, name: &str) -> Option<Vec<u8>> {
+    if !groups::valid_file_path(name) {
+        return None;
+    }
+    let Some(f) = meta.files.iter().find(|f| f.name == name) else {
+        if !groups::valid_file_name(&meta.store) {
+            return None;
+        }
+        let path = groups::root().join(&meta.store).join(name);
+        return path.is_file().then(|| std::fs::read(path).ok()).flatten();
+    };
+    if !f.content.is_empty() {
+        return base64::engine::general_purpose::STANDARD.decode(&f.content).ok();
+    }
+    if !groups::valid_file_name(&meta.store) {
+        return Some(Vec::new());
+    }
+    std::fs::read(groups::root().join(&meta.store).join(name)).ok()
+}
+
 /// Whether a file name is an editable code file for the Code tab.
 pub fn is_code_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -118,9 +144,9 @@ pub fn is_code_file(name: &str) -> bool {
         .is_some_and(|(_, ext)| CODE_EXTENSIONS.contains(&ext))
 }
 
-/// Computes a stable short revision digest over an overlay's current code files on disk.
-pub fn overlay_rev(config: &crate::Config, group: &str) -> String {
-    let meta = groups::meta(config, group);
+/// Computes a stable short revision digest over an overlay's current code files on disk,
+/// optionally capturing the UTF-8 text of one file during the same pass.
+fn overlay_rev_with_meta(meta: &groups::Meta, capture: Option<&str>) -> (String, Option<String>) {
     let mut hasher = Sha256::new();
     let mut names: Vec<&str> = meta
         .files
@@ -129,26 +155,45 @@ pub fn overlay_rev(config: &crate::Config, group: &str) -> String {
         .filter(|n| is_code_file(n))
         .collect();
     names.sort_unstable();
+    let mut captured = None;
     for name in names {
         hasher.update(name.as_bytes());
         hasher.update([0]);
-        if let Some(bytes) = groups::read_file(config, group, name) {
+        if let Some(bytes) = read_file_with_meta(meta, name) {
             hasher.update(&bytes);
+            if capture == Some(name) {
+                captured = String::from_utf8(bytes).ok();
+            }
         }
         hasher.update([0xff]);
     }
     let digest = hasher.finalize();
-    format!(
+    let rev = format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
-    )
+    );
+    (rev, captured)
+}
+
+/// Computes a stable short revision digest over an overlay's current code files on disk.
+pub fn overlay_rev(config: &crate::Config, group: &str) -> String {
+    let meta = groups::meta(config, group);
+    overlay_rev_with_meta(&meta, None).0
 }
 
 /// Lists editable code files of `group` with their current text (draft if edited, else saved).
 pub fn code_model(config: &crate::Config, group: &str, selected_file: Option<&str>) -> Value {
     let meta = groups::meta(config, group);
-    let protected = meta.template.locked || crate::package::is_marketplace(&meta);
-    let rev = overlay_rev(config, group);
+    code_model_with(config, group, &meta, selected_file)
+}
+
+pub(crate) fn code_model_with(
+    _config: &crate::Config,
+    group: &str,
+    meta: &groups::Meta,
+    selected_file: Option<&str>,
+) -> Value {
+    let protected = meta.template.locked || crate::package::is_marketplace(meta);
     let mut files: Vec<String> = meta
         .files
         .iter()
@@ -169,6 +214,7 @@ pub fn code_model(config: &crate::Config, group: &str, selected_file: Option<&st
         .map(str::to_owned)
         .or_else(|| files.first().cloned())
         .unwrap_or_default();
+    let (rev, captured_saved) = overlay_rev_with_meta(meta, (!active.is_empty()).then_some(active.as_str()));
 
     let (unsaved_files, active_text, active_saved, active_dirty, active_base_rev) = CODE_DRAFTS.with_borrow(|drafts| {
         let unsaved: Vec<String> = files
@@ -176,13 +222,7 @@ pub fn code_model(config: &crate::Config, group: &str, selected_file: Option<&st
             .filter(|f| drafts.contains_key(&(group.to_owned(), (*f).clone())))
             .cloned()
             .collect();
-        let saved = if active.is_empty() {
-            String::new()
-        } else {
-            groups::read_file(config, group, &active)
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default()
-        };
+        let saved = captured_saved.unwrap_or_default();
         let draft = drafts.get(&(group.to_owned(), active.clone()));
         let text = draft.map(|d| d.text.clone()).unwrap_or_else(|| saved.clone());
         let dirty = draft.is_some_and(|d| d.text != saved);
@@ -306,16 +346,16 @@ pub fn set_code_draft(
     if meta.template.locked || crate::package::is_marketplace(&meta) {
         return Err(tr("overlays.code.protected").into());
     }
-    let clean = validate_relative_file(config, group, file)?;
+    let clean = validate_relative_file_with_meta(&meta, file)?;
     if !is_code_file(&clean) {
         return Err(tr("overlays.code.not_text").into());
     }
     if text.len() > MAX_CODE_FILE_BYTES {
         return Err("file exceeds 512 KiB inline editor limit".into());
     }
-    let current_rev = overlay_rev(config, group);
-    let saved = groups::read_file(config, group, &clean)
-        .and_then(|b| String::from_utf8(b).ok())
+    let (current_rev, captured) = overlay_rev_with_meta(&meta, Some(&clean));
+    let saved = captured
+        .or_else(|| read_file_with_meta(&meta, &clean).and_then(|b| String::from_utf8(b).ok()))
         .unwrap_or_default();
     let effective_base = base_rev
         .filter(|r| !r.is_empty())
@@ -372,7 +412,7 @@ pub fn save_code_drafts(
     if meta.template.locked || crate::package::is_marketplace(&meta) {
         return Err(tr("overlays.code.protected").into());
     }
-    let current_rev = overlay_rev(&config, group);
+    let current_rev = overlay_rev_with_meta(&meta, None).0;
     let pending: Vec<(String, CodeDraft)> = CODE_DRAFTS.with_borrow(|drafts| {
         drafts
             .iter()
@@ -400,7 +440,7 @@ pub fn save_code_drafts(
     }
     // Validate every pending file before touching disk.
     for (file, draft) in &pending {
-        validate_relative_file(&config, group, file)?;
+        validate_relative_file_with_meta(&meta, file)?;
         if let Err(err) = validate_code_text(file, &draft.text) {
             return Err(format!(
                 "{file}:{}:{}: {}",
@@ -412,7 +452,7 @@ pub fn save_code_drafts(
     }
     let mut snapshots = Vec::new();
     for (file, draft) in &pending {
-        let before = groups::read_file(&config, group, file).and_then(|b| String::from_utf8(b).ok());
+        let before = read_file_with_meta(&meta, file).and_then(|b| String::from_utf8(b).ok());
         if before.as_deref() != Some(draft.text.as_str()) {
             snapshots.push(FileSnapshot {
                 file: file.clone(),
@@ -707,63 +747,32 @@ pub fn restore_checkpoint(
 
 /// Restores the latest checkpoint for `group` (undo) and pushes it onto the bounded redo stack.
 pub fn undo_latest(engine: &Rc<Engine>, group: &str, apply: bool, actor: &str) -> Result<Value, String> {
-    let latest = HISTORY.with_borrow_mut(|map| map.get_mut(group).and_then(VecDeque::pop_back));
-    let Some(cp) = latest else {
-        return Err(tr("overlays.code.history_unavailable").into());
-    };
-    let config = engine.config();
-    let rev = overlay_rev(&config, group);
-    let mut restored_files = Vec::new();
-    for snap in &cp.files {
-        if let Some(before) = &snap.before {
-            set_code_draft(&config, group, &snap.file, before, Some(&rev))?;
-            restored_files.push(snap.file.clone());
-        }
-    }
-    drop(config);
-    let out = if apply {
-        let saved = apply_pending_without_clearing_redo(engine, group, &rev)?;
-        json!({
-            "undone": true,
-            "applied": true,
-            "changeId": cp.id,
-            "actor": actor,
-            "files": restored_files,
-            "save": saved,
-        })
-    } else {
-        json!({
-            "undone": true,
-            "applied": false,
-            "changeId": cp.id,
-            "files": restored_files,
-            "rev": rev,
-            "unsavedCount": unsaved_count(group),
-        })
-    };
-    REDO_HISTORY.with_borrow_mut(|map| {
-        let q = map.entry(group.to_owned()).or_default();
-        q.push_back(cp);
-        while q.len() > MAX_CHECKPOINTS_PER_OVERLAY {
-            q.pop_front();
-        }
-    });
-    enforce_history_budget();
-    Ok(out)
+    step_history(engine, group, apply, actor, false)
 }
 
 /// Re-applies the latest undone checkpoint for `group` (redo).
 pub fn redo_latest(engine: &Rc<Engine>, group: &str, apply: bool, actor: &str) -> Result<Value, String> {
-    let next = REDO_HISTORY.with_borrow_mut(|map| map.get_mut(group).and_then(VecDeque::pop_back));
-    let Some(cp) = next else {
-        return Err(tr("overlays.code.history_unavailable").into());
-    };
+    step_history(engine, group, apply, actor, true)
+}
+
+fn step_history(engine: &Rc<Engine>, group: &str, apply: bool, actor: &str, redo: bool) -> Result<Value, String> {
+    let source = if redo { &REDO_HISTORY } else { &HISTORY };
+    let target = if redo { &HISTORY } else { &REDO_HISTORY };
+    let key = if redo { "redone" } else { "undone" };
+    let cp = source
+        .with_borrow_mut(|map| map.get_mut(group).and_then(VecDeque::pop_back))
+        .ok_or_else(|| tr("overlays.code.history_unavailable").to_owned())?;
     let config = engine.config();
     let rev = overlay_rev(&config, group);
     let mut restored_files = Vec::new();
     for snap in &cp.files {
-        if let Some(after) = &snap.after {
-            set_code_draft(&config, group, &snap.file, after, Some(&rev))?;
+        let text = if redo {
+            snap.after.as_deref()
+        } else {
+            snap.before.as_deref()
+        };
+        if let Some(text) = text {
+            set_code_draft(&config, group, &snap.file, text, Some(&rev))?;
             restored_files.push(snap.file.clone());
         }
     }
@@ -771,7 +780,7 @@ pub fn redo_latest(engine: &Rc<Engine>, group: &str, apply: bool, actor: &str) -
     let out = if apply {
         let saved = apply_pending_without_clearing_redo(engine, group, &rev)?;
         json!({
-            "redone": true,
+            key: true,
             "applied": true,
             "changeId": cp.id,
             "actor": actor,
@@ -780,7 +789,7 @@ pub fn redo_latest(engine: &Rc<Engine>, group: &str, apply: bool, actor: &str) -
         })
     } else {
         json!({
-            "redone": true,
+            key: true,
             "applied": false,
             "changeId": cp.id,
             "files": restored_files,
@@ -788,13 +797,16 @@ pub fn redo_latest(engine: &Rc<Engine>, group: &str, apply: bool, actor: &str) -
             "unsavedCount": unsaved_count(group),
         })
     };
-    HISTORY.with_borrow_mut(|map| {
+    target.with_borrow_mut(|map| {
         let q = map.entry(group.to_owned()).or_default();
         q.push_back(cp);
         while q.len() > MAX_CHECKPOINTS_PER_OVERLAY {
             q.pop_front();
         }
     });
+    if !redo {
+        enforce_history_budget();
+    }
     Ok(out)
 }
 

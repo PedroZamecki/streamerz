@@ -10,9 +10,10 @@ use crate::fmt::escape_html;
 use crate::groups;
 use crate::Config;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -69,11 +70,35 @@ fn calling_group<'a>(c: &Config, req: &'a Value) -> Result<&'a str, (u16, Value)
     Ok(group)
 }
 
+fn has_permission(c: &Config, group: &str, permission: &str) -> bool {
+    let Some(perms) = c
+        .action_groups
+        .get(group)
+        .and_then(|v| v.get("permissions"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    perms.iter().all(Value::is_string) && perms.iter().any(|p| p.as_str() == Some(permission))
+}
+
 fn allowed(c: &Config, group: &str, permission: &str) -> Result<(), String> {
-    if groups::meta(c, group).permissions.iter().any(|p| p == permission) {
+    if has_permission(c, group, permission) {
         Ok(())
     } else {
         Err(format!("this overlay may not do that (it needs {permission})"))
+    }
+}
+
+/// `POST /overlays/call`: parses the JSON body once and handles sync and async ops alike.
+pub async fn handle_call(e: &Rc<Engine>, body: &[u8]) -> (u16, Value) {
+    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({"ok": false, "error": "the request is not JSON"}));
+    };
+    match req.get("op").and_then(Value::as_str).unwrap_or("") {
+        "avatar" => avatar_req(e, &req).await,
+        "speak" => speak_req(e, &req).await,
+        _ => call_req(e, &req),
     }
 }
 
@@ -90,14 +115,19 @@ fn allowed(c: &Config, group: &str, permission: &str) -> Result<(), String> {
 /// | `log` `{text, error?}` | a line in the log (a warning with `error`) | |
 /// | `chat` `{count, lines?, alerts?}` | the newest chat lines and events, oldest first | `chat.read`, `alerts.read` |
 /// | `countdown` `{id}` | a countdown's state now | |
+#[cfg(test)]
 pub fn call(e: &Rc<Engine>, body: &[u8]) -> (u16, Value) {
-    let no = |status: u16, error: &str| (status, json!({"ok": false, "error": error}));
     let Ok(req) = serde_json::from_slice::<Value>(body) else {
-        return no(400, "the request is not JSON");
+        return (400, json!({"ok": false, "error": "the request is not JSON"}));
     };
+    call_req(e, &req)
+}
+
+fn call_req(e: &Rc<Engine>, req: &Value) -> (u16, Value) {
+    let no = |status: u16, error: &str| (status, json!({"ok": false, "error": error}));
     let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("");
     let c = e.config();
-    let group = match calling_group(&c, &req) {
+    let group = match calling_group(&c, req) {
         Ok(group) => group,
         Err(refused) => return refused,
     };
@@ -305,7 +335,10 @@ pub async fn wait_open(group: &str, limit: std::time::Duration) -> bool {
 /// A message went to a page of the group. Several pages get the same one: it is kept once.
 fn sent(group: &str, message: &Arc<str>) {
     TRAILS.with_borrow_mut(|trails| {
-        let trail = trails.entry(group.to_string()).or_default();
+        let trail = match trails.get_mut(group) {
+            Some(trail) => trail,
+            None => trails.entry(group.to_string()).or_default(),
+        };
         if trail.sent.iter().rev().take(4).any(|(_, m)| Arc::ptr_eq(m, message)) {
             return;
         }
@@ -322,7 +355,10 @@ fn said(group: &str, error: bool, line: &str) {
         return;
     }
     TRAILS.with_borrow_mut(|trails| {
-        let trail = trails.entry(group.to_string()).or_default();
+        let trail = match trails.get_mut(group) {
+            Some(trail) => trail,
+            None => trails.entry(group.to_string()).or_default(),
+        };
         if trail.said.len() == TRAIL {
             trail.said.pop_front();
         }
@@ -750,14 +786,49 @@ const CLIENT: &str = include_str!("../assets/overlays/client.js");
 /// Listener ids above the WebSocket connections' (they count up from 1).
 static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
 
+fn is_valid_raw_file(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    obj.get("name").is_some_and(Value::is_string)
+        && obj.get("content").is_none_or(Value::is_string)
+        && obj.get("size").is_none_or(|s| s.as_u64().is_some())
+}
+
+fn raw_page_names(raw: &Value) -> impl Iterator<Item = &str> {
+    let valid = raw
+        .get("files")
+        .and_then(Value::as_array)
+        .filter(|files| files.iter().all(is_valid_raw_file));
+    valid
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("name").and_then(Value::as_str))
+        .filter(|name| groups::is_page(name))
+}
+
+/// The first HTML page file of one group, without deserializing its metadata.
+pub(crate) fn first_page_of(c: &Config, group: &str) -> Option<String> {
+    c.action_groups
+        .get(group)
+        .and_then(|raw| raw_page_names(raw).next())
+        .map(str::to_owned)
+}
+
+/// Whether one group has at least one HTML page file, without deserializing its metadata.
+pub(crate) fn group_has_pages(c: &Config, group: &str) -> bool {
+    c.action_groups
+        .get(group)
+        .is_some_and(|raw| raw_page_names(raw).next().is_some())
+}
 /// The overlay files of every group: (group, file name).
 pub fn list(c: &Config) -> Vec<(String, String)> {
+    let mut keys: Vec<(&str, &Value)> = c.action_groups.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    keys.sort_unstable_by_key(|(k, _)| *k);
     let mut out = Vec::new();
-    for g in groups::all(c) {
-        for f in groups::meta(c, &g).files {
-            if groups::is_page(&f.name) {
-                out.push((g.clone(), f.name));
-            }
+    for (g, raw) in keys {
+        for name in raw_page_names(raw) {
+            out.push((g.to_owned(), name.to_owned()));
         }
     }
     out
@@ -886,7 +957,11 @@ fn stage_page(name: &str) -> Option<Served> {
             .iter()
             .position(|(i, made, _)| i == id && made.elapsed() < SPEECH_KEPT)?;
         let (_, _, html) = all.remove(at);
-        Some(Served::Bytes(200, "text/html; charset=utf-8", html.into_bytes()))
+        Some(Served::Bytes(
+            200,
+            "text/html; charset=utf-8",
+            Cow::Owned(html.into_bytes()),
+        ))
     })
 }
 
@@ -895,7 +970,7 @@ fn speech(name: &str) -> Option<Served> {
     SPEECHES.with_borrow(|all| {
         all.iter()
             .find(|(i, made, _)| *i == id && made.elapsed() < SPEECH_KEPT)
-            .map(|(_, _, wav)| Served::Bytes(200, "audio/wav", wav.clone()))
+            .map(|(_, _, wav)| Served::Bytes(200, "audio/wav", Cow::Owned(wav.clone())))
     })
 }
 
@@ -939,18 +1014,24 @@ pub fn page_with(html: &str, settings: &Value, controls: &Value, group: &str, se
 /// Where the script goes: just inside `<head>`, else after the doctype (before it, a browser would
 /// fall into quirks mode), else at the start.
 fn head_end(html: &str) -> usize {
-    let lower = html.to_ascii_lowercase();
-    let after = |tag: &str| {
-        lower.match_indices(tag).find_map(|(i, _)| {
-            let next = lower.as_bytes().get(i + tag.len()).copied();
-            if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
-                lower[i..].find('>').map(|j| i + j + 1)
-            } else {
-                None
+    let bytes = html.as_bytes();
+    let after = |tag: &[u8]| {
+        if bytes.len() <= tag.len() {
+            return None;
+        }
+        let mut i = 0;
+        while i + tag.len() < bytes.len() {
+            if bytes[i] == b'<'
+                && bytes[i..i + tag.len()].eq_ignore_ascii_case(tag)
+                && matches!(bytes[i + tag.len()], b'>' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                return bytes[i..].iter().position(|&b| b == b'>').map(|j| i + j + 1);
             }
-        })
+            i += 1;
+        }
+        None
     };
-    after("<head").or_else(|| after("<!doctype")).unwrap_or(0)
+    after(b"<head").or_else(|| after(b"<!doctype")).unwrap_or(0)
 }
 
 fn mime(name: &str) -> &'static str {
@@ -1011,7 +1092,7 @@ fn index(c: &Config) -> String {
 /// What `GET /overlays...` answers.
 pub enum Served {
     /// Status, content type, body.
-    Bytes(u16, &'static str, Vec<u8>),
+    Bytes(u16, &'static str, Cow<'static, [u8]>),
     /// A file sent from disk as it is, piece by piece: its content type and path.
     Disk(&'static str, std::path::PathBuf),
 }
@@ -1021,7 +1102,7 @@ impl Served {
     #[cfg(test)]
     pub fn read(self) -> (u16, &'static str, Vec<u8>) {
         match self {
-            Served::Bytes(status, kind, body) => (status, kind, body),
+            Served::Bytes(status, kind, body) => (status, kind, body.into_owned()),
             Served::Disk(kind, path) => (200, kind, std::fs::read(path).unwrap()),
         }
     }
@@ -1053,12 +1134,12 @@ pub fn file(c: &Config, path: &str) -> Served {
 pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>) -> Served {
     let rest = path.trim_start_matches("/overlays").trim_matches('/');
     if rest.is_empty() {
-        return Served::Bytes(200, "text/html; charset=utf-8", index(c).into_bytes());
+        return Served::Bytes(200, "text/html; charset=utf-8", Cow::Owned(index(c).into_bytes()));
     }
     let mut parts = rest.splitn(2, '/');
     let group = crate::commands::url_decode(parts.next().unwrap_or(""));
     let name = crate::commands::url_decode(parts.next().unwrap_or(""));
-    let missing = || Served::Bytes(404, "text/plain; charset=utf-8", b"No such overlay file".to_vec());
+    let missing = || Served::Bytes(404, "text/plain; charset=utf-8", Cow::Borrowed(b"No such overlay file"));
     if group == BUILT_IN {
         return speech(&name)
             .or_else(|| stage_page(&name))
@@ -1070,7 +1151,11 @@ pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>)
         if !groups::exists(c, &group) {
             return missing();
         }
-        return Served::Bytes(200, "text/html; charset=utf-8", controls_dock(c, &group).into_bytes());
+        return Served::Bytes(
+            200,
+            "text/html; charset=utf-8",
+            Cow::Owned(controls_dock(c, &group).into_bytes()),
+        );
     }
     let kind = mime(&name);
     if !kind.starts_with("text/html") {
@@ -1084,7 +1169,7 @@ pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>)
             .filter(|_| groups::exists(c, &group))
             .and_then(|made| crate::sound::pack::wav(made.id))
         {
-            Some(wav) => Served::Bytes(200, kind, wav),
+            Some(wav) => Served::Bytes(200, kind, Cow::Owned(wav)),
             None => missing(),
         };
     };
@@ -1095,19 +1180,20 @@ pub fn file_with(c: &Config, path: &str, draft: &serde_json::Map<String, Value>)
         return Served::Bytes(
             200,
             kind,
-            page_with(&html, &settings, &controls, &group, "", &token(c, &group)).into_bytes(),
+            Cow::Owned(page_with(&html, &settings, &controls, &group, "", &token(c, &group)).into_bytes()),
         );
     }
-    Served::Bytes(200, kind, bytes)
+    Served::Bytes(200, kind, Cow::Owned(bytes))
 }
 
 /// The page of an overlay's live controls, for an OBS dock (`/overlays/<overlay>/-/controls`): a
 /// control for each, drawn from their declarations, set as they are changed.
 pub fn controls_dock(c: &Config, group: &str) -> String {
-    let defs: Vec<Value> = groups::controls(c, group)
-        .into_iter()
+    let controls_list = groups::controls(c, group);
+    let defs: Vec<Value> = controls_list
+        .iter()
         .map(|(control, _)| {
-            let mut def = serde_json::to_value(&control).unwrap_or_default();
+            let mut def = serde_json::to_value(control).unwrap_or_default();
             def["label"] = control.shown_label().into();
             let (min, max, step) = control.range();
             def["min"] = json!(min);
@@ -1123,7 +1209,13 @@ pub fn controls_dock(c: &Config, group: &str) -> String {
         "__DEFS__",
         &serde_json::to_string(&defs).unwrap_or_default().replace("</", "<\\/"),
     );
-    let controls = groups::control_values(c, group);
+    let controls = Value::Object(
+        controls_list
+            .into_iter()
+            .filter(|(control, _)| control.kind != "button")
+            .map(|(control, v)| (control.name, v))
+            .collect(),
+    );
     page_with(&html, &json!({}), &controls, group, "", &token(c, group))
 }
 
@@ -1169,6 +1261,8 @@ pub const BUILT_IN: &str = "-";
 /// | `cover` | the cover of the song playing (the `song` topic gives its address) |
 /// | `guide` | the guide to making overlays, as a page |
 /// | `streamerz.d.ts` | `window.streamerz` as TypeScript types, for an editor |
+static FONTS_CSS: OnceLock<Box<[u8]>> = OnceLock::new();
+
 fn built_in(name: &str) -> Option<Served> {
     // The guide (docs/OVERLAYS.md, as the MCP tool `guide` gives it), drawn as a page.
     if name == "guide" {
@@ -1176,13 +1270,17 @@ fn built_in(name: &str) -> Option<Served> {
             .ok()?
             .replace("</", "<\\/");
         let page = include_str!("../assets/overlays/guide.html").replace("__GUIDE__", &text);
-        return Some(Served::Bytes(200, "text/html; charset=utf-8", page.into_bytes()));
+        return Some(Served::Bytes(
+            200,
+            "text/html; charset=utf-8",
+            Cow::Owned(page.into_bytes()),
+        ));
     }
     if name == TYPES_FILE {
         return Some(Served::Bytes(
             200,
             "text/plain; charset=utf-8",
-            TYPES.as_bytes().to_vec(),
+            Cow::Borrowed(TYPES.as_bytes()),
         ));
     }
     if name == "cover" {
@@ -1192,17 +1290,17 @@ fn built_in(name: &str) -> Option<Served> {
         } else {
             "image/jpeg"
         };
-        return Some(Served::Bytes(200, kind, bytes));
+        return Some(Served::Bytes(200, kind, Cow::Owned(bytes)));
     }
     if name == "fonts.css" {
-        let css = crate::core::fonts::css().into_bytes();
-        return Some(Served::Bytes(200, "text/css; charset=utf-8", css));
+        let css = FONTS_CSS.get_or_init(|| crate::core::fonts::css().into_bytes().into_boxed_slice());
+        return Some(Served::Bytes(200, "text/css; charset=utf-8", Cow::Borrowed(css)));
     }
     if let Some(font) = name.strip_prefix("fonts/") {
         return Some(Served::Bytes(
             200,
             "font/woff2",
-            crate::core::fonts::file(font)?.to_vec(),
+            Cow::Borrowed(crate::core::fonts::file(font)?),
         ));
     }
     let (path, color) = match name.strip_prefix("icons/").and_then(|rest| rest.split_once('/')) {
@@ -1217,11 +1315,13 @@ fn built_in(name: &str) -> Option<Served> {
     }
     let bytes = PICTURES.get()?(&path)?;
     let bytes = if path.starts_with("icons/") {
-        String::from_utf8_lossy(&bytes)
-            .replace("stroke=\"black\"", &format!("stroke=\"#{color}\""))
-            .into_bytes()
+        Cow::Owned(
+            String::from_utf8_lossy(&bytes)
+                .replace("stroke=\"black\"", &format!("stroke=\"#{color}\""))
+                .into_bytes(),
+        )
     } else {
-        bytes.into_owned()
+        bytes
     };
     Some(Served::Bytes(200, mime(&path), bytes))
 }
@@ -1231,21 +1331,26 @@ fn built_in(name: &str) -> Option<Served> {
 /// `chat.read` or `alerts.read`. None: the request is another op, for `call`.
 /// `streamerz.speak(text, {voice})`: the speech as a WAV for the page to play (in step with its own
 /// alert), at an address kept two minutes. Needs `voice.speak`.
+#[cfg(test)]
 pub async fn speak(e: &Rc<Engine>, body: &[u8]) -> Option<(u16, Value)> {
     let req = serde_json::from_slice::<Value>(body).ok()?;
     if req["op"] != "speak" {
         return None;
     }
+    Some(speak_req(e, &req).await)
+}
+
+async fn speak_req(e: &Rc<Engine>, req: &Value) -> (u16, Value) {
     let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let said = text("text");
     let (voice, speed, pitch, voices_cfg) = {
         let c = e.config();
-        let group = match calling_group(&c, &req) {
+        let group = match calling_group(&c, req) {
             Ok(group) => group,
-            Err(refused) => return Some(refused),
+            Err(refused) => return refused,
         };
         if let Err(error) = allowed(&c, group, "voice.speak") {
-            return Some((403, json!({"ok": false, "error": error})));
+            return (403, json!({"ok": false, "error": error}));
         }
         let voice = Some(text("voice"))
             .filter(|v| !v.trim().is_empty())
@@ -1260,51 +1365,56 @@ pub async fn speak(e: &Rc<Engine>, body: &[u8]) -> Option<(u16, Value)> {
     };
     let said: String = said.chars().take(1000).collect();
     if said.trim().is_empty() {
-        return Some((400, json!({"ok": false, "error": "there is no text to say"})));
+        return (400, json!({"ok": false, "error": "there is no text to say"}));
     }
     let spoken = crate::voice::speak_with(&said, &voice, speed, pitch, &voices_cfg).await;
     if crate::engine::speech::waiting() == 0 {
         crate::voice::neural::maybe_unload_idle(voices_cfg.keep_loaded).await;
     }
-    Some(match spoken {
+    match spoken {
         Ok(wav) => {
             let ms = crate::engine::wav_length_ms(&wav);
             let url = keep_speech(&e.config(), wav);
             (200, json!({"ok": true, "url": url, "durationMs": ms}))
         }
         Err(error) => (500, json!({"ok": false, "error": error})),
-    })
+    }
 }
 
+#[cfg(test)]
 pub async fn avatar(e: &Rc<Engine>, body: &[u8]) -> Option<(u16, Value)> {
     let req = serde_json::from_slice::<Value>(body).ok()?;
     if req["op"] != "avatar" {
         return None;
     }
+    Some(avatar_req(e, &req).await)
+}
+
+async fn avatar_req(e: &Rc<Engine>, req: &Value) -> (u16, Value) {
     let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("");
     let (platform, user) = (text("platform"), text("userId"));
     {
         let c = e.config();
-        let group = match calling_group(&c, &req) {
+        let group = match calling_group(&c, req) {
             Ok(group) => group,
-            Err(refused) => return Some(refused),
+            Err(refused) => return refused,
         };
         if allowed(&c, group, "chat.read").is_err() && allowed(&c, group, "alerts.read").is_err() {
-            return Some((
+            return (
                 403,
                 json!({"ok": false, "error": "this overlay may not ask about chatters (it needs chat.read or alerts.read)"}),
-            ));
+            );
         }
     }
     if user.is_empty() || !crate::engine::chatlog::PLATFORMS.contains(&platform) {
-        return Some((200, json!({"ok": true, "url": ""})));
+        return (200, json!({"ok": true, "url": ""}));
     }
     let facts = e.chatter_lookup(platform, user, &|_| {}).await;
     let url = facts
         .iter()
         .find(|fact| fact.0 == "Picture")
         .map_or("", |fact| fact.1.as_str());
-    Some((200, json!({"ok": true, "url": url})))
+    (200, json!({"ok": true, "url": url}))
 }
 
 pub async fn respond(tcp: &mut TcpStream, status: u16, kind: &str, body: &[u8]) -> std::io::Result<()> {
@@ -1370,37 +1480,52 @@ pub async fn respond_disk(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis());
     let tag = format!("\"{len:x}-{changed:x}\"");
-    let common = format!(
-        "Connection: close\r\nContent-Type: {kind}\r\nETag: {tag}\r\nAccept-Ranges: bytes\r\n\
-         Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-    );
+    use std::fmt::Write as _;
+    let mut head = String::with_capacity(256);
+    let write_common = |out: &mut String| {
+        let _ = write!(
+            out,
+            "Connection: close\r\nContent-Type: {kind}\r\nETag: {tag}\r\nAccept-Ranges: bytes\r\n\
+             Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+        );
+    };
     if have.is_some_and(|h| h.split(',').any(|t| t.trim() == tag)) {
-        tcp.write_all(format!("HTTP/1.1 304 Not Modified\r\n{common}\r\n").as_bytes())
-            .await?;
+        head.push_str("HTTP/1.1 304 Not Modified\r\n");
+        write_common(&mut head);
+        head.push_str("\r\n");
+        tcp.write_all(head.as_bytes()).await?;
         return tcp.shutdown().await;
     }
-    let (first, last, head) = match wanted.and_then(|w| range(w, len)) {
+    let (first, last) = match wanted.and_then(|w| range(w, len)) {
         Some(Err(())) => {
-            let head = format!(
-                "HTTP/1.1 416 Range Not Satisfiable\r\n{common}Content-Range: bytes */{len}\r\nContent-Length: 0\r\n\r\n"
-            );
+            head.push_str("HTTP/1.1 416 Range Not Satisfiable\r\n");
+            write_common(&mut head);
+            let _ = write!(head, "Content-Range: bytes */{len}\r\nContent-Length: 0\r\n\r\n");
             tcp.write_all(head.as_bytes()).await?;
             return tcp.shutdown().await;
         }
-        Some(Ok((first, last))) => (
-            first,
-            last,
-            format!("HTTP/1.1 206 Partial Content\r\n{common}Content-Range: bytes {first}-{last}/{len}\r\n"),
-        ),
-        None => (0, len.saturating_sub(1), format!("HTTP/1.1 200 OK\r\n{common}")),
+        Some(Ok((first, last))) => {
+            head.push_str("HTTP/1.1 206 Partial Content\r\n");
+            write_common(&mut head);
+            let _ = write!(head, "Content-Range: bytes {first}-{last}/{len}\r\n");
+            (first, last)
+        }
+        None => {
+            head.push_str("HTTP/1.1 200 OK\r\n");
+            write_common(&mut head);
+            (0, len.saturating_sub(1))
+        }
     };
     let mut left = if len == 0 { 0 } else { last - first + 1 };
-    tcp.write_all(format!("{head}Content-Length: {left}\r\n\r\n").as_bytes())
-        .await?;
+    let _ = write!(head, "Content-Length: {left}\r\n\r\n");
+    tcp.write_all(head.as_bytes()).await?;
+    if left == 0 {
+        return tcp.shutdown().await;
+    }
     if first > 0 {
         file.seek(std::io::SeekFrom::Start(first)).await?;
     }
-    let mut buf = vec![0u8; 64 << 10];
+    let mut buf = vec![0u8; (left as usize).min(64 << 10)];
     while left > 0 {
         let want = left.min(buf.len() as u64) as usize;
         let n = file.read(&mut buf[..want]).await?;
@@ -1493,11 +1618,14 @@ fn page_file(query: &str, group: &str) -> String {
 }
 
 /// Applies the group's permissions to chat and alerts, and scopes settings to the caller.
-pub fn permitted(c: &Config, mut subs: Subs, query: &str) -> Subs {
-    let caller = caller(c, query);
-    let known = caller.is_some();
-    let group = caller.unwrap_or_default();
-    let may = |p: &str| known && allowed(c, &group, p).is_ok();
+#[cfg(test)]
+pub fn permitted(c: &Config, subs: Subs, query: &str) -> Subs {
+    let who = caller(c, query);
+    permitted_for(c, subs, query, who.as_deref())
+}
+
+fn permitted_for(c: &Config, mut subs: Subs, query: &str, group: Option<&str>) -> Subs {
+    let may = |p: &str| group.is_some_and(|g| has_permission(c, g, p));
     if let Some(chat) = subs.get_mut("Chat") {
         let (lines, alerts) = (may("chat.read"), may("alerts.read"));
         let wildcard = chat.remove("*");
@@ -1513,21 +1641,21 @@ pub fn permitted(c: &Config, mut subs: Subs, query: &str) -> Subs {
         });
     }
     if let Some(settings) = subs.get_mut("Settings") {
-        settings.retain(|g| known && *g == group);
+        settings.retain(|g| group == Some(g.as_str()));
     }
     subs.retain(|_, kinds| !kinds.is_empty());
     // What the Overlays page's Test sends reaches the pages of that overlay alone, and so does the
     // word that one of its files was saved.
-    if known && !subs.is_empty() {
+    if let Some(group) = group.filter(|_| !subs.is_empty()) {
         if is_preview(query) {
-            subs.insert("Draft".into(), std::iter::once(group.clone()).collect());
+            subs.insert("Draft".into(), std::iter::once(group.to_owned()).collect());
         }
-        subs.insert("Test".into(), std::iter::once(group.clone()).collect());
-        subs.insert("Play".into(), std::iter::once(group.clone()).collect());
-        subs.insert("Control".into(), std::iter::once(group.clone()).collect());
-        subs.insert("Sound".into(), std::iter::once(group.clone()).collect());
-        subs.insert("SoundStop".into(), std::iter::once(group.clone()).collect());
-        subs.insert("Reload".into(), std::iter::once(group).collect());
+        subs.insert("Test".into(), std::iter::once(group.to_owned()).collect());
+        subs.insert("Play".into(), std::iter::once(group.to_owned()).collect());
+        subs.insert("Control".into(), std::iter::once(group.to_owned()).collect());
+        subs.insert("Sound".into(), std::iter::once(group.to_owned()).collect());
+        subs.insert("SoundStop".into(), std::iter::once(group.to_owned()).collect());
+        subs.insert("Reload".into(), std::iter::once(group.to_owned()).collect());
     }
     subs
 }
@@ -1552,8 +1680,13 @@ struct Feed<'a> {
 }
 
 fn feed<'a>(e: &'a Rc<Engine>, query: &str) -> Feed<'a> {
-    let subs = permitted(&e.config(), subscriptions(query), query);
-    let open = caller(&e.config(), query).map(|group| {
+    let (subs, who) = {
+        let c = e.config();
+        let who = caller(&c, query);
+        let subs = permitted_for(&c, subscriptions(query), query, who.as_deref());
+        (subs, who)
+    };
+    let open = who.map(|group| {
         let file = page_file(query, &group);
         Open::new(group, file, &subs)
     });
@@ -1647,11 +1780,16 @@ pub async fn events(e: &Rc<Engine>, mut tcp: TcpStream, query: &str) -> std::io:
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
         let mut buf = [0u8; 256];
+        let mut frame = Vec::new();
         loop {
             tokio::select! {
                 m = feed.queue.front() => {
                     if let Some(open) = &feed.open { sent(&open.0, &m); }
-                    let wrote = tokio::time::timeout(STALLED, tcp.write_all(format!("data: {m}\n\n").as_bytes())).await;
+                    frame.clear();
+                    frame.extend_from_slice(b"data: ");
+                    frame.extend_from_slice(m.as_bytes());
+                    frame.extend_from_slice(b"\n\n");
+                    let wrote = tokio::time::timeout(STALLED, tcp.write_all(&frame)).await;
                     match wrote {
                         Ok(Ok(())) => feed.queue.sent(),
                         Ok(Err(err)) => break Err(err),
@@ -2015,7 +2153,7 @@ mod tests {
             let draft = e.overlay_draft("Box");
             let served =
                 |d: &serde_json::Map<String, Value>| match file_with(&e.config(), "/overlays/Box/index.html", d) {
-                    Served::Bytes(_, _, body) => String::from_utf8(body).unwrap(),
+                    Served::Bytes(_, _, body) => String::from_utf8(body.into_owned()).unwrap(),
                     Served::Disk(..) => String::new(),
                 };
             assert!(served(&draft).contains("#ff0000") && !served(&serde_json::Map::new()).contains("#ff0000"));
@@ -2302,7 +2440,7 @@ mod tests {
             });
             // The page as Streamerz serves it carries when that was.
             let served = match file(&e.config(), "/overlays/Comeback/index.html") {
-                Served::Bytes(_, _, body) => String::from_utf8(body).unwrap(),
+                Served::Bytes(_, _, body) => String::from_utf8(body.into_owned()).unwrap(),
                 Served::Disk(..) => String::new(),
             };
             let stamp: u64 = served
@@ -2938,7 +3076,7 @@ mod tests {
         let path = keep_page("<p>scene</p>".into());
         let name = path.trim_start_matches("/overlays/-/");
         assert!(name.len() > 30);
-        assert!(matches!(stage_page(name), Some(Served::Bytes(200, _, ref b)) if b == b"<p>scene</p>"));
+        assert!(matches!(stage_page(name), Some(Served::Bytes(200, _, ref b)) if b.as_ref() == b"<p>scene</p>"));
         assert!(stage_page(name).is_none());
         assert!(stage_page("stage/nope").is_none());
         let later = now + SPEECH_KEPT + std::time::Duration::from_secs(1);
@@ -2957,5 +3095,91 @@ mod tests {
         assert_eq!(range("bytes=0-", 0), Some(Err(())));
         assert_eq!(range("bytes=0-1,5-6", 1000), None);
         assert_eq!(range("items=0-1", 1000), None);
+    }
+
+    #[test]
+    fn fast_paths_match_meta_and_avoid_static_copies() {
+        // head_end: case-insensitive, skips <header>, handles doctype fallback and UTF-8.
+        assert_eq!(head_end("<HEADER></HEADER><HeAd lang=\"en\"><title>x</title>"), 33);
+        assert_eq!(head_end("<!DOCTYPE html><body>café</body>"), 15);
+        assert_eq!(head_end("<body>café</body>"), 0);
+        assert_eq!(head_end("<head"), 0);
+
+        // Static built-in files and 404 responses borrow without copying.
+        let c = Config::default();
+        assert!(matches!(
+            file(&c, "/overlays/-/fonts.css"),
+            Served::Bytes(200, "text/css; charset=utf-8", Cow::Borrowed(_))
+        ));
+        assert!(matches!(
+            file(&c, "/overlays/-/streamerz.d.ts"),
+            Served::Bytes(200, "text/plain; charset=utf-8", Cow::Borrowed(_))
+        ));
+        assert!(matches!(
+            file(&c, "/overlays/-/nope"),
+            Served::Bytes(404, "text/plain; charset=utf-8", Cow::Borrowed(_))
+        ));
+
+        // allowed and list match groups::meta even when unrelated fields or entries are malformed.
+        let mut c = Config::default();
+        c.action_groups.insert(
+            "Valid".into(),
+            json!({
+                "permissions": ["chat.read", "actions.run"],
+                "files": [{"name": "a.css"}, {"name": "index.html"}, {"name": "dock.HTML", "size": 12}],
+                "variables": "malformed"
+            }),
+        );
+        c.action_groups.insert(
+            "BadPerms".into(),
+            json!({
+                "permissions": ["chat.read", 123],
+                "files": [{"name": "index.html"}, {"name": 42}]
+            }),
+        );
+        assert!(allowed(&c, "Valid", "chat.read").is_ok());
+        assert!(allowed(&c, "Valid", "chat.send").is_err());
+        assert!(allowed(&c, "BadPerms", "chat.read").is_err());
+        assert_eq!(
+            list(&c),
+            vec![
+                ("Valid".into(), "index.html".into()),
+                ("Valid".into(), "dock.HTML".into()),
+            ]
+        );
+        assert_eq!(first_page_of(&c, "Valid").as_deref(), Some("index.html"));
+        assert_eq!(first_page_of(&c, "BadPerms"), None);
+        assert!(group_has_pages(&c, "Valid"));
+        assert!(!group_has_pages(&c, "BadPerms"));
+
+        // handle_call dispatches avatar, speak and normal ops in a single parse.
+        let _g = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions": []}));
+            e.change(|c| {
+                groups::create(c, "CallTest");
+                groups::set_meta(
+                    c,
+                    "CallTest",
+                    groups::Meta {
+                        permissions: vec!["alerts.read".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            });
+            let tok = token(&e.config(), "CallTest");
+            assert_eq!(handle_call(&e, b"not json").await.0, 400);
+            let av = json!({"op": "avatar", "group": "CallTest", "token": tok, "platform": "unknown", "userId": "1"});
+            assert_eq!(
+                handle_call(&e, av.to_string().as_bytes()).await,
+                (200, json!({"ok": true, "url": ""}))
+            );
+            let get = json!({"op": "get", "group": "CallTest", "token": tok, "name": "missing"});
+            assert_eq!(
+                handle_call(&e, get.to_string().as_bytes()).await,
+                (200, json!({"ok": true, "value": null}))
+            );
+        });
     }
 }

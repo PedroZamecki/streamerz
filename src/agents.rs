@@ -642,9 +642,9 @@ impl Kind {
     }
 
     /// The guide's text as this agent reads it: Cursor's rules have their own header.
-    pub fn skill_text(&self) -> String {
+    pub fn skill_text(&self) -> std::borrow::Cow<'static, str> {
         if self.id != "cursor" {
-            return SKILL.to_owned();
+            return std::borrow::Cow::Borrowed(SKILL);
         }
         let (head, body) = split_front_matter(SKILL);
         let description = head
@@ -652,7 +652,9 @@ impl Kind {
             .find_map(|line| line.strip_prefix("description:"))
             .unwrap_or_default()
             .trim();
-        format!("---\ndescription: {description}\nalwaysApply: false\n---\n{body}")
+        std::borrow::Cow::Owned(format!(
+            "---\ndescription: {description}\nalwaysApply: false\n---\n{body}"
+        ))
     }
 
     /// Whether its guide is there, by comparing the file with what would be written.
