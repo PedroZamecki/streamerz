@@ -103,6 +103,7 @@ ALL_PLUGINS = frozenset({
     "advanced-masks",
     "move-transition",
     "multi-rtmp",
+    "streamerz-face",
 })
 
 VALID_PLUGINS = ALL_PLUGINS | frozenset({"multi-rtmp-fork"})
@@ -279,6 +280,7 @@ class FakeObsState:
     def __init__(self, plugins: Iterable[str] | None = None):
         self.plugins: set[str] = parse_plugins(plugins)
         self.started_at = time.monotonic()
+        self.face_layers: dict[str, list[dict[str, Any]]] = {}
 
         self.studio_mode_enabled = False
         self.current_program_scene = "Live"
@@ -1467,7 +1469,33 @@ class FakeObsState:
             resp = self._vendor_multi_rtmp(vreq, vdata)
             return {"vendorName": vendor, "requestType": vreq, "responseData": resp}, events
 
+        if vendor == "streamerz-face" and "streamerz-face" in self.plugins:
+            resp = self._vendor_face(vdata)
+            return {"vendorName": vendor, "requestType": vreq, "responseData": resp}, events
+
         raise ObsError(STATUS_RESOURCE_NOT_FOUND, "No vendor was found by that name.")
+
+    def _vendor_face(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The face filters: keeps what is on each camera, and answers with a grey picture for a preview."""
+        op = data.get("op")
+        if op == "looks":
+            return {"state": "ready", "looks": []}
+        if op == "preview":
+            return {"state": "ready", "size": 16, "rgb": base64.b64encode(bytes([90]) * 768).decode()}
+        if data.get("source") not in self.inputs:
+            return {"state": "no_input"}
+        on = self.face_layers.setdefault(data["source"], [])
+        new = [{**{k: v for k, v in layer.items() if k != "seconds"}, **({"left": layer["seconds"]} if layer.get("seconds") else {})}
+               for layer in data.get("layers") or []]
+        if op == "set":
+            on[:] = new
+        elif op == "add":
+            on[:] = [old for old in on if old["key"] not in [layer["key"] for layer in new]] + new
+        elif op == "remove":
+            on[:] = [old for old in on if old["key"] != data.get("key")]
+        elif op == "off":
+            on.clear()
+        return {"state": "ready", "layers": copy.deepcopy(on), "rate": 20 if on else 0, "workerUs": 6000 if on else 0, "faces": len(on[:1])}
 
     def _vendor_aitum_vertical(self, req: str, data: dict[str, Any]) -> dict[str, Any]:
         if req == "status":

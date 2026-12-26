@@ -183,10 +183,10 @@ class SiblingRepoLiveContractTests(unittest.TestCase):
     def test_missing_siblings_skip_gracefully_and_strict_mode_fails(self):
         with TemporaryDirectory() as tmp:
             missing = Path(tmp) / "does-not-exist"
-            results = CONTRACTS.run_all_contracts(web_dir=missing, extension_dir=missing, strict_missing=False)
+            results = CONTRACTS.run_all_contracts(web_dir=missing, extension_dir=missing, obs_dir=missing, strict_missing=False)
             self.assertTrue(all(r.status == "SKIP" for r in results), results)
 
-            strict_results = CONTRACTS.run_all_contracts(web_dir=missing, extension_dir=missing, strict_missing=True)
+            strict_results = CONTRACTS.run_all_contracts(web_dir=missing, extension_dir=missing, obs_dir=missing, strict_missing=True)
             self.assertTrue(all(r.status == "FAIL" for r in strict_results), strict_results)
 
     def test_live_sibling_repos_pass_when_present(self):
@@ -210,6 +210,19 @@ class AddonsContractTests(unittest.TestCase):
             (repo / "src/streamerz.h").write_text("constexpr int VERSION = 3;\n", encoding="utf-8")
             errors = CONTRACTS.validate_addons({"obs-module": repo})
             self.assertEqual(len(errors), 3, errors)
+
+
+class FaceContractTests(unittest.TestCase):
+    def test_a_look_a_place_or_a_word_only_one_side_has_is_reported(self) -> None:
+        with TemporaryDirectory() as folder:
+            repo = Path(folder)
+            (repo / "face/looks").mkdir(parents=True)
+            (repo / "face/looks/monocle.json").write_text('{"id": "monocle", "group": "glasses"}', encoding="utf-8")
+            (repo / "face/look.h").write_text('{"elbow", {10}}', encoding="utf-8")
+            (repo / "face/tracking.h").write_text('names[] = {"mouth", "sneeze"};', encoding="utf-8")
+            errors = " ".join(CONTRACTS.validate_face(repo))
+            for word in ("monocle: None here", "elbow", "sneeze"):
+                self.assertIn(word, errors)
 
 
 if __name__ == "__main__":

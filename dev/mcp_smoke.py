@@ -74,7 +74,7 @@ def check_core(call, active_config):
     call('obs_transitions', expected_error='Connect OBS first', op='list')
     call('obs_lighter', expected_error='Connect OBS first', op='check')
     call('obs_transitions', expected_error=True, op='preview', style='nothing')
-    assert 'royal' in call('obs_face', op='gallery')['presets']
+    assert 'cat' in [look['id'] for look in call('obs_face', op='gallery')['looks']]
     call('obs_face', op='list', expected_error='Connect to OBS on this computer first')
     call('obs_layout', expected_error='OBS is not connected')
     call('obs_stage_shot', expected_error='OBS is not connected', pattern='dark', outline=True)

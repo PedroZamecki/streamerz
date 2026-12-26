@@ -808,10 +808,49 @@ def check_addons_contract(obs_dir: Path | None, extension_dir: Path | None) -> C
     return CheckResult("add-ons", "PASS", "release keys pinned, protocols agree")
 
 
+# --- 5. Face filters ---
+
+
+def validate_face(repo: Path, root: Path = ROOT) -> list[str]:
+    """The looks, the places and the words of the face filters are the same on both sides."""
+    ours = (root / "crates/streamerz-common/src/faces.rs").read_text(encoding="utf-8")
+    table = ours[ours.index("\nlooks! {"):ours.index("COLOURED")]
+    looks = {name: line[0] for line in re.findall(r'^    "(\w+)": (.+);$', table, re.M) for name in re.findall(r'"(\w+)"', line[1])}
+    made = {}
+    for path in (repo / "face/looks").glob("*.json"):
+        look = json.loads(path.read_text(encoding="utf-8"))
+        made[look["id"]] = look["group"]
+    errors = [f"{name}: {looks.get(name)} here, {made.get(name)} in the module" for name in sorted(looks.keys() | made.keys())
+              if looks.get(name) != made.get(name)]
+    face = (root / "src/core/face.rs").read_text(encoding="utf-8")
+    places = re.findall(r'"(\w+)"', re.search(r"PLACES: &\[&str\] = &\[(.*?)\];", face, re.S)[1])
+    theirs = re.findall(r'\{"(\w+)", \{\d', (repo / "face/look.h").read_text(encoding="utf-8"))
+    if sorted(places) != sorted(theirs):
+        errors.append(f"places: {sorted(set(places) ^ set(theirs))}")
+    words = [(word, int(bit)) for word, bit in re.findall(r'\("(\w+)", (\d+), \d+, "Obs', face)]
+    names = re.findall(r'"(\w+)"', re.search(r"names\[\] = \{(.*?)\}", (repo / "face/tracking.h").read_text(encoding="utf-8"))[1])
+    if words != [(word, 1 << at) for at, word in enumerate([*names, "found", "lost"])]:
+        errors.append(f"words: {words} here, {names} in the module")
+    return errors
+
+
+def check_face_contract(obs_dir: Path | None) -> CheckResult:
+    if obs_dir is None or not (obs_dir / "face/looks").is_dir():
+        return CheckResult("face-filters", "SKIP", "sibling repo not found, or without the face filters")
+    try:
+        errors = validate_face(obs_dir)
+    except (OSError, TypeError, KeyError, ValueError) as exc:
+        errors = [f"can't be read: {exc}"]
+    if errors:
+        return CheckResult("face-filters", "FAIL", f"{len(errors)} issue(s)", errors)
+    return CheckResult("face-filters", "PASS", "looks, places and words agree")
+
+
 def run_all_contracts(
     web_dir: Path | None = None,
     extension_dir: Path | None = None,
     strict_missing: bool = False,
+    obs_dir: Path | None = None,
 ) -> list[CheckResult]:
     resolved_ext = find_sibling_repo(
         "streamerz-extension",
@@ -829,6 +868,7 @@ def run_all_contracts(
         "streamerz-obs",
         preferred_subpaths=("scripts/component.py",),
         env_var="STREAMERZ_OBS_DIR",
+        override=obs_dir,
     )
     # If preferred web_dir has vps-relay but not node_modules, keep them cleanly resolvable.
     results = [
@@ -836,6 +876,7 @@ def run_all_contracts(
         check_vps_relay_contract(resolved_web),
         check_studio_format1_contract(resolved_web),
         check_addons_contract(resolved_obs, resolved_ext),
+        check_face_contract(resolved_obs),
     ]
     if strict_missing:
         for res in results:
