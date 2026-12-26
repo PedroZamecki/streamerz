@@ -5,6 +5,7 @@ use x11rb::{
     protocol::{
         randr,
         shape::{self, ConnectionExt as _},
+        xfixes::{self, SelectionEventMask as Selection},
         xproto::*,
         Event,
     },
@@ -73,7 +74,14 @@ pub(super) fn run(chat: &mut Chat) -> Result {
     let gc = c.generate_id()?;
     c.create_gc(gc, id, &CreateGCAux::default())?;
     let owner = atom(&format!("_NET_WM_CM_S{index}"))?;
-    let composite = c.get_selection_owner(owner)?.reply()?.owner != 0;
+    xfixes::query_version(&c, 2, 0)?.reply()?;
+    xfixes::select_selection_input(
+        &c,
+        id,
+        owner,
+        Selection::SET_SELECTION_OWNER | Selection::SELECTION_WINDOW_DESTROY | Selection::SELECTION_CLIENT_CLOSE,
+    )?;
+    let mut composite = c.get_selection_owner(owner)?.reply()?.owner != 0;
     randr::select_input(
         &c,
         root.root,
@@ -94,6 +102,14 @@ pub(super) fn run(chat: &mut Chat) -> Result {
                 Event::Expose(e) if e.count == 0 => chat.dirty = true,
                 Event::VisibilityNotify(e) if e.state != Visibility::UNOBSCURED => {
                     c.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+                }
+                Event::XfixesSelectionNotify(_) => {
+                    composite = c.get_selection_owner(owner)?.reply()?.owner != 0;
+                    if composite {
+                        c.shape_mask(shape::SO::SET, shape::SK::BOUNDING, id, 0, 0, x11rb::NONE)?;
+                    }
+                    screen = None;
+                    chat.dirty = true;
                 }
                 Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
                     screen = None;

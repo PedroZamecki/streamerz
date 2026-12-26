@@ -40,7 +40,12 @@ unsafe extern "system" fn monitor(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARA
         let mut y = 96;
         GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
         let monitors = &mut *(data as *mut Vec<(String, RECT, i32)>);
-        monitors.push((name, info.monitorInfo.rcMonitor, dpi as i32));
+        let screen = (name, info.monitorInfo.rcMonitor, dpi.max(1) as i32);
+        if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 {
+            monitors.insert(0, screen);
+        } else {
+            monitors.push(screen);
+        }
     }
     1
 }
@@ -67,6 +72,9 @@ unsafe fn draw(hwnd: HWND, chat: &mut Chat, rect: RECT, dpi: i32) -> Result {
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
     if SetWindowDisplayAffinity(hwnd, if chat.capture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) == 0 && chat.capture
     {
+        // Never show a window the user asked to keep private if Windows refuses.
+        ShowWindow(hwnd, SW_HIDE);
+        println!("{}", json!({"unavailable":"capture"}));
         return Err(std::io::Error::last_os_error().into());
     }
     // System memory works across adapters. DWM does the final composition.
@@ -215,12 +223,18 @@ pub(super) fn run(mut chat: Chat) -> Result {
                 .ok_or("No screens")?;
             if chat.dirty {
                 draw(hwnd, &mut chat, *rect, *dpi)?;
+                KillTimer(hwnd, 1);
+                let wait = chat.timeout();
+                if wait > 0 && SetTimer(hwnd, 1, wait as u32, None) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
             }
             let mut msg = MSG::default();
             if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
                 return Ok(());
             }
             match msg.message {
+                WM_TIMER if msg.wParam == 1 => chat.dirty = true,
                 WM_APP => {
                     if let Ok(line) = rx.try_recv() {
                         chat.command(serde_json::from_str(&line)?)
