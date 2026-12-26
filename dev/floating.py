@@ -7,6 +7,7 @@ import argparse
 from contextlib import contextmanager
 import json
 import os
+import random
 from pathlib import Path
 import statistics
 import subprocess as sp
@@ -39,6 +40,22 @@ def stop(p):
             p.wait(4)
 
 
+def own_x(env):
+    """An X display of its own. The low numbers belong to desktops, and another test may pick one at the same moment."""
+    for _ in range(40):
+        number = random.randrange(320, 900)
+        lock = Path(f"/tmp/.X{number}-lock")
+        if lock.exists() or Path(f"/tmp/.X11-unix/X{number}").exists():
+            continue
+        server = sp.Popen(["Xvfb", f":{number}", "-screen", "0", "960x640x24", "-nolisten", "tcp"], env=env,
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        wait(lambda: server.poll() is not None or Path(f"/tmp/.X11-unix/X{number}").exists())
+        if server.poll() is None and lock.exists() and lock.read_text().strip() == str(server.pid):
+            return number, server
+        stop(server)
+    raise RuntimeError("no free X display")
+
+
 @contextmanager
 def display(kind, renderer="pixman"):
     with tempfile.TemporaryDirectory(prefix="streamerz-float-") as tmp:
@@ -55,16 +72,12 @@ def display(kind, renderer="pixman"):
             compositor = sp.Popen(["sway", *(["-d"] if env.get("STREAMERZ_SWAY_DEBUG") else []), "-c", config], stdout=sp.DEVNULL,
                                   env=dict(env, WLR_BACKENDS="headless", WLR_RENDERER=renderer, WLR_LIBINPUT_NO_DEVICES="1"))
         else:
-            number = next(n for n in range(320, 900) if not Path(f"/tmp/.X11-unix/X{n}").exists() and not Path(f"/tmp/.X{n}-lock").exists())
-            compositor = sp.Popen(["Xvfb", f":{number}", "-screen", "0", "960x640x24", "-nolisten", "tcp"],
-                                  stdout=sp.PIPE, env=env, text=True)
+            number, compositor = own_x(env)
         try:
             if kind == "wayland":
                 env["WAYLAND_DISPLAY"] = wait(lambda: next(root.glob("wayland-*[0-9]"), None)).name
                 env["SWAYSOCK"] = str(wait(lambda: next(root.glob("sway-ipc*.sock"), None)))
             else:
-                wait(lambda: Path(f"/tmp/.X11-unix/X{number}").exists())
-                assert compositor.poll() is None
                 env["DISPLAY"] = f":{number}"
             env["STREAMERZ_DISPLAY_PID"] = str(compositor.pid)
             yield env
