@@ -297,6 +297,7 @@ request, and the next version starts this section again.
 | `dev/floating-test.py` on X11 without and with a compositor, Wayland, Wayland at 150% | Passed |
 | `dev/floating-app.py`, and with `--locale pt_BR` | Passed |
 | `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
+| `python3 -P dev/check.py --windows --fast`, `dev/crash.py`, `dev/hidden.py`, `dev/busy.py`, with floating windows and face filters in | 16 steps passed, back within 0.3 s after each crash, the same memory and times as before them |
 | `dev/journeys.py run command windows windows-kinds overlay face`, with nothing else running | Passed, first response under 200 ms, pictures judged |
 | `dev/floating-web.py` on Hyprland, Sway and X11 | Passed: clicks, typing, wheel, and a page that keeps its place when locked |
 | 195 scenarios on the release build | Passed |
