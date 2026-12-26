@@ -252,6 +252,9 @@ context holds, outside the process's own. The last column goes from sending a li
 In the release build the native window takes 13 MiB before its first line (3.6 its own) and 25.5 MiB with ten
 lines, badges and moving emotes (5.3 its own), at 0.2% CPU.
 
+On the Windows laptop (Ryzen 5 5500U) it takes 17.1 MiB with ten lines and a moving emote (4.6 its own) at about 0.5% of
+one core, and nothing with no line.
+
 Drawing GPUI in software (`--renderer pixman`) takes it to 170 MiB, native stays the same.
 
 So the settings are in GPUI and the chat is a small program of its own (`crates/streamerz-floating`).

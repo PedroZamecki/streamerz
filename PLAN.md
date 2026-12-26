@@ -397,7 +397,8 @@ For every item:
 - [x] The Face filters page, sub-actions 99770 to 99773, triggers 99774 to 99779 and 99791 to 99793, `obs_face` in MCP,
   own looks, both languages.
 - [x] Measured and tested on drawn heads on Linux, with software and integrated graphics.
-- [ ] By hand on Windows: Direct3D 11, the real compiler's build, the cost on that laptop (docs/TESTING.md).
+- [x] Drawn, failing, recovering and measured with Direct3D 11 on the Windows laptop.
+- [ ] By hand on Windows: in a whole OBS, with the real compiler's build (docs/TESTING.md).
 - [ ] With a real camera and real people: glasses, beards, darker rooms, moving fast.
 - No recognising of who someone is, no age and no gender, now or later.
 

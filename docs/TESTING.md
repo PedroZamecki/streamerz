@@ -300,7 +300,8 @@ request, and the next version starts this section again.
 | 195 scenarios on the release build | Passed |
 | `dev/hidden.py`, floating chat off, against the build without it | 6.4 and 6.6 MB alone, 13.1 and 13.0 MB with OBS, 0.00% idle. The program is 1.0 MB larger |
 | The Windows program under Wine | Draws, drags, and says when captures can't be kept out. Wine is not Windows |
-| Not run yet | `dev/windows-floating.py` on Windows, two scales or graphics cards, sleep, GNOME, KDE, a real game, live accounts |
+| Windows 11 laptop (AMD graphics, 125%): `dev/windows-floating.py`, three times | Passed, and kept out of captures |
+| Not run yet | Two scales or graphics cards, sleep, GNOME, KDE, a real game, live accounts |
 
 ## Floating chat
 
@@ -349,7 +350,7 @@ lifetime. Verify that chat remains reachable and old messages go away. Close the
 window to the tray and use the shortcut and tray controls. Check that hiding floating chat
 removes its child process.
 
-### Face filters (1.17.0), on Linux with an i7-1355U and Iris Xe
+### Face filters (1.17.0), on Linux with an i7-1355U and Iris Xe unless it says so
 
 | Command | Result |
 |---|---|
@@ -362,5 +363,6 @@ removes its child process.
 | `hidden.py` (release build) | 6.7 MB alone, 13.7 MB with OBS, 0.00% idle |
 | `crash.py` (release build) | passed |
 | `ctest -R "face\|tracking\|inference"` in streamerz-obs | 9 of 9 passed |
+| Windows 11 laptop, Direct3D 11: every look, on and off, failing, memory, cost | passed, after a fix: what was in front of the face was hidden there. Drawn as on Linux (3 pixels differ) |
 
-Not run: the add-on on Windows with Direct3D 11 and built by Visual Studio, GitHub's own jobs, and a real camera with a person.
+Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub's own jobs, and a real camera with a person.
