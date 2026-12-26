@@ -21,29 +21,26 @@ macro_rules! looks {
 }
 looks! {
     "room": "soft_room", "no_room", "dark_room", "gray_room";
-    "animals": "bunny", "cat", "dog", "horns", "unicorn";
+    "animals": "cat", "lynx", "dog", "horns", "unicorn";
     "hats": "cowboy", "crown", "flowers", "party", "top_hat";
-    "glasses": "gentleman", "heart_glasses", "shades", "specs";
-    "makeup": "glam", "natural", "soft_skin";
-    "paint": "butterfly", "tiger";
-    "magic": "bubbles", "dragon", "halo", "kisses", "love", "rainbow", "tears", "wink";
+    "glasses": "brass", "shades", "heart_glasses", "specs", "gentleman";
+    "makeup": "natural", "soft_skin";
+    "paint": "petal", "butterfly", "tiger";
+    "magic": "bubbles", "halo", "kisses", "love", "rainbow", "tears", "wink";
     "shape": "alien", "big_eyes", "big_mouth", "chipmunk", "tiny_face";
     "season": "reindeer", "santa", "skull", "snow";
-    "colour": "golden", "noir";
+    "colour": "golden", "ember", "noir";
 }
 
 /// Those with a part that can take a colour of one's own.
 pub const COLOURED: &[&str] = &[
-    "bunny",
     "butterfly",
     "cat",
     "cowboy",
     "crown",
     "dog",
-    "dragon",
     "flowers",
     "gentleman",
-    "glam",
     "halo",
     "heart_glasses",
     "horns",
