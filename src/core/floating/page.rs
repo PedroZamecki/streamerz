@@ -26,7 +26,7 @@ pub fn model(e: &Engine) -> Value {
             } else if let Some(w) = live.get(&s.id) {
                 if w.info["stopped"] == true {
                     "stopped"
-                } else if w.info.is_null() {
+                } else if w.info.is_null() || (s.web() && w.info["page"] != "ready") {
                     "starting"
                 } else if s.locked {
                     "locked"
@@ -214,10 +214,17 @@ fn form(e: &Engine, s: &Settings, item: &Value, fresh: bool) -> Vec<Value> {
         if !s.overlay.is_empty() && !pages.contains(&s.overlay) {
             pages.push(s.overlay.clone());
         }
-        let picked = item["overlay"].clone();
+        let mut picked = item["overlay"].clone();
+        if fresh && picked == "" {
+            picked = pages.first().cloned().unwrap_or_default().into();
+        }
         let field = f.add("overlay", called("overlay"), picked, json!({"kind":"text"}), &[4]);
         field["choices"] = pages.iter().map(|name| json!({"id":name,"label":name})).collect();
         field["strict"] = true.into();
+        field["allowEmpty"] = pages.is_empty().into();
+        if pages.is_empty() {
+            field["tip"] = tr("windows.pick_overlay").into();
+        }
     }
     f.multi(
         "template",
@@ -423,6 +430,15 @@ pub fn entity(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     if req["request"] == "StreamerzEntityDraft" {
         item.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
         return Ok(json!({"item":item,"json":serde_json::to_string_pretty(&item).unwrap_or_default()}));
+    }
+    // Typed as people say it.
+    if let Some(url) = patch["url"].as_str().map(str::trim).filter(|url| !url.is_empty()) {
+        let own = ["localhost", "127."].iter().any(|start| url.starts_with(start));
+        patch["url"] = match (url.contains("://"), own) {
+            (true, _) => url.into(),
+            (_, true) => format!("http://{url}").into(),
+            _ => format!("https://{url}").into(),
+        };
     }
     let name = patch["name"].as_str().unwrap_or(&s.name);
     if name.trim().is_empty() {

@@ -41,7 +41,15 @@ int main(int argc, char **argv) {
             zwlr_virtual_pointer_v1_motion_absolute(pointer, now, (uint32_t)x, (uint32_t)y, width, height);
         else if (!strcmp(what, "by"))
             zwlr_virtual_pointer_v1_motion(pointer, now, wl_fixed_from_double(x), wl_fixed_from_double(y));
-        else
+        else if (!strcmp(what, "wheel")) {
+            // Steps of a wheel, each in a frame of its own as a real one sends them.
+            for (int step = 1; step < (int)x; step++) {
+                zwlr_virtual_pointer_v1_axis(pointer, now, 0, wl_fixed_from_double(15));
+                zwlr_virtual_pointer_v1_frame(pointer);
+                now += 8;
+            }
+            zwlr_virtual_pointer_v1_axis(pointer, now, 0, wl_fixed_from_double(15));
+        } else
             zwlr_virtual_pointer_v1_button(pointer, now, 0x110, !strcmp(what, "down"));
         zwlr_virtual_pointer_v1_frame(pointer);
         if (wl_display_roundtrip(display) < 0)

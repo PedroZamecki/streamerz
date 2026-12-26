@@ -98,7 +98,11 @@ happens twice?
 | Floating chat | the renderer exits, the display server closes, its queue fills or its pipe stops accepting data | unsubscribe, end that child and start a new one with the saved settings and the lines still worth their seconds, those said meanwhile too, after a growing wait. Clear the warning when it answers. Hiding cancels the wait |
 | | the child never starts or a picture never arrives | allow 8 seconds to start and 4 seconds for a picture, then restart. A request ends within 5 seconds |
 | | Windows refuses capture exclusion, or Wayland has neither layer-shell nor XWayland | keep chat closed and explain how to enable it. Wait for a setting change |
-| | the screen goes away or gets smaller | fit on the available screen. Keep the saved choice so it can return. On X11 switch to shaped rows while the compositor is down |
+| A web page over the game | it doesn't load, its process ends or it stops answering | its window tries again by itself after 1 second, then 2, up to 64. Told from the second time on, and the error goes away once it loads |
+| | it uses too much memory (512 MB) | the page is closed and told once. Reload on the Floating page opens it again |
+| | the system has no web engine | the window stays closed and says what to install. Wait for a setting change or Reload |
+| | Streamerz or the window's program ends | the engine's processes end with it (30 ms) |
+| Floating chat | the screen goes away or gets smaller | fit on the available screen. Keep the saved choice so it can return. On X11 switch to shaped rows while the compositor is down |
 | | another window that is always on top covers it | it goes back above when the system says so (X11, Windows). Wayland's overlay layer is above anyway |
 | | the computer sleeps or the clock changes | expire old lines by wall time on wake. On Linux the expiry alarm includes time asleep. Windows sends a power event |
 | | a picture is late, missing, damaged or too large | draw the emote name immediately. Refresh visible rows when Chat's shared cache has the picture |

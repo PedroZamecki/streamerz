@@ -52,7 +52,8 @@ pub struct Frame {
 
 pub struct Paint {
     text: Text,
-    page: Option<Canvas>,
+    /// A web page is under it: only the bar and the edges are drawn here.
+    pub web: bool,
     pictures: Pictures,
     pub canvas: Canvas,
     rows: VecDeque<Row>,
@@ -70,6 +71,7 @@ pub struct Paint {
     locked: bool,
     title: String,
     lock: String,
+    hint: String,
     bar: Option<Canvas>,
     buttons: Vec<(Button, Area)>,
     pub over: Option<Button>,
@@ -82,7 +84,7 @@ impl Paint {
     pub fn new(assets: Assets) -> Self {
         Self {
             text: Text::new(),
-            page: None,
+            web: false,
             pictures: Pictures::new(assets),
             canvas: Canvas::default(),
             rows: VecDeque::new(),
@@ -110,6 +112,7 @@ impl Paint {
             locked: true,
             title: String::new(),
             lock: String::new(),
+            hint: String::new(),
             bar: None,
             buttons: Vec::new(),
             over: None,
@@ -158,6 +161,8 @@ impl Paint {
         self.text.family = o["font"].as_str().unwrap_or_default().into();
         self.fade = on("fade", true);
         self.persistent = o["content"] == "text";
+        self.web = matches!(o["content"].as_str(), Some("web" | "overlay"));
+        self.hint = v["hint"].as_str().unwrap_or_default().into();
         self.style.look = match o["look"].as_str() {
             Some("compact") => Look::Compact,
             Some("bubble") => Look::Bubble,
@@ -317,6 +322,12 @@ impl Paint {
             let title = self.text.cut(&self.title, bold, right - x);
             let y = (bar.h as f32 - font.line) / 2.;
             self.text.draw(&mut bar, &title, x, y, strong, None);
+            x += title.w + u(10.);
+            if right - x > u(60.) && !self.hint.is_empty() {
+                let hint = self.text.cut(&self.hint, font, right - x);
+                let quiet = ink(self.style.tones.muted_foreground);
+                self.text.draw(&mut bar, &hint, x, y, quiet, None);
+            }
         }
         bar
     }
@@ -328,29 +339,6 @@ impl Paint {
             // Never see-through to the mouse: on Windows a click falls through a pixel that isn't there.
             canvas.fill(area, 0., ink(style.panel()), 90, None);
         }
-    }
-
-    /// A WebKit frame, premultiplied BGRA, just like the window.
-    pub fn page(&mut self, line: &str) -> crate::Result {
-        use base64::Engine;
-        let mut fields = line.splitn(3, ' ');
-        let mut number = || {
-            fields
-                .next()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|v| (1..=1600).contains(v))
-                .ok_or("Bad page size")
-        };
-        let (w, h) = (number()?, number()?);
-        let data = fields.next().ok_or("Missing page")?;
-        let page = self.page.get_or_insert_with(Canvas::default);
-        page.px.resize((w * h * 4) as usize, 0);
-        if base64::engine::general_purpose::STANDARD.decode_slice(data, &mut page.px)? != page.px.len() {
-            return Err("Short page".into());
-        }
-        (page.w, page.h) = (w, h);
-        self.whole = true;
-        Ok(())
     }
 
     pub fn draw(&mut self) -> Frame {
@@ -448,27 +436,9 @@ impl Paint {
                 };
                 differ(&shown, &self.shown).join(differ(&self.shown, &shown))
             };
-            Self::ground(&mut self.canvas, changed, &self.style, self.locked);
+            Self::ground(&mut self.canvas, changed, &self.style, self.locked || self.web);
             if let Some(bar) = self.bar.as_ref().filter(|_| changed.y < top) {
                 self.canvas.put(bar, bar.area(), 0, 0, 255);
-            }
-            if let Some(page) = &self.page {
-                let h = area.h - top;
-                let scale = self.scale;
-                if scale == 1. {
-                    self.canvas.over(page, page.area(), 0, top, self.style.opacity);
-                } else {
-                    let px = image::imageops::resize(
-                        &image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(page.w as u32, page.h as u32, &page.px[..])
-                            .unwrap(),
-                        area.w as u32,
-                        h as u32,
-                        image::imageops::FilterType::Triangle,
-                    )
-                    .into_raw();
-                    let scaled = Canvas { w: area.w, h, px };
-                    self.canvas.over(&scaled, scaled.area(), 0, top, self.style.opacity);
-                }
             }
             damage.push(changed);
         }
@@ -536,6 +506,17 @@ impl Paint {
         }
         if moved && !self.locked {
             let u = |n: f32| (n * self.scale).round();
+            if self.web && cfg!(windows) {
+                // A click falls through what isn't there at all, and these edges resize the window over the page.
+                let edge = u(crate::EDGE as f32) as i32;
+                for side in [
+                    Area::new(0, top, edge, area.h - top),
+                    Area::new(area.w - edge, top, edge, area.h - top),
+                    Area::new(edge, area.h - edge, area.w - 2 * edge, edge),
+                ] {
+                    self.canvas.fill(side, 0., [0, 0, 0], 1, None);
+                }
+            }
             let edge = ink(self.style.tones.border);
             self.canvas.fill(area, 0., edge, 255, Some(u(1.)));
             // Where it is pulled larger.
@@ -547,17 +528,22 @@ impl Paint {
                 }
             }
         }
-        let empty = self.locked && shown.is_empty() && self.page.is_none();
+        let empty = self.locked && shown.is_empty();
         (self.shown, self.whole) = (shown, false);
         damage.retain(|part| !part.is_empty());
         Frame { damage, next, empty }
     }
 
     pub fn shot(&self) -> Option<String> {
-        use base64::Engine as _;
-        let png = (self.canvas.w > 0 && self.canvas.h > 0).then(|| self.canvas.png())?;
-        (png.len() <= 4_000_000).then(|| base64::engine::general_purpose::STANDARD.encode(png))
+        encoded(&self.canvas)
     }
+}
+
+/// A picture for the core, unless it is empty or too large to send.
+pub fn encoded(canvas: &Canvas) -> Option<String> {
+    use base64::Engine as _;
+    let png = (canvas.w > 0 && canvas.h > 0).then(|| canvas.png())?;
+    (png.len() <= 4_000_000).then(|| base64::engine::general_purpose::STANDARD.encode(png))
 }
 
 /// The place in pixels of its screen, `scale` of them to a point.

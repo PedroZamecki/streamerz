@@ -1,13 +1,16 @@
 //! Wayland: a surface on the overlay layer (Hyprland, Sway, KDE Plasma and others). It never takes the keyboard, and
-//! nor the pointer while locked. That surface is one clear pixel stretched over the screen, and the chat is a part of
-//! it: a compositor may animate a surface that changes place (Hyprland does), which would trail behind the hand. With no line to show there is no surface at all, so a fullscreen game goes back to
-//! the screen by itself.
-use crate::paint::{pixels, Button, Frame};
+//! nor the pointer while locked. Then it is as large as the window, so that a game around it costs nothing more. Unlocked,
+//! it is one clear pixel stretched over the screen and the window a part of it: a compositor may animate a surface that
+//! changes place (Hyprland does), which would trail behind the hand. One is made when the other is needed, and takes
+//! its place once it is there. A web page is another part, under the bar and the edges, and gets the clicks and the
+//! keys while unlocked. With nothing to show there is no surface at all, so a fullscreen game goes back to the screen
+//! by itself.
+use crate::paint::{pixels, Button, Frame, BAR};
 use crate::pixels::{Area, Canvas};
-use crate::{say, wait, Chat, Hold, Result};
+use crate::{say, wait, web::Web, Chat, Hold, Result, EDGE};
 use serde_json::json;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use wayland_client::backend::WaylandError;
+use wayland_client::backend::{Backend, ObjectId, WaylandError};
 use wayland_client::{
     delegate_noop,
     protocol::{
@@ -88,12 +91,15 @@ struct State {
     descriptions: Option<ZxdgOutputManagerV1>,
     pointer: Option<(WlPointer, Option<WpCursorShapeDeviceV1>, Option<ZwpRelativePointerV1>)>,
     entered: u32,
+    /// What we draw. The page hears of its own surface by itself.
+    ours: Option<WlSurface>,
+    inside: bool,
     at: (i32, i32),
     /// How far the pointer went in all: it isn't measured from the window, which moves under it.
     went: (f64, f64),
     moves: Vec<Move>,
     /// The compositor said how large the screen's surface is: it can be drawn.
-    configured: Option<(i32, i32)>,
+    configured: Vec<ZwlrLayerSurfaceV1>,
     closed: bool,
     screens_changed: bool,
     scale: Option<f32>,
@@ -237,13 +243,17 @@ dispatch!(ZwpRelativePointerV1, (), |state, _proxy, event, _data, _q| {
     }
 });
 dispatch!(WlPointer, (), |state, _proxy, event, _data, _q| {
+    if !state.inside && !matches!(event, wl_pointer::Event::Enter { .. }) {
+        return;
+    }
     let press = match event {
         wl_pointer::Event::Enter {
             serial,
+            surface,
             surface_x,
             surface_y,
-            ..
         } => {
+            state.inside = state.ours.as_ref() == Some(&surface);
             state.entered = serial;
             state.at = (surface_x as i32, surface_y as i32);
             None
@@ -260,16 +270,22 @@ dispatch!(WlPointer, (), |state, _proxy, event, _data, _q| {
             state: WEnum::Value(press),
             ..
         } => Some(press == wl_pointer::ButtonState::Pressed),
-        wl_pointer::Event::Leave { .. } => return state.moves.push(Move::Left),
+        wl_pointer::Event::Leave { .. } => {
+            state.inside = false;
+            return state.moves.push(Move::Left);
+        }
         _ => return,
     };
+    if !state.inside {
+        return;
+    }
     state.moves.push(Move::At(state.at, press));
 });
 dispatch!(ZwlrLayerSurfaceV1, (), |state, surface, event, _data, _q| {
     match event {
-        layer::Event::Configure { serial, width, height } => {
+        layer::Event::Configure { serial, .. } => {
             surface.ack_configure(serial);
-            state.configured = Some((width as i32, height as i32));
+            state.configured.push(surface.clone());
         }
         layer::Event::Closed => state.closed = true,
         _ => (),
@@ -386,17 +402,23 @@ impl Drop for Buffers {
 }
 
 struct Surface {
-    /// The clear pixel over the screen.
+    /// The clear pixel, over the screen or only under the window.
     sheet: WlSurface,
     stretch: Option<WpViewport>,
     layer: ZwlrLayerSurfaceV1,
+    /// Where the clear pixel is.
+    covers: (i32, i32, i32, i32),
+    page: Option<(WlSurface, WlSubsurface)>,
+    /// What it was made for.
+    locked: bool,
     /// The chat, and where it is on that sheet. What it is told counts from the sheet's next commit: all at once.
     surface: WlSurface,
     part: WlSubsurface,
     viewport: Option<WpViewport>,
     fraction: Option<WpFractionalScaleV1>,
     /// What the compositor was told last.
-    placed: Option<(crate::Place, bool)>,
+    placed: Option<crate::Place>,
+    ready: bool,
 }
 impl Drop for Surface {
     fn drop(&mut self) {
@@ -411,6 +433,9 @@ impl Drop for Surface {
         }
         self.part.destroy();
         self.surface.destroy();
+        if let Some((_, part)) = &self.page {
+            part.destroy();
+        }
         self.layer.destroy();
         self.sheet.destroy();
     }
@@ -433,15 +458,33 @@ fn shape(chat: &Chat, at: (i32, i32)) -> Shape {
 
 /// False: this desktop has no overlay layer (GNOME).
 pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
-    let connection = Connection::connect_to_env()?;
+    let mut connection = Connection::connect_to_env()?;
     let mut queue = connection.new_event_queue();
-    let q = queue.handle();
-    connection.display().get_registry(&q, ());
+    connection.display().get_registry(&queue.handle(), ());
     let mut state = State::default();
     queue.roundtrip(&mut state)?;
-    let Some(shell) = state.shell.take() else {
+    if state.shell.is_none() {
         return Ok(false);
-    };
+    }
+    let mut page = None;
+    if chat.paint.web {
+        // GTK's connection: only what is on one connection can be put together.
+        let Some(web) = Web::open(c"wayland") else {
+            say(json!({"unavailable": "engine"}));
+            return Ok(true);
+        };
+        // SAFETY: GTK never closes its display.
+        connection = Connection::from_backend(unsafe { Backend::from_foreign_display(web.display().cast()) });
+        page = Some(adopt(&connection, web.surface())?);
+        chat.web = Some(web);
+        chat.open_page()?;
+        queue = connection.new_event_queue();
+        state = State::default();
+        connection.display().get_registry(&queue.handle(), ());
+        queue.roundtrip(&mut state)?;
+    }
+    let q = queue.handle();
+    let shell = state.shell.take().ok_or("No overlay layer")?;
     // The names, sizes and pointers of what was found.
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
@@ -461,6 +504,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
     state.screens_changed = true;
     let mut ids = 0;
     let mut surface: Option<Surface> = None;
+    let mut next: Option<Surface> = None;
     let mut buffers: Option<Buffers> = None;
     // The screen it is on: which, and how large.
     let mut on: Option<(u32, (i32, i32))> = None;
@@ -479,7 +523,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
             let output = outputs.find(|o| o.name == chat.screen).or(state.outputs.first());
             let now = output.map(|output| (output.id, output.bounds()));
             if now.map(|now| now.0) != on.map(|on| on.0) || state.closed {
-                (surface, state.scale) = (None, None);
+                (surface, next, state.scale) = (None, None, None);
                 state.closed = false;
             }
             if now != on {
@@ -524,33 +568,61 @@ pub(crate) fn run(chat: &mut Chat) -> Result<bool> {
                 chat.again();
             }
         }
-        if let (Some((w, h)), Some(surface)) = (state.configured.take(), &mut surface) {
-            surface.sheet.attach(Some(&clear), 0, 0);
-            if let Some(stretch) = surface.stretch.as_ref().filter(|_| w > 0 && h > 0) {
-                stretch.set_destination(w, h);
+        for layer in state.configured.drain(..) {
+            if next.as_ref().is_some_and(|next| next.layer == layer) {
+                // The old one goes in the same breath as the new one shows.
+                surface = next.take();
+                state.ours = surface.as_ref().map(|surface| surface.surface.clone());
+                if let (Some(surface), Some(page), Some(web)) = (&mut surface, &page, &chat.web) {
+                    let part = parts.get_subsurface(page, &surface.sheet, &q, ());
+                    // It draws when it has something, not when the rest does.
+                    part.set_desync();
+                    part.place_below(&surface.surface);
+                    let nowhere = compositor.create_region(&q, ());
+                    page.set_input_region(chat.locked.then_some(&nowhere));
+                    nowhere.destroy();
+                    surface.page = Some((page.clone(), part));
+                    web.keys(!chat.locked);
+                    web.redraw();
+                }
             }
-            // Not as it is, so that the next picture says it all.
-            surface.placed = Some((chat.place, !chat.locked));
-            chat.again();
+            if let Some(surface) = surface.as_mut().filter(|surface| surface.layer == layer) {
+                surface.sheet.attach(Some(&clear), 0, 0);
+                // The next picture says it all.
+                (surface.placed, surface.ready) = (None, true);
+                chat.again();
+            }
         }
         // It can't be drawn while the compositor holds every picture of it, or before it said the surface is there.
         let can = output.is_some()
-            && surface.as_ref().is_none_or(|surface| surface.placed.is_some())
+            && next.is_none()
+            && surface.as_ref().is_none_or(|surface| surface.ready)
             && buffers
                 .as_ref()
                 .is_none_or(|all| all.turns.iter().any(|turn| !turn.busy));
         if can && chat.ready() {
             let frame = chat.frame();
-            if frame.empty {
-                (surface, buffers) = (None, None);
-            } else if let Some(surface) = &mut surface {
+            if frame.empty && page.is_none() {
+                (surface, buffers, state.ours) = (None, None, None);
+            } else if let Some(surface) = surface.as_mut().filter(|surface| surface.locked == chat.locked) {
                 show(chat, surface, &mut buffers, &frame, (&shm, &compositor, &q, &mut ids))?;
             } else if let Some(output) = output {
-                surface = Some(open(&state, output, &shell, (&compositor, &parts), &q));
+                let new = |keys| match &chat.web {
+                    Some(web) => adopt(
+                        &connection,
+                        web.other(compositor.id().as_ptr().cast(), compositor.version(), keys),
+                    ),
+                    None => Ok(compositor.create_surface(&q, ())),
+                };
+                let made = (new(true)?, new(false)?);
+                next = Some(open(&state, chat, output, &shell, (&compositor, &parts), made, &q));
             }
         }
         later(queue.flush())?;
-        if let Some(guard) = queue.prepare_read() {
+        if chat.web.is_some() {
+            // GTK reads the connection, for both.
+            wait(chat, -1)?;
+        } else if let Some(guard) = queue.prepare_read() {
             // Nothing is due while it can't be drawn: only the compositor can change that.
             let held = (!can).then(|| chat.until.take()).flatten();
             let answered = wait(chat, connection.as_fd().as_raw_fd())?;
@@ -571,25 +643,53 @@ fn later(done: std::result::Result<(), WaylandError>) -> Result {
     }
 }
 
+/// A surface that was made outside of this library.
+fn adopt(connection: &Connection, surface: *mut std::ffi::c_void) -> Result<WlSurface> {
+    if surface.is_null() {
+        return Err("No surface".into());
+    }
+    // SAFETY: a live surface, of this connection.
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }?;
+    Ok(WlSurface::from_id(connection, id)?)
+}
+
+/// Where the clear pixel has to be: under the window, or over the whole screen while the hand may move it.
+fn covers(chat: &Chat) -> (i32, i32, i32, i32) {
+    let p = chat.place;
+    if chat.locked {
+        (p.x, p.y, p.w, p.h)
+    } else {
+        (0, 0, chat.bounds.0, chat.bounds.1)
+    }
+}
+
 fn open(
     state: &State,
+    chat: &Chat,
     output: &Output,
     shell: &ZwlrLayerShellV1,
     (compositor, parts): (&WlCompositor, &WlSubcompositor),
+    (sheet, surface): (WlSurface, WlSurface),
     q: &QueueHandle<State>,
 ) -> Surface {
-    let sheet = compositor.create_surface(q, ());
     let nowhere = compositor.create_region(q, ());
     sheet.set_input_region(Some(&nowhere));
     nowhere.destroy();
     let name = "streamerz-chat".to_owned();
     let layer = shell.get_layer_surface(&sheet, Some(&output.proxy), Layer::Overlay, name, q, ());
-    layer.set_anchor(Anchor::all());
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.set_anchor(Anchor::Top | Anchor::Left);
+    // The keys go to a page the user clicked, and never to anything else of ours.
+    let keys = chat.web.is_some() && !chat.locked && layer.version() >= 4;
+    layer.set_keyboard_interactivity(if keys {
+        KeyboardInteractivity::OnDemand
+    } else {
+        KeyboardInteractivity::None
+    });
     // Its place is the screen's, panels or not.
     layer.set_exclusive_zone(-1);
-    layer.set_size(0, 0);
-    let surface = compositor.create_surface(q, ());
+    let covers = covers(chat);
+    layer.set_margin(covers.1, 0, 0, covers.0);
+    layer.set_size(covers.2 as u32, covers.3 as u32);
     let part = parts.get_subsurface(&surface, &sheet, q, ());
     let stretch = (state.viewports.as_ref()).map(|viewports| viewports.get_viewport(&sheet, q, ()));
     // Both, or whole scales: a picture in pixels has to be told its size in points.
@@ -602,16 +702,20 @@ fn open(
         sheet,
         stretch,
         layer,
+        covers,
+        page: None,
+        locked: chat.locked,
         surface,
         part,
         viewport,
         fraction,
         placed: None,
+        ready: false,
     }
 }
 
 fn show(
-    chat: &Chat,
+    chat: &mut Chat,
     surface: &mut Surface,
     buffers: &mut Option<Buffers>,
     frame: &Frame,
@@ -619,25 +723,52 @@ fn show(
 ) -> Result {
     let area = pixels(chat.place, chat.scale);
     let mut damage = frame.damage.clone();
-    if buffers.as_ref().is_none_or(|all| all.size != (area.w, area.h)) {
+    if frame.empty {
+        // A locked page is by itself on the screen.
+        if buffers.take().is_some() {
+            surface.surface.attach(None, 0, 0);
+            surface.surface.commit();
+        }
+    } else if buffers.as_ref().is_none_or(|all| all.size != (area.w, area.h)) {
         *buffers = Some(Buffers::new(shm, q, (area.w, area.h), ids)?);
         damage = vec![Area::new(0, 0, area.w, area.h)];
     }
     let place = chat.place;
-    let moved = surface.placed != Some((place, chat.locked));
+    let moved = surface.placed != Some(place);
+    let first = surface.placed.is_none();
     if moved {
-        surface.placed = Some((place, chat.locked));
-        surface.part.set_position(place.x, place.y);
-        if chat.locked {
-            let nowhere = compositor.create_region(q, ());
-            surface.surface.set_input_region(Some(&nowhere));
-            nowhere.destroy();
-        } else {
-            surface.surface.set_input_region(None);
+        surface.placed = Some(place);
+        let covers = covers(chat);
+        let (x, y) = (place.x - covers.0, place.y - covers.1);
+        surface.part.set_position(x, y);
+        if let Some(stretch) = &surface.stretch {
+            stretch.set_destination(covers.2, covers.3);
         }
+        // Told again, a compositor answers again, and that would never end.
+        if surface.covers != covers {
+            surface.covers = covers;
+            surface.layer.set_margin(covers.1, 0, 0, covers.0);
+            surface.layer.set_size(covers.2 as u32, covers.3 as u32);
+        }
+        let clicks = compositor.create_region(q, ());
+        if !chat.locked && surface.page.is_some() {
+            clicks.add(0, 0, place.w, BAR);
+            clicks.add(0, 0, EDGE, place.h);
+            clicks.add(place.w - EDGE, 0, EDGE, place.h);
+            clicks.add(0, place.h - EDGE, place.w, EDGE);
+        } else if !chat.locked {
+            clicks.add(0, 0, place.w, place.h);
+        }
+        surface.surface.set_input_region(Some(&clicks));
+        clicks.destroy();
         match &surface.viewport {
             Some(viewport) => viewport.set_destination(place.w, place.h),
             None => surface.surface.set_buffer_scale(chat.scale as i32),
+        }
+        if let (Some((_, part)), Some(web)) = (&surface.page, &mut chat.web) {
+            let top = if chat.locked { 0 } else { BAR };
+            part.set_position(x, y + top);
+            web.place((place.w, (place.h - top).max(1)), None, 1.);
         }
     }
     if !damage.is_empty() {
@@ -649,8 +780,14 @@ fn show(
         }
     }
     if moved || !damage.is_empty() {
-        surface.surface.commit();
+        if !frame.empty {
+            surface.surface.commit();
+        }
         surface.sheet.commit();
+    }
+    // Hyprland shows a part that has its picture already only when it is told so after what it is a part of.
+    if let Some((page, _)) = surface.page.as_ref().filter(|_| first) {
+        page.commit();
     }
     Ok(())
 }

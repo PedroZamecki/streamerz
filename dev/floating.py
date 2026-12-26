@@ -145,7 +145,7 @@ class Pointer:
             return wait(lambda: len(self.mouse) > n)
         name, *at = what
         self.run("xdotool", *{"to": ["mousemove"], "by": ["mousemove_relative", "--"],
-                              "down": ["mousedown", "1"], "up": ["mouseup", "1"]}[name], *map(str, at))
+                              "down": ["mousedown", "1"], "up": ["mouseup", "1"], "wheel": ["click", "5"]}[name], *map(str, at if name in ("to", "by") else ()))
 
 
 class Surface:

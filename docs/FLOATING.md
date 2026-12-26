@@ -41,9 +41,12 @@ pick what it shows:
 - **Chat** or **Alerts**, with their own platforms, people, words and look. Tick only gifts for a gift window.
 - **Text** of yours. `~goal~` shows a saved global and follows it.
 - **Web page**: any address, with its zoom, your own CSS and a script. It starts signed out and forgets everything when
-  it closes. It has no camera, microphone or way into Streamerz, and it only shows: clicks don't reach the page.
-- **Streamerz overlay**: one of your overlays. The HTTP server has to be on.
+  it closes. It has no camera, microphone or way into Streamerz.
+- **Streamerz overlay**: one of your overlays. Streamerz turns its HTTP server on for it.
 
-Web pages and overlays need Linux with WebKitGTK 4.1, Python 3, PyGObject and Pycairo for now, and about 220 MB each
-while they are open. Actions can control any window by name with
+Unlocked, a page works as in a browser: click, scroll and type in it. Its bar moves it and its edges resize it. Press
+**Lock** and the clicks and keys go to the game. Unlock it on the Floating page, or with a shortcut of its own.
+
+Web pages and overlays use the web engine of the system: WebKitGTK 4.1 on Linux, WebView2 on Windows. Streamerz says
+so when it is missing. Its processes exist only while such a window is open. Actions can control any window by name with
 [Control Floating Window](reference/subactions/core-overlays.md).

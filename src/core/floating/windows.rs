@@ -41,6 +41,12 @@ impl Settings {
         matches!(self.content.as_str(), "web" | "overlay")
     }
     pub(super) fn validate(&self, previous: &Self) -> Result<(), String> {
+        if self.content == "web" && crate::http::parse(&self.url).is_err() {
+            return Err(tr("windows.no_url").into());
+        }
+        if self.content == "overlay" && self.overlay.is_empty() {
+            return Err(tr("windows.pick_overlay").into());
+        }
         let color = |s: &str| {
             s.is_empty() || (s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|c| c.is_ascii_hexdigit()))
         };
@@ -60,8 +66,6 @@ impl Settings {
             || self.script.len() > 65536
             || !(25..=400).contains(&self.zoom)
             || self.reload_seconds > 86400
-            || (self.content == "web" && crate::http::parse(&self.url).is_err())
-            || (self.content == "overlay" && self.overlay.is_empty())
             || self.font.len() > 128
             || self.spacing > 64
             || !color(&self.foreground)
@@ -163,6 +167,12 @@ pub(super) fn selected(e: &Engine, which: &str) -> Result<Settings, String> {
         .ok_or_else(|| tr("floating.invalid").into())
 }
 
+/// What an overlay's window shows until another is picked.
+pub(super) fn first_overlay(e: &Engine) -> String {
+    let first = crate::overlays::list(&e.config()).into_iter().next();
+    first.map(|(group, _)| group).unwrap_or_default()
+}
+
 fn report(e: &Engine, s: &Settings) -> Value {
     json!({"settings":s,"name":s.title(),"window":e.floating.borrow().get(&s.id).map(|l|&l.info),"canExcludeCapture":cfg!(windows)})
 }
@@ -189,6 +199,10 @@ fn store(e: &Rc<Engine>, s: &Settings) -> Result<(), String> {
         }
         true
     });
+    // Its page comes from our own server, which nobody has to know about.
+    if s.enabled && s.content == "overlay" && !e.config().http.auto_start {
+        e.change(|config| config.http.auto_start = true);
+    }
     sync(e);
     crate::host::changed();
     Ok(())
@@ -301,7 +315,13 @@ fn dispatch(e: &Rc<Engine>, req: &Value, notify: bool) -> Result<Value, String> 
                 new.x = new.x.saturating_add(24).min(65535);
                 new.y = new.y.saturating_add(24).min(65535);
             }
+            if op == "new" {
+                new.overlay = first_overlay(e);
+            }
             let mut next = new.patch(req.get("settings").filter(|v| !v.is_null()).unwrap_or(&json!({})))?;
+            if next.content != "overlay" {
+                next.overlay.clear();
+            }
             if op == "new" {
                 let unset = |key: &str| req["settings"][key].is_null();
                 if next.web() && unset("opacity") {

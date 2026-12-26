@@ -60,30 +60,36 @@ def build(root):
     sp.run(["gcc", "-shared", "-fPIC", HERE / "floating-nested.c", "-ldl", "-o", root / "nested.so"], check=True)
 
 
+def hyprland(stack):
+    """A Hyprland of 1920x1080 at 125% inside a hidden Sway. Returns its environment, folder and `hyprctl`."""
+    env = stack.enter_context(display("wayland", "gles2"))
+    sp.run(["swaymsg", "-q", "output", "HEADLESS-1", "resolution", "1920x1080"], env=env, timeout=5, check=True)
+    root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="float-")))
+    build(root)
+    parent = str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
+    env.pop("SWAYSOCK")
+    env.update(WAYLAND_DISPLAY=parent, XDG_RUNTIME_DIR=str(root), LIBSEAT_BACKEND="none", HYPRLAND_NO_SD_VARS="1",
+               HYPRLAND_NO_SD_NOTIFY="1", HYPRLAND_NO_CRASHREPORTER="1", GSETTINGS_BACKEND="memory")
+    child = sp.Popen(["Hyprland", "-c", HERE / "floating-motion.lua"], cwd=root,
+                     env=dict(env, LD_PRELOAD=str(root / "nested.so")), stdout=sp.DEVNULL)
+    stack.callback(stop, child)
+    sock = wait(lambda: next(root.glob("wayland-*[0-9]"), None), 15)
+    env.update(WAYLAND_DISPLAY=sock.name, HYPRLAND_INSTANCE_SIGNATURE=next((root / "hypr").iterdir()).name,
+               STREAMERZ_PRIVATE_SWAY="1")
+
+    def ctl(*cmd):
+        return json.loads(sp.check_output(["hyprctl", "-j", *cmd], env=env, timeout=4))
+
+    time.sleep(.6)
+    m = wait(lambda: ctl("monitors"))[0]
+    assert (m["width"], m["height"], m["scale"]) == (1920, 1080, 1.25)
+    return env, root, ctl
+
+
 def run(args, resize):
     """One compositor for each, so moving and resizing are measured at the same time."""
     with ExitStack() as stack:
-        env = stack.enter_context(display("wayland", "gles2"))
-        sp.run(["swaymsg", "-q", "output", "HEADLESS-1", "resolution", "1920x1080"], env=env, timeout=5, check=True)
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="float-")))
-        build(root)
-        parent = str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
-        env.pop("SWAYSOCK")
-        env.update(WAYLAND_DISPLAY=parent, XDG_RUNTIME_DIR=str(root), LIBSEAT_BACKEND="none", HYPRLAND_NO_SD_VARS="1",
-                   HYPRLAND_NO_SD_NOTIFY="1", HYPRLAND_NO_CRASHREPORTER="1", GSETTINGS_BACKEND="memory")
-        child = sp.Popen(["Hyprland", "-c", HERE / "floating-motion.lua"], cwd=root,
-                         env=dict(env, LD_PRELOAD=str(root / "nested.so")), stdout=sp.DEVNULL)
-        stack.callback(stop, child)
-        sock = wait(lambda: next(root.glob("wayland-*[0-9]"), None), 15)
-        env.update(WAYLAND_DISPLAY=sock.name, HYPRLAND_INSTANCE_SIGNATURE=next((root / "hypr").iterdir()).name,
-                   STREAMERZ_PRIVATE_SWAY="1")
-
-        def ctl(*cmd):
-            return json.loads(sp.check_output(["hyprctl", "-j", *cmd], env=env, timeout=4))
-
-        time.sleep(.6)
-        m = wait(lambda: ctl("monitors"))[0]
-        assert (m["width"], m["height"], m["scale"]) == (1920, 1080, 1.25)
+        env, root, ctl = hyprland(stack)
         for native in (True, False):
             with ExitStack() as trial:
                 if native:

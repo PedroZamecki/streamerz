@@ -280,7 +280,9 @@ enum Trouble {
     /// Nothing here can put it above the others.
     Display,
     Engine,
+    /// It is tried again by itself.
     Page,
+    Heavy,
     Overlay,
 }
 impl Trouble {
@@ -290,6 +292,7 @@ impl Trouble {
             Self::Denied => (tr("floating.denied"), tr("floating.denied_do")),
             Self::Engine => (tr("floating.no_engine"), tr("floating.install")),
             Self::Page => (tr("floating.page_failed"), tr("floating.reload_help")),
+            Self::Heavy => (tr("floating.page_heavy"), tr("floating.page_heavy_do")),
             Self::Overlay => (tr("floating.no_overlay"), tr("floating.overlay_help")),
             Self::Display => (tr("floating.display"), tr("floating.display_do")),
         };
@@ -562,7 +565,7 @@ fn style(e: &Engine) -> Value {
         "me": super::chat::my_names(&config),
     })
 }
-fn config(s: &Settings, style: &Value) -> Value {
+fn config(s: &Settings, style: &Value, page: &Value) -> Value {
     let mut all = style.clone();
     all["settings"] = json!(s);
     if let Some(settings) = all["settings"].as_object_mut() {
@@ -572,6 +575,10 @@ fn config(s: &Settings, style: &Value) -> Value {
     }
     all["title"] = s.title().into();
     all["lockLabel"] = tr("floating.lock").into();
+    if s.web() {
+        all["page"] = page.clone();
+        all["hint"] = tr("windows.hint_page").into();
+    }
     // Shown while it is unlocked and nobody wrote yet: how it will look, and what to do.
     if !s.locked && !s.web() {
         let shown = crate::engine::PLATFORMS.into_iter().zip([
@@ -609,13 +616,17 @@ async fn session(
     recent: &mut Recent,
 ) -> Result<Trouble, Failure> {
     let mut opts = changes.borrow_and_update().clone();
-    let mut web = match web::Page::open(e, &opts).await {
+    let mut page = match web::page(e, &opts) {
         Ok(page) => page,
         Err(trouble) => return Ok(trouble),
     };
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
+    #[cfg(target_os = "linux")]
+    if opts.web() {
+        web::alone(&mut command);
+    }
     let mut child = command
         .arg("--floating-chat")
         .kill_on_drop(true)
@@ -625,7 +636,7 @@ async fn session(
     let mut pipe = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut look = style(e);
-    write(&mut pipe, config(&opts, &look)).await?;
+    write(&mut pipe, config(&opts, &look, &page)).await?;
     let mut missing = std::collections::HashSet::<String>::new();
     let mut other = e.subscribe_config();
     // What was said before it started, or while it was gone, is still worth its seconds.
@@ -651,18 +662,29 @@ async fn session(
         }
         tokio::select! {
             _=async {if let Some(end)=deadline{tokio::time::sleep_until(end).await}},if deadline.is_some()=>return Err("Floating chat did not answer".into()),
-            frame=web::next(&mut web),if web.is_some()=>{
-                let line=match frame{Ok(line)=>line,Err(why)=>return Ok(why)};
-                timeout(Duration::from_secs(4),pipe.write_all(line.as_bytes())).await??;
-                timeout(Duration::from_secs(4),pipe.write_all(b"\n")).await??;
-                crate::error::clear_active(&error_key(&opts.id));
-            }
             _=queue.overloaded()=>return Err("Floating chat fell behind".into()),
             line=output.next_line()=>{
                 let line=line?.ok_or("Floating chat closed")?;
                 let v:Value=serde_json::from_str(&line)?;
                 if let Some(why) = v["unavailable"].as_str() {
-                    return Ok(if why == "capture" {Trouble::Denied} else {Trouble::Display});
+                    return Ok(match why {"capture"=>Trouble::Denied,"engine"=>Trouble::Engine,_=>Trouble::Display});
+                }
+                // The window tries a page again by itself. One that eats the memory would only do it again.
+                match v["page"].as_str() {
+                    Some(how @ ("ready"|"failed"))=>{
+                        if how=="ready" {
+                            crate::error::clear_active(&error_key(&opts.id));
+                        } else {
+                            Trouble::Page.tell(&error_key(&opts.id),opts.title());
+                        }
+                        if let Some(live)=e.floating.borrow_mut().get_mut(&opts.id){
+                            if live.info.is_object() {live.info["page"]=how.into()}
+                        }
+                        crate::host::changed();
+                        continue
+                    }
+                    Some(_)=>return Ok(Trouble::Heavy),
+                    None=>()
                 }
                 if v["backend"].is_string(){
                     if pending.is_none(){deadline=None}
@@ -680,18 +702,17 @@ async fn session(
                 change?;
                 let next=changes.borrow_and_update().clone();
                 again=next.feed()!=opts.feed();
-                if let Some(page)=&mut web {
-                    if let Err(why)=page.configure(e,&next).await{return Ok(why)}
-                }
+                page=match web::page(e,&next){Ok(page)=>page,Err(why)=>return Ok(why)};
                 opts=next;
-                write(&mut pipe,config(&opts,&look)).await?;
+                write(&mut pipe,config(&opts,&look,&page)).await?;
             }
             // The app's own look, accounts or moving emotes.
             _=async{tokio::select!{_=other.changed()=>(),_=LOOK.notified()=>()}}=>{
                 let now=style(e);
-                if now!=look{
-                    look=now;
-                    write(&mut pipe,config(&opts,&look)).await?;
+                let to=match web::page(e,&opts){Ok(page)=>page,Err(why)=>return Ok(why)};
+                if now!=look || to!=page{
+                    (look,page)=(now,to);
+                    write(&mut pipe,config(&opts,&look,&page)).await?;
                 }
             }
             Some(tx)=shots.recv(),if pending.is_none()&&deadline.is_none()=>{
@@ -910,9 +931,15 @@ mod tests {
         ] {
             assert_eq!(s.patch(&patch).unwrap().feed() != s.feed(), again, "{patch}");
         }
-        assert_eq!(config(&s, &json!({}))["samples"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            config(&s, &json!({}), &Value::Null)["samples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         let locked = s.patch(&json!({"locked":true})).unwrap();
-        assert!(config(&locked, &json!({}))["samples"].is_null());
+        assert!(config(&locked, &json!({}), &Value::Null)["samples"].is_null());
     }
 
     #[test]
