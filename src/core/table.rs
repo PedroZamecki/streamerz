@@ -60,20 +60,20 @@ pub struct Group {
 }
 
 impl Group {
-    fn to_json(&self) -> Value {
+    fn into_json(self) -> Value {
         let mut group = json!({"id": self.id, "label": self.label, "icon": self.icon, "total": self.total,
             "buttons": self.buttons});
         if let Some(on) = self.on {
             group["on"] = on.into();
         }
-        if let Some(badge) = &self.badge {
-            group["badge"] = badge.clone();
+        if let Some(badge) = self.badge {
+            group["badge"] = badge;
         }
-        if let Some(image) = &self.image {
-            group["image"] = image.clone();
+        if let Some(image) = self.image {
+            group["image"] = image;
         }
-        if let Some(pill) = &self.pill {
-            group["pill"] = pill.clone().into();
+        if let Some(pill) = self.pill {
+            group["pill"] = pill.into();
         }
         group
     }
@@ -147,7 +147,6 @@ fn column_keys(model: &Value) -> Vec<&str> {
 /// Writes a table's id, its groups and its resolved layout into `model`. A table without groups
 /// (none of its rows has one) is drawn flat with no grouping controls; its columns still move.
 pub fn decorate(engine: &Rc<Engine>, model: &mut Value, table: &str, groups: Option<(Vec<Group>, bool)>) {
-    let layout = saved(engine, table);
     model["tableId"] = table.into();
     // The leading switch: always first, under its power icon, never moved.
     let switch = leading_switch(model);
@@ -156,27 +155,36 @@ pub fn decorate(engine: &Rc<Engine>, model: &mut Value, table: &str, groups: Opt
         model["columns"][0]["priority"] = 0.into();
         model["columns"][0]["width"] = 52.into();
     }
-    let order = resolve_order(&layout.order, &column_keys(model), switch);
+    let config = engine.config();
+    let saved_layout = config.window.table_layouts.get(table);
+    let saved_order = saved_layout.map_or(&[][..], |layout| layout.order.as_slice());
+    let order = resolve_order(saved_order, &column_keys(model), switch);
     let mut mode = "flat";
     let mut collapsed: Vec<String> = Vec::new();
     if let Some((groups, default_grouped)) = groups.filter(|(groups, _)| !groups.is_empty()) {
         let default = if default_grouped { "grouped" } else { "flat" };
-        mode = match layout.mode.as_deref() {
+        mode = match saved_layout.and_then(|layout| layout.mode.as_deref()) {
             Some("grouped") => "grouped",
             Some("flat") => "flat",
             _ => default,
         };
-        collapsed = layout
-            .collapsed
-            .iter()
-            .filter(|id| groups.iter().any(|group| &group.id == *id))
-            .cloned()
-            .collect();
+        if let Some(saved_collapsed) = saved_layout.filter(|layout| !layout.collapsed.is_empty()) {
+            let group_ids: std::collections::HashSet<&str> = groups.iter().map(|group| group.id.as_str()).collect();
+            collapsed = saved_collapsed
+                .collapsed
+                .iter()
+                .filter(|id| group_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+        }
+        drop(config);
         if mode == "grouped" {
             short_names(model, &groups);
         }
         model["grouping"] = json!({"column": "group", "defaultMode": default,
-            "groups": groups.iter().map(Group::to_json).collect::<Vec<_>>()});
+            "groups": groups.into_iter().map(Group::into_json).collect::<Vec<_>>()});
+    } else {
+        drop(config);
     }
     model["layout"] = json!({"mode": mode, "collapsed": collapsed, "order": order});
 }
@@ -190,14 +198,18 @@ fn short_names(model: &mut Value, groups: &[Group]) {
     else {
         return;
     };
+    let labels: std::collections::HashMap<&str, &str> = groups
+        .iter()
+        .map(|group| (group.id.as_str(), group.label.as_str()))
+        .collect();
     for row in model["rows"].as_array_mut().into_iter().flatten() {
-        let Some(group) = groups.iter().find(|group| row["groupId"] == group.id.as_str()) else {
+        let Some(&label) = row["groupId"].as_str().and_then(|id| labels.get(id)) else {
             continue;
         };
         let cell = &mut row["cells"][name];
         let short = cell
             .as_str()
-            .and_then(|text| text.strip_prefix(group.label.as_str())?.strip_prefix(": "))
+            .and_then(|text| text.strip_prefix(label)?.strip_prefix(": "))
             .map(str::trim)
             .filter(|short| !short.is_empty())
             .map(str::to_owned);
@@ -213,27 +225,46 @@ pub fn categories(config: &crate::Config, rows: &mut [Value], what: &str, items:
     if rows.is_empty() {
         return None;
     }
-    let mut names: Vec<String> = Vec::new();
+    let mut order: Vec<&str> = Vec::new();
+    let mut counts: std::collections::HashMap<&str, (String, usize, usize)> = std::collections::HashMap::new();
+    let (mut ungrouped_total, mut ungrouped_on) = (0usize, 0usize);
     for (row, item) in rows.iter_mut().zip(items) {
         let label = item.get("group").and_then(Value::as_str).unwrap_or_default();
-        row["groupId"] = category_id(label).into();
-        if !label.is_empty() && !names.iter().any(|name| name == label) {
-            names.push(label.to_owned());
+        let on = usize::from(enabled(item));
+        if label.is_empty() {
+            row["groupId"] = UNGROUPED.into();
+            ungrouped_total += 1;
+            ungrouped_on += on;
+        } else {
+            let entry = counts.entry(label).or_insert_with(|| {
+                order.push(label);
+                (category_id(label), 0, 0)
+            });
+            entry.1 += 1;
+            entry.2 += on;
+            row["groupId"] = entry.0.as_str().into();
         }
     }
-    if names.is_empty() {
+    if order.is_empty() {
         return None;
     }
-    names.sort_by_key(|name| name.to_lowercase());
-    let mut groups: Vec<Group> = names
-        .iter()
-        .map(|name| category_group(config, name, what, items))
-        .collect();
-    if items
-        .iter()
-        .any(|item| item.get("group").and_then(Value::as_str).unwrap_or_default().is_empty())
-    {
-        groups.push(category_group(config, "", what, items));
+    let mut keyed: Vec<(String, &str)> = order.into_iter().map(|name| (name.to_lowercase(), name)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut groups: Vec<Group> = Vec::with_capacity(keyed.len() + usize::from(ungrouped_total > 0));
+    for (_, name) in keyed {
+        if let Some((id, total, on)) = counts.remove(name) {
+            groups.push(category_group(config, id, name, what, total, on));
+        }
+    }
+    if ungrouped_total > 0 {
+        groups.push(category_group(
+            config,
+            UNGROUPED.to_owned(),
+            "",
+            what,
+            ungrouped_total,
+            ungrouped_on,
+        ));
     }
     Some((groups, true))
 }
@@ -246,10 +277,7 @@ fn enabled(item: &Obj) -> bool {
     item.get("enabled").and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn category_group(config: &crate::Config, label: &str, what: &str, items: &[Obj]) -> Group {
-    let members: Vec<&Obj> = items.iter().filter(|item| in_category(item, label)).collect();
-    let total = members.len();
-    let on = members.iter().filter(|item| enabled(item)).count();
+fn category_group(config: &crate::Config, id: String, label: &str, what: &str, total: usize, on: usize) -> Group {
     let mut buttons = vec![
         button("enableAll", tr("lists.enable_all").into(), "power", on < total, None),
         button("disableAll", tr("lists.disable_all").into(), "power-off", on > 0, None),
@@ -262,7 +290,7 @@ fn category_group(config: &crate::Config, label: &str, what: &str, items: &[Obj]
         buttons.push(ungroup);
     }
     Group {
-        id: category_id(label),
+        id,
         label: if label.is_empty() {
             tr("lists.ungrouped").to_owned()
         } else {
@@ -695,31 +723,34 @@ pub fn reward_groups(rows: &mut [Value], book: &crate::rewards::Book) -> Option<
     if rows.is_empty() || book.groups.is_empty() {
         return None;
     }
-    let mut named = 0;
+    let mut named = 0usize;
+    let mut counts: std::collections::HashMap<&str, (String, usize)> = std::collections::HashMap::new();
     for row in rows.iter_mut() {
-        let key = row["id"].as_str().unwrap_or_default().to_owned();
-        let group = book.group_of(&key).unwrap_or_default();
-        row["groupId"] = category_id(group).into();
-        if !group.is_empty() {
+        let group = row["id"]
+            .as_str()
+            .and_then(|key| book.group_of(key))
+            .unwrap_or_default();
+        if group.is_empty() {
+            row["groupId"] = UNGROUPED.into();
+        } else {
             named += 1;
+            let entry = counts.entry(group).or_insert_with(|| (category_id(group), 0));
+            entry.1 += 1;
+            row["groupId"] = entry.0.as_str().into();
         }
     }
     if named == 0 {
         return None;
     }
-    let mut groups: Vec<Group> = Vec::new();
-    for (name, rewards) in &book.groups {
-        let total = rows
-            .iter()
-            .filter(|row| rewards.iter().any(|r| row["id"] == r.as_str()))
-            .count();
-        if total == 0 {
+    let mut groups: Vec<Group> = Vec::with_capacity(counts.len() + 1);
+    for name in book.groups.keys() {
+        let Some((id, total)) = counts.remove(name.as_str()) else {
             continue;
-        }
+        };
         let mut ungroup = button("ungroup", tr("rewards.ungroup").into(), "folder", true, None);
         ungroup["confirm"] = ungroup_question("rewards", name, total).into();
         groups.push(Group {
-            id: category_id(name),
+            id,
             label: name.clone(),
             icon: "folder",
             total,
