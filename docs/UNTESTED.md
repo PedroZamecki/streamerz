@@ -75,8 +75,8 @@ The up-to-date list is `todo` in `tests/excluded.json` (`python3 -P dev/scenario
 ## Face filters
 
 Every test uses a drawn head: no camera and no person. To try with a real one: how well a look follows, glasses, a beard,
-different skins, a dark room, a hand over the face, two people, leaving and coming back, and each expression. On Windows, the
-add-on in a real OBS (Direct3D 11) and what it costs there.
+different skins, a dark room, a hand over the face, two people, leaving and coming back, and each expression. **Behind you** too: loose hair, hands, a
+chair, a second person, a room as dark as the clothes. On Windows, the add-on in a whole OBS.
 
 ## On a live channel
 

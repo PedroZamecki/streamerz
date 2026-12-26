@@ -392,7 +392,7 @@ For every item:
 
 ### Face filters (1.17.0)
 
-- [x] A plugin of its own in OBS for Windows and Linux: finds and follows up to three faces on the processor, draws 38
+- [x] A plugin of its own in OBS for Windows and Linux: finds and follows up to three faces, draws 42
   looks (solids, paint, effects, bends, colours) and own pictures. Nothing runs while nothing is on or the camera is hidden.
 - [x] The Face filters page, sub-actions 99770 to 99773, triggers 99774 to 99779 and 99791 to 99793, `obs_face` in MCP,
   own looks, both languages.
@@ -405,7 +405,10 @@ For every item:
 - [ ] Your own effects: 3D models (.glb), pictures, sprites, shaders, springs, triggers and values from Streamerz, in an
   open format an assistant can write, check and see through MCP. "Make your own" on the page.
 - [x] Try a look on your own camera before viewers see it.
-- [ ] Remove, blur or replace the background, with a small model on the same path.
+- [x] The models run on the graphics card OBS already uses (OpenGL 4.3, Direct3D 11): about 0.1% of a processor with 12
+  threads. The processor runs them only where the card can't.
+- [x] Blur, dim, grey or take away what is behind a person, on the card, in the same picture. It never shows the room by accident.
+- [ ] Replace it with a colour or a picture.
 - [ ] Better looks in place of the first ones.
 - No recognising of who someone is, no age and no gender, now or later.
 
@@ -517,7 +520,7 @@ Moderator on TikTok, captured from TikTok's own request on the user's live and t
 - [x] Floating chat for 1.17.0. Show existing Chat messages and events above other windows
   in a separate process. Lock it to pass clicks through. Control it from Chat, the tray,
   a shortcut, actions and MCP. See [Floating chat](docs/FLOATING.md).
-- [ ] Floating windows for 1.17.0: as many as the user wants, each with its own place and content (chat, any alerts and
+- [x] Floating windows for 1.17.0: as many as the user wants, each with its own place and content (chat, any alerts and
   events, an overlay, any web page with their own CSS, text), every setting open, by page, actions and MCP.
 - [ ] Check floating chat on physical Windows displays with different scaling and graphics
   adapters, capture exclusion and sleep. Check GNOME's XWayland fallback on a real session.

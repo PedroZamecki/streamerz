@@ -301,6 +301,7 @@ request, and the next version starts this section again.
 | `dev/hidden.py`, floating chat off, against the build without it | 6.4 and 6.6 MB alone, 13.1 and 13.0 MB with OBS, 0.00% idle. The program is 1.0 MB larger |
 | The Windows program under Wine | Draws, drags, and says when captures can't be kept out. Wine is not Windows |
 | Windows 11 laptop (AMD graphics, 125%): `dev/windows-floating.py`, three times | Passed, and kept out of captures |
+| Windows 11 laptop: web pages with WebView2 (clicks, keys, wheel, locked, see-through) and drags | Passed. The window trails the mouse by at most 6 points, a still one costs 0.00% |
 | Not run yet | Two scales or graphics cards, sleep, GNOME, KDE, a real game, live accounts |
 
 ## Floating chat
@@ -371,6 +372,9 @@ removes its child process.
 | `crash.py` (release build) | passed |
 | `ctest -R "face\|tracking\|inference"` in streamerz-obs | 9 of 9 passed |
 | Windows 11 laptop, Direct3D 11: every look, on and off, failing, memory, cost | passed, after a fix: what was in front of the face was hidden there. Drawn as on Linux (3 pixels differ) |
+| Models on the card against the processor's, `face-test card` | At most 0.0003 of a point and 0.0001 of an expression apart, on both systems |
+| What is behind a person, `face-test people` | Passed on both systems: the person whole, the room never shown while the model is missing, lost or just back |
+| `test-face-module.py` on the real graphics card, with rooms under a crown | Passed |
 
 Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub's own jobs, and a real camera with a person.
 
