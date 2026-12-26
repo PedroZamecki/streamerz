@@ -32,7 +32,7 @@ pub(crate) mod outbox;
 pub mod overlays;
 mod pear_songs;
 pub mod plugins;
-mod processes;
+pub(crate) mod processes;
 mod rest;
 mod songs;
 pub(crate) mod sounds;

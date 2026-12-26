@@ -650,22 +650,20 @@ pub fn obs_processes() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let found = std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq obs64.exe", "/NH"])
-            .creation_flags_no_window()
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .to_ascii_lowercase()
-                    .contains("obs64.exe")
-            })
-            // Not known: taken for open, so nothing it may hold is replaced.
-            .unwrap_or(true);
-        if found {
-            vec![PathBuf::from("obs64.exe")]
-        } else {
-            Vec::new()
+        use crate::engine::processes::{each_running, image};
+        let name = "obs64.exe";
+        let mut out = Vec::new();
+        let known = each_running(|pid, _, running| {
+            if running.eq_ignore_ascii_case(name) {
+                out.push(image(pid).unwrap_or(name.into()).into());
+            }
+            true
+        });
+        if !known {
+            // Taken for open, so nothing it may hold is replaced.
+            out.push(name.into());
         }
+        out
     }
     #[cfg(target_os = "macos")]
     {
@@ -678,19 +676,6 @@ pub fn obs_processes() -> Vec<PathBuf> {
         } else {
             Vec::new()
         }
-    }
-}
-
-#[cfg(windows)]
-trait NoWindow {
-    fn creation_flags_no_window(&mut self) -> &mut Self;
-}
-
-#[cfg(windows)]
-impl NoWindow for std::process::Command {
-    fn creation_flags_no_window(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.creation_flags(0x0800_0000)
     }
 }
 
