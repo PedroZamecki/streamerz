@@ -328,6 +328,11 @@ They never send input to the current desktop. Build with `cargo build --profile 
   `beside-LOCALE.png`, the same lines on the Chat page and in the floating chat, and the settings at both
   widths. Then it hides the main window, sends more chat and closes the floating chat by its own button.
 - `python3 -P dev/floating.py` measures both renderers. See [Performance](PERFORMANCE.md#floating-chat).
+- `python3 -P dev/floating-motion.py` (17 seconds) drags and pulls the window with a virtual hand in a hidden Hyprland
+  at 125%, films every frame, and fails when it trails the pointer more than a native window does.
+- `python3 -P dev/floating-web.py` (20 seconds) uses a web page by hand on hidden Hyprland, Sway and X11 desktops:
+  see-through, a click, typing, the wheel, clicks that pass while locked, and no processor time once it is still.
+  `--costs` measures a still and a moving page. Needs WebKitGTK 4.1 and wtype.
 - The scenario runner includes `tests/scenarios/floating-chat.json`. It needs no display.
 
 ### Windows check
@@ -336,9 +341,11 @@ Build the small program here with `cargo xwin build --profile fast -p streamerz-
 --features streamerz-floating/test-support --target x86_64-pc-windows-msvc --target-dir target/xwin`. Put it in a folder
 with `dev/windows-floating.py`, `dev/floating.py` and `assets` (its `badges`, `fonts` and `icons`), and take that to
 Windows 10 version 2004 or later with Python 3. There, on a clear main screen, run `python windows-floating.py
-floating.exe` and leave the mouse and keyboard alone for 20 seconds. It opens a white window, clicks only on that and on
+floating.exe` and leave the mouse and keyboard alone for a minute. It opens a white window, clicks only on that and on
 the chat, and prints each step that passed: see-through, focus, clicks, fades, floods, a moving emote, locking, dragging,
-coming back above a topmost game, and whether this Windows keeps the chat out of captures.
+coming back above a topmost game, and whether this Windows keeps the chat out of captures. Then a web page: see-through,
+a click, typing, the wheel, locked, and its processes ending with it. It says how many points each window trails the
+mouse, next to the best any window can do, and what each costs.
 
 For the hardware check use a disposable profile. Set the two displays to different scales
 (for example 100% and 150%), with one attached to each GPU if available. Choose each display

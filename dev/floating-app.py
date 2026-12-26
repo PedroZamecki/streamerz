@@ -193,6 +193,35 @@ def run(args):
             time.sleep(.4)
             floating("lock")
             overlay = child()
+            # A message view, an alert filter and a text panel do not share positions or shortcuts.
+            def panel(op, name, **fields):
+                return request("StreamerzFloatingChat", op=op, window=name, **fields)
+
+            for name, opts in [("Gifts", dict(content="events", kinds="gift", twitch=False)),
+                               ("Goal", dict(content="text", template="Next goal: 50", width=220, height=120))]:
+                request("StreamerzFloatingChat", op="new", name=name, settings=dict(locked=True, **opts))
+                wait(lambda: panel("read", name)["window"])
+            assert len(floating("list")["windows"]) == 3
+            wait(lambda: Image.open(BytesIO(base64.b64decode(panel("shot", "Goal")["inlineImage"]["data"]))).getbbox())
+            assert panel("read", "Goal")["settings"]["width"] == 220
+            assert floating()["settings"]["width"] == 320
+            ui("page Floating Windows")
+            wait(lambda: ui("pageready") == "true")
+            for w in (960, 540):
+                ui(f"resize {w} 620")
+                time.sleep(.45)
+                path = args.out.resolve() / f"windows-{args.locale}-{w}.png"
+                print(ui(f"shot {path}"), flush=True)
+                assert path.is_file() and not json.loads(ui("overflow")), ui("overflow")
+            click(strings["windows.new"])
+            time.sleep(.45)
+            assert json.loads(ui("bounds " + strings["windows.name"])), "no new window form"
+            ui("key escape")
+            for name in ("Gifts", "Goal"):
+                panel("delete", name)
+            ui("page Chat")
+            wait(lambda: ui("pageready") == "true")
+            assert child() == overlay
             click(strings["btn.hide"])
             wait(lambda: child(b"--frontend") is None)
             assert child() == overlay

@@ -1,8 +1,8 @@
 //! X11, and XWayland where the desktop has no overlay layer (GNOME). A window the window manager leaves alone, with
 //! a see-through visual and an input shape. Without a compositor it is cut to the lines instead.
-use crate::paint::pixels;
+use crate::paint::{pixels, BAR};
 use crate::pixels::{Area, Canvas};
-use crate::{say, wait, Chat, Hold, Result};
+use crate::{say, wait, web::Web, Chat, Hold, Result, EDGE};
 use serde_json::json;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
@@ -91,6 +91,7 @@ struct Window<'a> {
     blends: bool,
     mapped: bool,
     placed: Option<(Area, bool)>,
+    page: Option<u32>,
 }
 impl Window<'_> {
     fn raise(&self) -> Result {
@@ -104,7 +105,7 @@ impl Window<'_> {
         }
         Ok(())
     }
-    fn show(&mut self, chat: &Chat, origin: (i32, i32), damage: &[Area]) -> Result {
+    fn show(&mut self, chat: &mut Chat, origin: (i32, i32), damage: &[Area]) -> Result {
         let (c, id) = (self.c, self.id);
         let area = pixels(chat.place, chat.scale);
         let mut damage = damage.to_vec();
@@ -127,8 +128,28 @@ impl Window<'_> {
                 0,
                 clicks,
             )?;
+            if let (Some(page), Some(web)) = (self.page, &mut chat.web) {
+                let top = if chat.locked { 0 } else { BAR };
+                let size = (chat.place.w, (chat.place.h - top).max(1));
+                let at = |n: i32| (n as f32 * chat.scale).round() as i32;
+                // GTK counts in whole scales, which X11 has none of here.
+                let (w, h, edge) = (at(size.0), at(size.1), at(EDGE));
+                web.place((w, h), Some(at(top)), chat.scale);
+                web.keys(!chat.locked);
+                // The edges stay with the window under it, which is what they resize.
+                let inner = Rectangle {
+                    x: edge as i16,
+                    y: 0,
+                    width: (w - 2 * edge).max(1) as u16,
+                    height: (h - edge).max(1) as u16,
+                };
+                let inner = if chat.locked { all(w, h)[0] } else { inner };
+                for kind in [shape::SK::INPUT, shape::SK::BOUNDING] {
+                    c.shape_rectangles(shape::SO::SET, kind, ClipOrdering::UNSORTED, page, 0, 0, &[inner])?;
+                }
+            }
         }
-        if !self.blends && !damage.is_empty() {
+        if !self.blends && !damage.is_empty() && self.page.is_none() {
             let spans = cut(&chat.paint.canvas);
             c.shape_rectangles(
                 shape::SO::SET,
@@ -146,6 +167,9 @@ impl Window<'_> {
             c.map_window(id)?;
             self.mapped = true;
             damage = vec![chat.paint.canvas.area()];
+        }
+        if self.page.is_some() && chat.locked {
+            damage.clear();
         }
         for part in damage {
             // A request holds 256 KB.
@@ -175,6 +199,13 @@ impl Window<'_> {
 }
 
 pub(crate) fn run(chat: &mut Chat) -> Result {
+    if chat.paint.web {
+        chat.web = Web::open(c"x11");
+        if chat.web.is_none() {
+            say(json!({"unavailable": "engine"}));
+            return Ok(());
+        }
+    }
     let (c, index) = x11rb::connect(None)?;
     let c = &c;
     let root = &c.setup().roots[index];
@@ -248,6 +279,14 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
     let cursors = Cursors::new(c, index, &database)?.reply()?;
     let mut pointer = "";
 
+    let page = chat.web.as_ref().map(Web::xid);
+    if let Some(page) = page {
+        c.reparent_window(page, id, 0, 0)?.check()?;
+        chat.open_page()?;
+    }
+    // Who had the keyboard before the page.
+    let mut before = None;
+
     let blends = c.get_selection_owner(compositor)?.reply()?.owner != 0;
     let mut window = Window {
         c,
@@ -256,6 +295,7 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
         blends,
         mapped: false,
         placed: None,
+        page,
     };
     let mut origin = (0, 0);
     let mut screen = None;
@@ -336,10 +376,28 @@ pub(crate) fn run(chat: &mut Chat) -> Result {
         }
         if chat.ready() {
             let frame = chat.frame();
-            if frame.empty {
+            if frame.empty && page.is_none() {
                 window.hide()?;
             } else {
                 window.show(chat, origin, &frame.damage)?;
+            }
+        }
+        if let (Some(page), Some(web)) = (page, &chat.web) {
+            // The window manager doesn't know this window, so it never gives it the keyboard.
+            if web.pressed() && !chat.locked {
+                let had = c.get_input_focus()?.reply()?.focus;
+                if had != page {
+                    before = Some(had);
+                    c.set_input_focus(InputFocus::PARENT, page, x11rb::CURRENT_TIME)?;
+                }
+            }
+            if let Some(had) = before.filter(|_| chat.locked) {
+                before = None;
+                if c.get_input_focus()?.reply()?.focus == page {
+                    // It may be gone by now, which is no error of ours.
+                    c.set_input_focus(InputFocus::POINTER_ROOT, had, x11rb::CURRENT_TIME)?
+                        .ignore_error();
+                }
             }
         }
         c.flush()?;

@@ -8,6 +8,10 @@ mod row;
 mod text;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+mod web;
+#[cfg(windows)]
+mod webview;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
@@ -29,6 +33,8 @@ const MOST: i32 = 1600;
 const CENTER: i32 = 65535;
 /// How near an edge of the screen the window goes to it by itself.
 const NEAR: i32 = 10;
+/// Around a web page, this much is ours while it is unlocked: the edges that resize it.
+const EDGE: i32 = 5;
 
 /// Where the window is on its screen, in points (a pixel at 100%).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -78,6 +84,12 @@ struct Chat {
     locked: bool,
     screen: String,
     capture: bool,
+    /// What the web page of this window is, when it shows one.
+    page: Value,
+    #[cfg(target_os = "linux")]
+    web: Option<web::Web>,
+    #[cfg(windows)]
+    web: Option<webview::Web>,
     paint: Paint,
     dirty: bool,
     /// Under the user's hand: not held back.
@@ -111,6 +123,8 @@ impl Chat {
             locked: true,
             screen: String::new(),
             capture: false,
+            page: Value::Null,
+            web: None,
             paint: Paint::new(assets),
             dirty: true,
             urgent: false,
@@ -124,6 +138,13 @@ impl Chat {
 
     fn command(&mut self, mut v: Value) {
         if v["shot"] == true {
+            if let Some(web) = &self.web {
+                #[cfg(target_os = "linux")]
+                return web.shot();
+                // SAFETY: on the window's own thread, as everything of it.
+                #[cfg(windows)]
+                return unsafe { web.shot() };
+            }
             return say(json!({"shot": self.paint.shot()}));
         }
         if let Some(files) = v.get("files") {
@@ -149,6 +170,7 @@ impl Chat {
             self.capture = o["excludeCapture"] == true;
             self.screen = o["screen"].as_str().unwrap_or_default().into();
             self.paint.configure(&v);
+            self.page = v["page"].take();
             self.urgent = true;
         }
         if v["line"].is_object() {
@@ -156,6 +178,15 @@ impl Chat {
             self.paint.add(v["line"].take(), age);
         }
         self.dirty = true;
+    }
+
+    /// Gives the engine what the page should be.
+    #[cfg(target_os = "linux")]
+    fn open_page(&mut self) -> Result {
+        match &mut self.web {
+            Some(web) if !self.page.is_null() => web.configure(&self.page),
+            _ => Ok(()),
+        }
     }
 
     /// Whether there is something to draw, now.
@@ -181,6 +212,15 @@ impl Chat {
         (self.dirty, self.urgent) = (false, false);
         self.place.fit(self.bounds);
         let area = paint::pixels(self.place, self.scale);
+        if self.locked && self.paint.web {
+            // The page is all there is.
+            self.paint.resize(1, 1, self.scale);
+            self.until = None;
+            return Frame {
+                empty: true,
+                ..Default::default()
+            };
+        }
         self.paint.resize(area.w, area.h, self.scale);
         let frame = self.paint.draw();
         self.until = frame.next;
@@ -379,8 +419,13 @@ fn wait(chat: &mut Chat, fd: i32) -> Result<bool> {
         revents: 0,
     });
     let read = !chat.input.buffer().is_empty();
-    // SAFETY: three descriptors, alive through the call.
-    if unsafe { libc::poll(fds.as_mut_ptr(), 3, if read || due { 0 } else { -1 }) } < 0 {
+    let long = if read || due { 0 } else { -1 };
+    let done = match &mut chat.web {
+        Some(web) => web.poll(&mut fds, long),
+        // SAFETY: three descriptors, alive through the call.
+        None => unsafe { libc::poll(fds.as_mut_ptr(), 3, long) },
+    };
+    if done < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error.into());
@@ -396,12 +441,8 @@ fn wait(chat: &mut Chat, fd: i32) -> Result<bool> {
             // The core closed or is gone, and the window goes with it.
             std::process::exit(0)
         }
-        if let Some(data) = line.strip_prefix('@') {
-            chat.paint.page(data.trim_end())?;
-            chat.dirty = true;
-        } else {
-            chat.command(serde_json::from_str(&line)?);
-        }
+        chat.command(serde_json::from_str(&line)?);
+        chat.open_page()?;
     }
     Ok(fds[0].revents != 0)
 }

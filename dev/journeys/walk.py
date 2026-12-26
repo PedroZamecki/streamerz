@@ -194,13 +194,12 @@ class Walk:
         if self.app.poll() is None:
             self.fail("Did not quit normally")
             stop(self.app)
-        # Only the new process group started above. Include children reparented on exit.
-        try:
-            os.killpg(self.app.pid, 0)
-        except ProcessLookupError:
-            pass
-        else:
-            self.fail("Process left after exit")
+        # Only the new process group started above. Include children reparented on exit, but not the ones that ended
+        # and wait for whoever runs this to say so.
+        left = sp.run(["ps", "-e", "-o", "pgid=,stat=,comm="], capture_output=True, text=True).stdout.split("\n")
+        left = [line.split(None, 2)[2] for line in left if line.split()[:1] == [str(self.app.pid)] and line.split()[1][0] != "Z"]
+        if left:
+            self.fail("Process left after exit: " + ", ".join(left))
             os.killpg(self.app.pid, signal.SIGKILL)
         for crash in self.home.rglob("crash-*.txt"):
             (self.folder / crash.name).write_bytes(crash.read_bytes())

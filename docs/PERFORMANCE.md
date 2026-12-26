@@ -255,6 +255,32 @@ lines, badges and moving emotes (5.3 its own), at 0.2% CPU.
 On the Windows laptop (Ryzen 5 5500U) it takes 17.1 MiB with ten lines and a moving emote (4.6 its own) at about 0.5% of
 one core, and nothing with no line.
 
+A locked chat with 15 lines at 400x480, release build, ten seconds each, old and new running at the same time:
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Still | 0.00% | 0.00% |
+| 20 messages a second | 1.20% | 0.91% |
+| A moving emote | 0.08% | 0.08% |
+| Memory (MiB) | 12.4 | 12.4 |
+
+The rest of a message is its words (4 µs each), and copying the lines that moved up. Moving the window draws nothing:
+the desktop is only told its new place.
+
+A web page (`python3 -P dev/floating-web.py --costs`), with the engine's own processes:
+
+| | Copied as pictures (before) | On the screen by the graphics card (now) |
+| --- | ---: | ---: |
+| Still, Sway | 153 MB, 0.00% | 157 MB, 0.00% |
+| Moving, Sway | 154 MB, 25.6% at 21 frames a second | 166 MB, 4.3 to 5.6% at the screen's own pace |
+| Still, X11 | not measured | 203 MB, 0.00% |
+| Moving, X11 | not measured | 5.5 to 5.8% |
+| Moving, Hyprland at 125% | not measured | 7.1% |
+
+Most of the memory is the engine's own files, shared with other programs that use it: about 66 MB is the page's.
+Drawing in software saves 28 MB and costs 3 points of processor time more, so it isn't used. At 125% GTK draws the page
+at twice its size, which is where the difference on Hyprland comes from.
+
 Drawing GPUI in software (`--renderer pixman`) takes it to 170 MiB, native stays the same.
 
 So the settings are in GPUI and the chat is a small program of its own (`crates/streamerz-floating`).

@@ -1,8 +1,9 @@
 //! Windows: a layered window on top of the others, which never takes the focus, stays out of the taskbar and Alt+Tab,
 //! and lets every click through while locked. Its picture is in the computer's memory, so it is right with two
 //! graphics cards, and Windows puts it together with the game.
-use crate::paint::pixels;
+use crate::paint::{pixels, BAR};
 use crate::pixels::Area;
+use crate::webview::{self, Web};
 use crate::{say, Chat, Hold, Result};
 use serde_json::json;
 use std::io::BufRead;
@@ -175,6 +176,15 @@ impl Window {
         }
         let Some(sheet) = &self.sheet else { return Ok(()) };
         let moved = self.placed != Some(area);
+        if moved && self.shown && changed.is_empty() {
+            // Windows still has the picture: only the place is new.
+            let (x, y) = (screen.left + area.x, screen.top + area.y);
+            let how = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+            if SetWindowPos(self.hwnd, null_mut(), x, y, 0, 0, how) != 0 {
+                self.placed = Some(area);
+                return Ok(());
+            }
+        }
         if !changed.is_empty() || moved || !self.shown {
             // What the last frame gave to Windows has to be read before the memory changes.
             GdiFlush();
@@ -261,9 +271,17 @@ pub(crate) fn run(mut chat: Chat) -> Result {
             ..Default::default()
         };
         RegisterClassW(&class);
+        if chat.paint.web {
+            chat.web = Web::open();
+            if chat.web.is_none() {
+                return webview::missing();
+            }
+        }
         let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         let none = null_mut();
-        let hwnd = CreateWindowExW(style, name, name, WS_POPUP, 0, 0, 1, 1, none, none, instance, null());
+        // Owned by the page, it stays above it.
+        let owner = chat.web.as_ref().map_or(none, Web::hwnd);
+        let hwnd = CreateWindowExW(style, name, name, WS_POPUP, 0, 0, 1, 1, owner, none, instance, null());
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -325,6 +343,27 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                         return Ok(());
                     }
                     let frame = chat.frame();
+                    let area = pixels(chat.place, chat.scale);
+                    if let Some(web) = &mut chat.web {
+                        let bar = if chat.locked {
+                            0
+                        } else {
+                            (BAR as f32 * chat.scale).round() as i32
+                        };
+                        let (left, top) = (m.area.left + area.x, m.area.top + area.y);
+                        let at = RECT {
+                            left,
+                            top: top + bar,
+                            right: left + area.w,
+                            bottom: top + area.h.max(bar + 1),
+                        };
+                        if !web.place(at, chat.locked, chat.capture) {
+                            window.hide();
+                            say(json!({"unavailable": "capture"}));
+                            return Ok(());
+                        }
+                        web.configure(&chat.page);
+                    }
                     if frame.empty {
                         window.hide();
                     } else {
@@ -347,6 +386,12 @@ pub(crate) fn run(mut chat: Chat) -> Result {
             if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
                 return Ok(());
             }
+            // The page has windows and timers of its own on this thread.
+            if msg.hwnd != hwnd && !msg.hwnd.is_null() {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            }
             match msg.message {
                 WM_TIMER if msg.wParam == 1 => {
                     (chat.dirty, chat.until) = (true, None);
@@ -361,6 +406,9 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                     chat.dirty = true;
                 }
                 FRONT => {
+                    if let Some(web) = &chat.web {
+                        web.top();
+                    }
                     if window.shown {
                         window.top();
                     }
@@ -399,6 +447,9 @@ pub(crate) fn run(mut chat: Chat) -> Result {
                 }
                 _ => {
                     DispatchMessageW(&msg);
+                    if IsWindow(hwnd) == 0 {
+                        return Ok(());
+                    }
                 }
             }
         }
