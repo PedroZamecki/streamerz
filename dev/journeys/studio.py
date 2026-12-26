@@ -47,8 +47,9 @@ async def source(port):
 def overlay(w):
     first(w)
     w.click("Overlays", "The empty page offers ready-made examples.", "Examples")
-    w.click("Examples", "A list of templates includes Clock.", "Clock")
-    w.click("Clock", "Clock is selected with a preview and an Add to OBS button.", "Add to OBS")
+    w.click("Examples", "Clock is selected with a description and an Add to OBS button.", "Clock")
+    if not w.has("Add to OBS"):
+        raise RuntimeError("Clock has no Add to OBS button")
     w.click("Add to OBS", "A confirmation names the Live scene and the local server.", "Cancel")
     w.click("Add to OBS", "The example is added and OBS receives the Clock browser source.",
             lambda: not w.has("Cancel"), role="Button")

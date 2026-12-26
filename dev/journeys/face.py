@@ -44,7 +44,7 @@ def face(w):
     repo = w.home / "streamerz-obs"
     (repo / "scripts").mkdir(parents=True)
     (repo / "CMakeLists.txt").touch()
-    script = f"raise SystemExit({FAILURE!r})" if case == "face-failure" else BUILD
+    script = f"import time\ntime.sleep(.8)\nraise SystemExit({FAILURE!r})" if case == "face-failure" else BUILD
     (repo / "scripts/build-face.py").write_text(script)
     module = w.home / "obs-studio/plugins/streamerz-face/bin/64bit/streamerz-face.so"
     if case != "face-absent":

@@ -82,6 +82,9 @@ how it comes back. For every feature, fix and review:
 
 ## Writing and UI
 
+- A visible change is done only after you run its journey, look at and judge the pictures,
+  and show the changed parts to the user (see docs/JOURNEYS.md).
+
 - Follow `docs/UI.md` for every UI change. Treat its page, list, form, dialog and verification patterns as
   required; update the pattern alongside an approved change to the design.
 - Text (UI, log lines, messages, docs, commits, PRs): short, plain and natural, as a person would write

@@ -58,7 +58,7 @@ class Walk:
 
         def connect():
             if self.app.poll() is not None:
-                raise RuntimeError("Streamerz exited at startup")
+                raise RuntimeError(f"Streamerz exited with code {self.app.returncode}")
             try:
                 return harness.Ws(expected_name=name)
             except ConnectionRefusedError:
@@ -89,15 +89,15 @@ class Walk:
             self.ws = wait(self.connect, 4)
             return self.ask("StreamerzUi", do=command)["result"]
 
-    def entries(self):
-        return json.loads(self.ui("bounds") or "[]")
+    def entries(self, label):
+        return json.loads(self.ui("bounds " + label) or "[]")
 
     def has(self, label):
-        return any(e["label"] == label for e in self.entries())
+        return any(e["label"] == label for e in self.entries(label))
 
     def at(self, label, index=0, role=None):
         def find():
-            rows = [e for e in self.entries() if e["label"] == label and e["enabled"]
+            rows = [e for e in self.entries(label) if e["label"] == label and e["enabled"]
                     and (not role or role in e["role"])]
             if rows and -len(rows) <= index < len(rows):
                 e = rows[index]
@@ -125,7 +125,8 @@ class Walk:
                 wait(until, seconds)
             except TimeoutError:
                 raise RuntimeError("No result, or still busy. " + self.step["see"]) from None
-        time.sleep(.14)
+        # Let the dialog transition finish after the separate first-response measurement.
+        time.sleep(.35)
         self.picture()
         if self.app.poll() is not None:
             raise RuntimeError("Streamerz exited unexpectedly")
@@ -161,7 +162,7 @@ class Walk:
             raise RuntimeError(f"{label} is outside the screen")
         self.desk.hand("to", x, y)
         time.sleep(.1)
-        self.respond(lambda: (self.desk.hand("down"), self.desk.hand("up")))
+        self.respond(lambda: self.desk.run("xdotool", "mousedown", "1", "mouseup", "1"))
         self.check(until, seconds)
 
     def type(self, label, value):
@@ -178,7 +179,7 @@ class Walk:
         self.begin("Click Quit", "Streamerz and its windows disappear. No process stays behind.")
         self.desk.hand("to", *self.at("Quit"))
         time.sleep(.1)
-        self.respond(lambda: (self.desk.hand("down"), self.desk.hand("up")))
+        self.respond(lambda: self.desk.run("xdotool", "mousedown", "1", "mouseup", "1"))
         if self.app.wait(6):
             self.fail("Abnormal exit")
         time.sleep(.3)
