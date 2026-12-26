@@ -237,6 +237,7 @@ module otherwise. "Display" needs a hidden X display.
 | `stress.py` | The busiest public chats against two independent readers | Network |
 | `crash.py` | Crashes a release build and sees it come back | Display |
 | `face-page.py` | The Face filters page beside a stand-in OBS: looks on and off, their options, OBS closing and coming back | Display, `dev-ui` build |
+| `test-face-module.py` | The face filters end to end: Streamerz, a private OBS and the real add-on on a camera with a drawn head, and OBS crashing in the middle | OBS, a streamerz-obs test build |
 | `stream-cost.py` | What the Stream page costs beside a live OBS | Real graphics card, OBS |
 | `test-lighter.py` | Overlay pages made into films and put back, and what OBS saves | OBS |
 | `test-obs-module.py` | The OBS module inside a private OBS | Display, OBS |
