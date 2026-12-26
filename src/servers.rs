@@ -152,8 +152,10 @@ pub async fn run(e: Rc<Engine>) {
     let mut running: [Option<tokio::task::AbortHandle>; 3] = Default::default();
     let mut extra: Vec<tokio::task::AbortHandle> = Vec::new();
     let mut custom_error_keys: Vec<String> = Vec::new();
-    let mut last = None;
-    let mut last_extra = None;
+    let mut last_ws: Option<WsSettings> = None;
+    let mut last_http: Option<HttpSettings> = None;
+    let mut last_udp: Option<UdpSettings> = None;
+    let mut last_extra: Option<(Vec<crate::model::Obj>, Vec<crate::model::Obj>)> = None;
     let mut deck: Option<(crate::streamdeck::Settings, Option<tokio::task::AbortHandle>)> = None;
     // The sound outputs are followed only while an action listens for Sound Device Changed.
     let mut devices: Option<tokio::task::AbortHandle> = None;
@@ -173,8 +175,21 @@ pub async fn run(e: Rc<Engine>) {
             _ => {}
         }
         // The Stream Deck plugin's server: on only when turned on, restarted when its settings change.
-        let now_deck = rx.borrow().stream_deck.clone();
-        if deck.as_ref().map(|d| &d.0) != Some(&now_deck) || (retry & RETRY_STREAM_DECK) != 0 {
+        let (next_deck, next_extra, next_ws, next_http, next_udp) = {
+            let c = rx.borrow_and_update();
+            let next_deck = (deck.as_ref().map(|d| &d.0) != Some(&c.stream_deck) || (retry & RETRY_STREAM_DECK) != 0)
+                .then(|| c.stream_deck.clone());
+            let next_extra = last_extra
+                .as_ref()
+                .is_none_or(|(conns, srvs)| *conns != c.websockets.connections || *srvs != c.websockets.servers)
+                .then(|| (c.websockets.connections.clone(), c.websockets.servers.clone()));
+            let ws_now = c.websockets.listener_settings();
+            let next_ws = (last_ws.as_ref() != Some(&ws_now) || (retry & RETRY_WS) != 0).then_some(ws_now);
+            let next_http = (last_http.as_ref() != Some(&c.http) || (retry & RETRY_HTTP) != 0).then(|| c.http.clone());
+            let next_udp = (last_udp.as_ref() != Some(&c.udp) || (retry & RETRY_UDP) != 0).then(|| c.udp.clone());
+            (next_deck, next_extra, next_ws, next_http, next_udp)
+        };
+        if let Some(now_deck) = next_deck {
             if let Some(h) = deck.take().and_then(|d| d.1) {
                 h.abort();
             }
@@ -186,72 +201,59 @@ pub async fn run(e: Rc<Engine>) {
                 .then(|| tokio::task::spawn_local(crate::streamdeck::run(e.clone(), now_deck.clone())).abort_handle());
             deck = Some((now_deck, h));
         }
-        let now_extra = {
-            let c = rx.borrow();
-            (c.websockets.connections.clone(), c.websockets.servers.clone())
-        };
-        if last_extra.as_ref() != Some(&now_extra) {
+        if let Some(now_extra) = next_extra {
             for h in extra.drain(..) {
                 h.abort();
             }
             for key in custom_error_keys.drain(..) {
                 crate::error::clear_active(&key);
             }
-            let (clients, servers) = now_extra.clone();
-            for c in clients.into_iter().filter(|c| flag(c, "autoConnect")) {
+            for c in now_extra.0.iter().filter(|c| flag(c, "autoConnect")).cloned() {
                 extra.push(tokio::task::spawn_local(ws_client(e.clone(), c)).abort_handle());
             }
-            for s in servers.into_iter().filter(|s| flag(s, "autoStart")) {
+            for s in now_extra.1.iter().filter(|s| flag(s, "autoStart")).cloned() {
                 custom_error_keys.push(format!("server.custom:{}", field(&s, "name")));
                 extra.push(tokio::task::spawn_local(custom_server(e.clone(), s)).abort_handle());
             }
             last_extra = Some(now_extra);
         }
-        let now = {
-            let c = rx.borrow_and_update();
-            (c.websockets.listener_settings(), c.http.clone(), c.udp.clone())
-        };
-        let (ws, http, udp) = now.clone();
-        if last
-            .as_ref()
-            .map(|previous: &(WsSettings, HttpSettings, UdpSettings)| &previous.0)
-            != Some(&ws)
-            || (retry & RETRY_WS) != 0
-        {
+        if let Some(ws) = next_ws {
             if let Some(task) = running[0].take() {
                 task.abort();
             }
             if ws.auto_start {
-                running[0] = Some(tokio::task::spawn_local(websocket(e.clone(), ws)).abort_handle());
+                running[0] = Some(tokio::task::spawn_local(websocket(e.clone(), ws.clone())).abort_handle());
             } else {
                 crate::error::clear_active("server.websocket");
             }
+            last_ws = Some(ws);
         }
-        if last.as_ref().map(|previous| &previous.1) != Some(&http) || (retry & RETRY_HTTP) != 0 {
+        if let Some(http) = next_http {
             if let Some(task) = running[1].take() {
                 task.abort();
-                if let Some(previous) = last.as_ref() {
-                    http_waiters(&previous.1.address, previous.1.port, false);
+                if let Some(previous) = last_http.as_ref() {
+                    http_waiters(&previous.address, previous.port, false);
                 }
             }
             if http.auto_start {
-                running[1] = Some(tokio::task::spawn_local(http_server(e.clone(), http)).abort_handle());
+                running[1] = Some(tokio::task::spawn_local(http_server(e.clone(), http.clone())).abort_handle());
             } else {
                 crate::core::status::clear_failure("http");
                 crate::error::clear_active("server.http");
             }
+            last_http = Some(http);
         }
-        if last.as_ref().map(|previous| &previous.2) != Some(&udp) || (retry & RETRY_UDP) != 0 {
+        if let Some(udp) = next_udp {
             if let Some(task) = running[2].take() {
                 task.abort();
             }
             if udp.auto_start {
-                running[2] = Some(tokio::task::spawn_local(udp_server(e.clone(), udp)).abort_handle());
+                running[2] = Some(tokio::task::spawn_local(udp_server(e.clone(), udp.clone())).abort_handle());
             } else {
                 crate::error::clear_active("server.udp");
             }
+            last_udp = Some(udp);
         }
-        last = Some(now);
         // Opt-in: listens only while a Hotkey Press (or Mouse Click) trigger is used.
         e.hotkeys_sync();
         // Opt-in: the process list is watched only while Process Started or Stopped is used.
@@ -1333,15 +1335,17 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
             }
         }
         "StreamerzOverlays" => {
-            let files: Vec<Value> = crate::overlays::list(&e.config())
-                .into_iter()
-                .map(|(g, f)| json!({"group": g, "file": f, "url": crate::overlays::url(&e.config(), &g, &f)}))
-                .collect();
+            let (base, files) = {
+                let c = e.config();
+                let base = crate::overlays::base(&c);
+                let files: Vec<Value> = crate::overlays::list(&c)
+                    .into_iter()
+                    .map(|(g, f)| json!({"group": g, "file": f, "url": crate::overlays::url_at(&base, &g, &f)}))
+                    .collect();
+                (base, files)
+            };
             let topics = e.overlay_topics();
-            ok(
-                &id,
-                json!({"overlays": files, "topics": topics, "base": crate::overlays::base(&e.config())}),
-            )
+            ok(&id, json!({"overlays": files, "topics": topics, "base": base}))
         }
         "StreamerzSound" => match crate::sound::request(req) {
             Ok(v) => ok(&id, v),
@@ -1935,18 +1939,44 @@ fn authoring_for(e: &Rc<Engine>, req: &Value, private_pipe: bool) -> Result<Valu
     );
     match req.get("request").and_then(Value::as_str).unwrap_or("") {
         "StreamerzGet" => {
-            let mut all = list(&e.config());
+            let c = e.config();
             if want_id.is_empty() && want_name.is_empty() {
+                let mut all = list(&c);
                 for item in &mut all {
                     redact(item);
                 }
                 return Ok(json!({ "items": all }));
             }
-            all.into_iter()
-                .find(|v| {
-                    (!want_id.is_empty() && key(v, "id") == want_id)
-                        || (!want_name.is_empty() && key(v, "name") == want_name)
+            let found = if what == "action" {
+                c.actions.actions.iter().find_map(|a| {
+                    let hit =
+                        (!want_id.is_empty() && a.id == want_id) || (!want_name.is_empty() && a.name == want_name);
+                    if !hit {
+                        return None;
+                    }
+                    if crate::groups::group_protected(&c, &a.group) {
+                        Some(crate::groups::public_action(a))
+                    } else {
+                        serde_json::to_value(a).ok()
+                    }
                 })
+            } else {
+                let items = crate::automation::entities::items(&c, what).unwrap_or_else(|| match what {
+                    "command" => &c.commands,
+                    "timer" => &c.timers,
+                    "group" => &c.groups,
+                    _ => &c.actions.queues,
+                });
+                items
+                    .iter()
+                    .find(|m| {
+                        (!want_id.is_empty() && field(m, "id") == want_id)
+                            || (!want_name.is_empty() && field(m, "name") == want_name)
+                    })
+                    .cloned()
+                    .map(Value::Object)
+            };
+            found
                 .map(|mut v| {
                     redact(&mut v);
                     json!({ "item": v })
@@ -3139,10 +3169,12 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
     // The request must arrive in 10 seconds; an overlay's live feed then stays open as long as it wants.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let late = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let mut scanned = 0usize;
     let head_end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i;
+        if let Some(i) = buf[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scanned + i;
         }
+        scanned = buf.len().saturating_sub(3);
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Ok(());
         }
@@ -3169,10 +3201,13 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
             .find(|(n, _)| n.trim().eq_ignore_ascii_case(k))
             .map(|(_, v)| v.trim())
     };
-    let allowed = e.config().websockets.allowed_origins.clone();
     // Webhooks (donations, Kick) come from servers, which send no Origin; browsers are checked.
     let origin = h("origin");
-    if !origin_ok(origin, h("sec-fetch-site"), &allowed) {
+    let ok_origin = {
+        let c = e.config();
+        origin_ok(origin, h("sec-fetch-site"), &c.websockets.allowed_origins)
+    };
+    if !ok_origin {
         crate::warn(format!(
             "HTTP server: refused a browser page from {}",
             origin.unwrap_or("another website")
@@ -3294,21 +3329,27 @@ async fn http_json_response(
         418 => "I'm a teapot",
         _ => "Internal Server Error",
     };
+    use std::fmt::Write as _;
     let body = json.map(|v| crate::model::to_json(&v, false)).unwrap_or_default();
-    let mut out = format!(
+    let mut out = String::with_capacity(256);
+    let _ = write!(
+        out,
         "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\nVary: Origin\r\nContent-Length: {}\r\n",
         body.len()
     );
     if !body.is_empty() {
-        out += "Content-Type: application/json\r\n";
+        out.push_str("Content-Type: application/json\r\n");
     }
     if let Some(origin) = origin {
-        out += &format!("Access-Control-Allow-Origin: {origin}\r\n");
+        let _ = write!(out, "Access-Control-Allow-Origin: {origin}\r\n");
     }
     if let Some(method) = preflight_method {
-        out += &format!("Access-Control-Allow-Methods: {method}\r\nAccess-Control-Allow-Headers: Content-Type\r\n");
+        let _ = write!(
+            out,
+            "Access-Control-Allow-Methods: {method}\r\nAccess-Control-Allow-Headers: Content-Type\r\n"
+        );
     }
-    out += "\r\n";
+    out.push_str("\r\n");
     tcp.write_all(out.as_bytes()).await?;
     tcp.write_all(&body).await?;
     tcp.shutdown().await
@@ -5565,6 +5606,67 @@ mod tests {
             assert_eq!(wrong["status"], "error");
             crate::roles::clear("tiktok");
             crate::core::moderation_tiktok::simulate_rights("", false, false);
+        });
+    }
+
+    #[test]
+    fn streamerz_get_single_item_matches_list_with_redaction() {
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({
+                "actions": [
+                    {"id": "a1", "name": "First", "enabled": true, "group": "G", "triggers": [], "subActions": []},
+                    {"id": "a2", "name": "Second", "enabled": false, "group": "G", "triggers": [], "subActions": []}
+                ]
+            }));
+            e.change(|c| {
+                c.commands.push(
+                    json!({"id": "c1", "name": "!hi", "enabled": true})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                c.obs.connections.push(
+                    json!({"id": "obs1", "name": "Main", "password": "secret-pw"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            });
+            let by_id = authoring_for(
+                &e,
+                &json!({"request": "StreamerzGet", "what": "action", "itemId": "a2"}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(by_id["item"]["name"], "Second");
+            let by_name = authoring_for(
+                &e,
+                &json!({"request": "StreamerzGet", "what": "command", "name": "!hi"}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(by_name["item"]["id"], "c1");
+            let obs_public = authoring_for(
+                &e,
+                &json!({"request": "StreamerzGet", "what": "obs_connection", "itemId": "obs1"}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(obs_public["item"]["password"], "[redacted]");
+            let obs_private = authoring_for(
+                &e,
+                &json!({"request": "StreamerzGet", "what": "obs_connection", "itemId": "obs1"}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(obs_private["item"]["password"], "secret-pw");
+            assert!(authoring_for(
+                &e,
+                &json!({"request": "StreamerzGet", "what": "action", "itemId": "missing"}),
+                false
+            )
+            .is_err());
         });
     }
 }
