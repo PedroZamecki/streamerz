@@ -174,6 +174,29 @@ fn every_kind_of_line_is_drawn_at_any_width_and_scale() {
 }
 
 #[test]
+fn a_damaged_picture_leaves_its_name_and_a_good_one_takes_its_place() {
+    let folder = std::env::temp_dir().join(format!("streamerz-floating-damaged-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (good, cut) = (folder.join("good.png"), folder.join("cut.png"));
+    let red = image::RgbaImage::from_pixel(28, 28, image::Rgba([255, 0, 0, 255]));
+    red.save_with_format(&good, image::ImageFormat::Png).unwrap();
+    let whole = std::fs::read(&good).unwrap();
+    std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+    let reds = |file: &std::path::Path| {
+        let mut paint = paint(json!({"seconds": 300}));
+        let line = json!({"platform": "twitch", "user": "Sam", "parts": [{"e": "Wave", "u": "https://w"}], "files": {"https://w": null}});
+        paint.add(line, Duration::ZERO);
+        assert!(!paint.draw().empty);
+        paint.files(&json!({"https://w": file}));
+        assert!(!paint.draw().empty);
+        paint.canvas.px.chunks(4).filter(|px| *px == [0, 0, 255, 255]).count()
+    };
+    assert!(reds(&good) > 300);
+    assert_eq!(reds(&cut), 0);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_moving_emote_draws_its_own_pixels_only() {
     let folder = std::env::temp_dir().join(format!("streamerz-floating-emote-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();

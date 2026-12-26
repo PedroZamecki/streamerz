@@ -262,9 +262,13 @@ pub fn sync(e: &Rc<Engine>) {
     let engine = e.clone();
     let task = tokio::task::spawn_local(async move {
         let mut retries = 0;
+        let mut recent = Recent::default();
+        for (age, line) in engine.chat_since(u64::from(changes.borrow().seconds) * 1000) {
+            recent.add(crate::fmt::now_ms().saturating_sub(age), line);
+        }
         loop {
             let start = std::time::Instant::now();
-            let result = session(&engine, &mut changes, &mut shots).await;
+            let result = session(&engine, &mut changes, &mut shots, &mut recent).await;
             engine.unlisten(LISTENER);
             if let Some(live) = engine.floating.borrow_mut().as_mut() {
                 live.info = Value::Null
@@ -301,6 +305,29 @@ pub fn sync(e: &Rc<Engine>) {
         shot,
         info: Value::Null,
     }));
+}
+
+/// The last lines, hidden ones too: a window that starts again, or now shows more, gets those still worth their
+/// seconds. Kept only while it is on, as the chat itself may keep no history.
+#[derive(Default)]
+struct Recent(std::collections::VecDeque<(u64, Value)>);
+impl Recent {
+    const MOST: usize = 40;
+    fn add(&mut self, at: u64, line: Value) {
+        if self.0.len() == Self::MOST {
+            self.0.pop_front();
+        }
+        self.0.push_back((at, line));
+    }
+    /// A message, all of a person's or all of a platform's, as the removal says.
+    fn remove(&mut self, gone: &Value) {
+        let ids = ["msgId", "userId"].map(|key| (key, gone[key].as_str().unwrap_or_default()));
+        let all = ids.iter().all(|(_, id)| id.is_empty());
+        self.0.retain(|(_, line)| {
+            line["platform"] != gone["platform"]
+                || !(all || ids.iter().any(|(key, id)| !id.is_empty() && line[*key] == *id))
+        });
+    }
 }
 
 type Failure = Box<dyn std::error::Error>;
@@ -412,6 +439,7 @@ async fn session(
     e: &Rc<Engine>,
     changes: &mut watch::Receiver<Settings>,
     shots: &mut mpsc::Receiver<oneshot::Sender<Value>>,
+    recent: &mut Recent,
 ) -> Result<&'static str, Failure> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     #[cfg(windows)]
@@ -440,8 +468,13 @@ async fn session(
     loop {
         if std::mem::take(&mut again) {
             write(&mut pipe, json!({"clear":true})).await?;
-            for (age, line) in e.chat_since(u64::from(opts.seconds) * 1000) {
-                if let Some(line) = ready(e, &opts, line, &mut missing) {
+            let now = crate::fmt::now_ms();
+            for (at, line) in &recent.0 {
+                let age = now.saturating_sub(*at);
+                if age >= u64::from(opts.seconds) * 1000 {
+                    continue;
+                }
+                if let Some(line) = ready(e, &opts, line.clone(), &mut missing) {
                     write(&mut pipe, json!({"line":line,"age":age})).await?;
                 }
             }
@@ -501,8 +534,13 @@ async fn session(
                 let mut v:Value=serde_json::from_str(&event)?;
                 queue.sent();
                 let line=v["data"].take();
-                if v["event"]["type"]=="Removed"{write(&mut pipe,json!({"remove":line})).await?;}
-                else if let Some(line)=ready(e,&opts,line,&mut missing){
+                if v["event"]["type"]=="Removed"{
+                    recent.remove(&line);
+                    write(&mut pipe,json!({"remove":line})).await?;
+                    continue;
+                }
+                recent.add(crate::fmt::now_ms(),line.clone());
+                if let Some(line)=ready(e,&opts,line,&mut missing){
                     write(&mut pipe,json!({"line":line})).await?;
                 }
             }
@@ -587,6 +625,26 @@ mod tests {
         let mut names: Vec<&str> = missing.iter().map(String::as_str).collect();
         names.sort();
         assert_eq!(names, ["a", "b", "c", "g", "o", "p", "u"]);
+    }
+
+    #[test]
+    fn floating_chat_keeps_few_lines_and_none_that_was_removed() {
+        let mut recent = Recent::default();
+        for n in 0..50 {
+            let platform = ["twitch", "kick"][n % 2];
+            recent.add(
+                n as u64,
+                json!({"platform":platform,"msgId":n.to_string(),"userId":(n % 5).to_string()}),
+            );
+        }
+        assert_eq!((recent.0.len(), recent.0[0].0), (40, 10));
+        recent.remove(&json!({"platform":"twitch","msgId":"12","userId":""}));
+        recent.remove(&json!({"platform":"twitch","msgId":"13","userId":""}));
+        assert_eq!(recent.0.len(), 39);
+        recent.remove(&json!({"platform":"kick","msgId":"","userId":"3"}));
+        assert_eq!(recent.0.len(), 35);
+        recent.remove(&json!({"platform":"twitch","msgId":"","userId":""}));
+        assert!(recent.0.iter().all(|(_, line)| line["platform"] == "kick") && !recent.0.is_empty());
     }
 
     #[test]

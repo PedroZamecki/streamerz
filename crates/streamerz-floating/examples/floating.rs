@@ -7,7 +7,10 @@ use std::borrow::Cow;
 mod lucide;
 
 fn asset(path: &str) -> Option<Cow<'static, [u8]>> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
+    // Beside the program, for one taken to another computer. Else where it was built.
+    let beside = std::env::current_exe().ok()?.with_file_name("assets");
+    let built = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets"));
+    let root = if beside.is_dir() { &beside } else { built }.display().to_string();
     let path = match path.split_once('/')? {
         ("brands", name) => format!("{root}/icons/{name}"),
         ("icons", name) => {
