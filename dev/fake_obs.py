@@ -281,6 +281,8 @@ class FakeObsState:
         self.plugins: set[str] = parse_plugins(plugins)
         self.started_at = time.monotonic()
         self.face_layers: dict[str, list[dict[str, Any]]] = {}
+        self.face_camera: dict[str, int] = {}
+        self.face_quality = "automatic"
 
         self.studio_mode_enabled = False
         self.current_program_scene = "Live"
@@ -358,7 +360,7 @@ class FakeObsState:
             monitor="OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT",
         )
         self._add_input("Game Capture", "game_capture", {"capture_mode": "any_fullscreen"})
-        self._add_input("Camera", "v4l2_input", {"device_id": "/dev/video0", "width": 1280, "height": 720})
+        self._add_input("Camera", "v4l2_input", {"device_id": "drawn:dark", "width": 1280, "height": 720})
         self._add_input(
             "Overlay Clock",
             "browser_source",
@@ -1480,11 +1482,17 @@ class FakeObsState:
         op = data.get("op")
         if op == "looks":
             art = {"parts": [{"shape": "ball", "on": "forehead", "size": [2, 3, 1], "at": [5, 6, 0], "color": "#8b5a2b", "mirror": True}]}
-            return {"state": "ready", "looks": [{"id": data["look"], "art": json.dumps(art)}] if data.get("look") else []}
+            return {"state": "ready", "cameraTiming": True, "looks": [{"id": data["look"], "art": json.dumps(art)}] if data.get("look") else []}
         if op == "preview":
             return {"state": "ready", "size": 16, "rgb": base64.b64encode(bytes([90]) * 768).decode()}
         if data.get("source") not in self.inputs:
             return {"state": "no_input"}
+        # A camera that slowed down and stayed behind. The next look at it finds the slowing down turned off.
+        if op == "watch":
+            self.face_camera = {"cameraFps": 30 if self.face_camera else 15, "ageMs": 0 if self.face_camera else 433, "caughtMs": 0}
+        if op == "catch_up":
+            self.face_camera.update(ageMs=0, caughtMs=433)
+        self.face_quality = data.get("quality") or self.face_quality
         on = self.face_layers.setdefault(data["source"], [])
         new = [{**{k: v for k, v in layer.items() if k != "seconds"}, **({"left": layer["seconds"]} if layer.get("seconds") else {})}
                for layer in data.get("layers") or []]
@@ -1496,7 +1504,10 @@ class FakeObsState:
             on[:] = [old for old in on if old["key"] != data.get("key")]
         elif op == "off":
             on.clear()
-        return {"state": "ready", "layers": copy.deepcopy(on), "rate": 20 if on else 0, "workerUs": 6000 if on else 0, "faces": len(on[:1])}
+        sample = {**self.face_camera, "ageKnown": True, "obsFps": 30, "late": 0} if self.face_camera else {}
+        return {"state": "ready", "layers": copy.deepcopy(on), "rate": 20 if on else 0, "workerUs": 6000 if on else 0,
+                "faces": len(on[:1]), "quality": self.face_quality, "mic": "on",
+                "delayMs": 33 if on and self.face_quality == "glued" else 0, **sample}
 
     def _vendor_aitum_vertical(self, req: str, data: dict[str, Any]) -> dict[str, Any]:
         if req == "status":

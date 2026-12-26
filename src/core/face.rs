@@ -18,6 +18,8 @@ pub use streamerz_common::faces::{COLOURED, GROUPS, IDS, LOOKS};
 
 #[path = "face_design.rs"]
 pub mod design;
+#[path = "face_timing.rs"]
+pub mod timing;
 #[path = "face_try.rs"]
 pub mod try_on;
 
@@ -94,6 +96,12 @@ pub(super) struct State {
     pub install: Install,
     pub addon: Addon,
     pub cameras: Vec<String>,
+    /// The microphones of a connection, as name and id.
+    pub mics: Vec<(String, String)>,
+    pub mics_of: String,
+    pub supports_timing: bool,
+    /// The camera's pictures are being counted.
+    pub checking: bool,
     pub images: Vec<String>,
     /// The one the page shows.
     pub camera: String,
@@ -236,6 +244,7 @@ pub fn follow(engine: &Rc<Engine>) {
 
 /// OBS is back, or has other scenes now: what was on goes on again.
 pub fn returned(engine: &Rc<Engine>, connection: &str) {
+    timing::returned(engine, connection);
     state(|state| {
         for (key, on) in state.on.iter_mut() {
             if key.0 == connection {
@@ -263,7 +272,7 @@ async fn settle(engine: Rc<Engine>, key: Camera) {
         let mut request = json!({"op": "add", "layers": [], "events": events});
         let mut empty = on.layers.is_empty();
         if !on.told {
-            let there = match ask(&*port, &key, json!({"op": "status"})).await {
+            let there = match ask(&engine, &*port, &key, json!({"op": "status"})).await {
                 Ok(there) => there,
                 Err(Refused::Missing) => return,
                 Err(_) => continue,
@@ -285,7 +294,7 @@ async fn settle(engine: Rc<Engine>, key: Camera) {
         if empty && events == 0 {
             request = json!({"op": "off"});
         }
-        match ask(&*port, &key, request).await {
+        match ask(&engine, &*port, &key, request).await {
             Ok(_) => break,
             Err(Refused::Missing) => return,
             Err(_) => {}
@@ -339,7 +348,7 @@ async fn vendor(port: &dyn ObsPort, connection: &str, data: Value) -> Result<Val
 }
 
 /// Asks the module about one camera, and keeps what it says is on.
-async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value, Refused> {
+async fn ask(engine: &Engine, port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value, Refused> {
     data["source"] = key.1.clone().into();
     if matches!(data["op"].as_str(), Some("set" | "add")) {
         let quality = state(|state| state.quality.clone());
@@ -347,14 +356,14 @@ async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value,
             data["quality"] = quality.into();
         }
     }
-    let said = vendor(port, &key.0, data.clone()).await?;
+    let said = timing::ask(engine, port, key, &data).await?;
     state(|state| {
         state.addon = Addon::Ready;
         if data["op"] == "off" {
             state.on.remove(key);
             return;
         }
-        let status = data["op"] == "status";
+        let status = !matches!(data["op"].as_str(), Some("set" | "add" | "remove"));
         // What goes by itself isn't put on again later.
         let layers: Vec<Value> = said["layers"]
             .as_array()
@@ -379,8 +388,11 @@ async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value,
             state.on.remove(key);
         }
         if state.connection == key.0 && state.camera == key.1 {
-            state.cost = json!({"rate": said["rate"], "workerUs": said["workerUs"], "faces": said["faces"],
-                "quality": said["quality"], "delayMs": said["delayMs"], "retrying": said["state"] == "retrying"});
+            let slows = state.cost["slowsInTheDark"].clone();
+            state.cost = said.clone();
+            state.cost["layers"] = Value::Null;
+            state.cost["retrying"] = (said["state"] == "retrying").into();
+            state.cost["slowsInTheDark"] = slows;
         }
     });
     Ok(said)
@@ -389,9 +401,23 @@ async fn ask(port: &dyn ObsPort, key: &Camera, mut data: Value) -> Result<Value,
 /// What an answer may say of a camera: what is on it and what that costs.
 fn told(key: &Camera, said: &Value) -> Value {
     let layers: Vec<Value> = said["layers"].as_array().into_iter().flatten().map(view).collect();
-    json!({"connectionId": key.0, "camera": key.1, "layers": layers, "facesSeen": said["faces"].as_u64(),
+    let mut reply = json!({"connectionId": key.0, "camera": key.1, "layers": layers, "facesSeen": said["faces"].as_u64(),
         "quality": said["quality"], "cameraDelayMs": said["delayMs"], "looksPerSecond": said["rate"].as_u64(), "lookMicroseconds": said["workerUs"].as_u64(),
-        "processorPercent": percent(&said["rate"], &said["workerUs"]), "retrying": said["state"] == "retrying"})
+        "processorPercent": percent(&said["rate"], &said["workerUs"]), "retrying": said["state"] == "retrying"});
+    for (name, field) in [
+        ("cameraFps", "cameraFps"),
+        ("obsFps", "obsFps"),
+        ("behindMs", "ageMs"),
+        ("behindKnown", "ageKnown"),
+        ("caughtUpMs", "caughtMs"),
+        ("lateInOBS", "late"),
+        ("microphoneState", "mic"),
+    ] {
+        if !said[field].is_null() {
+            reply[name] = said[field].clone();
+        }
+    }
+    reply
 }
 
 /// How much of the whole processor the looking takes, in hundredths of a percent rounded to a tenth.
@@ -690,6 +716,7 @@ pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Val
     });
     let got = port.send_request(Some(&id), "GetInputList", json!({})).await?;
     let (mut cameras, mut images) = (Vec::new(), Vec::new());
+    let mics = timing::microphones(&got);
     for item in got["inputs"].as_array().into_iter().flatten() {
         let Some(name) = item["inputName"].as_str() else {
             continue;
@@ -703,8 +730,12 @@ pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Val
             _ => (),
         }
     }
+    let mut supports_timing = false;
     let addon = match vendor(&*port, &id, json!({"op": "looks"})).await {
-        Ok(_) => Addon::Ready,
+        Ok(answer) => {
+            supports_timing = answer["cameraTiming"] == true;
+            Addon::Ready
+        }
         Err(Refused::Missing) if installed() => Addon::Restart,
         Err(Refused::Missing) => Addon::Missing,
         Err(Refused::Said(why)) => return Err(why),
@@ -721,10 +752,16 @@ pub(super) async fn look_around(engine: &Rc<Engine>, wanted: &str) -> Result<Val
         }
         state.connection.clone_from(&id);
         state.addon = addon;
+        state.supports_timing = supports_timing;
         state.cameras.clone_from(&cameras);
         state.images.clone_from(&images);
+        state.mics.clone_from(&mics);
+        state.mics_of.clone_from(&id);
     });
-    Ok(json!({"connectionId": id, "cameras": cameras, "pictures": images, "addon": addon_word(addon)}))
+    let microphones: Vec<_> = mics.into_iter().map(|(name, _)| name).collect();
+    Ok(
+        json!({"connectionId": id, "cameras": cameras, "microphones": microphones, "pictures": images, "addon": addon_word(addon)}),
+    )
 }
 
 fn addon_word(addon: Addon) -> &'static str {
@@ -935,6 +972,19 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         _ => {}
     }
     let (port, key) = camera(engine, req).await?;
+    let action = matches!(op, "measure" | "keep_rate" | "catch_up");
+    let chosen = ["microphone", "smoothing", "maxDelayMs", "fixCamera"];
+    if action || chosen.iter().any(|field| !req[*field].is_null()) {
+        if state(|s| s.connection != key.0) {
+            look_around(engine, &key.0).await?;
+        }
+        if !state(|s| s.supports_timing) {
+            return Err(tr("face.timing.update").into());
+        }
+    }
+    if action {
+        return timing::action(engine, &*port, &key, op).await;
+    }
     let now = |on: &Value| -> Vec<Value> { on["layers"].as_array().cloned().unwrap_or_default() };
     let faces = match &req["faces"] {
         Value::Null => None,
@@ -954,6 +1004,12 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 .ok_or(tr("face.quality.which"))?,
         ),
     };
+    let timed = matches!(op, "status" | "set" | "add") && timing::update(engine, &*port, &key, req).await?;
+    if let Some(on) = req["fixCamera"].as_bool() {
+        if !timing::fix(engine, &*port, &key, on).await? {
+            return Ok(json!({"cancelled": true}));
+        }
+    }
     if let Some(quality) = quality {
         engine.change(|config| {
             config.face_quality = if quality == QUALITIES[0] { "" } else { quality }.to_owned();
@@ -961,14 +1017,16 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         state(|state| state.quality = quality.to_owned());
         let worn: Vec<Camera> = state(|state| state.on.keys().filter(|on| on.0 == key.0).cloned().collect());
         for camera in worn {
-            ask(&*port, &camera, json!({"op": "add", "layers": []})).await?;
+            ask(engine, &*port, &camera, json!({"op": "add", "layers": []})).await?;
         }
     }
     let mut data = match op {
+        // Told at once to a camera that has something on. Another hears it with its next look.
+        "status" if timed && state(|state| state.on.contains_key(&key)) => json!({"op": "add", "layers": []}),
         "status" => json!({"op": "status"}),
         "set" => json!({"op": "set", "layers": layers(req)?}),
         "add" | "next" => {
-            let mut on = now(&ask(&*port, &key, json!({"op": "status"})).await?);
+            let mut on = now(&ask(engine, &*port, &key, json!({"op": "status"})).await?);
             if on.is_empty() {
                 on = state(|state| state.on.get(&key).map_or_else(Vec::new, |on| on.layers.clone()));
             }
@@ -995,9 +1053,9 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
             let gone = req["key"].as_str().or_else(|| req["look"].as_str()).unwrap_or_default();
             let gone = find_look(gone).unwrap_or_else(|_| gone.to_owned());
             for key_gone in [format!("{gone}+"), gone.clone()] {
-                ask(&*port, &key, json!({"op": "remove", "key": key_gone})).await?;
+                ask(engine, &*port, &key, json!({"op": "remove", "key": key_gone})).await?;
             }
-            ask(&*port, &key, json!({"op": "status"})).await?;
+            ask(engine, &*port, &key, json!({"op": "status"})).await?;
             let bare = state(|state| state.on.get(&key).is_none_or(|on| on.layers.is_empty()));
             if bare && wanted(engine, &key) == 0 {
                 json!({"op": "off"})
@@ -1019,11 +1077,17 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         let (any, named) = heard(engine, &key.0);
         data["events"] = (any | named.get(&key.1).copied().unwrap_or(0)).into();
     }
-    let said = ask(&*port, &key, data).await?;
+    let said = ask(engine, &*port, &key, data).await?;
     // With nothing left on, a camera is followed only for the triggers that name it.
     follow(engine);
     crate::host::changed();
-    Ok(told(&key, &said))
+    let mut reply = told(&key, &said);
+    let options = timing::options(engine, &key);
+    reply["maxDelayMs"] = options.max_delay_ms.into();
+    reply["smoothing"] = options.smoothing.into();
+    reply["fixCamera"] = options.fix.into();
+    reply["microphone"] = timing::microphone(&options).map(|mic| mic.0).into();
+    Ok(reply)
 }
 
 /// The look after the one that is on, in its order in the gallery, within `group` when one is given.

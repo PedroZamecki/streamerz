@@ -55,6 +55,112 @@ fn addon(engine: &Rc<Engine>) -> Value {
     row
 }
 
+/// How the camera does, in a sentence, and what helps. Only what was seen is said.
+fn speed(cost: &Value) -> (String, Vec<Value>) {
+    let check = button("measure", "face.speed.check", "gauge");
+    if state(|state| state.checking) {
+        return (tr("addons.checking").into(), vec![]);
+    }
+    let Some(fps) = cost["cameraFps"].as_u64() else {
+        return (tr("face.speed.about").into(), vec![check]);
+    };
+    let number = |key: &str| cost[key].as_u64().unwrap_or(0);
+    let (obs, behind) = (number("obsFps").max(1), number("ageMs"));
+    let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.);
+    let rate = |key: &'static str| trf(key, &[("rate", &fps.to_string())]);
+    let mut buttons = vec![check];
+    // A camera of 30 on an OBS of 60 is as it should be.
+    let slow = fps * 10 < obs.min(30) * 9;
+    let mut text = if fps == 0 {
+        tr("face.speed.none").into()
+    } else if number("late") * 20 > obs {
+        // Every picture comes late then: the camera can't be judged.
+        trf("face.speed.obs", &[("late", &number("late").to_string())])
+    } else if slow {
+        match cost["slowsInTheDark"].as_bool() {
+            Some(true) => {
+                buttons.push(button("keep_rate", "face.speed.keep", "sun"));
+                rate("face.speed.dark")
+            }
+            Some(false) => rate("face.speed.slow"),
+            None => rate("face.speed.unknown"),
+        }
+    } else {
+        rate("face.speed.good")
+    };
+    if fps > 0 {
+        let known = cost["ageKnown"] == true;
+        if behind >= 150 {
+            text += " ";
+            text += &trf("face.speed.behind", &[("seconds", &seconds(behind))]);
+        } else if number("caughtMs") >= 50 {
+            text += " ";
+            text += &trf("face.speed.caught", &[("seconds", &seconds(number("caughtMs")))]);
+        } else if !known {
+            text += " ";
+            text += tr("face.speed.maybe");
+        }
+        if behind >= 150 || !known {
+            buttons.push(button("catch_up", "face.speed.catch", "skip-forward"));
+        }
+    }
+    (text, buttons)
+}
+
+/// The choices most people never need, in a word each.
+fn advanced(engine: &Engine) -> Value {
+    let key = state(|state| (state.connection.clone(), state.camera.clone()));
+    let options = face::timing::options(engine, &key);
+    let mut parts = vec![
+        trf("face.more.delay", &[("ms", &options.max_delay_ms.to_string())]),
+        trf("face.more.smoothing", &[("percent", &options.smoothing.to_string())]),
+        face::timing::microphone(&options).map_or_else(
+            || tr("face.more.no_mic").into(),
+            |(name, _)| trf("face.more.mic", &[("mic", &name)]),
+        ),
+    ];
+    if options.fix {
+        parts.push(tr("face.more.fix").into());
+    }
+    let mut open = button("advanced", "face.adjust", "sliders-horizontal");
+    open["form"] = "obs_face_camera".into();
+    open["itemId"] = key.1.into();
+    row("face.advanced", tr("face.more"), &parts.join(", "), vec![open])
+}
+
+fn advanced_form(engine: &Engine, camera: &str) -> Result<Value, String> {
+    let key = state(|state| (state.connection.clone(), camera.to_owned()));
+    let options = face::timing::options(engine, &key);
+    let mics = state(|state| state.mics.clone());
+    // An empty value reads as nothing chosen in a form.
+    let own = if options.microphone.is_empty() {
+        "automatic"
+    } else {
+        &options.microphone
+    };
+    let first = mics.first().map_or(tr("face.mic.none"), |mic| &mic.0);
+    let mut choices = vec![
+        json!({"id": "automatic", "label": trf("face.mic.automatic", &[("mic", first)])}),
+        json!({"id": face::timing::OFF, "label": tr("face.mic.off")}),
+    ];
+    choices.extend(mics.iter().map(|(name, id)| json!({"id": id, "label": name})));
+    if !choices.iter().any(|choice| choice["id"] == own) {
+        choices.push(json!({"id": own, "label": tr("face.mic.gone")}));
+    }
+    let slider = |max: u64, suffix: &str| json!({"kind": "slider", "min": 0, "max": max, "step": 1, "suffix": suffix});
+    let (delay, smoothing) = (options.max_delay_ms, options.smoothing);
+    Ok(
+        json!({"kind": "obs_face_camera", "itemId": camera, "title": camera, "okLabel": tr("face.apply"), "json": false,
+        "item": {"id": camera, "maxDelayMs": delay, "smoothing": smoothing, "microphone": own, "fixCamera": options.fix},
+        "fields": [
+            {"key": "maxDelayMs", "label": tr("face.limit"), "tip": tr("face.limit.about"), "value": delay, "widget": slider(200, " ms")},
+            {"key": "smoothing", "label": tr("face.smoothing"), "tip": tr("face.smoothing.about"), "value": smoothing, "widget": slider(100, "%")},
+            {"key": "microphone", "label": tr("face.mic"), "tip": tr("face.mic.about"), "value": own, "choices": choices, "strict": true},
+            {"key": "fixCamera", "label": tr("face.fix"), "tip": tr("face.fix.hint"), "value": options.fix, "widget": {"kind": "bool"}},
+        ]}),
+    )
+}
+
 pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     let connected = local(engine, "").ok();
     if let Some((_, id)) = &connected {
@@ -114,22 +220,42 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
         // An add-on from before this doesn't say how it follows.
         if cost["rate"].is_null() || cost["quality"].is_string() {
             let quality = state(|state| state.quality.clone());
+            let chosen_camera = chosen.clone();
             let chosen = face::QUALITIES.iter().position(|one| *one == quality).unwrap_or(0);
             let mut about = word("quality.about", face::QUALITIES[chosen]).to_owned();
-            if let Some(ms) = cost["delayMs"].as_u64().filter(|ms| *ms > 0) {
-                about = format!("{about} {}", trf("face.quality.delay", &[("ms", &ms.to_string())]));
+            if let Some(ms) = cost["delayMs"].as_u64().filter(|_| !on.layers.is_empty()) {
+                about += " ";
+                let mic = face::timing::microphone(&face::timing::options(
+                    engine,
+                    &state(|state| (state.connection.clone(), chosen_camera.clone())),
+                ));
+                about += &match mic.filter(|_| cost["mic"] == "on") {
+                    _ if ms == 0 => tr("face.quality.live").to_owned(),
+                    Some((mic, _)) => trf("face.quality.delay_both", &[("ms", &ms.to_string()), ("mic", &mic)]),
+                    None => trf("face.quality.delay", &[("ms", &ms.to_string())]),
+                };
             }
             let options: Vec<&str> = face::QUALITIES.iter().map(|one| word("quality", one)).collect();
             rows.push(json!({"key": "quality", "label": tr("face.quality"), "about": about,
                 "control": {"type": "select", "value": chosen, "options": options}}));
         }
         if addon_state == Addon::Ready {
+            let known = state(|state| state.supports_timing);
+            let (text, buttons) = if known {
+                speed(&cost)
+            } else {
+                (tr("face.timing.update").to_owned(), vec![])
+            };
+            rows.push(row("face.speed", tr("face.speed"), &text, buttons));
             rows.push(row(
                 "face.cost",
                 tr("face.cost"),
                 &cost_text(&cost, &on),
                 vec![button("status", "face.measure", "gauge")],
             ));
+            if known {
+                rows.push(advanced(engine));
+            }
         }
     }
     let ready = connected.is_some() && !chosen.is_empty() && addon_state == Addon::Ready;
@@ -332,7 +458,7 @@ fn summary(layer: &Value) -> String {
     parts.join(", ")
 }
 
-pub const FIELDS: &[F] = &[
+const FIELDS: &[F] = &[
     ("file", "face.file", W::Text),
     ("picture", "face.image", W::Text),
     ("on", "face.place", W::Text),
@@ -346,7 +472,26 @@ pub const FIELDS: &[F] = &[
     ("seconds", "face.seconds", W::Int),
 ];
 
-pub fn form(kind: &str, key: &str) -> Result<Value, String> {
+/// How a camera is followed, for the shared form.
+const CAMERA_FIELDS: &[F] = &[
+    ("maxDelayMs", "face.limit", W::Int),
+    ("smoothing", "face.smoothing", W::Int),
+    ("microphone", "face.mic", W::Text),
+    ("fixCamera", "face.fix", W::Bool),
+];
+
+pub fn fields(kind: &str) -> &'static [F] {
+    if kind == "obs_face_camera" {
+        CAMERA_FIELDS
+    } else {
+        FIELDS
+    }
+}
+
+pub fn form(engine: &Engine, kind: &str, key: &str) -> Result<Value, String> {
+    if kind == "obs_face_camera" {
+        return advanced_form(engine, key);
+    }
     if kind == "obs_face_share" {
         let name = key.strip_prefix("own:").ok_or(tr("face.gone"))?;
         let file = super::overlays::home().join(format!("{name}.{}", crate::package::EXTENSION));
@@ -459,6 +604,14 @@ pub fn save(engine: &Rc<Engine>, kind: &str, key: &str, item: &Value) -> Result<
         crate::say(trf("overlays.export.saved", &[("file", &path.display().to_string())]));
         return Ok(json!({"saved": key}));
     }
+    if kind == "obs_face_camera" {
+        let mut ask = json!({"op": "status"});
+        for field in ["maxDelayMs", "smoothing", "microphone", "fixCamera"] {
+            ask[field] = item[field].clone();
+        }
+        run(engine, ask);
+        return Ok(json!({"accepted": true}));
+    }
     let mut ask = item.clone();
     if ask["recolor"] != true {
         ask["color"] = Value::Null;
@@ -537,7 +690,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
     match op {
         "face" if id == "install" => install(engine),
         "find" => spawn(engine, "press"),
-        "status" | "off" => run(engine, json!({"op": op})),
+        "status" | "off" | "measure" | "keep_rate" | "catch_up" => run(engine, json!({"op": op})),
         "take" => run(engine, json!({"op": "remove", "key": id})),
         "publish" => run(engine, json!({"op":"add","look":id})),
         "wear" => {

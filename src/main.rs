@@ -229,6 +229,8 @@ pub struct Config {
     desktop_colors: bool,
     /// How the face filters follow a face, when it isn't `automatic`.
     face_quality: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    camera_timing: std::collections::BTreeMap<String, std::collections::BTreeMap<String, core::face::timing::Options>>,
     autostart: bool,
     /// Keep [DEBUG] lines in the log.
     debug_log: bool,
@@ -383,6 +385,7 @@ impl Default for Config {
             software_render: false,
             desktop_colors: true,
             face_quality: String::new(),
+            camera_timing: Default::default(),
             autostart: false,
             debug_log: false,
             actions: model::ActionsFile::default(),

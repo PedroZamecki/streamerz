@@ -17,6 +17,7 @@ from journeys.walk import Walk
 JOURNEYS = {"first": studio.first, "overlay": studio.overlay, "command": chat.command, "windows": windows.windows,
             "windows-kinds": windows.kinds}
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
+JOURNEYS["camera-timing"] = face.timing
 JOURNEYS.update(dict.fromkeys(("make", "make-picture", "make-failure", "make-share"), make.make))
 
 
