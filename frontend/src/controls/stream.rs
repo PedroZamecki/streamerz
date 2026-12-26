@@ -7,6 +7,8 @@ mod feed;
 mod lighter;
 #[path = "stream/live.rs"]
 pub(crate) mod live;
+#[path = "stream/maker.rs"]
+mod maker;
 #[path = "stream/mirror.rs"]
 mod mirror;
 #[path = "stream/performance.rs"]
@@ -34,6 +36,7 @@ const NARROW_BAR: f32 = 1000.;
 
 #[derive(Default)]
 pub(super) struct Studio {
+    maker: Option<Box<maker::Maker>>,
     mirror: Option<Box<mirror::Mirror>>,
     tab: String,
     right: String,

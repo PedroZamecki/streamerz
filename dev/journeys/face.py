@@ -101,7 +101,7 @@ def face(w):
     w.click("Set up OBS", "Stream Apps offers to connect to this OBS.", "OBS Studio",
             action="Start OBS and click Set up OBS")
     w.click("Connect OBS", "OBS Studio is connected.", lambda: "connected and identified" in w.log.read_text())
-    w.click("Face filters", "The gallery is ready, with a camera and no active look.", "Your own picture")
+    w.click("Face filters", "The gallery is ready, with a camera and no active look.", "Make your own")
 
     def layers():
         reply = w.ask("StreamerzObsFace", op="status", camera="Camera")

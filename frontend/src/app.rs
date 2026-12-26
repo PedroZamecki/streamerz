@@ -989,6 +989,10 @@ impl Frontend {
             overlay.update(cx, |overlay, cx| overlay.leave(window, cx));
             return;
         }
+        if let Some(sections) = self.sections.clone().filter(|s| s.read(cx).making()) {
+            sections.update(cx, |sections, cx| sections.leave_maker(window, cx));
+            return;
+        }
         if let Some(target) = self.history.back() {
             self.navigate_to(&target, false, window, cx);
         }
@@ -1723,7 +1727,8 @@ impl Render for Frontend {
         if let Some(sections) = self.sections.clone().filter(|_| header_actions.is_none()) {
             header_actions = sections.update(cx, |sections, cx| sections.page_buttons(false, cx));
         }
-        if self.chat.is_none() && self.overlay.is_none() && self.overlay_generator.is_none() {
+        let making = self.sections.as_ref().is_some_and(|s| s.read(cx).making());
+        if self.chat.is_none() && self.overlay.is_none() && self.overlay_generator.is_none() && !making {
             head = head.child(crate::controls::page::header(
                 page_icon.as_deref(),
                 title,
@@ -1950,6 +1955,8 @@ impl Render for Frontend {
             body_view = Some(body().child(page_body(chat, kept)).into_any_element());
         } else if let Some(actions) = &self.actions {
             body_view = Some(body().child(page_body(actions, kept)).into_any_element());
+        } else if let Some(sections) = self.sections.as_ref().filter(|_| making) {
+            body_view = Some(body().child(sections.clone()).into_any_element());
         } else if let Some(sections) = &self.sections {
             let shown = !self.data["tabs"].is_object()
                 || (self.view["tab"] == self.data["tabs"]["selected"] && self.view["query"] == self.data["query"]);

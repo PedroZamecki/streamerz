@@ -2607,6 +2607,16 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
                 }
             }
         }
+        "StreamerzFaceEditor" => {
+            if !private_pipe || req["from"] == "mcp" || req["mcp"] == true {
+                error(&id, "StreamerzFaceEditor is only available on the local window pipe")
+            } else {
+                match crate::core::face::design::editor::window(e, req).await {
+                    Ok(fields) => ok(&id, fields),
+                    Err(message) => error(&id, &message),
+                }
+            }
+        }
         "StreamerzObsFace" => match crate::core::face::request(e, req).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
@@ -3645,6 +3655,7 @@ mod tests {
             let sentinel = "data:image/jpeg;base64,PRIVATE_OBS_SENTINEL";
             for req in [
                 json!({"request":"StreamerzFaceView","private_pipe":true,"from":"window"}),
+                json!({"request":"StreamerzFaceEditor","op":"open","path":"/etc/hostname","private_pipe":true,"from":"window"}),
                 json!({"request":"StreamerzStudioFrame","private_pipe":true,"image":sentinel,"from":"window"}),
                 json!({"request":"StreamerzCoreAction","domain":"stream","action":"studio.frame","value":{"request":"StreamerzStudioFrame","image":sentinel}}),
                 json!({"request":"StreamerzCoreView","domain":"stream","view":{"request":"StreamerzStudioFrame","image":sentinel}}),

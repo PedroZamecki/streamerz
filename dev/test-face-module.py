@@ -105,6 +105,49 @@ class Obs:
         return len(os.listdir(f"/proc/{self.process.pid}/task"))
 
 
+def author(binary, env, port, out, model):
+    """Only the stdio tool can create, read and render this folder. No camera needed."""
+    import select
+    env = dict(env, STREAMERZ_URL=f"ws://127.0.0.1:{port}/")
+    with subprocess.Popen([binary, "--mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="utf-8") as proc:
+        def call(op, fail=False, **args):
+            params = {"name": "obs_face", "arguments": {"op": op, **args}}
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}) + "\n")
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 15)[0], op
+            reply = json.loads(proc.stdout.readline())
+            result = reply["result"]
+            assert result["isError"] == fail, (op, result["content"][0]["text"][:300])
+            if fail:
+                return
+            if op == "render":
+                image = next(b for b in result["content"] if b["type"] == "image")
+                (out / "model.png").write_bytes(base64.b64decode(image["data"]))
+                return
+            return json.loads(result["content"][0]["text"])
+
+        try:
+            assert call("guide")["schema"]["properties"]["model"]
+            art = {"id": "brass", "on": "eyes", "fit": True, "model": "glasses.glb"}
+            files = {"glasses.glb": base64.b64encode(model.read_bytes()).decode()}
+            look = call("write", name="Brass", art=art, files=files, create=True)["saved"]
+            assert "Brass" in call("list")["own"]
+            assert call("check", look=look)["valid"]
+            call("write", name="Brass", art={"model": "../bad.glb"}, fail=True)
+            call("write", name="Brass", art={"model": "bad.glb"}, files={"bad.glb": "AA=="}, fail=True)
+            read = call("read", look=look)
+            assert read["art"] == art and read["files"] == files
+            call("render", look=look)
+            print("ok   wrote, checked and rendered a GLB through obs_face, rejected two broken edits")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("build", type=Path)
@@ -112,6 +155,7 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "target/face-module")
     parser.add_argument("--no-pointer", action="store_true", help="Press buttons through the window: a compositor without a screen has no mouse")
     parser.add_argument("--try-on", action="store_true", help="Use the window with the drawn camera and check that the stream stays unchanged")
+    parser.add_argument("--author", type=Path, help="Write and render a GLB through MCP")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -172,6 +216,10 @@ def main():
             ask("StreamerzConnection", kind="obs_connection", itemId=CONNECTION, action="connect")
             found = until("OBS is connected and has the add-on", lambda: (said := face("list")).get("addon") == "ready" and said, 30)
             assert found["cameras"] == ["Lens"], found
+            if args.author:
+                author(binary, env, port, out, args.author)
+                assert not keys()
+                return
             time.sleep(1)
             idle, plain = obs.threads(), obs.picture()
             (out / "off.png").write_bytes(plain)

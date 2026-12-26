@@ -3,7 +3,8 @@
 
 It serves Read, ReadOne and ReadAll like the real portal and emits SettingChanged when a line arrives
 on stdin: `NAMESPACE KEY JSON`, where JSON is a number (u32), true/false (b), a string (s) or a
-list of three numbers (the (ddd) accent colour). It prints "ready" once it owns the portal's name.
+list of three numbers (the (ddd) accent colour). A line `file PATH` says which file the next Open dialogs give
+back at once, as if a person had picked it. It prints "ready" once it owns the portal's name.
 
 Run with DBUS_SESSION_BUS_ADDRESS set to a private bus (dev/theme-check.py starts one).
 """
@@ -20,6 +21,11 @@ XML = """
     <method name="ReadOne"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
     <method name="ReadAll"><arg type="as" direction="in"/><arg type="a{sa{sv}}" direction="out"/></method>
     <signal name="SettingChanged"><arg type="s"/><arg type="s"/><arg type="v"/></signal>
+    <property name="version" type="u" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.portal.FileChooser">
+    <method name="OpenFile"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/>
+      <arg type="o" direction="out"/></method>
     <property name="version" type="u" access="read"/>
   </interface>
 </node>
@@ -39,6 +45,7 @@ def variant(value):
 
 
 settings = {}
+picked = []
 for arg in sys.argv[1:]:
     namespace, key, value = arg.split(" ", 2)
     settings[(namespace, key)] = variant(json.loads(value))
@@ -66,12 +73,22 @@ def call(conn, sender, path, interface, method, params, invocation):
         invocation.return_value(GLib.Variant("(a{sa{sv}})", (out,)))
 
 
+def open_file(conn, sender, path, interface, method, params, invocation):
+    options = params.unpack()[2]
+    request = f"/org/freedesktop/portal/desktop/request/{sender[1:].replace('.', '_')}/{options.get('handle_token', 't')}"
+    invocation.return_value(GLib.Variant("(o)", (request,)))
+    uris = [Gio.File.new_for_path(file).get_uri() for file in picked]
+    answer = GLib.Variant("(ua{sv})", (0 if uris else 1, {"uris": GLib.Variant("as", uris)}))
+    conn.emit_signal(sender, request, "org.freedesktop.portal.Request", "Response", answer)
+
+
 def get_property(conn, sender, path, interface, name):
     return GLib.Variant("u", 2) if name == "version" else None
 
 
 node = Gio.DBusNodeInfo.new_for_xml(XML)
 connection.register_object("/org/freedesktop/portal/desktop", node.interfaces[0], call, get_property, None)
+connection.register_object("/org/freedesktop/portal/desktop", node.interfaces[1], open_file, get_property, None)
 
 
 def owned(*_):
@@ -87,6 +104,10 @@ Gio.bus_own_name_on_connection(connection, "org.freedesktop.portal.Desktop", Gio
 
 
 def change(line):
+    if line.startswith("file "):
+        picked[:] = [line[5:]]
+        print("file", flush=True)
+        return False
     namespace, key, value = line.split(" ", 2)
     value = variant(json.loads(value))
     settings[(namespace, key)] = value

@@ -21,8 +21,13 @@ delete that file from OBS's plugin folder.
 - Press a look to put it on, and again to take it off. A hat takes the place of a hat, and all else stays, so a crown,
   sunglasses and make-up go together.
 - **Adjust** (also in the right-click menu) has the size, the place, the turn, the opacity and, for many looks, the colour.
-- **Your own picture** puts a picture file, or an image source of OBS, on any place of the face. A transparent PNG looks
-  best, and an animated GIF plays.
+- **Make your own** opens a 3D model (`.glb`) or a picture (`.png`, `.jpg`) and puts it on a drawn head at a size that
+  fits. Drag it, change its settings, and press Save: it is then in the gallery, under **Your own**. You can also drop
+  the file on the page, or start from any look (right-click it, **Make my own from it**).
+- **Ask an assistant**, in there too, opens the chat with the task ready. You see what it makes in the gallery.
+- **Share as a file** (right-click one of your own) writes one `.streamerz` file. To open one somebody sent, use
+  **Make your own** or drop it on the page. It says what it holds before anything is kept.
+- **Picture from OBS**, in there too, puts an image source of OBS or an animated GIF on any place of the face.
 - **Faces** is how many people can wear it at once, up to three.
 - **Behind you** has the room blurred, dimmed, grey or gone. Gone means whatever is under the camera in the scene shows
   there. If the graphics card ever fails, the whole picture is hidden or blurred until it is back, never your room shown.
@@ -31,6 +36,21 @@ delete that file from OBS's plugin folder.
 - Everything stays on until you take it off or OBS closes. While Streamerz is open it puts it on again when OBS returns.
 
 To make a look of your own, see [Looks of your own](FACE-LOOKS.md).
+
+## How it follows you
+
+| | looks for your face | delay of your camera |
+| --- | --- | --- |
+| **Automatic** | 30 times a second, 15 while you hold still | none |
+| **Fastest** | at every picture, up to 60 times a second | none |
+| **Lightest** | 10 times a second | none |
+| **Glued** | as Fastest | two pictures: 67 ms at 30 a second, 33 ms at 60 |
+
+In the first three a look is guessed a few milliseconds ahead, so it can slip a little when you turn fast. Measured with
+a drawn head turning at 60 pictures a second, 960 points wide, it was 3.6 points away on average with Automatic, 3.7 with
+Fastest and 1.9 with Glued (3.8 at worst, instead of 18 and 12). Glued shows your camera a little later so both fit. The
+sound doesn't wait: give the microphone the same delay in OBS (Advanced Audio Properties, Sync Offset). It is kept for
+every camera.
 
 ## In actions
 
@@ -69,6 +89,7 @@ No picture came late. **Measure** on the page shows what it takes on your comput
 | Nothing shows | Is the camera in the scene that is on? Is there light on the face? A face far away or turned to the side is harder to find. |
 | It says OBS runs without the add-on | Install it, then restart OBS. |
 | The camera isn't in the list | It has to be a camera source in OBS (Video Capture Device, or PipeWire on Linux), not a window or a capture card shown as media. |
+| A 3D model is refused | It says why: too many triangles (100,000 at most), too large (8 MB) or compressed. In Blender, export as glTF Binary (.glb) without compression. Its own movement and bones are left out. |
 | It trembles or lags | More light helps the most. Close what keeps the graphics card busy. |
 | "This graphics card can't tell people from the room" | **Behind you** needs OpenGL 4.3 or Direct3D 11. |
 | The mark lags behind when moving fast | That is normal: a look takes some milliseconds, and the movement between is guessed. |

@@ -1,6 +1,6 @@
 //! The Face filters page: the add-on, the camera, what is on it and the gallery. `face.rs` does what it asks.
 
-use super::face::{self, layer_name, local, look_name, own, own_file, state, Addon, COLOURED, GROUPS, LOOKS, PLACES};
+use super::face::{self, layer_name, local, look_name, own, state, Addon, COLOURED, GROUPS, LOOKS, PLACES};
 use crate::{
     automation::schema::{F, W},
     engine::Engine,
@@ -111,6 +111,18 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             json!({"key": "faces", "label": tr("face.faces"), "about": tr("face.faces.about"),
             "control": {"type": "select", "value": on.faces.clamp(1, 3) - 1, "options": ["1", "2", "3"]}}),
         );
+        // An add-on from before this doesn't say how it follows.
+        if cost["rate"].is_null() || cost["quality"].is_string() {
+            let quality = state(|state| state.quality.clone());
+            let chosen = face::QUALITIES.iter().position(|one| *one == quality).unwrap_or(0);
+            let mut about = word("quality.about", face::QUALITIES[chosen]).to_owned();
+            if let Some(ms) = cost["delayMs"].as_u64().filter(|ms| *ms > 0) {
+                about = format!("{about} {}", trf("face.quality.delay", &[("ms", &ms.to_string())]));
+            }
+            let options: Vec<&str> = face::QUALITIES.iter().map(|one| word("quality", one)).collect();
+            rows.push(json!({"key": "quality", "label": tr("face.quality"), "about": about,
+                "control": {"type": "select", "value": chosen, "options": options}}));
+        }
         if addon_state == Addon::Ready {
             rows.push(row(
                 "face.cost",
@@ -199,15 +211,30 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             adjust["itemId"] = id.clone().into();
             menu.push(adjust);
         }
+        if ready {
+            let mine = id
+                .strip_prefix("own:")
+                .is_some_and(|name| face::design::path(name).is_ok_and(|file| file.is_some()));
+            if mine {
+                menu.push(button(&format!("make:edit:{id}"), "btn.edit", "pencil"));
+            }
+            menu.push(button(&format!("make:copy:{id}"), "face.make.copy", "copy"));
+            menu.push(button(&format!("make:ask:{id}"), "face.make.ask_change", "sparkles"));
+        }
         if id.starts_with("own:") {
+            let mut share = button("share", "face.make.share", "share-2");
+            share["form"] = "obs_face_share".into();
+            share["itemId"] = id.clone().into();
+            menu.push(share);
+            menu.push(button(&format!("folder:{id}"), "btn.open_folder", "folder-open"));
             menu.push(button(&format!("delete:{id}"), "btn.delete", "trash-2"));
         }
-        json!({"id": action, "label": label, "picture": picture, "on": on, "menu": menu})
+        json!({"id": action, "look": id, "label": label, "picture": picture, "on": on, "menu": menu})
     };
     let mine: Vec<Value> = own()
         .into_iter()
         .map(|name| {
-            let picture = own_file(&name, "png").display().to_string();
+            let picture = face::thumbnail(&name).display().to_string();
             tile(format!("own:{name}"), name, picture)
         })
         .collect();
@@ -230,12 +257,18 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
 
 /// Beside the page's title, so it is there wherever the gallery was scrolled to.
 pub fn buttons() -> Value {
-    if state(|state| state.camera.is_empty()) {
+    if state(|state| state.camera.is_empty() || state.addon != Addon::Ready) {
         return json!([]);
     }
-    let mut own = button("picture", "face.own_picture", "image");
-    own["form"] = "obs_face_picture".into();
-    json!([own])
+    // One that was being made when the window closed is still there.
+    let waiting = face::design::editor::waiting();
+    let mut make = if waiting {
+        button("make:resume", "face.make.resume", "pencil")
+    } else {
+        button("make:new", "face.make", "plus")
+    };
+    make["keepLabel"] = true.into();
+    json!([make])
 }
 
 /// The page as plain data: what was found and what is on.
@@ -314,6 +347,16 @@ pub const FIELDS: &[F] = &[
 ];
 
 pub fn form(kind: &str, key: &str) -> Result<Value, String> {
+    if kind == "obs_face_share" {
+        let name = key.strip_prefix("own:").ok_or(tr("face.gone"))?;
+        let file = super::overlays::home().join(format!("{name}.{}", crate::package::EXTENSION));
+        return Ok(
+            json!({"kind": kind, "itemId": key, "title": trf("overlays.export.title", &[("name", name)]),
+            "hint": tr("face.make.share.about"), "okLabel": tr("btn.save"), "json": false,
+            "item": {"id": key, "file": file.display().to_string()},
+            "fields": [{"key": "file", "label": tr("overlays.export.file"), "value": file.display().to_string()}]}),
+        );
+    }
     let fresh = kind == "obs_face_picture";
     let layer = if fresh {
         json!({"file": "", "on": "forehead"})
@@ -399,6 +442,23 @@ pub fn form(kind: &str, key: &str) -> Result<Value, String> {
 
 /// The form was answered. What is wrong with it is said there, the rest goes on by itself.
 pub fn save(engine: &Rc<Engine>, kind: &str, key: &str, item: &Value) -> Result<Value, String> {
+    if kind == "obs_face_share" {
+        let file = item["file"].as_str().unwrap_or_default().trim();
+        if file.is_empty() {
+            return Err(tr("overlays.export.no_file").into());
+        }
+        let path = crate::package::export_path(file);
+        let bytes = face::design::pack(key.strip_prefix("own:").ok_or(tr("face.gone"))?)?;
+        crate::fileio::write_atomic(&path, &bytes).map_err(|error| {
+            let file = path.display().to_string();
+            trf(
+                "dialogs.export.cant_save",
+                &[("file", &file), ("error", &error.to_string())],
+            )
+        })?;
+        crate::say(trf("overlays.export.saved", &[("file", &path.display().to_string())]));
+        return Ok(json!({"saved": key}));
+    }
     let mut ask = item.clone();
     if ask["recolor"] != true {
         ask["color"] = Value::Null;
@@ -466,6 +526,7 @@ pub fn set(engine: &Rc<Engine>, key: &str, value: &Value) -> Result<Value, Strin
             run(engine, json!({"op": "status"}));
         }
         "faces" if at < 3 => run(engine, json!({"op": "status", "faces": at + 1})),
+        "quality" if at < 4 => run(engine, json!({"op": "status", "quality": face::QUALITIES[at as usize]})),
         _ => return Err(tr("face.what").into()),
     }
     Ok(json!({"accepted": true}))
@@ -496,6 +557,24 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                     json!({"op": "add", "look": id})
                 },
             );
+        }
+        "folder" if id.starts_with("own:") => {
+            crate::oauth::open_browser(&face::look_folder(id.trim_start_matches("own:"))?.display().to_string());
+        }
+        "ask" => {
+            let look = if id.is_empty() {
+                String::new()
+            } else {
+                face::find_look(id)?
+            };
+            let name = face::look_name(&look);
+            let ask = match (look.is_empty(), look.starts_with("own:")) {
+                (true, _) => tr("face.make.ask.new").to_owned(),
+                (_, true) => trf("face.make.ask.change", &[("name", &name)]),
+                _ => trf("face.make.ask.copy", &[("name", &name)]),
+            };
+            let steps = include_str!("../../assets/recipes/face-look.md");
+            return super::ai_assistant::open_with_context(engine, &ask, json!({"look": look, "steps": steps}));
         }
         "delete" if id.starts_with("own:") => {
             let (engine, id) = (engine.clone(), id.to_owned());

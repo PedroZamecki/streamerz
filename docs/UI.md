@@ -678,12 +678,21 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 Automation has **Face filters**, a page of sections from `src/core/face_page.rs`. From the top: the preview, pinned, in
 the same room whether it is on or off, so the looks below never move from under the pointer; which camera, when there
 is more than one; what is on now, each with Adjust and Take off; the gallery, one section of tiles for each group, with
-your own first (Your own picture is beside the page's title); then the camera's settings and what they cost. While OBS,
+your own first (Make your own is beside the page's title); then the camera's settings and what they cost. While OBS,
 the camera or the add-on is missing, that comes first and there is no preview. The tiles show a drawn head. The accent
 border marks what is on stream.
 A press previews the look privately. Only Use on stream (also in a look's right-click menu) puts it on the camera for
 viewers. The preview is off by default. Stop preview, leaving the page or hiding the window releases the picture. Options
 are a form of sliders with the usual value in the middle. Without the add-on, a press on a look offers to install it.
+
+**Make your own** (`src/core/face_editor.rs`, `frontend/src/controls/stream/maker.rs`) takes the whole page, with Back above
+its title as in the overlay editor. A new look asks one thing: open a file, or start from a shape or any look. Then the
+look is at the left, on a drawn head or on My camera, and its settings at the right, made from the look itself: place
+and size first, its own settings (`variables`) next, each piece closed below. Dragging on the head moves it and the
+sliders follow. A file is seated by itself, so the first thing a person sees is right and Save is the next press. Save
+goes back to the gallery, Save and use on stream does both. Leaving with something unsaved asks. A `.streamerz` look asks first, saying what it
+holds, and opens as one being made. Add, Another file and
+Edit JSON are at the title. At a narrow size the head is above the settings, and a file can be dropped anywhere.
 
 ## Check before finishing
 

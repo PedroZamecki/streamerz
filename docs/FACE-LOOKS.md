@@ -4,9 +4,38 @@ A look is a small JSON text: what a face wears. It is only numbers and names: it
 opens only the pictures and models beside it. One that isn't right is refused with the
 reason, and what was on stays on.
 
-Start from a look of the gallery and change it: `obs_face` in the MCP server gives its text (`art`), shows a changed one
-on a drawn head (`picture` with `art`) and keeps it (`save_look`). It is then a file in the `faces` folder beside
-`streamerz.json`, and shows under **Your own** on the Face filters page.
+There are three ways to make one:
+
+- **On the page.** Open **Face filters** and press **Make your own**. Open a 3D model or a picture, start with a shape, or
+  start from any look. Everything below has a control there, and **Edit JSON** shows the text itself.
+- **With an assistant.** **Ask an assistant**, in the same place, opens the chat with the task ready. It writes the look,
+  looks at it on a drawn head, and it shows up in the gallery.
+- **By hand or with any MCP client.** `obs_face` has it all: `guide` (this page and the schema), `read`, `write`, `check`,
+  `render` and `use`. See [MCP](MCP.md).
+
+## Where it is kept
+
+A look is a folder in `faces`, beside `streamerz.json`, with the look's name:
+
+| file | |
+| --- | --- |
+| `look.json` | the look, as described here |
+| `shades.glb`, `ears.png` | the one model or picture it names, if any |
+| `preview.png` | its picture in the gallery, drawn when it is saved |
+
+**Open folder** in the look's right-click menu goes there. A saved look is only replaced once OBS drew the new one, so a
+mistake never costs what worked. A folder that starts with `.draft-` is a look somebody is making right now.
+
+`save_look` keeps the text alone, as `faces/NAME.json`. Those from before go on working, and become a folder when they
+are changed on the page.
+
+## Share one
+
+**Share as a file** writes one `.streamerz` file: a zip with `about.json` (`{"format": 1, "kind": "look", "name": ...}`),
+`look.json` and the model or picture. Whoever gets it opens it with **Make your own**, or drops it on the page. It says
+what it holds, shows the look on a drawn head, and keeps it only when they press Save.
+
+## The format
 
 ```json
 {
@@ -108,7 +137,11 @@ It needs a card with OpenGL 4.3 or Direct3D 11. On another one it's refused with
 
 ## Bringing a model
 
-For a first test, export a rigid object as a binary glTF 2 file. Put its origin where the bridge of the glasses
+On the page any `.glb` will do, whatever its size, place or program: Streamerz keeps the triangles and colours the add-on
+draws, puts the middle of the model at zero, makes its largest side 10 cm and seats it on its place with `keys`. Bones
+and the model's own movement are left out. `write` with `fit: true` does the same for an assistant.
+
+By hand, export a rigid object as a binary glTF 2 file. Put its origin where the bridge of the glasses
 touches the nose. Positions are metres, so a pair of glasses is about 0.14 wide. The look is then
 `{"id": "mine", "group": "glasses", "model": "shades.glb", "on": "eyes"}`, with the file beside it. Position, angle,
 opacity and size work on it like on any other.
@@ -152,7 +185,8 @@ A look is `look.json` in a folder of its own, with the pictures and models it us
 
 A reference replaces one value. Numbers have a minimum and maximum. Colours use six hex digits.
 Send `values` with the layer to override defaults. A gift can change size by replacing a layer with the same key.
-Keys loop, with linear interpolation in seconds. Move is in centimetres, scale is uniform and turn is in degrees
+Keys loop, with linear interpolation in seconds. Two equal keys, at 0 and 1, put something in one place without moving it:
+the page's sliders and dragging write those. A look that moves by itself is moved whole. Move is in centimetres, scale is uniform and turn is in degrees
 about the three axes. Use `when` for expression triggers and `sway` for springs on parts.
 
 For a model use `"model":"shades.glb"`. For a picture use `"image":"ears.png"`. Put files beside the JSON,

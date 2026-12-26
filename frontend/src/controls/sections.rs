@@ -296,6 +296,7 @@ impl Sections {
         }
         if self.domain == "faces" {
             self.sync_camera(&model, window, cx);
+            self.sync_maker(&model, cx);
         }
         self.model = std::rc::Rc::new(model);
         // An open dialog follows the core too (a login finishing, an extension connecting).
@@ -322,7 +323,7 @@ impl Sections {
         if button["disabled"] == true || button["enabled"] == false {
             return;
         }
-        if self.domain == "faces" && self.camera_press(&button, window, cx) {
+        if self.domain == "faces" && (self.maker_press(&button, window, cx) || self.camera_press(&button, window, cx)) {
             return;
         }
         if button["studio"] == true {
@@ -366,6 +367,9 @@ impl Sections {
 
     /// Returns whether the page should read the core again.
     pub fn apply(&mut self, operation: &str, value: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ticket) = operation.strip_prefix("make:") {
+            return self.maker_answer(ticket, value, window, cx);
+        }
         if let Some(ticket) = operation.strip_prefix("camera:") {
             self.camera_answer(ticket, value, cx);
             return false;
@@ -902,11 +906,12 @@ impl Sections {
         let workspace = self.model["tabs"].is_object();
         let fold = !roomy && self.compact && !workspace;
         let buttons = |list: &[Value], cx: &mut Context<Self>| {
-            // Never wider than its place: buttons that don't fit on one line go on the next, at the right.
+            // Never wider than its place: buttons that don't fit on one line go on the next, at the right
+            // (at the left with `"start"`).
             let mut line = div()
                 .flex()
                 .flex_wrap()
-                .justify_end()
+                .when(control["start"] != true, |line| line.justify_end())
                 .gap_2()
                 .flex_shrink_0()
                 .max_w_full()
@@ -1002,7 +1007,8 @@ impl Sections {
                                 Select::new(select)
                                     .small()
                                     .icon(Icon::empty().path("icons/chevrons-up-down.svg").size(px(16.)))
-                                    .h(px(CONTROL_HEIGHT)),
+                                    .h(px(CONTROL_HEIGHT))
+                                    .accessibility_label(row["label"].as_str().unwrap_or_default().to_owned()),
                             ),
                     );
                 }
@@ -1321,6 +1327,9 @@ impl Render for Sections {
         self.compact = f32::from(window.viewport_size().width) < 700.;
         if self.model["studio"].is_object() {
             return self.render_studio(window, cx);
+        }
+        if self.making() {
+            return self.render_maker(window, cx);
         }
         // Settings is laid out roomier than the other pages.
         let roomy = matches!(self.domain.as_str(), "settings" | "addons");
@@ -2031,7 +2040,17 @@ impl Render for Sections {
             .id(SharedString::from(format!("sections-{}", self.domain)))
             .flex()
             .flex_col()
-            .w_full();
+            .w_full()
+            .when(
+                self.domain == "faces" && self.model["sections"][0]["mirror"].is_object(),
+                |page| {
+                    page.on_drop(cx.listener(|page, paths: &ExternalPaths, window, cx| {
+                        if let Some(path) = paths.paths().first() {
+                            page.take_file(path, window, cx);
+                        }
+                    }))
+                },
+            );
         let mut before = None;
         for (part, el) in parts {
             let gap = before.map_or(0., |before| gap_above(before, part));

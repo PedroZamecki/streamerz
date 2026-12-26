@@ -56,11 +56,21 @@ impl Studio {
         self.seen.borrow_mut().push(data.clone());
         let answer = |out: Value| Ok(json!({"responseData": out}));
         match data["op"].as_str().unwrap() {
+            "looks" if data["look"] == "unicorn" => return answer(json!({"state": "ready", "looks": []})),
             "looks" => return answer(json!({"state": "ready", "looks": [{"id": "cat", "art": "{\"parts\":[]}"}]})),
             "try_on" => return answer(json!({"state":"ready","name":"/streamerz-face-0123456789abcdef","revision":1})),
             "preview" => {
                 use base64::Engine as _;
-                let bad = data["layers"].to_string().contains("broken");
+                let mut looks = data["layers"].to_string();
+                for file in data["layers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|layer| layer["design"].as_str())
+                {
+                    looks += &std::fs::read_to_string(file).unwrap();
+                }
+                let bad = looks.contains("broken");
                 let rgb = base64::engine::general_purpose::STANDARD.encode([9; 12]);
                 return answer(if bad {
                     json!({"state": "refused", "why": "line 1"})
@@ -103,14 +113,15 @@ impl Studio {
             other => panic!("{other}"),
         }
         camera["layers"] = layers.into();
-        for key in ["events", "faces"] {
-            if data[key].is_number() {
+        for key in ["events", "faces", "quality"] {
+            if !data[key].is_null() {
                 camera[key] = data[key].clone();
             }
         }
         // More than Streamerz asked for: none of it may go on from here.
         answer(
             json!({"state": "ready", "layers": camera["layers"], "rate": 20, "workerUs": 6000, "faces": 1,
+            "quality": camera["quality"], "delayMs": if camera["quality"] == "glued" { 67 } else { 0 },
             "points": [1, 2], "score": 0.9}),
         )
     }
@@ -261,12 +272,14 @@ fn only_what_was_asked_comes_back() {
         keys.sort();
         let may = [
             "camera",
+            "cameraDelayMs",
             "connectionId",
             "facesSeen",
             "layers",
             "lookMicroseconds",
             "looksPerSecond",
             "processorPercent",
+            "quality",
             "retrying",
         ];
         assert_eq!(keys, may);
@@ -682,5 +695,370 @@ fn a_trial_never_replaces_the_look_viewers_see() {
         view["camera"] = "Phone".into();
         assert!(try_on::window(&engine, &view).await.is_err());
         assert!(obs.asked().is_empty());
+    });
+}
+
+/// The editor of one's own looks, with a folder of its own for the files a person opens.
+fn made(name: &str, bytes: &[u8]) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("streamerz-made-{}", crate::engine::uuid()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(name);
+    fileio::write_atomic(&file, bytes).unwrap();
+    file
+}
+
+fn drafts() -> usize {
+    let all = std::fs::read_dir(folder()).into_iter().flatten().flatten();
+    all.filter(|entry| entry.file_name().to_string_lossy().starts_with(".draft-"))
+        .count()
+}
+
+fn shown(page: &Value, key: &str) -> Value {
+    let fields = page["form"]["fields"].as_array().unwrap();
+    fields
+        .iter()
+        .find(|field| field["key"] == key)
+        .map_or(Value::Null, |field| field["value"].clone())
+}
+
+#[test]
+fn a_model_is_put_on_moved_saved_and_opened_again_where_it_was() {
+    use design::{editor::window, model};
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    let file = made("Moon hat.glb", &model::tests::a_box([1500., 900., 1500.], |_| {}));
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        let ask = |request: Value| {
+            let engine = engine.clone();
+            async move { window(&engine, &request).await }
+        };
+        let before = drafts();
+        let page = ask(json!({"op": "open"})).await.unwrap();
+        assert_eq!(page["blank"], true);
+        let page = ask(json!({"op": "file", "path": file})).await.unwrap();
+        assert!(page["problem"].is_null() && page["image"].is_string(), "{page}");
+        assert_eq!(
+            (shown(&page, "name"), shown(&page, "/on")),
+            ("Moon hat".into(), "forehead".into())
+        );
+        assert!(shown(&page, "scale").as_f64().unwrap() > 100.);
+        ask(json!({"op": "change", "fields": {"x": 2.5, "y": 7.0, "nod": -10.0}}))
+            .await
+            .unwrap();
+        // Another place seats it again and tells the sliders so; the turn a person gave it stays.
+        let moved = ask(json!({"op": "change", "fields": {"/on": "eyes"}})).await.unwrap();
+        assert_eq!(
+            (&moved["values"]["x"], &moved["values"]["nod"]),
+            (&json!(0.0), &json!(-10.0))
+        );
+        ask(json!({"op": "change", "fields": {"x": 2.5, "y": 7.0}}))
+            .await
+            .unwrap();
+        studio.asked();
+        assert_eq!(ask(json!({"op": "save"})).await.unwrap()["saved"], "own:Moon hat");
+        assert!(
+            studio.asked().iter().all(|call| call["op"] == "preview"),
+            "saving is not putting it on stream"
+        );
+        assert_eq!(drafts(), before);
+
+        let page = ask(json!({"op": "open", "look": "own:Moon hat"})).await.unwrap();
+        assert_eq!(page["editing"], true);
+        for (key, value) in [("x", 2.5), ("y", 7.0), ("nod", -10.0)] {
+            assert_eq!(shown(&page, key), value, "{key}");
+        }
+        // Another file and another name: one folder is left, with only what it uses.
+        let ball = made("ball.glb", &model::tests::a_box([1.; 3], |_| {}));
+        ask(json!({"op": "file", "path": ball, "fields": {"name": "Moon ball"}}))
+            .await
+            .unwrap();
+        ask(json!({"op": "save"})).await.unwrap();
+        assert!(!own().contains(&"Moon hat".to_owned()));
+        let mut files: Vec<String> = std::fs::read_dir(folder().join("Moon ball"))
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["ball.glb", "look.json", "preview.png"]);
+        request(&engine, &json!({"op": "delete_look", "look": "own:Moon ball"}))
+            .await
+            .unwrap();
+        assert_eq!(drafts(), before);
+    });
+}
+
+#[test]
+fn a_form_changes_only_what_was_changed_in_it() {
+    use design::editor::window;
+    let _guard = guard();
+    let (engine, _studio) = studio(&[]);
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        let name = "Untouched 9";
+        let art = json!({"on": "forehead", "note": {"by": "me"},
+            "variables": {"ink": {"default": "#e9af51"}, "big": {"min": 0.2, "max": 1.5, "default": 0.65}},
+            "parts": [{"shape": "ball", "size": "$big", "color": "$ink", "at": [0, 11, 3], "odd": 7}],
+            "keys": [{"seconds": 0, "move": [0, 0, 0]}, {"seconds": 1, "move": [0, 2, 0], "scale": 1.5}, {"seconds": 2}]});
+        request(&engine, &json!({"op": "write", "name": name, "art": art}))
+            .await
+            .unwrap();
+        let page = window(&engine, &json!({"op": "open", "look": format!("own:{name}")}))
+            .await
+            .unwrap();
+        // The whole form comes back, as the window sends it, with two things changed.
+        let mut fields = json!({});
+        for field in page["form"]["fields"].as_array().unwrap() {
+            fields[field["key"].as_str().unwrap()] = field["value"].clone();
+        }
+        fields["/variables/ink/default"] = "#102030ff".into();
+        fields["y"] = 1.0.into();
+        window(&engine, &json!({"op": "save", "fields": fields})).await.unwrap();
+        let mut want = art.clone();
+        want["variables"]["ink"]["default"] = "#102030".into();
+        let kept = request(&engine, &json!({"op": "art", "look": format!("own:{name}")}))
+            .await
+            .unwrap()["art"]
+            .clone();
+        for key in ["on", "note", "variables", "parts"] {
+            assert_eq!(kept[key], want[key], "{key}");
+        }
+        // One that moves by itself is moved whole.
+        let up: Vec<Value> = (0..3).map(|n| kept["keys"][n]["move"][1].clone()).collect();
+        assert_eq!(up, [json!(1.0), json!(3.0), json!(1.0)]);
+        assert_eq!(kept["keys"][1]["scale"], 1.5);
+        request(&engine, &json!({"op": "delete_look", "look": format!("own:{name}")}))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_refused_look_is_kept_open_and_the_saved_one_stays() {
+    use design::editor::{waiting, window};
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        let ask = |request: Value| {
+            let engine = engine.clone();
+            async move { window(&engine, &request).await }
+        };
+        ask(json!({"op": "open"})).await.unwrap();
+        assert!(ask(json!({"op": "save"})).await.is_err(), "a bare head");
+        ask(json!({"op": "add", "what": "parts", "fields": {"name": "Stays 4"}}))
+            .await
+            .unwrap();
+        ask(json!({"op": "save"})).await.unwrap();
+        let good = own_art("Stays 4").unwrap();
+
+        ask(json!({"op": "open", "look": "own:Stays 4"})).await.unwrap();
+        ask(json!({"op": "raw", "on": true})).await.unwrap();
+        let wrong = ask(json!({"op": "change", "fields": {"raw": "{"}})).await.unwrap();
+        assert!(wrong["problem"].is_string() && wrong["image"].is_null(), "{wrong}");
+        ask(json!({"op": "change", "fields": {"raw": "{\"parts\":[{\"shape\":\"broken\"}]}"}}))
+            .await
+            .unwrap();
+        assert!(ask(json!({"op": "save"})).await.is_err(), "the add-on refuses it");
+        assert_eq!(own_art("Stays 4").unwrap(), good);
+        // OBS closed: it says so, and the draft waits for it.
+        studio.down.set(true);
+        assert!(ask(json!({"op": "save"})).await.is_err());
+        assert!(waiting());
+        studio.down.set(false);
+        ask(json!({"op": "change", "fields": {"raw": "{\"parts\":[{\"shape\":\"cube\"}]}"}}))
+            .await
+            .unwrap();
+        ask(json!({"op": "save"})).await.unwrap();
+        assert!(own_art("Stays 4").unwrap().contains("cube") && !waiting());
+        let files = std::fs::read_dir(folder().join("Stays 4")).unwrap().count();
+        assert_eq!(files, 2, "the look and its picture");
+
+        // Streamerz stops half way: the next run goes on with it, in place of the one it was opened from.
+        ask(json!({"op": "open", "look": "own:Stays 4"})).await.unwrap();
+        ask(json!({"op": "add", "what": "magic"})).await.unwrap();
+        design::editor::crash();
+        assert!(waiting());
+        let page = ask(json!({"op": "resume"})).await.unwrap();
+        assert_eq!(
+            (&page["editing"], shown(&page, "name")),
+            (&json!(true), "Stays 4".into())
+        );
+        assert_eq!(shown(&page, "/magic/0/what"), "heart");
+
+        // A name that is taken is said, and a file that isn't a model leaves what was there.
+        ask(json!({"op": "open", "look": "own:Stays 4", "copy": true}))
+            .await
+            .unwrap();
+        assert!(ask(json!({"op": "save", "fields": {"name": "stays 4"}})).await.is_err());
+        assert!(ask(json!({"op": "file", "path": made("no.glb", b"nothing")}))
+            .await
+            .is_err());
+        assert!(ask(json!({"op": "file", "path": folder()})).await.is_err());
+        assert_eq!(ask(json!({"op": "resume"})).await.unwrap()["blank"], false);
+        ask(json!({"op": "close"})).await.unwrap();
+        assert!(!waiting());
+        request(&engine, &json!({"op": "delete_look", "look": "own:Stays 4"}))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn how_it_follows_goes_to_every_camera_with_something_on_and_is_kept() {
+    let _guard = guard();
+    let (engine, studio) = studio(&[]);
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        for camera in ["Lens", "Phone"] {
+            request(&engine, &json!({"op": "set", "camera": camera, "look": "cat"}))
+                .await
+                .unwrap();
+        }
+        assert!(
+            studio.asked().iter().all(|call| call["quality"].is_null()),
+            "the usual one isn't said"
+        );
+        let said = request(&engine, &json!({"op": "status", "camera": "Lens", "quality": "glued"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            (&said["quality"], &said["cameraDelayMs"]),
+            (&json!("glued"), &json!(67))
+        );
+        let told: Vec<Value> = studio.asked().into_iter().filter(|call| call["op"] == "add").collect();
+        assert_eq!(told.len(), 2);
+        assert!(told
+            .iter()
+            .all(|call| call["quality"] == "glued" && call["layers"] == json!([])));
+        assert_eq!(
+            (studio.keys("Lens"), studio.keys("Phone")),
+            (vec!["cat".to_owned()], vec!["cat".to_owned()])
+        );
+        assert_eq!(engine.config().face_quality, "glued");
+        // Another run of Streamerz: what is put on goes with it, and going back is said too.
+        state(|state| state.quality.clear());
+        look_around(&engine, "").await.unwrap();
+        request(&engine, &json!({"op": "set", "camera": "Lens", "look": "dog"}))
+            .await
+            .unwrap();
+        assert_eq!(studio.asked().pop().unwrap()["quality"], "glued");
+        assert!(
+            request(&engine, &json!({"op": "status", "camera": "Lens", "quality": "best"}))
+                .await
+                .is_err()
+        );
+        request(
+            &engine,
+            &json!({"op": "status", "camera": "Lens", "quality": "automatic"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(engine.config().face_quality, "");
+        look_around(&engine, "").await.unwrap();
+        request(&engine, &json!({"op": "add", "camera": "Lens", "look": "crown"}))
+            .await
+            .unwrap();
+        assert_eq!(studio.asked().pop().unwrap()["quality"], "automatic");
+    });
+}
+
+/// An older add-on doesn't give the looks that came with it: the reason is said, and a new look can still be started.
+#[test]
+fn a_look_that_cannot_be_copied_leaves_the_start_of_a_new_one() {
+    use design::{editor::window, model};
+    let _guard = guard();
+    let (engine, _studio) = studio(&[]);
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        let page = window(&engine, &json!({"op": "open", "look": "unicorn", "copy": true}))
+            .await
+            .unwrap();
+        assert_eq!(page["problem"], tr("face.make.unread"), "{page}");
+        assert_eq!(page["blank"], true, "{page}");
+        let hat = made("After all.glb", &model::tests::a_box([2., 1., 2.], |_| {}));
+        let page = window(&engine, &json!({"op": "file", "path": hat})).await.unwrap();
+        assert_eq!(shown(&page, "name"), "After all");
+        window(&engine, &json!({"op": "close"})).await.unwrap();
+    });
+}
+
+#[test]
+fn a_shared_look_says_what_it_holds_and_is_kept_only_when_saved() {
+    use design::{editor::window, model};
+    let _guard = guard();
+    let (engine, _studio) = studio(&[]);
+    run(async move {
+        look_around(&engine, "").await.unwrap();
+        let ask = |request: Value| {
+            let engine = engine.clone();
+            async move { window(&engine, &request).await }
+        };
+        let hat = made("Gift hat.glb", &model::tests::a_box([2., 1., 2.], |_| {}));
+        ask(json!({"op": "open", "path": hat})).await.unwrap();
+        ask(json!({"op": "save"})).await.unwrap();
+        // The form writes one file, with the extension it needs.
+        let file = hat.with_file_name("for a friend");
+        let form = super::super::face_page::form("obs_face_share", "own:Gift hat").unwrap();
+        assert!(form["fields"][0]["value"]
+            .as_str()
+            .unwrap()
+            .ends_with("Gift hat.streamerz"));
+        super::super::face_page::save(&engine, "obs_face_share", "own:Gift hat", &json!({"file": file})).unwrap();
+        let file = file.with_extension("streamerz");
+        let first = own_art("Gift hat").unwrap();
+
+        // It says what the file holds and changes nothing, until the window comes back with a yes.
+        let said = ask(json!({"op": "open", "path": file})).await.unwrap();
+        let question = said["ask"].as_str().unwrap();
+        assert!(
+            question.contains("Gift hat") && question.contains("gift-hat.glb"),
+            "{question}"
+        );
+        assert!(ask(json!({"op": "resume"})).await.is_err(), "nothing was opened");
+        let page = ask(json!({"op": "open", "path": file, "agreed": true})).await.unwrap();
+        assert_eq!(shown(&page, "name"), "Gift hat 2");
+        ask(json!({"op": "save"})).await.unwrap();
+        assert_eq!(
+            own_art("Gift hat 2").unwrap().parse::<Value>().unwrap(),
+            first.parse::<Value>().unwrap()
+        );
+
+        // Anything else is refused before a question, and nothing in it gets out of its folder.
+        let art = |file: &str| json!({"model": file}).to_string().into_bytes();
+        let about = |format: u32| {
+            json!({"format": format, "kind": "look", "name": "Trap"})
+                .to_string()
+                .into_bytes()
+        };
+        for (files, newer) in [
+            (vec![("template.json", b"{}".to_vec())], false),
+            (vec![("about.json", about(1))], false),
+            (
+                vec![
+                    ("about.json", about(1)),
+                    ("look.json", art("../up.glb")),
+                    ("../up.glb", b"glTF".to_vec()),
+                ],
+                false,
+            ),
+            (vec![("about.json", about(1)), ("look.json", art("gone.glb"))], false),
+            (vec![("about.json", about(2)), ("look.json", b"{}".to_vec())], true),
+        ] {
+            let files: Vec<(String, Vec<u8>)> = files.into_iter().map(|(name, data)| (name.to_owned(), data)).collect();
+            let trap = match crate::zip::write(&files) {
+                Ok(zip) => made("trap.streamerz", &zip),
+                Err(_) => continue,
+            };
+            let page = ask(json!({"op": "open", "path": trap})).await.unwrap();
+            assert_eq!((&page["blank"], page["problem"].is_string()), (&json!(true), true));
+            assert_eq!(page["problem"] == tr("face.make.shared.newer"), newer);
+        }
+        ask(json!({"op": "close"})).await.unwrap();
+        for name in ["own:Gift hat", "own:Gift hat 2"] {
+            request(&engine, &json!({"op": "delete_look", "look": name}))
+                .await
+                .unwrap();
+        }
     });
 }

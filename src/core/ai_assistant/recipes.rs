@@ -36,7 +36,7 @@ const BUILT_IN: &[Recipe] = recipes! {
     "overlays": "look" "palette", "alerts" "bell", "chat-box" "message-square", "waiting" "timer",
         "goal" "target", "socials" "at-sign", "gifts" "gift";
     "stream": "ready" "circle-check", "vertical" "smartphone", "transitions" "replace",
-        "lighter" "feather";
+        "lighter" "feather", "face-look" "scan-face";
     "chat": "command" "terminal", "thanks" "heart", "timers" "clock", "songs" "music",
         "chat-ai" "sparkles";
     "fix": "doctor" "wrench";

@@ -1859,7 +1859,7 @@ fn parts(request: &Value) -> (String, String) {
     (name.to_owned(), id.to_owned())
 }
 
-fn home() -> std::path::PathBuf {
+pub(super) fn home() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)

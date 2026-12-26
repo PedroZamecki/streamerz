@@ -386,6 +386,28 @@ removes its child process.
 
 Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub's own jobs, and a real camera with a person.
 
+### A look of your own (1.17.0), on Linux with an i7-1355U and Iris Xe
+
+"Before" is the release build without the try-on and the editor. The camera is drawn, in a private OBS with the real add-on
+(streamerz-obs dbbdee9).
+
+| Command | Result |
+|---|---|
+| `python3 -P dev/check.py --windows --fast` | 16 steps passed: 2378 tests, 21 ignored |
+| `ui-smoke.py`, then with `--locale pt_BR` | Passed: 35.9 MB in the fast build, 0.00% idle |
+| `face-page.py` in English and dark, in Portuguese and light: the gallery, what a look starts from and the editor, wide and narrow | Passed |
+| `test-face-module.py` on the real graphics card | Passed: OBS killed with looks on and back, off with no thread left |
+| `journeys.py --jobs 1 run make`: a .glb on the head, then on the camera, then on stream | Passed in 8 s of clicks (a minute is the limit), every answer under 200 ms |
+| `make-picture`, `make-failure` (a broken model, OBS crashing half way), `make-share` | Passed. The first walk also with two real models, a helmet and sunglasses (`STREAMERZ_GLB=FILE`) |
+| `mcp_smoke.py`, `crash.py` (release build) | 133 tools passed; came back after three crashes, stayed closed after the fourth |
+| `hidden.py` before and after (release builds) | Alone 6.7 and 6.7 MB, with OBS 13.2 and 13.6 MB, Kick only 6.7 and 6.6 MB; 0.00% idle in all. Its own memory is the same |
+| `busy.py --rounds 3` before and after | 22 and 22 us a message, 199 and 211 us with actions; start 14 and 13 ms |
+
+Found by these and fixed: a gallery look that couldn't be copied left a page with nothing to press; "Connect to OBS" stayed after OBS came back; the settings
+stopped above the end of the page; the start buttons went to the right when they took two lines.
+
+Not run: the editor on Windows (its code is only type-checked), a real camera with a person, a real file dialog (a stand-in portal answers).
+
 ## Desktop journeys, 2026-12-26
 
 Run `cargo build --profile fast --features dev-ui` and
