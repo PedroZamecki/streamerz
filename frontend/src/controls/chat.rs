@@ -1323,12 +1323,16 @@ impl ChatView {
                 }
                 cx.notify();
             }
-            "options" => {
+            "options" | "floating" => {
                 if !failed {
                     let sections = cx.new(|cx| Sections::new(value, "chat:opt".into(), window, cx));
                     self.options = Some(sections.clone());
                     let owner = cx.entity().downgrade();
-                    let title = self.texts()["options"].as_str().unwrap_or_default().to_owned();
+                    let title = if operation == "floating" {
+                        crate::i18n::tr("floating.title").to_owned()
+                    } else {
+                        self.texts()["options"].as_str().unwrap_or_default().to_owned()
+                    };
                     window.open_dialog(cx, move |dialog, window, cx| {
                         let owner = owner.clone();
                         let close = crate::controls::dialog::close_footer(cx);
@@ -1359,7 +1363,9 @@ impl ChatView {
                     if options.update(cx, |options, cx| {
                         options.apply(&operation["opt:".len()..], value, window, cx)
                     }) {
-                        send(json!({"request": "StreamerzCoreView", "domain": "chat_options", "id": "chat:optread"}));
+                        send(
+                            json!({"request": "StreamerzCoreView", "domain": options.read(cx).domain(), "id": "chat:optread"}),
+                        );
                     }
                 }
                 self.refresh();
@@ -4400,6 +4406,10 @@ impl Render for ChatView {
             .when(history_off && chat["connected"] == false && chat["canEnableHistory"] == true, |bar| {
                 bar.child(history_button(&text("enableHistory"), &text("historyOffAbout")))
             })
+            .child(Button::new("chat-floating").small().ghost().icon(Icon::empty().path("icons/app-window.svg"))
+                .accessibility_label(crate::i18n::tr("floating.title").to_owned())
+                .tooltip(crate::i18n::tr("floating.title").to_owned())
+                .on_click(|_,_,_|send(json!({"request":"StreamerzCoreView","domain":"floating_chat","id":"chat:floating"}))))
             .child(
                 Button::new("chat-options")
                     .small()

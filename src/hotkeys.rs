@@ -426,6 +426,14 @@ impl Engine {
                 Some((n("keyCode").filter(|c| *c != 0)?, norm(n("modifierMask").unwrap_or(0))))
             })
             .collect();
+        if let Some(s) = c
+            .window
+            .floating_chat
+            .as_deref()
+            .filter(|s| s.enabled && s.key_code != 0)
+        {
+            combos.push((s.key_code, norm(s.modifier_mask)));
+        }
         combos.sort_unstable();
         combos.dedup();
         drop(c);
@@ -468,6 +476,15 @@ impl Engine {
     /// A combination was pressed: the Hotkey Press triggers for it.
     pub fn fire_hotkey(self: &Rc<Self>, code: i64, mask: i64) {
         let n = norm(mask);
+        let lock = self
+            .config()
+            .window
+            .floating_chat
+            .as_deref()
+            .is_some_and(|s| s.enabled && s.key_code != 0 && s.key_code == code && norm(s.modifier_mask) == n);
+        if lock {
+            crate::core::floating::toggle(self, true);
+        }
         let mut args = Obj::new();
         args.insert("key".into(), code.into());
         args.insert("modifier".into(), mask.into());

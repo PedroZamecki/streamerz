@@ -676,6 +676,10 @@ fn answer_for(e: &Rc<Engine>, req: &Value, authed: bool, private_pipe: bool) -> 
         return Some(error(&id, "Authentication required to use this method"));
     }
     Some(match kind {
+        "StreamerzFloatingChat" if req["op"] != "shot" => match crate::core::floating::request(e, req) {
+            Ok(v) => ok(&id, v),
+            Err(err) => error(&id, &err),
+        },
         "StreamerzPrompts" => {
             let prompts = if private_pipe {
                 crate::core::prompts::list()
@@ -2456,6 +2460,10 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             None => error(&id, "item: an object"),
         },
 
+        "StreamerzFloatingChat" if req["op"] == "shot" => match crate::core::floating::shot(e).await {
+            Ok(v) => ok(&id, v),
+            Err(err) => error(&id, &err),
+        },
         "StreamerzChat" => match crate::core::chat::request(e, req).await {
             Ok(v) => ok(&id, v),
             Err(err) => error(&id, &err),
@@ -2797,6 +2805,7 @@ async fn serve_api(
                     }
                     let moderation_access = (local_peer && route == WebSocketRoute::Api) || (s.enable_auth && authed);
                     let reply = match kind {
+                        "StreamerzFloatingChat" if !moderation_access => error(&id,"Floating chat requires a local or authenticated connection"),
                         "StreamerzChat" if !moderation_access
                             && (matches!(req["op"].as_str(), Some("browser_setup" | "quick")) || (req["op"] == "held" && req["platform"] == "youtube")) =>
                         {

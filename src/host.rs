@@ -234,6 +234,7 @@ pub fn preview() {
     emit(Event::Preview);
 }
 pub fn images_changed() {
+    crate::core::floating::IMAGES.notify_waiters();
     emit(Event::Image);
 }
 
@@ -261,6 +262,7 @@ pub enum Message {
     Reopen,
     /// The tray's Software rendering: turn it the other way.
     SoftwareRender,
+    FloatingChat(bool),
     /// The desktop's colour scheme changed.
     Theme,
     /// A dev command for the window (see `dev`).

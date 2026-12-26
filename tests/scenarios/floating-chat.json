@@ -1,0 +1,21 @@
+[
+  {
+    "name": "floating chat shares the action and request state without a desktop",
+    "actions": [
+      {"name":"show", "triggers":[{"type":101}], "subActions":[
+        {"type":99882}, {"type":99884,"operation":"lock"}, {"type":99885,"look":"%style%"}]},
+      {"name":"hide", "subActions":[{"type":99883}]},
+      {"name":"changed", "triggers":[{"type":99882}], "subActions":[
+        {"type":1020,"message":"chat lock %floatingChatLocked%","logLevel":2}]}
+    ],
+    "steps":[
+      {"request":{"request":"StreamerzFloatingChat"},"reply":{"settings":{"enabled":false}}},
+      {"fire":101,"args":{"user":"Sam","style":"compact"},"ran":1},
+      {"request":{"request":"StreamerzFloatingChat"},"reply":{"settings":{"enabled":true,"locked":true,"look":"compact"}}},
+      {"request":{"request":"StreamerzFloatingChat","op":"unlock"},"reply":{"settings":{"locked":false}}},
+      {"run":"hide"},
+      {"request":{"request":"StreamerzFloatingChat","op":"set","settings":{"width":1}},"reply":{"status":"error"}}
+    ],
+    "expect":{"config":{"window":{"floatingChat":{"enabled":false,"locked":false,"look":"compact","width":400}}},"log":["chat lock"],"calls":[]}
+  }
+]

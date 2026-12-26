@@ -81,6 +81,10 @@ pub struct Sections {
 }
 
 impl Sections {
+    pub(super) fn domain(&self) -> &str {
+        &self.domain
+    }
+
     pub fn new(model: Value, route: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = model["searchHint"]
             .as_str()
