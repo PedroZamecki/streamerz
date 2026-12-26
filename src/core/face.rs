@@ -128,6 +128,14 @@ pub(super) fn local(engine: &Engine, wanted: &str) -> Result<(Rc<dyn ObsPort>, S
     Ok((port, id))
 }
 
+/// The OBS on this computer that went away and comes back by itself.
+pub(super) fn returning(engine: &Engine) -> Option<String> {
+    let config = engine.config();
+    let mut all = config.obs.connections.iter().map(crate::obs::ObsConnInfo::from_obj);
+    all.find(|c| is_local(&c.host) && super::status::passing(&config, &format!("obs:{}", c.id)))
+        .map(|c| c.name)
+}
+
 /// Whether the module's file is there for OBS to load.
 pub(super) fn installed() -> bool {
     crate::obs_setup::module::face_target().is_ok_and(|file| file.is_file())

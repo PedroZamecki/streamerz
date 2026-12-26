@@ -404,7 +404,7 @@ For every item:
   picture waits for the look).
 - [ ] Your own effects: 3D models (.glb), pictures, sprites, shaders, springs, triggers and values from Streamerz, in an
   open format an assistant can write, check and see through MCP. "Make your own" on the page.
-- [ ] Try a look on your own camera before viewers see it.
+- [x] Try a look on your own camera before viewers see it.
 - [ ] Remove, blur or replace the background, with a small model on the same path.
 - [ ] Better looks in place of the first ones.
 - No recognising of who someone is, no age and no gender, now or later.
