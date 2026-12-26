@@ -33,7 +33,8 @@ refused, so nobody has to try it twice.
 
 ## The program, 1.17.0
 
-December 2026, Linux x86_64, release builds. Measured at 833085ca, before the floating chat and the face filters.
+December 2026, Linux x86_64, release builds. Measured again with the floating windows and face filters in, both unused: the
+same. Memory is higher by 2 MB on a computer whose swap is full, which can't move the fixed tables out.
 
 A start and a busy chat (`dev/busy.py`, medians; a message includes the test's own request):
 
@@ -277,7 +278,7 @@ A web page (`python3 -P dev/floating-web.py --costs`), with the engine's own pro
 | Moving, X11 | not measured | 5.5 to 5.8% |
 | Moving, Hyprland at 125% | not measured | 7.1% |
 
-On the Windows laptop (WebView2) a still page takes 132 MB in 7 processes and 0.00%, a moving one 9.7% of a core, all of
+On the Windows laptop (WebView2) a still page takes 132 MB in 7 processes and 0.00%, a moving one 7 to 13% of a core, all of
 it the engine's. There a still chat takes 4 MB and 0.00%, 20 messages a second 1.6 to 2.5%.
 
 Most of the memory is the engine's own files, shared with other programs that use it: about 66 MB is the page's.

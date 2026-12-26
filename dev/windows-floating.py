@@ -606,7 +606,9 @@ def web(binary, env, folder, out):
         send(locked=True)
         # Both ends of the box, which is 60 high: where it was before.
         until("the page is gone or moved once locked", lambda: sample(on(30, 23)) == sample(on(30, 77)) == green)
-        pump(.3)
+        # Below its arrow and its handle, and on both.
+        side = [on(393, y) for y in (8, 60, 240)]
+        until("the scroll bar stays over the game", lambda: all(sample(p) == 0xFFFFFF for p in side))
         picture(out, "web-locked", chat, scale, opts, also)
         assert top(left) == game, "the locked page takes the mouse"
         clicks.clear()

@@ -236,6 +236,7 @@ struct Page {
     script: RefCell<Vec<u16>>,
     size: Cell<(i32, i32)>,
     waits: Cell<u32>,
+    locked: Cell<bool>,
 }
 /// Of the page's window, made again after an error or on time.
 const AGAIN: usize = 1;
@@ -256,6 +257,19 @@ impl Page {
         let url = wide(self.had.borrow()["url"].as_str().unwrap_or_default());
         if !self.view.get().is_null() && call!(self.view.get(), 5, url.as_ptr() => PCWSTR) != OK {
             self.fail();
+        }
+    }
+    /// Nobody scrolls a locked page, so its scroll bar isn't drawn over the game. It keeps its room: nothing moves.
+    unsafe fn bars(&self) {
+        let color = if self.locked.get() {
+            "transparent transparent"
+        } else {
+            ""
+        };
+        let script = wide(&format!("document.documentElement.style.scrollbarColor='{color}'"));
+        let view = self.view.get();
+        if !view.is_null() {
+            call!(view, 29, script.as_ptr() => PCWSTR, null_mut() => Com);
         }
     }
     unsafe fn fit(&self) {
@@ -352,6 +366,7 @@ impl Page {
                 call!(args, 4, &mut why => *mut i32);
                 if well != 0 {
                     self.waits.set(0);
+                    self.bars();
                     say(json!({"page": "ready"}));
                 } else if why != CANCELLED {
                     self.fail();
@@ -505,6 +520,7 @@ impl Web {
             script: RefCell::default(),
             size: Cell::new((1, 1)),
             waits: Cell::new(0),
+            locked: Cell::new(false),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(page) as isize);
 
@@ -576,6 +592,8 @@ impl Web {
             };
             let style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | through;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+            self.page.locked.set(locked);
+            self.page.bars();
         }
         true
     }
