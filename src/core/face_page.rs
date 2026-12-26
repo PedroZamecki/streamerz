@@ -199,10 +199,20 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             adjust["itemId"] = id.clone().into();
             menu.push(adjust);
         }
+        if ready {
+            let mine = id
+                .strip_prefix("own:")
+                .is_some_and(|name| face::design::path(name).is_ok_and(|file| file.is_some()));
+            if mine {
+                menu.push(button(&format!("make:edit:{id}"), "btn.edit", "pencil"));
+            }
+            menu.push(button(&format!("make:copy:{id}"), "face.make.copy", "copy"));
+        }
         if id.starts_with("own:") {
+            menu.push(button(&format!("folder:{id}"), "btn.open_folder", "folder-open"));
             menu.push(button(&format!("delete:{id}"), "btn.delete", "trash-2"));
         }
-        json!({"id": action, "label": label, "picture": picture, "on": on, "menu": menu})
+        json!({"id": action, "look": id, "label": label, "picture": picture, "on": on, "menu": menu})
     };
     let mine: Vec<Value> = own()
         .into_iter()
@@ -230,12 +240,18 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
 
 /// Beside the page's title, so it is there wherever the gallery was scrolled to.
 pub fn buttons() -> Value {
-    if state(|state| state.camera.is_empty()) {
+    if state(|state| state.camera.is_empty() || state.addon != Addon::Ready) {
         return json!([]);
     }
-    let mut own = button("picture", "face.own_picture", "image");
-    own["form"] = "obs_face_picture".into();
-    json!([own])
+    // One that was being made when the window closed is still there.
+    let waiting = face::design::editor::waiting();
+    let mut make = if waiting {
+        button("make:resume", "face.make.resume", "pencil")
+    } else {
+        button("make:new", "face.make", "plus")
+    };
+    make["keepLabel"] = true.into();
+    json!([make])
 }
 
 /// The page as plain data: what was found and what is on.
@@ -496,6 +512,9 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
                     json!({"op": "add", "look": id})
                 },
             );
+        }
+        "folder" if id.starts_with("own:") => {
+            crate::oauth::open_browser(&face::look_folder(id.trim_start_matches("own:"))?.display().to_string());
         }
         "delete" if id.starts_with("own:") => {
             let (engine, id) = (engine.clone(), id.to_owned());

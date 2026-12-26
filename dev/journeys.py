@@ -11,12 +11,13 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT / "dev"))
-from journeys import chat, face, report, studio, windows
+from journeys import chat, face, make, report, studio, windows
 from journeys.walk import Walk
 
 JOURNEYS = {"first": studio.first, "overlay": studio.overlay, "command": chat.command, "windows": windows.windows,
             "windows-kinds": windows.kinds}
 JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
+JOURNEYS.update(dict.fromkeys(("make", "make-picture", "make-failure"), make.make))
 
 
 def run(name, binary, out):
@@ -62,7 +63,7 @@ def main():
         for name in JOURNEYS:
             print(name, report.review(args.out, name))
     else:
-        names = list(dict.fromkeys(args.names or JOURNEYS))
+        names = list(dict.fromkeys(args.names or [name for name in JOURNEYS if make.ready(name)]))
         if set(names) - JOURNEYS.keys():
             parser.error("Choose from " + ", ".join(JOURNEYS))
         out = args.out.resolve() / datetime.now().strftime("%Y%m%d-%H%M%S-%f")

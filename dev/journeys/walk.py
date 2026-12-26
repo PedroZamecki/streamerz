@@ -42,13 +42,13 @@ class Walk:
     def fail(self, reason):
         self.result["errors"].append(f"{len(self.result['steps'])}. {reason}")
 
-    def start(self, setup=False):
+    def start(self, setup=False, **more):
         name = uuid.uuid4().hex
         harness.PORT = harness.free_port()
         cfg = self.home / "fixture.json"
         cfg.write_text(json.dumps(dict(instance_name=name, setup_completed=not setup, locale="en_US",
                                        theme="dark", updates="ignore", desktop_colors=False, start_hidden=False,
-                                       websockets=dict(port=harness.PORT), http=dict(port=harness.free_port()))))
+                                       websockets=dict(port=harness.PORT), http=dict(port=harness.free_port())) | more))
         self.env.update(LP_NUM_THREADS="2", STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(harness.PORT), TMPDIR=str(self.home),
                         STREAMERZ_ADDONS=str(self.home))
         with self.log.open("w") as log:
@@ -163,6 +163,22 @@ class Walk:
         self.desk.hand("to", x, y)
         time.sleep(.25)  # The hover is drawn first, so only the click is measured.
         self.respond(lambda: self.desk.run("xdotool", "click", "--delay", "0", str(button)))
+        self.check(until, seconds)
+
+    def drag(self, start, end, expected, until=None, *, action, seconds=6):
+        """Takes hold at one point and lets go at another, both on the screen."""
+        self.begin(action, expected)
+        self.desk.hand("to", *start)
+        time.sleep(.25)
+        self.desk.hand("down")
+        middle = [round(a + (b - a) / 2) for a, b in zip(start, end)]
+
+        def move():
+            for x, y in (middle, end):
+                self.desk.hand("to", x, y)
+                time.sleep(.02)
+        self.respond(move)
+        self.desk.hand("up")
         self.check(until, seconds)
 
     def type(self, label, value):

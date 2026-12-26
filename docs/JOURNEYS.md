@@ -21,12 +21,22 @@ For example, if the instructions assume OBS is installed, run
 Use `ok` and a reason when the pictures match. A changed picture or step invalidates the
 previous judgement. A good visual verdict cannot erase a failed check.
 
+## Walks with a real OBS
+
+`make`, `make-picture` and `make-failure` (a look of your own) use a private OBS with the real add-on, on a camera that
+shows a drawn head. They are left out unless `STREAMERZ_FACE_BUILD` names a build of streamerz-obs with
+`STREAMERZ_FACE` and `STREAMERZ_OBS_TEST` (see `dev/test-face-module.py`). `STREAMERZ_GLB` puts on another model.
+
+```sh
+STREAMERZ_FACE_BUILD=../streamerz-obs/build python3 -P dev/journeys.py --jobs 1 run make
+```
+
 ## Add a walk
 
 1. Add a function under `dev/journeys/` and register it in `JOURNEYS` in `dev/journeys.py`.
    Start with `w.start(setup=True)` for first use. Each process has its own home, display
    and ports. The fake OBS and chat provide outside events. The face builder writes a
-   stand-in file for fake OBS. These tests never load a camera or a real plugin.
+   stand-in file for fake OBS. These tests never open a camera of the computer.
 2. Describe the start with `w.observe`. For example,
    `w.click("Commands", "Built-in commands and Add are visible.", "Add")` clicks the visible
    label with the mouse and waits for the Add control. Use `w.type` for keyboard input.

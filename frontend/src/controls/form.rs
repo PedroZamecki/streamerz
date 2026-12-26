@@ -931,6 +931,10 @@ impl Form {
         if let Some(text) = press["copy"].as_str() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         }
+        if !press["emit"].is_null() {
+            cx.emit(Pressed(press["emit"].clone()));
+            return;
+        }
         let mut request = press["request"].clone();
         if press["withValue"] == true {
             request["value"] = Value::Object(self.by_key(cx));
@@ -987,6 +991,33 @@ impl Form {
             self.suppressed_text.insert(index, text.to_owned());
             input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
         }
+    }
+
+    fn slider(&self, key: &str) -> Option<&Entity<SliderState>> {
+        let index = self.model["fields"]
+            .as_array()?
+            .iter()
+            .position(|field| field["key"] == key)?;
+        match self.fields.get(index) {
+            Some(Field::Slider(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// The number of a slider, by its key.
+    pub(super) fn number(&self, key: &str, cx: &App) -> Option<f64> {
+        Some(tidy(self.slider(key)?.read(cx).value().start()))
+    }
+
+    /// Moves a slider to a number set somewhere else (dragged on a picture), without counting it as an edit.
+    pub(super) fn set_number(&mut self, key: &str, value: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.slider(key).cloned() else { return };
+        state.update(cx, |state, cx| {
+            let step = f64::from(state.step_value()).max(0.001);
+            let value = ((value / step).round() * step) as f32;
+            state.set_value(value.clamp(state.min_value(), state.max_value()), window, cx);
+        });
+        cx.notify();
     }
 
     /// Puts a preset (`value`) in field `index`'s box.
@@ -1083,6 +1114,10 @@ impl EventEmitter<InlineConfirm> for Form {}
 /// A value of the form was changed by the person (typed, picked, ticked, dragged), for a page that
 /// shows changes as they are made (an overlay's preview).
 pub struct Edited;
+
+/// A button of the form that its page answers (`press.emit`), with what it said.
+pub struct Pressed(pub Value);
+impl EventEmitter<Pressed> for Form {}
 impl EventEmitter<Edited> for Form {}
 
 impl Render for Form {

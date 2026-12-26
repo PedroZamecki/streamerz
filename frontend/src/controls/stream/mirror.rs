@@ -46,7 +46,7 @@ impl Sections {
     }
 
     pub(crate) fn camera_slot(&mut self, cx: &mut Context<Self>) -> Option<Entity<Slot<Self>>> {
-        self.model["sections"][0]["mirror"].is_object().then(|| {
+        (self.model["sections"][0]["mirror"].is_object() && !self.making()).then(|| {
             self.studio
                 .mirror
                 .get_or_insert_with(Default::default)
@@ -101,7 +101,7 @@ impl Sections {
         cx: &mut Context<Self>,
     ) -> bool {
         let id = text(&button["id"]);
-        let Some(m) = &mut self.studio.mirror else { return false };
+        let m = self.studio.mirror.get_or_insert_with(Default::default);
         if id == "mirror.stop" {
             m.stop(false, cx);
             cx.notify();
@@ -120,6 +120,13 @@ impl Sections {
         true
     }
 
+    pub(super) fn stop_camera(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.studio.mirror.as_mut() {
+            m.stop(false, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn hover_look(&mut self, look: &str, over: bool, cx: &mut Context<Self>) {
         let Some(m) = self.studio.mirror.as_mut().filter(|m| m.on) else {
             return;
@@ -135,7 +142,7 @@ impl Sections {
         }
     }
 
-    fn ask_camera(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ask_camera(&mut self, cx: &mut Context<Self>) {
         let Some(m) = &mut self.studio.mirror else { return };
         cx.notify();
         m.revision = None;
@@ -282,6 +289,14 @@ impl Sections {
         }
         // The same room with the preview on or off: the looks below never move from under the pointer.
         let height = (self.fit * 9. / 16.).min(f32::from(window.viewport_size().height) * 0.36);
+        bar.child(self.camera_room(self.fit, height, cx)).into_any_element()
+    }
+
+    /// The camera's picture in a room of this size, or what to do to see it.
+    pub(super) fn camera_room(&self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let Some(m) = &self.studio.mirror else {
+            return div().into_any_element();
+        };
         let mut room = div()
             .w_full()
             .h(px(height))
@@ -296,7 +311,7 @@ impl Sections {
         if let Some(image) = m.feed.as_ref().and_then(feed::Feed::image).cloned() {
             let size = image.size(0);
             let ratio = size.width.0 as f32 / size.height.0 as f32;
-            let h = (self.fit / ratio).min(height);
+            let h = (width / ratio).min(height);
             room = room.child(
                 canvas(
                     |_, _, _| (),
@@ -317,13 +332,12 @@ impl Sections {
                 .px(px(SPACE_LG))
                 .child(self.control(
                     &json!({"control":{"type":"buttons","buttons":[
-                        {"id":"try:","label":tr("face.try.start"),"icon":"camera","keepLabel":true}]}}),
+                        {"id":format!("try:{}", if self.making() { "draft" } else { "" }),"label":tr("face.try.start"),"icon":"camera","keepLabel":true}]}}),
                     "mirror",
                     cx,
                 ))
                 .child(notice::note(said, cx).text_center());
         }
-        bar = bar.child(room);
-        bar.into_any_element()
+        room.into_any_element()
     }
 }

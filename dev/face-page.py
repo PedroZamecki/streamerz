@@ -128,7 +128,7 @@ def main():
             fake.terminate()
             fake.wait(10)
             fake = obs()
-            until("OBS came back with the add-on", lambda: shown(text["face.own_picture"]), 40)
+            until("OBS came back with the add-on", lambda: shown(text["face.make"]), 40)
             shot("ready")
             for width, height in ((1100, 800), (540, 700)):
                 assert ui(f"resize {width} {height}") == "ok"
@@ -162,7 +162,10 @@ def main():
             until("its menu", lambda: len(shown(text["face.take"])) == 1)
             shot("menu")
             ui("key escape")
-            click(text["face.own_picture"], "Button")
+            click(text["face.make"], "Button")
+            until("what a look can start from", lambda: shown(text["face.make.obs"]))
+            shot("make")
+            click(text["face.make.obs"], "Button")
             until("a picture's options", lambda: shown(text["face.apply"]))
             shot("picture")
             click(text["dialogs.cancel"], "Button", last=True)

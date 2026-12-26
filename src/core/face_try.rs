@@ -74,7 +74,11 @@ pub async fn window(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     }
     let (port, _) = local(engine, &key.0)?;
     let look = req["look"].as_str().unwrap_or_default();
-    let layers = if look.is_empty() || on.layers.iter().any(|l| key_of(l) == look) {
+    // One being made is drawn over what is on, in the place of the saved one it changes.
+    let layers = if look == "draft" {
+        let new = design::editor::layer()?.into_iter().collect();
+        over(on.layers, new)
+    } else if look.is_empty() || on.layers.iter().any(|l| key_of(l) == look) {
         on.layers
     } else {
         over(on.layers, vec![layer(&json!({"look":look}))?])

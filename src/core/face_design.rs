@@ -4,8 +4,15 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{fs, path::Path};
 
+#[path = "face_editor.rs"]
+pub mod editor;
+#[path = "face_model.rs"]
+pub mod model;
+
 const MAX_ART: usize = 65536;
 const MAX_ASSET: usize = 8 << 20;
+/// Files that come with the add-on: a look may name them without having them beside it.
+const BUILT_IN: &[&str] = &["lynx.png", "brass.glb"];
 const SCHEMA: &str = include_str!("../../assets/look.schema.json");
 
 fn io(e: std::io::Error) -> String {
@@ -29,7 +36,7 @@ fn regular(path: &Path, limit: usize) -> Result<bool, String> {
     }
 }
 
-pub(super) fn path(name: &str) -> Result<Option<PathBuf>, String> {
+pub(in crate::core) fn path(name: &str) -> Result<Option<PathBuf>, String> {
     let file = directory(name)?.join("look.json");
     Ok(regular(&file, MAX_ART)?.then_some(file))
 }
@@ -62,7 +69,7 @@ pub(super) fn read(name: &str, files: bool) -> Result<Value, String> {
     if let Some(file) = asset(&art)? {
         let path = directory(name)?.join(file);
         if !regular(&path, MAX_ASSET)? {
-            if matches!(file, "lynx.png" | "brass.glb") {
+            if BUILT_IN.contains(&file) {
                 return Ok(out);
             }
             return Err(tr("face.asset").into());
@@ -109,9 +116,17 @@ impl Drop for Draft {
     }
 }
 
-pub(super) async fn write(port: &dyn ObsPort, connection: &str, req: &Value) -> Result<Value, String> {
-    let name = named(req["name"].as_str().unwrap_or_default())?;
-    let dest = directory(name)?;
+impl Draft {
+    fn new() -> Result<Draft, String> {
+        let draft = folder().join(format!(".draft-{}", crate::engine::uuid()));
+        fs::create_dir_all(folder()).map_err(io)?;
+        fs::create_dir(&draft).map_err(io)?;
+        Ok(Draft(draft))
+    }
+}
+
+fn free_name(name: &str) -> Result<&str, String> {
+    let name = named(name)?;
     if IDS.contains(&name.to_lowercase().replace([' ', '-'], "_").as_str())
         || fileio::unlinked(&own_file(name, "json")).map_err(io)?.is_some()
         || own()
@@ -120,69 +135,85 @@ pub(super) async fn write(port: &dyn ObsPort, connection: &str, req: &Value) -> 
     {
         return Err(tr("face.own_name").into());
     }
-    let art = &req["art"];
+    Ok(name)
+}
+
+pub(super) async fn write(port: &dyn ObsPort, connection: &str, req: &Value) -> Result<Value, String> {
+    let name = free_name(req["name"].as_str().unwrap_or_default())?;
+    let dest = directory(name)?;
+    let mut art = req["art"].clone();
     if !art.is_object() || art.to_string().len() > MAX_ART {
         return Err(tr("face.art").into());
     }
-    let file = asset(art)?;
+    let file = asset(&art)?.map(str::to_owned);
     if req["files"]
         .as_object()
-        .is_some_and(|files| files.keys().any(|n| Some(n.as_str()) != file))
+        .is_some_and(|files| files.keys().any(|n| Some(n) != file.as_ref()))
     {
         return Err(tr("face.asset").into());
     }
-    let file = file.filter(|name| {
-        !matches!(*name, "lynx.png" | "brass.glb") || !req["files"][*name].is_null() || dest.join(name).exists()
-    });
-    let bytes = if let Some(file) = file {
-        let path = dest.join(file);
+    let file = file
+        .filter(|name| !BUILT_IN.contains(&name.as_str()) || !req["files"][name].is_null() || dest.join(name).exists());
+    let mut bytes = None;
+    if let Some(file) = file {
+        let path = dest.join(&file);
         let existing = regular(&path, MAX_ASSET)?;
-        let bytes = if let Some(data) = req["files"][file].as_str() {
+        let data = if let Some(data) = req["files"][&file].as_str() {
             if data.len() > MAX_ASSET.div_ceil(3) * 4 {
                 return Err(tr("face.art").into());
             }
-            let bytes = STANDARD.decode(data).map_err(|_| tr("face.asset"))?;
-            if bytes.is_empty() || bytes.len() > MAX_ASSET {
+            let mut data = STANDARD.decode(data).map_err(|_| tr("face.asset"))?;
+            if data.is_empty() || data.len() > MAX_ASSET {
                 return Err(tr("face.art").into());
             }
-            if existing && fs::read(&path).map_err(io)? != bytes {
+            if req["fit"] == true {
+                data = editor::fitted(&mut art, data)?;
+            }
+            if existing && fs::read(&path).map_err(io)? != data {
                 return Err(tr("face.asset_conflict").into());
             }
-            bytes
+            data
         } else if existing {
             fs::read(&path).map_err(io)?
         } else {
             return Err(tr("face.asset").into());
         };
-        Some((file, bytes))
-    } else {
-        None
-    };
-    let draft = folder().join(format!(".draft-{}", crate::engine::uuid()));
-    fs::create_dir_all(folder()).map_err(io)?;
-    fs::create_dir(&draft).map_err(io)?;
-    let draft = Draft(draft);
-    let source = draft.0.join("look.json");
-    fileio::write_atomic(&source, art.to_string().as_bytes()).map_err(io)?;
+        bytes = Some((file, data));
+    }
+    let draft = Draft::new()?;
+    fileio::write_atomic(&draft.0.join("look.json"), art.to_string().as_bytes()).map_err(io)?;
     if let Some((file, bytes)) = &bytes {
         fileio::write_atomic(&draft.0.join(file), bytes).map_err(io)?;
     }
-    let layer = json!({"design":source,"key":format!("own:{name}")});
-    let (png, side) = drawn(port, connection, req, vec![layer]).await?;
-    if req["op"] == "draft" {
-        return Ok(
-            json!({"inlineImage":{"data":STANDARD.encode(png),"width":side,"height":side,"mimeType":"image/png"}}),
-        );
-    }
+    keep(port, connection, req, &draft, name, &art, req["create"] == true).await?;
+    Ok(json!({"saved":format!("own:{name}"),"art":art}))
+}
+
+/// A draft becomes the look `name`, once the add-on has drawn it. What was there stays until then.
+async fn keep(
+    port: &dyn ObsPort,
+    connection: &str,
+    pose: &Value,
+    draft: &Draft,
+    name: &str,
+    art: &Value,
+    create: bool,
+) -> Result<(), String> {
+    let layer = json!({"design":draft.0.join("look.json"),"key":format!("own:{name}")});
+    let (png, _) = drawn(port, connection, pose, vec![layer]).await?;
     fileio::write_atomic(&draft.0.join("preview.png"), &png).map_err(io)?;
     let dest = directory(name)?;
     if !dest.exists() {
+        let _ = fs::remove_file(draft.0.join(editor::NOTE));
         fs::rename(&draft.0, &dest).map_err(io)?;
     } else {
-        if path(name)?.is_none() || req["create"] == true {
+        if path(name)?.is_none() || create {
             return Err(tr("face.own_name").into());
         }
-        if let Some((file, _)) = &bytes {
+        let before = read(name, false).ok();
+        let old = before.as_ref().and_then(|look| asset(&look["art"]).ok()?);
+        let file = asset(art)?;
+        if let Some(file) = file.filter(|file| draft.0.join(file).exists()) {
             let target = dest.join(file);
             if !regular(&target, MAX_ASSET)? {
                 fs::rename(draft.0.join(file), target).map_err(io)?;
@@ -191,9 +222,13 @@ pub(super) async fn write(port: &dyn ObsPort, connection: &str, req: &Value) -> 
         fileio::unlinked(&dest.join("preview.png")).map_err(io)?;
         fileio::write_atomic(&dest.join("look.json"), art.to_string().as_bytes()).map_err(io)?;
         fileio::write_atomic(&dest.join("preview.png"), &png).map_err(io)?;
+        // Only now is the file it named before no longer needed.
+        if let Some(old) = old.filter(|old| Some(*old) != file) {
+            let _ = fs::remove_file(dest.join(old));
+        }
     }
     crate::host::changed();
-    Ok(json!({"saved":format!("own:{name}")}))
+    Ok(())
 }
 
 #[cfg(test)]

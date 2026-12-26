@@ -397,6 +397,14 @@ fn folder() -> PathBuf {
     crate::config_path().with_file_name("faces")
 }
 
+/// Where the files of a look of one's own are. One from before folders has only a file, among the others.
+pub(super) fn look_folder(name: &str) -> Result<PathBuf, String> {
+    Ok(match design::path(name)? {
+        Some(file) => file.with_file_name(""),
+        None => folder(),
+    })
+}
+
 fn named(name: &str) -> Result<&str, String> {
     let name = name.trim();
     let good = !name.is_empty()

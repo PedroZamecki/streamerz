@@ -322,7 +322,7 @@ impl Sections {
         if button["disabled"] == true || button["enabled"] == false {
             return;
         }
-        if self.domain == "faces" && self.camera_press(&button, window, cx) {
+        if self.domain == "faces" && (self.maker_press(&button, window, cx) || self.camera_press(&button, window, cx)) {
             return;
         }
         if button["studio"] == true {
@@ -366,6 +366,9 @@ impl Sections {
 
     /// Returns whether the page should read the core again.
     pub fn apply(&mut self, operation: &str, value: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ticket) = operation.strip_prefix("make:") {
+            return self.maker_answer(ticket, value, window, cx);
+        }
         if let Some(ticket) = operation.strip_prefix("camera:") {
             self.camera_answer(ticket, value, cx);
             return false;
@@ -1322,6 +1325,9 @@ impl Render for Sections {
         if self.model["studio"].is_object() {
             return self.render_studio(window, cx);
         }
+        if self.making() {
+            return self.render_maker(window, cx);
+        }
         // Settings is laid out roomier than the other pages.
         let roomy = matches!(self.domain.as_str(), "settings" | "addons");
         let mut parts: Vec<(Part, AnyElement)> = Vec::new();
@@ -2031,7 +2037,17 @@ impl Render for Sections {
             .id(SharedString::from(format!("sections-{}", self.domain)))
             .flex()
             .flex_col()
-            .w_full();
+            .w_full()
+            .when(
+                self.domain == "faces" && self.model["sections"][0]["mirror"].is_object(),
+                |page| {
+                    page.on_drop(cx.listener(|page, paths: &ExternalPaths, window, cx| {
+                        if let Some(path) = paths.paths().first() {
+                            page.take_file(path, window, cx);
+                        }
+                    }))
+                },
+            );
         let mut before = None;
         for (part, el) in parts {
             let gap = before.map_or(0., |before| gap_above(before, part));
