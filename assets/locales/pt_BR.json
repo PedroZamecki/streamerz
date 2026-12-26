@@ -222,6 +222,8 @@
   "face.what": "Diga o que colocar: um visual, uma imagem ou um arquivo.",
   "face.bounds": "{name} vai de {low} a {high}.",
   "face.color_bad": "Escreva a cor como #rrggbb.",
+  "face.asset": "Use um arquivo GLB, PNG ou JPEG de até 8 MB na pasta do visual.",
+  "face.asset_conflict": "Outro arquivo tem esse nome. Renomeie o novo arquivo primeiro.",
   "face.art": "Esse visual é grande demais.",
   "face.own_name": "Use um nome de até 48 letras, números e espaços que nenhum visual da galeria tenha.",
   "face.own_only": "Só os seus próprios visuais podem ser excluídos.",

@@ -222,6 +222,8 @@
   "face.what": "Say what to put on: a look, a picture or a file.",
   "face.bounds": "{name} goes from {low} to {high}.",
   "face.color_bad": "Write the colour as #rrggbb.",
+  "face.asset": "Use a GLB, PNG or JPEG file up to 8 MB in the look folder.",
+  "face.asset_conflict": "Another file has this name. Rename the new file first.",
   "face.art": "That look is too big.",
   "face.own_name": "Use a name of up to 48 letters, digits and spaces that no look of the gallery has.",
   "face.own_only": "Only your own looks can be deleted.",

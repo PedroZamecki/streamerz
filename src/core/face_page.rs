@@ -1,6 +1,6 @@
 //! The Face filters page: the add-on, the camera, what is on it and the gallery. `face.rs` does what it asks.
 
-use super::face::{self, layer_name, local, look_name, own, own_file, state, Addon, COLOURED, GROUPS, LOOKS, PLACES};
+use super::face::{self, layer_name, local, look_name, own, state, Addon, COLOURED, GROUPS, LOOKS, PLACES};
 use crate::{
     automation::schema::{F, W},
     engine::Engine,
@@ -207,7 +207,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
     let mine: Vec<Value> = own()
         .into_iter()
         .map(|name| {
-            let picture = own_file(&name, "png").display().to_string();
+            let picture = face::thumbnail(&name).display().to_string();
             tile(format!("own:{name}"), name, picture)
         })
         .collect();

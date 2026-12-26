@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Streamerz look",
+  "type": "object",
+  "$defs": {
+    "asset": {"type": "string", "minLength": 1, "pattern": "^[^/\\\\:]+$"},
+    "row": {"type": "array", "items": {"type": ["number", "string"]}, "minItems": 4, "maxItems": 4},
+    "point": {"type": "array", "items": {"type": ["number", "string"]}, "minItems": 3, "maxItems": 3},
+    "pieces": {"type": "array", "maxItems": 96, "items": {"type": "object"}}
+  },
+  "properties": {
+    "id": {"type": "string"},
+    "group": {"enum": ["animals","glasses","hats","makeup","paint","shape","magic","season","colour","room"]},
+    "on": {"oneOf": [{"type":"integer","minimum":0,"maximum":467},{"type":"string"}]},
+    "fit": {"type":"boolean"},
+    "when": {"enum":["mouth","blink","smile","kiss","brows","wink_left","wink_right"]},
+    "parts": {"$ref":"#/$defs/pieces"},
+    "paint": {"$ref":"#/$defs/pieces"},
+    "magic": {"$ref":"#/$defs/pieces","maxItems":8},
+    "bends": {"$ref":"#/$defs/pieces","maxItems":16},
+    "tone": {"type":"object"},
+    "behind": {"type":"object"},
+    "image": {"$ref":"#/$defs/asset"},
+    "model": {"$ref":"#/$defs/asset"},
+    "frames": {"type":"integer","minimum":1,"maximum":256},
+    "fps": {"type":"number","minimum":1,"maximum":60},
+    "variables": {"type":"object","additionalProperties":{"type":"object","required":["default"],"properties":{
+      "min":{"type":"number"},"max":{"type":"number"},"default":{"oneOf":[{"type":"number"},{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"}]}
+    }}},
+    "keys": {"type":"array","minItems":2,"maxItems":256,"items":{"type":"object","required":["seconds"],"properties":{
+      "seconds":{"type":"number","minimum":0,"maximum":600},"move":{"$ref":"#/$defs/point"},
+      "turn":{"$ref":"#/$defs/point"},"scale":{"type":["number","string"]}
+    }}},
+    "shader": {"type":"object","minProperties":1,"propertyNames":{"enum":["red","green","blue","wave","gain"]},"additionalProperties":{"$ref":"#/$defs/row"}}
+  }
+}

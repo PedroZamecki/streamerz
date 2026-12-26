@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, time::Duration};
 pub use streamerz_common::faces::{COLOURED, GROUPS, IDS, LOOKS};
 
+#[path = "face_design.rs"]
+pub mod design;
 #[path = "face_try.rs"]
 pub mod try_on;
 
@@ -412,13 +414,26 @@ pub(super) fn own_file(name: &str, ext: &str) -> PathBuf {
 
 /// The names of the person's own looks.
 pub(super) fn own() -> Vec<String> {
+    if fileio::unlinked_dirs(&folder(), &folder()).is_err() {
+        return vec![];
+    }
     let mut names: Vec<String> = std::fs::read_dir(folder())
         .into_iter()
         .flatten()
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let ty = entry.file_type().ok()?;
+            if ty.is_dir() {
+                let name = path.file_name()?.to_str()?;
+                design::path(name).ok()??;
+                Some(name.to_owned())
+            } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+                Some(path.file_stem()?.to_str()?.to_owned())
+            } else {
+                None
+            }
+        })
         .filter(|name| named(name).is_ok_and(|good| good == name))
         .collect();
     names.sort_by_key(|name| name.to_lowercase());
@@ -426,7 +441,13 @@ pub(super) fn own() -> Vec<String> {
 }
 
 fn own_art(name: &str) -> Result<String, String> {
-    let file = own_file(named(name)?, "json");
+    let file = design::path(name)?.unwrap_or_else(|| own_file(name, "json"));
+    if fileio::unlinked(&file)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|m| !m.is_file() || m.len() > 65536)
+    {
+        return Err(tr("face.art").into());
+    }
     let art = std::fs::read_to_string(file).map_err(|_| trf("face.no_look", &[("name", name)]))?;
     if art.len() > 65536 {
         return Err(tr("face.art").into());
@@ -495,7 +516,10 @@ pub(super) fn layer(ask: &Value) -> Result<Value, String> {
         (Some(look), None, None) => {
             let id = find_look(look)?;
             match id.strip_prefix("own:") {
-                Some(name) => out["art"] = own_art(name)?.into(),
+                Some(name) => match design::layer_path(name)? {
+                    Some(path) => out["design"] = json!(path),
+                    None => out["art"] = own_art(name)?.into(),
+                },
                 None => out["look"] = id.clone().into(),
             }
             id
@@ -545,6 +569,12 @@ pub(super) fn layer(ask: &Value) -> Result<Value, String> {
         if number != usual {
             out[name] = number.into();
         }
+    }
+    if let Some(values) = ask.get("values") {
+        if !values.is_object() || values.to_string().len() > 4096 {
+            return Err(tr("face.art").into());
+        }
+        out["values"] = values.clone();
     }
     if let Some(color) = text("color") {
         let hex = color.strip_prefix('#').unwrap_or(color);
@@ -704,12 +734,29 @@ async fn camera(engine: &Rc<Engine>, req: &Value) -> Result<(Rc<dyn ObsPort>, Ca
     }
 }
 
+pub(super) fn thumbnail(name: &str) -> PathBuf {
+    let file = if let Ok(Some(path)) = design::path(name) {
+        path.with_file_name("preview.png")
+    } else {
+        own_file(name, "png")
+    };
+    if fileio::unlinked(&file)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.is_file() && m.len() <= (4 << 20))
+    {
+        file
+    } else {
+        PathBuf::new()
+    }
+}
+
 fn picture_of(id: &str) -> Result<Value, String> {
     use base64::Engine as _;
     let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     let id = find_look(id)?;
     let (mime, side, data) = match id.strip_prefix("own:") {
-        Some(name) => match std::fs::read(own_file(name, "png")) {
+        Some(name) => match std::fs::read(thumbnail(name)) {
             Ok(bytes) => ("image/png", 360, encode(&bytes)),
             Err(_) => return Ok(json!({"look": id, "name": look_name(name)})),
         },
@@ -755,8 +802,19 @@ async fn drawn(port: &dyn ObsPort, id: &str, req: &Value, layers: Vec<Value>) ->
 /// Every operation of the MCP tool, the page and the sub-actions.
 pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> {
     use base64::Engine as _;
-    let op = req["op"].as_str().unwrap_or_default();
+    let op = match req["op"].as_str().unwrap_or_default() {
+        "render" => "picture",
+        "use" => "add",
+        other => other,
+    };
     match op {
+        "guide" => return Ok(design::guide()),
+        "read" => {
+            let id = find_look(req["look"].as_str().unwrap_or_default())?;
+            if let Some(name) = id.strip_prefix("own:") {
+                return design::read(name, true);
+            }
+        }
         // These need no OBS.
         "try" => return try_on::pick(req).await,
         "gallery" => {
@@ -780,8 +838,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         "delete_look" => {
             let id = find_look(req["look"].as_str().unwrap_or_default())?;
             let name = id.strip_prefix("own:").ok_or(tr("face.own_only"))?;
-            std::fs::remove_file(own_file(name, "json")).map_err(|error| error.to_string())?;
-            let _ = std::fs::remove_file(own_file(name, "png"));
+            design::remove(name)?;
             crate::host::changed();
             return Ok(json!({"deleted": id}));
         }
@@ -789,7 +846,16 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
     }
     let (port, connection) = local(engine, req["connectionId"].as_str().unwrap_or(""))?;
     match op {
-        "list" => return look_around(engine, &connection).await,
+        "list" => {
+            let mut found = look_around(engine, &connection).await?;
+            found["own"] = json!(own());
+            return Ok(found);
+        }
+        "write" => return design::write(&*port, &connection, req).await,
+        "check" => {
+            vendor(&*port, &connection, json!({"op":"check","layers":layers(req)?})).await?;
+            return Ok(json!({"valid":true}));
+        }
         "picture" => {
             let bare = ["layers", "look", "file", "picture", "art"]
                 .iter()
@@ -801,7 +867,7 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
                 "data": base64::engine::general_purpose::STANDARD.encode(png)}}),
             );
         }
-        "art" => {
+        "read" | "art" => {
             let id = find_look(req["look"].as_str().unwrap_or_default())?;
             let art = match id.strip_prefix("own:") {
                 Some(name) => own_art(name)?,
@@ -816,6 +882,9 @@ pub async fn request(engine: &Rc<Engine>, req: &Value) -> Result<Value, String> 
         "save_look" => {
             let name = named(req["name"].as_str().unwrap_or_default())?;
             if IDS.contains(&name.to_lowercase().replace([' ', '-'], "_").as_str()) {
+                return Err(tr("face.own_name").into());
+            }
+            if design::path(name)?.is_some() {
                 return Err(tr("face.own_name").into());
             }
             let layer = layer(&json!({"art": req["art"]}))?;
