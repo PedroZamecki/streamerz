@@ -33,7 +33,7 @@ pub fn addon_row(engine: &Rc<Engine>) -> Value {
 }
 
 fn addon(engine: &Rc<Engine>) -> Value {
-    let (known, installing) = state(|state| (state.addon, state.installing));
+    let (known, installing) = state(|state| (state.addon, state.install == face::Install::Installing));
     let there = face::installed();
     let (health, text, about) = match known {
         _ if installing => ("busy", "addons.installing", "face.addon.about"),
@@ -113,11 +113,30 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             ));
         }
     }
-    let mut out = vec![json!({"rows": [{"about": format!("{} {}", tr("face.about"), tr("face.privacy"))}]})];
+    let ready = connected.is_some() && !chosen.is_empty() && addon_state == Addon::Ready;
+    let mut out = vec![];
+    if ready {
+        out.push(json!({"mirror":{"camera":chosen,"connectionId":state(|s|s.connection.clone()),
+            "pick":face::try_on::pending(), "faces":on.faces, "layers":on.layers.iter().map(face::view).collect::<Vec<_>>()}}));
+    } else {
+        out.push(json!({"rows":[{"about":tr("face.privacy")}]}));
+    }
     if !trouble.is_empty() {
         rows.insert(0, json!({"about": trouble}));
     }
-    out.push(json!({"title": tr("face.camera"), "icon": "camera", "rows": rows}));
+    // With the preview up, the looks come right below it and the settings after them. Which camera it is
+    // stays first when there is a choice, and so does what went wrong.
+    let settings = if ready {
+        let first = usize::from(cameras.len() > 1) + usize::from(!trouble.is_empty());
+        let settings = rows.split_off(first);
+        if !rows.is_empty() {
+            out.push(json!({"rows": rows}));
+        }
+        settings
+    } else {
+        out.push(json!({"title": tr("face.try"), "icon": "camera", "rows": rows}));
+        vec![]
+    };
 
     if connected.is_some() && !cameras.is_empty() {
         let mut rows: Vec<Value> = on
@@ -137,27 +156,37 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(json!({"about": tr(if on.events > 0 { "face.on.waiting" } else { "face.on.none" })}));
+            if on.events > 0 {
+                out.push(
+                    json!({"title": tr("face.on"), "icon": "sparkles", "rows": [{"about": tr("face.on.waiting")}]}),
+                );
+            }
+        } else {
+            if rows.len() > 1 {
+                rows.push(row("face.more", "", "", vec![button("off", "face.off", "trash-2")]));
+            }
+            out.push(json!({"title": tr("face.on"), "icon": "sparkles", "rows": rows}));
         }
-        let mut own = button("picture", "face.own_picture", "image");
-        own["form"] = "obs_face_picture".into();
-        let mut foot = vec![own];
-        if !on.layers.is_empty() {
-            foot.push(button("off", "face.off", "trash-2"));
-        }
-        rows.push(row("face.more", "", "", foot));
-        out.push(json!({"title": tr("face.on"), "icon": "sparkles", "rows": rows}));
     }
 
     let worn = |id: &str| on.layers.iter().any(|layer| face::key_of(layer) == id);
     let tile = |id: String, label: String, picture: String| {
         let on = worn(&id);
+        let action = if ready {
+            format!("try:{id}")
+        } else {
+            "face:install".to_owned()
+        };
         let mut menu = vec![button(
-            &format!("wear:{id}"),
-            if on { "face.take" } else { "face.wear" },
-            if on { "x" } else { "plus" },
+            &action,
+            if ready { "face.try" } else { "addons.install" },
+            "camera",
         )];
+        if ready && !on {
+            menu.push(button(&format!("publish:{id}"), "face.try.use", "check"));
+        }
         if on {
+            menu.push(button(&format!("take:{id}"), "face.take", "x"));
             let mut adjust = button("adjust", "face.adjust", "sliders-horizontal");
             adjust["form"] = "obs_face".into();
             adjust["itemId"] = id.clone().into();
@@ -166,7 +195,7 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
         if id.starts_with("own:") {
             menu.push(button(&format!("delete:{id}"), "btn.delete", "trash-2"));
         }
-        json!({"id": format!("wear:{id}"), "label": label, "picture": picture, "on": on, "menu": menu})
+        json!({"id": action, "label": label, "picture": picture, "on": on, "menu": menu})
     };
     let mine: Vec<Value> = own()
         .into_iter()
@@ -186,7 +215,20 @@ pub fn sections(engine: &Rc<Engine>) -> Vec<Value> {
             .collect();
         out.push(json!({"title": word("group", group), "tiles": tiles}));
     }
+    if !settings.is_empty() {
+        out.push(json!({"title": tr("face.camera"), "icon": "camera", "rows": settings}));
+    }
     out
+}
+
+/// Beside the page's title, so it is there wherever the gallery was scrolled to.
+pub fn buttons() -> Value {
+    if state(|state| state.camera.is_empty()) {
+        return json!([]);
+    }
+    let mut own = button("picture", "face.own_picture", "image");
+    own["form"] = "obs_face_picture".into();
+    json!([own])
 }
 
 /// The page as plain data: what was found and what is on.
@@ -426,6 +468,7 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
         "find" => spawn(engine, "press"),
         "status" | "off" => run(engine, json!({"op": op})),
         "take" => run(engine, json!({"op": "remove", "key": id})),
+        "publish" => run(engine, json!({"op":"add","look":id})),
         "wear" => {
             if state(|state| state.addon == Addon::Missing) {
                 install(engine);
@@ -462,13 +505,14 @@ pub fn act(engine: &Rc<Engine>, action: &str) -> Result<Value, String> {
 
 /// Asks in the window, then puts the add-on in place. Nothing is downloaded before the yes.
 pub fn install(engine: &Rc<Engine>) {
-    if state(|state| std::mem::replace(&mut state.installing, true)) {
+    if state(|state| state.install != face::Install::Idle) {
         return;
     }
+    state(|state| state.install = face::Install::Asking);
     let engine = engine.clone();
     tokio::task::spawn_local(async move {
         let done = place().await;
-        state(|state| state.installing = false);
+        state(|state| state.install = face::Install::Idle);
         match done {
             Ok(true) => {
                 state(|state| {
@@ -515,6 +559,7 @@ async fn place() -> Result<bool, String> {
             break;
         }
     }
+    state(|state| state.install = face::Install::Installing);
     crate::host::changed();
     let package = crate::addons::face().await.map_err(|error| error.message())?;
     let plan = module::plan(Some(package)).map_err(tr)?;

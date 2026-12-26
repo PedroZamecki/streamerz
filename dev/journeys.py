@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Walk Streamerz as a user, then review the pictures. See docs/JOURNEYS.md."""
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from datetime import datetime
+import json
+from pathlib import Path
+import sys
+import traceback
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT / "dev"))
+from journeys import chat, face, report, studio
+from journeys.walk import Walk
+
+JOURNEYS = {"first": studio.first, "overlay": studio.overlay, "command": chat.command}
+JOURNEYS.update(dict.fromkeys(("face", "face-absent", "face-open", "face-failure", "face-cancel"), face.face))
+
+
+def run(name, binary, out):
+    folder = out / name
+    folder.mkdir(parents=True)
+    result = dict(name=name, steps=[], errors=[])
+    try:
+        with ExitStack() as stack:
+            w = Walk(stack, binary, folder, result)
+            try:
+                JOURNEYS[name](w)
+                w.quit()
+            except Exception:
+                if w.step and not w.step["images"]:
+                    w.picture()
+                raise
+    except Exception as error:
+        result["errors"].insert(0, f"Step {len(result['steps'])}: {type(error).__name__}: {error}")
+        (folder / "failure.txt").write_text(traceback.format_exc())
+    report.sheet(folder, result)
+    result["hash"] = report.digest(folder, result)
+    report.write(folder / "result.json", json.dumps(result, indent=2))
+    print(name, *result["errors"] or ["checks passed, awaiting review"], sep="\n  ", flush=True)
+    return not result["errors"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "target/journeys")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/fast/Streamerz")
+    parser.add_argument("--jobs", type=int, default=3)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("status")
+    judge = commands.add_parser("judge")
+    judge.add_argument("name", choices=JOURNEYS)
+    judge.add_argument("choice", choices=["ok", "bad"])
+    judge.add_argument("why")
+    commands.add_parser("run").add_argument("names", nargs="*")
+    args = parser.parse_args()
+    if args.action == "judge":
+        print(report.review(args.out, args.name, args.choice, args.why))
+    elif args.action == "status":
+        for name in JOURNEYS:
+            print(name, report.review(args.out, name))
+    else:
+        names = list(dict.fromkeys(args.names or JOURNEYS))
+        if set(names) - JOURNEYS.keys():
+            parser.error("Choose from " + ", ".join(JOURNEYS))
+        out = args.out.resolve() / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        print(out, flush=True)
+        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            tasks = [pool.submit(run, name, args.bin.resolve(), out) for name in names]
+            results = [task.result() for task in tasks]
+        report.html(out)
+        print(out / "index.html")
+        return int(not all(results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -366,3 +366,16 @@ removes its child process.
 | Windows 11 laptop, Direct3D 11: every look, on and off, failing, memory, cost | passed, after a fix: what was in front of the face was hidden there. Drawn as on Linux (3 pixels differ) |
 
 Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub's own jobs, and a real camera with a person.
+
+## Desktop journeys, 2026-12-26
+
+Run `cargo build --profile fast --features dev-ui` and
+`python3 -P dev/journeys.py run` on Linux. See [JOURNEYS.md](JOURNEYS.md) for review.
+The first eight Xvfb walks used a fake OBS, offline build fixture and pretend chat.
+The Clock example crashed before the single-page fix. After the fix the source reached
+Live. The install confirmation no longer showed Installing before approval.
+Six walks passed the automatic checks. Face installation and Clock missed the 200 ms
+limit. Visual review also found missing guidance for absent OBS and a failed build,
+and captures taken during the command editor transition. The runner now allows the
+transition to settle after timing the response and skips clicking the selected Clock.
+No real plugin, camera, accounts, public service or release package was tested here.

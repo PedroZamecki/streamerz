@@ -85,6 +85,9 @@ pub fn read(engine: &Rc<Engine>, domain: &str) -> Result<Value, String> {
     let config = engine.config();
     let mut model = json!({"domain": domain, "sections": sections,
         "appearance": crate::host::appearance(&config)});
+    if domain == "faces" {
+        model["buttons"] = super::face_page::buttons();
+    }
     if domain == "settings" {
         model["searchHint"] = tr("settings.search").into();
     }

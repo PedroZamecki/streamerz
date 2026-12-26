@@ -3903,10 +3903,12 @@ impl Engine {
                     p if p.is_empty() => "obsRaw".to_string(),
                     p => p,
                 };
-                let obs = self.obs_start();
-                if let Ok(res) = obs.send_request(conn_ref, &req_type, payload).await {
-                    if b(o, "resultsToArgs", true) {
-                        flatten(&prefix, &res, &mut ctx.args);
+                if !crate::core::face::try_on::private(&req_type, &payload) {
+                    let obs = self.obs_start();
+                    if let Ok(res) = obs.send_request(conn_ref, &req_type, payload).await {
+                        if b(o, "resultsToArgs", true) {
+                            flatten(&prefix, &res, &mut ctx.args);
+                        }
                     }
                 }
             }

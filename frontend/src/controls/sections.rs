@@ -294,6 +294,9 @@ impl Sections {
         if model["studio"].is_object() {
             self.sync_studio(&model, window, cx);
         }
+        if self.domain == "faces" {
+            self.sync_camera(&model, window, cx);
+        }
         self.model = std::rc::Rc::new(model);
         // An open dialog follows the core too (a login finishing, an extension connecting).
         if !window.has_active_dialog(cx) {
@@ -317,6 +320,9 @@ impl Sections {
 
     pub(super) fn press(&mut self, button: Value, window: &mut Window, cx: &mut Context<Self>) {
         if button["disabled"] == true || button["enabled"] == false {
+            return;
+        }
+        if self.domain == "faces" && self.camera_press(&button, window, cx) {
             return;
         }
         if button["studio"] == true {
@@ -360,6 +366,10 @@ impl Sections {
 
     /// Returns whether the page should read the core again.
     pub fn apply(&mut self, operation: &str, value: Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ticket) = operation.strip_prefix("camera:") {
+            self.camera_answer(ticket, value, cx);
+            return false;
+        }
         if let Some(ticket) = operation.strip_prefix("studio-frame:") {
             self.studio_frame(ticket, value, window, cx);
             return false;
@@ -933,7 +943,13 @@ impl Sections {
                 })
                 .when(compact, |button| button.flex_1())
                 .map(|button| {
-                    super::body::with_body(button, spec["icon"].as_str(), (!icon_only).then(|| label.clone()), cx)
+                    super::body::filled(
+                        button,
+                        spec["icon"].as_str(),
+                        (!icon_only).then(|| label.clone()),
+                        spec["primary"] == true,
+                        cx,
+                    )
                 })
                 .when(icon_only, |button| button.tooltip(label.clone()))
                 .when(spec["primary"] == true, |b| b.primary())
@@ -1400,6 +1416,9 @@ impl Render for Sections {
             grid.into_any_element()
         };
         for (section_index, section) in sections.iter().enumerate() {
+            if section["mirror"].is_object() {
+                continue;
+            }
             if matches!(
                 section["kind"].as_str(),
                 Some("connection" | "identity" | "channel" | "service" | "heading" | "endpoints" | "empty" | "banner")

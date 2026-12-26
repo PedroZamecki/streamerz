@@ -675,11 +675,15 @@ Cancel, Close and commit actions stay in the footer. No setup or diagnostic read
 
 ## Face filters (1.17.0)
 
-Automation has **Face filters**, a page of sections from `src/core/face_page.rs`. From the top: one line on what it does
-and that nothing about a face is saved or sent; the add-on while it isn't ready, the camera and what it costs; what is on
-now, each with Adjust and Take off; then the gallery, one section of tiles for each group. A press puts a look on or takes
-it off, and one that is on has the accent border. The pictures are of a drawn head, never of the camera. Options are a
-form of sliders with the usual value in the middle. Without the add-on, a press on a look offers to install it.
+Automation has **Face filters**, a page of sections from `src/core/face_page.rs`. From the top: the preview, pinned, in
+the same room whether it is on or off, so the looks below never move from under the pointer; which camera, when there
+is more than one; what is on now, each with Adjust and Take off; the gallery, one section of tiles for each group, with
+your own first (Your own picture is beside the page's title); then the camera's settings and what they cost. While OBS,
+the camera or the add-on is missing, that comes first and there is no preview. The tiles show a drawn head. The accent
+border marks what is on stream.
+A press previews the look privately. Only Use on stream (also in a look's right-click menu) puts it on the camera for
+viewers. The preview is off by default. Stop preview, leaving the page or hiding the window releases the picture. Options
+are a form of sliders with the usual value in the middle. Without the add-on, a press on a look offers to install it.
 
 ## Check before finishing
 

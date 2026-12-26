@@ -11,20 +11,18 @@ dev/windows-floating.py makes the same checks on Windows.
 """
 import argparse
 from contextlib import ExitStack
-from io import BytesIO
 import json
 import os
 from pathlib import Path
 import subprocess as sp
 import sys
-import threading
 import time
 
-from PIL import Image, ImageChops, ImageGrab
+from PIL import Image, ImageChops
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from floating import display, Surface, stop, wait
+from floating import Pointer, display, Surface, stop, wait
 from floating_lines import emote, LINES
 
 W, H = 960, 640
@@ -32,7 +30,7 @@ W, H = 960, 640
 KINDS = ["x11", "composite", "wayland", "scaled"]
 
 
-class Desk:
+class Desk(Pointer):
     """A display with a game on it, and hands and eyes for it."""
 
     def __init__(self, kind, stack):
@@ -44,15 +42,7 @@ class Desk:
         self.tmp = Path(self.env["HOME"])
         if self.scale != 1:
             self.sway("output", "HEADLESS-1", "resolution", f"{int(W * self.scale)}x{int(H * self.scale)}", "scale", str(self.scale))
-        if self.wayland:
-            cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-            xml = next(cargo.glob("registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml"))
-            self.run("wayland-scanner", "client-header", xml, self.tmp / "pointer.h")
-            self.run("wayland-scanner", "private-code", xml, self.tmp / "pointer.c")
-            self.run("cc", HERE / "floating-pointer.c", self.tmp / "pointer.c", "-I", self.tmp, "-o", self.tmp / "pointer", "-lwayland-client", "-lm")
-            self.env["STREAMERZ_PRIVATE_SWAY"] = "1"
-            self.mouse, self.mouse_say, _ = self.start(self.tmp / "pointer", str(W), str(H))
-            wait(lambda: self.mouse)
+        super().__init__(kind, self.env, stack, (W, H), self.scale)
         if kind == "composite":
             self.run("cc", HERE / "floating-compositor.c", "-o", self.tmp / "compositor", "-lX11", "-lXcomposite", "-lXfixes", "-lXrender")
             self.env["STREAMERZ_PRIVATE_XVFB"] = "1"
@@ -71,27 +61,6 @@ class Desk:
         self.paints, self.paint, self.decompose = self.start(self.tmp / "compositor")
         wait(lambda: self.paints)
 
-    def run(self, *command):
-        return sp.check_output([str(c) for c in command], env=self.env, timeout=8)
-
-    def sway(self, *args):
-        return self.run("swaymsg", "-q", *args)
-
-    def start(self, *command):
-        p = sp.Popen([str(c) for c in command], stdin=sp.PIPE, stdout=sp.PIPE, text=True, env=self.env)
-        self.stack.callback(stop, p)
-        said = []
-
-        def read():
-            for line in p.stdout:
-                said.append(line.strip())
-        threading.Thread(target=read, daemon=True).start()
-
-        def say(line=""):
-            p.stdin.write(line + "\n")
-            p.stdin.flush()
-        return said, say, lambda: stop(p)
-
     def focused(self):
         """The game has the keyboard."""
         if not self.wayland:
@@ -102,18 +71,6 @@ class Desk:
                     or any(active(child) for child in node["nodes"] + node["floating_nodes"]))
         return active(json.loads(self.run("swaymsg", "-t", "get_tree")))
 
-    def look(self):
-        """What the screen shows, in points."""
-        if self.kind == "composite":
-            n = len(self.paints)
-            self.paint()
-            wait(lambda: len(self.paints) > n)
-        if self.wayland:
-            image = Image.open(BytesIO(self.run("grim", "-t", "ppm", "-"))).convert("RGB")
-        else:
-            image = ImageGrab.grab(xdisplay=self.env["DISPLAY"]).convert("RGB")
-        return image if self.scale == 1 or image.size == (W, H) else image.resize((W, H), Image.Resampling.BOX)
-
     def settled(self):
         """The screen once it has stopped changing."""
         image = self.look()
@@ -122,15 +79,6 @@ class Desk:
             last, image = image, self.look()
             if same(last, image, (0, 0, *image.size)):
                 return image
-
-    def hand(self, *what):
-        if self.wayland:
-            n = len(self.mouse)
-            self.mouse_say(" ".join(map(str, what)))
-            return wait(lambda: len(self.mouse) > n)
-        name, *at = what
-        self.run("xdotool", *{"to": ["mousemove"], "by": ["mousemove_relative", "--"],
-                              "down": ["mousedown", "1"], "up": ["mouseup", "1"]}[name], *map(str, at))
 
     def click(self, x, y):
         self.hand("to", x, y)

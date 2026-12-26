@@ -155,6 +155,10 @@ fn changed_wait(last: Option<std::time::Instant>, now: std::time::Instant) -> Op
 
 impl Frontend {
     #[cfg(feature = "test-support")]
+    pub fn camera_on(&self, cx: &App) -> bool {
+        self.sections.as_ref().is_some_and(|s| s.read(cx).camera_on())
+    }
+    #[cfg(feature = "test-support")]
     pub fn page_ready(&self) -> bool {
         !self.read_pending
             && self.data["domain"].as_str() == Some(self.selected.to_lowercase().replace(' ', "_").as_str())
@@ -1860,6 +1864,10 @@ impl Render for Frontend {
         }
         if let Some(sections) = &self.sections {
             sections.update(cx, |sections, cx| sections.set_fit(content_width, cx));
+            if let Some(camera) = sections.update(cx, |s, cx| s.camera_slot(cx)) {
+                head = head.child(camera);
+                head_parts += 1;
+            }
         }
         if self.tabs_in_head(&visible, cx)
             && self.data["tabs"].is_object()

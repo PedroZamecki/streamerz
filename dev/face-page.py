@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -25,12 +24,6 @@ import harness  # noqa: E402
 CONNECTION = "c0000000-0000-4000-8000-000000000001"
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", nargs="?", type=Path, default=ROOT / "target/fast/Streamerz")
@@ -41,7 +34,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     text = json.loads((ROOT / f"assets/locales/{args.locale}.json").read_text(encoding="utf-8"))
-    port, obs_port = free_port(), free_port()
+    port, obs_port = harness.free_port(), harness.free_port()
     harness.PORT = port
     name = "Streamerz face test " + uuid.uuid4().hex
     with tempfile.TemporaryDirectory(prefix="streamerz-face-") as folder:
@@ -145,9 +138,18 @@ def main():
                 shot(f"page-{width}")
             ui("resize 1100 800")
             time.sleep(.4)
+            def use(look):
+                click(text[f"face.look.{look}"], "Button", button=3)
+                click(text["face.try.use"])
+
+            # The pretend OBS has no picture to give: a press tries the look, says so, and changes nothing on stream.
             click(text["face.look.cat"], "Button")
+            time.sleep(1)
+            assert on() == [], "a trial went on stream"
+            shot("no-picture")
+            use("cat")
             until("the cat is on", lambda: on() == ["cat"])
-            click(text["face.look.dog"], "Button")
+            use("dog")
             until("a dog takes the cat's place", lambda: on() == ["dog"])
             until("it is listed", lambda: shown(text["face.adjust"]))
             shot("on")
@@ -175,7 +177,7 @@ def main():
             fake = obs()
             until("the look goes on again", lambda: on() == ["dog"], 40)
             until("the page shows it", lambda: shown(text["face.adjust"]))
-            click(text["face.look.dog"], "Button")
+            click(text["face.take"], "Button")
             until("it comes off", lambda: on() == [])
             print(f"ok: pictures in {out}")
         finally:
