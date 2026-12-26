@@ -161,12 +161,14 @@ def run(args):
             floating("move", x=75, y=80, width=320, height=240)
             wait(lambda: picture().size == (320, 240))
             os.kill(pid, signal.SIGKILL)
+            inject("Said while it was gone")
             wait(lambda: child() not in (None, pid), 15)
             wait(lambda: floating()["window"])
             assert picture().size == (320, 240)
-            # What was on the screen comes back with it, and a line hidden until now once it may show.
+            # What was on the screen comes back with it, what was said meanwhile too, and a line hidden until now once it may show.
             floating("lock")
             tall = wait(lambda: (box := picture().getbbox()) and box[1] > 60 and box)
+            assert tall[3] - tall[1] > 34, f"not both lines came back: {tall}"
             floating("set", hideCommands=False)
             wait(lambda: picture().getbbox()[1] < tall[1])
             wait(lambda: ui("windows"), 20)

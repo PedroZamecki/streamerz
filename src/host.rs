@@ -234,7 +234,7 @@ pub fn preview() {
     emit(Event::Preview);
 }
 pub fn images_changed() {
-    crate::core::floating::IMAGES.notify_waiters();
+    crate::core::floating::IMAGES.notify_one();
     emit(Event::Image);
 }
 
@@ -325,7 +325,7 @@ pub fn set_look(change: impl FnOnce(&mut Look)) {
     if changed {
         emit(Event::Theme);
         LOOK_CHANGED.notify_one();
-        crate::core::floating::LOOK.notify_waiters();
+        crate::core::floating::LOOK.notify_one();
     }
 }
 

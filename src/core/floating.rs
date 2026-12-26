@@ -285,13 +285,14 @@ pub fn sync(e: &Rc<Engine>) {
     let task = tokio::task::spawn_local(async move {
         let mut retries = 0;
         let mut recent = Recent::default();
+        // From here on it hears everything, whether its window is there or not.
+        let mut queue = listen(&engine);
         for (age, line) in engine.chat_since(u64::from(changes.borrow().seconds) * 1000) {
             recent.add(crate::fmt::now_ms().saturating_sub(age), line);
         }
         loop {
             let start = std::time::Instant::now();
-            let result = session(&engine, &mut changes, &mut shots, &mut recent).await;
-            engine.unlisten(LISTENER);
+            let result = session(&engine, &mut changes, &mut shots, &queue, &mut recent).await;
             if let Some(live) = engine.floating.borrow_mut().as_mut() {
                 live.info = Value::Null
             }
@@ -299,12 +300,14 @@ pub fn sync(e: &Rc<Engine>) {
                 Err(reason) => reason,
                 Ok(trouble) => {
                     trouble.tell();
+                    engine.unlisten(LISTENER);
                     // Starting the same window again cannot fix a missing protocol or denied policy.
                     while changes.changed().await.is_ok() {
                         if trouble != Trouble::Denied || !changes.borrow().exclude_capture {
                             break;
                         }
                     }
+                    queue = listen(&engine);
                     continue;
                 }
             };
@@ -315,10 +318,8 @@ pub fn sync(e: &Rc<Engine>) {
                 crate::warn(format!("Streamerz: {reason}"));
                 Trouble::Closed.tell();
             }
-            tokio::select! {
-                _=tokio::time::sleep(crate::http::reconnect_delay(&mut retries,60))=>(),
-                _=changes.changed()=>()
-            }
+            let wait = crate::http::reconnect_delay(&mut retries, 60);
+            away(&engine, &mut changes, &mut queue, &mut recent, wait).await;
         }
     });
     *live = Some(Box::new(Live {
@@ -327,6 +328,37 @@ pub fn sync(e: &Rc<Engine>) {
         shot,
         info: Value::Null,
     }));
+}
+
+fn listen(e: &Engine) -> Rc<EventQueue> {
+    let queue = Rc::new(EventQueue::default());
+    let mut subs = events::Subs::new();
+    events::update(&mut subs, &json!({"Chat":["Line","Alert","Removed"]}), true);
+    e.listen_external(LISTENER, &subs, &queue);
+    queue
+}
+/// The window is gone for `wait`, or until a setting changes. What is said meanwhile is kept for the next one.
+async fn away(
+    e: &Engine,
+    changes: &mut watch::Receiver<Settings>,
+    queue: &mut Rc<EventQueue>,
+    recent: &mut Recent,
+    wait: Duration,
+) {
+    let wait = tokio::time::sleep(wait);
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            biased;
+            _=queue.overloaded()=>*queue=listen(e),
+            _=&mut wait=>return,
+            _=changes.changed()=>return,
+            event=queue.front()=>{
+                recent.hear(&event);
+                queue.sent();
+            }
+        }
+    }
 }
 
 /// The last lines, hidden ones too: a window that starts again, or now shows more, gets those still worth their
@@ -340,6 +372,18 @@ impl Recent {
             self.0.pop_front();
         }
         self.0.push_back((at, line));
+    }
+    /// Keeps a line, or forgets what was removed. Says whether it was a removal, and of what or which line.
+    fn hear(&mut self, event: &str) -> Option<(bool, Value)> {
+        let mut event: Value = serde_json::from_str(event).ok()?;
+        let line = event["data"].take();
+        let removed = event["event"]["type"] == "Removed";
+        if removed {
+            self.remove(&line);
+        } else {
+            self.add(crate::fmt::now_ms(), line.clone());
+        }
+        Some((removed, line))
     }
     /// A message, all of a person's or all of a platform's, as the removal says.
     fn remove(&mut self, gone: &Value) {
@@ -359,8 +403,9 @@ async fn write(pipe: &mut tokio::process::ChildStdin, msg: Value) -> Result<(), 
     timeout(Duration::from_secs(4), pipe.write_all(&bytes)).await??;
     Ok(())
 }
+/// A picture arrived. Told with `notify_one`, which waits for a window that is busy writing a line.
 pub static IMAGES: tokio::sync::Notify = tokio::sync::Notify::const_new();
-/// The desktop has other colours.
+/// The desktop has other colours. Told like [`IMAGES`].
 pub static LOOK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn bot(e: &Engine, line: &Value) -> bool {
@@ -461,6 +506,7 @@ async fn session(
     e: &Rc<Engine>,
     changes: &mut watch::Receiver<Settings>,
     shots: &mut mpsc::Receiver<oneshot::Sender<Value>>,
+    queue: &EventQueue,
     recent: &mut Recent,
 ) -> Result<Trouble, Failure> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
@@ -477,10 +523,6 @@ async fn session(
     let mut opts = changes.borrow_and_update().clone();
     let mut look = style(e);
     write(&mut pipe, config(&opts, &look)).await?;
-    let queue = Rc::new(EventQueue::default());
-    let mut subs = events::Subs::new();
-    events::update(&mut subs, &json!({"Chat":["Line","Alert","Removed"]}), true);
-    e.listen_external(LISTENER, &subs, &queue);
     let mut missing = std::collections::HashSet::<String>::new();
     let mut other = e.subscribe_config();
     // What was said before it started, or while it was gone, is still worth its seconds.
@@ -553,15 +595,13 @@ async fn session(
                 if !files.is_empty(){write(&mut pipe,json!({"files":files})).await?;}
             }
             event=queue.front()=>{
-                let mut v:Value=serde_json::from_str(&event)?;
+                let heard=recent.hear(&event);
                 queue.sent();
-                let line=v["data"].take();
-                if v["event"]["type"]=="Removed"{
-                    recent.remove(&line);
+                let Some((removed,line))=heard else {continue};
+                if removed{
                     write(&mut pipe,json!({"remove":line})).await?;
                     continue;
                 }
-                recent.add(crate::fmt::now_ms(),line.clone());
                 if let Some(line)=ready(e,&opts,line,&mut missing){
                     write(&mut pipe,json!({"line":line})).await?;
                 }
@@ -682,6 +722,38 @@ mod tests {
         assert_eq!(recent.0.len(), 35);
         recent.remove(&json!({"platform":"twitch","msgId":"","userId":""}));
         assert!(recent.0.iter().all(|(_, line)| line["platform"] == "kick") && !recent.0.is_empty());
+    }
+
+    #[test]
+    fn floating_chat_keeps_what_is_said_while_its_window_is_gone() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run(async {
+            let e = engine(json!({"actions":[]}));
+            let (_change, mut changes) = watch::channel(Settings::default());
+            let (mut queue, mut recent) = (listen(&e), Recent::default());
+            let say = |id: &str| e.emit("Chat", "Line", || json!({"platform":"twitch","msgId":id}));
+            say("before");
+            {
+                let gone = away(&e, &mut changes, &mut queue, &mut recent, Duration::from_millis(80));
+                let talk = async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    say("meanwhile");
+                    say("regretted");
+                    e.emit("Chat", "Removed", || json!({"platform":"twitch","msgId":"regretted"}));
+                };
+                tokio::join!(gone, talk);
+            }
+            let had: Vec<_> = recent.0.iter().map(|(_, line)| line["msgId"].clone()).collect();
+            assert_eq!(had, ["before", "meanwhile"]);
+            // A flood while nobody reads: it listens again, and the next line comes.
+            for n in 0..5000 {
+                say(&n.to_string());
+            }
+            away(&e, &mut changes, &mut queue, &mut recent, Duration::from_millis(20)).await;
+            say("after");
+            away(&e, &mut changes, &mut queue, &mut recent, Duration::from_millis(20)).await;
+            assert_eq!(recent.0.back().unwrap().1["msgId"], "after");
+        });
     }
 
     #[test]
