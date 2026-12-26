@@ -236,6 +236,28 @@ pub fn request(e: &Rc<Engine>, req: &Value) -> Result<Value, String> {
 
 const LISTENER: u64 = u64::MAX - 123;
 const ERROR: &str = "chat.floating";
+
+/// Why there is no window although it is on.
+#[derive(Clone, Copy, PartialEq)]
+enum Trouble {
+    /// It is started again by itself.
+    Closed,
+    /// Windows doesn't keep it out of captures.
+    Denied,
+    /// Nothing here can put it above the others.
+    Display,
+}
+impl Trouble {
+    fn tell(self) {
+        let (about, then) = match self {
+            Self::Closed => (tr("floating.retry"), tr("floating.retry_do")),
+            Self::Denied => (tr("floating.denied"), tr("floating.denied_do")),
+            Self::Display => (tr("floating.display"), tr("floating.display_do")),
+        };
+        let error = crate::error::StreamerzError::new("floating_chat", tr("floating.title"), about, then);
+        crate::error::record_active(ERROR, error);
+    }
+}
 pub fn sync(e: &Rc<Engine>) {
     // Only the running application owns a desktop. Scenarios exercise settings and actions in memory.
     if !e.floating_allowed.get() {
@@ -275,11 +297,11 @@ pub fn sync(e: &Rc<Engine>) {
             }
             let reason = match result {
                 Err(reason) => reason,
-                Ok(key) => {
-                    crate::error::record_active(ERROR, crate::error::StreamerzError::unexpected(tr(key)));
+                Ok(trouble) => {
+                    trouble.tell();
                     // Starting the same window again cannot fix a missing protocol or denied policy.
                     while changes.changed().await.is_ok() {
-                        if key != "floating.denied" || !changes.borrow().exclude_capture {
+                        if trouble != Trouble::Denied || !changes.borrow().exclude_capture {
                             break;
                         }
                     }
@@ -291,7 +313,7 @@ pub fn sync(e: &Rc<Engine>) {
             }
             if retries == 0 {
                 crate::warn(format!("Streamerz: {reason}"));
-                crate::error::record_active(ERROR, crate::error::StreamerzError::unexpected(tr("floating.retry")));
+                Trouble::Closed.tell();
             }
             tokio::select! {
                 _=tokio::time::sleep(crate::http::reconnect_delay(&mut retries,60))=>(),
@@ -440,7 +462,7 @@ async fn session(
     changes: &mut watch::Receiver<Settings>,
     shots: &mut mpsc::Receiver<oneshot::Sender<Value>>,
     recent: &mut Recent,
-) -> Result<&'static str, Failure> {
+) -> Result<Trouble, Failure> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
@@ -486,7 +508,7 @@ async fn session(
                 let line=line?.ok_or("Floating chat closed")?;
                 let v:Value=serde_json::from_str(&line)?;
                 if let Some(why) = v["unavailable"].as_str() {
-                    return Ok(if why == "capture" {"floating.denied"} else {"floating.display"});
+                    return Ok(if why == "capture" {Trouble::Denied} else {Trouble::Display});
                 }
                 if v["backend"].is_string(){
                     if pending.is_none(){deadline=None}
@@ -625,6 +647,21 @@ mod tests {
         let mut names: Vec<&str> = missing.iter().map(String::as_str).collect();
         names.sort();
         assert_eq!(names, ["a", "b", "c", "g", "o", "p", "u"]);
+    }
+
+    #[test]
+    fn floating_chat_says_what_to_do_and_forgets_it_once_off() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for trouble in [Trouble::Closed, Trouble::Denied, Trouble::Display] {
+            trouble.tell();
+            let told = crate::error::active_list();
+            let told = told
+                .iter()
+                .find(|active| active.key == ERROR)
+                .expect("nothing was told");
+            assert!(!told.error.unexpected && !told.error.recommendation.is_empty());
+        }
+        assert!(crate::error::clear_active(ERROR));
     }
 
     #[test]
