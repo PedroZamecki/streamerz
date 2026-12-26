@@ -15,25 +15,41 @@ use tokio_tungstenite::tungstenite::Message;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// The running instance's WebSocket address.
-fn url() -> String {
-    if let Ok(u) = std::env::var("STREAMERZ_URL") {
-        return u;
+/// Reads the running instance's WebSocket address and optional password from env vars or
+/// `streamerz.json`, parsing the config file at most once.
+fn connection_config() -> (String, Option<String>) {
+    let env_url = std::env::var("STREAMERZ_URL").ok();
+    let env_pw = std::env::var("STREAMERZ_PASSWORD").ok().filter(|p| !p.is_empty());
+    if let (Some(u), Some(p)) = (&env_url, &env_pw) {
+        return (u.clone(), Some(p.clone()));
     }
     let c: Value = std::fs::read(crate::config_path())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let w = &c["websockets"];
-    let host = w["address"].as_str().unwrap_or_default();
-    let port = w["port"].as_u64().unwrap_or(8080);
-    let path = w["endpoint"].as_str().unwrap_or("/");
-    crate::core::read::mcp_url(host, port, path)
+    let url = env_url.unwrap_or_else(|| {
+        let host = w["address"].as_str().unwrap_or_default();
+        let port = w["port"].as_u64().unwrap_or(8080);
+        let path = w["endpoint"].as_str().unwrap_or("/");
+        crate::core::read::mcp_url(host, port, path)
+    });
+    let password = env_pw.or_else(|| {
+        (w["enableAuth"] == true)
+            .then(|| w["authPassword"].as_str().unwrap_or_default().to_owned())
+            .filter(|p| !p.is_empty())
+    });
+    (url, password)
 }
 
 /// Streamerz's MCP server as an agent's config starts it: this exe, for the instance this one drives.
 fn server() -> crate::agents::Server {
-    crate::agents::Server::this(url())
+    let u = if crate::brand::IS_DEV {
+        connection_config().0
+    } else {
+        String::new()
+    };
+    crate::agents::Server::this(u)
 }
 
 /// (name, description, input schema properties, required)
@@ -546,22 +562,6 @@ fn auth_refused() -> crate::error::StreamerzError {
     )
 }
 
-/// The WebSocket password: STREAMERZ_PASSWORD, else the one in the instance's own settings when it
-/// asks for one.
-fn password() -> Option<String> {
-    if let Some(password) = std::env::var("STREAMERZ_PASSWORD").ok().filter(|p| !p.is_empty()) {
-        return Some(password);
-    }
-    let c: Value = std::fs::read(crate::config_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let w = &c["websockets"];
-    (w["enableAuth"] == true)
-        .then(|| w["authPassword"].as_str().unwrap_or_default().to_owned())
-        .filter(|p| !p.is_empty())
-}
-
 #[derive(Default)]
 struct Client {
     link: Mutex<Option<Arc<Link>>>,
@@ -605,7 +605,7 @@ impl Client {
             self.drop_link(&link);
             return Err(link.gone());
         }
-        let u = url();
+        let (u, pw) = connection_config();
         let (ws, _) = tokio::time::timeout(Duration::from_secs(10), crate::http::ws_connect(u.as_str()))
             .await
             .map_err(|_| {
@@ -616,7 +616,7 @@ impl Client {
                     "streamerz isn't running at {u} ({e}); start it, with STREAMERZ_DEV=1 for the testing tools"
                 ))
             })?;
-        let link = Arc::new(Link::open(ws, password()));
+        let link = Arc::new(Link::open(ws, pw));
         if let Ok(mut slot) = self.link.lock() {
             *slot = Some(link.clone());
         }
