@@ -1940,6 +1940,22 @@ fn kick_user(args: &mut Obj, u: &Value) {
 }
 
 /// KickBroadcaster variables, from the account logged in (or the channel read).
+/// Who got a gifted sub: `recipient.` for one, `recipient.0.` and on for several.
+fn kick_recipients(args: &mut Obj, names: &[&str]) {
+    let mut add = |pre: &str, name: &str| {
+        args.insert(format!("{pre}userName"), name.into());
+        args.insert(format!("{pre}userLogin"), name.to_lowercase().into());
+        args.insert(format!("{pre}platform"), "kick".into());
+    };
+    if names.len() > 1 {
+        for (i, name) in names.iter().enumerate() {
+            add(&format!("recipient.{i}."), name);
+        }
+    } else {
+        add("recipient.", names.first().copied().unwrap_or(""));
+    }
+}
+
 fn kick_broadcaster(engine: &Rc<Engine>, args: &mut Obj, channel: &str) {
     let c = engine.config();
     let (name, id) = match &c.kick.broadcaster {
@@ -2332,15 +2348,8 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
             args.insert("count".into(), names.len().max(1).into());
             args.insert("totalGifted".into(), data["gifter_total"].clone());
             args.insert("subscribedAt".into(), now().into());
-            let recipient = |args: &mut Obj, pre: &str, n: &str| {
-                args.insert(format!("{pre}userName"), n.into());
-                args.insert(format!("{pre}userLogin"), n.to_lowercase().into());
-                args.insert(format!("{pre}platform"), "kick".into());
-            };
+            kick_recipients(&mut args, &names);
             if names.len() > 1 {
-                for (i, n) in names.iter().enumerate() {
-                    recipient(&mut args, &format!("recipient.{i}."), n);
-                }
                 kick(
                     engine,
                     T_KICK_MASS_GIFT_SUBSCRIPTION,
@@ -2349,7 +2358,6 @@ pub fn handle_kick_event(engine: &Rc<Engine>, channel: &str, event: &str, data_v
                     &args,
                 );
             } else {
-                recipient(&mut args, "recipient.", names.first().copied().unwrap_or(""));
                 kick(
                     engine,
                     T_KICK_GIFT_SUBSCRIPTION,
@@ -2734,6 +2742,24 @@ mod tests {
         let off = json!({"emotes_mode": {"enabled": false}, "slow_mode": {"enabled": false}});
         handle_kick_event(&engine, "channel", "ChatroomUpdatedEvent", &off);
         assert_eq!(engine.chat_modes()[1], Some(crate::engine::ChatModes::default()));
+    }
+
+    #[test]
+    fn a_gifted_sub_names_who_got_it() {
+        let says = |names: &[&str]| {
+            let mut args = Obj::new();
+            kick_user(&mut args, &json!({"username": "duda", "id": 2}));
+            kick_recipients(&mut args, names);
+            crate::engine::chatlog::event_line(T_KICK_GIFT_SUBSCRIPTION, &args)
+                .unwrap()
+                .event
+        };
+        assert_eq!(says(&["Kai"]), "gifted a sub to Kai");
+        assert!(!says(&[]).contains('%'));
+        let mut args = Obj::new();
+        kick_recipients(&mut args, &["Kai", "Bia"]);
+        assert_eq!(args["recipient.0.userName"], json!("Kai"));
+        assert_eq!(args["recipient.1.userLogin"], json!("bia"));
     }
 
     #[test]

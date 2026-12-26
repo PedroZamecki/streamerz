@@ -454,7 +454,7 @@ pub(super) fn sample(engine: &Rc<Engine>, group: &str) -> Value {
         (102, json!({"user": "ana_plays", "userId": "test-0", "bits": 500})),
         (
             35016,
-            json!({"user": "duda", "userId": "test-2", "recipientUser": "noobmaster69"}),
+            json!({"user": "duda", "userId": "test-2", "recipient.userName": "noobmaster69"}),
         ),
         (101, json!({"user": "noobmaster69", "userId": "test-4"})),
         (
@@ -3374,6 +3374,16 @@ fn destination(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_presses_never_show_a_missing_value() {
+        let cfg = std::sync::Arc::new(tokio::sync::watch::channel(crate::Config::default()).0);
+        let engine = crate::engine::Engine::new(cfg, |_| {});
+        for _ in 0..30 {
+            let sent = super::sample(&engine, "any").to_string();
+            assert!(!sent.contains("userName%") && !sent.contains("User%"), "{sent}");
+        }
+    }
+
     #[test]
     fn a_missing_scene_is_named_with_the_ones_there_and_a_lone_name_needs_no_canvas() {
         let scene = |name: &str, canvas: &str, canvas_name: &str| crate::obs::SceneDestination {

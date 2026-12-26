@@ -35,9 +35,11 @@ pub fn made_up(code: u32, round: usize) -> Obj {
     let (user, id) = person(code, round);
     let mut a = json!({"user": user, "userName": user, "userId": id, "isTest": true});
     let extra = match code {
-        102 | 35025 => json!({"bits": 500, "kicks": 500, "message": "Take my bits!"}),
+        102 => json!({"bits": 500, "message": "Take my bits!"}),
+        35025 => json!({"kicks.amount": 500, "kicks.name": "Rocket", "amount": 500, "message": "To the moon!"}),
         104 | 4009 => json!({"cumulative": 12, "monthStreak": 3, "tier": "tier 1", "message": "A year already!"}),
-        105 | 35016 => json!({"recipientUser": "lucky_viewer", "recipientUserName": "lucky_viewer", "tier": "tier 1"}),
+        105 => json!({"recipientUser": "lucky_viewer", "recipientUserName": "lucky_viewer", "tier": "tier 1"}),
+        35016 => json!({"recipient.userName": "lucky_viewer", "recipient.userLogin": "lucky_viewer"}),
         106 | 35017 | 4014 => json!({"gifts": 20, "totalGifts": 20, "count": 20, "tier": "tier 1"}),
         107 => json!({"viewers": 500, "viewerCount": 500}),
         112 => json!({"rewardName": "Hydrate", "rewardCost": 500, "rawInput": "Drink some water!"}),
@@ -551,6 +553,16 @@ mod tests {
     fn every_offered_event_has_a_title() {
         for code in EVENTS {
             assert!(crate::types::name(crate::types::TRIGGERS, *code).is_some(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_made_up_event_never_shows_a_missing_value() {
+        for code in EVENTS {
+            let Some(line) = crate::engine::chatlog::event_line(*code, &made_up(*code, 0)) else {
+                continue;
+            };
+            assert!(!line.event.contains('%'), "{code}: {}", line.event);
         }
     }
 
