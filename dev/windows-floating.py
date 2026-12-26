@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Checks the floating chat on Windows, in about 20 seconds. Needs Python 3, nothing else.
 
-    python dev/windows-floating.py floating.exe
+    python dev/windows-floating.py floating.exe --out pictures
 
 The program is the small one (`cargo xwin build --profile fast -p streamerz-floating --example floating --features
 streamerz-floating/test-support --target x86_64-pc-windows-msvc`, with the `assets` folder beside it) or a whole
 Streamerz.exe built with dev-ui. It opens a white window of its own over the main screen, and only that window and the
 chat get clicks: it stops if any other is under the mouse. Leave the mouse and the keyboard alone until it says it passed.
 """
+import argparse
+import struct
+import zlib
 import base64
 import ctypes as c
 from ctypes import wintypes as w
 import os
 from pathlib import Path
-import sys
 import tempfile
 import time
 
@@ -111,7 +113,75 @@ def click(point, expected):
     pump(.14)
 
 
-def test(binary, env, folder):
+compatible = api(gdi, "CreateCompatibleDC", handle, handle)
+dib = api(gdi, "CreateDIBSection", handle, handle, handle, w.UINT, c.POINTER(handle), handle, w.DWORD)
+select = api(gdi, "SelectObject", handle, handle, handle)
+blit = api(gdi, "BitBlt", w.BOOL, handle, c.c_int, c.c_int, c.c_int, c.c_int, handle, c.c_int, c.c_int, w.DWORD)
+delete = api(gdi, "DeleteObject", w.BOOL, handle)
+delete_dc = api(gdi, "DeleteDC", w.BOOL, handle)
+above = api(user, "GetWindow", handle, handle, w.UINT)
+
+
+def picture(folder, name, chat, scale, opts):
+    """Only the test scene, while unobscured except by the window under test."""
+    if folder is None:
+        return
+    area = w.RECT()
+    if opts.get("excludeCapture") or foreground() != game or not rect(game, c.byref(area)):
+        raise RuntimeError("The test scene is unavailable")
+    width = min(round(720 * scale), area.right - area.left)
+    height = min(round(660 * scale), area.bottom - area.top)
+    if area.left != 0 or area.top != 0 or min(width, height) <= 0:
+        raise RuntimeError("The test scene moved")
+
+    def check():
+        top = above(game, 3)  # GW_HWNDPREV
+        while top:
+            bounds = w.RECT()
+            if top != chat and visible(top) and (not rect(top, c.byref(bounds)) or (
+                    bounds.right > 0 and bounds.bottom > 0 and bounds.left < width and bounds.top < height)):
+                raise RuntimeError("Another window covers the test scene")
+            top = above(top, 3)
+
+    check()
+    screen = getdc(game)
+    dc = compatible(screen)
+    data = handle()
+    header = c.create_string_buffer(struct.pack("<IiiHH6I", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0))
+    bitmap = dib(screen, header, 0, c.byref(data), None, 0)
+    old = select(dc, bitmap)
+    try:
+        if not bitmap or not old or not blit(dc, 0, 0, width, height, screen, 0, 0, 0x40CC0020):
+            raise c.WinError(c.get_last_error())
+        gdi.GdiFlush()
+        check()
+        raw = c.string_at(data, width * height * 4)
+    finally:
+        select(dc, old)
+        delete(bitmap)
+        delete_dc(dc)
+        release(game, screen)
+    # Compress after releasing the mouse so writing a file never delays a drag.
+    captures.append((folder / (name + ".png"), width, height, raw))
+
+
+def save_pictures():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    for path, width, height, raw in captures:
+        rgb = bytearray(width * height * 3)
+        for i in range(3):
+            rgb[i::3] = raw[2-i::4]
+        stride = width * 3
+        lines = b"".join(b"\0" + rgb[y:y+stride] for y in range(0, len(rgb), stride))
+        header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                         + chunk(b"IDAT", zlib.compress(lines, 1)) + chunk(b"IEND", b""))
+    captures.clear()
+
+
+def test(binary, env, folder, out):
     scale = user.GetDpiForSystem() / 96
     point = lambda x, y: w.POINT(round(x * scale), round(y * scale))
     # In the newest line after its words, high in the empty part, and in the bar of an unlocked window.
@@ -190,6 +260,14 @@ def test(binary, env, folder):
 
         line("Now locked and unlocked")
         until("no line came", lambda: sample(inside) != white)
+        for layout in ("compact", "bubble", "default"):
+            for locked in (True, False):
+                tell(locked=locked, look=layout, excludeCapture=False)
+                pump(.18)
+                picture(out, layout + ("-locked" if locked else "-unlocked"), chat, scale, opts)
+            save_pictures()
+        tell(locked=True)
+        pump(.15)
         for _ in range(3):
             tell(locked=False)
             until("the bar isn't there", lambda: sample(bar) & 255 < 80)
@@ -204,11 +282,17 @@ def test(binary, env, folder):
             told = len(moves(app))
             to(point(*start), chat)
             press(True)
-            for i in range(1, 11):
-                spot = point(start[0] + by[0] * i / 10, start[1] + by[1] * i / 10)
-                user.SetCursorPos(spot.x, spot.y)
-                pump(.03)
-            press(False)
+            try:
+                for i in range(1, 11):
+                    spot = point(start[0] + by[0] * i / 10, start[1] + by[1] * i / 10)
+                    if foreground() != game or at(spot) not in (game, chat):
+                        raise RuntimeError("Another window is there")
+                    assert user.SetCursorPos(spot.x, spot.y)
+                    pump(.03)
+                    picture(out, ("drag" if start[0] == 130 else "resize") + f"-{i:02}", chat, scale, opts)
+            finally:
+                press(False)
+            save_pictures()
             until("the drag wasn't told", lambda: len(moves(app)) > told)
             found = tuple(moves(app)[-1][k] for k in ("x", "y", "width", "height"))
             assert all(abs(a - b) <= 2 for a, b in zip(found, wanted)), (found, wanted)
@@ -223,6 +307,12 @@ def test(binary, env, folder):
         until("Close did nothing", lambda: any(e.get("hide") for e in app.events))
         assert foreground() == game
         step("drags, resizes, Lock and Close")
+
+        tell(locked=True)
+        app.send(clear=True)
+        until("the window stayed", lambda: not visible(chat))
+        picture(out, "closed", chat, scale, opts)
+        save_pictures()
 
         # A game that is topmost itself, over the chat.
         tell(locked=True, x=32, y=32, width=400, height=480)
@@ -261,6 +351,13 @@ def moves(app):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    captures = []
+    if args.out:
+        args.out.mkdir(parents=True, exist_ok=True)
     user.SetProcessDpiAwarenessContext(c.c_void_p(-4))
     saved = w.POINT()
     cursor(c.byref(saved))
@@ -292,7 +389,7 @@ if __name__ == "__main__":
                        XDG_CONFIG_HOME=folder, XDG_CACHE_HOME=folder, XDG_RUNTIME_DIR=folder,
                        XDG_DATA_HOME=folder, XDG_STATE_HOME=folder)
             env.pop("STREAMERZ_CONFIG", None)
-            test(Path(sys.argv[1]).resolve(), env, folder)
+            test(args.binary.resolve(), env, folder, args.out)
     finally:
         destroy(game)
         user.SetCursorPos(saved.x, saved.y)
