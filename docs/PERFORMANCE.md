@@ -222,32 +222,30 @@ the window reads into (14.1 to 13.6 ms), fewer copies in the Community record of
 
 ## Floating chat
 
-Run `python3 -P dev/floating.py` after `cargo build --profile fast --features dev-ui`.
-It opens two windows in turn on a private headless Sway display, warms each with 15 lines,
-then sends short messages at each rate for eight seconds. The GPUI prototype uses a transparent
-layer with the same font and 400 by 480 size. The second window draws the actual chat.
-The fast profile optimizes dependencies but leaves the app's code unoptimized. This tests
-the cost of rendering, with no network, game or OBS. Repeat on an otherwise quiet machine.
+Run `python3 -P dev/floating.py` after `cargo build --profile fast --features dev-ui` (about 50 seconds).
+It opens two windows in turn on a private headless Sway display, gives each 15 lines, then sends
+short messages at each rate for six seconds. The GPUI one is only for this comparison: a transparent
+layer with the same font and size, and plain words. The native one draws the real chat. The crate that
+draws it is optimized in this profile too, a little less than in a release.
 
-First run on the Intel laptop with `--renderer pixman`, a software compositor, during other builds.
-Memory is RSS and its anonymous part from Linux. CPU is percent of one core.
-Frames count calls to render. Delay is the median from sending a line to starting its frame.
-A dash means no messages or several updates went into one frame. The GPU column is milliseconds
-of the process's DRM render engine for the entire sample. The compositor is outside that count.
-The software run reported zero throughout and cannot establish the cost on hardware.
+Intel laptop (Iris Xe), December 2026. CPU is percent of one core. Graphics is the memory its graphics
+context holds, outside the process's own. The last column goes from sending a line to drawing it.
 
-| Window | Lines/s | RSS MiB | Own MiB | CPU % | GPU ms | Frames | Delay ms |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| GPUI | 0 | 170.3 | 67.5 | 0.00 | 0 | 0 | - |
-| GPUI | 2 | 170.3 | 67.5 | 6.62 | 0 | 16 | 2.71 |
-| GPUI | 20 | 170.3 | 67.5 | 33.88 | 0 | 121 | - |
-| Native | 0 | 26.7 | 7.6 | 0.00 | 0 | 0 | - |
-| Native | 2 | 26.7 | 7.6 | 0.75 | 0 | 16 | 0.45 |
-| Native | 20 | 26.6 | 7.5 | 8.25 | 0 | 160 | 0.46 |
+| Window | Messages a second | Memory (MiB) | Own (MiB) | Graphics (MiB) | CPU (%) | Compositor CPU (%) | GPU (ms a second) | Frames a second | To the screen (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPUI | 0 | 61.5 | 15.4 | 44.0 | 0.00 | 0.00 | 0.0 | 0.0 | - |
+| GPUI | 2 | 61.7 | 15.6 | 44.0 | 0.33 | 0.00 | 0.6 | 2.0 | 0.3 |
+| GPUI | 20 | 61.7 | 15.6 | 44.0 | 3.00 | 0.67 | 5.7 | 20.0 | 0.4 |
+| native | 0 | 22.5 | 7.4 | 0.0 | 0.00 | 0.00 | 0.0 | 0.0 | - |
+| native | 2 | 22.6 | 7.5 | 0.0 | 0.17 | 0.17 | 0.0 | 2.0 | 1.0 |
+| native | 20 | 22.6 | 7.5 | 0.0 | 2.00 | 1.17 | 0.0 | 20.0 | 1.0 |
+| native, 3 moving emotes | 0 | 27.8 | 7.7 | 0.0 | 0.67 | 0.33 | 0.0 | 10.0 | - |
 
-Keep the settings in GPUI and give floating chat a separate process. Keeping the main window
-process alive would keep its graphics device, font caches and page state even while the streamer
-uses just chat. The small child shapes text with cosmic-text and caches the visible rows.
-It sends premultiplied pixels to the desktop compositor, which can use its own acceleration.
-The child owns no GPU context. A line fades in three steps over its last 240 ms. There is no
-animation clock between changes. Closing the child frees the font, image and row caches.
+Drawing GPUI in software (`--renderer pixman`) takes it to 170 MiB, native stays the same.
+
+So the settings are in GPUI and the chat is a small program of its own (`crates/streamerz-floating`).
+Keeping the main window alive for it would keep its graphics device, fonts and page state while the
+streamer uses only chat. The small one shapes text with cosmic-text, keeps each line drawn, and gives the
+desktop only the part that changed. It holds no graphics context. A line fades in six steps over
+270 ms. A moving emote draws its own few pixels, 30 times a second at most. Nothing else is on a clock:
+with nothing to show there is no window, so a fullscreen game goes straight to the screen again.

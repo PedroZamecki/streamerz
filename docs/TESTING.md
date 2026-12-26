@@ -281,27 +281,35 @@ They never send input to the current desktop. Build with `cargo build --profile 
 
 - `cargo test --workspace --features dev-ui floating` covers starting off, settings, actions,
   filters, bounded rows, deletion, expiry, screenshots and placement.
-- `python3 -P dev/floating-test.py --out target/floating` opens a scene and real chat window
-  under Xvfb, Xvfb with a small XRender compositor, and headless Sway. It reads pixels, sends
-  clicks and counts frames. It saves each look locked and unlocked over three backgrounds.
+- `cargo test -p streamerz-floating` covers how lines are laid out and drawn: right-to-left words, emoji,
+  long names, moving emotes, what is drawn again, fades, removals, dragging.
+- `python3 -P dev/floating-test.py` (40 seconds) runs the real window on four private displays at once: X11
+  without a compositor, X11 with one, Wayland, and Wayland at 150%. It reads pixels, uses a mouse
+  and counts frames: see-through, clicks, focus, fades, no window when quiet, floods, a moving
+  emote, locking, dragging, another window on top, a compositor that stops, a screen that goes away. With
+  `--out FOLDER` it saves each look locked and unlocked over three backgrounds. `--only wayland` runs one.
+  For quick work on the window use `--bin target/fast/examples/floating` after `cargo build --profile fast
+  -p streamerz-floating --example floating --features streamerz-floating/test-support` (seconds, not minutes).
   Needs Python with Pillow, GTK 4, PyGObject and Cairo, ImageMagick, xdotool, Xvfb, Sway,
   grim, a C compiler, wayland-scanner and headers for Wayland, X11, XComposite, XFixes and XRender.
   The virtual pointer uses the protocol XML from Cargo's wayland-protocols-wlr sources.
 - `python3 -P dev/floating-app.py` and `python3 -P dev/floating-app.py --locale pt_BR` exercise
-  the running app through its local requests. The script starts with no child, checks filters,
-  a transparent PNG, the lock shortcut, moving and recovery after killing only its renderer.
-  It opens the Chat dialog at both widths, then hides the main window and sends more chat.
+  the running app, without the network. It starts with no child, checks filters, a transparent picture, the
+  lock shortcut, moving, and that killing only the window brings it back with its lines. It saves
+  `beside-LOCALE.png`, the same lines on the Chat page and in the floating chat, and the settings at both
+  widths. Then it hides the main window, sends more chat and closes the floating chat by its own button.
 - `python3 -P dev/floating.py` measures both renderers. See [Performance](PERFORMANCE.md#floating-chat).
 - The scenario runner includes `tests/scenarios/floating-chat.json`. It needs no display.
 
 ### Windows check
 
-On Windows 10 version 2004 or later, with Python 3 and the same dev build, run
-`python dev/windows-floating.py target/fast/Streamerz.exe` on a clear primary screen.
-Leave the mouse alone until the test exits. It opens a white scene, checks the window under
-each test point, and sends clicks only when the expected window is there. It checks alpha,
-focus, topmost and tool window flags, click-through, locking, fade deadlines, idle redraws
-and capture policy. It restores the pointer and closes its own windows.
+Build the small program here with `cargo xwin build --profile fast -p streamerz-floating --example floating
+--features streamerz-floating/test-support --target x86_64-pc-windows-msvc --target-dir target/xwin`. Put it in a folder
+with `dev/windows-floating.py`, `dev/floating.py` and `assets` (its `badges`, `fonts` and `icons`), and take that to
+Windows 10 version 2004 or later with Python 3. There, on a clear main screen, run `python windows-floating.py
+floating.exe` and leave the mouse and keyboard alone for 20 seconds. It opens a white window, clicks only on that and on
+the chat, and prints each step that passed: see-through, focus, clicks, fades, floods, a moving emote, locking, dragging,
+coming back above a topmost game, and whether this Windows keeps the chat out of captures.
 
 For the hardware check use a disposable profile. Set the two displays to different scales
 (for example 100% and 150%), with one attached to each GPU if available. Choose each display
