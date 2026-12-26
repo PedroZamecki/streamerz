@@ -3270,13 +3270,7 @@ async fn http_one(e: &Rc<Engine>, mut tcp: TcpStream) -> std::io::Result<()> {
         return http_json_response(&mut tcp, status, Some(answer), cors_origin, None).await;
     }
     if method == "POST" && path == "/overlays/call" {
-        let (status, answer) = match crate::overlays::avatar(e, &body).await {
-            Some(answer) => answer,
-            None => match crate::overlays::speak(e, &body).await {
-                Some(answer) => answer,
-                None => crate::overlays::call(e, &body),
-            },
-        };
+        let (status, answer) = crate::overlays::handle_call(e, &body).await;
         return http_json_response(&mut tcp, status, Some(answer), cors_origin, None).await;
     }
     let (status, json) = http_answer(e, method, path, &body, h("x-patreon-signature"));
