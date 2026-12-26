@@ -110,6 +110,7 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("binary", nargs="?", type=Path, default=ROOT / "target/fast/Streamerz")
     parser.add_argument("--out", type=Path, default=ROOT / "target/face-module")
+    parser.add_argument("--no-pointer", action="store_true", help="Press buttons through the window: a compositor without a screen has no mouse")
     parser.add_argument("--try-on", action="store_true", help="Use the window with the drawn camera and check that the stream stays unchanged")
     args = parser.parse_args()
     out = args.out.resolve()
@@ -199,7 +200,10 @@ def main():
                     time.sleep(.3)
                     e = button(label)
                     x, y = round(e["x"] + e["w"] / 2), round(e["y"] + e["h"] / 2)
-                    mouse("mousemove", str(x), str(y), "click", "1")  # "bounds" answers in screen coordinates
+                    if args.no_pointer:
+                        ui(f"click {x} {y}")
+                    else:
+                        mouse("mousemove", str(x), str(y), "click", "1")  # "bounds" answers in screen coordinates
 
                 def capture(stem):
                     # Only this test's window with the drawn camera. Dev screenshots omit camera pixels.
