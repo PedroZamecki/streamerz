@@ -285,6 +285,19 @@ request, and the next version starts this section again.
 | `dev/crash.py` on the release build | Back with OBS within 0.4 s after each crash, stays closed after the fourth |
 | Not run yet | A real Windows computer, `--release` packaging, live accounts, signing, GitHub-only checks |
 
+### 1.17.0, the floating chat
+
+| What | Result |
+|---|---|
+| `python3 -P dev/check.py --windows` | 21 steps passed. The texts and errors changed after it were checked again by lint and their own tests |
+| `dev/floating-test.py` on X11 without and with a compositor, Wayland, Wayland at 150% | Passed |
+| `dev/floating-app.py`, and with `--locale pt_BR` | Passed |
+| `dev/ui-smoke.py`, and with `--locale pt_BR` | Passed |
+| 195 scenarios on the release build | Passed |
+| `dev/hidden.py`, floating chat off, against the build without it | 6.4 and 6.6 MB alone, 13.1 and 13.0 MB with OBS, 0.00% idle. The program is 1.0 MB larger |
+| The Windows program under Wine | Draws, drags, and says when captures can't be kept out. Wine is not Windows |
+| Not run yet | `dev/windows-floating.py` on Windows, two scales or graphics cards, sleep, GNOME, KDE, a real game, live accounts |
+
 ## Floating chat
 
 Use an offline profile. The Linux scripts create private displays and temporary home folders.
