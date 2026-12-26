@@ -2,10 +2,12 @@
 """Offline test of the real app, Chat settings, request protocol, images and crash recovery."""
 import argparse
 import base64
+import hashlib
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess as sp
@@ -13,11 +15,51 @@ import sys
 import time
 import uuid
 
-from PIL import Image
+from PIL import Image, ImageColor
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from floating import display, stop, wait, usage
+from floating_lines import pictures
 import harness
+
+
+def seed(cache, folder):
+    """Kick emotes already downloaded, made here: a moving one and a wide one."""
+    cache.mkdir(parents=True, exist_ok=True)
+    for number, path in zip((1, 2), pictures(folder)):
+        name = hashlib.sha256(f"https://files.kick.com/emotes/{number}/fullsize".encode()).hexdigest()[:24]
+        shutil.copy(path, cache / (name + Path(path).suffix))
+
+
+SAID = [
+    ("twitch", "Jo", "#0000ff", "moderator", "Just made it! What did I miss?"),
+    ("kick", "Ari", "#6fe68d", "broadcaster", "One more round? [emote:1:Wave] [emote:2:Still] yes"),
+    ("tiktok", "נועה", "#6acaff", "viewer", "שלום עולם, משחק טוב 7 פעמים היום"),
+    ("twitch", "Maya", "#ff8686", "moderator", "@streamer that was so close 🎉 well played 👍🏽"),
+    ("twitch", "a_name_as_long_as_they_can_get", "#bd9bff", "viewer", "This is my favourite map. Take the path on the left after the bridge, then straight on until the tower."),
+    ("kick", "Yuki", "#ff9d5c", "viewer", "こんにちは！今日の配信も楽しみにしています"),
+    ("twitch", "Lea", "#ffd75c", "vip", "\x01ACTION waves at everyone\x01"),
+]
+
+
+def beside(args, request, floating, picture, ui):
+    """The same lines on the Chat page and in the floating chat, in one picture to look at."""
+    for platform, user, color, role, text in SAID:
+        request("InjectChat", platform=platform, user=user, userId=user, role=role, text=text, args={"color": color})
+    floating("set", locked=True, width=560, height=480, opacity=100, timestamps=True, textSize=13)
+    for platform in ("twitch", "youtube", "kick", "tiktok"):
+        request("SimulateChatConnection", platform=platform, connected=True)
+    ui("resize 620 700")
+    time.sleep(1)
+    page = args.out.resolve() / "page.png"
+    ui(f"shot {page}")
+    page = Image.open(page).convert("RGB")
+    chat = picture()
+    both = Image.new("RGB", (page.width + chat.width + 20, max(page.height, chat.height)), ImageColor.getrgb("#09090b"))
+    both.paste(page)
+    both.paste(chat, (page.width + 20, both.height - chat.height), chat)
+    both.save(args.out / f"beside-{args.locale}.png")
+    floating("set", width=320, height=240, opacity=78, timestamps=False, textSize=16)
 
 
 def run(args):
@@ -29,8 +71,11 @@ def run(args):
         cfg = Path(env["HOME"]) / "fixture.json"
         cfg.write_text(json.dumps({"locale": args.locale, "instance_name": name, "theme": "dark",
                                    "setup_completed": True, "updates": "ignore", "desktop_colors": False,
+                                   "window": {"chat": {"saveHistory": True}, "chatNoHoverPause": True},
+                                   "twitch": {"broadcaster": {"userId": "1", "login": "streamer", "displayName": "Streamer",
+                                                              "token": {"accessToken": "fake", "expiresAt": 4102444800}}},
                                    "websockets": {"port": harness.PORT}}))
-        env.update(STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(harness.PORT))
+        env.update(TMPDIR=env["HOME"], STREAMERZ_DEV="1", STREAMERZ_DEV_PORT=str(harness.PORT))
         if args.compare:
             env["STREAMERZ_FLOAT_COMPARE"] = "1"
         args.out.mkdir(parents=True, exist_ok=True)
@@ -44,6 +89,8 @@ def run(args):
                 except ConnectionRefusedError:
                     return None
             ws = wait(connect, 35)
+            own = next(p.parent for p in Path(env["HOME"]).rglob("streamerz.json"))
+            seed(own / "cache" / "img", env["HOME"])
 
             def request(kind, **args):
                 r = ws.ask(dict(request=kind, id="floating", **args))
@@ -117,9 +164,15 @@ def run(args):
             wait(lambda: child() not in (None, pid), 15)
             wait(lambda: floating()["window"])
             assert picture().size == (320, 240)
+            # What was on the screen comes back with it, and a line hidden until now once it may show.
+            floating("lock")
+            tall = wait(lambda: (box := picture().getbbox()) and box[1] > 60 and box)
+            floating("set", hideCommands=False)
+            wait(lambda: picture().getbbox()[1] < tall[1])
             wait(lambda: ui("windows"), 20)
             ui("page Chat")
             wait(lambda: ui("pageready") == "true")
+            beside(args, request, floating, picture, ui)
             strings = json.loads((Path(__file__).resolve().parents[1] / "assets" / "locales" / f"{args.locale}.json").read_text())
             click(strings["floating.title"])
             time.sleep(.75)
@@ -144,7 +197,10 @@ def run(args):
             inject("After closing the window")
             wait(lambda: picture().getbbox())
             report("floating chat with main window closed", overlay)
-            floating("hide")
+            # Its own close button turns it off, as the switch does.
+            floating("unlock")
+            time.sleep(.3)
+            sp.run(["xdotool", "mousemove", str(75 + 320 - 17), str(80 + 17), "click", "1"], env=env, check=True, timeout=5)
             wait(lambda: child() is None)
             assert not floating()["settings"]["enabled"]
             time.sleep(2.2)
@@ -165,4 +221,10 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("target/floating"))
     parser.add_argument("--locale", default="en_US")
     parser.add_argument("--compare", action="store_true", help="measure a second GPUI window in the same process")
-    run(parser.parse_args())
+    options = parser.parse_args()
+    # Without the network: nothing here may ask another computer for anything.
+    if "STREAMERZ_OFFLINE" not in os.environ:
+        os.environ["STREAMERZ_OFFLINE"] = "1"
+        os.execvp("unshare", ["unshare", "--map-current-user", "--net", "--keep-caps", "sh", "-c",
+                              'ip link set lo up && exec "$0" "$@"', sys.executable, "-P", *sys.argv])
+    run(options)

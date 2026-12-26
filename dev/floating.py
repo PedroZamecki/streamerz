@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Measure the two chat surfaces on a private display. Build with --features dev-ui."""
+"""Measure the two chat windows on a private display, in about a minute. Build with --features dev-ui.
+
+    cargo build --profile fast --features dev-ui && python3 -P dev/floating.py
+"""
 import argparse
 from contextlib import contextmanager
 import json
@@ -7,9 +10,13 @@ import os
 from pathlib import Path
 import statistics
 import subprocess as sp
+import sys
 import tempfile
 import threading
 import time
+
+# Last, not first: dev/locale.py has the name of a module of Python's own.
+sys.path.append(str(Path(__file__).resolve().parent))
 
 
 def wait(check, timeout=8):
@@ -103,57 +110,80 @@ def usage(pid):
     usage = dict(line.split(":", 1) for line in (root / "status").read_text().splitlines())
     cpu = sum(map(int, (root / "stat").read_text().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
     clients = {}
-    for fd in (root / "fdinfo").iterdir():
+    # Sway may set its own priority, so the system keeps this of it to itself.
+    for fd in (root / "fdinfo").iterdir() if os.access(root / "fdinfo", os.R_OK) else ():
         try:
             info = dict(line.split(":", 1) for line in fd.read_text().splitlines() if ":" in line)
         except FileNotFoundError:
             continue
         if "drm-engine-render" in info:
-            clients[info["drm-client-id"]] = int(info["drm-engine-render"].split()[0])
+            clients[info["drm-client-id"]] = (int(info["drm-engine-render"].split()[0]) / 1e6,
+                                              int(info.get("drm-resident-system0", "0").split()[0]) / 1024)
     rss, own = [int(usage[key].split()[0]) / 1024 for key in ("VmRSS", "RssAnon")]
-    return rss, own, cpu, sum(clients.values()) / 1e6
+    return rss, own, cpu, *(sum(client[n] for client in clients.values()) for n in (0, 1))
 
 
 def benchmark(args):
-    print("Renderer | messages/s | RSS MiB | anonymous MiB | CPU % | GPU ms | frames | median ms to draw")
+    from floating_lines import emote
+    print("| Window | Messages a second | Memory (MiB) | Own (MiB) | Graphics (MiB) | CPU (%) | Compositor CPU (%) | GPU (ms a second) | Frames a second | To the screen (ms) |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     with display("wayland", args.renderer) as env:
+        compositor = int(env["STREAMERZ_DISPLAY_PID"])
         for proof in (True, False):
             app = Surface(args.bin, env, proof)
             try:
                 app.send(settings={"locked": True, "seconds": 300})
                 for n in range(15):
-                    app.send(line={"text": f"Sam  Welcome to the stream {n}"})
+                    app.send(line=said(n))
+
                 def ready():
                     assert app.app.poll() is None, "renderer quit"
                     return app.frames
                 wait(ready, 25)
                 time.sleep(2)
                 for rate in (0, 2, 20):
-                    _, _, cpu, gpu = usage(app.app.pid)
-                    count = len(app.frames)
-                    start = time.monotonic()
-                    times = []
-                    for n in range(rate * args.seconds):
-                        times.append(time.monotonic())
-                        app.send(line={"text": f"Sam  Welcome to the stream {n}"})
-                        time.sleep(max(0, start + (n + 1) / rate - time.monotonic()))
-                    if not rate:
-                        time.sleep(args.seconds)
-                    rss, own, after, render = usage(app.app.pid)
-                    frames = app.frames[count:]
-                    latency = [1000 * (f - t) for f, t in zip(frames, times)]
-                    ms = f"{statistics.median(latency):.2f}" if latency and len(times) == len(frames) else "-"
-                    print(f"{'GPUI' if proof else 'native'} | {rate} | {rss:.1f} | {own:.1f} | "
-                          f"{100 * (after - cpu) / args.seconds:.2f} | {render - gpu:.2f} | {len(frames)} | {ms}", flush=True)
-                    assert app.app.poll() is None
-                    assert rate or not frames
+                    row(args, app, compositor, "GPUI" if proof else "native", rate)
+                if not proof:
+                    # The comparison window only knows words.
+                    for _ in range(3):
+                        app.send(line=emote(env["HOME"]))
+                    time.sleep(.5)
+                    row(args, app, compositor, "native, 3 moving emotes", 0, True)
             finally:
                 app.close()
 
 
+def said(n):
+    return {"text": f"Sam  Welcome to the stream {n}"}
+
+
+def row(args, app, compositor, name, rate, moving=False):
+    """Measures `rate` lines a second for a while."""
+    before, others = usage(app.app.pid), usage(compositor)
+    count, start, times = len(app.frames), time.monotonic(), []
+    for n in range(rate * args.seconds):
+        times.append(time.monotonic())
+        app.send(line=said(n))
+        time.sleep(max(0, start + (n + 1) / rate - time.monotonic()))
+    if not rate:
+        time.sleep(args.seconds)
+    took = time.monotonic() - start
+    after, theirs = usage(app.app.pid), usage(compositor)
+    frames = app.frames[count:]
+    waits = [next((1000 * (f - t) for f in frames if f > t), None) for t in times]
+    waits = [ms for ms in waits if ms is not None]
+    ms = f"{statistics.median(waits):.1f}" if waits else "-"
+    share = lambda a, b, n: (b[n] - a[n]) / took
+    print(f"| {name} | {rate} | {after[0]:.1f} | {after[1]:.1f} | {after[4]:.1f} | {100 * share(before, after, 2):.2f} | "
+          f"{100 * share(others, theirs, 2):.2f} | {share(before, after, 3):.1f} | "
+          f"{len(frames) / took:.1f} | {ms} |", flush=True)
+    assert app.app.poll() is None
+    assert rate or moving or not frames, "drew with nothing new"
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin", type=Path, default=Path("target/fast/Streamerz"))
-    parser.add_argument("--seconds", type=int, default=8)
+    parser.add_argument("--seconds", type=int, default=6, help="for each row")
     parser.add_argument("--renderer", choices=["vulkan", "gles2", "pixman"], default="vulkan")
     benchmark(parser.parse_args())

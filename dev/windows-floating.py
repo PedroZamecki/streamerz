@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Run from a Windows console with Python 3 and a dev-ui build.
+"""Checks the floating chat on Windows, in about 20 seconds. Needs Python 3, nothing else.
 
-python dev/windows-floating.py target/fast/Streamerz.exe
-Only our small test scene and the floating surface receive input. Run on an
-unobstructed desktop. Stops before clicking if a different window is there.
+    python dev/windows-floating.py floating.exe
+
+The program is the small one (`cargo xwin build --profile fast -p streamerz-floating --example floating --features
+streamerz-floating/test-support --target x86_64-pc-windows-msvc`, with the `assets` folder beside it) or a whole
+Streamerz.exe built with dev-ui. It opens a white window of its own over the main screen, and only that window and the
+chat get clicks: it stops if any other is under the mouse. Leave the mouse and the keyboard alone until it says it passed.
 """
+import base64
 import ctypes as c
 from ctypes import wintypes as w
 import os
@@ -45,7 +49,20 @@ style = api(user, "GetWindowLongPtrW", ptr, handle, c.c_int)
 affinity = api(user, "GetWindowDisplayAffinity", w.BOOL, handle, c.POINTER(w.DWORD))
 cursor = api(user, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
 capture = api(user, "GetCapture", handle)
+visible = api(user, "IsWindowVisible", w.BOOL, handle)
+place = api(user, "SetWindowPos", w.BOOL, handle, handle, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
+rect = api(user, "GetWindowRect", w.BOOL, handle, c.POINTER(w.RECT))
+find = api(user, "FindWindowW", handle, w.LPCWSTR, w.LPCWSTR)
 clicks = []
+# Four frames, ten a second.
+MOVING = base64.b64decode(
+    "R0lGODlhHAAcAIEAAAAAAP/MMyIiIgAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAAHAAcAAAIcQABCBxIsKDBgwgTKlwIIIDDhw"
+    "EYHoRI0aFEgRUzWlyosaPCjiARghw5caTHgiZJEnwooKWAlA9XsnQJMybGmS1rbmyI86XOgTpP8gxaESjRojePQpSpNCJTpQabljwqkujHnxxh"
+    "XhyqcetTm17DDgwIACH5BAkKAAAALAIAAgAZABkAgQAAAP/MMyIiIgAAAAhdAAEIHDgwgMGDAQgqXAgAoUODDBU+nAgxIsWLDC9qlKhxY8GOGA"
+    "WC7CjyoYCTAkA2nIgy5UiWKF/CPCmzps2bOHNSXKmzZE+fNwn+/GgzY82IPFUiBTpx6cKmEQMCACH5BAkKAAAALAIAAgAZABkAgQAAAP/MMyIi"
+    "IgAAAAhdAAEIHDgwgMGDAQgqXAgAoUODDBU+nAgxIsWLDC9qlKhxY8GOGAWC7ChSo4CTAig27Igy5ciJLV/CRCmzps2bOHMiXKmzZE+fNwn+/G"
+    "gzY82IPEEiJapyKUeHSAMCACH5BAkKAAAALAIAAgAZABkAgQAAAP/MMyIiIgAAAAheAAEIHDgwgMGDAQgqXAgAoUODDBU+nAgxIsWLDC9qlKhx"
+    "Y8GOGAWC7ChyZAABKAUgbGjyZMqWD1OqhIlQJs2bOHPq3LgzIUudH3ESBDr0ZkaYEX+CTBqUItOFE5MGBAA7")
 
 
 @callback
@@ -73,61 +90,171 @@ def sample(point):
         release(None, dc)
 
 
-def click(point, expected):
-    assert foreground() == game and at(point) == expected and not capture()
+def press(down):
+    user.mouse_event(2 if down else 4, 0, 0, 0, 0)
+
+
+def to(point, expected):
     assert user.SetCursorPos(point.x, point.y)
     pump(.05)
-    assert foreground() == game and at(point) == expected
-    user.mouse_event(2, 0, 0, 0, 0)
-    user.mouse_event(4, 0, 0, 0, 0)
+    assert foreground() == game and at(point) == expected, "another window is there"
+
+
+def click(point, expected):
+    assert foreground() == game and at(point) == expected and not capture(), "another window is there"
+    to(point, expected)
+    press(True)
+    press(False)
     pump(.14)
 
 
-def test(binary, env):
+def test(binary, env, folder):
     scale = user.GetDpiForSystem() / 96
     point = lambda x, y: w.POINT(round(x * scale), round(y * scale))
-    inside = point(417, 493)
-    clear = point(90, 82)
-    before = sample(inside)
-    background = sample(clear)
-    assert at(inside) == game and at(clear) == game
+    # In the newest line after its words, high in the empty part, and in the bar of an unlocked window.
+    inside, clear, bar = point(425, 498), point(90, 82), point(200, 38)
+    white = sample(inside)
+    assert sample(clear) == sample(bar) == white and at(inside) == at(clear) == game, "the test window is covered"
     app = Surface(binary, env)
+    opts = dict(locked=True, seconds=2, opacity=75, x=32, y=32, width=400, height=480)
+
+    def tell(**changes):
+        opts.update(changes)
+        app.send(settings=opts, title="Floating chat", lockLabel="Lock")
+
+    def until(what, check, seconds=3):
+        end = time.monotonic() + seconds
+        while not check():
+            assert app.app.poll() is None, f"it ended: {what}"
+            assert time.monotonic() < end, what
+            pump(.02)
+
+    def line(text, **more):
+        app.send(line={"user": "Sam", "platform": "twitch", "text": text, **more})
+
+    def step(name):
+        print("passed:", name, flush=True)
+
     try:
-        opts = dict(locked=True, seconds=3, opacity=70, x=32, y=32, width=400, height=480)
-        app.send(settings=opts, title="Floating chat", lockLabel="Lock")
-        app.send(line={"user": "Sam", "text": "Good luck!", "platform": "kick"})
-        for _ in range(100):
-            pump(.03)
-            if sample(inside) != before:
-                break
-        assert app.frames and foreground() == game
-        assert sample(clear) == background, "transparent area hid the scene"
-        assert 20 < sample(inside) & 255 < 200, "row was not blended above the game"
-        click(inside, game)
-        assert clicks == [game]
-        pump(3.4)
-        assert sample(inside) == before and len(app.frames) >= 5
-        n = len(app.frames)
-        pump(1)
-        assert len(app.frames) == n, "rendered while quiet"
-        opts.update(locked=False, excludeCapture=True)
-        app.send(settings=opts, title="Floating chat", lockLabel="Lock")
-        pump(.4)
-        header = point(382, 47)
-        chat = at(header)
+        tell()
+        until("it never started", lambda: app.events)
+        print("screens:", app.events[0]["screens"], "scale:", scale)
+        chat = find("Streamerz Chat", None)
         pid = w.DWORD()
         owner(chat, c.byref(pid))
-        assert pid.value == app.app.pid and foreground() == game
-        flags = style(chat, -20)
-        assert flags & 0x08080088 == 0x08080088, "not a topmost, layered, no-activate tool window"
-        policy = w.DWORD()
-        assert affinity(chat, c.byref(policy)) and policy.value == 0x11
-        click(header, chat)
-        assert clicks == [game] and foreground() == game
-        assert any(event.get("lock") for event in app.events)
-        print("Windows alpha, focus, stacking, click-through, lock, exclusion, fade and idle passed")
+        assert pid.value == app.app.pid, "another floating chat is open: close it first"
+        pump(.2)
+        assert not visible(chat), "an empty window is on the screen"
+        line("Click through this message")
+        until("no line came", lambda: sample(inside) != white)
+        pump(.3)
+        assert sample(clear) == white, "something hides the scene above the line"
+        assert 20 < sample(inside) & 255 < 200, "the scene doesn't show through the line"
+        assert foreground() == game, "it took the keyboard"
+        assert style(chat, -20) & 0x080800A8 == 0x080800A8, "not topmost, layered, see-through to clicks, a tool window"
+        step("see-through, on top, no focus, out of the taskbar")
+        click(inside, game)
+        assert clicks == [game]
+        step("clicks reach the game")
+        until("the line stayed", lambda: sample(inside) == white, 5)
+        until("the window stayed", lambda: not visible(chat))
+        n = len(app.frames)
+        assert 6 <= n <= 11, f"{n} frames for one line that came and went"
+        pump(1)
+        assert len(app.frames) == n, "drew with nothing to show"
+        step("fades, and draws nothing after")
+
+        started = time.monotonic()
+        for i in range(400):
+            line(f"Message number {i}")
+            time.sleep(.001)
+        pump(.3)
+        most = (time.monotonic() - started) / .03 + 2
+        assert n < len(app.frames) <= n + most, f"{len(app.frames) - n} frames, at most {most:.0f}"
+        step("a flood is drawn in batches")
+        moving = Path(folder) / "moving.gif"
+        moving.write_bytes(MOVING)
+        tell(seconds=300)
+        app.send(clear=True, line={"user": "Sam", "platform": "kick", "parts": [{"e": "Move", "u": "https://t/move"}],
+                                   "files": {"https://t/move": str(moving)}})
+        pump(.4)
+        n = len(app.said)
+        pump(1)
+        drawn = [frame["drawn"] for frame in app.said[n:]]
+        assert 7 <= len(drawn) <= 12 and max(drawn) < (45 * scale) ** 2, drawn
+        app.send(clear=True)
+        step("a moving emote draws only itself")
+
+        line("Now locked and unlocked")
+        until("no line came", lambda: sample(inside) != white)
+        for _ in range(3):
+            tell(locked=False)
+            until("the bar isn't there", lambda: sample(bar) & 255 < 80)
+            tell(locked=True)
+            until("the bar stays after locking", lambda: sample(bar) == white and sample(clear) == white)
+        tell(locked=False)
+        until("the bar isn't there", lambda: sample(bar) & 255 < 80)
+        click(point(200, 250), chat)
+        assert clicks == [game] and foreground() == game, "a click went through, or it took the keyboard"
+        step("locks and unlocks")
+        for start, by, wanted in [((130, 47), (100, 60), (132, 92, 400, 480)), ((531, 571), (60, 40), (132, 92, 460, 520))]:
+            told = len(moves(app))
+            to(point(*start), chat)
+            press(True)
+            for i in range(1, 11):
+                spot = point(start[0] + by[0] * i / 10, start[1] + by[1] * i / 10)
+                user.SetCursorPos(spot.x, spot.y)
+                pump(.03)
+            press(False)
+            until("the drag wasn't told", lambda: len(moves(app)) > told)
+            found = tuple(moves(app)[-1][k] for k in ("x", "y", "width", "height"))
+            assert all(abs(a - b) <= 2 for a, b in zip(found, wanted)), (found, wanted)
+            opts.update(zip(("x", "y", "width", "height"), found))
+        box = w.RECT()
+        rect(chat, c.byref(box))
+        assert abs(box.right - box.left - 460 * scale) <= 3 * scale, "the window isn't as large as it says"
+        right, top = opts["x"] + opts["width"], opts["y"] + 17
+        click(point(right - 60, top), chat)
+        until("Lock did nothing", lambda: any(e.get("lock") for e in app.events))
+        click(point(right - 17, top), chat)
+        until("Close did nothing", lambda: any(e.get("hide") for e in app.events))
+        assert foreground() == game
+        step("drags, resizes, Lock and Close")
+
+        # A game that is topmost itself, over the chat.
+        tell(locked=True, x=32, y=32, width=400, height=480)
+        app.send(clear=True)
+        line("Above")
+        until("no line came", lambda: sample(inside) != white)
+        place(game, handle(-1), 0, 0, 0, 0, 0x13)
+        other = window(0, "STATIC", "Streamerz test front", 0x80000000, 0, 0, 1, 1, None, None, None, None)
+        show(other, 5)
+        focus(other)
+        pump(.1)
+        focus(game)
+        until("it stayed under a topmost game", lambda: sample(inside) != white)
+        destroy(other)
+        assert foreground() == game
+        step("comes back above a topmost game")
+
+        tell(excludeCapture=True)
+        end = time.monotonic() + 1
+        while time.monotonic() < end and app.app.poll() is None:
+            pump(.05)
+        if {"unavailable": "capture"} in app.events:
+            print("NOT AVAILABLE: this Windows refuses to keep the chat out of captures. The app hides it and says so.")
+        else:
+            policy = w.DWORD()
+            assert affinity(chat, c.byref(policy)) and policy.value == 0x11, policy.value
+            print("kept out of captures:", "yes" if sample(inside) == white else
+                  "Windows agreed. This way of reading the screen still sees it: check in OBS")
+        print("All passed. By hand: a second screen with another scale, unplugging it, sleep, and a real game.")
     finally:
         app.close()
+
+
+def moves(app):
+    return [e["move"] for e in app.events if "move" in e]
 
 
 if __name__ == "__main__":
@@ -150,7 +277,7 @@ if __name__ == "__main__":
                        XDG_CONFIG_HOME=folder, XDG_CACHE_HOME=folder, XDG_RUNTIME_DIR=folder,
                        XDG_DATA_HOME=folder, XDG_STATE_HOME=folder)
             env.pop("STREAMERZ_CONFIG", None)
-            test(Path(sys.argv[1]).resolve(), env)
+            test(Path(sys.argv[1]).resolve(), env, folder)
     finally:
         destroy(game)
         user.SetCursorPos(saved.x, saved.y)
