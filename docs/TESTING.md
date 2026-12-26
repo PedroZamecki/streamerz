@@ -403,6 +403,9 @@ Not run: the add-on in a whole OBS on Windows and built by Visual Studio, GitHub
 | `hidden.py` before and after (release builds) | Alone 6.7 and 6.7 MB, with OBS 13.2 and 13.6 MB, Kick only 6.7 and 6.6 MB; 0.00% idle in all. Its own memory is the same |
 | `busy.py --rounds 3` before and after | 22 and 22 us a message, 199 and 211 us with actions; start 14 and 13 ms |
 
+Measured again in turns after the merge: 205 us a message with actions, and 205 with every request taking under 4 KB
+instead of 36. The 199 and 211 above are how far runs differ.
+
 Found by these and fixed: a gallery look that couldn't be copied left a page with nothing to press; "Connect to OBS" stayed after OBS came back; the settings
 stopped above the end of the page; the start buttons went to the right when they took two lines.
 

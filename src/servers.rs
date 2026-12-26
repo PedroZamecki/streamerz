@@ -2476,6 +2476,7 @@ async fn dispatch(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool
 }
 
 async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, authed: bool, private_pipe: bool) -> Value {
+    // Every request takes as much memory as the largest one here, so the large and rare ones have their own (`Box::pin`).
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let kind = req.get("request").and_then(Value::as_str).unwrap_or("");
     if auth_required && !authed && privileged(kind) {
@@ -2511,19 +2512,19 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             Ok(v) => ok(&id, v),
             Err(err) => error(&id, &err),
         },
-        "StreamerzSearchChannels" => match search_request(e, req).await {
+        "StreamerzSearchChannels" => match Box::pin(search_request(e, req)).await {
             Ok(v) => ok(&id, v),
             Err(err) => error(&id, &err),
         },
-        "StreamerzTikTokGifts" if req["refresh"] == true => match crate::tiktok::gifts::load(e).await {
+        "StreamerzTikTokGifts" if req["refresh"] == true => match Box::pin(crate::tiktok::gifts::load(e)).await {
             Ok(value) => ok(&id, crate::tiktok::gifts::with_choices(value)),
             Err(err) => error(&id, &err),
         },
-        "StreamerzTikTokBridge" if req["action"] == "login" => match e.tiktok_bridge.login().await {
+        "StreamerzTikTokBridge" if req["action"] == "login" => match Box::pin(e.tiktok_bridge.login()).await {
             Ok(()) => ok(&id, crate::tiktok_bridge::status(e)),
             Err(err) => error(&id, &err),
         },
-        "StreamerzPear" => match pear_request(e, req).await {
+        "StreamerzPear" => match Box::pin(pear_request(e, req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
@@ -2541,11 +2542,11 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
                 error(&id, &message)
             }
         },
-        "StreamerzOverlay" => match crate::core::overlays::request(e, req).await {
+        "StreamerzOverlay" => match Box::pin(crate::core::overlays::request(e, req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
-        "StreamerzVoice" => match e.voice_request(req).await {
+        "StreamerzVoice" => match Box::pin(e.voice_request(req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
@@ -2553,7 +2554,7 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             if !e.dev() {
                 error(&id, "StreamerzPlatformApi needs STREAMERZ_DEV=1")
             } else {
-                match platform_api(e, req).await {
+                match Box::pin(platform_api(e, req)).await {
                     Ok(answer) => ok(&id, json!({"answer": answer})),
                     Err(message) => error(&id, &message),
                 }
@@ -2562,11 +2563,11 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
         "StreamerzTemplateCheck"
         | "StreamerzTemplateExport"
         | "StreamerzTemplateInspect"
-        | "StreamerzTemplateImport" => match crate::package::request(e, req).await {
+        | "StreamerzTemplateImport" => match Box::pin(crate::package::request(e, req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
-        "StreamerzOutputs" => match crate::core::outputs::request(e, req).await {
+        "StreamerzOutputs" => match Box::pin(crate::core::outputs::request(e, req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
@@ -2589,11 +2590,11 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
                 Err(message) => error(&id, &message),
             }
         }
-        "StreamerzAddons" => match addons_request(e, req).await {
+        "StreamerzAddons" => match Box::pin(addons_request(e, req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
-        "StreamerzSetupBackup" => match crate::core::obs_setup::request(e, req).await {
+        "StreamerzSetupBackup" => match Box::pin(crate::core::obs_setup::request(e, req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
@@ -2625,13 +2626,13 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
-        "StreamerzObsStage" => match crate::core::obs_layout::stage_shot(e, req).await {
+        "StreamerzObsStage" => match Box::pin(crate::core::obs_layout::stage_shot(e, req)).await {
             Ok(fields) => ok(&id, fields),
             Err(message) => error(&id, &message),
         },
         "StreamerzCoreView" if req["domain"] == "stream" && !private_pipe => {
             if req["refresh"] == true {
-                crate::core::stream::refresh_obs(e).await;
+                Box::pin(crate::core::stream::refresh_obs(e)).await;
             }
             let mut read = req.clone();
             read["peek"] = true.into();
@@ -2674,7 +2675,7 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             if req["domain"].as_str() == Some(crate::core::stream::DOMAIN)
                 && crate::core::stream::is_async_action(req["action"].as_str().unwrap_or_default()) =>
         {
-            match crate::core::stream::act_async(e, req, private_pipe).await {
+            match Box::pin(crate::core::stream::act_async(e, req, private_pipe)).await {
                 Ok(fields) => ok(&id, fields),
                 Err(message) => crate::error::StreamerzError::refused(&message).to_json_response(&id),
             }
@@ -2693,7 +2694,7 @@ async fn dispatch_request(e: &Rc<Engine>, req: &Value, auth_required: bool, auth
             }
         }
         "StreamerzKickFollows" if req["op"].as_str() == Some("test_relay") => {
-            match crate::kick::follows::test_relay(e).await {
+            match Box::pin(crate::kick::follows::test_relay(e)).await {
                 Ok(report) => ok(
                     &id,
                     json!({"report": report, "status": crate::kick::follows::status_snapshot(e)}),
@@ -3645,6 +3646,18 @@ mod tests {
             let cancel = json!({"request":"StreamerzAnswerPrompt","promptId":public["id"]});
             assert_eq!(answer(&e, &cancel, true).unwrap()["status"], "ok");
             assert!(wait.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    #[test]
+    fn a_request_takes_little_memory() {
+        crate::engine::tests::run(async {
+            let e = crate::engine::tests::engine(json!({"actions":[]}));
+            let size = std::mem::size_of_val(&dispatch(&e, &json!({}), false, false, false));
+            assert!(
+                size < 4096,
+                "{size} bytes for every request: box the large one in dispatch_request"
+            );
         });
     }
 
