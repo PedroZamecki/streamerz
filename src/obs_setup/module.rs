@@ -48,15 +48,9 @@ fn is_face(package: &Option<Package>) -> bool {
 }
 
 fn inspect(root: &Path, package: Option<Package>, binary: Option<&[u8]>, disabled: bool) -> io::Result<Plan> {
-    let file = |name: &str| {
-        root.join("plugins")
-            .join(name)
-            .join("bin/64bit")
-            .join(format!("{name}.{EXT}"))
-    };
     let face = is_face(&package);
-    let target = file(if face { "streamerz-face" } else { "streamerz-obs" });
-    let legacy = file("streamerz-profiler");
+    let target = file(root, if face { "streamerz-face" } else { "streamerz-obs" });
+    let legacy = file(root, "streamerz-profiler");
     let backup = root.join("streamerz-backups");
     for dir in [target.parent().unwrap(), legacy.parent().unwrap(), &backup] {
         unlinked_dirs(root, dir)?;
@@ -99,26 +93,28 @@ pub fn detect() -> Result<Plan, &'static str> {
 
 /// Where the face filters go: beside the ordinary module, in a folder of their own.
 pub fn face_target() -> Result<PathBuf, String> {
-    let plan = plan(None).map_err(tr)?;
-    let plugins = plan.target.ancestors().nth(4).ok_or(tr("module.unsafe"))?;
-    Ok(plugins
-        .join("streamerz-face/bin/64bit")
-        .join(format!("streamerz-face.{EXT}")))
+    let (_, root) = root(&Places::here(), None).map_err(tr)?;
+    Ok(file(&root, "streamerz-face"))
 }
 
-/// What putting `package` in place would do. The setting root and, on Windows, the shared plugin root
-/// are distinct.
-pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
+fn file(root: &Path, name: &str) -> PathBuf {
+    root.join("plugins")
+        .join(name)
+        .join("bin/64bit")
+        .join(format!("{name}.{EXT}"))
+}
+
+/// The one OBS here that `package` works with, and the folder its modules go in. On Windows those are not in its
+/// settings, but in a folder shared by everyone.
+fn root(places: &Places, package: Option<&Package>) -> Result<(super::Install, PathBuf), &'static str> {
     let native = cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows)));
     if !native || crate::sandbox::flatpak() {
         return Err("module.unsupported");
     }
-    let places = Places::here();
-    let found = installs(&places);
-    let Some(obs) = found.first() else {
-        return Err("module.no_obs");
-    };
-    if found.len() != 1 || !matches!(obs.kind.as_str(), "native" | "windows") || !obs.root.is_absolute() {
+    let mut found = installs(places);
+    let one = found.len() == 1;
+    let obs = found.pop().ok_or("module.no_obs")?;
+    if !one || !matches!(obs.kind.as_str(), "native" | "windows") || !obs.root.is_absolute() {
         return Err("module.ambiguous");
     }
     let global = fs::read_to_string(obs.root.join("global.ini")).unwrap_or_default();
@@ -126,18 +122,11 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
         .and_then(|n| n.parse().ok())
         .unwrap_or_default();
     let max_major = package
-        .as_ref()
         .and_then(|package| package.manifest.obs.as_ref())
         .map_or(MAX_MAJOR, |obs| obs.max_major);
-    if !compatible(version, minimum(package.as_ref()), max_major) {
+    if !compatible(version, minimum(package), max_major) {
         return Err("module.incompatible");
     }
-    let face = is_face(&package);
-    let module = if face { "streamerz-face" } else { "streamerz-obs" };
-    let disabled = fs::read(obs.root.join("plugin_manager/modules.json"))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Vec<serde_json::Value>>(&data).ok())
-        .is_some_and(|rows| rows.iter().any(|m| m["module_name"] == module && m["enabled"] == false));
     #[cfg(windows)]
     let root = std::env::var_os("ProgramData")
         .map(PathBuf::from)
@@ -146,6 +135,19 @@ pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
         .join("obs-studio");
     #[cfg(not(windows))]
     let root = obs.root.clone();
+    Ok((obs, root))
+}
+
+/// What putting `package` in place would do.
+pub fn plan(package: Option<Package>) -> Result<Plan, &'static str> {
+    let places = Places::here();
+    let (obs, root) = root(&places, package.as_ref())?;
+    let face = is_face(&package);
+    let module = if face { "streamerz-face" } else { "streamerz-obs" };
+    let disabled = fs::read(obs.root.join("plugin_manager/modules.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Vec<serde_json::Value>>(&data).ok())
+        .is_some_and(|rows| rows.iter().any(|m| m["module_name"] == module && m["enabled"] == false));
     // OBS 33 checks the short plugin layout first. Never install a second
     // copy where the earlier module would silently take precedence.
     #[cfg(target_os = "linux")]

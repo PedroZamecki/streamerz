@@ -34,7 +34,7 @@ pub fn addon_row(engine: &Rc<Engine>) -> Value {
 
 fn addon(engine: &Rc<Engine>) -> Value {
     let (known, installing) = state(|state| (state.addon, state.install == face::Install::Installing));
-    let there = face::installed();
+    let there = known == Addon::Ready || face::installed();
     let (health, text, about) = match known {
         _ if installing => ("busy", "addons.installing", "face.addon.about"),
         Addon::Ready => ("up", "addons.ready", "face.addon.about"),
